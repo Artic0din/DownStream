@@ -9,3 +9,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Documented the twelve-provider Unshackle 6 service migration inventory and source policy.
+- Expanded the inventory to sixteen services and recorded preferred clean-source candidates.

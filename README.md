@@ -8,20 +8,27 @@ No adapters have been imported yet; [issue #1](https://github.com/Artic0din/unsh
 
 ## Service inventory
 
-| Tag | Provider | Migration source | Status |
+The archived `Artic0din/unshackled` repository is a behaviour reference only.
+Prefer a maintained, licensed source when one exists; otherwise implement the service fresh against the current provider contract.
+
+| Tag | Provider | Preferred starting point | Status |
 | --- | --- | --- | --- |
-| `AMZN` | Amazon Prime Video | `n0stal6ic/unshackle-services` plus retained local fixes | Existing adapter to port |
-| `ATV` | Apple TV | TwinVine-derived private adapter | Existing adapter to port |
-| `BINGE` | Binge Australia | `Artic0din/unshackled` | Existing adapter to port |
-| `HMAX` | HBO Max | `n0stal6ic/unshackle-services` plus retained local fixes | Existing adapter to port |
-| `NF` | Netflix | TwinVine-derived private adapter | Existing adapter to port |
-| `NINE` | 9Now | `Artic0din/unshackled` | Existing adapter to port |
-| `PMTP` | Paramount+ Australia | `Artic0din/unshackled` | Existing adapter to port |
-| `STAN` | Stan Australia | `Artic0din/unshackled` | Existing adapter to port |
-| `TEN` | 10 Play | `unshackle-dl/community-services` plus retained local fixes | Existing adapter to port |
-| `SEVEN` | 7plus | Public adapter and extractor candidates | Source and licence audit |
-| `AUBC` | ABC iview | Public adapter and extractor candidates | Source and licence audit |
-| `SBS` | SBS On Demand | Public adapter and extractor candidates | Source and licence audit |
+| `AMZM` | Amazon Movies | [`n0stal6ic/AMZM`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZM) | Licence audit required |
+| `AMZN` | Amazon Prime Video | [`n0stal6ic/AMZN`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZN) and [`ncxcy/AMZN`](https://github.com/ncxcy/Unshackle-Services/tree/main/AMZN) | Licence and provenance audit required |
+| `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Provenance audit required |
+| `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview) and [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py) | Fresh implementation from licensed references |
+| `BINGE` | Binge Australia | No clean replacement supplied | Fresh implementation required |
+| `DSNP` | Disney+ | [`ncxcy/DSNP`](https://github.com/ncxcy/Unshackle-Services/tree/main/DSNP) | Provenance audit required |
+| `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Licence audit required |
+| `NF` | Netflix | [`ncxcy/NF`](https://github.com/ncxcy/Unshackle-Services/tree/main/NF) | Provenance audit required |
+| `NINE` | 9Now | No clean replacement supplied | Fresh implementation required |
+| `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived and unlicensed |
+| `PMTP` | Paramount+ Australia | No clean replacement supplied | Fresh implementation required |
+| `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Fresh implementation from a licensed reference |
+| `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Fresh implementation from a licensed reference |
+| `STAN` | Stan Australia | No clean replacement supplied | Fresh implementation required |
+| `TEN` | 10 Play | [`unshackle-dl/community-services/TEN`](https://github.com/unshackle-dl/community-services/tree/main/TEN) | Licence confirmation required |
+| `TUBI` | Tubi | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) | Provenance audit required |
 
 ## Unshackle configuration
 
@@ -41,6 +48,7 @@ The first configured source defining a tag wins.
 Verify provenance and reuse permission before importing code.
 Treat repositories without an explicit licence as research references only.
 Preserve required attribution and third-party notices with each adapter.
+Do not use code from `Artic0din/unshackled` when a cleaner maintained source or a fresh implementation can replace it.
 Do not copy credentials, cookies, signed URLs, content keys, device material, downloaded media, or private runtime configuration into Git.
 
 ## Validation
