@@ -2,8 +2,8 @@
 
 ## Local Unshackle documentation
 
-The ignored local mirror of the official documentation lives at `.reference/unshackle-docs/pages/`.
-The complete Firecrawl response is `.reference/unshackle-docs/crawl.json`.
+The ignored local mirror of the official documentation lives at `reference/unshackle-docs/pages/`.
+The complete Firecrawl response is `reference/unshackle-docs/crawl.json`.
 
 Before implementing or reviewing provider code:
 

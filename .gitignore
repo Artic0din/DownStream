@@ -1,2 +1,5 @@
 # Local documentation reference
-.reference/unshackle-docs/
+reference/unshackle-docs/
+
+# macOS Finder metadata
+.DS_Store

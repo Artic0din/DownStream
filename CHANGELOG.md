@@ -11,3 +11,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Documented the twelve-provider Unshackle 6 service migration inventory and source policy.
 - Expanded the inventory to sixteen services and recorded preferred clean-source candidates.
 - Required provider changes to be checked against the ignored local mirror of the official Unshackle documentation.
+- Moved the ignored documentation mirror to a visible `reference/` directory.
