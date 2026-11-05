@@ -18,7 +18,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Fresh implementation after provenance audit |
 | `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview) and [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py) | Fresh implementation from licensed references |
 | `BINGE` | Binge Australia | No clean replacement supplied | Fresh implementation required |
-| `DSNP` | Disney+ | [`ncxcy/DSNP`](https://github.com/ncxcy/Unshackle-Services/tree/main/DSNP) | Provenance audit required |
+| `DSNP` | Disney+ | Fresh implementation informed by the MIT-licensed [Disney Plus API wrapper](https://github.com/pam-param-pam/Disney-Plus-api-wrapper) | Synthetic coverage complete; unauthenticated device registration verified live |
 | `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Licence audit required |
 | `NF` | Netflix | [`ncxcy/NF`](https://github.com/ncxcy/Unshackle-Services/tree/main/NF) | Provenance audit required |
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Implemented fresh from an Unlicense protocol reference |

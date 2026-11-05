@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added a fresh Disney+ service for account-authenticated catalogue, HLS track, chapter, and Widevine licence requests.
 - Added a fresh HBO Max service for cookie-authenticated catalogue, DASH track, chapter, and DRM requests.
 - Added a fresh Amazon Prime Video service for cookie-authenticated catalogue, DASH track, subtitle, chapter, and DRM requests.
 - Added an Apple TV+ service for movie and episode metadata, entitled HLS tracks, and PlayReady licences.

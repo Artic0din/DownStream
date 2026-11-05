@@ -1,0 +1,13 @@
+endpoints:
+  home: https://www.disneyplus.com
+  register: https://disney.api.edge.bamgrid.com/graph/v1/device/graphql
+  graphql: https://disney.api.edge.bamgrid.com/v1/public/graphql
+  page: https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{id}
+  season: https://disney.api.edge.bamgrid.com/explore/v1.10/season/{id}
+  player_experience: https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/{id}
+  playback: https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular
+  license: https://disney.playback.edge.bamgrid.com/widevine/v1/obtain-license
+bamsdk:
+  platform: javascript/windows/chrome
+  version: "32.6"
+  application_version: "1.1.2"
