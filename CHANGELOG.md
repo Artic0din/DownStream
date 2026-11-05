@@ -36,5 +36,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Updated TEN authentication for the current timestamp-header login and playback API.
 - Resolved Stan episode IDs to their parent series catalogue.
 - Made Netflix codec mapping compatible with current Unshackle runtimes.

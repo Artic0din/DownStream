@@ -1,12 +1,8 @@
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import json
 import re
-import time
-import uuid
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 from typing import Any
@@ -59,15 +55,6 @@ class TEN(Service):
         super().authenticate(cookies, credential)
         if not credential:
             raise ValueError("TEN requires credentials")
-
-        endpoints = self._request(
-            "GET",
-            self.config["endpoints"]["config"],
-            params={"SystemName": "tvos"},
-        )
-        if not isinstance(endpoints, dict):
-            raise ValueError("TEN configuration response was not an object")
-        self.endpoints = endpoints
 
         cache = self.cache.get(f"tokens_{credential.sha1}")
         if cache and not cache.expired:
@@ -159,15 +146,15 @@ class TEN(Service):
     def _refresh_tokens(self, cached: object) -> dict[str, Any]:
         if not isinstance(cached, dict):
             raise PermissionError("TEN cached authentication data is invalid")
-        alternative_token = cached.get("alternativeToken")
+        access_token = cached.get("accessToken")
         refresh_token = cached.get("refreshToken")
-        if not isinstance(alternative_token, str) or not isinstance(refresh_token, str):
+        if not isinstance(access_token, str) or not isinstance(refresh_token, str):
             raise PermissionError("TEN cached authentication data cannot be refreshed")
 
         tokens = self._request(
             "POST",
-            self.endpoints["authConfig"]["refreshToken"],
-            json={"alternativeToken": alternative_token, "refreshToken": refresh_token},
+            self.config["endpoints"]["refresh"],
+            json={"accessToken": access_token, "refreshToken": refresh_token},
         )
         self._access_token(tokens)
         return tokens
@@ -176,66 +163,13 @@ class TEN(Service):
         login = self._request(
             "POST",
             self.config["endpoints"]["auth"],
-            headers={
-                "Accept": "application/json, text/plain, */*",
-                "Content-Type": "application/json",
-                "Origin": "https://10.com.au",
-                "Referer": "https://10.com.au/",
-                "User-Agent": self.config["headers"]["User-Agent"],
-            },
+            headers={"X-Network-Ten-Auth": self._auth_header()},
             json={"email": credential.username, "password": credential.password},
         )
         if not isinstance(login, dict) or not isinstance(login.get("jwt"), dict):
             raise PermissionError("TEN login did not return authentication data")
-        activation_token = self._access_token(login["jwt"])
-
-        identifier = str(uuid.uuid4())
-        device = self._request(
-            "POST",
-            self.endpoints["authConfig"]["generateCode"],
-            json={
-                "deviceIdentifier": identifier,
-                "machine": "Hisense",
-                "system": "vidaa",
-                "systemVersion": "U6",
-                "platform": "vidaa",
-                "appVersion": "v1",
-                "ipAddress": "string",
-            },
-        )
-        if not isinstance(device, dict):
-            raise PermissionError("TEN device registration did not return authentication data")
-        code = device.get("code")
-        expiry = device.get("expiry")
-        if not isinstance(code, str) or not code or expiry is None:
-            raise PermissionError("TEN device registration did not return a code and expiry")
-
-        activated = self._request(
-            "POST",
-            self.endpoints["activateApiEndpoint"],
-            headers={
-                "Accept": "application/json, text/plain, */*",
-                "Authorization": f"Bearer {activation_token}",
-                "Content-Type": "application/json",
-                "Origin": "https://10.com.au",
-                "Referer": "https://10.com.au/activate",
-                "User-Agent": self.config["headers"]["User-Agent"],
-            },
-            json={"code": code},
-        )
-        if not activated:
-            raise PermissionError("TEN device activation failed")
-
-        response = self._request(
-            "POST",
-            self.endpoints["authConfig"]["validateCode"],
-            json={"code": code, "deviceIdentifier": identifier, "expiry": expiry},
-        )
-        if not isinstance(response, dict) or not isinstance(response.get("jwt"), dict):
-            raise PermissionError("TEN device activation did not return authentication data")
-        tokens = response["jwt"]
+        tokens = login["jwt"]
         self._access_token(tokens)
-        tokens["identifier"] = identifier
         return tokens
 
     @staticmethod
@@ -263,7 +197,7 @@ class TEN(Service):
         return page_data
 
     def _show(self, show_id: str) -> dict[str, Any]:
-        response = self._request("GET", f"{self.endpoints['showsApiEndpoint']}/{show_id}")
+        response = self._request("GET", f"{SHOW_CATALOGUE_URL}/{show_id}")
         if isinstance(response, list):
             response = response[0] if response else None
         if not isinstance(response, dict):
@@ -357,7 +291,7 @@ class TEN(Service):
         )
 
     def _episode(self, video_id: str) -> Episode:
-        response = self._request("GET", f"{self.endpoints['videosApiEndpoint']}/{video_id}")
+        response = self._request("GET", f"{self.config['endpoints']['videos']}/{video_id}")
         if not isinstance(response, dict):
             raise ValueError("TEN episode response was not an object")
         return self._episode_from_data(response)
@@ -383,15 +317,6 @@ class TEN(Service):
     def _is_ad_segment(segment: Any) -> bool:
         return AD_HOST in (getattr(segment, "uri", None) or "")
 
-    def _signature_header(self, url: str) -> str:
-        api_key = self.config.get("api_key")
-        if not isinstance(api_key, str):
-            raise ValueError("TEN requires services.TEN.api_key in private configuration")
-        timestamp = int(time.time())
-        message = f"{timestamp}:{url}".encode()
-        signature = hmac.new(api_key.encode(), message, hashlib.sha256).hexdigest()
-        return f"{timestamp}_{signature}"
-
     @staticmethod
     def _auth_header() -> str:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
@@ -408,19 +333,9 @@ class TEN(Service):
         method = method.upper()
         request_headers: dict[str, str] = {}
         if include_credentials and method == "GET":
-            request_headers.update(
-                {
-                    "X-N10-SIG": self._signature_header(url),
-                    "tp-acceptfeature": "v1/fw;v1/drm;v2/live",
-                    "tp-platform": "UAP",
-                }
-            )
             access_token = getattr(self, "access_token", None)
             if isinstance(access_token, str) and access_token:
                 request_headers["Authorization"] = f"Bearer {access_token}"
-                request_headers["X-Network-Ten-Auth"] = self._auth_header()
-        elif include_credentials and method == "POST":
-            request_headers["X-Network-Ten-Auth"] = self._auth_header()
         request_headers.update(kwargs.pop("headers", {}))
 
         response = self.session.request(method, url, headers=request_headers, **kwargs)

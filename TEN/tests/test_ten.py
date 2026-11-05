@@ -17,25 +17,10 @@ import TEN as ten_module
 from TEN import TEN
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_URL = "https://10.com.au/api/v1/config"
 AUTH_URL = "https://10.com.au/api/user/auth"
-REFRESH_URL = "https://api.example.invalid/refresh"
-CODE_URL = "https://api.example.invalid/code"
-ACTIVATE_URL = "https://api.example.invalid/activate"
-STATUS_URL = "https://api.example.invalid/status"
-SHOWS_URL = "https://api.example.invalid/shows"
-VIDEOS_URL = "https://api.example.invalid/videos"
-
-ENDPOINTS = {
-    "activateApiEndpoint": ACTIVATE_URL,
-    "authConfig": {
-        "generateCode": CODE_URL,
-        "refreshToken": REFRESH_URL,
-        "validateCode": STATUS_URL,
-    },
-    "showsApiEndpoint": SHOWS_URL,
-    "videosApiEndpoint": VIDEOS_URL,
-}
+REFRESH_URL = "https://10.com.au/api/token/refresh"
+SHOWS_URL = "https://10.com.au/api/shows"
+VIDEOS_URL = "https://10.com.au/api/v1/videos"
 
 
 class FakeResponse:
@@ -114,18 +99,12 @@ def make_service(
     service = TEN.__new__(TEN)
     service.title = title
     service.config = {
-        "api_key": "unit-test-signing-value",
-        "endpoints": {"auth": AUTH_URL, "config": CONFIG_URL},
+        "endpoints": {"auth": AUTH_URL, "refresh": REFRESH_URL, "videos": VIDEOS_URL},
         "headers": {"User-Agent": "unit-test-agent"},
     }
     service.session = session or FakeSession()
     service.cache = FakeCache(cache if cache is not None else FakeCacheEntry())
-    service.endpoints = ENDPOINTS
     return service
-
-
-def add_config_response(session: FakeSession) -> None:
-    session.add("GET", CONFIG_URL, FakeResponse(ENDPOINTS))
 
 
 def test_ten_is_discovered_with_the_v6_service_contract() -> None:
@@ -136,11 +115,13 @@ def test_ten_is_discovered_with_the_v6_service_contract() -> None:
     assert service.GEOFENCE == ("au",)
 
 
-def test_public_config_excludes_private_signing_value() -> None:
+def test_public_config_uses_current_site_endpoints_without_private_signing() -> None:
     public_config = (REPOSITORY_ROOT / "TEN/config.yaml").read_text()
     assert "api_key" not in public_config
-    assert CONFIG_URL in public_config
+    assert "/api/v1/config" not in public_config
     assert AUTH_URL in public_config
+    assert REFRESH_URL in public_config
+    assert VIDEOS_URL in public_config
 
 
 def test_constructor_applies_public_request_headers(
@@ -161,7 +142,6 @@ def test_constructor_applies_public_request_headers(
 
 def test_authenticate_uses_account_keyed_cached_tokens() -> None:
     session = FakeSession()
-    add_config_response(session)
     entry = FakeCacheEntry({"accessToken": "cached-access"})
     service = make_service(session=session, cache=entry)
     credential = Credential("person@example.invalid", "unit-test-password")
@@ -171,13 +151,11 @@ def test_authenticate_uses_account_keyed_cached_tokens() -> None:
     assert service.cache.keys == [f"tokens_{credential.sha1}"]
     assert service.access_token == "cached-access"
     assert "Authorization" not in session.headers
-    assert [call[:2] for call in session.calls] == [("GET", CONFIG_URL)]
+    assert session.calls == []
 
 
 def test_authenticate_refreshes_expired_tokens() -> None:
     session = FakeSession()
-    add_config_response(session)
-    add_config_response(session)
     session.add(
         "POST",
         REFRESH_URL,
@@ -189,7 +167,7 @@ def test_authenticate_refreshes_expired_tokens() -> None:
         FakeResponse({"accessToken": "refreshed-again", "expiresIn": 3600}),
     )
     entry = FakeCacheEntry(
-        {"alternativeToken": "test-alternative", "refreshToken": "test-refresh"},
+        {"accessToken": "test-access", "refreshToken": "test-refresh"},
         expired=True,
     )
     original_refresh = entry.data.copy()
@@ -197,10 +175,10 @@ def test_authenticate_refreshes_expired_tokens() -> None:
 
     service.authenticate(credential=Credential("person@example.invalid", "unit-test-password"))
 
-    refresh_call = session.calls[1]
+    refresh_call = session.calls[0]
     assert refresh_call[:2] == ("POST", REFRESH_URL)
     assert refresh_call[2]["json"] == {
-        "alternativeToken": "test-alternative",
+        "accessToken": "test-access",
         "refreshToken": "test-refresh",
     }
     assert entry.saved == (
@@ -217,50 +195,40 @@ def test_authenticate_refreshes_expired_tokens() -> None:
     entry.expired = True
     service.authenticate(credential=Credential("user@example.com", "password"))
 
-    second_refresh = session.calls[3]
+    second_refresh = session.calls[1]
     assert second_refresh[:2] == ("POST", REFRESH_URL)
     assert second_refresh[2]["json"] == {
-        "alternativeToken": original_refresh["alternativeToken"],
+        "accessToken": "refreshed-access",
         "refreshToken": original_refresh["refreshToken"],
     }
     assert service.access_token == "refreshed-again"
 
 
-def test_authenticate_logs_in_and_activates_a_device() -> None:
+def test_authenticate_uses_the_current_web_login_without_device_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = FakeSession()
-    add_config_response(session)
-    session.add("POST", AUTH_URL, FakeResponse({"jwt": {"accessToken": "login-access"}}))
-    session.add("POST", CODE_URL, FakeResponse({"code": "test-code", "expiry": 1234}))
-    session.add("POST", ACTIVATE_URL, FakeResponse(True))
-    final_tokens = {
-        "accessToken": "device-access",
-        "alternativeToken": "device-alternative",
-        "refreshToken": "device-refresh",
+    login_tokens = {
+        "accessToken": "login-access",
+        "refreshToken": "login-refresh",
         "expiresIn": 3600,
     }
-    session.add("POST", STATUS_URL, FakeResponse({"jwt": final_tokens.copy()}))
+    session.add("POST", AUTH_URL, FakeResponse({"jwt": login_tokens.copy()}))
     entry = FakeCacheEntry()
     service = make_service(session=session, cache=entry)
+    monkeypatch.setattr(service, "_auth_header", lambda: "current-timestamp")
 
     service.authenticate(credential=Credential("person@example.invalid", "unit-test-password"))
 
-    assert [call[:2] for call in session.calls] == [
-        ("GET", CONFIG_URL),
-        ("POST", AUTH_URL),
-        ("POST", CODE_URL),
-        ("POST", ACTIVATE_URL),
-        ("POST", STATUS_URL),
-    ]
-    login = session.calls[1][2]
-    assert login["headers"]["Origin"] == "https://10.com.au"
-    assert login["headers"]["Referer"] == "https://10.com.au/"
-    assert login["headers"]["User-Agent"] == "unit-test-agent"
-    activation = session.calls[3][2]
-    assert activation["headers"]["Authorization"] == "Bearer login-access"
-    assert activation["headers"]["Referer"] == "https://10.com.au/activate"
-    assert entry.saved is not None
-    assert entry.saved[0]["identifier"]
-    assert service.access_token == "device-access"
+    assert [call[:2] for call in session.calls] == [("POST", AUTH_URL)]
+    login = session.calls[0][2]
+    assert login["headers"] == {"X-Network-Ten-Auth": "current-timestamp"}
+    assert login["json"] == {
+        "email": "person@example.invalid",
+        "password": "unit-test-password",
+    }
+    assert entry.saved == (login_tokens, 3600)
+    assert service.access_token == "login-access"
     assert "Authorization" not in session.headers
 
 
@@ -279,18 +247,7 @@ def test_request_error_reports_status_without_response_body() -> None:
     assert "private-response-body" not in str(error.value)
 
 
-def test_request_accepts_the_configured_empty_client_signing_value() -> None:
-    url = "https://api.example.invalid/config"
-    session = FakeSession()
-    session.add("GET", url, FakeResponse({"ok": True}))
-    service = make_service(session=session)
-    service.config["api_key"] = ""
-
-    assert service._request("GET", url) == {"ok": True}
-    assert session.calls[0][2]["headers"]["X-N10-SIG"]
-
-
-def test_authenticated_get_adds_network_auth_without_mutating_the_session() -> None:
+def test_authenticated_get_adds_only_bearer_auth_without_mutating_the_session() -> None:
     url = "https://api.example.invalid/catalogue"
     session = FakeSession()
     session.add("GET", url, FakeResponse({"ok": True}))
@@ -300,9 +257,7 @@ def test_authenticated_get_adds_network_auth_without_mutating_the_session() -> N
     service._request("GET", url)
 
     headers = session.calls[0][2]["headers"]
-    assert headers["X-N10-SIG"]
-    assert headers["X-Network-Ten-Auth"]
-    assert headers["Authorization"] == "Bearer unit-test-access"
+    assert headers == {"Authorization": "Bearer unit-test-access"}
     assert session.headers == {}
 
 
@@ -318,7 +273,6 @@ def test_external_request_excludes_ten_credentials() -> None:
     headers = session.calls[0][2]["headers"]
     assert "Authorization" not in headers
     assert "X-Network-Ten-Auth" not in headers
-    assert "X-N10-SIG" not in headers
     assert session.headers == {}
 
 
