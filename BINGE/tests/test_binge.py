@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import json
+from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import ANY
+
+import pytest
+from requests import HTTPError
+
+import BINGE as binge_module
+from BINGE import BINGE
+from BINGE.lease import PlaybackLease
+from unshackle.core.service import Service
+from unshackle.core.services import load_service
+from unshackle.core.titles import Movie
+from unshackle.core.tracks import Chapters
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+RAIL_URL = "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"
+EVENT_URL = "https://event.discovery.indazn.com/jp/v7/Event"
+PLAYBACK_URL = "https://api.playback.indazn.com/v5/Playback"
+REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
+CONCURRENCY_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"
+
+CONFIG: dict[str, object] = {
+    "client": {
+        "app_version": "0.149.13",
+        "player_id": "@dazn/peng-html5-core/web/web-rxplayer",
+    },
+    "endpoints": {
+        "rail": RAIL_URL,
+        "event": EVENT_URL,
+        "playback": PLAYBACK_URL,
+        "refresh": REFRESH_URL,
+        "concurrency": CONCURRENCY_URL,
+    },
+}
+
+
+class FakeResponse:
+    def __init__(self, payload: object = None, *, status_code: int = 200, content: bytes = b"") -> None:
+        self.payload = payload
+        self.status_code = status_code
+        self.content = content
+
+    def json(self) -> object:
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise HTTPError(f"HTTP {self.status_code}")
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict[str, object]]] = []
+        self.responses: dict[tuple[str, str], deque[FakeResponse]] = {}
+        self.closed = False
+
+    def add(self, method: str, url: str, *responses: FakeResponse) -> None:
+        self.responses[(method, url)] = deque(responses)
+
+    def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
+        method = method.upper()
+        self.calls.append((method, url, kwargs))
+        return self.responses[(method, url)].popleft()
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: str, **kwargs: object) -> FakeResponse:
+        return self.request("PUT", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: object) -> FakeResponse:
+        return self.request("DELETE", url, **kwargs)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def make_service(title: str, session: FakeSession) -> BINGE:
+    service = BINGE.__new__(BINGE)
+    service.title = title
+    service.config = CONFIG
+    service.session = session
+    service.access_token = "session-token"
+    service.device_id = "device-id"
+    service._playback_lease = None
+    service._playback_finalizer = None
+    return service
+
+
+def episode(asset_id: str, number: int) -> dict[str, object]:
+    return {
+        "AssetId": asset_id,
+        "Title": f"Episode {number}",
+        "Type": "Episode",
+        "Description": f"Episode {number} description",
+        "Season": {"SeasonNumber": 7},
+        "Episode": {"EpisodeNumber": number},
+        "Event": {"ShowTitle": "See No Evil", "ReleaseYear": "2022"},
+    }
+
+
+def test_unshackle_discovers_binge_service() -> None:
+    service_class = load_service(REPOSITORY_ROOT / "BINGE/__init__.py")
+
+    assert issubclass(service_class, Service)
+    assert service_class.__name__ == "BINGE"
+    assert BINGE.cli.name == "BINGE"
+    assert BINGE.AUTH_METHODS == ()
+    assert BINGE.GEOFENCE == ("AU",)
+
+
+def test_public_config_contains_no_private_session_material() -> None:
+    public_config = (REPOSITORY_ROOT / "BINGE/config.yaml").read_text()
+
+    assert "session_file" not in public_config
+    assert "device_id" not in public_config
+    assert "token" not in public_config
+
+
+def test_authenticate_refreshes_the_private_session_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse({"AuthToken": {"Token": "new-token"}}),
+    )
+    service = make_service("show-id", session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    service.authenticate()
+
+    assert service.access_token == "new-token"
+    assert json.loads(session_file.read_text()) == {
+        "token": "new-token",
+        "device_id": "device-id",
+        "profile": "adult",
+    }
+    assert session_file.stat().st_mode & 0o777 == 0o600
+    assert session.calls == [
+        (
+            "POST",
+            REFRESH_URL,
+            {
+                "json": {"DeviceId": "device-id"},
+                "headers": {
+                    "Authorization": "Bearer old-token",
+                    "X-BRAND": "binge",
+                    "x-correlation-id": ANY,
+                    "x-dazn-device": "device-id",
+                },
+                "timeout": 30,
+            },
+        )
+    ]
+
+
+def test_get_titles_maps_all_show_seasons_and_episodes() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        RAIL_URL,
+        FakeResponse({"Tiles": [{"AssetId": "show-id", "Title": "See No Evil", "Type": "Show"}]}),
+        FakeResponse(
+            {
+                "Tiles": [
+                    {"AssetId": "season-7", "SeasonNumber": 7},
+                    {"AssetId": "season-8", "SeasonNumber": 8},
+                ]
+            }
+        ),
+        FakeResponse({"Tiles": [episode("episode-1", 1)]}),
+        FakeResponse({"Tiles": [episode("episode-2", 2)]}),
+    )
+    service = make_service("show-id", session)
+
+    titles = service.get_titles()
+
+    assert len(titles) == 2
+    assert titles[0].id == "episode-1"
+    assert titles[0].title == "See No Evil"
+    assert titles[0].season == 7
+    assert titles[0].number == 1
+    assert titles[0].year == 2022
+    assert titles[0].language is None
+    assert titles[1].id == "episode-2"
+    assert [call[2]["params"]["id"] for call in session.calls] == ["Hero", "Seasons", "Episodes", "Episodes"]
+
+
+def test_get_titles_rejects_non_binge_urls_without_requesting() -> None:
+    session = FakeSession()
+    service = make_service("https://example.com/en-AU/show-detail/example/ArticleId:show-id/show-id", session)
+
+    with pytest.raises(ValueError, match="Binge title URL"):
+        service.get_titles()
+
+    assert session.calls == []
+
+
+def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        PLAYBACK_URL,
+        FakeResponse(
+            {
+                "PlaybackDetails": [
+                    {
+                        "ManifestUrl": "https://media.example.test/manifest.mpd?aws.manifestfilter=video_height:1-2&existing=yes",
+                        "CdnToken": {"Name": "cdn-token", "Value": "signed-value"},
+                        "LaUrl": "https://license.drm.indazn.com/widevine",
+                    }
+                ],
+                "PlaybackLock": {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
+            }
+        ),
+    )
+    service = make_service("movie-id", session)
+    title = Movie("movie-id", BINGE, "Example", language=None, data={})
+    parsed_track = SimpleNamespace(is_original_lang=True)
+    tracks = [parsed_track]
+    dash = SimpleNamespace(url="", to_tracks=lambda **_kwargs: tracks)
+    manifest_urls: list[str] = []
+
+    def from_url(url: str, **_kwargs: object) -> SimpleNamespace:
+        manifest_urls.append(url)
+        dash.url = url
+        return dash
+
+    leases: list[FakePlaybackLease] = []
+
+    class FakePlaybackLease:
+        def __init__(self, endpoint: str, token: str, lock: object, source: object) -> None:
+            self.args = (endpoint, token, lock, source)
+            self.closed = False
+            leases.append(self)
+
+        def request_close(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(binge_module.DASH, "from_url", from_url)
+    monkeypatch.setattr(binge_module, "PlaybackLease", FakePlaybackLease)
+
+    returned = service.get_tracks(title)
+
+    assert returned is tracks
+    assert manifest_urls == [
+        "https://media.example.test/manifest.mpd?aws.manifestfilter=video_height%3A1-2&existing=yes&cdn-token=signed-value"
+    ]
+    assert dash.url == "https://media.example.test/manifest.mpd?existing=yes&cdn-token=signed-value"
+    assert parsed_track.is_original_lang is False
+    assert title.data["playback"]["LaUrl"] == "https://license.drm.indazn.com/widevine"
+    assert leases[0].args == (
+        CONCURRENCY_URL,
+        "session-token",
+        {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
+        session,
+    )
+    service.close()
+    assert leases[0].closed is True
+
+
+def test_widevine_license_is_limited_to_indazn_https() -> None:
+    session = FakeSession()
+    license_url = "https://license.drm.indazn.com/widevine"
+    session.add("POST", license_url, FakeResponse(content=b"license"))
+    service = make_service("movie-id", session)
+    title = Movie("movie-id", BINGE, "Example", data={"playback": {"LaUrl": license_url}})
+
+    result = service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
+
+    assert result == b"license"
+    assert session.calls == [
+        (
+            "POST",
+            license_url,
+            {
+                "data": b"challenge",
+                "headers": {
+                    "Authorization": "Bearer session-token",
+                    "X-BRAND": "binge",
+                    "x-dazn-device": "device-id",
+                },
+                "timeout": 30,
+            },
+        )
+    ]
+
+    title.data["playback"]["LaUrl"] = "https://license.drm.indazn.com.example.test/widevine"
+    with pytest.raises(ValueError, match="licence endpoint"):
+        service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
+
+
+def test_playback_lease_refreshes_then_releases_the_lock() -> None:
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    waits = deque([False, True])
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(wait=lambda _interval: waits.popleft())
+    lease.session = transport
+
+    lease._run()
+
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [
+        ("PUT", refresh_url),
+        ("DELETE", release_url),
+    ]
+
+
+def test_get_chapters_returns_an_empty_collection() -> None:
+    service = make_service("movie-id", FakeSession())
+
+    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)

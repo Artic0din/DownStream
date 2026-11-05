@@ -17,7 +17,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `AMZN` | Amazon Prime Video | Fresh implementation against Unshackle 6 and the provider protocol | Synthetic coverage complete; live catalogue and entitlement rejection verified |
 | `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Fresh implementation after provenance audit |
 | `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview) and [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py) | Fresh implementation from licensed references |
-| `BINGE` | Binge Australia | No clean replacement supplied | Fresh implementation required |
+| `BINGE` | Binge Australia | Fresh implementation against Unshackle 6 and the live provider protocol | Synthetic coverage and live catalogue/tracks verified; licence/download awaits an authorised provider device |
 | `DSNP` | Disney+ | Fresh implementation informed by the MIT-licensed [Disney Plus API wrapper](https://github.com/pam-param-pam/Disney-Plus-api-wrapper) | Synthetic coverage complete; unauthenticated device registration verified live |
 | `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Licence audit required |
 | `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Synthetic coverage complete; live provider evidence pending |

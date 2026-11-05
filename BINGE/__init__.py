@@ -1,0 +1,370 @@
+"""Binge Australia service for movie and episode URLs or asset IDs."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import tempfile
+import uuid
+import weakref
+from http.cookiejar import CookieJar
+from pathlib import Path
+from typing import cast
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import click
+import requests
+
+from unshackle.core.constants import AnyTrack
+from unshackle.core.credential import Credential
+from unshackle.core.manifests import DASH
+from unshackle.core.service import Service
+from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
+from unshackle.core.tracks import Chapters, Tracks
+
+from .lease import PlaybackLease
+
+
+JsonObject = dict[str, object]
+
+
+def require_object(value: object, name: str) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError(f"Binge returned invalid {name}")
+    return cast(JsonObject, value)
+
+
+def require_list(value: object, name: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"Binge returned invalid {name}")
+    return value
+
+
+def require_string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Binge returned invalid {name}")
+    return value
+
+
+class BINGE(Service):
+    """Fetch Binge Australia metadata, DASH tracks, and Widevine licences."""
+
+    ALIASES = ("BINGE",)
+    AUTH_METHODS = ()
+    GEOFENCE = ("AU",)
+    TITLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+    URL_ID_RE = re.compile(r"(?:^|/)ArticleId:(?P<id>[A-Za-z0-9_-]+)(?:/|$)")
+
+    @staticmethod
+    @click.command(name="BINGE", short_help="https://binge.com.au", help=__doc__)
+    @click.argument("title", type=str)
+    @click.pass_context
+    def cli(ctx: click.Context, title: str) -> BINGE:
+        return BINGE(ctx, title)
+
+    def __init__(self, ctx: click.Context, title: str) -> None:
+        self.title = title
+        self.access_token = ""
+        self.device_id = ""
+        self._playback_lease: PlaybackLease | None = None
+        self._playback_finalizer: weakref.finalize | None = None
+        super().__init__(ctx)
+
+    def _endpoint(self, name: str) -> str:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        endpoint = require_string(endpoints.get(name), f"{name} endpoint")
+        parsed = urlsplit(endpoint)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+            raise ValueError(f"Binge {name} endpoint must use HTTPS")
+        return endpoint
+
+    @staticmethod
+    def _authorized_headers(access_token: str, device_id: str, *, include_device: bool = True) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "X-BRAND": "binge",
+            "x-correlation-id": str(uuid.uuid4()),
+        }
+        if include_device:
+            headers["x-dazn-device"] = device_id
+        return headers
+
+    def _request_json(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: JsonObject | None = None,
+        authorized: bool = False,
+    ) -> JsonObject:
+        headers = (
+            self._authorized_headers(self.access_token, self.device_id)
+            if authorized
+            else {"X-BRAND": "binge"}
+        )
+        request_args: dict[str, object] = {"headers": headers, "timeout": 30}
+        if params is not None:
+            request_args["params"] = params
+        if payload is not None:
+            request_args["json"] = payload
+        try:
+            response = self.session.request(method, endpoint, **request_args)
+            data = response.json()
+        except (requests.RequestException, ValueError):
+            raise ValueError("Binge request failed or returned invalid JSON") from None
+        if response.status_code in (401, 403):
+            raise ValueError("Binge session expired or access was denied")
+        if response.status_code >= 400:
+            raise ValueError(f"Binge request failed with HTTP {response.status_code}")
+        return require_object(data, "response")
+
+    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        super().authenticate(cookies, credential)
+        configured_path = self.config.get("session_file")
+        if not isinstance(configured_path, str) or not configured_path:
+            raise ValueError("Binge requires a private session_file in the user configuration")
+        session_path = Path(configured_path).expanduser()
+        try:
+            file_stat = session_path.stat()
+            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
+                raise ValueError("unsafe permissions")
+            state = require_object(json.loads(session_path.read_text(encoding="utf-8")), "session file")
+            self.access_token = require_string(state.get("token"), "session token")
+            self.device_id = require_string(state.get("device_id"), "session device")
+        except (OSError, TypeError, ValueError):
+            raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
+
+        refreshed = self._request_json(
+            "POST",
+            self._endpoint("refresh"),
+            payload={"DeviceId": self.device_id},
+            authorized=True,
+        )
+        auth = require_object(refreshed.get("AuthToken"), "renewed session")
+        self.access_token = require_string(auth.get("Token"), "renewed session token")
+        state["token"] = self.access_token
+
+        file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
+        try:
+            os.fchmod(file_descriptor, 0o600)
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
+                json.dump(state, temporary_file)
+            os.replace(temporary_path, session_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
+    @staticmethod
+    def _tiles(response: JsonObject) -> list[JsonObject]:
+        return [require_object(tile, "catalogue tile") for tile in require_list(response.get("Tiles"), "catalogue tiles")]
+
+    def _rail(self, rail: str, content: str) -> JsonObject:
+        return self._request_json(
+            "GET",
+            self._endpoint("rail"),
+            params={
+                "platform": "web",
+                "id": rail,
+                "country": "au",
+                "brand": "binge",
+                "languageCode": "en",
+                "params": content,
+            },
+        )
+
+    def _parse_title(self) -> tuple[str, bool]:
+        if self.TITLE_ID_RE.fullmatch(self.title):
+            return self.title, False
+        parsed = urlsplit(self.title)
+        match = self.URL_ID_RE.search(parsed.path)
+        if parsed.scheme != "https" or parsed.hostname not in ("binge.com.au", "www.binge.com.au") or not match:
+            raise ValueError("Expected a Binge title URL or asset ID")
+        return match.group("id"), "/watch" in parsed.path
+
+    def _title_from(self, item: JsonObject) -> Episode | Movie:
+        asset_id = require_string(item.get("AssetId"), "asset ID")
+        item_type = item.get("Type")
+        if item_type == "Episode":
+            event = require_object(item.get("Event"), "show metadata")
+            season = require_object(item.get("Season"), "season metadata")
+            episode = require_object(item.get("Episode"), "episode metadata")
+            season_number = season.get("SeasonNumber")
+            episode_number = episode.get("EpisodeNumber")
+            if not isinstance(season_number, int) or not isinstance(episode_number, int):
+                raise ValueError("Binge returned invalid episode numbering")
+            return Episode(
+                id_=asset_id,
+                service=self.__class__,
+                title=require_string(event.get("ShowTitle"), "show title"),
+                season=season_number,
+                number=episode_number,
+                name=require_string(item.get("Title"), "episode title"),
+                year=event.get("ReleaseYear"),
+                language=None,
+                data=item,
+                description=item.get("Description") if isinstance(item.get("Description"), str) else None,
+            )
+        if item_type == "Movie":
+            return Movie(
+                id_=asset_id,
+                service=self.__class__,
+                name=require_string(item.get("Title"), "movie title"),
+                year=item.get("ReleaseYear"),
+                language=None,
+                data=item,
+                description=item.get("Synopsis") if isinstance(item.get("Synopsis"), str) else None,
+            )
+        raise ValueError("Binge asset is not a movie or episode")
+
+    def get_titles(self) -> Titles_T:
+        asset_id, direct_episode = self._parse_title()
+        if direct_episode:
+            item = self._request_json(
+                "GET",
+                self._endpoint("event"),
+                params={
+                    "id": f"ArticleId:{asset_id}",
+                    "country": "au",
+                    "languageCode": "en",
+                    "brand": "binge",
+                },
+            )
+        else:
+            hero = self._tiles(
+                self._rail("Hero", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}")
+            )
+            if not hero:
+                raise ValueError("Binge returned no title")
+            item = hero[0]
+
+        if item.get("Type") in ("Movie", "Episode"):
+            title = self._title_from(item)
+            return Movies([title]) if isinstance(title, Movie) else Series([title])
+        if item.get("Type") != "Show":
+            raise ValueError("Binge asset is not a supported show or movie")
+
+        seasons = self._tiles(
+            self._rail("Seasons", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}")
+        )
+        episodes: list[Episode] = []
+        for season in seasons:
+            season_id = require_string(season.get("AssetId"), "season asset ID")
+            if not isinstance(season.get("SeasonNumber"), int):
+                raise ValueError("Binge returned invalid season numbering")
+            season_episodes = self._tiles(
+                self._rail(
+                    "Episodes",
+                    f"PageType:ShowDetail;ContentType:Season;ContentId:{season_id}:Season:{season_id}",
+                )
+            )
+            for episode in season_episodes:
+                if episode.get("Type") == "Episode":
+                    episodes.append(cast(Episode, self._title_from(episode)))
+        if not episodes:
+            raise ValueError("Binge returned no available episodes")
+        return Series(episodes)
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        self.close()
+        client = require_object(self.config.get("client"), "client configuration")
+        response = self._request_json(
+            "GET",
+            self._endpoint("playback"),
+            params={
+                "AppVersion": require_string(client.get("app_version"), "app version"),
+                "DrmType": "WIDEVINE",
+                "Format": "MPEG-DASH",
+                "PlayerId": require_string(client.get("player_id"), "player ID"),
+                "Platform": "web",
+                "Model": "unknown",
+                "Secure": "true",
+                "Manufacturer": "unknown",
+                "PlayReadyInitiator": "false",
+                "Capabilities": "mta",
+                "AssetId": str(title.id),
+                "MtaLanguageCode": "",
+                "LanguageCode": "en",
+                "SessionId": str(uuid.uuid4()),
+            },
+            authorized=True,
+        )
+        details = require_list(response.get("PlaybackDetails"), "playback details")
+        if not details:
+            raise ValueError("Binge returned no playable manifest")
+        playback = require_object(details[0], "playback details")
+        manifest_url = require_string(playback.get("ManifestUrl"), "manifest URL")
+        parsed_manifest = urlsplit(manifest_url)
+        if parsed_manifest.scheme != "https" or not parsed_manifest.hostname or parsed_manifest.username:
+            raise ValueError("Binge manifest URL must use HTTPS")
+        cdn_token = playback.get("CdnToken")
+        if cdn_token is not None:
+            cdn = require_object(cdn_token, "CDN token")
+            query = parse_qsl(parsed_manifest.query, keep_blank_values=True)
+            query.append((require_string(cdn.get("Name"), "CDN token name"), require_string(cdn.get("Value"), "CDN token value")))
+            manifest_url = urlunsplit(parsed_manifest._replace(query=urlencode(query)))
+
+        title_data = require_object(title.data, "title data")
+        title_data["playback"] = playback
+        lock = response.get("PlaybackLock")
+        if lock is not None:
+            lease = PlaybackLease(self._endpoint("concurrency"), self.access_token, require_object(lock, "playback lock"), self.session)
+            self._playback_lease = lease
+            self._playback_finalizer = weakref.finalize(self, lease.request_close)
+
+        try:
+            manifest = DASH.from_url(manifest_url, session=self.session, timeout=30)
+            parsed_url = urlsplit(manifest.url)
+            query = [(name, value) for name, value in parse_qsl(parsed_url.query, keep_blank_values=True) if name != "aws.manifestfilter"]
+            manifest.url = urlunsplit(parsed_url._replace(query=urlencode(query)))
+            tracks = manifest.to_tracks(language=title.language or "en")
+            if title.language is None:
+                for track in tracks:
+                    track.is_original_lang = False
+            return tracks
+        except Exception:
+            self.close()
+            raise
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        return Chapters()
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        title_data = require_object(title.data, "title data")
+        playback = require_object(title_data.get("playback"), "playback details")
+        licence_url = require_string(playback.get("LaUrl"), "licence endpoint")
+        parsed = urlsplit(licence_url)
+        hostname = parsed.hostname
+        if (
+            parsed.scheme != "https"
+            or not hostname
+            or parsed.username
+            or (hostname != "indazn.com" and not hostname.endswith(".indazn.com"))
+        ):
+            raise ValueError("Binge returned an unsupported licence endpoint")
+        try:
+            response = self.session.post(
+                licence_url,
+                data=challenge,
+                headers={
+                    "Authorization": f"Bearer {self.access_token}",
+                    "X-BRAND": "binge",
+                    "x-dazn-device": self.device_id,
+                },
+                timeout=30,
+            )
+        except requests.RequestException:
+            raise ValueError("Binge licence request failed") from None
+        if response.status_code != 200:
+            raise ValueError("Binge licence request was denied")
+        return response.content
+
+    def close(self) -> None:
+        if self._playback_finalizer is not None and self._playback_finalizer.alive:
+            self._playback_finalizer.detach()
+        self._playback_finalizer = None
+        if self._playback_lease is not None:
+            self._playback_lease.close()
+        self._playback_lease = None

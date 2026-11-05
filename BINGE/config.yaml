@@ -1,0 +1,10 @@
+client:
+  app_version: "0.149.13"
+  player_id: "@dazn/peng-html5-core/web/web-rxplayer"
+
+endpoints:
+  rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"
+  event: "https://event.discovery.indazn.com/jp/v7/Event"
+  playback: "https://api.playback.indazn.com/v5/Playback"
+  refresh: "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
+  concurrency: "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"

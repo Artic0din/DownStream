@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Added a fresh HBO Max service for cookie-authenticated catalogue, DASH track, chapter, and DRM requests.
 - Added a fresh Amazon Prime Video service for cookie-authenticated catalogue, DASH track, subtitle, chapter, and DRM requests.
 - Added an Apple TV+ service for movie and episode metadata, entitled HLS tracks, and PlayReady licences.
+- Added a fresh Binge Australia service for authenticated catalogue, DASH, and Widevine downloads.
 - Added an ABC iview service for movie and episode metadata, signed HLS tracks, and captions.
 - Added an SBS On Demand service for authenticated episode metadata, direct HLS tracks, and captions.
 - Added a 7plus service for episode metadata, HLS tracks, and subtitles.
