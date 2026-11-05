@@ -43,3 +43,10 @@ The service folder and class names must match exactly.
 
 There is no repository-wide test command yet.
 The first provider implementation should add only the test tooling it requires; later providers should reuse that established harness.
+
+Install the pinned Unshackle 6 test environment and run the focused suite:
+
+```shell
+uv sync --python 3.13 --group test
+uv run --group test pytest
+```

@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from langcodes import Language
+
+from NINE import NINE
+from unshackle.core.service import Service
+from unshackle.core.services import load_service
+from unshackle.core.tracks import Chapters, Subtitle, Tracks
+
+
+CONFIG = {
+    "brightcove": {
+        "account_id": "4460760524001",
+        "player_id": "default",
+    },
+    "endpoints": {
+        "page": "https://www.9now.com.au/{path}",
+        "player_config": "https://players.brightcove.net/{account_id}/{player_id}_default/config.json",
+        "playback": "https://edge.api.brightcove.com/playback/v1/accounts/{account_id}/videos/{video_id}",
+    },
+}
+
+
+class FakeResponse:
+    def __init__(self, *, text: str = "", payload: dict[str, Any] | None = None, content: bytes = b"") -> None:
+        self.text = text
+        self.payload = payload
+        self.content = content
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        if self.payload is None:
+            raise AssertionError("No JSON payload configured")
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self, responses: dict[str, FakeResponse]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("GET", url, kwargs))
+        return self.responses[url]
+
+    def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("POST", url, kwargs))
+        return self.responses[url]
+
+
+def flight_page(payload: dict[str, Any]) -> str:
+    flight_data = ["$", "$L17", None, {"payload": payload}]
+    chunk = f"17:{json.dumps(flight_data)}\n"
+    return f"<script>self.__next_f.push({json.dumps([1, chunk])})</script>"
+
+
+def service_with(title: str, session: FakeSession) -> NINE:
+    service = object.__new__(NINE)
+    service.title = title
+    service.config = CONFIG
+    service.session = session
+    service._license_urls = {}
+    return service
+
+
+def title_payload() -> dict[str, Any]:
+    episodes = [
+        {
+            "id": 167923,
+            "name": "Episode 1",
+            "displayName": "Episode 1",
+            "description": "The first episode.",
+            "episodeNumber": 1,
+            "availability": "2026-10-31T11:00:00.000Z",
+            "airDate": "2026-10-31T11:00:00.000Z",
+            "hasCaptions": True,
+            "video": {"brightcoveId": "6405468467112", "drm": True},
+        },
+        {
+            "id": 167924,
+            "name": "Episode 2",
+            "displayName": "A New Start",
+            "description": "The second episode.",
+            "episodeNumber": 2,
+            "availability": "2026-11-01T11:00:00.000Z",
+            "airDate": None,
+            "hasCaptions": False,
+            "video": {"brightcoveId": "6405468467113", "drm": False},
+        },
+    ]
+    return {
+        "tvSeries": {"name": "Chances"},
+        "season": {"seasonNumber": 1},
+        "episode": episodes[0],
+        "episodes": {"items": episodes},
+    }
+
+
+def test_unshackle_discovers_nine_service() -> None:
+    service_class = load_service(Path("NINE/__init__.py"))
+
+    assert issubclass(service_class, Service)
+    assert service_class.__name__ == "NINE"
+    assert NINE.cli.name == "NINE"
+    assert NINE.GEOFENCE == ("AU",)
+
+
+def test_get_titles_maps_the_current_season() -> None:
+    page_url = "https://www.9now.com.au/chances/season-1/episode-1"
+    session = FakeSession({page_url: FakeResponse(text=flight_page(title_payload()))})
+    service = service_with(page_url, session)
+
+    titles = service.get_titles()
+
+    assert len(titles) == 2
+    assert titles[0].id == "167923"
+    assert titles[0].title == "Chances"
+    assert titles[0].season == 1
+    assert titles[0].number == 1
+    assert titles[0].air_date.isoformat() == "2026-10-31"
+    assert titles[0].data == {"brightcove_id": "6405468467112"}
+    assert titles[1].name == "A New Start"
+    assert titles[1].year is None
+    assert session.calls == [("GET", page_url, {})]
+
+
+def test_get_titles_rejects_non_9now_urls_before_requesting() -> None:
+    session = FakeSession({})
+    service = service_with("https://example.com/chances/season-1/episode-1", session)
+
+    with pytest.raises(ValueError, match="9Now episode URL"):
+        service.get_titles()
+
+    assert session.calls == []
+
+
+def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
+    player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
+    playback_url = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
+    manifest_url = "https://media.example.test/manifest.mpd"
+    caption_url = "http://media.example.test/captions.vtt"
+    session = FakeSession(
+        {
+            player_url: FakeResponse(payload={"video_cloud": {"policy_key": "policy"}}),
+            playback_url: FakeResponse(
+                payload={
+                    "sources": [
+                        {
+                            "type": "application/dash+xml",
+                            "src": "http://media.example.test/manifest.mpd",
+                            "key_systems": {
+                                "com.widevine.alpha": {"license_url": "https://license.example.test/widevine"},
+                                "com.microsoft.playready": {"license_url": "https://license.example.test/playready"},
+                            },
+                        },
+                        {
+                            "type": "application/dash+xml",
+                            "src": manifest_url,
+                            "key_systems": {
+                                "com.widevine.alpha": {"license_url": "https://license.example.test/widevine"},
+                                "com.microsoft.playready": {"license_url": "https://license.example.test/playready"},
+                            },
+                        },
+                    ],
+                    "text_tracks": [
+                        {
+                            "id": "caption-en",
+                            "kind": "captions",
+                            "srclang": "en",
+                            "mime_type": "text/webvtt",
+                            "src": caption_url,
+                        },
+                        {"id": "thumbs", "kind": "metadata", "src": "https://media.example.test/thumbs.vtt"},
+                    ],
+                }
+            ),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    title = SimpleNamespace(data={"brightcove_id": "6405468467112"}, language=Language.get("en-AU"))
+    manifest_tracks = Tracks(
+        Subtitle(
+            url="https://media.example.test/captions.vtt",
+            language="en",
+            codec=Subtitle.Codec.WebVTT,
+        )
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **_: manifest_tracks)
+
+    with patch("NINE.DASH.from_url", return_value=manifest) as from_url:
+        tracks = service.get_tracks(title)
+
+    from_url.assert_called_once_with(url=manifest_url, session=session)
+    assert len(tracks.subtitles) == 1
+    assert tracks.subtitles[0].url == "https://media.example.test/captions.vtt"
+    assert tracks.subtitles[0].codec.name == "WebVTT"
+    assert tracks.subtitles[0].cc is True
+    assert service._license_urls == {
+        "com.widevine.alpha": "https://license.example.test/widevine",
+        "com.microsoft.playready": "https://license.example.test/playready",
+    }
+    assert session.calls[1] == ("GET", playback_url, {"headers": {"Accept": "application/json;pk=policy"}})
+
+
+def test_get_tracks_rejects_non_https_provider_urls() -> None:
+    player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
+    playback_url = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
+    session = FakeSession(
+        {
+            player_url: FakeResponse(payload={"video_cloud": {"policy_key": "policy"}}),
+            playback_url: FakeResponse(
+                payload={
+                    "sources": [{"type": "application/dash+xml", "src": "http://127.0.0.1/manifest.mpd"}],
+                    "text_tracks": [],
+                }
+            ),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    title = SimpleNamespace(data={"brightcove_id": "6405468467112"}, language=Language.get("en-AU"))
+
+    with pytest.raises(ValueError, match="manifest URL must use HTTPS"):
+        service.get_tracks(title)
+
+
+def test_drm_hooks_send_the_challenge_to_the_matching_endpoint() -> None:
+    widevine_url = "https://license.example.test/widevine"
+    playready_url = "https://license.example.test/playready"
+    session = FakeSession(
+        {
+            widevine_url: FakeResponse(content=b"widevine-response"),
+            playready_url: FakeResponse(content=b"playready-response"),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    service._license_urls = {
+        "com.widevine.alpha": widevine_url,
+        "com.microsoft.playready": playready_url,
+    }
+
+    widevine = service.get_widevine_license(challenge=b"widevine-challenge", title=None, track=None)
+    playready = service.get_playready_license(challenge=b"playready-challenge", title=None, track=None)
+
+    assert widevine == b"widevine-response"
+    assert playready == b"playready-response"
+    assert session.calls == [
+        (
+            "POST",
+            widevine_url,
+            {"data": b"widevine-challenge", "headers": {"Content-Type": "application/octet-stream"}},
+        ),
+        (
+            "POST",
+            playready_url,
+            {"data": b"playready-challenge", "headers": {"Content-Type": "text/xml; charset=utf-8"}},
+        ),
+    ]
+
+
+def test_get_chapters_returns_an_empty_collection() -> None:
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", FakeSession({}))
+
+    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)

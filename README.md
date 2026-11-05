@@ -21,7 +21,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `DSNP` | Disney+ | [`ncxcy/DSNP`](https://github.com/ncxcy/Unshackle-Services/tree/main/DSNP) | Provenance audit required |
 | `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Licence audit required |
 | `NF` | Netflix | [`ncxcy/NF`](https://github.com/ncxcy/Unshackle-Services/tree/main/NF) | Provenance audit required |
-| `NINE` | 9Now | No clean replacement supplied | Fresh implementation required |
+| `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Implemented fresh from an Unlicense protocol reference |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived and unlicensed |
 | `PMTP` | Paramount+ Australia | No clean replacement supplied | Fresh implementation required |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Fresh implementation from a licensed reference |

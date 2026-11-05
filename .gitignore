@@ -1,5 +1,11 @@
 # Local documentation reference
 reference/unshackle-docs/
 
+# Python development
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
 # macOS Finder metadata
 .DS_Store

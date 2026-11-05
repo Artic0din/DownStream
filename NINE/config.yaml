@@ -1,0 +1,8 @@
+brightcove:
+  account_id: "4460760524001"
+  player_id: default
+
+endpoints:
+  page: https://www.9now.com.au/{path}
+  player_config: https://players.brightcove.net/{account_id}/{player_id}_default/config.json
+  playback: https://edge.api.brightcove.com/playback/v1/accounts/{account_id}/videos/{video_id}

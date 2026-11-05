@@ -1,0 +1,289 @@
+"""9Now service for individual episode URLs."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import click
+from langcodes import Language
+
+from unshackle.core.constants import AnyTrack
+from unshackle.core.manifests import DASH
+from unshackle.core.service import Service
+from unshackle.core.titles import Episode, Series, Title_T, Titles_T
+from unshackle.core.tracks import Chapters, Subtitle, Tracks
+
+
+class NINE(Service):
+    """9Now Australia (https://www.9now.com.au).
+
+    Accepts a full episode URL such as
+    https://www.9now.com.au/chances/season-1/episode-1.
+    """
+
+    ALIASES = ("9NOW",)
+    AUTH_METHODS = ()
+    GEOFENCE = ("AU",)
+    TITLE_RE = re.compile(
+        r"^https://(?:www\.)?9now\.com\.au/(?P<path>[^/?#]+/[^/?#]+/episode-[^/?#]+)/?$",
+        re.IGNORECASE,
+    )
+    FLIGHT_RE = re.compile(r"<script\b[^>]*>self\.__next_f\.push\((\[.+?\])\)</script>", re.DOTALL)
+
+    @staticmethod
+    @click.command(name="NINE", short_help="https://www.9now.com.au", help=__doc__)
+    @click.argument("title", type=str)
+    @click.pass_context
+    def cli(ctx: click.Context, **kwargs: Any) -> NINE:
+        return NINE(ctx, **kwargs)
+
+    def __init__(self, ctx: click.Context, title: str) -> None:
+        self.title = title
+        self._license_urls: dict[str, str] = {}
+        super().__init__(ctx)
+
+    @staticmethod
+    def _mapping(value: object, label: str) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError(f"9Now {label} is missing or invalid")
+        return value
+
+    @staticmethod
+    def _text(value: object, label: str) -> str:
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"9Now {label} is missing or invalid")
+        return value
+
+    @classmethod
+    def _find_payload(cls, value: object) -> dict[str, Any] | None:
+        if isinstance(value, dict):
+            payload = value.get("payload")
+            if isinstance(payload, dict):
+                return payload
+            values = value.values()
+        elif isinstance(value, list):
+            values = value
+        else:
+            return None
+
+        for nested in values:
+            if payload := cls._find_payload(nested):
+                return payload
+        return None
+
+    @classmethod
+    def _extract_payload(cls, page: str) -> dict[str, Any]:
+        flight_text = ""
+        for raw_segment in cls.FLIGHT_RE.findall(page):
+            try:
+                segment = json.loads(raw_segment)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(segment, list) and len(segment) == 2 and segment[0] == 1 and isinstance(segment[1], str):
+                flight_text += segment[1]
+
+        for line in flight_text.splitlines():
+            prefix, separator, body = line.lstrip().partition(":")
+            if not separator or not re.fullmatch(r"[0-9a-f]+", prefix):
+                continue
+            try:
+                value = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            if payload := cls._find_payload(value):
+                return payload
+
+        raise ValueError("9Now page did not contain episode data")
+
+    @staticmethod
+    def _https_url(value: object, label: str) -> str:
+        url = NINE._text(value, f"{label} URL")
+        if not url.startswith("https://"):
+            raise ValueError(f"9Now {label} URL must use HTTPS")
+        return url
+
+    def _brightcove_config(self) -> tuple[str, str, dict[str, Any]]:
+        brightcove = self._mapping(self.config.get("brightcove"), "Brightcove configuration")
+        endpoints = self._mapping(self.config.get("endpoints"), "endpoint configuration")
+        account_id = self._text(brightcove.get("account_id"), "Brightcove account ID")
+        player_id = self._text(brightcove.get("player_id"), "Brightcove player ID")
+        return account_id, player_id, endpoints
+
+    def get_titles(self) -> Titles_T:
+        match = self.TITLE_RE.fullmatch(self.title)
+        if not match:
+            raise ValueError("Expected a full 9Now episode URL")
+
+        _, _, endpoints = self._brightcove_config()
+        page_template = self._text(endpoints.get("page"), "page endpoint")
+        page_url = page_template.format(path=match.group("path"))
+        response = self.session.get(page_url)
+        response.raise_for_status()
+        payload = self._extract_payload(response.text)
+
+        series = self._mapping(payload.get("tvSeries"), "series data")
+        season = self._mapping(payload.get("season"), "season data")
+        episode_list = self._mapping(payload.get("episodes"), "episode list").get("items")
+        series_name = self._text(series.get("name"), "series name")
+        season_number = season.get("seasonNumber")
+        if not isinstance(season_number, int):
+            raise ValueError("9Now season number is missing or invalid")
+        if not isinstance(episode_list, list) or not episode_list:
+            raise ValueError("9Now episode list is missing or empty")
+
+        titles = []
+        for raw_episode in episode_list:
+            episode = self._mapping(raw_episode, "episode data")
+            video = self._mapping(episode.get("video"), "video data")
+            episode_id = episode.get("id")
+            episode_number = episode.get("episodeNumber")
+            brightcove_id = video.get("brightcoveId")
+            if not isinstance(episode_id, (int, str)) or not str(episode_id):
+                raise ValueError("9Now episode ID is missing or invalid")
+            if not isinstance(episode_number, int):
+                raise ValueError("9Now episode number is missing or invalid")
+            if not isinstance(brightcove_id, str) or not brightcove_id:
+                raise ValueError("9Now Brightcove video ID is missing or invalid")
+
+            air_date = episode.get("airDate")
+            if air_date is not None and not isinstance(air_date, str):
+                raise ValueError("9Now air date is invalid")
+            year = int(air_date[:4]) if air_date and re.match(r"^\d{4}", air_date) else None
+            name = episode.get("displayName") or episode.get("name")
+            if name is not None and not isinstance(name, str):
+                raise ValueError("9Now episode name is invalid")
+            description = episode.get("description")
+            if description is not None and not isinstance(description, str):
+                raise ValueError("9Now episode description is invalid")
+
+            titles.append(
+                Episode(
+                    id_=str(episode_id),
+                    service=self.__class__,
+                    title=series_name,
+                    season=season_number,
+                    number=episode_number,
+                    name=name,
+                    year=year,
+                    language=Language.get("en-AU"),
+                    data={"brightcove_id": brightcove_id},
+                    description=description,
+                    air_date=air_date,
+                )
+            )
+
+        return Series(titles)
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        account_id, player_id, endpoints = self._brightcove_config()
+        player_template = self._text(endpoints.get("player_config"), "player configuration endpoint")
+        player_url = player_template.format(account_id=account_id, player_id=player_id)
+        player_response = self.session.get(player_url)
+        player_response.raise_for_status()
+        player_config = self._mapping(player_response.json(), "player configuration")
+        video_cloud = self._mapping(player_config.get("video_cloud"), "player video cloud configuration")
+        policy_key = self._text(video_cloud.get("policy_key"), "player policy key")
+
+        title_data = self._mapping(title.data, "title data")
+        video_id = self._text(title_data.get("brightcove_id"), "Brightcove video ID")
+        playback_template = self._text(endpoints.get("playback"), "playback endpoint")
+        playback_url = playback_template.format(account_id=account_id, video_id=video_id)
+        playback_response = self.session.get(
+            playback_url,
+            headers={"Accept": f"application/json;pk={policy_key}"},
+        )
+        playback_response.raise_for_status()
+        playback = self._mapping(playback_response.json(), "playback response")
+
+        sources = playback.get("sources")
+        if not isinstance(sources, list):
+            raise ValueError("9Now playback sources are missing or invalid")
+        dash_sources = [
+            raw_source
+            for raw_source in sources
+            if isinstance(raw_source, dict) and raw_source.get("type") == "application/dash+xml"
+        ]
+        if not dash_sources:
+            raise ValueError("9Now playback response did not contain a DASH manifest")
+        https_sources = [source for source in dash_sources if str(source.get("src", "")).startswith("https://")]
+        source = max(
+            https_sources or dash_sources,
+            key=lambda item: len(item.get("key_systems")) if isinstance(item.get("key_systems"), dict) else 0,
+        )
+        manifest_url = self._https_url(source.get("src"), "manifest")
+
+        self._license_urls = {}
+        key_systems = source.get("key_systems")
+        if key_systems is not None:
+            for system, raw_details in self._mapping(key_systems, "DRM key systems").items():
+                details = self._mapping(raw_details, f"{system} DRM data")
+                self._license_urls[system] = self._https_url(details.get("license_url"), f"{system} licence")
+
+        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        text_tracks = playback.get("text_tracks", [])
+        if not isinstance(text_tracks, list):
+            raise ValueError("9Now text tracks are invalid")
+        for raw_text_track in text_tracks:
+            text_track = self._mapping(raw_text_track, "text track")
+            kind = text_track.get("kind")
+            if kind not in ("captions", "subtitles"):
+                continue
+            mime_type = text_track.get("mime_type")
+            if mime_type not in ("text/vtt", "text/webvtt"):
+                raise ValueError(f"9Now caption type is unsupported: {mime_type!r}")
+            language = text_track.get("srclang") or title.language
+            if not isinstance(language, (str, Language)):
+                raise ValueError("9Now caption language is invalid")
+            track_id = text_track.get("id")
+            caption_url = self._text(text_track.get("src"), "caption URL")
+            if caption_url.startswith("http://"):
+                caption_url = f"https://{caption_url.removeprefix('http://')}"
+            caption_url = self._https_url(caption_url, "caption")
+            caption_language = Language.get(language)
+            existing = next(
+                (
+                    subtitle
+                    for subtitle in tracks.subtitles
+                    if subtitle.url == caption_url
+                    or (subtitle.codec == Subtitle.Codec.WebVTT and subtitle.language == caption_language)
+                ),
+                None,
+            )
+            if existing:
+                existing.cc = kind == "captions"
+                continue
+            tracks.add(
+                Subtitle(
+                    url=caption_url,
+                    language=caption_language,
+                    codec=Subtitle.Codec.WebVTT,
+                    cc=kind == "captions",
+                    session=self.session,
+                    id_=str(track_id) if track_id is not None else None,
+                ),
+                warn_only=True,
+            )
+        return tracks
+
+    def _request_license(self, system: str, challenge: bytes, content_type: str) -> bytes:
+        license_url = self._license_urls.get(system)
+        if not license_url:
+            raise RuntimeError(f"9Now did not provide a {system} licence URL")
+        response = self.session.post(
+            license_url,
+            data=challenge,
+            headers={"Content-Type": content_type},
+        )
+        response.raise_for_status()
+        return response.content
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        return self._request_license("com.widevine.alpha", challenge, "application/octet-stream")
+
+    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        return self._request_license("com.microsoft.playready", challenge, "text/xml; charset=utf-8")
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        return Chapters()
