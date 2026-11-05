@@ -41,12 +41,11 @@ The service folder and class names must match exactly.
 4. Run focused tests and static import checks without real account material.
 5. Perform authorised live checks separately and report their exact boundary.
 
-There is no repository-wide test command yet.
-The first provider implementation should add only the test tooling it requires; later providers should reuse that established harness.
-
-Install the pinned Unshackle 6 test environment and run the focused suite:
+Install the pinned Unshackle 6 test environment and run the repository-wide suite:
 
 ```shell
 uv sync --python 3.13 --group test
 uv run --group test pytest
 ```
+
+For a focused provider run, pass its test directory, such as `uv run --group test pytest NF/tests`.
