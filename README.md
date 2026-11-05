@@ -26,7 +26,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `PMTP` | Paramount+ Australia | No clean replacement supplied | Fresh implementation required |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Implemented fresh from an MIT protocol reference |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Fresh implementation from a licensed reference |
-| `STAN` | Stan Australia | No clean replacement supplied | Fresh implementation required |
+| `STAN` | Stan Australia | Fresh implementation against the current web protocol | Synthetic coverage complete; live catalogue verified |
 | `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Synthetic coverage complete; live catalogue, tracks, AES key, sample, and complete episode download verified |
 | `TUBI` | Tubi | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) | Provenance audit required |
 
