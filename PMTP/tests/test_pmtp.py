@@ -44,8 +44,8 @@ class FakeSession:
         return self.responses.pop(0)
 
 
-def playback_page(*, episode: bool = False, entitled: bool = True) -> str:
-    content_id = "episode_1234" if episode else "movie_1234"
+def playback_page(*, episode: bool = False, entitled: bool = True, content_id: str | None = None) -> str:
+    content_id = content_id or ("episode_1234" if episode else "movie_1234")
     api_metadata: dict[str, object] = {
         "contentId": content_id,
         "title": "Example Episode" if episode else "Example Movie",
@@ -79,24 +79,68 @@ def playback_page(*, episode: bool = False, entitled: bool = True) -> str:
     drm = {
         "success": True,
         "url": f"https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId={content_id}&session=temporary",
+        "ls_session": "current-licence-session",
         "streamingUrl": api_metadata["streamingUrl"],
     }
     video = {"apiMetadata": api_metadata, "metaData": metadata, "drm": drm}
     return f"CBS.Registry.Watchlist.video = {json.dumps(video)};"
 
 
-def make_service(*responses: FakeResponse, episode: bool = False) -> PMTP:
+def catalogue_episode(
+    content_id: str,
+    season: int,
+    number: int,
+    *,
+    with_chapters: bool = True,
+) -> dict[str, object]:
+    playback_events = {"endCreditChapterTimeMs": 2_400_000} if with_chapters else None
+    return {
+        "content_id": content_id,
+        "type": "Full Episode",
+        "series_title": "Ambulance Australia",
+        "season_number": str(season),
+        "episode_number": str(number),
+        "label": f"Episode {number}",
+        "description": "Catalogue description",
+        "apiMetadata": {
+            "contentId": content_id,
+            "fullEpisode": True,
+            "isLive": False,
+            "streamingUrl": "https://media.example.test/content/manifest.mpd?session=temporary",
+        },
+        "metaData": {
+            "contentId": content_id,
+            "fullEpisode": True,
+            "isServiceAllowed": True,
+            "seriesTitle": "Ambulance Australia",
+            "showPageURL": "shows/ambulance-australia/video",
+            "playbackEvents": playback_events,
+        },
+    }
+
+
+def catalogue_page(entries: list[dict[str, object]], total: int) -> str:
+    return json.dumps({"result": {"data": entries, "total": total}})
+
+
+def make_service(*responses: FakeResponse, episode: bool = False, show_slug: str | None = None) -> PMTP:
     service = object.__new__(PMTP)
-    service.content_id = "episode_1234" if episode else "movie_1234"
-    service.content_kind = "shows" if episode else "movies"
-    service.title_path = f"{service.content_kind}/video/{service.content_id}"
+    service.content_id = None if show_slug else "episode_1234" if episode else "movie_1234"
+    service.content_kind = "shows" if episode or show_slug else "movies"
+    service.title_path = f"shows/{show_slug}" if show_slug else f"{service.content_kind}/video/{service.content_id}"
     service.config = {
         "base_url": "https://www.paramountplus.com",
-        "endpoints": {"home": "/home/"},
-        "widevine": {"host": "cbsi.live.ott.irdeto.com", "path": "/widevine/getlicense"},
+        "endpoints": {
+            "home": "/home/",
+            "catalogue": "/shows/{slug}/video/xhr/episodes/page/{page}/size/50/xs/0/season/0/",
+        },
+        "widevine": {
+            "host": "cbsi.live.ott.irdeto.com",
+            "path": "/widevine/getlicense",
+        },
     }
     service.session = FakeSession(*responses)
-    service.licence_urls = {}
+    service.licence_authorizations = {}
     service.playready = False
     return service
 
@@ -116,8 +160,18 @@ def test_service_discovery_and_url_boundary() -> None:
         "episode_1234",
         "shows/example-series/video/episode_1234",
     )
+    assert PMTP.parse_title_url("https://www.paramountplus.com/shows/ambulance-australia/") == (
+        "shows",
+        None,
+        "shows/ambulance-australia",
+    )
+    assert PMTP.parse_title_url("https://www.paramountplus.com/au/shows/ambulance-australia/") == (
+        "shows",
+        None,
+        "shows/ambulance-australia",
+    )
 
-    with pytest.raises(ValueError, match=r"Paramount\+ Australia movie or episode URL"):
+    with pytest.raises(ValueError, match=r"Paramount\+ Australia movie, episode, or show URL"):
         PMTP.parse_title_url("https://example.test/au/movies/video/movie_1234/")
 
 
@@ -169,6 +223,50 @@ def test_titles_map_only_full_entitled_content(episode: bool) -> None:
 
     service = make_service(FakeResponse(text=playback_page(episode=episode, entitled=False)), episode=episode)
     with pytest.raises(ValueError, match="not entitled"):
+        service.get_titles()
+
+
+def test_show_catalogue_paginates_and_maps_episodes() -> None:
+    service = make_service(
+        FakeResponse(
+            text=catalogue_page(
+                [catalogue_episode("episode_5001", 5, 1), catalogue_episode("episode_4001", 4, 1, with_chapters=False)],
+                3,
+            )
+        ),
+        FakeResponse(text=catalogue_page([catalogue_episode("episode_5002", 5, 2)], 3)),
+        show_slug="ambulance-australia",
+    )
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series)
+    assert [(title.season, title.number, title.id) for title in titles] == [
+        (4, 1, "episode_4001"),
+        (5, 1, "episode_5001"),
+        (5, 2, "episode_5002"),
+    ]
+    assert titles[0].title == "Ambulance Australia"
+    assert titles[0].description == "Catalogue description"
+    assert titles[0].data == {
+        "title_path": "shows/video/episode_4001",
+        "playback_events": {},
+    }
+    assert [call[1] for call in service.session.calls] == [
+        "https://www.paramountplus.com/shows/ambulance-australia/video/xhr/episodes/page/0/size/50/xs/0/season/0/",
+        "https://www.paramountplus.com/shows/ambulance-australia/video/xhr/episodes/page/1/size/50/xs/0/season/0/",
+    ]
+
+
+def test_show_catalogue_rejects_repeated_pagination_entries() -> None:
+    repeated = catalogue_episode("episode_5001", 5, 1)
+    service = make_service(
+        FakeResponse(text=catalogue_page([repeated], 2)),
+        FakeResponse(text=catalogue_page([repeated], 2)),
+        show_slug="ambulance-australia",
+    )
+
+    with pytest.raises(ValueError, match="repeated catalogue entries"):
         service.get_titles()
 
 
@@ -230,12 +328,89 @@ def test_tracks_use_the_current_manifest_and_scoped_widevine_url() -> None:
 
     assert returned_tracks is tracks
     assert str(captured["language"]) == "pt-BR"
-    assert service.licence_urls == {
-        "movie_1234": "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234&session=temporary"
+    assert service.licence_authorizations == {
+        "movie_1234": (
+            "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234&session=temporary",
+            "current-licence-session",
+        )
     }
     assert service.session.calls[-1] == (
         "GET",
         "https://media.example.test/content/manifest.mpd?session=temporary",
+        {"allow_redirects": False, "timeout": 30},
+    )
+
+
+def test_playback_reports_the_account_stream_limit() -> None:
+    service = make_service(FakeResponse(text="You've reached the maximum number of streams allowed"))
+    title = SimpleNamespace(id="movie_1234", language=None, data={"title_path": service.title_path})
+
+    with pytest.raises(ValueError, match="account stream limit"):
+        service.get_tracks(title)
+
+
+def test_catalogue_track_refresh_uses_current_episode_page() -> None:
+    service = make_service(
+        FakeResponse(text=playback_page(episode=True, content_id="episode_5001")),
+        FakeResponse(text="<MPD />"),
+        show_slug="ambulance-australia",
+    )
+    title = SimpleNamespace(
+        id="episode_5001",
+        language=None,
+        data={
+            "title_path": "shows/video/episode_5001",
+        },
+    )
+    tracks = Tracks(
+        [
+            Video(
+                "https://media.example.test/video.mp4",
+                Language.get("en"),
+                codec=Video.Codec.AVC,
+                range_=Video.Range.SDR,
+                bitrate=1_000_000,
+                width=1280,
+                height=720,
+                id_="video-1",
+            ),
+            Audio(
+                "https://media.example.test/audio.mp4",
+                Language.get("en"),
+                codec=Audio.Codec.AAC,
+                bitrate=128_000,
+                channels=2,
+                id_="audio-1",
+            ),
+        ]
+    )
+
+    class FakeManifest:
+        def to_tracks(self, language: Language) -> Tracks:
+            assert str(language) == "en"
+            return tracks
+
+    with (
+        patch.object(PMTP, "_manifest_language", return_value=Language.get("en")),
+        patch("PMTP.DASH.from_text", return_value=FakeManifest()),
+    ):
+        returned_tracks = service.get_tracks(title)
+
+    assert returned_tracks is tracks
+    assert title.data["playback_events"] == {
+        "openCreditStartTime": 10_000,
+        "openCreditEndTimeMs": 70_000,
+        "endCreditChapterTimeMs": 3_000_000,
+    }
+    assert service.licence_authorizations == {
+        "episode_5001": (
+            "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=episode_5001&session=temporary",
+            "current-licence-session",
+        )
+    }
+    assert service.session.calls[0] == (
+        "GET",
+        "https://www.paramountplus.com/shows/video/episode_5001/",
         {"allow_redirects": False, "timeout": 30},
     )
 
@@ -267,7 +442,10 @@ def test_chapters_and_licence_response_are_bounded() -> None:
             }
         },
     )
-    service.licence_urls[title.id] = "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234"
+    service.licence_authorizations[title.id] = (
+        "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234",
+        "current-licence-session",
+    )
 
     chapters = service.get_chapters(title)
     licence = service.get_widevine_license(challenge=b"challenge", title=title, track=object())
@@ -282,11 +460,17 @@ def test_chapters_and_licence_response_are_bounded() -> None:
     assert service.session.calls[-1][2] == {
         "allow_redirects": False,
         "data": b"challenge",
-        "headers": {"Content-Type": "application/octet-stream"},
+        "headers": {
+            "Authorization": "Bearer current-licence-session",
+            "Content-Type": "application/octet-stream",
+        },
         "timeout": 30,
     }
 
     service = make_service(FakeResponse(status_code=403, headers={"Content-Type": "application/json"}))
-    service.licence_urls[title.id] = "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234"
+    service.licence_authorizations[title.id] = (
+        "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234",
+        "current-licence-session",
+    )
     with pytest.raises(ValueError, match=r"denied \(HTTP 403\)"):
         service.get_widevine_license(challenge=b"challenge", title=title, track=object())

@@ -23,7 +23,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Synthetic coverage complete; live provider evidence pending |
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Implemented fresh from an Unlicense protocol reference |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived and unlicensed |
-| `PMTP` | Paramount+ Australia | Fresh implementation against Unshackle 6 and the current Australian web contract | Synthetic coverage complete; live catalogue, tracks, Widevine, and sample playback verified |
+| `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Synthetic coverage complete; live catalogue, tracks, Widevine, and sample playback verified |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Implemented fresh from an MIT protocol reference |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Fresh implementation from a licensed reference |
 | `STAN` | Stan Australia | Fresh implementation against the current web protocol | Synthetic coverage complete; live catalogue verified |

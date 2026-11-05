@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Expanded Paramount+ Australia to accept show pages and enumerate paginated episodes for Sonarr workflows.
+- Sent Paramount+ Widevine requests with the server-issued licence session.
+
 ### Added
 
 - Added a fresh Paramount+ Australia service for cookie-authenticated movie and episode metadata, DASH tracks, chapters, and Widevine licences.

@@ -1,4 +1,4 @@
-"""Paramount+ Australia service for movie and episode video URLs."""
+"""Paramount+ Australia service for movie, episode, and show URLs."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def require_int(value: object, label: str, *, minimum: int = 0) -> int:
 class PMTP(Service):
     """Paramount+ Australia (https://www.paramountplus.com/au/).
 
-    Accepts a full Australian movie or episode video URL.
+    Accepts Australian movie, episode, and show catalogue URLs.
     Authentication uses current browser cookies and the web-player Widevine path.
     """
 
@@ -65,6 +65,7 @@ class PMTP(Service):
         r"/au/(?P<kind>movies|shows)/(?:[a-z0-9_-]+/)?video/(?P<id>[A-Za-z0-9_-]{4,})/?",
         re.IGNORECASE,
     )
+    SHOW_RE = re.compile(r"/(?:au/)?shows/(?P<slug>[a-z0-9_-]+)/?", re.IGNORECASE)
 
     @staticmethod
     @click.command(name="PMTP", short_help="https://www.paramountplus.com/au/", help=__doc__)
@@ -75,25 +76,28 @@ class PMTP(Service):
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.content_kind, self.content_id, self.title_path = self.parse_title_url(title)
-        self.licence_urls: dict[str, str] = {}
+        self.licence_authorizations: dict[str, tuple[str, str]] = {}
         super().__init__(ctx)
         self.playready = is_playready_cdm(ctx.obj.cdm)
 
     @classmethod
-    def parse_title_url(cls, value: str) -> tuple[str, str, str]:
+    def parse_title_url(cls, value: str) -> tuple[str, str | None, str]:
         parsed = urlsplit(value)
         hostname = (parsed.hostname or "").lower()
-        match = cls.TITLE_RE.fullmatch(parsed.path)
         if (
             parsed.scheme != "https"
             or hostname not in ("paramountplus.com", "www.paramountplus.com")
             or parsed.username
             or parsed.port
-            or not match
         ):
-            raise ValueError("Expected a Paramount+ Australia movie or episode URL")
-        path = parsed.path.strip("/").split("/", 1)[1]
-        return match.group("kind").lower(), match.group("id"), path
+            raise ValueError("Expected a Paramount+ Australia movie, episode, or show URL")
+        if match := cls.TITLE_RE.fullmatch(parsed.path):
+            path = parsed.path.strip("/").split("/", 1)[1]
+            return match.group("kind").lower(), match.group("id"), path
+        if match := cls.SHOW_RE.fullmatch(parsed.path):
+            slug = match.group("slug").lower()
+            return "shows", None, f"shows/{slug}"
+        raise ValueError("Expected a Paramount+ Australia movie, episode, or show URL")
 
     def _base_url(self) -> str:
         base_url = require_string(self.config.get("base_url"), "base URL").rstrip("/")
@@ -108,6 +112,13 @@ class PMTP(Service):
         if response.status_code != 200:
             raise ValueError(f"Paramount+ request failed (HTTP {response.status_code})")
         return response.text
+
+    def _request_json(self, path: str) -> JsonObject:
+        try:
+            data = json.loads(self._request_page(path))
+        except json.JSONDecodeError:
+            raise ValueError("Paramount+ returned invalid catalogue metadata") from None
+        return require_object(data, "catalogue metadata")
 
     @staticmethod
     def _assignment(page: str, name: str) -> JsonObject:
@@ -143,9 +154,8 @@ class PMTP(Service):
             if not re.search(pattern, page):
                 raise ValueError(f"Paramount+ requires an {label}")
 
-    def _playback(self, title_path: str, content_id: str) -> tuple[JsonObject, JsonObject, JsonObject]:
-        page = self._request_page(title_path)
-        video = self._assignment(page, "CBS.Registry.Watchlist.video")
+    @staticmethod
+    def _video_metadata(video: JsonObject, content_id: str) -> tuple[JsonObject, JsonObject]:
         playback = require_object(video.get("apiMetadata"), "playback metadata")
         metadata = require_object(video.get("metaData"), "entitlement metadata")
         if playback.get("contentId") != content_id or metadata.get("contentId") != content_id:
@@ -154,17 +164,97 @@ class PMTP(Service):
             raise ValueError("Paramount+ returned a clip, trailer, or live stream")
         if metadata.get("isServiceAllowed") is not True:
             raise ValueError("Paramount+ account is not entitled to this title")
+        return playback, metadata
+
+    def _playback(self, title_path: str, content_id: str) -> tuple[JsonObject, JsonObject, JsonObject]:
+        page = self._request_page(title_path)
+        if "maximum number of streams allowed" in page:
+            raise ValueError("Paramount+ playback is blocked by the account stream limit")
+        video = self._assignment(page, "CBS.Registry.Watchlist.video")
+        playback, metadata = self._video_metadata(video, content_id)
         return playback, metadata, video
 
+    def _catalogue_entries(self, slug: str) -> list[JsonObject]:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        template = require_string(endpoints.get("catalogue"), "catalogue endpoint")
+        entries: list[JsonObject] = []
+        seen: set[str] = set()
+        total: int | None = None
+        page = 0
+        while True:
+            data = self._request_json(template.format(slug=slug, page=page))
+            result = require_object(data.get("result"), "catalogue result")
+            values = result.get("data")
+            if not isinstance(values, list):
+                raise ValueError("Paramount+ returned invalid catalogue entries")
+            count = require_int(result.get("total"), "catalogue total")
+            if total is not None and count != total:
+                raise ValueError("Paramount+ changed the catalogue total during pagination")
+            total = count
+            for value in values:
+                entry = require_object(value, "catalogue entry")
+                content_id = require_string(entry.get("content_id"), "catalogue content ID")
+                if not re.fullmatch(r"[A-Za-z0-9_-]{4,}", content_id):
+                    raise ValueError("Paramount+ returned invalid catalogue content ID")
+                if content_id in seen:
+                    raise ValueError("Paramount+ repeated catalogue entries during pagination")
+                seen.add(content_id)
+                entries.append(entry)
+            if len(entries) == total:
+                return entries
+            if not values or len(entries) > total:
+                raise ValueError("Paramount+ returned an incomplete catalogue")
+            page += 1
+
+    def _catalogue_episode(self, entry: JsonObject, slug: str) -> Episode:
+        content_id = require_string(entry.get("content_id"), "catalogue content ID")
+        playback, metadata = self._video_metadata(entry, content_id)
+        if entry.get("type") != "Full Episode" or metadata.get("fullEpisode") is not True:
+            raise ValueError("Paramount+ catalogue returned non-episode content")
+        expected_show_path = f"shows/{slug}/video"
+        if metadata.get("showPageURL") != expected_show_path:
+            raise ValueError("Paramount+ catalogue returned a different series")
+        series_title = require_string(entry.get("series_title"), "series title")
+        if metadata.get("seriesTitle") != series_title:
+            raise ValueError("Paramount+ catalogue returned inconsistent series metadata")
+        description = entry.get("description")
+        if description is not None and not isinstance(description, str):
+            raise ValueError("Paramount+ returned invalid description")
+        return Episode(
+            id_=content_id,
+            service=self.__class__,
+            title=series_title,
+            season=require_int(entry.get("season_number"), "season number"),
+            number=require_int(entry.get("episode_number"), "episode number"),
+            name=require_string(entry.get("label"), "episode title"),
+            language=None,
+            data={
+                "title_path": f"shows/video/{content_id}",
+                "playback_events": self._chapter_metadata(metadata),
+            },
+            description=description,
+        )
+
     @staticmethod
-    def _title_data(title_path: str, metadata: JsonObject) -> JsonObject:
-        playback_events = metadata.get("playbackEvents", {})
+    def _chapter_metadata(metadata: JsonObject) -> JsonObject:
+        playback_events = metadata.get("playbackEvents")
+        return {} if playback_events is None else require_object(playback_events, "chapter metadata")
+
+    @classmethod
+    def _title_data(cls, title_path: str, metadata: JsonObject) -> JsonObject:
         return {
             "title_path": title_path,
-            "playback_events": require_object(playback_events, "chapter metadata"),
+            "playback_events": cls._chapter_metadata(metadata),
         }
 
     def get_titles(self) -> Titles_T:
+        if self.content_id is None:
+            slug = self.title_path.split("/", 1)[1]
+            episodes = [self._catalogue_episode(entry, slug) for entry in self._catalogue_entries(slug)]
+            if not episodes:
+                raise ValueError("Paramount+ has no full episodes available for this series")
+            return Series(episodes)
+
         playback, metadata, _ = self._playback(self.title_path, self.content_id)
         title_data = self._title_data(self.title_path, metadata)
         description = playback.get("description")
@@ -206,9 +296,10 @@ class PMTP(Service):
             )
         raise ValueError("Paramount+ returned an unsupported content type")
 
-    def _widevine_url(self, video: JsonObject, content_id: str) -> str:
+    def _widevine_authorization(self, video: JsonObject, content_id: str) -> tuple[str, str]:
         drm = require_object(video.get("drm"), "Widevine metadata")
         url = require_string(drm.get("url"), "Widevine licence URL")
+        session = require_string(drm.get("ls_session"), "Widevine licence session")
         expected = require_object(self.config.get("widevine"), "Widevine configuration")
         parsed = urlsplit(url)
         if (
@@ -219,9 +310,10 @@ class PMTP(Service):
             or parsed.port
             or parsed.path != require_string(expected.get("path"), "Widevine path")
             or parse_qs(parsed.query).get("ContentId") != [content_id]
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", session)
         ):
-            raise ValueError("Paramount+ returned no valid Widevine licence URL")
-        return url
+            raise ValueError("Paramount+ returned no valid Widevine licence authorization")
+        return url, session
 
     @staticmethod
     def _manifest_language(manifest: DASH, title: Title_T) -> Language | None:
@@ -265,13 +357,13 @@ class PMTP(Service):
         return None
 
     def get_tracks(self, title: Title_T) -> Tracks:
-        self.licence_urls.pop(title.id, None)
+        self.licence_authorizations.pop(title.id, None)
         if self.playready:
             raise ValueError("Paramount+ web playback requires a Widevine device")
         title_data = require_object(title.data, "title data")
         title_path = require_string(title_data.get("title_path"), "title path")
         playback, metadata, video = self._playback(title_path, title.id)
-        licence_url = self._widevine_url(video, title.id)
+        licence_authorization = self._widevine_authorization(video, title.id)
         manifest_url = require_string(playback.get("streamingUrl"), "DASH manifest URL")
         parsed = urlsplit(manifest_url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or not parsed.path.endswith(".mpd"):
@@ -284,8 +376,8 @@ class PMTP(Service):
         tracks = manifest.to_tracks(language=self._manifest_language(manifest, title))
         if not tracks.videos or not tracks.audio:
             raise ValueError("Paramount+ returned no complete video and audio tracks")
-        title.data["playback_events"] = require_object(metadata.get("playbackEvents", {}), "chapter metadata")
-        self.licence_urls[title.id] = licence_url
+        title.data["playback_events"] = self._chapter_metadata(metadata)
+        self.licence_authorizations[title.id] = licence_authorization
         return tracks
 
     def get_chapters(self, title: Title_T) -> Chapters:
@@ -299,14 +391,18 @@ class PMTP(Service):
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
         del track
-        url = self.licence_urls.get(title.id)
-        if url is None:
+        authorization = self.licence_authorizations.get(title.id)
+        if authorization is None:
             raise ValueError("Paramount+ has no current licence authorization; request tracks again")
+        url, session = authorization
         response = self.session.post(
             url,
             allow_redirects=False,
             data=challenge,
-            headers={"Content-Type": "application/octet-stream"},
+            headers={
+                "Authorization": f"Bearer {session}",
+                "Content-Type": "application/octet-stream",
+            },
             timeout=30,
         )
         content_type = response.headers.get("Content-Type", "").lower()

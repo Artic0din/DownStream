@@ -2,6 +2,7 @@ base_url: https://www.paramountplus.com
 
 endpoints:
   home: /home/
+  catalogue: /shows/{slug}/video/xhr/episodes/page/{page}/size/50/xs/0/season/0/
 
 widevine:
   host: cbsi.live.ott.irdeto.com
