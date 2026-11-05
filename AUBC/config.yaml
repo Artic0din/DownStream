@@ -1,0 +1,5 @@
+endpoints:
+  metadata: https://iview.abc.net.au/api/programs/{id}
+  signer: https://iview.abc.net.au/auth/hls/sign
+
+device: android-tablet
