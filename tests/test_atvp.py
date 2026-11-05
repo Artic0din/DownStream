@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import requests
+from langcodes import Language
+from requests.cookies import RequestsCookieJar
+
+from ATVP import ATVP
+from unshackle.core.service import Service
+from unshackle.core.services import load_service
+from unshackle.core.tracks import Chapters, Subtitle, Tracks
+
+
+CONFIG = {
+    "endpoints": {
+        "home": "https://tv.apple.com/{country}",
+        "show": "{api}/uts/v3/shows/{id}",
+        "movie": "{api}/uts/v3/movies/{id}",
+        "episodes": "{api}/uts/v3/shows/{id}/episodes",
+        "playables": "{api}/uts/v3/playables/{id}",
+    }
+}
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        *,
+        payload: dict[str, Any] | None = None,
+        text: str = "",
+        status_code: int = 200,
+        url: str = "https://example.test/response",
+    ) -> None:
+        self.payload = payload
+        self.text = text
+        self.status_code = status_code
+        self.url = url
+        self.ok = status_code < 400
+
+    def raise_for_status(self) -> None:
+        if not self.ok:
+            raise requests.HTTPError(response=SimpleNamespace(status_code=self.status_code))
+
+    def json(self) -> dict[str, Any]:
+        if self.payload is None:
+            raise AssertionError("No JSON payload configured")
+        return self.payload
+
+
+class FakeSession:
+    def __init__(
+        self, responses: dict[tuple[str, str], FakeResponse], cookies: RequestsCookieJar | None = None
+    ) -> None:
+        self.responses = responses
+        self.cookies = cookies or RequestsCookieJar()
+        self.headers: dict[str, str] = {}
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("GET", url, kwargs))
+        return self.responses[("GET", url)]
+
+    def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("POST", url, kwargs))
+        return self.responses[("POST", url)]
+
+
+def service_with(session: FakeSession) -> ATVP:
+    service = object.__new__(ATVP)
+    service.config = CONFIG
+    service.session = session
+    service.title_id = "umc.cmc.show"
+    service.api_base = "https://tv.apple.com/api"
+    service.api_params = {
+        "caller": "web",
+        "locale": "en-AU",
+        "pfm": "web",
+        "sf": "143460",
+        "utsk": "public",
+        "v": "101",
+    }
+    service._playback = {}
+    return service
+
+
+def response_data(content: dict[str, Any]) -> dict[str, Any]:
+    return {"data": content}
+
+
+def show_payload() -> dict[str, Any]:
+    return {
+        "type": "Show",
+        "id": "umc.cmc.show",
+        "title": "Example Show",
+        "releaseDate": 1_700_000_000_000,
+        "originalSpokenLanguages": [{"locale": "en-AU"}],
+        "description": "A test show.",
+    }
+
+
+def episode(number: int) -> dict[str, Any]:
+    return {
+        "type": "Episode",
+        "id": f"umc.cmc.episode-{number}",
+        "showId": "umc.cmc.show",
+        "showTitle": "Example Show",
+        "seasonNumber": 1 if number <= 10 else 2,
+        "episodeNumber": number if number <= 10 else number - 10,
+        "title": f"Episode {number}",
+        "releaseDate": 1_700_000_000_000 + number,
+        "originalSpokenLanguages": [{"locale": "en-AU"}],
+        "description": f"Description {number}",
+    }
+
+
+def test_unshackle_discovers_atvp_service() -> None:
+    service_class = load_service(Path("ATVP/__init__.py"))
+
+    assert issubclass(service_class, Service)
+    assert service_class.__name__ == "ATVP"
+    assert ATVP.cli.name == "ATVP"
+    assert ATVP.AUTH_METHODS == ("cookies",)
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("umc.cmc.show", "umc.cmc.show"),
+        ("https://tv.apple.com/au/show/example/umc.cmc.show", "umc.cmc.show"),
+        ("https://tv.apple.com/au/movie/example/umc.cmc.movie", "umc.cmc.movie"),
+    ],
+)
+def test_parse_title_accepts_ids_and_apple_urls(title: str, expected: str) -> None:
+    assert ATVP.parse_title(title) == expected
+
+
+def test_authenticate_loads_current_web_configuration() -> None:
+    cookies = RequestsCookieJar()
+    cookies.set("itua", "AU", domain=".apple.com")
+    cookies.set("media-user-token", "user", domain=".apple.com")
+    payload = {
+        "data": [
+            {
+                "data": {
+                    "configureParams": {
+                        "baseUrl": "https://tv.apple.com/api",
+                        "developerToken": "developer",
+                    },
+                    "configuration": {
+                        "applicationProps": {
+                            "requiredParamsMap": {
+                                "Default": {
+                                    "caller": "web",
+                                    "locale": "en-AU",
+                                    "pfm": "web",
+                                    "sf": "143460",
+                                    "utsk": "public",
+                                    "v": "101",
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        ]
+    }
+    html = f'<script id="serialized-server-data">{json.dumps(payload)}</script>'
+    home_url = "https://tv.apple.com/au"
+    session = FakeSession({("GET", home_url): FakeResponse(text=html)}, cookies)
+    service = service_with(session)
+
+    service.authenticate(cookies=cookies)
+
+    assert service.api_base == "https://tv.apple.com/api"
+    assert service.api_params["sf"] == "143460"
+    assert session.headers["Authorization"] == "Bearer developer"
+    assert session.headers["media-user-token"] == "user"
+    assert session.calls == [("GET", home_url, {})]
+
+
+def test_get_titles_paginates_every_show_episode() -> None:
+    show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    episodes_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show/episodes"
+    first_page = [episode(number) for number in range(1, 11)]
+    second_page = [episode(number) for number in range(11, 13)]
+    session = FakeSession(
+        {
+            ("GET", show_url): FakeResponse(payload=response_data({"content": show_payload()})),
+            ("GET", episodes_url): FakeResponse(
+                payload=response_data({"episodes": first_page, "totalEpisodeCount": 12})
+            ),
+        }
+    )
+    service = service_with(session)
+    page_responses = [
+        FakeResponse(payload=response_data({"episodes": first_page, "totalEpisodeCount": 12})),
+        FakeResponse(payload=response_data({"episodes": second_page, "totalEpisodeCount": 12})),
+    ]
+
+    with patch.object(session, "get", side_effect=[session.responses[("GET", show_url)], *page_responses]) as get:
+        titles = service.get_titles()
+
+    assert len(titles) == 12
+    assert titles[0].id == "umc.cmc.episode-1"
+    assert titles[0].title == "Example Show"
+    assert titles[0].season == 1
+    assert titles[0].number == 1
+    assert titles[-1].season == 2
+    assert titles[-1].number == 2
+    assert get.call_args_list[1].kwargs["params"]["nextToken"] == "0:10"
+    assert get.call_args_list[2].kwargs["params"]["nextToken"] == "10:10"
+
+
+def test_get_titles_maps_a_movie() -> None:
+    show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    movie_url = "https://tv.apple.com/api/uts/v3/movies/umc.cmc.show"
+    movie = {
+        "type": "Movie",
+        "id": "umc.cmc.show",
+        "title": "Example Movie",
+        "releaseDate": 1_700_000_000_000,
+        "originalSpokenLanguages": [{"locale": "en-AU"}],
+        "description": "A test movie.",
+    }
+    session = FakeSession(
+        {
+            ("GET", show_url): FakeResponse(status_code=404),
+            ("GET", movie_url): FakeResponse(payload=response_data({"content": movie})),
+        }
+    )
+    service = service_with(session)
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    assert titles[0].id == "umc.cmc.show"
+    assert titles[0].name == "Example Movie"
+    assert titles[0].language == Language.get("en-AU")
+
+
+def test_get_tracks_uses_entitled_playable_and_keeps_one_cdn() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    manifest_url = "https://media.example.test/master.m3u8"
+    licence_url = "https://license.example.test/fps"
+    playable = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": manifest_url,
+            "fpsKeyServerUrl": licence_url,
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=response_data({"playables": [playable]}))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU"))
+    apple_track = Subtitle(
+        url="https://play.example.test/en.vtt?cdn=vod-ap-aoc.tv.apple.com",
+        language="en-AU",
+        codec=Subtitle.Codec.WebVTT,
+        id_="apple",
+    )
+    fallback_track = Subtitle(
+        url="https://play.example.test/en.vtt?cdn=vod-ak-aoc.tv.apple.com",
+        language="en-AU",
+        codec=Subtitle.Codec.WebVTT,
+        id_="fallback",
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks(apple_track, fallback_track))
+
+    with patch("ATVP.HLS.from_url", return_value=manifest) as from_url:
+        tracks = service.get_tracks(title)
+
+    from_url.assert_called_once_with(url=manifest_url, session=session)
+    assert list(tracks) == [apple_track]
+    assert service._playback["umc.cmc.episode-1"]["licence_url"] == licence_url
+
+
+def test_get_tracks_rejects_unentitled_content() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    session = FakeSession(
+        {
+            ("GET", playable_url): FakeResponse(
+                payload=response_data(
+                    {
+                        "playables": [
+                            {
+                                "canonicalId": "umc.cmc.episode-1",
+                                "isEntitledToPlay": False,
+                                "assets": {},
+                            }
+                        ]
+                    }
+                )
+            )
+        }
+    )
+    service = service_with(session)
+
+    with pytest.raises(RuntimeError, match="not entitled"):
+        service.get_tracks(SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU")))
+
+
+def test_playready_license_uses_media_pssh_and_playable_parameters() -> None:
+    licence_url = "https://license.example.test/fps"
+    playlist_url = "https://media.example.test/video.m3u8"
+    playlist = """#EXTM3U
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHNzaA==",KEYFORMAT="com.microsoft.playready"
+#EXTINF:1,
+segment.mp4
+"""
+    session = FakeSession(
+        {
+            ("GET", playlist_url): FakeResponse(text=playlist, url=playlist_url),
+            ("POST", licence_url): FakeResponse(
+                payload={"streaming-response": {"streaming-keys": [{"license": "licence"}]}}
+            ),
+        }
+    )
+    service = service_with(session)
+    service._playback["umc.cmc.episode-1"] = {
+        "licence_url": licence_url,
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+    }
+    title = SimpleNamespace(id="umc.cmc.episode-1")
+    track = SimpleNamespace(url=playlist_url)
+
+    licence = service.get_playready_license(challenge="challenge", title=title, track=track)
+
+    assert licence == "licence"
+    assert session.calls[1] == (
+        "POST",
+        licence_url,
+        {
+            "json": {
+                "streaming-request": {
+                    "version": 1,
+                    "streaming-keys": [
+                        {
+                            "challenge": "Y2hhbGxlbmdl",
+                            "key-system": "com.microsoft.playready",
+                            "uri": "data:text/plain;charset=UTF-16;base64,cHNzaA==",
+                            "id": 0,
+                            "lease-action": "start",
+                            "adamId": "123",
+                            "isExternal": True,
+                            "svcId": "service",
+                        }
+                    ],
+                }
+            }
+        },
+    )
+
+
+def test_get_chapters_returns_an_empty_collection() -> None:
+    service = service_with(FakeSession({}))
+
+    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)

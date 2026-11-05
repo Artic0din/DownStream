@@ -1,0 +1,354 @@
+"""Apple TV+ service for show and movie IDs or URLs."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from datetime import datetime
+from http.cookiejar import CookieJar
+from typing import TypedDict, cast
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+import click
+import m3u8
+from langcodes import Language
+
+from unshackle.core.constants import AnyTrack
+from unshackle.core.credential import Credential
+from unshackle.core.manifests import HLS
+from unshackle.core.service import Service
+from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
+from unshackle.core.tracks import Chapters, Tracks
+
+
+JsonObject = dict[str, object]
+MELBOURNE = ZoneInfo("Australia/Melbourne")
+
+
+class PlaybackData(TypedDict):
+    licence_url: str
+    key_parameters: JsonObject
+
+
+def require_object(value: object, name: str) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError(f"Apple TV+ returned invalid {name}")
+    return cast(JsonObject, value)
+
+
+def require_list(value: object, name: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"Apple TV+ returned invalid {name}")
+    return value
+
+
+def require_string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Apple TV+ returned invalid {name}")
+    return value
+
+
+class ATVP(Service):
+    """Fetch Apple TV+ metadata, HLS tracks, and PlayReady licences."""
+
+    AUTH_METHODS = ("cookies",)
+    PAGE_SIZE = 10
+    TITLE_RE = re.compile(r"umc\.cmc\.[a-z0-9-]+", re.IGNORECASE)
+    SERVER_DATA_RE = re.compile(
+        r'<script[^>]*id=["\']serialized-server-data["\'][^>]*>(.*?)</script>',
+        re.DOTALL,
+    )
+    PLAYREADY_FORMATS = (
+        "com.microsoft.playready",
+        "urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95",
+    )
+
+    @staticmethod
+    @click.command(name="ATVP", short_help="https://tv.apple.com", help=__doc__)
+    @click.argument("title", type=str)
+    @click.pass_context
+    def cli(ctx: click.Context, title: str) -> ATVP:
+        return ATVP(ctx, title)
+
+    def __init__(self, ctx: click.Context, title: str) -> None:
+        self.title_id = self.parse_title(title)
+        self.api_base = ""
+        self.api_params: dict[str, str] = {}
+        self._playback: dict[str, PlaybackData] = {}
+        super().__init__(ctx)
+
+    @classmethod
+    def parse_title(cls, title: str) -> str:
+        if cls.TITLE_RE.fullmatch(title):
+            return title
+
+        parsed = urlsplit(title)
+        match = cls.TITLE_RE.fullmatch(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "tv.apple.com"
+            or not re.fullmatch(r"/(?:[a-z]{2}/)?(?:show|movie)/[^/]+/[^/]+/?", parsed.path, re.IGNORECASE)
+            or not match
+        ):
+            raise ValueError("Expected an Apple TV+ show or movie ID or URL")
+        return match.group(0)
+
+    @staticmethod
+    def https_url(value: object, name: str) -> str:
+        url = require_string(value, f"{name} URL")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(f"Apple TV+ {name} URL must use HTTPS")
+        return url
+
+    def _endpoint(self, name: str, **values: str) -> str:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        template = require_string(endpoints.get(name), f"{name} endpoint")
+        return self.https_url(template.format(**values), name)
+
+    def _cookie(self, name: str) -> str:
+        values = [cookie.value for cookie in self.session.cookies if cookie.name == name]
+        if not values:
+            raise ValueError(f"Apple TV+ cookies must include {name}")
+        return values[0]
+
+    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        super().authenticate(cookies, credential)
+        country = self._cookie("itua").lower()
+        user_token = self._cookie("media-user-token")
+        home_url = self._endpoint("home", country=country)
+        response = self.session.get(home_url)
+        response.raise_for_status()
+
+        match = self.SERVER_DATA_RE.search(response.text)
+        if not match:
+            raise ValueError("Apple TV+ page did not include web configuration")
+        try:
+            server_data = require_object(json.loads(match.group(1)), "web configuration")
+        except json.JSONDecodeError as error:
+            raise ValueError("Apple TV+ returned invalid web configuration JSON") from error
+
+        entries = require_list(server_data.get("data"), "web configuration entries")
+        if not entries:
+            raise ValueError("Apple TV+ returned no web configuration entries")
+        data = require_object(require_object(entries[0], "web configuration entry").get("data"), "web configuration")
+        configure = require_object(data.get("configureParams"), "configure parameters")
+        configuration = require_object(data.get("configuration"), "application configuration")
+        application = require_object(configuration.get("applicationProps"), "application properties")
+        parameter_maps = require_object(application.get("requiredParamsMap"), "required parameter maps")
+        default_parameters = require_object(parameter_maps.get("Default"), "default parameters")
+        if not all(isinstance(key, str) and isinstance(value, str) for key, value in default_parameters.items()):
+            raise ValueError("Apple TV+ returned invalid default parameters")
+
+        self.api_base = self.https_url(configure.get("baseUrl"), "API base")
+        self.api_params = cast(dict[str, str], default_parameters)
+        developer_token = require_string(configure.get("developerToken"), "developer token")
+        self.session.headers.update(
+            {
+                "Authorization": f"Bearer {developer_token}",
+                "media-user-token": user_token,
+                "Origin": "https://tv.apple.com",
+                "Referer": f"{home_url}/",
+            }
+        )
+
+    def _content(self, kind: str) -> JsonObject | None:
+        url = self._endpoint(kind, api=self.api_base, id=self.title_id)
+        response = self.session.get(url, params=self.api_params)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        data = require_object(require_object(response.json(), f"{kind} response").get("data"), f"{kind} data")
+        content = require_object(data.get("content"), f"{kind} content")
+        returned_id = require_string(content.get("id"), f"{kind} identity")
+        if returned_id != self.title_id:
+            raise ValueError(f"Apple TV+ returned {returned_id} instead of {self.title_id}")
+        return content
+
+    @staticmethod
+    def _language(content: JsonObject) -> Language:
+        languages = require_list(content.get("originalSpokenLanguages"), "spoken languages")
+        if not languages:
+            raise ValueError("Apple TV+ returned no spoken language")
+        locale = require_string(require_object(languages[0], "spoken language").get("locale"), "spoken language locale")
+        return Language.get(locale)
+
+    @staticmethod
+    def _year(content: JsonObject) -> int | None:
+        release_date = content.get("releaseDate")
+        if release_date is None:
+            return None
+        if not isinstance(release_date, (int, float)):
+            raise ValueError("Apple TV+ returned invalid release date")
+        return datetime.fromtimestamp(release_date / 1000, tz=MELBOURNE).year
+
+    @staticmethod
+    def _description(content: JsonObject) -> str | None:
+        description = content.get("description")
+        if description is not None and not isinstance(description, str):
+            raise ValueError("Apple TV+ returned invalid description")
+        return description
+
+    def get_titles(self) -> Titles_T:
+        show = self._content("show")
+        if show is not None:
+            return Series(self._episodes(show))
+
+        movie = self._content("movie")
+        if movie is None:
+            raise ValueError(f"Apple TV+ title {self.title_id!r} was not found")
+        if movie.get("type") != "Movie":
+            raise ValueError("Apple TV+ returned invalid movie type")
+        return Movies(
+            [
+                Movie(
+                    id_=self.title_id,
+                    service=self.__class__,
+                    name=require_string(movie.get("title"), "movie title"),
+                    year=self._year(movie),
+                    language=self._language(movie),
+                    data=movie,
+                    description=self._description(movie),
+                )
+            ]
+        )
+
+    def _episodes(self, show: JsonObject) -> list[Episode]:
+        if show.get("type") != "Show":
+            raise ValueError("Apple TV+ returned invalid show type")
+        url = self._endpoint("episodes", api=self.api_base, id=self.title_id)
+        episodes: list[Episode] = []
+        total = self.PAGE_SIZE
+        offset = 0
+        while offset < total:
+            params = {
+                **self.api_params,
+                "nextToken": f"{offset}:{self.PAGE_SIZE}",
+                "includeSeasonSummary": "false",
+                "selectedSeasonEpisodesOnly": "false",
+            }
+            response = self.session.get(url, params=params)
+            response.raise_for_status()
+            data = require_object(require_object(response.json(), "episodes response").get("data"), "episodes data")
+            returned_total = data.get("totalEpisodeCount")
+            if not isinstance(returned_total, int) or returned_total < 1:
+                raise ValueError("Apple TV+ returned invalid episode count")
+            total = returned_total
+            for raw_episode in require_list(data.get("episodes"), "episodes"):
+                episode = require_object(raw_episode, "episode")
+                if require_string(episode.get("showId"), "episode show identity") != self.title_id:
+                    raise ValueError("Apple TV+ returned an episode from another show")
+                season = episode.get("seasonNumber")
+                number = episode.get("episodeNumber")
+                if not isinstance(season, int) or not isinstance(number, int):
+                    raise ValueError("Apple TV+ returned invalid episode numbering")
+                episodes.append(
+                    Episode(
+                        id_=require_string(episode.get("id"), "episode identity"),
+                        service=self.__class__,
+                        title=require_string(episode.get("showTitle"), "show title"),
+                        season=season,
+                        number=number,
+                        name=require_string(episode.get("title"), "episode title"),
+                        year=self._year(episode),
+                        language=self._language(episode),
+                        data=episode,
+                        description=self._description(episode),
+                    )
+                )
+            offset += self.PAGE_SIZE
+        if len(episodes) != total:
+            raise ValueError(f"Apple TV+ returned {len(episodes)} of {total} episodes")
+        return episodes
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        title_id = str(title.id)
+        url = self._endpoint("playables", api=self.api_base, id=title_id)
+        response = self.session.get(url, params=self.api_params)
+        response.raise_for_status()
+        data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
+        playables = [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
+        playable = next((value for value in playables if value.get("canonicalId") == title_id), None)
+        if playable is None:
+            raise ValueError(f"Apple TV+ returned no playable for {title_id}")
+        if playable.get("isEntitledToPlay") is not True:
+            raise RuntimeError("Apple TV+ account is not entitled to play this title")
+
+        assets = require_object(playable.get("assets"), "playable assets")
+        manifest_url = self.https_url(assets.get("hlsUrl"), "HLS manifest")
+        self._playback[title_id] = {
+            "licence_url": self.https_url(assets.get("fpsKeyServerUrl"), "PlayReady licence"),
+            "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
+        }
+        tracks = HLS.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        apple_cdn_tracks = [track for track in tracks if self._uses_apple_cdn(track)]
+        return Tracks(apple_cdn_tracks or list(tracks))
+
+    @staticmethod
+    def _track_url(track: AnyTrack) -> str:
+        value = track.url
+        if isinstance(value, list):
+            if not value:
+                raise ValueError("Apple TV+ returned an empty track URL list")
+            value = value[0]
+        return require_string(value, "track URL")
+
+    @classmethod
+    def _uses_apple_cdn(cls, track: AnyTrack) -> bool:
+        values = parse_qs(urlsplit(cls._track_url(track)).query).get("cdn", [])
+        return bool(values and values[0].startswith("vod-ap-"))
+
+    def _playready_uri(self, track: AnyTrack) -> str:
+        response = self.session.get(self._track_url(track))
+        response.raise_for_status()
+        playlist = m3u8.loads(response.text, uri=response.url)
+        for key in [*(playlist.session_keys or []), *(playlist.keys or [])]:
+            if key and key.keyformat and key.keyformat.lower() in self.PLAYREADY_FORMATS:
+                uri = require_string(key.uri, "PlayReady PSSH")
+                if not uri.startswith("data:text/plain") or ";base64," not in uri:
+                    raise ValueError("Apple TV+ returned an invalid PlayReady PSSH URI")
+                return uri
+        raise ValueError("Apple TV+ media playlist did not contain PlayReady data")
+
+    def get_playready_license(self, *, challenge: bytes | str, title: Title_T, track: AnyTrack) -> str:
+        playback = self._playback.get(str(title.id))
+        if playback is None:
+            raise RuntimeError("Apple TV+ playback data is unavailable for this title")
+        parameters = playback["key_parameters"]
+        adam_id = parameters.get("adamId")
+        service_id = parameters.get("svcId")
+        if not isinstance(adam_id, (str, int)) or not isinstance(service_id, (str, int)):
+            raise ValueError("Apple TV+ returned invalid PlayReady licence parameters")
+        challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
+        response = self.session.post(
+            playback["licence_url"],
+            json={
+                "streaming-request": {
+                    "version": 1,
+                    "streaming-keys": [
+                        {
+                            "challenge": base64.b64encode(challenge_bytes).decode("ascii"),
+                            "key-system": "com.microsoft.playready",
+                            "uri": self._playready_uri(track),
+                            "id": 0,
+                            "lease-action": "start",
+                            "adamId": adam_id,
+                            "isExternal": True,
+                            "svcId": service_id,
+                        }
+                    ],
+                }
+            },
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "PlayReady licence response")
+        streaming_response = require_object(payload.get("streaming-response"), "streaming response")
+        keys = require_list(streaming_response.get("streaming-keys"), "streaming keys")
+        if not keys:
+            raise ValueError("Apple TV+ returned no PlayReady licence")
+        return require_string(require_object(keys[0], "streaming key").get("license"), "PlayReady licence")
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        return Chapters()

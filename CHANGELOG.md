@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added an Apple TV+ service for movie and episode metadata, entitled HLS tracks, and PlayReady licences.
 - Added an ABC iview service for movie and episode metadata, signed HLS tracks, and captions.
 - Added an SBS On Demand service for authenticated episode metadata, direct HLS tracks, and captions.
 - Added a 7plus service for episode metadata, HLS tracks, and subtitles.

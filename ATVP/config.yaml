@@ -1,0 +1,6 @@
+endpoints:
+  home: "https://tv.apple.com/{country}"
+  show: "{api}/uts/v3/shows/{id}"
+  movie: "{api}/uts/v3/movies/{id}"
+  episodes: "{api}/uts/v3/shows/{id}/episodes"
+  playables: "{api}/uts/v3/playables/{id}"
