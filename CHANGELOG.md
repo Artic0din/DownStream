@@ -36,4 +36,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Resolved Stan episode IDs to their parent series catalogue.
 - Made Netflix codec mapping compatible with current Unshackle runtimes.

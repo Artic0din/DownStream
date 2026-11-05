@@ -15,12 +15,12 @@ from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
 from unshackle.core.service import TrackRequest
 from unshackle.core.services import load_service
-from unshackle.core.titles import Movie, Series
+from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.tracks import Tracks, Video
 
 import STAN as stan_module
 from STAN import STAN
-from STAN.session import QueryTokenFilter, StreamLease
+from STAN.session import REQUEST_TIMEOUT_SECONDS, QueryTokenFilter, StreamLease
 
 
 class StubResponse:
@@ -137,6 +137,85 @@ def test_authentication_rejects_expired_cookie() -> None:
         instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
 
 
+def test_episode_input_resolves_parent_series_catalogue() -> None:
+    episode = {
+        "id": "2373668",
+        "title": "Daybreak",
+        "programType": "episode",
+        "seriesId": "51543",
+        "seriesTitle": "Yellowstone",
+        "tvSeasonNumber": 1,
+        "tvSeasonEpisodeNumber": 1,
+    }
+    series = {
+        "id": "51543",
+        "title": "Yellowstone",
+        "programType": "series",
+        "seasons": [{"seasonNumber": 1, "url": "https://api.stan.com.au/programs/v1/legacy/seasons/1"}],
+    }
+    instance = service(
+        "2373668",
+        [
+            StubResponse(episode),
+            StubResponse(series),
+            StubResponse(
+                {
+                    "entries": [
+                        {**episode, "audioTracks": []},
+                        {
+                            **episode,
+                            "id": "2373669",
+                            "title": "Kill the Messenger",
+                            "tvSeasonEpisodeNumber": 2,
+                            "audioTracks": [],
+                        },
+                    ]
+                }
+            ),
+        ],
+    )
+
+    titles = instance.get_titles()
+
+    assert isinstance(titles, Series)
+    assert [title.id for title in titles] == [2373668, 2373669]
+    assert instance.session.calls[1][1].endswith("/programs/51543.json")
+    assert instance.session.calls[1][2]["timeout"] == REQUEST_TIMEOUT_SECONDS
+
+
+def test_episode_input_rejects_missing_parent_series_id() -> None:
+    instance = service(
+        "2373668",
+        [StubResponse({"id": "2373668", "title": "Daybreak", "programType": "episode"})],
+    )
+
+    with pytest.raises(ValueError, match="episode series ID"):
+        instance.get_titles()
+
+
+def test_movie_input_remains_a_direct_catalogue() -> None:
+    instance = service(
+        "7777",
+        [
+            StubResponse(
+                {
+                    "id": "7777",
+                    "title": "Example",
+                    "programType": "movie",
+                    "releaseYear": 2025,
+                    "audioTracks": [],
+                }
+            )
+        ],
+    )
+
+    titles = instance.get_titles()
+
+    assert isinstance(titles, Movies)
+    assert len(titles) == 1
+    assert titles[0].id == 7777
+
+
 def test_series_catalogue_skips_bonus_season_and_maps_episodes() -> None:
     root = {
         "id": "51543",
@@ -157,18 +236,32 @@ def test_series_catalogue_skips_bonus_season_and_maps_episodes() -> None:
         "description": "Episode description",
         "audioTracks": [{"type": "main", "language": {"iso": "en"}}],
     }
-    instance = service("https://app.stan.com.au/programs/51543", [StubResponse(root), StubResponse({"entries": [episode]})])
+    second_episode = {**episode, "id": "2373669", "title": "Kill the Messenger", "tvSeasonEpisodeNumber": 2}
+    instance = service(
+        "https://app.stan.com.au/programs/51543",
+        [
+            StubResponse(root),
+            StubResponse(
+                {
+                    "entries": [episode],
+                    "next": "https://api.stan.com.au/programs/v1/legacy/seasons/1?page=2",
+                }
+            ),
+            StubResponse({"entries": [second_episode]}),
+        ],
+    )
 
     titles = instance.get_titles()
 
     assert isinstance(titles, Series)
-    assert len(titles) == 1
+    assert len(titles) == 2
     assert titles[0].id == 2373668
     assert titles[0].title == "Yellowstone"
     assert titles[0].season == 1
     assert titles[0].number == 1
     assert titles[0].year is None
-    assert len(instance.session.calls) == 2
+    assert titles[1].number == 2
+    assert len(instance.session.calls) == 3
 
 
 def test_catalogue_rejects_provider_supplied_off_host_pagination() -> None:

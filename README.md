@@ -26,7 +26,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Live show catalogue verified; current stream-limit retest tracked in [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Direct-watch catalogue and clear 1080p tracks verified; series catalogues tracked in [#46](https://github.com/Artic0din/unshackle-services/issues/46) |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Direct-episode catalogue and clear tracks verified; series catalogues tracked in [#47](https://github.com/Artic0din/unshackle-services/issues/47) |
-| `STAN` | Stan Australia | Fresh implementation against the current web protocol | Episode catalogue verified; series resolution and renewed cookies tracked in [#48](https://github.com/Artic0din/unshackle-services/issues/48) and [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
+| `STAN` | Stan Australia | Fresh implementation against the current web protocol | Live parent-series catalogue verified; renewed cookies tracked in [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
 | `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Prior complete episode acceptance verified; current private signing configuration tracked in [#50](https://github.com/Artic0din/unshackle-services/issues/50) |
 | `TUBI` | Tubi | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) | Provenance audit required |
 

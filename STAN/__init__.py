@@ -28,7 +28,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
-from .session import StreamLease
+from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
 
 
 JsonObject = dict[str, object]
@@ -134,7 +134,8 @@ class STAN(Service):
         if kind == "movie":
             return Movies([self._movie(root)])
         if kind == "episode":
-            return Series([self._episode(root, require_string(root.get("seriesTitle"), "series title"))])
+            root = self._program(require_string(root.get("seriesId"), "episode series ID"))
+            kind = require_string(root.get("programType"), "parent programme type")
         if kind != "series":
             raise ValueError(f"Stan returned unsupported programme type {kind}")
 
@@ -380,7 +381,7 @@ class STAN(Service):
     ) -> JsonObject:
         provider_url = self._provider_url(url, "provider URL")
         try:
-            response = self.session.request(method, provider_url, params=params)
+            response = self.session.request(method, provider_url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
             payload = response.json()
         except (requests.RequestException, ValueError, json.JSONDecodeError):
             raise ValueError("Stan network request failed or returned invalid JSON") from None
