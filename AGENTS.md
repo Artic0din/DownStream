@@ -14,3 +14,8 @@ Before implementing or reviewing provider code:
 
 Do not treat documentation review as runtime proof.
 Focused synthetic tests and separately reported live-provider evidence are still required.
+
+## Scope discipline
+
+Apply YAGNI: implement only behaviour required by the current provider issue and verified operating needs.
+Do not add speculative abstractions, configuration, compatibility layers, or extension points; add them only when a concrete second use case requires them.
