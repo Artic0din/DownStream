@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added an SBS On Demand service for authenticated episode metadata, direct HLS tracks, and captions.
 - Added a 7plus service for episode metadata, HLS tracks, and subtitles.
 - Added the Unshackle 6-compatible 9Now service with episode, DASH, caption, and DRM support.
 - Added a fresh Unshackle 6 TEN service for authenticated 10 Play catalogue and HLS downloads.

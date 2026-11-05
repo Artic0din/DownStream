@@ -1,0 +1,3 @@
+endpoints:
+  auth: https://auth.sbs.com.au/login
+  playback: https://playback.pr.sbsod.com/stream/{id}
