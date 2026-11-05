@@ -1,0 +1,16 @@
+device_type: AOAGZA014O5RE
+
+stacks:
+  na: atv-ps.primevideo.com
+  eu: atv-ps-eu.primevideo.com
+  fe: atv-ps-fe.primevideo.com
+
+endpoints:
+  home: https://www.primevideo.com/
+  configuration: /acm/GetConfiguration/WebClient
+  details: https://www.primevideo.com/gp/video/api/getDetailPage
+  widgets: https://www.primevideo.com/gp/video/api/getDetailWidgets
+  metadata: https://www.primevideo.com/api/enrichItemMetadata
+  playback: /playback/prs/GetVodPlaybackResources
+  widevine_license: /playback/drm-vod/GetWidevineLicense
+  playready_license: /playback/drm-vod/GetPlayReadyLicense

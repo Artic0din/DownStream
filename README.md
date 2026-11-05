@@ -14,7 +14,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | Tag | Provider | Preferred starting point | Status |
 | --- | --- | --- | --- |
 | `AMZM` | Amazon Movies | [`n0stal6ic/AMZM`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZM) | Licence audit required |
-| `AMZN` | Amazon Prime Video | [`n0stal6ic/AMZN`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZN) and [`ncxcy/AMZN`](https://github.com/ncxcy/Unshackle-Services/tree/main/AMZN) | Licence and provenance audit required |
+| `AMZN` | Amazon Prime Video | Fresh implementation against Unshackle 6 and the provider protocol | Synthetic coverage complete; live catalogue and entitlement rejection verified |
 | `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Fresh implementation after provenance audit |
 | `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview) and [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py) | Fresh implementation from licensed references |
 | `BINGE` | Binge Australia | No clean replacement supplied | Fresh implementation required |
@@ -42,6 +42,9 @@ directories:
 
 Each provider lives in a folder matching its service class and tag, such as `NINE/__init__.py` defining `class NINE`.
 The first configured source defining a tag wins.
+
+AMZN uses browser cookies and the web-player DASH SDR path.
+Registered-device UHD and HDR flows are outside the current implementation.
 
 TEN also requires its public client signing value in private configuration:
 

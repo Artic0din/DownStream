@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import click
+from langcodes import Language
+
+from AMZN import AMZN
+from unshackle.core.services import load_service
+from unshackle.core.titles import Movies, Series
+from unshackle.core.tracks import Chapters, Subtitle, Tracks
+
+
+class FakeResponse:
+    def __init__(self, payload: object, *, status_code: int = 200) -> None:
+        self.payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> object:
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self, *responses: FakeResponse) -> None:
+        self.responses = list(responses)
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("GET", url, kwargs))
+        return self.responses.pop(0)
+
+    def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("POST", url, kwargs))
+        return self.responses.pop(0)
+
+
+def make_service(*responses: FakeResponse) -> AMZN:
+    service = object.__new__(AMZN)
+    service.title = "0FQ3FRT54P5UTYEE2JNMN6KOEA"
+    service.session = FakeSession(*responses)
+    service.config = {
+        "device_type": "WEB-DEVICE",
+        "endpoints": {
+            "home": "https://www.primevideo.test/",
+            "details": "https://www.primevideo.test/gp/video/api/getDetailPage",
+            "widgets": "https://www.primevideo.test/gp/video/api/getDetailWidgets",
+            "metadata": "https://www.primevideo.test/api/enrichItemMetadata",
+            "playback": "https://playback.primevideo.test/playback/prs/GetVodPlaybackResources",
+            "widevine_license": "https://playback.primevideo.test/playback/drm-vod/GetWidevineLicense",
+            "playready_license": "https://playback.primevideo.test/playback/drm-vod/GetPlayReadyLicense",
+        },
+    }
+    service.endpoints = service.config["endpoints"]
+    service.device_id = "device-id"
+    service.marketplace_id = "marketplace-id"
+    service.drm_type = "Widevine"
+    return service
+
+
+def movie_payload() -> dict[str, object]:
+    return {
+        "widgets": {
+            "pageContext": {"subPageType": "Movie"},
+            "productDetails": {
+                "detail": {
+                    "catalogId": "amzn1.dv.gti.movie-1234",
+                    "title": "The Map That Leads to You",
+                    "releaseYear": 2025,
+                    "synopsis": "A film.",
+                }
+            },
+        }
+    }
+
+
+def series_payload() -> dict[str, object]:
+    return {
+        "widgets": {
+            "pageContext": {"subPageType": "Season"},
+            "productDetails": {
+                "detail": {
+                    "catalogId": "amzn1.dv.gti.season-1234",
+                    "title": "Mystery City - Season 1",
+                    "parentTitle": "Mystery City",
+                    "seasonNumber": 1,
+                }
+            },
+            "episodeList": {
+                "episodes": [
+                    {
+                        "self": {"sequenceNumber": 1},
+                        "detail": {
+                            "catalogId": "amzn1.dv.gti.episode-1234",
+                            "title": "Just Add Opposites",
+                            "releaseYear": 2020,
+                            "synopsis": "An episode.",
+                        },
+                    }
+                ]
+            },
+        }
+    }
+
+
+def test_unshackle_loader_finds_amzn_service() -> None:
+    service_class = load_service(Path(__file__).parents[1] / "__init__.py")
+
+    assert service_class.__name__ == "AMZN"
+    assert service_class.cli.name == "AMZN"
+    assert service_class.AUTH_METHODS == ("cookies",)
+
+
+def test_parse_title_accepts_prime_video_ids_and_urls() -> None:
+    assert AMZN.parse_title("0FQ3FRT54P5UTYEE2JNMN6KOEA") == "0FQ3FRT54P5UTYEE2JNMN6KOEA"
+    assert AMZN.parse_title("https://www.primevideo.com/detail/0FQ3FRT54P5UTYEE2JNMN6KOEA") == (
+        "0FQ3FRT54P5UTYEE2JNMN6KOEA"
+    )
+
+    with pytest.raises(ValueError, match="Prime Video title ID or URL"):
+        AMZN.parse_title("https://example.com/detail/0FQ3FRT54P5UTYEE2JNMN6KOEA")
+
+    with pytest.raises(ValueError, match="Prime Video title ID or URL"):
+        AMZN.parse_title("https://amazon.evil.example/detail/0FQ3FRT54P5UTYEE2JNMN6KOEA")
+
+
+def test_get_titles_maps_movie_without_guessing_original_language() -> None:
+    service = make_service(FakeResponse(movie_payload()))
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Movies)
+    assert titles[0].id == "amzn1.dv.gti.movie-1234"
+    assert titles[0].name == "The Map That Leads to You"
+    assert titles[0].year == 2025
+    assert titles[0].language is None
+    assert titles[0].description == "A film."
+
+
+def test_get_titles_maps_series_episode() -> None:
+    service = make_service(FakeResponse(series_payload()))
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series)
+    assert titles[0].id == "amzn1.dv.gti.episode-1234"
+    assert titles[0].title == "Mystery City"
+    assert titles[0].season == 1
+    assert titles[0].number == 1
+    assert titles[0].name == "Just Add Opposites"
+    assert titles[0].language is None
+
+
+def test_get_titles_follows_episode_pagination() -> None:
+    first_page = series_payload()
+    first_page["widgets"]["episodeList"]["actions"] = {"pagination": [{"tokenType": "NextPage", "token": "page-2"}]}
+    second_page = {
+        "widgets": {
+            "episodeList": {
+                "episodes": [
+                    {
+                        "self": {"sequenceNumber": 2},
+                        "detail": {
+                            "catalogId": "amzn1.dv.gti.episode-5678",
+                            "title": "Just Add Numbers",
+                            "releaseYear": 2020,
+                        },
+                    }
+                ],
+                "actions": {"pagination": []},
+            }
+        }
+    }
+    service = make_service(FakeResponse(first_page), FakeResponse(second_page))
+
+    titles = service.get_titles()
+
+    assert [episode.id for episode in titles] == [
+        "amzn1.dv.gti.episode-1234",
+        "amzn1.dv.gti.episode-5678",
+    ]
+    pagination_call = service.session.calls[1]
+    assert pagination_call[0:2] == (
+        "GET",
+        "https://www.primevideo.test/gp/video/api/getDetailWidgets",
+    )
+    assert pagination_call[2]["params"]["titleID"] == service.title
+    assert json.loads(pagination_call[2]["params"]["widgets"]) == [
+        {"widgetType": "EpisodeList", "widgetToken": "page-2"}
+    ]
+
+
+def test_get_tracks_rejects_preroll_when_account_lacks_entitlement() -> None:
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.movie-1234": {
+                "playbackActions": [],
+                "prerollsEnvelope": {"playbackEnvelope": "preview-only"},
+                "entitlementCues": {"focusMessage": {"message": "Free trial, rent or buy"}},
+            }
+        }
+    }
+    service = make_service(FakeResponse(metadata))
+    title = SimpleNamespace(
+        id="amzn1.dv.gti.movie-1234",
+        language=None,
+        data={},
+    )
+
+    with pytest.raises(click.ClickException, match="Free trial, rent or buy"):
+        service.get_tracks(title)
+
+
+def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.movie-1234": {
+                "playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}]
+            }
+        }
+    }
+    playback = {
+        "sessionization": {"sessionHandoffToken": "session-token"},
+        "vodPlaybackUrls": {
+            "result": {
+                "playbackUrls": {
+                    "urlSets": [
+                        {"cdn": "Cloudfront", "url": "https://media.example.test/cloudfront.mpd"},
+                        {"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"},
+                    ],
+                    "urlMetadata": {"streamingProtocol": "DASH"},
+                }
+            }
+        },
+        "timedTextUrls": {
+            "result": {
+                "subtitleUrls": [
+                    {
+                        "trackGroupId": "sub-1",
+                        "languageCode": "en-US",
+                        "type": "SDH",
+                        "subtype": "Subtitle",
+                        "url": "https://media.example.test/subtitles.ttml",
+                    }
+                ],
+                "forcedNarrativeUrls": [],
+            }
+        },
+        "transitionTimecodes": {"result": {"events": [{"eventType": "END_CREDITS", "startTimeMs": 7_200_000}]}},
+    }
+    service = make_service(FakeResponse(metadata), FakeResponse(playback))
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
+    manifest_tracks = Tracks(
+        Subtitle(
+            url="https://media.example.test/manifest-subtitle.vtt",
+            language=Language.get("en-US"),
+            codec=Subtitle.Codec.WebVTT,
+        )
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **_: manifest_tracks)
+
+    with patch("AMZN.DASH.from_url", return_value=manifest) as from_url:
+        tracks = service.get_tracks(title)
+
+    from_url.assert_called_once_with(url="https://media.example.test/manifest.mpd", session=service.session)
+    assert len(tracks.subtitles) == 2
+    assert tracks.subtitles[1].sdh is True
+    assert tracks.subtitles[1].codec == Subtitle.Codec.TimedTextMarkupLang
+    assert tracks.subtitles[0].data["amzn"]["playback_envelope"] == "full-title-envelope"
+    assert tracks.subtitles[0].data["amzn"]["session_handoff_token"] == "session-token"
+    assert title.data["amzn_transitions"] == playback["transitionTimecodes"]["result"]["events"]
+    playback_call = service.session.calls[1]
+    assert playback_call[0:2] == (
+        "POST",
+        "https://playback.primevideo.test/playback/prs/GetVodPlaybackResources",
+    )
+    assert playback_call[2]["params"]["marketplaceID"] == "marketplace-id"
+
+
+@pytest.mark.parametrize(
+    ("system", "response_key", "challenge"),
+    (("widevine", "widevineLicense", b"challenge"), ("playready", "playReadyLicense", "challenge")),
+)
+def test_license_returns_provider_payload_and_forwards_session_handoff(
+    system: str,
+    response_key: str,
+    challenge: bytes | str,
+) -> None:
+    service = make_service(FakeResponse({response_key: {"license": "base64-license"}}))
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234")
+    track = SimpleNamespace(
+        data={
+            "amzn": {
+                "playback_envelope": "full-title-envelope",
+                "session_handoff_token": "session-token",
+            }
+        },
+        kid=None,
+    )
+
+    license_payload = getattr(service, f"get_{system}_license")(challenge=challenge, title=title, track=track)
+
+    assert license_payload == "base64-license"
+    request = service.session.calls[0]
+    assert request[0:2] == (
+        "POST",
+        service.endpoints[f"{system}_license"],
+    )
+    assert request[2]["json"]["licenseChallenge"] == "Y2hhbGxlbmdl"
+    assert request[2]["json"]["sessionHandoffToken"] == "session-token"
+
+
+def test_get_chapters_maps_transition_ranges() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_INTRO", "startTimeMs": 10_000, "endTimeMs": 70_000},
+                {"eventType": "END_CREDITS", "startTimeMs": 7_200_000},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert isinstance(chapters, Chapters)
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Intro", "00:00:10.000"),
+        ("Main Content", "00:01:10.000"),
+        ("Credits", "02:00:00.000"),
+    ]
