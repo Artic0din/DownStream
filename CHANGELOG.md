@@ -27,3 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Moved the ignored documentation mirror to a visible `reference/` directory.
 - Added provider-focused contribution guidance, development instructions, issue forms, and a pull request template.
 - Added YAGNI scope discipline to the repository instructions.
+
+### Fixed
+
+- Made Netflix codec mapping compatible with current Unshackle runtimes.

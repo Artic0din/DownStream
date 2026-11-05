@@ -66,6 +66,29 @@ def optional_string(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _video_codec(profile: str) -> Video.Codec:
+    if profile.lower().strip().startswith(("h264", "playready-h264")):
+        return Video.Codec.AVC
+    raise ValueError(f"Netflix returned unsupported video profile {profile!r}")
+
+
+def _audio_codec(profile: str) -> Audio.Codec:
+    profile = profile.lower().strip()
+    if profile.startswith("heaac"):
+        return Audio.Codec.AAC
+    if profile.startswith("dd-"):
+        return Audio.Codec.AC3
+    if profile.startswith("ddplus"):
+        return Audio.Codec.EC3
+    raise ValueError(f"Netflix returned unsupported audio profile {profile!r}")
+
+
+def _subtitle_codec(profile: str) -> Subtitle.Codec:
+    if profile.lower().strip().startswith("webvtt"):
+        return Subtitle.Codec.WebVTT
+    raise ValueError(f"Netflix returned unsupported subtitle profile {profile!r}")
+
+
 class NF(Service):
     """Netflix (https://www.netflix.com).
 
@@ -312,7 +335,7 @@ class NF(Service):
                 Video(
                     id_=require_string(stream.get("downloadable_id"), "video ID"),
                     url=url,
-                    codec=Video.Codec.from_netflix_profile(profile),
+                    codec=_video_codec(profile),
                     range_=Video.Range.SDR,
                     bitrate=require_number(stream.get("bitrate"), "video bitrate") * 1000,
                     width=int(require_number(stream.get("res_w"), "video width")),
@@ -347,7 +370,7 @@ class NF(Service):
                     Audio(
                         id_=require_string(stream.get("downloadable_id"), "audio ID"),
                         url=url,
-                        codec=Audio.Codec.from_netflix_profile(profile),
+                        codec=_audio_codec(profile),
                         language=language,
                         is_original_lang=language.language == original_language.language,
                         bitrate=require_number(stream.get("bitrate"), "audio bitrate") * 1000,
@@ -384,7 +407,7 @@ class NF(Service):
                 Subtitle(
                     id_=require_string(subtitle_id, "subtitle ID"),
                     url=url,
-                    codec=Subtitle.Codec.from_netflix_profile(profile),
+                    codec=_subtitle_codec(profile),
                     language=language,
                     forced=subtitle.get("isForcedNarrative") is True,
                     cc=is_closed_caption,

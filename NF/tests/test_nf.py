@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from http.cookiejar import CookieJar
 from pathlib import Path
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
-from NF import NF
+from NF import NF, _audio_codec, _subtitle_codec, _video_codec
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
@@ -287,7 +288,10 @@ def test_get_titles_maps_series_episodes() -> None:
     assert titles[0].number == 2
 
 
-def test_get_tracks_maps_manifest_and_preserves_license_context() -> None:
+def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(Video.Codec, "from_netflix_profile", raising=False)
+    monkeypatch.delattr(Audio.Codec, "from_netflix_profile", raising=False)
+    monkeypatch.delattr(Subtitle.Codec, "from_netflix_profile", raising=False)
     service = make_service(
         FakeResponse(
             {
@@ -338,6 +342,32 @@ def test_get_tracks_maps_manifest_and_preserves_license_context() -> None:
         "playready-h264mpl30-dash",
         "webvtt-lssdh-ios8",
     ]
+
+
+@pytest.mark.parametrize(
+    ("mapper", "profile", "expected"),
+    [
+        (_video_codec, "playready-h264hpl40-dash", Video.Codec.AVC),
+        (_audio_codec, "heaac-2-dash", Audio.Codec.AAC),
+        (_audio_codec, "dd-5.1-dash", Audio.Codec.AC3),
+        (_audio_codec, "ddplus-5.1-dash", Audio.Codec.EC3),
+        (_subtitle_codec, "webvtt-lssdh-ios8", Subtitle.Codec.WebVTT),
+    ],
+)
+def test_netflix_profiles_map_to_unshackle_codecs(
+    mapper: Callable[[str], Video.Codec | Audio.Codec | Subtitle.Codec],
+    profile: str,
+    expected: Video.Codec | Audio.Codec | Subtitle.Codec,
+) -> None:
+    assert mapper(profile) == expected
+
+
+@pytest.mark.parametrize("mapper", [_video_codec, _audio_codec, _subtitle_codec])
+def test_netflix_profile_mappers_reject_unknown_values(
+    mapper: Callable[[str], Video.Codec | Audio.Codec | Subtitle.Codec],
+) -> None:
+    with pytest.raises(ValueError, match="unsupported"):
+        mapper("unknown-profile")
 
 
 def test_get_chapters_uses_intro_and_credits_markers() -> None:
