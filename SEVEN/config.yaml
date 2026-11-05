@@ -1,0 +1,12 @@
+endpoints:
+  content: https://component-cdn.swm.digital/content/{path}
+  playback: https://videoservice.swm.digital/playback
+
+market_id: "4"
+
+playback:
+  app_id: 7plus
+  account_id: 5303576322001
+  device_type: web
+  platform_type: web
+  delivery_id: csai

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added a 7plus service for episode metadata, HLS tracks, and subtitles.
 - Documented the twelve-provider Unshackle 6 service migration inventory and source policy.
 - Expanded the inventory to sixteen services and recorded preferred clean-source candidates.
 - Required provider changes to be checked against the ignored local mirror of the official Unshackle documentation.
