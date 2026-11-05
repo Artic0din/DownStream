@@ -1,0 +1,8 @@
+base_url: https://www.paramountplus.com
+
+endpoints:
+  home: /home/
+
+widevine:
+  host: cbsi.live.ott.irdeto.com
+  path: /widevine/getlicense

@@ -4,7 +4,7 @@ Private provider adapters for Unshackle 6.
 
 This repository keeps provider-specific code behind Unshackle's service interface so the core can follow upstream.
 It replaces the service portion of the archived `Artic0din/unshackled` integration repository.
-TEN joins the fresh SEVEN and NINE adapters; [issue #1](https://github.com/Artic0din/unshackle-services/issues/1) tracks the remaining migration.
+Fresh provider implementations replace archived integrations as their current contracts are verified; [issue #1](https://github.com/Artic0din/unshackle-services/issues/1) tracks the remaining migration.
 
 ## Service inventory
 
@@ -23,7 +23,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Synthetic coverage complete; live provider evidence pending |
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Implemented fresh from an Unlicense protocol reference |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived and unlicensed |
-| `PMTP` | Paramount+ Australia | No clean replacement supplied | Fresh implementation required |
+| `PMTP` | Paramount+ Australia | Fresh implementation against Unshackle 6 and the current Australian web contract | Synthetic coverage complete; live catalogue, tracks, Widevine, and sample playback verified |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Implemented fresh from an MIT protocol reference |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Fresh implementation from a licensed reference |
 | `STAN` | Stan Australia | Fresh implementation against the current web protocol | Synthetic coverage complete; live catalogue verified |

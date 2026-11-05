@@ -1,0 +1,292 @@
+import json
+from http.cookiejar import CookieJar
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from langcodes import Language
+from lxml.etree import fromstring
+from unshackle.core.service import Service
+from unshackle.core.services import load_service
+from unshackle.core.titles import Movies, Series
+from unshackle.core.tracks import Audio, Chapters, Tracks, Video
+
+from PMTP import PMTP
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        *,
+        text: str = "",
+        content: bytes = b"",
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.text = text
+        self.content = content
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
+class FakeSession:
+    def __init__(self, *responses: FakeResponse) -> None:
+        self.responses = list(responses)
+        self.calls: list[tuple[str, str, dict[str, object]]] = []
+
+    def get(self, url: str, **kwargs: object) -> FakeResponse:
+        self.calls.append(("GET", url, kwargs))
+        return self.responses.pop(0)
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
+        self.calls.append(("POST", url, kwargs))
+        return self.responses.pop(0)
+
+
+def playback_page(*, episode: bool = False, entitled: bool = True) -> str:
+    content_id = "episode_1234" if episode else "movie_1234"
+    api_metadata: dict[str, object] = {
+        "contentId": content_id,
+        "title": "Example Episode" if episode else "Example Movie",
+        "description": "Provider description",
+        "mediaType": "Full Episode" if episode else "Movie",
+        "fullEpisode": True,
+        "isLive": False,
+        "streamingUrl": "https://media.example.test/content/manifest.mpd?session=temporary",
+    }
+    if episode:
+        api_metadata.update(
+            {
+                "seriesTitle": "Example Series",
+                "seasonNum": 2,
+                "episodeNum": 3,
+                "label": "Example Episode",
+            }
+        )
+    else:
+        api_metadata["originalReleaseYear"] = 0
+
+    metadata = {
+        "contentId": content_id,
+        "isServiceAllowed": entitled,
+        "playbackEvents": {
+            "openCreditStartTime": 10_000,
+            "openCreditEndTimeMs": 70_000,
+            "endCreditChapterTimeMs": 3_000_000,
+        },
+    }
+    drm = {
+        "success": True,
+        "url": f"https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId={content_id}&session=temporary",
+        "streamingUrl": api_metadata["streamingUrl"],
+    }
+    video = {"apiMetadata": api_metadata, "metaData": metadata, "drm": drm}
+    return f"CBS.Registry.Watchlist.video = {json.dumps(video)};"
+
+
+def make_service(*responses: FakeResponse, episode: bool = False) -> PMTP:
+    service = object.__new__(PMTP)
+    service.content_id = "episode_1234" if episode else "movie_1234"
+    service.content_kind = "shows" if episode else "movies"
+    service.title_path = f"{service.content_kind}/video/{service.content_id}"
+    service.config = {
+        "base_url": "https://www.paramountplus.com",
+        "endpoints": {"home": "/home/"},
+        "widevine": {"host": "cbsi.live.ott.irdeto.com", "path": "/widevine/getlicense"},
+    }
+    service.session = FakeSession(*responses)
+    service.licence_urls = {}
+    service.playready = False
+    return service
+
+
+def test_service_discovery_and_url_boundary() -> None:
+    service_class = load_service(Path(__file__).parents[1] / "__init__.py")
+
+    assert service_class.__name__ == "PMTP"
+    assert service_class.cli.name == "PMTP"
+    assert PMTP.parse_title_url("https://www.paramountplus.com/au/movies/video/movie_1234/") == (
+        "movies",
+        "movie_1234",
+        "movies/video/movie_1234",
+    )
+    assert PMTP.parse_title_url("https://www.paramountplus.com/au/shows/example-series/video/episode_1234/") == (
+        "shows",
+        "episode_1234",
+        "shows/example-series/video/episode_1234",
+    )
+
+    with pytest.raises(ValueError, match=r"Paramount\+ Australia movie or episode URL"):
+        PMTP.parse_title_url("https://example.test/au/movies/video/movie_1234/")
+
+
+def test_cookie_authentication_requires_an_entitled_australian_session() -> None:
+    page = """
+        CBS.UserAuthStatus = true;
+        CBS.Registry.userSubscriptionCountry = "AU";
+        CBS.Registry.region = { property: "AU" };
+        CBS.Registry.user.sub_status = "SUBSCRIBER";
+    """
+    service = make_service(FakeResponse(text=page))
+
+    with patch.object(Service, "authenticate") as base_authenticate:
+        service.authenticate(CookieJar(), None)
+
+    base_authenticate.assert_called_once()
+    assert service.session.calls[0][1] == "https://www.paramountplus.com/home/"
+
+    service = make_service(FakeResponse(text=page.replace("SUBSCRIBER", "EXPIRED")))
+    with patch.object(Service, "authenticate"), pytest.raises(ValueError, match="active subscription"):
+        service.authenticate(CookieJar(), None)
+
+
+@pytest.mark.parametrize("episode", [False, True])
+def test_titles_map_only_full_entitled_content(episode: bool) -> None:
+    service = make_service(FakeResponse(text=playback_page(episode=episode)), episode=episode)
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series if episode else Movies)
+    assert len(titles) == 1
+    assert titles[0].id == service.content_id
+    assert titles[0].description == "Provider description"
+    assert titles[0].data == {
+        "title_path": service.title_path,
+        "playback_events": {
+            "openCreditStartTime": 10_000,
+            "openCreditEndTimeMs": 70_000,
+            "endCreditChapterTimeMs": 3_000_000,
+        },
+    }
+    if episode:
+        assert titles[0].title == "Example Series"
+        assert titles[0].season == 2
+        assert titles[0].number == 3
+    else:
+        assert titles[0].name == "Example Movie"
+        assert titles[0].year is None
+
+    service = make_service(FakeResponse(text=playback_page(episode=episode, entitled=False)), episode=episode)
+    with pytest.raises(ValueError, match="not entitled"):
+        service.get_titles()
+
+
+def test_tracks_use_the_current_manifest_and_scoped_widevine_url() -> None:
+    service = make_service(
+        FakeResponse(text=playback_page()),
+        FakeResponse(text=playback_page()),
+        FakeResponse(text="<MPD />"),
+    )
+    title = service.get_titles()[0]
+    tracks = Tracks(
+        [
+            Video(
+                "https://media.example.test/video.mp4",
+                Language.get("pt-BR"),
+                codec=Video.Codec.AVC,
+                range_=Video.Range.SDR,
+                bitrate=1_000_000,
+                width=1920,
+                height=1080,
+                id_="video-1",
+            ),
+            Audio(
+                "https://media.example.test/audio.mp4",
+                Language.get("pt-BR"),
+                codec=Audio.Codec.AAC,
+                bitrate=128_000,
+                channels=2,
+                id_="audio-1",
+            ),
+        ]
+    )
+    manifest_xml = fromstring(
+        b"""
+        <MPD>
+          <Period id="content">
+            <AdaptationSet contentType="video">
+              <Representation id="video" mimeType="video/mp4" />
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" lang="pt-BR">
+              <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main" />
+              <Representation id="audio" mimeType="audio/mp4" />
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+    )
+    captured: dict[str, object] = {}
+
+    class FakeManifest:
+        manifest = manifest_xml
+
+        def to_tracks(self, language: Language) -> Tracks:
+            captured["language"] = language
+            return tracks
+
+    with patch("PMTP.DASH.from_text", return_value=FakeManifest()):
+        returned_tracks = service.get_tracks(title)
+
+    assert returned_tracks is tracks
+    assert str(captured["language"]) == "pt-BR"
+    assert service.licence_urls == {
+        "movie_1234": "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234&session=temporary"
+    }
+    assert service.session.calls[-1] == (
+        "GET",
+        "https://media.example.test/content/manifest.mpd?session=temporary",
+        {"allow_redirects": False, "timeout": 30},
+    )
+
+
+def test_foreign_manifest_and_licence_endpoints_are_rejected() -> None:
+    foreign_manifest = playback_page().replace("https://media.example.test", "http://127.0.0.1")
+    service = make_service(FakeResponse(text=foreign_manifest))
+    title = SimpleNamespace(id="movie_1234", language=None, data={"title_path": service.title_path})
+
+    with pytest.raises(ValueError, match="secure DASH manifest"):
+        service.get_tracks(title)
+
+    foreign_licence = playback_page().replace("cbsi.live.ott.irdeto.com", "licence.example.test")
+    service = make_service(FakeResponse(text=foreign_licence))
+    with pytest.raises(ValueError, match="Widevine licence"):
+        service.get_tracks(title)
+
+
+def test_chapters_and_licence_response_are_bounded() -> None:
+    service = make_service(FakeResponse(content=b"licence", headers={"Content-Type": "application/octet-stream"}))
+    title = SimpleNamespace(
+        id="movie_1234",
+        data={
+            "playback_events": {
+                "openCreditStartTime": 10_000,
+                "openCreditEndTimeMs": 70_000,
+                "previewStartTimeMs": 70_000,
+                "unknown": 80_000,
+            }
+        },
+    )
+    service.licence_urls[title.id] = "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234"
+
+    chapters = service.get_chapters(title)
+    licence = service.get_widevine_license(challenge=b"challenge", title=title, track=object())
+
+    assert isinstance(chapters, Chapters)
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Opening Credits", "00:00:10.000"),
+        ("End of Opening Credits", "00:01:10.000"),
+    ]
+    assert licence == b"licence"
+    assert service.session.calls[-1][2] == {
+        "allow_redirects": False,
+        "data": b"challenge",
+        "headers": {"Content-Type": "application/octet-stream"},
+        "timeout": 30,
+    }
+
+    service = make_service(FakeResponse(status_code=403, headers={"Content-Type": "application/json"}))
+    service.licence_urls[title.id] = "https://cbsi.live.ott.irdeto.com/widevine/getlicense?ContentId=movie_1234"
+    with pytest.raises(ValueError, match=r"denied \(HTTP 403\)"):
+        service.get_widevine_license(challenge=b"challenge", title=title, track=object())
