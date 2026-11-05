@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from langcodes import Language
+from requests.cookies import RequestsCookieJar
+from yaml import safe_load
+
+from HMAX import HMAX
+from unshackle.core.service import Service
+from unshackle.core.services import load_service
+from unshackle.core.tracks import Chapters, Tracks, Video
+
+
+CONFIG = {
+    "endpoints": {
+        "bootstrap": "https://api.example.test/bootstrap",
+        "content": "https://api.example.test/cms/routes/{content_type}/{content_id}?include=default",
+        "collection": "https://api.example.test/cms/collections/{collection_id}?include=default&pf[show.id]={content_id}&{parameter}",
+        "playback": "https://api.example.test/playback",
+    },
+    "headers": {"Accept": "application/json"},
+    "device": {
+        "headers": {"x-device-info": "hmax/test ({device_id})"},
+        "playback": {
+            "app_bundle": "hmax",
+            "platform": "WEB",
+            "device_type": "web",
+            "make": "desktop",
+            "model": "desktop",
+            "browser": "Firefox",
+            "browser_version": "153.0",
+            "os_name": "Windows",
+            "os_version": "NT 10.0",
+            "player_sdk": "Beam Player Desktop",
+            "player_version": "7.8.0",
+            "media_engine": "GLUON_BROWSER",
+            "media_engine_version": "9.0.0",
+            "width": 1920,
+            "height": 1080,
+        },
+    },
+    "ace_region": "AU-VIC",
+    "ace_tier": "SL",
+    "ace_flags": "1---",
+    "time_zone": "Australia/Melbourne",
+}
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        *,
+        payload: dict[str, Any] | None = None,
+        content: bytes = b"",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.payload = payload
+        self.content = content
+        self.headers = headers or {}
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        if self.payload is None:
+            raise AssertionError("No JSON payload configured")
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self, responses: dict[tuple[str, str], FakeResponse]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.cookies = RequestsCookieJar()
+        self.headers: dict[str, str] = {}
+
+    def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("GET", url, kwargs))
+        return self.responses[("GET", url)]
+
+    def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append(("POST", url, kwargs))
+        return self.responses[("POST", url)]
+
+
+def service_with(title: str, session: FakeSession) -> HMAX:
+    service = object.__new__(HMAX)
+    service.content_type, service.content_id = HMAX.parse_title(title)
+    service.config = CONFIG
+    service.session = session
+    service.device_id = "device-id"
+    service.drm_system = "widevine"
+    service._api_headers = {}
+    return service
+
+
+def episode_payload() -> dict[str, Any]:
+    return {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "variant-genre-generic-show-blueprint-page", "title": "The Example"},
+            },
+            {
+                "id": "episodes-collection",
+                "type": "collection",
+                "attributes": {
+                    "alias": "generic-show-page-rail-episodes-tabbed-content",
+                    "component": {
+                        "filters": [
+                            {
+                                "id": "seasonNumber",
+                                "initiallySelectedOptionIds": ["1"],
+                                "options": [
+                                    {"id": "1", "parameter": "pf[seasonNumber]=1", "value": "1"},
+                                    {"id": "2", "parameter": "pf[seasonNumber]=2", "value": "2"},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            },
+            {
+                "id": "episode-2",
+                "type": "video",
+                "attributes": {
+                    "videoType": "EPISODE",
+                    "name": "Second",
+                    "seasonNumber": 1,
+                    "episodeNumber": 2,
+                    "airDate": "2026-11-02T00:01:00Z",
+                },
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": "edit-2"}},
+                },
+            },
+            {
+                "id": "extra-1",
+                "type": "video",
+                "attributes": {"videoType": "EXTRA", "name": "Trailer"},
+                "relationships": {"show": {"data": {"id": "show-id"}}},
+            },
+            {
+                "id": "episode-1",
+                "type": "video",
+                "attributes": {
+                    "videoType": "EPISODE",
+                    "name": "First",
+                    "seasonNumber": 1,
+                    "episodeNumber": 1,
+                    "airDate": "2026-11-01T00:01:00Z",
+                },
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": "edit-1"}},
+                },
+            },
+        ]
+    }
+
+
+def test_unshackle_discovers_hmax_service() -> None:
+    service_class = load_service(Path("HMAX/__init__.py"))
+
+    assert issubclass(service_class, Service)
+    assert service_class.__name__ == "HMAX"
+    assert HMAX.cli.name == "HMAX"
+    assert HMAX.AUTH_METHODS == ("cookies",)
+
+
+def test_checked_in_accept_header_has_no_literal_quotes() -> None:
+    config = safe_load(Path("HMAX/config.yaml").read_text())
+
+    assert config["headers"]["Accept"] == "application/json, text/plain, */*"
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("show/93ba22b1-833e-47ba-ae94-8ee7b9eefa9a", ("show", "93ba22b1-833e-47ba-ae94-8ee7b9eefa9a")),
+        (
+            "https://www.hbomax.com/de/de/movie/80bc4915-c826-499f-9961-b422b17559b6",
+            ("movie", "80bc4915-c826-499f-9961-b422b17559b6"),
+        ),
+    ],
+)
+def test_parse_title_accepts_current_hbo_max_paths(title: str, expected: tuple[str, str]) -> None:
+    assert HMAX.parse_title(title) == expected
+
+
+def test_parse_title_rejects_untrusted_hosts() -> None:
+    with pytest.raises(ValueError, match="HBO Max show or movie"):
+        HMAX.parse_title("https://example.com/show/93ba22b1-833e-47ba-ae94-8ee7b9eefa9a")
+
+
+def test_authenticate_uses_st_cookie_and_bootstrap_state() -> None:
+    bootstrap_url = CONFIG["endpoints"]["bootstrap"]
+    session = FakeSession({("POST", bootstrap_url): FakeResponse(headers={"x-wbd-session-state": "current-state"})})
+    cookies = RequestsCookieJar()
+    cookies.set("st", "private-session-value", domain=".api.hbomax.com")
+    cookies.set("session", '{"uuid":"cookie-device-id"}', domain=".hbomax.com")
+    service = service_with("show/show-id", session)
+
+    with patch.object(Service, "authenticate") as parent_authenticate:
+        service.authenticate(cookies)
+
+    parent_authenticate.assert_called_once_with(cookies, None)
+    assert "Authorization" not in session.headers
+    assert session.calls[0][0:2] == ("POST", bootstrap_url)
+    request_headers = session.calls[0][2]["headers"]
+    assert request_headers["Authorization"] == "Bearer private-session-value"
+    assert request_headers["x-device-info"] == "hmax/test (cookie-device-id)"
+    assert service._api_headers["x-wbd-session-state"] == "current-state"
+
+
+def test_authenticate_rejects_cookie_jar_without_st() -> None:
+    service = service_with("show/show-id", FakeSession({}))
+
+    with patch.object(Service, "authenticate"), pytest.raises(ValueError, match="st cookie"):
+        service.authenticate(RequestsCookieJar())
+
+
+def test_get_titles_maps_only_playable_show_episodes() -> None:
+    content_url = "https://api.example.test/cms/routes/show/show-id?include=default"
+    season_url = (
+        "https://api.example.test/cms/collections/episodes-collection"
+        "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
+    )
+    season_two = {
+        "included": [
+            {
+                "id": "episode-3",
+                "type": "video",
+                "attributes": {
+                    "videoType": "EPISODE",
+                    "name": "Third",
+                    "seasonNumber": 2,
+                    "episodeNumber": 1,
+                    "airDate": "2026-11-03T00:01:00Z",
+                },
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": "edit-3"}},
+                },
+            }
+        ]
+    }
+    session = FakeSession(
+        {
+            ("GET", content_url): FakeResponse(payload=episode_payload()),
+            ("GET", season_url): FakeResponse(payload=season_two),
+        }
+    )
+    service = service_with("show/show-id", session)
+
+    titles = service.get_titles()
+
+    assert [title.id for title in titles] == ["episode-1", "episode-2", "episode-3"]
+    assert titles[0].title == "The Example"
+    assert titles[0].season == 1
+    assert titles[0].number == 1
+    assert titles[0].air_date.isoformat() == "2026-11-01"
+    assert titles[0].data == {"edit_id": "edit-1"}
+    assert session.calls == [
+        ("GET", content_url, {"headers": {}}),
+        ("GET", season_url, {"headers": {}}),
+    ]
+
+
+def test_get_titles_maps_a_playable_movie() -> None:
+    content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
+    payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "generic-movie-blueprint-page", "title": "Example Movie"},
+            },
+            {
+                "id": "feature-id",
+                "type": "video",
+                "attributes": {"videoType": "FEATURE", "airDate": "2025-05-04T00:01:00Z"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "feature-edit"}},
+                },
+            },
+        ]
+    }
+    service = service_with("movie/movie-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    assert titles[0].id == "movie-id"
+    assert titles[0].name == "Example Movie"
+    assert titles[0].year == 2025
+    assert titles[0].data == {"edit_id": "feature-edit"}
+
+
+def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
+    playback_url = CONFIG["endpoints"]["playback"]
+    playback = {
+        "videos": [
+            {
+                "type": "main",
+                "defaultAudioSelection": {"language": "en-AU"},
+                "annotations": [
+                    {"type": "skip", "secondaryType": "intro", "start": 10.0, "end": 20.0},
+                    {"type": "end-credits", "start": 50.0, "end": 60.0},
+                ],
+            }
+        ],
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "fallback": {"manifest": {"url": "https://cdn.example.test/manifest.mpd"}},
+    }
+    session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
+    service = service_with("show/show-id", session)
+    service._api_headers = {
+        "Authorization": "Bearer private-session-value",
+        "x-wbd-session-state": "current-state",
+    }
+    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+    video = Video(url="https://cdn.example.test/video.mp4", language="en", id_="video-1")
+    tracks = Tracks(video)
+    manifest = SimpleNamespace(to_tracks=lambda **_: tracks)
+
+    with patch("HMAX.DASH.from_url", return_value=manifest) as from_url:
+        result = service.get_tracks(title)
+
+    assert result is tracks
+    assert title.language == Language.get("en-AU")
+    assert title.data["annotations"] == playback["videos"][0]["annotations"]
+    assert video.data["hmax_license_url"] == "https://license.example.test/widevine"
+    from_url.assert_called_once_with(url="https://cdn.example.test/manifest.mpd", session=session)
+    request_body = session.calls[0][2]["json"]
+    assert session.calls[0][2]["headers"] == service._api_headers
+    assert request_body["editId"] == "edit-1"
+    assert request_body["capabilities"]["contentProtection"] == {
+        "contentDecryptionModules": [{"drmKeySystem": "widevine"}]
+    }
+
+
+def test_get_tracks_rejects_non_https_provider_urls() -> None:
+    playback_url = CONFIG["endpoints"]["playback"]
+    playback = {
+        "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "fallback": {"manifest": {"url": "http://cdn.example.test/manifest.mpd"}},
+    }
+    service = service_with(
+        "show/show-id",
+        FakeSession({("POST", playback_url): FakeResponse(payload=playback)}),
+    )
+
+    with pytest.raises(ValueError, match="manifest URL must use HTTPS"):
+        service.get_tracks(SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en")))
+
+
+def test_drm_hooks_forward_challenges_unchanged() -> None:
+    widevine_url = "https://license.example.test/widevine"
+    playready_url = "https://license.example.test/playready"
+    session = FakeSession(
+        {
+            ("POST", widevine_url): FakeResponse(content=b"widevine-response"),
+            ("POST", playready_url): FakeResponse(content=b"playready-response"),
+        }
+    )
+    service = service_with("show/show-id", session)
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+
+    widevine = service.get_widevine_license(
+        challenge=b"widevine-challenge",
+        title=None,
+        track=SimpleNamespace(data={"hmax_license_url": widevine_url}),
+    )
+    playready = service.get_playready_license(
+        challenge=b"playready-challenge",
+        title=None,
+        track=SimpleNamespace(data={"hmax_license_url": playready_url}),
+    )
+
+    assert widevine == b"widevine-response"
+    assert playready == b"playready-response"
+    assert session.calls == [
+        (
+            "POST",
+            widevine_url,
+            {
+                "data": b"widevine-challenge",
+                "headers": {
+                    "Authorization": "Bearer private-session-value",
+                    "Content-Type": "application/octet-stream",
+                },
+            },
+        ),
+        (
+            "POST",
+            playready_url,
+            {
+                "data": b"playready-challenge",
+                "headers": {
+                    "Authorization": "Bearer private-session-value",
+                    "Content-Type": "text/xml; charset=utf-8",
+                },
+            },
+        ),
+    ]
+
+
+def test_get_chapters_maps_intro_and_credits_ranges() -> None:
+    service = service_with("show/show-id", FakeSession({}))
+    title = SimpleNamespace(
+        data={
+            "annotations": [
+                {"type": "end-credits", "start": 50.0, "end": 60.0},
+                {"type": "skip", "secondaryType": "intro", "start": 10.0, "end": 20.0},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert isinstance(chapters, Chapters)
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", None),
+        ("00:00:10.000", "Intro"),
+        ("00:00:20.000", None),
+        ("00:00:50.000", "Credits"),
+        ("00:01:00.000", None),
+    ]

@@ -1,0 +1,41 @@
+endpoints:
+  bootstrap: https://default.prd.api.hbomax.com/session-context/headwaiter/v1/bootstrap
+  collection: https://default.prd.api.hbomax.com/cms/collections/{collection_id}?include=default&pf[show.id]={content_id}&{parameter}
+  content: https://default.prd.api.hbomax.com/cms/routes/{content_type}/{content_id}?include=default
+  playback: https://default.prd.api.hbomax.com/any/playback/v1/playbackInfo
+
+headers:
+  Accept: "application/json, text/plain, */*"
+  Content-Type: application/json
+  Origin: https://play.hbomax.com
+  Referer: https://play.hbomax.com/
+  x-wbd-device-consent: gpc=1
+  x-wbd-preferred-language: en-AU,en
+
+ace_region: AU-VIC
+ace_tier: SL
+ace_flags: 1---
+time_zone: Australia/Melbourne
+
+device:
+  headers:
+    User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0
+    x-disco-client: "WEB:NT 10.0:hbomax:7.8.0"
+    x-disco-params: realm=bolt,bid=beam,features=ar
+    x-device-info: "hbomax/7.8.0 (desktop/desktop; Windows/NT 10.0; {device_id})"
+  playback:
+    app_bundle: hbomax
+    platform: WEB
+    device_type: web
+    make: desktop
+    model: desktop
+    browser: Firefox
+    browser_version: "153.0"
+    os_name: Windows
+    os_version: NT 10.0
+    player_sdk: Beam Player Desktop
+    player_version: 7.8.0
+    media_engine: GLUON_BROWSER
+    media_engine_version: 9.0.0
+    width: 1920
+    height: 1080

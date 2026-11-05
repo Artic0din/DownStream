@@ -1,0 +1,466 @@
+"""HBO Max service for current show and movie URLs."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import uuid
+from datetime import date, datetime, timezone
+from http.cookiejar import CookieJar
+from typing import cast
+from urllib.parse import urlsplit
+
+import click
+from langcodes import Language
+
+from unshackle.core.cdm.detect import is_playready_cdm
+from unshackle.core.constants import AnyTrack
+from unshackle.core.credential import Credential
+from unshackle.core.manifests import DASH
+from unshackle.core.service import Service
+from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
+from unshackle.core.tracks import Chapter, Chapters, Tracks
+
+
+JsonObject = dict[str, object]
+
+
+def require_object(value: object, name: str) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError(f"HBO Max returned invalid {name}")
+    return cast(JsonObject, value)
+
+
+def require_list(value: object, name: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"HBO Max returned invalid {name}")
+    return value
+
+
+def require_string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"HBO Max returned invalid {name}")
+    return value
+
+
+def require_integer(value: object, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"HBO Max returned invalid {name}")
+    return value
+
+
+class HMAX(Service):
+    """Fetch HBO Max metadata, DASH tracks, chapters, and DRM licences."""
+
+    ALIASES = ("MAX", "HBOMAX")
+    AUTH_METHODS = ("cookies",)
+    CONTENT_TYPES = ("show", "movie", "standalone")
+    HOSTS = ("hbomax.com", "www.hbomax.com", "play.hbomax.com", "max.com", "www.max.com", "play.max.com")
+
+    @staticmethod
+    @click.command(name="HMAX", short_help="https://www.hbomax.com", help=__doc__)
+    @click.argument("title", type=str)
+    @click.pass_context
+    def cli(ctx: click.Context, title: str) -> HMAX:
+        return HMAX(ctx, title)
+
+    def __init__(self, ctx: click.Context, title: str) -> None:
+        self.content_type, self.content_id = self.parse_title(title)
+        self.device_id = str(uuid.uuid4())
+        self.drm_system = "playready" if is_playready_cdm(getattr(ctx.obj, "cdm", None)) else "widevine"
+        self._api_headers: dict[str, str] = {}
+        super().__init__(ctx)
+
+    @classmethod
+    def parse_title(cls, title: str) -> tuple[str, str]:
+        parsed = urlsplit(title)
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme != "https" or parsed.hostname not in cls.HOSTS:
+                raise ValueError("Expected an HBO Max show or movie URL")
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) < 2 or parts[-2] not in cls.CONTENT_TYPES or not re.fullmatch(r"[A-Za-z0-9-]{4,}", parts[-1]):
+            raise ValueError("Expected an HBO Max show or movie URL or type/ID")
+        return parts[-2], parts[-1]
+
+    @staticmethod
+    def https_url(value: object, name: str) -> str:
+        url = require_string(value, f"{name} URL")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(f"HBO Max {name} URL must use HTTPS")
+        return url
+
+    def endpoint(self, name: str, **values: str) -> str:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        template = require_string(endpoints.get(name), f"{name} endpoint")
+        return self.https_url(template.format(**values), name)
+
+    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        super().authenticate(cookies, credential)
+        source = cookies or self.session.cookies
+        session_token = next((cookie.value for cookie in source if cookie.name == "st"), None)
+        if not session_token:
+            raise ValueError("HBO Max cookies must include the st cookie")
+        session_value = next((cookie.value for cookie in source if cookie.name == "session"), None)
+        self.device_id = self._session_device_id(session_value) or self.device_id
+
+        headers = require_object(self.config.get("headers"), "header configuration")
+        if not all(isinstance(key, str) and isinstance(value, str) for key, value in headers.items()):
+            raise ValueError("HBO Max returned invalid header configuration")
+        device = require_object(self.config.get("device"), "device configuration")
+        device_headers = require_object(device.get("headers"), "device header configuration")
+        if not all(isinstance(key, str) and isinstance(value, str) for key, value in device_headers.items()):
+            raise ValueError("HBO Max returned invalid device header configuration")
+
+        self._api_headers = dict(cast(dict[str, str], headers))
+        self._api_headers.update(
+            {key: value.format(device_id=self.device_id) for key, value in cast(dict[str, str], device_headers).items()}
+        )
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ace = "|".join(
+            (
+                stamp,
+                require_string(self.config.get("ace_region"), "ACE region"),
+                require_string(self.config.get("ace_tier"), "ACE tier"),
+                str(self.config.get("ace_flags", "")),
+            )
+        )
+        self._api_headers.update(
+            {
+                "Authorization": f"Bearer {session_token}",
+                "traceparent": f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01",
+                "tracestate": f"wbd=session:{self.device_id}",
+                "x-wbd-ace": base64.b64encode(ace.encode()).decode(),
+                "x-wbd-time-zone": require_string(self.config.get("time_zone"), "time zone"),
+            }
+        )
+        response = self.session.post(self.endpoint("bootstrap"), headers=self._api_headers.copy())
+        response.raise_for_status()
+        self._api_headers["x-wbd-session-state"] = require_string(
+            response.headers.get("x-wbd-session-state"), "bootstrap session state"
+        )
+
+    @staticmethod
+    def _session_device_id(value: str | None) -> str | None:
+        if not value:
+            return None
+        try:
+            payload = json.loads(value)
+        except json.JSONDecodeError:
+            return value.strip() or None
+        if not isinstance(payload, dict):
+            return None
+        device_id = payload.get("uuid") or payload.get("deviceId") or payload.get("id")
+        return device_id if isinstance(device_id, str) and device_id else None
+
+    def get_titles(self) -> Titles_T:
+        response = self.session.get(
+            self.endpoint("content", content_type=self.content_type, content_id=self.content_id),
+            headers=self._api_headers,
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "content response")
+        included = [require_object(item, "included item") for item in require_list(payload.get("included"), "included")]
+        title_name = self._title_name(included)
+
+        if self.content_type == "show":
+            included.extend(self._other_seasons(included))
+            videos_by_id = {
+                require_string(item.get("id"), "video ID"): item for item in included if self._belongs_to_content(item)
+            }
+            videos = list(videos_by_id.values())
+            episodes = [self._episode(item, title_name) for item in videos if self._video_type(item) == "EPISODE"]
+            if not episodes:
+                raise ValueError(f"HBO Max returned no episodes for {self.content_id}")
+            return Series(episodes)
+
+        videos = [item for item in included if self._belongs_to_content(item)]
+        playable = next((item for item in videos if self._edit_id(item)), None)
+        if not playable:
+            raise ValueError(f"HBO Max returned no playable movie for {self.content_id}")
+        attributes = require_object(playable.get("attributes"), "movie attributes")
+        return Movies(
+            [
+                Movie(
+                    id_=self.content_id,
+                    service=self.__class__,
+                    name=title_name,
+                    year=self._year(attributes),
+                    language=Language.get("en"),
+                    data={"edit_id": self._edit_id(playable)},
+                )
+            ]
+        )
+
+    def _title_name(self, included: list[JsonObject]) -> str:
+        content_name = self.content_type.replace("standalone", "movie")
+        for item in included:
+            attributes = require_object(item.get("attributes", {}), "included attributes")
+            alias = attributes.get("alias")
+            if isinstance(alias, str) and f"{content_name}-blueprint-page" in alias:
+                return require_string(attributes.get("title"), "title")
+        raise ValueError(f"HBO Max returned no title for {self.content_id}")
+
+    def _other_seasons(self, included: list[JsonObject]) -> list[JsonObject]:
+        for item in included:
+            if item.get("type") != "collection":
+                continue
+            attributes = require_object(item.get("attributes", {}), "collection attributes")
+            component = require_object(attributes.get("component", {}), "collection component")
+            filters = [
+                require_object(value, "collection filter")
+                for value in require_list(component.get("filters", []), "collection filters")
+            ]
+            season_filter = next((value for value in filters if value.get("id") == "seasonNumber"), None)
+            if not season_filter:
+                continue
+
+            selected = set(require_list(season_filter.get("initiallySelectedOptionIds", []), "selected seasons"))
+            collection_id = require_string(item.get("id"), "episode collection ID")
+            seasons: list[JsonObject] = []
+            for value in require_list(season_filter.get("options"), "season options"):
+                option = require_object(value, "season option")
+                if option.get("id") in selected:
+                    continue
+                parameter = require_string(option.get("parameter"), "season parameter")
+                if not re.fullmatch(r"pf\[seasonNumber\]=\d+", parameter):
+                    raise ValueError("HBO Max returned invalid season parameter")
+                response = self.session.get(
+                    self.endpoint(
+                        "collection",
+                        collection_id=collection_id,
+                        content_id=self.content_id,
+                        parameter=parameter,
+                    ),
+                    headers=self._api_headers,
+                )
+                response.raise_for_status()
+                payload = require_object(response.json(), "season response")
+                seasons.extend(
+                    require_object(entry, "season item")
+                    for entry in require_list(payload.get("included"), "season included")
+                )
+            return seasons
+        return []
+
+    def _belongs_to_content(self, item: JsonObject) -> bool:
+        if item.get("type") != "video":
+            return False
+        relationships = require_object(item.get("relationships", {}), "video relationships")
+        show = require_object(relationships.get("show", {}), "show relationship")
+        data = require_object(show.get("data", {}), "show relationship data")
+        return data.get("id") == self.content_id
+
+    @staticmethod
+    def _video_type(item: JsonObject) -> str | None:
+        value = require_object(item.get("attributes"), "video attributes").get("videoType")
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _edit_id(item: JsonObject) -> str | None:
+        relationships = require_object(item.get("relationships", {}), "video relationships")
+        edit = require_object(relationships.get("edit", {}), "edit relationship")
+        data = require_object(edit.get("data", {}), "edit relationship data")
+        value = data.get("id")
+        return value if isinstance(value, str) and value else None
+
+    def _episode(self, item: JsonObject, title_name: str) -> Episode:
+        attributes = require_object(item.get("attributes"), "episode attributes")
+        episode_id = require_string(item.get("id"), "episode ID")
+        return Episode(
+            id_=episode_id,
+            service=self.__class__,
+            title=title_name,
+            season=require_integer(attributes.get("seasonNumber"), "season number"),
+            number=require_integer(attributes.get("episodeNumber"), "episode number"),
+            name=attributes.get("name") if isinstance(attributes.get("name"), str) else None,
+            year=self._year(attributes),
+            language=Language.get("en"),
+            data={"edit_id": require_string(self._edit_id(item), "edit ID")},
+            air_date=self._air_date(attributes),
+        )
+
+    @staticmethod
+    def _air_date(attributes: JsonObject) -> date | None:
+        value = attributes.get("airDate") or attributes.get("firstAvailableDate")
+        if not isinstance(value, str):
+            return None
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+
+    @classmethod
+    def _year(cls, attributes: JsonObject) -> int | None:
+        air_date = cls._air_date(attributes)
+        return air_date.year if air_date else None
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        title_data = require_object(title.data, "title data")
+        edit_id = require_string(title_data.get("edit_id"), "edit ID")
+        response = self.session.post(
+            self.endpoint("playback"),
+            json=self._playback_body(edit_id),
+            headers=self._api_headers,
+        )
+        response.raise_for_status()
+        playback = require_object(response.json(), "playback response")
+        main_video = next(
+            (
+                require_object(item, "playback video")
+                for item in require_list(playback.get("videos"), "playback videos")
+                if require_object(item, "playback video").get("type") == "main"
+            ),
+            None,
+        )
+        if not main_video:
+            raise ValueError("HBO Max returned no main playback video")
+
+        audio = require_object(main_video.get("defaultAudioSelection"), "default audio selection")
+        title.language = Language.get(require_string(audio.get("language"), "default audio language"))
+        annotations = require_list(main_video.get("annotations", []), "playback annotations")
+        title_data["annotations"] = annotations
+
+        schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
+        scheme = require_object(schemes.get(self.drm_system), f"{self.drm_system} DRM scheme")
+        license_url = self.https_url(scheme.get("licenseUrl"), "licence")
+        fallback = require_object(playback.get("fallback"), "fallback playback")
+        manifest = require_object(fallback.get("manifest"), "fallback manifest")
+        manifest_url = self.https_url(manifest.get("url"), "manifest")
+
+        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        for track in tracks:
+            track.data["hmax_license_url"] = license_url
+        return tracks
+
+    def _playback_body(self, edit_id: str) -> JsonObject:
+        device = require_object(
+            require_object(self.config.get("device"), "device configuration").get("playback"), "playback device"
+        )
+        width = require_integer(device.get("width"), "device width")
+        height = require_integer(device.get("height"), "device height")
+        drm_module: JsonObject = {"drmKeySystem": self.drm_system}
+        if self.drm_system == "playready":
+            drm_module["maxSecurityLevel"] = "sl2000"
+
+        return {
+            "appBundle": require_string(device.get("app_bundle"), "application bundle"),
+            "consumptionType": "streaming",
+            "deviceInfo": {
+                "deviceId": self.device_id,
+                "browser": {
+                    "name": require_string(device.get("browser"), "browser name"),
+                    "version": require_string(device.get("browser_version"), "browser version"),
+                },
+                "make": require_string(device.get("make"), "device make"),
+                "model": require_string(device.get("model"), "device model"),
+                "os": {
+                    "name": require_string(device.get("os_name"), "OS name"),
+                    "version": require_string(device.get("os_version"), "OS version"),
+                },
+                "platform": require_string(device.get("platform"), "device platform"),
+                "deviceType": require_string(device.get("device_type"), "device type"),
+                "player": {
+                    "sdk": {
+                        "name": require_string(device.get("player_sdk"), "player SDK"),
+                        "version": require_string(device.get("player_version"), "player version"),
+                    },
+                    "mediaEngine": {
+                        "name": require_string(device.get("media_engine"), "media engine"),
+                        "version": require_string(device.get("media_engine_version"), "media engine version"),
+                    },
+                    "playerView": {"height": height, "width": width},
+                },
+            },
+            "editId": edit_id,
+            "capabilities": self._capabilities(width, height, drm_module),
+            "gdpr": False,
+            "firstPlay": False,
+            "playbackContext": "watch",
+            "playbackSessionId": str(uuid.uuid4()),
+            "applicationSessionId": str(uuid.uuid4()),
+            "userPreferences": {"videoQuality": "best"},
+            "features": ["mlp"],
+        }
+
+    @staticmethod
+    def _capabilities(width: int, height: int, drm_module: JsonObject) -> JsonObject:
+        return {
+            "manifests": {"formats": {"dash": {}}},
+            "codecs": {
+                "video": {
+                    "hdrFormats": ["dolbyvision8", "hdr10plus", "hdr10", "hlg"],
+                    "decoders": [
+                        {
+                            "codec": "h265",
+                            "maxLevel": "6.2",
+                            "profiles": ["main", "main10"],
+                            "levelConstraints": {
+                                "width": {"min": 1920, "max": 3840},
+                                "height": {"min": 1080, "max": 2160},
+                                "framerate": {"min": 15, "max": 60},
+                            },
+                        },
+                        {
+                            "codec": "h264",
+                            "maxLevel": "4.2",
+                            "profiles": ["high", "main", "baseline"],
+                            "levelConstraints": {
+                                "width": {"min": 640, "max": 3840},
+                                "height": {"min": 480, "max": 2160},
+                                "framerate": {"min": 15, "max": 60},
+                            },
+                        },
+                    ],
+                },
+                "audio": {"decoders": [{"codec": "aac", "profiles": ["lc", "he", "hev2", "xhe"]}]},
+            },
+            "contentProtection": {"contentDecryptionModules": [drm_module]},
+            "devicePlatform": {
+                "network": {
+                    "lastKnownStatus": {"networkTransportType": "unknown"},
+                    "capabilities": {"protocols": {"http": {"byteRangeRequests": True}}},
+                },
+                "videoSink": {
+                    "lastKnownStatus": {"width": width, "height": height},
+                    "capabilities": {
+                        "colorGamuts": ["standard", "wide"],
+                        "hdrFormats": ["dolbyvision8", "hdr10plus", "hdr10", "hlg"],
+                    },
+                },
+            },
+        }
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        return self._license(challenge, track, "application/octet-stream")
+
+    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        return self._license(challenge, track, "text/xml; charset=utf-8")
+
+    def _license(self, challenge: bytes, track: AnyTrack, content_type: str) -> bytes:
+        track_data = require_object(track.data, "track data")
+        license_url = self.https_url(track_data.get("hmax_license_url"), "licence")
+        headers = {**self._api_headers, "Content-Type": content_type}
+        response = self.session.post(license_url, data=challenge, headers=headers)
+        response.raise_for_status()
+        return response.content
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        title_data = require_object(title.data, "title data")
+        annotations = require_list(title_data.get("annotations", []), "playback annotations")
+        markers: dict[float, str | None] = {}
+        for value in annotations:
+            annotation = require_object(value, "playback annotation")
+            start = annotation.get("start")
+            end = annotation.get("end")
+            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
+                continue
+            if annotation.get("secondaryType") == "intro":
+                markers[float(start)] = "Intro"
+            elif annotation.get("type") == "end-credits":
+                markers[float(start)] = "Credits"
+            else:
+                continue
+            markers.setdefault(float(end), None)
+        return Chapters(Chapter(timestamp, name) for timestamp, name in sorted(markers.items()))
