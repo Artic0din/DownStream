@@ -1,0 +1,480 @@
+"""Netflix service for title IDs and netflix.com title or watch URLs."""
+
+from __future__ import annotations
+
+import base64
+import re
+import secrets
+import time
+from http.cookiejar import CookieJar
+from itertools import chain
+from typing import cast
+from urllib.parse import urlsplit
+
+import click
+from langcodes import Language
+from pywidevine.cdm import Cdm
+from pywidevine.pssh import PSSH
+
+from unshackle.core.cdm.detect import is_widevine_cdm
+from unshackle.core.constants import AnyTrack
+from unshackle.core.credential import Credential
+from unshackle.core.drm import Widevine
+from unshackle.core.service import Service
+from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
+from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
+
+from .msl import MslClient
+
+
+JsonObject = dict[str, object]
+Number = int | float
+MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
+
+
+def require_object(value: object, label: str) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError(f"Netflix returned invalid {label}")
+    return cast(JsonObject, value)
+
+
+def require_list(value: object, label: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"Netflix returned invalid {label}")
+    return value
+
+
+def require_string(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Netflix returned invalid {label}")
+    return value
+
+
+def require_number(value: object, label: str) -> Number:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f"Netflix returned invalid {label}")
+    return value
+
+
+def require_channels(value: object) -> str | Number:
+    if isinstance(value, str) and value:
+        return value
+    return require_number(value, "audio channels")
+
+
+def optional_string(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+class NF(Service):
+    """Netflix (https://www.netflix.com).
+
+    Accepts a Netflix title ID or URL. Authentication uses browser cookies.
+    This service implements the Widevine H.264 SDR web-player path.
+    """
+
+    ALIASES = ("Netflix",)
+    AUTH_METHODS = ("cookies",)
+    ID_RE = re.compile(r"\d+")
+    LANGUAGE_OVERRIDES = {"es": "es-419", "pt": "pt-PT"}
+
+    @staticmethod
+    @click.command(name="NF", short_help="https://www.netflix.com", help=__doc__)
+    @click.argument("title", type=str)
+    @click.pass_context
+    def cli(ctx: click.Context, title: str) -> NF:
+        return NF(ctx, title)
+
+    def __init__(self, ctx: click.Context, title: str) -> None:
+        self.title = self.parse_title(title)
+        super().__init__(ctx)
+        self.cdm = ctx.obj.cdm
+        self.esn = ""
+        self._manifest_challenge = ""
+        self._user_auth: JsonObject = {}
+        self._msl: MslClient | None = None
+
+    @classmethod
+    def parse_title(cls, value: str) -> str:
+        if cls.ID_RE.fullmatch(value):
+            return value
+        parsed = urlsplit(value)
+        hostname = (parsed.hostname or "").lower()
+        if hostname != "netflix.com" and not hostname.endswith(".netflix.com"):
+            raise ValueError("Expected a Netflix title ID or URL")
+        parts = [part for part in parsed.path.split("/") if part]
+        for marker in ("title", "watch"):
+            if marker in parts:
+                index = parts.index(marker) + 1
+                if index < len(parts) and cls.ID_RE.fullmatch(parts[index]):
+                    return parts[index]
+        raise ValueError("Expected a Netflix title ID or URL")
+
+    def authenticate(
+        self,
+        cookies: CookieJar | None = None,
+        credential: Credential | None = None,
+    ) -> None:
+        super().authenticate(cookies, credential)
+        if not cookies:
+            raise EnvironmentError("Netflix requires NetflixId and SecureNetflixId browser cookies")
+        if not is_widevine_cdm(self.cdm):
+            raise ValueError("Netflix currently requires a Widevine CDM")
+        cookie_values = self.session.cookies.get_dict()
+        netflix_id = cookie_values.get("NetflixId")
+        secure_netflix_id = cookie_values.get("SecureNetflixId")
+        if not netflix_id or not secure_netflix_id:
+            raise EnvironmentError("Netflix requires NetflixId and SecureNetflixId browser cookies")
+
+        self.esn = f"NFCDIE-03-{secrets.token_hex(15).upper()}"
+        self._manifest_challenge = self._create_manifest_challenge()
+        self._msl = MslClient.handshake(self.session, self._endpoint("manifest"), self.esn)
+        self._user_auth = {
+            "scheme": "NETFLIXID",
+            "authdata": {"netflixid": netflix_id, "securenetflixid": secure_netflix_id},
+        }
+
+    def _create_manifest_challenge(self) -> str:
+        pssh = PSSH.new(system_id=Cdm.uuid, init_data=MANIFEST_PSSH_DATA)
+        session_id = self.cdm.open()
+        try:
+            certificate = self.get_widevine_service_certificate()
+            if certificate is not None:
+                self.cdm.set_service_certificate(session_id, certificate)
+            challenge = self.cdm.get_license_challenge(
+                session_id,
+                pssh,
+                license_type="STREAMING",
+                privacy_mode=certificate is not None,
+            )
+        finally:
+            self.cdm.close(session_id)
+        return base64.b64encode(challenge).decode()
+
+    def get_titles(self) -> Titles_T:
+        response = self.session.get(
+            self._endpoint("metadata"),
+            params={
+                "movieid": self.title,
+                "drmSystem": "widevine",
+                "isWatchlistEnabled": False,
+                "isShortformEnabled": False,
+                "languages": "en-US",
+            },
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "metadata")
+        if payload.get("status") == "error":
+            raise ValueError(f"Netflix metadata request failed: {payload.get('message', 'unknown error')}")
+        video = require_object(payload.get("video"), "video metadata")
+        if video.get("type") == "movie":
+            return Movies([self._movie(video)])
+        return self._series(video)
+
+    def _movie(self, video: JsonObject) -> Movie:
+        return Movie(
+            id_=video.get("id", int(self.title)),
+            service=self.__class__,
+            name=require_string(video.get("title"), "movie title"),
+            year=video.get("year") if isinstance(video.get("year"), (int, str)) else None,
+            data=video,
+            description=optional_string(video.get("synopsis")),
+        )
+
+    def _series(self, video: JsonObject) -> Series:
+        episodes: list[Episode] = []
+        series_title = require_string(video.get("title"), "series title")
+        for season_value in require_list(video.get("seasons"), "seasons"):
+            season = require_object(season_value, "season")
+            season_number = season.get("seq")
+            if not isinstance(season_number, (int, str)):
+                raise ValueError("Netflix returned invalid season number")
+            for episode_value in require_list(season.get("episodes"), "episodes"):
+                episode = require_object(episode_value, "episode")
+                episode_number = episode.get("seq")
+                if not isinstance(episode_number, (int, str)):
+                    raise ValueError("Netflix returned invalid episode number")
+                episodes.append(
+                    Episode(
+                        id_=episode.get("episodeId", episode.get("id")),
+                        service=self.__class__,
+                        title=series_title,
+                        season=season_number,
+                        number=episode_number,
+                        name=optional_string(episode.get("title")),
+                        year=season.get("year") if isinstance(season.get("year"), (int, str)) else None,
+                        data=episode,
+                        description=optional_string(episode.get("synopsis")),
+                    )
+                )
+        return Series(episodes)
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        manifest = require_object(self._request_manifest(title), "manifest")
+        original_language = self._original_language(manifest)
+        title.language = original_language
+        return self._tracks_from_manifest(manifest, original_language)
+
+    def _request_manifest(self, title: Title_T) -> object:
+        profiles_config = require_object(self.config.get("profiles"), "profile configuration")
+        profile_groups = [
+            require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("video", "audio", "subtitles")
+        ]
+        profiles = sorted({require_string(value, "profile") for value in chain.from_iterable(profile_groups)})
+        title_data = require_object(title.data, "title data")
+        viewable_id = title_data.get("episodeId", title_data.get("id", title.id))
+        if not isinstance(viewable_id, (int, str)):
+            raise ValueError("Netflix returned invalid viewable ID")
+        parameters: JsonObject = {
+            "clientVersion": "6.0051.090.911",
+            "challenge": self._manifest_challenge,
+            "challanges": {"default": self._manifest_challenge},
+            "contentPlaygraph": ["v2"],
+            "deviceSecurityLevel": "3000",
+            "drmType": "widevine",
+            "drmVersion": 25,
+            "flavor": "STANDARD",
+            "licenseType": "standard",
+            "manifestVersion": "v2",
+            "osName": "windows",
+            "osVersion": "10.0",
+            "platform": "138.0.0.0",
+            "profiles": profiles,
+            "profilesGroups": [{"name": "default", "profiles": profiles}],
+            "supportsPartialHydration": False,
+            "titleSpecificData": {str(viewable_id): {"unletterboxed": False}},
+            "type": "standard",
+            "uiPlatform": "SHAKTI",
+            "useBetterTextUrls": True,
+            "useHttpsStreams": True,
+            "usePsshBox": True,
+            "videoOutputInfo": [
+                {
+                    "type": "DigitalVideoOutputDescriptor",
+                    "outputType": "unknown",
+                    "supportedHdcpVersions": ["2.2"],
+                    "isHdcpEngaged": True,
+                }
+            ],
+            "viewableId": viewable_id,
+            "xid": str(int(time.time() * 1000)),
+            "showAllSubDubTracks": True,
+        }
+        return self._msl_client().request(
+            self._endpoint("manifest"),
+            params={"reqAttempt": 1, "reqPriority": 10, "reqName": "manifest"},
+            application_data={
+                "version": 2,
+                "url": "manifest",
+                "id": int(time.time()),
+                "esn": self.esn,
+                "languages": ["en-US"],
+                "clientVersion": "6.0026.291.011",
+                "params": parameters,
+            },
+            user_auth=self._user_auth,
+        )
+
+    def _tracks_from_manifest(self, manifest: JsonObject, original_language: Language) -> Tracks:
+        tracks = Tracks()
+        links = require_object(manifest.get("links"), "manifest links")
+        license_link = require_object(links.get("license"), "licence link")
+        license_url = require_string(license_link.get("href"), "licence URL")
+        self._add_video_tracks(tracks, manifest, original_language, license_url)
+        self._add_audio_tracks(tracks, manifest, original_language, license_url)
+        self._add_subtitle_tracks(tracks, manifest, original_language)
+        return tracks
+
+    def _add_video_tracks(
+        self,
+        tracks: Tracks,
+        manifest: JsonObject,
+        original_language: Language,
+        license_url: str,
+    ) -> None:
+        video_groups = require_list(manifest.get("video_tracks"), "video tracks")
+        if not video_groups:
+            raise ValueError("Netflix returned no video tracks")
+        group = require_object(video_groups[0], "video track group")
+        drm_header = require_object(group.get("drmHeader"), "DRM header")
+        pssh = PSSH(require_string(drm_header.get("bytes"), "DRM header bytes"))
+        for stream_value in require_list(group.get("streams"), "video streams"):
+            stream = require_object(stream_value, "video stream")
+            profile = require_string(stream.get("content_profile"), "video profile")
+            urls = require_list(stream.get("urls"), "video URLs")
+            url = require_string(require_object(urls[0], "video URL").get("url"), "video URL")
+            fps = None
+            if "framerate_value" in stream and "framerate_scale" in stream:
+                fps = require_number(stream.get("framerate_value"), "frame rate") / require_number(
+                    stream.get("framerate_scale"), "frame-rate scale"
+                )
+            tracks.add(
+                Video(
+                    id_=require_string(stream.get("downloadable_id"), "video ID"),
+                    url=url,
+                    codec=Video.Codec.from_netflix_profile(profile),
+                    range_=Video.Range.SDR,
+                    bitrate=require_number(stream.get("bitrate"), "video bitrate") * 1000,
+                    width=int(require_number(stream.get("res_w"), "video width")),
+                    height=int(require_number(stream.get("res_h"), "video height")),
+                    fps=fps,
+                    language=original_language,
+                    edition=profile,
+                    drm=[Widevine(pssh=pssh, kid=require_string(stream.get("drmHeaderId"), "DRM key ID"))],
+                    data={"license_url": license_url},
+                    needs_repack=True,
+                    session=self.session,
+                )
+            )
+
+    def _add_audio_tracks(
+        self,
+        tracks: Tracks,
+        manifest: JsonObject,
+        original_language: Language,
+        license_url: str,
+    ) -> None:
+        for audio_value in require_list(manifest.get("audio_tracks"), "audio tracks"):
+            audio = require_object(audio_value, "audio track")
+            language_code = require_string(audio.get("language"), "audio language")
+            language = Language.get(self.LANGUAGE_OVERRIDES.get(language_code, language_code))
+            for stream_value in require_list(audio.get("streams"), "audio streams"):
+                stream = require_object(stream_value, "audio stream")
+                urls = require_list(stream.get("urls"), "audio URLs")
+                url = require_string(require_object(urls[0], "audio URL").get("url"), "audio URL")
+                profile = require_string(stream.get("content_profile"), "audio profile")
+                tracks.add(
+                    Audio(
+                        id_=require_string(stream.get("downloadable_id"), "audio ID"),
+                        url=url,
+                        codec=Audio.Codec.from_netflix_profile(profile),
+                        language=language,
+                        is_original_lang=language.language == original_language.language,
+                        bitrate=require_number(stream.get("bitrate"), "audio bitrate") * 1000,
+                        channels=require_channels(stream.get("channels")),
+                        descriptive=str(audio.get("rawTrackType", "")).lower() == "assistive",
+                        name="Original" if language.language == original_language.language else None,
+                        joc=6 if "atmos" in profile else None,
+                        data={"license_url": license_url},
+                        needs_repack=True,
+                        session=self.session,
+                    )
+                )
+
+    def _add_subtitle_tracks(self, tracks: Tracks, manifest: JsonObject, original_language: Language) -> None:
+        for subtitle_value in require_list(manifest.get("timedtexttracks"), "subtitle tracks"):
+            subtitle = require_object(subtitle_value, "subtitle track")
+            if subtitle.get("isNoneTrack") is True or subtitle.get("hydrated") is not True:
+                continue
+            language_code = require_string(subtitle.get("language"), "subtitle language")
+            downloads = require_object(subtitle.get("ttDownloadables"), "subtitle downloads")
+            if not downloads:
+                continue
+            profile, download_value = next(iter(downloads.items()))
+            download = require_object(download_value, "subtitle download")
+            urls = require_object(download.get("downloadUrls"), "subtitle URLs")
+            if not urls:
+                raise ValueError("Netflix returned no subtitle URLs")
+            url = require_string(next(iter(urls.values())), "subtitle URL")
+            identifiers = require_object(subtitle.get("downloadableIds"), "subtitle IDs")
+            subtitle_id = identifiers.get(profile)
+            language = Language.get(self.LANGUAGE_OVERRIDES.get(language_code, language_code))
+            is_closed_caption = str(subtitle.get("rawTrackType", "")).lower() == "closedcaptions"
+            tracks.add(
+                Subtitle(
+                    id_=require_string(subtitle_id, "subtitle ID"),
+                    url=url,
+                    codec=Subtitle.Codec.from_netflix_profile(profile),
+                    language=language,
+                    forced=subtitle.get("isForcedNarrative") is True,
+                    cc=is_closed_caption,
+                    sdh=subtitle.get("trackVariant") == "STRIPPED_SDH" and not is_closed_caption,
+                    is_original_lang=language.language == original_language.language,
+                    name="Original" if language.language == original_language.language else None,
+                    session=self.session,
+                )
+            )
+
+    @staticmethod
+    def _original_language(manifest: JsonObject) -> Language:
+        audio_tracks = require_list(manifest.get("audio_tracks"), "audio tracks")
+        for audio_value in audio_tracks:
+            audio = require_object(audio_value, "audio track")
+            description = optional_string(audio.get("languageDescription")) or ""
+            if description.endswith(" [Original]"):
+                return Language.get(require_string(audio.get("language"), "original language"))
+        if audio_tracks:
+            audio = require_object(audio_tracks[0], "audio track")
+            return Language.get(require_string(audio.get("language"), "audio language"))
+        raise ValueError("Netflix returned no audio language")
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        data = require_object(title.data, "title data")
+        chapters: list[Chapter] = []
+        markers_value = data.get("skipMarkers", {})
+        if isinstance(markers_value, dict):
+            markers = require_object(markers_value, "skip markers")
+            intro_value = markers.get("intro")
+            if isinstance(intro_value, dict):
+                intro = require_object(intro_value, "intro marker")
+                start = intro.get("start")
+                end = intro.get("end")
+                if isinstance(start, (int, float)) and start >= 0:
+                    chapters.append(Chapter(timestamp=start, name="Intro"))
+                if isinstance(end, (int, float)) and end > 0:
+                    chapters.append(Chapter(timestamp=end, name="Main"))
+        credits = data.get("creditsOffset")
+        if isinstance(credits, (int, float)) and credits > 0:
+            chapters.append(Chapter(timestamp=float(credits), name="Credits"))
+        return Chapters(chapters)
+
+    def get_widevine_service_certificate(self, **_: object) -> str | None:
+        certificate = self.config.get("certificate")
+        return certificate if isinstance(certificate, str) and certificate else None
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> str:
+        del title
+        track_data = require_object(track.data, "track data")
+        license_url = require_string(track_data.get("license_url"), "licence URL")
+        result = self._msl_client().request(
+            self._endpoint("license"),
+            params={"reqAttempt": 1, "reqName": "license"},
+            application_data={
+                "version": 2,
+                "url": license_url,
+                "id": int(time.time() * 10000),
+                "esn": self.esn,
+                "languages": ["en-US"],
+                "clientVersion": "6.0026.291.011",
+                "params": [
+                    {
+                        "sessionId": base64.b64encode(secrets.token_bytes(16)).decode(),
+                        "clientTime": int(time.time()),
+                        "challengeBase64": base64.b64encode(challenge).decode(),
+                        "xid": str(int(time.time() * 1000)),
+                    }
+                ],
+                "echo": "sessionId",
+            },
+            user_auth=self._user_auth,
+        )
+        responses = require_list(result, "licence response")
+        if not responses:
+            raise ValueError("Netflix returned no licence response")
+        response = require_object(responses[0], "licence response")
+        if "error" in response:
+            raise ValueError(f"Netflix licence request failed: {response['error']}")
+        return require_string(response.get("licenseResponseBase64"), "licence payload")
+
+    def _endpoint(self, name: str) -> str:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        endpoint = require_string(endpoints.get(name), f"{name} endpoint")
+        parsed = urlsplit(endpoint)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(f"Netflix {name} endpoint must use HTTPS")
+        return endpoint
+
+    def _msl_client(self) -> MslClient:
+        if self._msl is None:
+            raise RuntimeError("Netflix MSL client is not authenticated")
+        return self._msl

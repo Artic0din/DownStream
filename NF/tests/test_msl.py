@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+from collections.abc import Mapping
+
+from Cryptodome.Cipher import AES, PKCS1_OAEP
+from Cryptodome.Hash import HMAC, SHA256
+from Cryptodome.PublicKey import RSA
+from Cryptodome.Util.Padding import pad, unpad
+
+from NF.msl import MslClient
+
+
+ENCRYPTION_KEY = b"0123456789ABCDEF"
+SIGNING_KEY = b"0123456789ABCDEF0123456789ABCDEF"
+
+
+def json_bytes(value: object) -> bytes:
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def decode_objects(value: str) -> list[dict[str, object]]:
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, object]] = []
+    offset = 0
+    while offset < len(value):
+        item, offset = decoder.raw_decode(value, offset)
+        assert isinstance(item, dict)
+        objects.append(item)
+    return objects
+
+
+def b64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+def envelope(plaintext: Mapping[str, object], key_id: str) -> str:
+    iv = b"0123456789ABCDEF"
+    ciphertext = AES.new(ENCRYPTION_KEY, AES.MODE_CBC, iv).encrypt(pad(json_bytes(dict(plaintext)), 16))
+    return json.dumps(
+        {
+            "ciphertext": base64.b64encode(ciphertext).decode(),
+            "keyid": key_id,
+            "sha256": "AA==",
+            "iv": base64.b64encode(iv).decode(),
+        },
+        separators=(",", ":"),
+    )
+
+
+def signature(value: str) -> str:
+    return base64.b64encode(HMAC.new(SIGNING_KEY, value.encode(), SHA256).digest()).decode()
+
+
+class FakeResponse:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+class FakeMslSession:
+    def __init__(self) -> None:
+        self.application_data: dict[str, object] | None = None
+        self.user_auth: dict[str, object] | None = None
+        self.posts = 0
+
+    def post(self, url: str, *, data: str, params: dict[str, object] | None = None) -> FakeResponse:
+        del url, params
+        self.posts += 1
+        objects = decode_objects(data)
+        if self.posts == 1:
+            return self._handshake_response(objects)
+        return self._application_response(objects)
+
+    def _handshake_response(self, objects: list[dict[str, object]]) -> FakeResponse:
+        header = objects[0]
+        header_data = json.loads(base64.b64decode(str(header["headerdata"])))
+        key_requests = header_data["keyrequestdata"]
+        assert isinstance(key_requests, list)
+        key_request = key_requests[0]
+        assert isinstance(key_request, dict)
+        key_data = key_request["keydata"]
+        assert isinstance(key_data, dict)
+        public_key = RSA.import_key(base64.b64decode(str(key_data["publickey"])))
+        cipher = PKCS1_OAEP.new(public_key)
+        response_header = {
+            "keyresponsedata": {
+                "scheme": "ASYMMETRIC_WRAPPED",
+                "keydata": {
+                    "encryptionkey": base64.b64encode(
+                        cipher.encrypt(json_bytes({"k": b64url(ENCRYPTION_KEY)}))
+                    ).decode(),
+                    "hmackey": base64.b64encode(cipher.encrypt(json_bytes({"k": b64url(SIGNING_KEY)}))).decode(),
+                },
+                "mastertoken": {
+                    "tokendata": base64.b64encode(json_bytes({"sequencenumber": 7})).decode(),
+                    "signature": "server-signature",
+                },
+            }
+        }
+        return FakeResponse(json.dumps({"headerdata": base64.b64encode(json_bytes(response_header)).decode()}))
+
+    def _application_response(self, objects: list[dict[str, object]]) -> FakeResponse:
+        header = objects[0]
+        header_envelope = base64.b64decode(str(header["headerdata"])).decode()
+        assert signature(header_envelope) == header["signature"]
+        header_plaintext = self._decrypt(header_envelope)
+        self.user_auth = header_plaintext["userauthdata"]
+
+        payload = objects[1]
+        payload_envelope = base64.b64decode(str(payload["payload"])).decode()
+        assert signature(payload_envelope) == payload["signature"]
+        payload_plaintext = self._decrypt(payload_envelope)
+        compressed = base64.b64decode(str(payload_plaintext["data"]))
+        self.application_data = json.loads(gzip.decompress(compressed))
+
+        response_data = base64.b64encode(gzip.compress(json_bytes({"result": {"ok": True}}))).decode()
+        response_envelope = envelope(
+            {
+                "messageid": header_plaintext["messageid"],
+                "data": response_data,
+                "compressionalgo": "GZIP",
+                "sequencenumber": 1,
+                "endofmsg": True,
+            },
+            "NFCDIE-03-TEST_7",
+        )
+        response_payload = {
+            "payload": base64.b64encode(response_envelope.encode()).decode(),
+            "signature": signature(response_envelope),
+        }
+        terminal_envelope = envelope(
+            {
+                "messageid": header_plaintext["messageid"],
+                "data": "",
+                "sequencenumber": 2,
+                "endofmsg": True,
+            },
+            "NFCDIE-03-TEST_7",
+        )
+        terminal_payload = {
+            "payload": base64.b64encode(terminal_envelope.encode()).decode(),
+            "signature": signature(terminal_envelope),
+        }
+        return FakeResponse(
+            json.dumps({"mastertoken": header["mastertoken"]})
+            + json.dumps(response_payload)
+            + json.dumps(terminal_payload)
+        )
+
+    @staticmethod
+    def _decrypt(value: str) -> dict[str, object]:
+        parsed = json.loads(value)
+        plaintext = AES.new(
+            ENCRYPTION_KEY,
+            AES.MODE_CBC,
+            base64.b64decode(parsed["iv"]),
+        ).decrypt(base64.b64decode(parsed["ciphertext"]))
+        decoded = json.loads(unpad(plaintext, 16))
+        assert isinstance(decoded, dict)
+        return decoded
+
+
+def test_msl_handshake_and_authenticated_request() -> None:
+    session = FakeMslSession()
+    client = MslClient.handshake(session, "https://netflix.test/manifest", "NFCDIE-03-TEST")
+
+    result = client.request(
+        "https://netflix.test/manifest",
+        params={"reqName": "manifest"},
+        application_data={"viewableId": 80057281},
+        user_auth={
+            "scheme": "NETFLIXID",
+            "authdata": {"netflixid": "cookie-one", "securenetflixid": "cookie-two"},
+        },
+    )
+
+    assert result == {"ok": True}
+    assert session.posts == 2
+    assert session.application_data == {"viewableId": 80057281}
+    assert session.user_auth == {
+        "scheme": "NETFLIXID",
+        "authdata": {"netflixid": "cookie-one", "securenetflixid": "cookie-two"},
+    }
+
+
+def test_msl_rejects_tampered_payload_signature() -> None:
+    session = FakeMslSession()
+    client = MslClient.handshake(session, "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    payload_envelope = envelope(
+        {
+            "messageid": 1,
+            "data": base64.b64encode(gzip.compress(json_bytes({"result": {}}))).decode(),
+            "compressionalgo": "GZIP",
+            "sequencenumber": 1,
+            "endofmsg": True,
+        },
+        "NFCDIE-03-TEST_7",
+    )
+    tampered = json.dumps({"payload": base64.b64encode(payload_envelope.encode()).decode(), "signature": "invalid"})
+
+    try:
+        client.parse_response("{}" + tampered)
+    except ValueError as error:
+        assert str(error) == "Netflix MSL payload signature is invalid"
+    else:
+        raise AssertionError("tampered MSL response was accepted")
+
+
+def test_msl_joins_payload_bytes_before_decoding_utf8() -> None:
+    session = FakeMslSession()
+    client = MslClient.handshake(session, "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    body = '{"result":{"title":"Café"}}'.encode()
+    split = body.index("é".encode()) + 1
+    payloads: list[str] = []
+    for sequence, data in enumerate((body[:split], body[split:]), start=1):
+        payload_envelope = envelope(
+            {
+                "messageid": 1,
+                "data": base64.b64encode(data).decode(),
+                "sequencenumber": sequence,
+                "endofmsg": sequence == 2,
+            },
+            "NFCDIE-03-TEST_7",
+        )
+        payloads.append(
+            json.dumps(
+                {
+                    "payload": base64.b64encode(payload_envelope.encode()).decode(),
+                    "signature": signature(payload_envelope),
+                }
+            )
+        )
+
+    assert client.parse_response("{}" + "".join(payloads)) == {"title": "Café"}

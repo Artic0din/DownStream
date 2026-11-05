@@ -20,7 +20,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `BINGE` | Binge Australia | No clean replacement supplied | Fresh implementation required |
 | `DSNP` | Disney+ | Fresh implementation informed by the MIT-licensed [Disney Plus API wrapper](https://github.com/pam-param-pam/Disney-Plus-api-wrapper) | Synthetic coverage complete; unauthenticated device registration verified live |
 | `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Licence audit required |
-| `NF` | Netflix | [`ncxcy/NF`](https://github.com/ncxcy/Unshackle-Services/tree/main/NF) | Provenance audit required |
+| `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Synthetic coverage complete; live provider evidence pending |
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Implemented fresh from an Unlicense protocol reference |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived and unlicensed |
 | `PMTP` | Paramount+ Australia | No clean replacement supplied | Fresh implementation required |
@@ -45,6 +45,9 @@ The first configured source defining a tag wins.
 
 AMZN uses browser cookies and the web-player DASH SDR path.
 Registered-device UHD and HDR flows are outside the current implementation.
+
+NF uses browser cookies and the Widevine H.264 SDR web-player path.
+HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
 
 TEN also requires its public client signing value in private configuration:
 
