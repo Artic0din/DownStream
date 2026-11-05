@@ -4,7 +4,7 @@ Private provider adapters for Unshackle 6.
 
 This repository keeps provider-specific code behind Unshackle's service interface so the core can follow upstream.
 It replaces the service portion of the archived `Artic0din/unshackled` integration repository.
-No adapters have been imported yet; [issue #1](https://github.com/Artic0din/unshackle-services/issues/1) tracks the migration.
+TEN joins the fresh SEVEN and NINE adapters; [issue #1](https://github.com/Artic0din/unshackle-services/issues/1) tracks the remaining migration.
 
 ## Service inventory
 
@@ -27,7 +27,7 @@ Prefer a maintained, licensed source when one exists; otherwise implement the se
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Fresh implementation from a licensed reference |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Fresh implementation from a licensed reference |
 | `STAN` | Stan Australia | No clean replacement supplied | Fresh implementation required |
-| `TEN` | 10 Play | [`unshackle-dl/community-services/TEN`](https://github.com/unshackle-dl/community-services/tree/main/TEN) | Licence confirmation required |
+| `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Synthetic coverage complete; live catalogue, tracks, AES key, sample, and complete episode download verified |
 | `TUBI` | Tubi | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) | Provenance audit required |
 
 ## Unshackle configuration
@@ -42,6 +42,16 @@ directories:
 
 Each provider lives in a folder matching its service class and tag, such as `NINE/__init__.py` defining `class NINE`.
 The first configured source defining a tag wins.
+
+TEN also requires its public client signing value in private configuration:
+
+```yaml
+services:
+  TEN:
+    api_key: <provider client signing value>
+```
+
+Keep the signing value and account credentials outside this repository.
 
 ## Source policy
 
