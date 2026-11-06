@@ -21,6 +21,7 @@ from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
+from unshackle.core.session import MaxRetriesError, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
@@ -63,6 +64,10 @@ class BINGE(Service):
     @click.pass_context
     def cli(ctx: click.Context, title: str) -> BINGE:
         return BINGE(ctx, title)
+
+    @staticmethod
+    def get_session() -> RnetSession:
+        return session("Chrome131")
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -112,13 +117,16 @@ class BINGE(Service):
             request_args["json"] = payload
         try:
             response = self.session.request(method, endpoint, **request_args)
-            data = response.json()
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, MaxRetriesError):
             raise ValueError("Binge request failed or returned invalid JSON") from None
         if response.status_code in (401, 403):
             raise ValueError("Binge session expired or access was denied")
         if response.status_code >= 400:
             raise ValueError(f"Binge request failed with HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError:
+            raise ValueError("Binge request failed or returned invalid JSON") from None
         return require_object(data, "response")
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
@@ -355,7 +363,7 @@ class BINGE(Service):
                 },
                 timeout=30,
             )
-        except requests.RequestException:
+        except (requests.RequestException, MaxRetriesError):
             raise ValueError("Binge licence request failed") from None
         if response.status_code != 200:
             raise ValueError("Binge licence request was denied")

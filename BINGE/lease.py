@@ -9,10 +9,17 @@ import uuid
 from urllib.parse import urlsplit
 
 import requests
+from unshackle.core.session import RnetSession
 
 
 class PlaybackLease:
-    def __init__(self, endpoint: str, access_token: str, lock: dict[str, object], source: requests.Session) -> None:
+    def __init__(
+        self,
+        endpoint: str,
+        access_token: str,
+        lock: dict[str, object],
+        source: requests.Session | RnetSession,
+    ) -> None:
         parsed = urlsplit(endpoint)
         identifier = lock.get("LockId")
         interval = lock.get("UpdateLockIntervalSeconds")
@@ -29,7 +36,7 @@ class PlaybackLease:
         self.stopped = threading.Event()
         self.session = requests.Session()
         self.session.proxies.update(source.proxies)
-        self.session.trust_env = source.trust_env
+        self.session.trust_env = isinstance(source, requests.Session) and source.trust_env
         self.session.headers.update(
             {
                 "Authorization": f"Bearer {access_token}",

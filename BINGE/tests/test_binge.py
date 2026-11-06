@@ -10,9 +10,11 @@ import pytest
 from requests import HTTPError
 
 import BINGE as binge_module
+import BINGE.lease as lease_module
 from BINGE import BINGE
 from BINGE.lease import PlaybackLease
 from unshackle.core.service import Service
+from unshackle.core.session import MaxRetriesError, RnetSession, session as core_session
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie
 from unshackle.core.tracks import Chapters
@@ -117,6 +119,13 @@ def test_unshackle_discovers_binge_service() -> None:
     assert BINGE.GEOFENCE == ("AU",)
 
 
+def test_binge_uses_core_tls_fingerprinted_session() -> None:
+    transport = BINGE.get_session()
+
+    assert isinstance(transport, RnetSession)
+    assert transport.impersonate_name == "Chrome131"
+
+
 def test_public_config_contains_no_private_session_material() -> None:
     public_config = (REPOSITORY_ROOT / "BINGE/config.yaml").read_text()
 
@@ -167,6 +176,28 @@ def test_authenticate_refreshes_the_private_session_file(
             },
         )
     ]
+
+
+def test_request_json_reports_access_denial_before_parsing_html() -> None:
+    session = FakeSession()
+    session.add("GET", PLAYBACK_URL, FakeResponse(ValueError("not JSON"), status_code=403))
+    service = make_service("movie-id", session)
+
+    with pytest.raises(ValueError, match="session expired or access was denied"):
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+
+def test_request_json_normalizes_rnet_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = FakeSession()
+    service = make_service("movie-id", session)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise MaxRetriesError("transport failed")
+
+    monkeypatch.setattr(session, "request", fail)
+
+    with pytest.raises(ValueError, match="Binge request failed"):
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
 
 
 def test_get_titles_maps_all_show_seasons_and_episodes() -> None:
@@ -310,6 +341,25 @@ def test_widevine_license_is_limited_to_indazn_https() -> None:
         service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
 
 
+def test_widevine_license_normalizes_rnet_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = FakeSession()
+    service = make_service("movie-id", session)
+    title = Movie(
+        "movie-id",
+        BINGE,
+        "Example",
+        data={"playback": {"LaUrl": "https://license.drm.indazn.com/widevine"}},
+    )
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise MaxRetriesError("transport failed")
+
+    monkeypatch.setattr(session, "post", fail)
+
+    with pytest.raises(ValueError, match="licence request failed"):
+        service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
+
+
 def test_playback_lease_refreshes_then_releases_the_lock() -> None:
     transport = FakeSession()
     refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
@@ -330,6 +380,26 @@ def test_playback_lease_refreshes_then_releases_the_lock() -> None:
         ("PUT", refresh_url),
         ("DELETE", release_url),
     ]
+
+
+def test_playback_lease_accepts_fingerprinted_source_without_trust_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = core_session("Chrome131")
+    source.proxies.update({"https": "https://proxy.example.test:443"})
+    monkeypatch.setattr(lease_module.atexit, "register", lambda _callback: None)
+    monkeypatch.setattr(lease_module.threading.Thread, "start", lambda _thread: None)
+
+    lease = PlaybackLease(
+        CONCURRENCY_URL,
+        "session-token",
+        {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
+        source,
+    )
+
+    assert lease.session.proxies == {"https": "https://proxy.example.test:443"}
+    assert lease.session.trust_env is False
+    lease.session.close()
 
 
 def test_get_chapters_returns_an_empty_collection() -> None:
