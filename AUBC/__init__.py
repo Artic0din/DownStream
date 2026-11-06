@@ -1,4 +1,4 @@
-"""ABC iview service for individual video URLs."""
+"""ABC iview service for show and individual video URLs."""
 
 from __future__ import annotations
 
@@ -40,6 +40,12 @@ def require_string(value: object, name: str) -> str:
     return value
 
 
+def require_positive_int(value: object, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"ABC iview returned invalid {name}")
+    return value
+
+
 class AUBC(Service):
     """Fetch ABC iview metadata, HLS tracks, and captions."""
 
@@ -47,7 +53,7 @@ class AUBC(Service):
     GEOFENCE = ("AU",)
     SIGNING_KEY = b"android.content.res.Resources"
     EPISODE_TITLE_RE = re.compile(
-        r"^Series\s+(?P<season>\d+)(?:\s+Ep\s+(?P<number>\d+))?(?:\s+(?P<name>.+))?$",
+        r"^(?:Series\s+|S)(?P<season>\d+)(?:\s+(?:Ep(?:isode)?|E)\s*(?P<number>\d+))?(?:\s+(?P<name>.+))?$",
         re.IGNORECASE,
     )
 
@@ -59,16 +65,21 @@ class AUBC(Service):
         return AUBC(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.video_id = self.parse_title_url(title)
+        self.title_type, self.title_id = self.parse_title_url(title)
         super().__init__(ctx)
 
     @staticmethod
-    def parse_title_url(title: str) -> str:
+    def parse_title_url(title: str) -> tuple[str, str]:
         parsed = urlsplit(title)
-        match = re.fullmatch(r"(?:/[^/]+)*/video/(?P<id>[A-Za-z0-9]{4,})/?", parsed.path)
-        if parsed.scheme != "https" or parsed.hostname != "iview.abc.net.au" or not match:
-            raise ValueError("Expected an ABC iview video URL")
-        return match.group("id")
+        if parsed.scheme != "https" or parsed.hostname != "iview.abc.net.au":
+            raise ValueError("Expected an ABC iview show or video URL")
+        video_match = re.fullmatch(r"(?:/[^/]+)*/video/(?P<id>[A-Za-z0-9]{4,})/?", parsed.path)
+        if video_match:
+            return "video", video_match.group("id")
+        show_match = re.fullmatch(r"/show/(?P<id>[A-Za-z0-9_-]+)/?", parsed.path)
+        if show_match:
+            return "show", show_match.group("id")
+        raise ValueError("Expected an ABC iview show or video URL")
 
     @staticmethod
     def https_url(value: object, name: str) -> str:
@@ -87,17 +98,25 @@ class AUBC(Service):
         raise ValueError("ABC iview returned no program stream")
 
     def get_titles(self) -> Titles_T:
+        if self.title_type == "show":
+            return self.get_show_titles()
+        return self.titles_from_program(self.get_program(self.title_id))
+
+    def get_program(self, video_id: str) -> JsonObject:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         metadata_template = require_string(endpoints.get("metadata"), "metadata endpoint")
-        metadata_url = self.https_url(metadata_template.format(id=self.video_id), "metadata")
+        metadata_url = self.https_url(metadata_template.format(id=video_id), "metadata")
         response = self.session.get(metadata_url)
         response.raise_for_status()
         payload = require_object(response.json(), "metadata")
 
         returned_id = require_string(payload.get("episodeHouseNumber"), "video identity")
-        if returned_id != self.video_id:
-            raise ValueError(f"ABC iview returned {returned_id} instead of {self.video_id}")
+        if returned_id != video_id:
+            raise ValueError(f"ABC iview returned {returned_id} instead of {video_id}")
+        return payload
 
+    def titles_from_program(self, payload: JsonObject) -> Titles_T:
+        returned_id = require_string(payload.get("episodeHouseNumber"), "video identity")
         program = self.program(payload)
         title_data = {
             "streams": require_object(program.get("streams"), "stream groups"),
@@ -145,8 +164,112 @@ class AUBC(Service):
             ]
         )
 
+    def get_show_titles(self) -> Series:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        show_template = require_string(endpoints.get("show"), "show endpoint")
+        season_template = require_string(endpoints.get("season"), "season endpoint")
+        show_url = self.https_url(show_template.format(id=self.title_id), "show")
+        response = self.session.get(
+            show_url,
+            params={"embed": "seriesList,selectedSeries", "include": "episodeNumber,seriesNumber"},
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "show catalogue")
+        show_title = require_string(payload.get("title"), "show title")
+        embedded = require_object(payload.get("_embedded"), "show catalogue")
+        season_refs = require_list(embedded.get("seriesList"), "season list")
+        selected = require_object(embedded.get("selectedSeries"), "selected season")
+        selected_id = require_string(selected.get("id"), "selected season identity")
+        if not season_refs:
+            raise ValueError("ABC iview returned no seasons")
+
+        episodes: list[Episode] = []
+        seen_episode_ids: set[str] = set()
+        for raw_ref in season_refs:
+            ref = require_object(raw_ref, "season reference")
+            season_id = require_string(ref.get("id"), "season identity")
+            if season_id == selected_id:
+                season = selected
+            else:
+                season = self.get_season(ref, season_template)
+            for raw_episode in self.iter_season_episodes(season, season_template):
+                episode = self.catalogue_episode(require_object(raw_episode, "episode"), show_title)
+                if episode.id not in seen_episode_ids:
+                    seen_episode_ids.add(episode.id)
+                    episodes.append(episode)
+        if not episodes:
+            raise ValueError("ABC iview returned no episodes")
+        return Series(episodes)
+
+    def get_season(self, ref: JsonObject, season_template: str) -> JsonObject:
+        links = require_object(ref.get("_links"), "season links")
+        self_link = require_object(links.get("self"), "season link")
+        href = require_string(self_link.get("href"), "season link")
+        return self.get_season_page(href, season_template)
+
+    def get_season_page(self, href: str, season_template: str) -> JsonObject:
+        parsed = urlsplit(href)
+        if parsed.scheme or parsed.netloc or not parsed.path.startswith("/series/"):
+            raise ValueError("ABC iview returned invalid season link")
+        season_url = self.https_url(season_template.format(path=href), "season")
+        response = self.session.get(season_url, params={"include": "episodeNumber,seriesNumber"})
+        response.raise_for_status()
+        return require_object(response.json(), "season catalogue")
+
+    def iter_season_episodes(self, season: JsonObject, season_template: str) -> list[object]:
+        episodes: list[object] = []
+        seen_pages: set[str] = set()
+        page = season
+        while True:
+            embedded = require_object(page.get("_embedded"), "season catalogue")
+            episode_block = require_object(embedded.get("videoEpisodes"), "episode catalogue")
+            episodes.extend(require_list(episode_block.get("items"), "episode list"))
+            raw_links = episode_block.get("_links")
+            if raw_links is None:
+                return episodes
+            links = require_object(raw_links, "episode links")
+            raw_next = links.get("next")
+            if raw_next is None:
+                return episodes
+            next_link = require_object(raw_next, "next episode link")
+            href = require_string(next_link.get("href"), "next episode link")
+            if href in seen_pages:
+                raise ValueError("ABC iview returned a repeated episode continuation")
+            seen_pages.add(href)
+            page = self.get_season_page(href, season_template)
+
+    def catalogue_episode(self, item: JsonObject, show_title: str) -> Episode:
+        video_id = require_string(item.get("id") or item.get("houseNumber"), "episode identity")
+        season = require_positive_int(item.get("seriesNumber"), "season number")
+        number = require_positive_int(item.get("episodeNumber"), "episode number")
+        raw_title = require_string(item.get("title"), "episode title")
+        match = self.EPISODE_TITLE_RE.fullmatch(raw_title)
+        name = match.group("name") if match else item.get("displaySubtitle")
+        if not isinstance(name, str) or not name:
+            name = raw_title
+        description = item.get("description")
+        if description is not None and not isinstance(description, str):
+            raise ValueError("ABC iview returned invalid description")
+        return Episode(
+            id_=video_id,
+            service=self.__class__,
+            title=unescape(show_title),
+            season=season,
+            number=number,
+            name=unescape(name),
+            language=Language.get("en-AU"),
+            data={},
+            description=description,
+        )
+
     def get_tracks(self, title: Title_T) -> Tracks:
         title_data = require_object(title.data, "title data")
+        if "streams" not in title_data:
+            program = self.program(self.get_program(title.id))
+            title_data = {
+                "streams": require_object(program.get("streams"), "stream groups"),
+                "captions": require_object(program.get("captions", {}), "captions"),
+            }
         stream_groups = require_object(title_data.get("streams"), "stream groups")
         hls_streams = next(
             (

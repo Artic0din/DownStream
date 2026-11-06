@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,7 +11,12 @@ from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
-from AUBC import AUBC
+AUBC_SOURCE = Path(__file__).parents[1] / "__init__.py"
+AUBC_SPEC = importlib.util.spec_from_file_location("aubc_under_test", AUBC_SOURCE)
+assert AUBC_SPEC and AUBC_SPEC.loader
+aubc_module = importlib.util.module_from_spec(AUBC_SPEC)
+AUBC_SPEC.loader.exec_module(aubc_module)
+AUBC = aubc_module.AUBC
 
 
 class FakeResponse:
@@ -59,13 +65,60 @@ def program_payload(*, movie: bool = False, manifest_url: str = "https://media.e
     }
 
 
-def make_service(video_id: str, *responses: FakeResponse) -> AUBC:
+def catalogue_episode(video_id: str, season: int, number: int, name: str) -> dict[str, object]:
+    return {
+        "id": video_id,
+        "title": f"S{season} Episode {number} {name}",
+        "displayTitle": "Bad Company",
+        "displaySubtitle": f"Episode {number} {name}",
+        "seriesTitle": "Bad Company",
+        "seriesNumber": season,
+        "episodeNumber": number,
+        "description": f"Episode {number} description.",
+    }
+
+
+def season_payload(
+    season: int,
+    *episodes: dict[str, object],
+    next_href: str | None = None,
+) -> dict[str, object]:
+    episode_block: dict[str, object] = {"items": list(episodes)}
+    if next_href:
+        episode_block["_links"] = {"next": {"href": next_href}}
+    return {
+        "id": f"324775-{season}",
+        "_embedded": {"videoEpisodes": episode_block},
+    }
+
+
+def show_payload(*, seasons: int = 1, selected: dict[str, object] | None = None) -> dict[str, object]:
+    return {
+        "title": "Bad Company",
+        "type": "series",
+        "_embedded": {
+            "seriesList": [
+                {
+                    "id": f"324775-{season}",
+                    "_links": {"self": {"href": f"/series/bad-company/{season}"}},
+                }
+                for season in range(1, seasons + 1)
+            ],
+            "selectedSeries": selected,
+        },
+    }
+
+
+def make_service(title_id: str, *responses: FakeResponse, kind: str = "video") -> AUBC:
     service = object.__new__(AUBC)
-    service.video_id = video_id
+    service.title_type = kind
+    service.title_id = title_id
     service.session = FakeSession(*responses)
     service.config = {
         "endpoints": {
             "metadata": "https://iview.example.test/api/programs/{id}",
+            "show": "https://api.example.test/v3/show/{id}",
+            "season": "https://api.example.test/v3{path}",
             "signer": "https://iview.example.test/auth/hls/sign",
         },
         "device": "android-tablet",
@@ -80,14 +133,91 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
     assert service_class.cli.name == "AUBC"
 
 
-def test_title_url_parser_requires_an_abc_iview_video_url() -> None:
+def test_title_url_parser_accepts_canonical_show_and_video_urls() -> None:
     assert AUBC.parse_title_url(
         "https://iview.abc.net.au/show/utopia/series/1/video/CO1211V001S00"
-    ) == "CO1211V001S00"
-    assert AUBC.parse_title_url("https://iview.abc.net.au/video/MP2638H031C00GN1") == "MP2638H031C00GN1"
+    ) == ("video", "CO1211V001S00")
+    assert AUBC.parse_title_url("https://iview.abc.net.au/video/MP2638H031C00GN1") == (
+        "video",
+        "MP2638H031C00GN1",
+    )
+    assert AUBC.parse_title_url("https://iview.abc.net.au/show/bad-company") == ("show", "bad-company")
 
-    with pytest.raises(ValueError, match="ABC iview video URL"):
+    with pytest.raises(ValueError, match="ABC iview show or video URL"):
         AUBC.parse_title_url("https://example.com/video/CO1211V001S00")
+
+
+def test_get_titles_maps_every_show_season() -> None:
+    first_season = season_payload(
+        1,
+        catalogue_episode("CO2503V001S00", 1, 1, "Copious Totes"),
+    )
+    second_season = season_payload(
+        2,
+        catalogue_episode("CO2503V007S00", 2, 1, "Second Season"),
+    )
+    service = make_service(
+        "bad-company",
+        FakeResponse(payload=show_payload(seasons=2, selected=first_season)),
+        FakeResponse(payload=second_season),
+        kind="show",
+    )
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series)
+    assert [(title.id, title.season, title.number, title.name) for title in titles] == [
+        ("CO2503V001S00", 1, 1, "Copious Totes"),
+        ("CO2503V007S00", 2, 1, "Second Season"),
+    ]
+    assert all(title.title == "Bad Company" for title in titles)
+    assert service.session.calls == [
+        (
+            "https://api.example.test/v3/show/bad-company",
+            {"params": {"embed": "seriesList,selectedSeries", "include": "episodeNumber,seriesNumber"}},
+        ),
+        (
+            "https://api.example.test/v3/series/bad-company/2",
+            {"params": {"include": "episodeNumber,seriesNumber"}},
+        ),
+    ]
+
+
+def test_get_titles_follows_episode_continuation() -> None:
+    first_page = season_payload(
+        1,
+        catalogue_episode("CO2503V001S00", 1, 1, "Copious Totes"),
+        next_href="/series/bad-company/1?page=2",
+    )
+    second_page = season_payload(
+        1,
+        catalogue_episode("CO2503V002S00", 1, 2, "Scrambled"),
+    )
+    service = make_service(
+        "bad-company",
+        FakeResponse(payload=show_payload(selected=first_page)),
+        FakeResponse(payload=second_page),
+        kind="show",
+    )
+
+    titles = service.get_titles()
+
+    assert [title.id for title in titles] == ["CO2503V001S00", "CO2503V002S00"]
+    assert service.session.calls[1] == (
+        "https://api.example.test/v3/series/bad-company/1?page=2",
+        {"params": {"include": "episodeNumber,seriesNumber"}},
+    )
+
+
+def test_get_titles_rejects_a_malformed_show_response() -> None:
+    service = make_service(
+        "bad-company",
+        FakeResponse(payload={"title": "Bad Company", "_embedded": []}),
+        kind="show",
+    )
+
+    with pytest.raises(ValueError, match="invalid show catalogue"):
+        service.get_titles()
 
 
 def test_get_titles_maps_episode_metadata() -> None:
@@ -151,7 +281,9 @@ def test_get_tracks_signs_the_hls_manifest_and_adds_captions() -> None:
         captured["session"] = session
         return FakeManifest()
 
-    with patch("AUBC.time.time", return_value=1_700_000_000), patch("AUBC.HLS.from_url", side_effect=fake_from_url):
+    with patch.object(aubc_module.time, "time", return_value=1_700_000_000), patch.object(
+        aubc_module.HLS, "from_url", side_effect=fake_from_url
+    ):
         tracks = service.get_tracks(title)
 
     assert tracks is manifest_tracks
@@ -171,6 +303,27 @@ def test_get_tracks_signs_the_hls_manifest_and_adds_captions() -> None:
     assert params["d"] == "android-tablet"
     path = "/auth/hls/sign?ts=1700000000&hn=CO1211V001S00&d=android-tablet"
     assert params["sig"] == hmac.new(b"android.content.res.Resources", path.encode(), hashlib.sha256).hexdigest()
+
+
+def test_get_tracks_loads_stream_metadata_for_a_catalogue_episode() -> None:
+    selected = season_payload(
+        1,
+        catalogue_episode("CO1211V001S00", 1, 1, "Copious Totes"),
+    )
+    service = make_service(
+        "bad-company",
+        FakeResponse(payload=show_payload(selected=selected)),
+        FakeResponse(payload=program_payload()),
+        FakeResponse(text="short-lived-token"),
+        kind="show",
+    )
+    title = service.get_titles()[0]
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch.object(aubc_module.HLS, "from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert service.session.calls[1] == ("https://iview.example.test/api/programs/CO1211V001S00", {})
 
 
 def test_get_tracks_rejects_non_https_provider_urls() -> None:
@@ -201,7 +354,7 @@ def test_get_tracks_marks_the_manifest_caption_instead_of_adding_a_regional_dupl
     )
     manifest = SimpleNamespace(to_tracks=lambda **_: manifest_tracks)
 
-    with patch("AUBC.HLS.from_url", return_value=manifest):
+    with patch.object(aubc_module.HLS, "from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
     assert len(tracks.subtitles) == 1

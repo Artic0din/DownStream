@@ -1,5 +1,7 @@
 endpoints:
   metadata: https://iview.abc.net.au/api/programs/{id}
+  show: https://api.iview.abc.net.au/v3/show/{id}
+  season: https://api.iview.abc.net.au/v3{path}
   signer: https://iview.abc.net.au/auth/hls/sign
 
 device: android-tablet
