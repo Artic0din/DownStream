@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Restricted TEN bearer credentials to HTTPS requests on 10.com.au.
 - Reported missing TEN catalogue metadata cleanly when a title page contains a null video record.
 - Fell back to a fresh TEN login when cached authentication could no longer be refreshed.
 - Accepted 7plus' current generic episode labels when building full-series catalogues.

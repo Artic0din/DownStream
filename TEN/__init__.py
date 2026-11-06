@@ -7,6 +7,7 @@ from collections.abc import Generator
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 from typing import Any
+from urllib.parse import urlsplit
 
 import click
 from requests import HTTPError, RequestException
@@ -173,6 +174,7 @@ class TEN(Service):
         playback_url = title.data.get("playbackApiEndpoint")
         if not isinstance(playback_url, str) or not playback_url:
             raise ValueError("TEN title did not provide a playback URL")
+        playback_url = self._provider_url(playback_url, "playback")
 
         response = self.session.get(
             playback_url,
@@ -402,6 +404,13 @@ class TEN(Service):
         return int(value) if isinstance(value, (int, str)) and str(value).isdigit() else 0
 
     @staticmethod
+    def _provider_url(url: str, name: str) -> str:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname != "10.com.au" or parsed.username or parsed.password:
+            raise ValueError(f"TEN {name} URL must use HTTPS on 10.com.au")
+        return url
+
+    @staticmethod
     def _is_ad_segment(segment: Any) -> bool:
         return AD_HOST in (getattr(segment, "uri", None) or "")
 
@@ -421,6 +430,7 @@ class TEN(Service):
         method = method.upper()
         request_headers: dict[str, str] = {}
         if include_credentials and method == "GET":
+            url = self._provider_url(url, "provider request")
             access_token = getattr(self, "access_token", None)
             if isinstance(access_token, str) and access_token:
                 request_headers["Authorization"] = f"Bearer {access_token}"

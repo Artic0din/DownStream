@@ -487,22 +487,23 @@ def test_authenticate_uses_the_current_web_login_without_device_activation(
 
 
 def test_request_error_reports_status_without_response_body() -> None:
+    url = "https://10.com.au/api/failure"
     session = FakeSession()
     session.add(
         "GET",
-        "https://api.example.invalid/failure",
+        url,
         FakeResponse(status_code=503, text="private-response-body"),
     )
     service = make_service(session=session)
 
     with pytest.raises(HTTPError, match="HTTP 503") as error:
-        service._request("GET", "https://api.example.invalid/failure")
+        service._request("GET", url)
 
     assert "private-response-body" not in str(error.value)
 
 
 def test_authenticated_get_adds_only_bearer_auth_without_mutating_the_session() -> None:
-    url = "https://api.example.invalid/catalogue"
+    url = "https://10.com.au/api/catalogue"
     session = FakeSession()
     session.add("GET", url, FakeResponse({"ok": True}))
     service = make_service(session=session)
@@ -513,6 +514,26 @@ def test_authenticated_get_adds_only_bearer_auth_without_mutating_the_session() 
     headers = session.calls[0][2]["headers"]
     assert headers == {"Authorization": "Bearer unit-test-access"}
     assert session.headers == {}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://10.com.au/api/catalogue",
+        "https://example.invalid/catalogue",
+        "https://user:password@10.com.au/api/catalogue",
+    ],
+)
+def test_authenticated_get_rejects_unsafe_provider_url(url: str) -> None:
+    session = FakeSession()
+    session.add("GET", url, FakeResponse({"ok": True}))
+    service = make_service(session=session)
+    service.access_token = "unit-test-access"
+
+    with pytest.raises(ValueError, match="TEN provider request URL must use HTTPS on 10.com.au"):
+        service._request("GET", url)
+
+    assert session.calls == []
 
 
 def test_external_request_excludes_ten_credentials() -> None:
@@ -633,14 +654,14 @@ def test_movie_catalogue_maps_one_movie() -> None:
             [
                 {
                     "subtitle": "Movie",
-                    "seasons": [{"menuItems": [{"apiEndpoint": "https://api.example.invalid/movie"}]}],
+                    "seasons": [{"menuItems": [{"apiEndpoint": "https://10.com.au/api/movie"}]}],
                 }
             ]
         ),
     )
     session.add(
         "GET",
-        "https://api.example.invalid/movie",
+        "https://10.com.au/api/movie",
         FakeResponse([{"id": "movie-1", "title": "Example Movie", "season": 2025}]),
     )
     service = make_service(title=title_url, session=session)
@@ -681,7 +702,7 @@ def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     monkeypatch: pytest.MonkeyPatch,
     dai_auth: str | None,
 ) -> None:
-    playback_url = "https://api.example.invalid/playback"
+    playback_url = "https://10.com.au/api/playback"
     stream_url = "https://dai.google.com/ondemand/v1/hls/content/source/vid/video/stream"
     manifest_url = "https://cdn.example.invalid/master.m3u8"
     chapters_url = "https://api.example.invalid/events"
@@ -733,6 +754,24 @@ def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     assert video.data["audio_language"] == "en"
     assert video.OnSegmentFilter(SimpleNamespace(uri="https://redirector.googlevideo.com/ad.ts"))
     assert not video.OnSegmentFilter(SimpleNamespace(uri="https://cdn.example.invalid/content.ts"))
+
+
+def test_tracks_reject_off_host_playback_url() -> None:
+    playback_url = "https://example.invalid/playback"
+    session = FakeSession()
+    session.add(
+        "GET",
+        playback_url,
+        FakeResponse({"dai": {"contentSourceId": "source", "videoId": "video"}}),
+    )
+    service = make_service(session=session)
+    service.access_token = "unit-test-access"
+    title = SimpleNamespace(data={"playbackApiEndpoint": playback_url})
+
+    with pytest.raises(ValueError, match="TEN playback URL must use HTTPS on 10.com.au"):
+        service.get_tracks(title)
+
+    assert session.calls == []
 
 
 def test_chapters_omit_unverified_ad_timeline() -> None:
