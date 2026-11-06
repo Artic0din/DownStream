@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added a GitHub Actions workflow that runs the repository-wide test suite on pull requests and main.
 - Added a fresh Paramount+ Australia service for cookie-authenticated movie and episode metadata, DASH tracks, chapters, and Widevine licences.
 - Added a fresh Netflix service for cookie-authenticated catalogue, H.264 tracks, subtitles, chapters, and Widevine licences.
 - Added a fresh Disney+ service for account-authenticated catalogue, HLS track, chapter, and Widevine licence requests.
