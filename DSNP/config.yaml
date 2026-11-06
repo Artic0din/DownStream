@@ -1,5 +1,6 @@
 endpoints:
   home: https://www.disneyplus.com
+  bamsdk_config: https://client-sdk-configs.bamgrid.com/bam-sdk/v7.0/disney-svod-3d9324fc/android/v19.0.0/google/tv/prod.json
   register: https://disney.api.edge.bamgrid.com/graph/v1/device/graphql
   graphql: https://disney.api.edge.bamgrid.com/v1/public/graphql
   page: https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{id}

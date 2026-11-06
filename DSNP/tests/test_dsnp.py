@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 import pytest
@@ -21,6 +22,7 @@ from unshackle.core.tracks import Tracks
 CONFIG = {
     "endpoints": {
         "home": "https://www.disneyplus.com",
+        "bamsdk_config": "https://client-sdk-configs.bamgrid.com/bam-sdk/v7.0/disney-svod-3d9324fc/android/v19.0.0/google/tv/prod.json",
         "register": "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql",
         "graphql": "https://disney.api.edge.bamgrid.com/v1/public/graphql",
         "page": "https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{id}",
@@ -45,11 +47,13 @@ class FakeResponse:
         text: str = "",
         content: bytes = b"",
         status_code: int = 200,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.payload = payload
         self.text = text
         self.content = content
         self.status_code = status_code
+        self.headers = headers or {}
         self.ok = status_code < 400
 
     def raise_for_status(self) -> None:
@@ -67,6 +71,7 @@ class FakeSession:
         self.responses = responses
         self.cookies = RequestsCookieJar()
         self.headers: dict[str, str] = {}
+        self.proxies: dict[str, str] = {}
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
 
     def _response(self, method: str, url: str) -> FakeResponse:
@@ -144,6 +149,7 @@ def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
                 payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}
             ),
             ("POST", graphql): [
+                FakeResponse(payload={"data": {"check": {"operations": ["password"], "nextOperation": "password"}}}),
                 FakeResponse(
                     payload={
                         "data": {
@@ -185,9 +191,205 @@ def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
         ("POST", register),
         ("POST", graphql),
         ("POST", graphql),
+        ("POST", graphql),
     ]
-    assert session.calls[2][2]["json"]["operationName"] == "login"
-    assert session.calls[3][2]["json"]["operationName"] == "switchProfile"
+    assert session.calls[2][2]["json"]["operationName"] == "Check"
+    assert session.calls[3][2]["json"]["operationName"] == "login"
+    assert session.calls[4][2]["json"]["operationName"] == "switchProfile"
+
+
+def test_authenticate_uses_emailed_otp_when_disney_requires_it() -> None:
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-client-value"}'),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "device-access"}}}},
+                headers={"x-bamtech-region": "us-east-1"},
+            ),
+            ("POST", graphql): [
+                FakeResponse(payload={"data": {"check": {"operations": ["otp"], "nextOperation": "otp"}}}),
+                FakeResponse(payload={"data": {"requestOtp": {"accepted": True}}}),
+                FakeResponse(payload={"data": {"authenticateWithOtp": {"actionGrant": "action-grant"}}}),
+                FakeResponse(
+                    payload={
+                        "data": {
+                            "loginWithActionGrant": {
+                                "account": {
+                                    "profiles": [
+                                        {
+                                            "id": "profile-1",
+                                            "attributes": {
+                                                "isDefault": True,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                        "extensions": {"sdk": {"token": {"accessToken": "account-access"}}},
+                    }
+                ),
+                FakeResponse(
+                    payload={
+                        "data": {"switchProfile": {"account": {"id": "account-1"}}},
+                        "extensions": {"sdk": {"token": {"accessToken": "profile-access"}}},
+                    }
+                ),
+            ],
+        }
+    )
+    service = service_with(session)
+
+    with patch.object(service, "request_input", return_value="123456") as request_input:
+        service.authenticate(credential=Credential("person@example.com", "saved-value"))
+
+    request_input.assert_called_once_with("Enter the six-digit Disney+ code emailed to person@example.com")
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert operations == [
+        "registerDevice",
+        "Check",
+        "requestOtp",
+        "authenticateWithOtp",
+        "loginWithActionGrant",
+        "switchProfile",
+    ]
+    assert "saved-value" not in repr(session.calls[2:])
+    assert service._authorization == "Bearer profile-access"
+
+
+def test_authenticate_uses_device_pairing_without_credentials() -> None:
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-client-value"}'),
+            ("POST", register): FakeResponse(
+                payload={
+                    "extensions": {
+                        "sdk": {
+                            "session": {"sessionId": "device-session"},
+                            "token": {
+                                "accessToken": "device-access",
+                                "refreshToken": "device-refresh",
+                            },
+                        }
+                    }
+                },
+                headers={"x-bamtech-region": "us-east-1"},
+            ),
+        }
+    )
+    service = service_with(session)
+    paired = {"extensions": {"sdk": {"token": {"accessToken": "paired-access"}}}}
+
+    with patch.object(service, "_device_login", return_value=paired) as device_login:
+        service.authenticate()
+
+    device_login.assert_called_once()
+    assert device_login.call_args.args[1:] == ("us-east-1", "public-client-value")
+    assert service._authorization == "Bearer paired-access"
+
+
+def test_device_pairing_relays_code_and_exchanges_refresh_tokens() -> None:
+    config_url = CONFIG["endpoints"]["bamsdk_config"]
+    graphql = CONFIG["endpoints"]["graphql"]
+    register = CONFIG["endpoints"]["register"]
+    pairing_url = "https://disney.connections.edge.bamgrid.com/pair"
+    socket_url = "wss://disney.connections.edge.bamgrid.com/paired"
+    exchange_url = "https://disney.api.edge.bamgrid.com/token"
+    bamsdk_config = {
+        "services": {
+            "connectionPairing": {
+                "client": {
+                    "extras": {"regionalEndpointMapping": {"us-east-1": "pairing"}},
+                    "endpoints": {"pairing": {"href": pairing_url}},
+                }
+            },
+            "socket": {
+                "client": {
+                    "extras": {"pairedConnectionEndpointMapping": {"us-east-1": "socket"}},
+                    "endpoints": {"socket": {"href": socket_url}},
+                }
+            },
+            "token": {"client": {"endpoints": {"exchange": {"href": exchange_url}}}},
+        }
+    }
+    session = FakeSession(
+        {
+            ("GET", config_url): FakeResponse(payload=bamsdk_config),
+            ("POST", graphql): FakeResponse(
+                payload={
+                    "data": {
+                        "requestLicensePlate": {
+                            "licensePlate": "ABC123",
+                            "expiresInSeconds": 600,
+                        }
+                    }
+                }
+            ),
+            ("POST", pairing_url): FakeResponse(
+                payload={
+                    "algorithmParameter": base64.b64encode(bytes(range(48))).decode(),
+                    "pairing": {"id": "pairing-1", "verification": "verification-1"},
+                }
+            ),
+            ("POST", exchange_url): FakeResponse(payload={"refresh_token": "account-refresh"}),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "paired-access"}}}}
+            ),
+        }
+    )
+    service = service_with(session)
+    service.session.proxies["all"] = "http://proxy.example:8080"
+    device = {
+        "extensions": {
+            "sdk": {
+                "session": {"sessionId": "device-session"},
+                "token": {"accessToken": "device-access", "refreshToken": "device-refresh"},
+            }
+        }
+    }
+    pairing_class = MagicMock()
+
+    with (
+        patch.dict(DSNP._pairing_client.__globals__, {"DevicePairing": pairing_class}),
+        patch.object(
+            service,
+            "wait_for_approval",
+            return_value={"refreshToken": "paired-refresh"},
+        ) as wait_for_approval,
+    ):
+        result = service._device_login(device, "us-east-1", "public-client-value")
+
+    assert pairing_class.call_args.kwargs["proxy"] == "http://proxy.example:8080"
+    pairing_class.return_value.start.assert_called_once_with()
+    pairing_class.return_value.close.assert_called_once_with()
+    assert wait_for_approval.call_args.args[0] == ("Open https://www.disneyplus.com/begin and enter code ABC123")
+    assert wait_for_approval.call_args.args[1] is pairing_class.return_value.poll
+    assert result["extensions"]["sdk"]["token"]["accessToken"] == "paired-access"
+    assert session.calls[-2][2]["data"]["actor_token"] == "device-refresh"
+    assert session.calls[-1][2]["json"]["operationName"] == "refreshToken"
+
+
+def test_device_pairing_closes_when_start_is_interrupted() -> None:
+    service = service_with(FakeSession({}))
+    device = {"extensions": {"sdk": {"token": {"accessToken": "device-access"}}}}
+    pairing = MagicMock()
+    pairing.start.side_effect = KeyboardInterrupt
+
+    with (
+        patch.object(service, "_bamsdk_config", return_value={}),
+        patch.object(service, "_request_license_plate", return_value=("ABC123", 600)),
+        patch.object(service, "_pairing_client", return_value=pairing),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        service._device_login(device, "us-east-1", "public-client-value")
+
+    pairing.close.assert_called_once_with()
 
 
 def test_get_titles_returns_movie_metadata() -> None:

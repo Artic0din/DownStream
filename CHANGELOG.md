@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Added Disney+ emailed-code and browser-based device-pairing authentication through Unshackle's interactive input contracts.
 - Clarified that local provider work may inspect private runtime material and removed legal-licensing review gates from repository guidance.
 - Updated the provider inventory and development guide with current live-verification boundaries and the repository-wide test command.
 - Expanded ABC iview to accept show pages and enumerate every available episode for Sonarr workflows.

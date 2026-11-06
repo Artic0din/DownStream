@@ -9,7 +9,9 @@ from urllib.parse import urlsplit
 
 import click
 from langcodes import Language
+from requests import Response
 
+from .pairing import DevicePairing
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
@@ -63,9 +65,9 @@ def require_int(value: object, label: str) -> int:
 class DSNP(Service):
     """Disney+ (https://www.disneyplus.com).
 
-    Accepts a Disney+ entity ID or browse URL. Authentication uses account
-    credentials and the default unlocked profile. The web-player path supports
-    HLS up to 720p with Widevine.
+    Accepts a Disney+ entity ID or browse URL. Authentication uses a saved
+    account, an emailed code when Disney requires one, or Disney's browser-based
+    device pairing. The web-player path supports HLS up to 720p with Widevine.
     """
 
     ALIASES = ("DisneyPlus", "Disney+")
@@ -81,6 +83,24 @@ class DSNP(Service):
     LOGIN_QUERY = (
         "mutation login($input: LoginInput!) { login(login: $input) { account { profiles { id attributes { "
         "isDefault parentalControls { isPinProtected } } } } } }"
+    )
+    CHECK_EMAIL_QUERY = "query Check($email: String!) { check(email: $email) { operations nextOperation } }"
+    REQUEST_OTP_QUERY = "mutation requestOtp($input: RequestOtpInput!) { requestOtp(requestOtp: $input) { accepted } }"
+    AUTHENTICATE_OTP_QUERY = (
+        "mutation authenticateWithOtp($input: AuthenticateWithOtpInput!) { "
+        "authenticateWithOtp(authenticateWithOtp: $input) { actionGrant securityAction } }"
+    )
+    LOGIN_ACTION_GRANT_QUERY = (
+        "mutation loginWithActionGrant($input: LoginWithActionGrantInput!) { "
+        "loginWithActionGrant(login: $input) { account { profiles { id attributes { "
+        "isDefault parentalControls { isPinProtected } } } } } }"
+    )
+    REQUEST_LICENSE_PLATE_QUERY = (
+        "mutation requestLicensePlate { requestLicensePlate { licensePlate expiresInSeconds } }"
+    )
+    REFRESH_TOKEN_QUERY = (
+        "mutation refreshToken($input: RefreshTokenInput!) { "
+        "refreshToken(refreshToken: $input) { activeSession { sessionId } } }"
     )
     SWITCH_PROFILE_QUERY = (
         "mutation switchProfile($input: SwitchProfileInput!) { "
@@ -122,34 +142,33 @@ class DSNP(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        if not credential:
-            raise EnvironmentError("Disney+ requires account credentials")
-
         client_id, client_key = self._web_client()
-        device = self._graphql(
+        device, region = self._graphql_response(
             self._endpoint("register"),
             "registerDevice",
             self.REGISTER_DEVICE_QUERY,
             {"input": self._device_input()},
             client_key,
         )
-        account = self._graphql(
-            self._endpoint("graphql"),
-            "login",
-            self.LOGIN_QUERY,
-            {"input": {"email": credential.username, "password": credential.password}},
-            self._access_token(device),
-        )
-        profile_id = self._default_profile(account)
-        profile = self._graphql(
-            self._endpoint("graphql"),
-            "switchProfile",
-            self.SWITCH_PROFILE_QUERY,
-            {"input": {"profileId": profile_id}},
-            self._access_token(account),
-        )
+        self._set_bamsdk_headers(client_id)
+
+        if credential:
+            account, operation = self._credential_login(credential, self._access_token(device))
+            profile_id = self._default_profile(account, operation)
+            authenticated = self._graphql(
+                self._endpoint("graphql"),
+                "switchProfile",
+                self.SWITCH_PROFILE_QUERY,
+                {"input": {"profileId": profile_id}},
+                self._access_token(account),
+            )
+        else:
+            authenticated = self._device_login(device, region, client_key)
+
+        self._authorization = f"Bearer {self._access_token(authenticated)}"
+
+    def _set_bamsdk_headers(self, client_id: str) -> None:
         bamsdk = require_object(self.config.get("bamsdk"), "BAMSDK configuration")
-        self._authorization = f"Bearer {self._access_token(profile)}"
         self.session.headers.update(
             {
                 "x-bamsdk-client-id": client_id,
@@ -160,6 +179,230 @@ class DSNP(Service):
                 "x-dss-feature-filtering": "true",
             }
         )
+
+    def _credential_login(self, credential: Credential, device_access: str) -> tuple[JsonObject, str]:
+        check = self._graphql(
+            self._endpoint("graphql"),
+            "Check",
+            self.CHECK_EMAIL_QUERY,
+            {"email": credential.username},
+            device_access,
+        )
+        operation = self._login_operation(check)
+        if operation.lower() == "register":
+            raise EnvironmentError("Disney+ did not find that account")
+        if operation.lower() == "otp":
+            return self._otp_login(credential.username, device_access), "loginWithActionGrant"
+        return (
+            self._graphql(
+                self._endpoint("graphql"),
+                "login",
+                self.LOGIN_QUERY,
+                {"input": {"email": credential.username, "password": credential.password}},
+                device_access,
+            ),
+            "login",
+        )
+
+    def _otp_login(self, email: str, device_access: str) -> JsonObject:
+        requested = self._graphql(
+            self._endpoint("graphql"),
+            "requestOtp",
+            self.REQUEST_OTP_QUERY,
+            {"input": {"email": email, "reason": "Login"}},
+            device_access,
+        )
+        request_data = require_object(
+            require_object(requested.get("data"), "OTP data").get("requestOtp"), "OTP request"
+        )
+        if request_data.get("accepted") is not True:
+            raise EnvironmentError("Disney+ did not accept the emailed-code request")
+
+        passcode = self.request_input(f"Enter the six-digit Disney+ code emailed to {email}").strip()
+        if not re.fullmatch(r"\d{6}", passcode):
+            raise ValueError("Disney+ requires a six-digit emailed code")
+        verified = self._graphql(
+            self._endpoint("graphql"),
+            "authenticateWithOtp",
+            self.AUTHENTICATE_OTP_QUERY,
+            {"input": {"email": email, "passcode": passcode}},
+            device_access,
+        )
+        verified_data = require_object(
+            require_object(verified.get("data"), "OTP verification data").get("authenticateWithOtp"),
+            "OTP verification",
+        )
+        action_grant = require_string(verified_data.get("actionGrant"), "OTP action grant")
+        return self._graphql(
+            self._endpoint("graphql"),
+            "loginWithActionGrant",
+            self.LOGIN_ACTION_GRANT_QUERY,
+            {"input": {"actionGrant": action_grant}},
+            device_access,
+        )
+
+    @staticmethod
+    def _login_operation(payload: JsonObject) -> str:
+        data = require_object(payload.get("data"), "account check data")
+        check = require_object(data.get("check"), "account check")
+        operations = require_list(check.get("operations"), "account operations")
+        if not operations:
+            raise ValueError("Disney+ returned no account login operation")
+        return require_string(operations[0], "account login operation")
+
+    def _device_login(self, device: JsonObject, region: str, client_key: str) -> JsonObject:
+        config = self._bamsdk_config()
+        license_plate, expires = self._request_license_plate(self._access_token(device))
+        pairing = self._pairing_client(config, region, device)
+        try:
+            pairing.start()
+            paired = self.wait_for_approval(
+                f"Open https://www.disneyplus.com/begin and enter code {license_plate}",
+                pairing.poll,
+                timeout=expires,
+                interval=1,
+            )
+        finally:
+            pairing.close()
+
+        refresh_token = self._exchange_pairing(config, paired, self._refresh_token(device), client_key)
+        return self._graphql(
+            self._endpoint("register"),
+            "refreshToken",
+            self.REFRESH_TOKEN_QUERY,
+            {"input": {"refreshToken": refresh_token}},
+            client_key,
+        )
+
+    def _bamsdk_config(self) -> JsonObject:
+        response = self.session.get(self._endpoint("bamsdk_config"))
+        response.raise_for_status()
+        return require_object(response.json(), "BAMSDK client configuration")
+
+    def _request_license_plate(self, device_access: str) -> tuple[str, int]:
+        response = self._graphql(
+            self._endpoint("graphql"),
+            "requestLicensePlate",
+            self.REQUEST_LICENSE_PLATE_QUERY,
+            {},
+            device_access,
+        )
+        data = require_object(response.get("data"), "device-code data")
+        plate = require_object(data.get("requestLicensePlate"), "device code")
+        code = require_string(plate.get("licensePlate"), "device code")
+        expires = require_int(plate.get("expiresInSeconds"), "device-code expiry")
+        if expires <= 0:
+            raise ValueError("Disney+ returned an expired device code")
+        return code, min(expires, 600)
+
+    def _pairing_client(self, config: JsonObject, region: str, device: JsonObject) -> DevicePairing:
+        endpoint = self._mapped_bamsdk_endpoint(
+            config,
+            service="connectionPairing",
+            mapping="regionalEndpointMapping",
+            region=region,
+            scheme="https",
+        )
+        response = self.session.post(
+            endpoint,
+            json={
+                "algorithm": "Felix",
+                "application": {"id": "com.disney.disneyplus", "name": "Disney+", "version": "1"},
+                "device": {
+                    "manufacturer": "microsoft",
+                    "model": "chrome",
+                    "operatingSystem": "windows",
+                    "operatingSystemVersion": "1",
+                },
+            },
+            headers={"Authorization": f"Bearer {self._access_token(device)}"},
+        )
+        response.raise_for_status()
+        payload = self._api_payload(response, "connection pairing")
+        pairing = require_object(payload.get("pairing"), "connection pairing")
+        sdk = self._sdk_data(device)
+        session = require_object(sdk.get("session"), "device session")
+        headers = {str(name): str(value) for name, value in self.session.headers.items()}
+        proxy = self.session.proxies.get("all") or self.session.proxies.get("https") or self.session.proxies.get("http")
+        return DevicePairing(
+            url=self._mapped_bamsdk_endpoint(
+                config,
+                service="socket",
+                mapping="pairedConnectionEndpointMapping",
+                region=region,
+                scheme="wss",
+            ),
+            pairing_id=require_string(pairing.get("id"), "connection pairing ID"),
+            verification=require_string(pairing.get("verification"), "connection pairing verification"),
+            algorithm_parameter=require_string(payload.get("algorithmParameter"), "connection pairing parameters"),
+            session_id=require_string(session.get("sessionId"), "device session ID"),
+            headers=headers,
+            proxy=optional_string(proxy),
+        )
+
+    def _exchange_pairing(
+        self,
+        config: JsonObject,
+        paired: JsonObject,
+        device_refresh: str,
+        client_key: str,
+    ) -> str:
+        response = self.session.post(
+            self._bamsdk_endpoint(config, service="token", endpoint="exchange", scheme="https"),
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "subject_token": require_string(paired.get("refreshToken"), "paired refresh token"),
+                "subject_token_type": "urn:ietf:params:oauth:token-type:refresh_token",
+                "actor_token": device_refresh,
+                "actor_token_type": "urn:ietf:params:oauth:token-type:refresh_token",
+                "platform": "browser",
+            },
+            headers={"Authorization": f"Bearer {client_key}"},
+        )
+        response.raise_for_status()
+        payload = self._api_payload(response, "device token exchange")
+        return require_string(payload.get("refresh_token"), "account refresh token")
+
+    @classmethod
+    def _mapped_bamsdk_endpoint(
+        cls,
+        config: JsonObject,
+        *,
+        service: str,
+        mapping: str,
+        region: str,
+        scheme: str,
+    ) -> str:
+        client = cls._bamsdk_client(config, service)
+        extras = require_object(client.get("extras"), f"{service} extras")
+        regions = require_object(extras.get(mapping), f"{service} region mapping")
+        endpoint = require_string(regions.get(region), f"{service} endpoint name")
+        return cls._bamsdk_endpoint(config, service=service, endpoint=endpoint, scheme=scheme)
+
+    @classmethod
+    def _bamsdk_endpoint(
+        cls,
+        config: JsonObject,
+        *,
+        service: str,
+        endpoint: str,
+        scheme: str,
+    ) -> str:
+        client = cls._bamsdk_client(config, service)
+        endpoints = require_object(client.get("endpoints"), f"{service} endpoints")
+        value = require_object(endpoints.get(endpoint), f"{service} endpoint")
+        url = require_string(value.get("href"), f"{service} endpoint URL")
+        parsed = urlsplit(url)
+        hostname = (parsed.hostname or "").lower()
+        if parsed.scheme != scheme or not (hostname == "bamgrid.com" or hostname.endswith(".bamgrid.com")):
+            raise ValueError(f"Disney+ returned invalid {service} endpoint URL")
+        return url
+
+    @staticmethod
+    def _bamsdk_client(config: JsonObject, service: str) -> JsonObject:
+        services = require_object(config.get("services"), "BAMSDK services")
+        selected = require_object(services.get(service), f"{service} service")
+        return require_object(selected.get("client"), f"{service} client")
 
     def _web_client(self) -> tuple[str, str]:
         response = self.session.get(self._endpoint("home"))
@@ -204,6 +447,28 @@ class DSNP(Service):
             headers={"Authorization": f"Bearer {bearer}"},
         )
         response.raise_for_status()
+        return self._api_payload(response, operation)
+
+    def _graphql_response(
+        self,
+        url: str,
+        operation: str,
+        query: str,
+        variables: JsonObject,
+        bearer: str,
+    ) -> tuple[JsonObject, str]:
+        response = self.session.post(
+            url,
+            json={"operationName": operation, "query": query, "variables": variables},
+            headers={"Authorization": f"Bearer {bearer}"},
+        )
+        response.raise_for_status()
+        payload = self._api_payload(response, operation)
+        region = optional_string(response.headers.get("x-bamtech-region")) or ""
+        return payload, region
+
+    @staticmethod
+    def _api_payload(response: Response, operation: str) -> JsonObject:
         payload = require_object(response.json(), f"{operation} response")
         errors = payload.get("errors")
         if errors:
@@ -214,15 +479,24 @@ class DSNP(Service):
 
     @staticmethod
     def _access_token(payload: JsonObject) -> str:
-        extensions = require_object(payload.get("extensions"), "authentication extensions")
-        sdk = require_object(extensions.get("sdk"), "authentication SDK data")
+        sdk = DSNP._sdk_data(payload)
         token = require_object(sdk.get("token"), "authentication token")
         return require_string(token.get("accessToken"), "access token")
 
     @staticmethod
-    def _default_profile(payload: JsonObject) -> str:
+    def _refresh_token(payload: JsonObject) -> str:
+        token = require_object(DSNP._sdk_data(payload).get("token"), "authentication token")
+        return require_string(token.get("refreshToken"), "refresh token")
+
+    @staticmethod
+    def _sdk_data(payload: JsonObject) -> JsonObject:
+        extensions = require_object(payload.get("extensions"), "authentication extensions")
+        return require_object(extensions.get("sdk"), "authentication SDK data")
+
+    @staticmethod
+    def _default_profile(payload: JsonObject, operation: str = "login") -> str:
         data = require_object(payload.get("data"), "login data")
-        login = require_object(data.get("login"), "login account")
+        login = require_object(data.get(operation), "login account")
         account = require_object(login.get("account"), "account")
         profiles = [require_object(value, "profile") for value in require_list(account.get("profiles"), "profiles")]
         unlocked: list[str] = []
