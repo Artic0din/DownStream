@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Documented the verified 720p ceiling of the current HBO Max AU account and title.
 - Added TEN title search with a validated canonical show URL fallback for automatic series setup.
 - Added Disney+ emailed-code and browser-based device-pairing authentication through Unshackle's interactive input contracts.
 - Clarified that local provider work may inspect private runtime material and removed legal-licensing review gates from repository guidance.
