@@ -31,6 +31,10 @@ class FakeSession:
         self.calls.append((url, kwargs))
         return FakeResponse(self.payloads.pop(0))
 
+    def get(self, url: str, **kwargs: object) -> FakeResponse:
+        self.calls.append((url, kwargs))
+        return FakeResponse(self.payloads.pop(0))
+
 
 def stream_payload() -> dict[str, object]:
     return {
@@ -59,13 +63,55 @@ def stream_payload() -> dict[str, object]:
     }
 
 
-def make_service(*payloads: object) -> SBS:
+def series_payload() -> dict[str, object]:
+    return {
+        "entityType": "TV_SERIES",
+        "title": "Code Of Silence (Auslan)",
+        "seasons": [
+            {
+                "seasonNumber": 1,
+                "episodes": [
+                    {
+                        "mpxMediaID": 2452324931872,
+                        "entityType": "TV_EPISODE",
+                        "title": "Episode 1",
+                        "seasonNumber": 1,
+                        "episodeNumber": 1,
+                    },
+                    {
+                        "mpxMediaID": 2452324931873,
+                        "entityType": "TV_EPISODE",
+                        "title": "Episode 2",
+                        "seasonNumber": 1,
+                        "episodeNumber": 2,
+                    },
+                ],
+            },
+            {
+                "seasonNumber": 2,
+                "episodes": [
+                    {
+                        "mpxMediaID": 2452324931874,
+                        "entityType": "TV_EPISODE",
+                        "title": "Episode 1",
+                        "seasonNumber": 2,
+                        "episodeNumber": 1,
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "2496193091620") -> SBS:
     service = object.__new__(SBS)
-    service.mpx_media_id = "2496193091620"
+    service.title_kind = title_kind
+    service.title_id = title_id
     service.session = FakeSession(*payloads)
     service.config = {
         "endpoints": {
             "auth": "https://auth.example.test/login",
+            "catalogue": "https://catalogue.example.test/tv-series/{slug}",
             "playback": "https://playback.example.test/stream/{id}",
         }
     }
@@ -81,11 +127,21 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
     assert service_class.AUTH_METHODS == ("credentials",)
 
 
-def test_title_url_parser_requires_an_sbs_watch_url() -> None:
-    assert SBS.parse_title_url("https://www.sbs.com.au/ondemand/watch/2496193091620") == "2496193091620"
+def test_title_url_parser_accepts_watch_and_series_urls() -> None:
+    assert SBS.parse_title_url("https://www.sbs.com.au/ondemand/watch/2496193091620") == (
+        "watch",
+        "2496193091620",
+    )
+    assert SBS.parse_title_url("https://www.sbs.com.au/ondemand/tv-series/code-of-silence-auslan/") == (
+        "series",
+        "code-of-silence-auslan",
+    )
 
-    with pytest.raises(ValueError, match="SBS On Demand watch URL"):
+    with pytest.raises(ValueError, match="SBS On Demand watch or TV series URL"):
         SBS.parse_title_url("https://example.com/ondemand/watch/2496193091620")
+
+    with pytest.raises(ValueError, match="SBS On Demand watch or TV series URL"):
+        SBS.parse_title_url("https://www.sbs.com.au/ondemand/tv-series/")
 
 
 def test_authenticate_exchanges_credentials_for_a_bearer_token() -> None:
@@ -114,7 +170,53 @@ def test_get_titles_maps_current_episode_metadata() -> None:
     assert titles[0].season == 2026
     assert titles[0].number == 3
     assert titles[0].name == "Beats Beyond Bars"
-    assert titles[0].language is None
+    assert str(titles[0].language) == "en"
+
+
+def test_get_titles_maps_every_episode_across_series_seasons() -> None:
+    service = make_service(series_payload(), title_kind="series", title_id="code-of-silence-auslan")
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series)
+    assert [(title.id, title.season, title.number, title.name) for title in titles] == [
+        ("2452324931872", 1, 1, None),
+        ("2452324931873", 1, 2, None),
+        ("2452324931874", 2, 1, None),
+    ]
+    assert all(title.title == "Code Of Silence (Auslan)" for title in titles)
+    assert service.session.calls == [
+        (
+            "https://catalogue.example.test/tv-series/code-of-silence-auslan",
+            {"headers": {"Accept-Language": "en", "Authorization": None}},
+        )
+    ]
+
+
+def test_series_catalogue_omits_the_playback_bearer() -> None:
+    service = make_service(
+        {"accessToken": "access-token"},
+        series_payload(),
+        title_kind="series",
+        title_id="code-of-silence-auslan",
+    )
+    service.authenticate(credential=Credential("viewer@example.test", "password"))
+
+    service.get_titles()
+
+    assert service.session.headers["Authorization"] == "Bearer access-token"
+    assert service.session.calls[1][1] == {"headers": {"Accept-Language": "en", "Authorization": None}}
+
+
+def test_get_titles_rejects_malformed_series_catalogues() -> None:
+    service = make_service(
+        {"entityType": "TV_SERIES", "title": "Broken", "seasons": {}},
+        title_kind="series",
+        title_id="broken",
+    )
+
+    with pytest.raises(ValueError, match="invalid seasons"):
+        service.get_titles()
 
 
 def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,10 +240,10 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
     tracks = service.get_tracks(title)
 
     assert tracks is manifest_tracks
+    assert str(parsed.pop("language")) == "en"
     assert parsed == {
         "url": "https://media.example.test/master.m3u8?signature=opaque",
         "session": service.session,
-        "language": "und",
     }
     assert len(tracks.subtitles) == 1
     assert tracks.subtitles[0].url == "https://media.example.test/captions.vtt?signature=opaque"

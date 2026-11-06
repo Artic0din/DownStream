@@ -1,4 +1,4 @@
-"""SBS On Demand service for individual watch URLs."""
+"""SBS On Demand service for watch and TV series URLs."""
 
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ class SBS(Service):
     AUTH_METHODS = ("credentials",)
     GEOFENCE = ("AU",)
     WATCH_PATH = re.compile(r"^/ondemand/watch/(?P<id>\d+)/?$")
+    SERIES_PATH = re.compile(r"^/ondemand/tv-series/(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)/?$")
 
     @staticmethod
     @click.command(name="SBS", short_help="https://www.sbs.com.au/ondemand", help=__doc__)
@@ -58,17 +59,19 @@ class SBS(Service):
         return SBS(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.mpx_media_id = self.parse_title_url(title)
+        self.title_kind, self.title_id = self.parse_title_url(title)
         self._streams: dict[str, JsonObject] = {}
         super().__init__(ctx)
 
     @classmethod
-    def parse_title_url(cls, title: str) -> str:
+    def parse_title_url(cls, title: str) -> tuple[str, str]:
         parsed = urlsplit(title)
-        match = cls.WATCH_PATH.fullmatch(parsed.path)
-        if parsed.scheme != "https" or parsed.hostname not in {"sbs.com.au", "www.sbs.com.au"} or match is None:
-            raise ValueError("Expected an SBS On Demand watch URL")
-        return match.group("id")
+        if parsed.scheme == "https" and parsed.hostname in {"sbs.com.au", "www.sbs.com.au"}:
+            if match := cls.WATCH_PATH.fullmatch(parsed.path):
+                return "watch", match.group("id")
+            if match := cls.SERIES_PATH.fullmatch(parsed.path):
+                return "series", match.group("slug")
+        raise ValueError("Expected an SBS On Demand watch or TV series URL")
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
@@ -87,7 +90,10 @@ class SBS(Service):
         self.session.headers["Authorization"] = f"Bearer {access_token}"
 
     def get_titles(self) -> Titles_T:
-        stream = self._request_stream(self.mpx_media_id)
+        if self.title_kind == "series":
+            return self._get_series_titles()
+
+        stream = self._request_stream(self.title_id)
         entity_type = require_string(stream.get("entityType"), "entity type")
         title = require_string(stream.get("title"), "title")
 
@@ -95,20 +101,57 @@ class SBS(Service):
             return Series(
                 [
                     Episode(
-                        id_=self.mpx_media_id,
+                        id_=self.title_id,
                         service=self.__class__,
                         title=require_string(stream.get("seriesTitle"), "series title"),
                         season=require_int(stream.get("seasonNumber"), "season number"),
                         number=require_int(stream.get("episodeNumber"), "episode number"),
                         name=title,
+                        language="en",
                     )
                 ]
             )
 
         if entity_type == "MOVIE":
-            return Movies([Movie(id_=self.mpx_media_id, service=self.__class__, name=title)])
+            return Movies([Movie(id_=self.title_id, service=self.__class__, name=title, language="en")])
 
         raise ValueError(f"SBS returned unsupported entity type {entity_type}")
+
+    def _get_series_titles(self) -> Series:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        catalogue_url = self._https_url(endpoints.get("catalogue"), "catalogue").format(slug=self.title_id)
+        response = self.session.get(
+            catalogue_url,
+            headers={"Accept-Language": "en", "Authorization": None},
+        )
+        response.raise_for_status()
+        catalogue = require_object(response.json(), "series catalogue")
+        if require_string(catalogue.get("entityType"), "entity type") != "TV_SERIES":
+            raise ValueError("SBS returned an invalid TV series catalogue")
+
+        series_title = require_string(catalogue.get("title"), "series title")
+        episodes: list[Episode] = []
+        for raw_season in require_list(catalogue.get("seasons"), "seasons"):
+            season = require_object(raw_season, "season")
+            for raw_episode in require_list(season.get("episodes"), "episodes"):
+                episode = require_object(raw_episode, "episode")
+                if require_string(episode.get("entityType"), "episode entity type") != "TV_EPISODE":
+                    raise ValueError("SBS returned an invalid TV episode")
+                episodes.append(
+                    Episode(
+                        id_=str(require_int(episode.get("mpxMediaID"), "MPX media ID")),
+                        service=self.__class__,
+                        title=series_title,
+                        season=require_int(episode.get("seasonNumber"), "season number"),
+                        number=require_int(episode.get("episodeNumber"), "episode number"),
+                        name=require_string(episode.get("title"), "episode title"),
+                        language="en",
+                    )
+                )
+
+        if not episodes:
+            raise ValueError("SBS returned no episodes")
+        return Series(episodes)
 
     def get_tracks(self, title: Title_T) -> Tracks:
         stream = self._request_stream(str(title.id))

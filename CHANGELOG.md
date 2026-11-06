@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Expanded SBS On Demand to accept TV series pages, enumerate every available episode, and preserve English track selection.
 - Documented the verified 720p ceiling of the current HBO Max AU account and title.
 - Added TEN title search with a validated canonical show URL fallback for automatic series setup.
 - Added Disney+ emailed-code and browser-based device-pairing authentication through Unshackle's interactive input contracts.

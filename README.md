@@ -24,7 +24,7 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Live series catalogue and clear tracks verified |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived |
 | `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Live show catalogue verified; current stream-limit retest tracked in [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
-| `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Direct-watch catalogue and clear 1080p tracks verified; series catalogues tracked in [#46](https://github.com/Artic0din/unshackle-services/issues/46) |
+| `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Series and direct-watch catalogues supported; clear 1080p tracks verified |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Direct-episode catalogue and clear tracks verified; series catalogues tracked in [#47](https://github.com/Artic0din/unshackle-services/issues/47) |
 | `STAN` | Stan Australia | Fresh implementation against the current web protocol | Live parent-series catalogue verified; renewed cookies tracked in [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
 | `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Title search, full-series catalogue, and prior complete episode acceptance verified |
