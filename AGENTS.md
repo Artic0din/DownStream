@@ -27,3 +27,11 @@ Secret scanning is a commit and push boundary, not a reason to stop local debugg
 
 Apply YAGNI: implement only behaviour required by the current provider issue and verified operating needs.
 Do not add speculative abstractions, configuration, compatibility layers, or extension points; add them only when a concrete second use case requires them.
+
+## Change workflow
+
+Start every executable behaviour change with a focused failing test and verify that it fails for the expected reason before editing the implementation.
+Documentation-only and pure file-move changes are exempt when there is no behaviour to reproduce.
+
+Before every commit, run `$ponytail:ponytail-review` on the complete proposed diff.
+Fix every verified finding or record why it does not apply before committing.

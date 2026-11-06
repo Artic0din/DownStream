@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Required test-first behaviour changes and a Ponytail review before every commit.
 - Pinned the test suite to this checkout so a differently configured Unshackle services directory no longer replaces the services under test.
 - Expanded 7plus with title search and full multi-season catalogue enumeration.
 - Expanded SBS On Demand to accept TV series pages, enumerate every available episode, and preserve English track selection.
