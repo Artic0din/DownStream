@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
@@ -21,6 +21,7 @@ AUTH_URL = "https://10.com.au/api/user/auth"
 REFRESH_URL = "https://10.com.au/api/token/refresh"
 SHOWS_URL = "https://10.com.au/api/shows"
 VIDEOS_URL = "https://10.com.au/api/v1/videos"
+SEARCH_URL = "https://10.com.au/search"
 
 
 class FakeResponse:
@@ -51,15 +52,18 @@ class FakeSession:
     def __init__(self) -> None:
         self.headers: dict[str, str] = {}
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.responses: dict[tuple[str, str], deque[FakeResponse]] = defaultdict(deque)
+        self.responses: dict[tuple[str, str], deque[FakeResponse | Exception]] = defaultdict(deque)
 
-    def add(self, method: str, url: str, response: FakeResponse) -> None:
+    def add(self, method: str, url: str, response: FakeResponse | Exception) -> None:
         self.responses[(method, url)].append(response)
 
     def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
         method = method.upper()
         self.calls.append((method, url, kwargs))
-        return self.responses[(method, url)].popleft()
+        response = self.responses[(method, url)].popleft()
+        if isinstance(response, Exception):
+            raise response
+        return response
 
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         return self.request("GET", url, **kwargs)
@@ -105,6 +109,224 @@ def make_service(
     service.session = session or FakeSession()
     service.cache = FakeCache(cache if cache is not None else FakeCacheEntry())
     return service
+
+
+def test_search_maps_current_site_results_to_canonical_urls() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        "https://10.com.au/ncis",
+        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"},"seasonList":[]};'),
+    )
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis","results":['
+                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney",'
+                '"description":"Australian naval crime drama","episodes":33},'
+                '{"contentType":"shows","headline":"Missing URL","link":"https://example.invalid"}'
+                "]};"
+            )
+        ),
+    )
+    service = make_service(title="NCIS", session=session)
+
+    results = list(service.search())
+
+    assert len(results) == 2
+    assert (
+        results[0].title,
+        results[0].description,
+        results[0].label,
+        results[0].url,
+    ) == (
+        "NCIS",
+        None,
+        "show",
+        "https://10.com.au/ncis",
+    )
+    assert (
+        results[1].title,
+        results[1].description,
+        results[1].label,
+        results[1].url,
+    ) == (
+        "NCIS: Sydney",
+        "Australian naval crime drama",
+        "shows",
+        "https://10.com.au/ncis-sydney",
+    )
+    assert session.calls == [
+        ("GET", "https://10.com.au/ncis", {"timeout": 30}),
+        ("GET", SEARCH_URL, {"params": {"query": "ncis"}, "timeout": 30}),
+    ]
+
+
+def test_search_keeps_exact_site_result_when_direct_probe_fails() -> None:
+    session = FakeSession()
+    session.add("GET", "https://10.com.au/ncis", FakeResponse(status_code=404))
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis","results":['
+                '{"contentType":"shows","headline":"NCIS","link":"/ncis"}'
+                "]};"
+            )
+        ),
+    )
+    service = make_service(title="NCIS", session=session)
+
+    results = list(service.search())
+
+    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/ncis")]
+
+
+def test_search_keeps_site_result_when_direct_metadata_is_unusable() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        "https://10.com.au/ncis",
+        FakeResponse(text='const showPageData = {"show":{},"seasonList":[]};'),
+    )
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis","results":['
+                '{"contentType":"shows","headline":"NCIS","link":"/ncis"}'
+                "]};"
+            )
+        ),
+    )
+    service = make_service(title="NCIS", session=session)
+
+    results = list(service.search())
+
+    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/ncis")]
+
+
+def test_search_deduplicates_canonical_urls_and_rejects_unsupported_routes() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        "https://10.com.au/ncis",
+        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"}};'),
+    )
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis","results":['
+                '{"contentType":"shows","headline":"NCIS","link":"/ncis/"},'
+                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney"},'
+                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney/"},'
+                '{"contentType":"clips","headline":"NCIS Extra","link":"/ncis/extras/clip"}'
+                "]};"
+            )
+        ),
+    )
+    service = make_service(title="NCIS", session=session)
+
+    results = list(service.search())
+
+    assert [(result.title, result.url) for result in results] == [
+        ("NCIS", "https://10.com.au/ncis"),
+        ("NCIS: Sydney", "https://10.com.au/ncis-sydney"),
+    ]
+
+
+def test_search_falls_back_after_direct_transport_failure_and_normalizes_query() -> None:
+    session = FakeSession()
+    session.add("GET", "https://10.com.au/ncis-sydney", RequestException("connection failed"))
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis sydney","results":['
+                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney"}'
+                "]};"
+            )
+        ),
+    )
+    service = make_service(title="NCIS: Sydney!", session=session)
+
+    results = list(service.search())
+
+    assert [(result.title, result.url) for result in results] == [
+        ("NCIS: Sydney", "https://10.com.au/ncis-sydney")
+    ]
+    assert session.calls[-1] == (
+        "GET",
+        SEARCH_URL,
+        {"params": {"query": "ncis sydney"}, "timeout": 30},
+    )
+
+
+def test_search_keeps_valid_direct_result_when_site_search_fails() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        "https://10.com.au/ncis",
+        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"}};'),
+    )
+    session.add("GET", SEARCH_URL, FakeResponse(status_code=503))
+    service = make_service(title="NCIS", session=session)
+
+    results = list(service.search())
+
+    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/ncis")]
+
+
+def test_search_parser_allows_assignment_delimiter_inside_json_string() -> None:
+    session = FakeSession()
+    session.add("GET", "https://10.com.au/ncis", FakeResponse(status_code=404))
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis","results":['
+                '{"contentType":"shows","headline":"NCIS","link":"/ncis",'
+                '"description":"Text containing }; safely"}'
+                "]};"
+            )
+        ),
+    )
+    service = make_service(title="NCIS", session=session)
+
+    results = list(service.search())
+
+    assert [(result.title, result.description) for result in results] == [
+        ("NCIS", "Text containing }; safely")
+    ]
+
+
+@pytest.mark.parametrize(
+    "results_json",
+    [
+        "[]",
+        '[{"contentType":"clips","headline":"Missing Extra","link":"/missing/extras/clip"}]',
+    ],
+)
+def test_search_rejects_no_usable_results_without_a_direct_match(results_json: str) -> None:
+    session = FakeSession()
+    session.add("GET", "https://10.com.au/missing", FakeResponse(status_code=404))
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(text=f'const searchLandingPageData = {{"term":"missing","results":{results_json}}};'),
+    )
+    service = make_service(title="Missing", session=session)
+
+    with pytest.raises(ValueError, match="did not include any usable results"):
+        list(service.search())
 
 
 def test_ten_is_discovered_with_the_v6_service_contract() -> None:

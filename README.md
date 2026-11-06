@@ -27,7 +27,7 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Direct-watch catalogue and clear 1080p tracks verified; series catalogues tracked in [#46](https://github.com/Artic0din/unshackle-services/issues/46) |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Direct-episode catalogue and clear tracks verified; series catalogues tracked in [#47](https://github.com/Artic0din/unshackle-services/issues/47) |
 | `STAN` | Stan Australia | Fresh implementation against the current web protocol | Live parent-series catalogue verified; renewed cookies tracked in [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
-| `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Prior complete episode acceptance verified; current private signing configuration tracked in [#50](https://github.com/Artic0din/unshackle-services/issues/50) |
+| `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Title search, full-series catalogue, and prior complete episode acceptance verified |
 | `TUBI` | Tubi | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) | Implementation review required |
 
 ## Unshackle configuration

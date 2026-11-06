@@ -3,15 +3,17 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections.abc import Generator
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 from typing import Any
 
 import click
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
@@ -19,6 +21,8 @@ from unshackle.core.tracks import Chapters, Tracks
 ORIGINAL_LANGUAGE = "en"
 AD_HOST = "redirector.googlevideo.com"
 SHOW_CATALOGUE_URL = "https://10.com.au/api/shows"
+SEARCH_URL = "https://10.com.au/search"
+REQUEST_TIMEOUT = 30
 
 
 class TEN(Service):
@@ -88,6 +92,79 @@ class TEN(Service):
         if "movie" in str(show.get("subtitle", "")).lower():
             return Movies([self._movie(show)])
         return Series(self._series(show))
+
+    @staticmethod
+    def _has_catalogue_metadata(page_data: dict[str, Any]) -> bool:
+        video = page_data.get("video")
+        return bool(page_data.get("seasonList")) or (
+            isinstance(video, dict)
+            and isinstance(video.get("showUrlCode"), str)
+            and bool(video["showUrlCode"])
+        )
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        slug = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
+        search_query = re.sub(r"[^a-z0-9]+", " ", self.title.lower()).strip()
+        direct_url = f"https://10.com.au/{slug}"
+        try:
+            direct_data = self._page_data(direct_url)
+        except (RequestException, ValueError):
+            direct_data = {}
+        seen_urls: set[str] = set()
+        if self._has_catalogue_metadata(direct_data):
+            yield SearchResult(
+                id_=slug,
+                title=self.title,
+                label="show",
+                url=direct_url,
+            )
+            seen_urls.add(direct_url)
+
+        try:
+            response = self.session.get(
+                SEARCH_URL,
+                params={"query": search_query},
+                timeout=REQUEST_TIMEOUT,
+            )
+            if not response.ok:
+                raise HTTPError(
+                    f"TEN search request failed with HTTP {response.status_code}",
+                    response=response,
+                )
+            search_data = self._assigned_json(response.text, "searchLandingPageData")
+            if search_data is None:
+                raise ValueError("TEN search page did not include result metadata")
+            if not isinstance(search_data, dict) or not isinstance(search_data.get("results"), list):
+                raise ValueError("TEN search metadata did not include results")
+        except json.JSONDecodeError as error:
+            if seen_urls:
+                return
+            raise ValueError("TEN search metadata was not valid JSON") from error
+        except (RequestException, ValueError):
+            if seen_urls:
+                return
+            raise
+
+        for entry in search_data["results"]:
+            if not isinstance(entry, dict):
+                continue
+            title = entry.get("headline")
+            path = entry.get("link")
+            if not isinstance(title, str) or not title or not isinstance(path, str) or not path.startswith("/"):
+                continue
+            url = f"https://10.com.au{path}".rstrip("/")
+            if not self.TITLE_RE.fullmatch(url) or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            yield SearchResult(
+                id_=str(entry.get("tpId") or path),
+                title=title,
+                description=entry.get("description") if isinstance(entry.get("description"), str) else None,
+                label=entry.get("contentType") if isinstance(entry.get("contentType"), str) else None,
+                url=url,
+            )
+        if not seen_urls:
+            raise ValueError("TEN search metadata did not include any usable results")
 
     def get_tracks(self, title: Title_T) -> Tracks:
         playback_url = title.data.get("playbackApiEndpoint")
@@ -179,22 +256,30 @@ class TEN(Service):
         return tokens["accessToken"]
 
     def _page_data(self, url: str) -> dict[str, Any]:
-        response = self.session.get(url)
+        response = self.session.get(url, timeout=REQUEST_TIMEOUT)
         if not response.ok:
             raise HTTPError(
                 f"TEN title request failed with HTTP {response.status_code}",
                 response=response,
             )
-        match = re.search(r"const showPageData = ({.*?});", response.text, re.DOTALL)
-        if not match:
-            raise ValueError("TEN title page did not include show metadata")
         try:
-            page_data = json.loads(match.group(1))
+            page_data = self._assigned_json(response.text, "showPageData")
         except json.JSONDecodeError as error:
             raise ValueError("TEN title page metadata was not valid JSON") from error
+        if page_data is None:
+            raise ValueError("TEN title page did not include show metadata")
         if not isinstance(page_data, dict):
             raise ValueError("TEN title page metadata was not an object")
         return page_data
+
+    @staticmethod
+    def _assigned_json(text: str, variable: str) -> object | None:
+        marker = f"const {variable} = "
+        start = text.find(marker)
+        if start < 0:
+            return None
+        value, _ = json.JSONDecoder().raw_decode(text, start + len(marker))
+        return value
 
     def _show(self, show_id: str) -> dict[str, Any]:
         response = self._request("GET", f"{SHOW_CATALOGUE_URL}/{show_id}")
