@@ -53,6 +53,7 @@ class SEVEN(Service):
 
     GEOFENCE = ("AU",)
     EPISODE_TITLE = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.+)$")
+    GENERIC_EPISODE_TITLE = re.compile(r"^Episode\s+(?P<number>\d+)\s*-\s*.+$")
 
     @staticmethod
     @click.command(name="SEVEN", short_help="https://7plus.com.au", help=__doc__)
@@ -270,9 +271,17 @@ class SEVEN(Service):
                     identifier,
                 )
                 card = require_object(episode.get("cardData"), "episode card data")
-                title_match = cls.EPISODE_TITLE.fullmatch(require_string(card.get("title"), "episode title"))
-                if not title_match:
-                    raise ValueError("7plus returned invalid episode title")
+                card_title = require_string(card.get("title"), "episode title").strip()
+                title_match = cls.EPISODE_TITLE.fullmatch(card_title)
+                if title_match:
+                    number = int(title_match.group("number"))
+                    name = title_match.group("name")
+                else:
+                    generic_match = cls.GENERIC_EPISODE_TITLE.fullmatch(card_title)
+                    if not generic_match:
+                        raise ValueError("7plus returned invalid episode title")
+                    number = int(generic_match.group("number"))
+                    name = None
                 description = card.get("synopsis")
                 if description is not None and not isinstance(description, str):
                     raise ValueError("7plus returned invalid synopsis")
@@ -282,8 +291,8 @@ class SEVEN(Service):
                         service=cls,
                         title=series_title,
                         season=season_number,
-                        number=int(title_match.group("number")),
-                        name=title_match.group("name"),
+                        number=number,
+                        name=name,
                         language="en",
                         data={"video_type": require_string(player.get("videoType"), "video type")},
                         description=description,

@@ -314,6 +314,24 @@ def test_get_titles_maps_every_episode_from_every_returned_season() -> None:
     ]
 
 
+def test_get_titles_accepts_current_generic_episode_labels() -> None:
+    payload = series_payload()
+    shelf = payload["items"][0]
+    first_episode = shelf["items"][0]["items"][0]["items"][0]
+    first_episode["cardData"]["title"] = "Episode 1 - 27 Oct 2026 "
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    assert titles[0].number == 1
+    assert titles[0].name is None
+
+
 def test_get_titles_rejects_malformed_series_catalogue() -> None:
     payload = series_payload()
     shelf = payload["items"][0]
