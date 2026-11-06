@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Expanded 7plus with title search and full multi-season catalogue enumeration.
 - Expanded SBS On Demand to accept TV series pages, enumerate every available episode, and preserve English track selection.
 - Documented the verified 720p ceiling of the current HBO Max AU account and title.
 - Added TEN title search with a validated canonical show URL fallback for automatic series setup.
@@ -29,7 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Added a fresh Binge Australia service for authenticated catalogue, DASH, and Widevine downloads.
 - Added an ABC iview service for movie and episode metadata, signed HLS tracks, and captions.
 - Added an SBS On Demand service for authenticated episode metadata, direct HLS tracks, and captions.
-- Added a 7plus service for episode metadata, HLS tracks, and subtitles.
+- Added a 7plus service for episode metadata, DASH and HLS tracks, subtitles, and Widevine licences.
 - Added the Unshackle 6-compatible 9Now service with episode, DASH, caption, and DRM support.
 - Added a fresh Unshackle 6 TEN service for authenticated 10 Play catalogue and HLS downloads.
 - Added a fresh Stan Australia service for cookie-authenticated catalogue, DASH track, chapter, and DRM requests.
@@ -42,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Preferred 7plus DASH playback over FairPlay-only HLS so supported Widevine downloads complete.
 - Accepted Netflix subtitle URLs from both current list responses and legacy mapping responses.
 - Restored Amazon Prime Video entitlement and track discovery with browser requests and Amazon's default audio language.
 - Sent Binge requests through Unshackle's TLS-fingerprinted session so playback works from container runtimes.

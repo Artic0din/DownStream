@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Generator
 from typing import cast
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import click
 
-from unshackle.core.manifests import HLS
+from unshackle.core.constants import AnyTrack
+from unshackle.core.manifests import DASH, HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
@@ -45,9 +49,10 @@ def require_int(value: object, name: str) -> int:
 
 
 class SEVEN(Service):
-    """Fetch 7plus episode metadata and its public HLS tracks."""
+    """Fetch 7plus title metadata and DASH or HLS tracks."""
 
     GEOFENCE = ("AU",)
+    EPISODE_TITLE = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.+)$")
 
     @staticmethod
     @click.command(name="SEVEN", short_help="https://7plus.com.au", help=__doc__)
@@ -57,34 +62,85 @@ class SEVEN(Service):
         return SEVEN(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title_path, self.episode_id = self.parse_title_url(title)
+        self.title = title
+        parsed = urlsplit(title)
+        if parsed.scheme in {"http", "https"}:
+            self.title_path, self.episode_id = self.parse_title_url(title)
+        else:
+            self.title_path, self.episode_id = "", None
+        self._widevine_license_url: str | None = None
         super().__init__(ctx)
 
     @staticmethod
-    def parse_title_url(title: str) -> tuple[str, str]:
+    def parse_title_url(title: str) -> tuple[str, str | None]:
         parsed = urlsplit(title)
-        episode_ids = parse_qs(parsed.query).get("episode-id", [])
+        episode_ids = [value for name, value in parse_qsl(parsed.query, keep_blank_values=True) if name == "episode-id"]
         title_path = parsed.path.strip("/")
         if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"7plus.com.au", "www.7plus.com.au"}:
-            raise ValueError("Expected a 7plus episode URL")
-        if not title_path or len(episode_ids) != 1 or not episode_ids[0]:
-            raise ValueError("Expected a 7plus episode URL containing one episode-id")
-        return title_path, episode_ids[0]
+            raise ValueError("Expected a 7plus title URL")
+        if not title_path or len(episode_ids) > 1 or (episode_ids and not episode_ids[0]):
+            raise ValueError("Expected a 7plus title URL with at most one non-empty episode-id")
+        return title_path, episode_ids[0] if episode_ids else None
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        search = require_object(self.config.get("search"), "search configuration")
+        response = self.session.get(
+            require_string(endpoints.get("search"), "search endpoint"),
+            params={
+                "searchTerm": self.title,
+                "market-id": require_string(self.config.get("market_id"), "market ID"),
+                "platform-id": require_string(search.get("platform_id"), "search platform ID"),
+                "size": require_int(search.get("results_limit"), "search result limit"),
+                "api-version": require_string(search.get("api_version"), "search API version"),
+            },
+        )
+        response.raise_for_status()
+        seen_urls: set[str] = set()
+        for raw_result in require_list(response.json(), "search response"):
+            result = require_object(raw_result, "search result")
+            link = require_object(result.get("contentLink"), "search result link")
+            path = require_string(link.get("url"), "search result path").strip("/")
+            image = require_object(result.get("image"), "search result image")
+            url = f"https://7plus.com.au/{path}"
+            self.parse_title_url(url)
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            yield SearchResult(
+                id_=require_string(result.get("id"), "search result ID"),
+                title=require_string(image.get("altTag"), "search result title"),
+                label=require_string(result.get("type"), "search result type"),
+                url=url,
+            )
 
     def get_titles(self) -> Titles_T:
+        if not self.title_path:
+            raise ValueError("Expected a 7plus title URL")
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         content_endpoint = require_string(endpoints.get("content"), "content endpoint")
         market_id = require_string(self.config.get("market_id"), "market ID")
+        request_kwargs: dict[str, object] = {"headers": {"market-id": market_id}}
+        if self.episode_id:
+            request_kwargs["params"] = {"episode-id": self.episode_id}
         response = self.session.get(
             content_endpoint.format(path=self.title_path),
-            params={"episode-id": self.episode_id},
-            headers={"market-id": market_id},
+            **request_kwargs,
         )
         response.raise_for_status()
         content = require_object(response.json(), "content response")
+
+        if self.episode_id is None:
+            try:
+                selector = self.find_component(content, "seasonSelector")
+            except ValueError:
+                selector = None
+            if selector is not None:
+                return self.series_titles(content, selector)
+
         player = self.find_component(content, "mediaPlayer")
         returned_id = require_string(player.get("episodePlayerId"), "episode identity")
-        self.require_identity(returned_id)
+        self.require_identity(returned_id, self.episode_id or returned_id)
 
         metadata = require_object(player.get("videoMetadata"), "video metadata")
         information = self.find_component(content, "infoPanel")
@@ -131,10 +187,18 @@ class SEVEN(Service):
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
         media = require_object(playback.get("media"), "playback media")
-        self.require_identity(require_string(media.get("reference_id"), "playback identity"))
+        self.require_identity(require_string(media.get("reference_id"), "playback identity"), str(title.id))
 
         sources = require_list(media.get("sources"), "playback sources")
-        manifest_url = next(
+        dash_source = next(
+            (
+                source
+                for raw_source in sources
+                if (source := require_object(raw_source, "playback source")).get("type") == "application/dash+xml"
+            ),
+            None,
+        )
+        hls_url = next(
             (
                 require_string(source.get("src"), "HLS source URL")
                 for raw_source in sources
@@ -142,12 +206,35 @@ class SEVEN(Service):
             ),
             None,
         )
-        if manifest_url is None:
-            raise ValueError("7plus returned no HLS source")
+        if dash_source:
+            key_systems = dash_source.get("key_systems")
+            if key_systems is not None:
+                widevine = require_object(
+                    require_object(key_systems, "DRM key systems").get("com.widevine.alpha"),
+                    "Widevine key system",
+                )
+                self._widevine_license_url = require_string(widevine.get("license_url"), "Widevine licence URL")
+            return DASH.from_url(
+                require_string(dash_source.get("src"), "DASH source URL"),
+                session=self.session,
+            ).to_tracks(language=title.language or "en")
+        if hls_url:
+            return HLS.from_url(self.disable_ad_rule(hls_url), session=self.session).to_tracks(
+                language=title.language or "en"
+            )
 
-        return HLS.from_url(self.disable_ad_rule(manifest_url), session=self.session).to_tracks(
-            language=title.language or "en"
+        raise ValueError("7plus returned no DASH or HLS source")
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        if not self._widevine_license_url:
+            raise RuntimeError("7plus did not provide a Widevine licence URL")
+        response = self.session.post(
+            self._widevine_license_url,
+            data=challenge,
+            headers={"Content-Type": "application/octet-stream"},
         )
+        response.raise_for_status()
+        return response.content
 
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
@@ -165,17 +252,68 @@ class SEVEN(Service):
             "videoType": require_string(title_data.get("video_type"), "title video type"),
         }
 
-    def require_identity(self, returned_id: str) -> None:
-        if returned_id != self.episode_id:
-            raise ValueError(f"7plus returned {returned_id} instead of {self.episode_id}")
+    @classmethod
+    def series_titles(cls, content: JsonObject, selector: JsonObject) -> Series:
+        series_title = require_string(content.get("title"), "series title")
+        episodes: list[Episode] = []
+        for raw_season in require_list(selector.get("items"), "season list"):
+            season = require_object(raw_season, "season")
+            season_number = require_int(season.get("seasonTitle"), "season number")
+            for raw_episode in require_list(season.get("items"), "episode list"):
+                episode = require_object(raw_episode, "episode")
+                if episode.get("contentType") != "episode":
+                    continue
+                identifier = require_string(episode.get("catalogueNumber"), "episode identity")
+                player = require_object(episode.get("playerData"), "episode player data")
+                cls.require_identity(
+                    require_string(player.get("episodePlayerId"), "episode player identity"),
+                    identifier,
+                )
+                card = require_object(episode.get("cardData"), "episode card data")
+                title_match = cls.EPISODE_TITLE.fullmatch(require_string(card.get("title"), "episode title"))
+                if not title_match:
+                    raise ValueError("7plus returned invalid episode title")
+                description = card.get("synopsis")
+                if description is not None and not isinstance(description, str):
+                    raise ValueError("7plus returned invalid synopsis")
+                episodes.append(
+                    Episode(
+                        id_=identifier,
+                        service=cls,
+                        title=series_title,
+                        season=season_number,
+                        number=int(title_match.group("number")),
+                        name=title_match.group("name"),
+                        language="en",
+                        data={"video_type": require_string(player.get("videoType"), "video type")},
+                        description=description,
+                    )
+                )
+        if not episodes:
+            raise ValueError("7plus returned no series episodes")
+        episodes.sort(key=lambda episode: (episode.season, episode.number))
+        return Series(episodes)
+
+    @staticmethod
+    def require_identity(returned_id: str, expected_id: str) -> None:
+        if returned_id != expected_id:
+            raise ValueError(f"7plus returned {returned_id} instead of {expected_id}")
 
     @staticmethod
     def find_component(content: JsonObject, component_type: str) -> JsonObject:
-        for raw_item in require_list(content.get("items"), "content items"):
-            item = require_object(raw_item, "content item")
+        pending = [content]
+        while pending:
+            item = pending.pop()
             component = item.get("componentData")
             if isinstance(component, dict) and component.get("componentType") == component_type:
                 return item
+            raw_items = item.get("items")
+            if raw_items is not None:
+                pending.extend(
+                    reversed(
+                        [require_object(raw_item, "content item") for raw_item in require_list(raw_items, "content items")]
+                    )
+                )
         raise ValueError(f"7plus returned no {component_type} component")
 
     @staticmethod

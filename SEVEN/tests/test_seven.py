@@ -1,7 +1,9 @@
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import click
 import pytest
+from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Tracks
@@ -19,6 +21,11 @@ class FakeResponse:
     def json(self) -> object:
         return self.payload
 
+    @property
+    def content(self) -> bytes:
+        assert isinstance(self.payload, bytes)
+        return self.payload
+
 
 class FakeSession:
     def __init__(self, *payloads: object) -> None:
@@ -26,6 +33,10 @@ class FakeSession:
         self.calls: list[tuple[str, dict[str, object]]] = []
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
+        self.calls.append((url, kwargs))
+        return FakeResponse(self.payloads.pop(0))
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
         return FakeResponse(self.payloads.pop(0))
 
@@ -53,31 +64,126 @@ def content_payload(player_id: str = "MTYS05-006", show_type: str = "Series") ->
     }
 
 
-def playback_payload(reference_id: str = "MTYS05-006") -> dict[str, object]:
+def playback_payload(reference_id: str = "MTYS05-006", *, include_dash: bool = True) -> dict[str, object]:
+    sources: list[dict[str, object]] = [
+        {
+            "type": "application/x-mpegURL",
+            "src": "https://media.example/master.m3u8?ticket=opaque&rule=ads",
+        }
+    ]
+    if include_dash:
+        sources.append(
+            {
+                "type": "application/dash+xml",
+                "src": "https://media.example/manifest.mpd?ticket=opaque",
+                "key_systems": {
+                    "com.widevine.alpha": {
+                        "license_url": "https://media.example/license?ticket=opaque",
+                    }
+                },
+            }
+        )
     return {
         "media": {
             "reference_id": reference_id,
-            "sources": [
-                {
-                    "type": "application/x-mpegURL",
-                    "src": "https://media.example/master.m3u8?ticket=opaque&rule=ads",
-                }
-            ],
+            "sources": sources,
         }
     }
 
 
-def make_service(*payloads: object) -> SEVEN:
+def search_payload() -> list[dict[str, object]]:
+    return [
+        {
+            "id": "637492",
+            "type": "SeriesCard",
+            "contentLink": {"url": "/ncis"},
+            "image": {
+                "altTag": "NCIS",
+                "url": "https://images.example/ncis.jpg",
+            },
+        }
+    ]
+
+
+def episode_container(
+    identifier: str,
+    number: int,
+    name: str,
+    *,
+    active: bool = True,
+) -> dict[str, object]:
+    return {
+        "componentData": {"componentType": "EpisodeContainer"},
+        "active": active,
+        "catalogueNumber": identifier,
+        "contentType": "episode",
+        "playerData": {
+            "episodePlayerId": identifier,
+            "videoType": "vod",
+        },
+        "cardData": {
+            "title": f"{number}. {name}",
+            "synopsis": f"Synopsis for {name}.",
+        },
+    }
+
+
+def series_payload() -> dict[str, object]:
+    return {
+        "title": "NCIS",
+        "items": [
+            {
+                "componentData": {"componentType": "shelfContainer"},
+                "items": [
+                    {
+                        "componentData": {"componentType": "seasonSelector"},
+                        "items": [
+                            {
+                                "componentData": {"componentType": "SeasonContainer"},
+                                "seasonTitle": "1",
+                                "items": [
+                                    episode_container("NCIS01-001", 1, "Yankee White"),
+                                    episode_container("NCIS01-002", 2, "Hung Out to Dry"),
+                                    episode_container("NCIS01-003", 3, "Seadog", active=False),
+                                ],
+                            },
+                            {
+                                "componentData": {"componentType": "SeasonContainer"},
+                                "seasonTitle": "2",
+                                "items": [episode_container("NCIS02-001", 1, "See No Evil")],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def make_service(
+    *payloads: object,
+    title: str = "https://7plus.com.au/mighty-ships?episode-id=MTYS05-006",
+    title_path: str = "mighty-ships",
+    episode_id: str | None = "MTYS05-006",
+) -> SEVEN:
     service = object.__new__(SEVEN)
-    service.title_path = "mighty-ships"
-    service.episode_id = "MTYS05-006"
+    service.title = title
+    service.title_path = title_path
+    service.episode_id = episode_id
+    service._widevine_license_url = None
     service.session = FakeSession(*payloads)
     service.config = {
         "endpoints": {
             "content": "https://content.example/{path}",
             "playback": "https://playback.example",
+            "search": "https://search.example/3.0/api/Search",
         },
         "market_id": "4",
+        "search": {
+            "api_version": "4.7",
+            "platform_id": "Web",
+            "results_limit": 30,
+        },
         "playback": {
             "app_id": "7plus",
             "account_id": 5303576322001,
@@ -101,9 +207,60 @@ def test_title_url_parser_requires_a_7plus_episode_url() -> None:
         "mighty-ships",
         "MTYS05-006",
     )
+    assert SEVEN.parse_title_url("https://7plus.com.au/ncis") == ("ncis", None)
 
-    with pytest.raises(ValueError, match="7plus episode URL"):
+    with pytest.raises(ValueError, match="7plus title URL"):
         SEVEN.parse_title_url("https://example.com/mighty-ships?episode-id=MTYS05-006")
+
+
+def test_colon_title_is_treated_as_a_search_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("SEVEN.Service.__init__", lambda *_: None)
+
+    service = SEVEN(click.Context(SEVEN.cli), "NCIS: New Orleans")
+
+    assert service.title == "NCIS: New Orleans"
+    assert service.title_path == ""
+    assert service.episode_id is None
+
+
+def test_search_maps_canonical_show_results() -> None:
+    service = make_service(search_payload(), title="NCIS", title_path="", episode_id=None)
+
+    results = list(service.search())
+
+    assert len(results) == 1
+    assert isinstance(results[0], SearchResult)
+    assert results[0].id == "637492"
+    assert results[0].title == "NCIS"
+    assert results[0].label == "SeriesCard"
+    assert results[0].url == "https://7plus.com.au/ncis"
+    assert service.session.calls == [
+        (
+            "https://search.example/3.0/api/Search",
+            {
+                "params": {
+                    "searchTerm": "NCIS",
+                    "market-id": "4",
+                    "platform-id": "Web",
+                    "size": 30,
+                    "api-version": "4.7",
+                }
+            },
+        )
+    ]
+
+
+def test_search_returns_no_results_for_an_empty_response() -> None:
+    service = make_service([], title="missing", title_path="", episode_id=None)
+
+    assert list(service.search()) == []
+
+
+def test_search_rejects_a_malformed_response() -> None:
+    service = make_service({}, title="NCIS", title_path="", episode_id=None)
+
+    with pytest.raises(ValueError, match="search response"):
+        list(service.search())
 
 
 def test_get_titles_maps_matching_series_metadata() -> None:
@@ -128,6 +285,50 @@ def test_get_titles_maps_matching_series_metadata() -> None:
     ]
 
 
+def test_get_titles_maps_every_episode_from_every_returned_season() -> None:
+    service = make_service(
+        series_payload(),
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series)
+    assert [(title.id, title.season, title.number, title.name) for title in titles] == [
+        ("NCIS01-001", 1, 1, "Yankee White"),
+        ("NCIS01-002", 1, 2, "Hung Out to Dry"),
+        ("NCIS01-003", 1, 3, "Seadog"),
+        ("NCIS02-001", 2, 1, "See No Evil"),
+    ]
+    assert all(title.title == "NCIS" for title in titles)
+    assert all(str(title.language) == "en" for title in titles)
+    assert titles[0].description == "Synopsis for Yankee White."
+    assert titles[0].data == {"video_type": "vod"}
+    assert service.session.calls == [
+        (
+            "https://content.example/ncis",
+            {"headers": {"market-id": "4"}},
+        )
+    ]
+
+
+def test_get_titles_rejects_malformed_series_catalogue() -> None:
+    payload = series_payload()
+    shelf = payload["items"][0]
+    shelf["items"][0]["items"] = "not a list"
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    with pytest.raises(ValueError, match="season list"):
+        service.get_titles()
+
+
 def test_get_titles_rejects_a_stale_page_identity() -> None:
     service = make_service(content_payload(player_id="DIFFERENT-001"))
 
@@ -147,7 +348,7 @@ def test_get_titles_maps_non_series_content_as_a_movie() -> None:
     assert titles[0].description == "A working vessel documentary."
 
 
-def test_get_tracks_validates_playback_and_disables_the_ad_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_tracks_validates_playback_and_prefers_dash(monkeypatch: pytest.MonkeyPatch) -> None:
     service = make_service(content_payload(), playback_payload())
     title = service.get_titles()[0]
     expected_tracks = Tracks()
@@ -163,11 +364,11 @@ def test_get_tracks_validates_playback_and_disables_the_ad_rule(monkeypatch: pyt
         parsed["session"] = session
         return FakeManifest()
 
-    monkeypatch.setattr("SEVEN.HLS.from_url", fake_from_url)
+    monkeypatch.setattr("SEVEN.DASH.from_url", fake_from_url)
 
     assert service.get_tracks(title) is expected_tracks
     manifest_query = parse_qs(urlsplit(str(parsed["url"])).query, keep_blank_values=True)
-    assert manifest_query == {"ticket": ["opaque"], "rule": [""]}
+    assert manifest_query == {"ticket": ["opaque"]}
     assert parsed["session"] is service.session
     assert str(parsed["language"]) == "en"
 
@@ -184,9 +385,67 @@ def test_get_tracks_validates_playback_and_disables_the_ad_rule(monkeypatch: pyt
     }
 
 
+def test_get_tracks_falls_back_to_hls_and_disables_the_ad_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(content_payload(), playback_payload(include_dash=False))
+    title = service.get_titles()[0]
+    parsed: dict[str, object] = {}
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    def fake_from_url(url: str, session: object) -> FakeManifest:
+        parsed["url"] = url
+        return FakeManifest()
+
+    monkeypatch.setattr("SEVEN.HLS.from_url", fake_from_url)
+
+    service.get_tracks(title)
+
+    assert parse_qs(urlsplit(str(parsed["url"])).query, keep_blank_values=True) == {
+        "ticket": ["opaque"],
+        "rule": [""],
+    }
+
+
+def test_get_widevine_license_posts_the_challenge() -> None:
+    service = make_service(b"license")
+    service._widevine_license_url = "https://media.example/license?ticket=opaque"
+
+    assert service.get_widevine_license(challenge=b"challenge", title=object(), track=object()) == b"license"
+    assert service.session.calls == [
+        (
+            "https://media.example/license?ticket=opaque",
+            {
+                "data": b"challenge",
+                "headers": {"Content-Type": "application/octet-stream"},
+            },
+        )
+    ]
+
+
 def test_get_tracks_rejects_a_mismatched_playback_identity() -> None:
     service = make_service(content_payload(), playback_payload(reference_id="DIFFERENT-001"))
     title = service.get_titles()[0]
 
     with pytest.raises(ValueError, match="returned DIFFERENT-001 instead of MTYS05-006"):
         service.get_tracks(title)
+
+
+def test_get_tracks_validates_the_selected_series_episode_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(
+        series_payload(),
+        playback_payload(reference_id="NCIS02-001"),
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+    title = service.get_titles()[3]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+
+    service.get_tracks(title)

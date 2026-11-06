@@ -1,8 +1,14 @@
 endpoints:
   content: https://component-cdn.swm.digital/content/{path}
   playback: https://videoservice.swm.digital/playback
+  search: https://searchapi.swm.digital/3.0/api/Search
 
 market_id: "4"
+
+search:
+  api_version: "4.7"
+  platform_id: Web
+  results_limit: 30
 
 playback:
   app_id: 7plus
