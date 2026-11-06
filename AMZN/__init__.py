@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import click
 from langcodes import Language
+from langcodes.tag_parser import LanguageTagError
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -73,6 +74,10 @@ class AMZN(Service):
         self.device_id = ""
         self.drm_type = "Widevine"
         super().__init__(ctx)
+        headers = require_object(self.config.get("headers"), "header configuration")
+        self.session.headers.update(
+            {name: require_string(value, f"{name} header") for name, value in headers.items()}
+        )
         self.drm_type = "PlayReady" if is_playready_cdm(ctx.obj.cdm) else "Widevine"
 
     @classmethod
@@ -103,6 +108,26 @@ class AMZN(Service):
         if parsed.scheme != "https" or not valid_host or not match or not cls.ID_RE.fullmatch(match.group("id")):
             raise ValueError("Expected an Amazon Prime Video title ID or URL")
         return match.group("id")
+
+    @staticmethod
+    def _default_audio_language(playback_urls: JsonObject) -> Language:
+        default_track_id = require_string(playback_urls.get("defaultAudioTrackId"), "default audio track ID")
+        languages: dict[str, Language] = {}
+        for raw_track in require_list(playback_urls.get("audioTracks"), "audio tracks"):
+            track = require_object(raw_track, "audio track")
+            if track.get("audioTrackId") != default_track_id:
+                continue
+            tag = require_string(track.get("languageCode"), "default audio language")
+            try:
+                language = Language.get(tag.replace("_", "-"))
+            except LanguageTagError:
+                continue
+            if language.is_valid() and language.language not in (None, "mul", "und", "zxx"):
+                languages[str(language)] = language
+
+        if len(languages) != 1:
+            raise ValueError("Amazon returned no unambiguous language for the default audio track")
+        return next(iter(languages.values()))
 
     def authenticate(
         self,
@@ -449,8 +474,11 @@ class AMZN(Service):
         if manifest is None:
             raise ValueError("Amazon returned no DASH manifest")
         manifest_url = self._https_url(manifest.get("url"), "manifest")
-        fallback_language = title.language or Language.get("und")
+        fallback_language = title.language or self._default_audio_language(playback_urls)
         tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=fallback_language)
+        if title.language is None:
+            for track in tracks:
+                track.is_original_lang = False
         for track in tracks:
             track_data = require_object(track.data, "track data")
             amzn_data = require_object(track_data.setdefault("amzn", {}), "Amazon track data")

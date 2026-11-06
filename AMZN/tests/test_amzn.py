@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import click
+import yaml
 from langcodes import Language
 
 from AMZN import AMZN
@@ -117,6 +118,21 @@ def test_unshackle_loader_finds_amzn_service() -> None:
     assert service_class.__name__ == "AMZN"
     assert service_class.cli.name == "AMZN"
     assert service_class.AUTH_METHODS == ("cookies",)
+
+
+def test_init_applies_configured_browser_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
+
+    def fake_service_init(service: AMZN, _: object) -> None:
+        service.config = config
+        service.session = SimpleNamespace(headers={})
+
+    monkeypatch.setattr("AMZN.Service.__init__", fake_service_init)
+    monkeypatch.setattr("AMZN.is_playready_cdm", lambda _: False)
+
+    service = AMZN(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "0FQ3FRT54P5UTYEE2JNMN6KOEA")
+
+    assert service.session.headers["User-Agent"] == config["headers"]["User-Agent"]
 
 
 def test_parse_title_accepts_prime_video_ids_and_urls() -> None:
@@ -232,6 +248,11 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
         "vodPlaybackUrls": {
             "result": {
                 "playbackUrls": {
+                    "audioTracks": [
+                        {"audioTrackId": "en-us_dialog_0", "languageCode": "en_US"},
+                        {"audioTrackId": "ja-jp_dialog_0", "languageCode": "ja_JP"},
+                    ],
+                    "defaultAudioTrackId": "ja-jp_dialog_0",
                     "urlSets": [
                         {"cdn": "Cloudfront", "url": "https://media.example.test/cloudfront.mpd"},
                         {"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"},
@@ -263,14 +284,24 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
             url="https://media.example.test/manifest-subtitle.vtt",
             language=Language.get("en-US"),
             codec=Subtitle.Codec.WebVTT,
+            is_original_lang=True,
         )
     )
-    manifest = SimpleNamespace(to_tracks=lambda **_: manifest_tracks)
+    manifest_languages: list[Language] = []
+
+    def to_tracks(*, language: Language) -> Tracks:
+        manifest_languages.append(language)
+        return manifest_tracks
+
+    manifest = SimpleNamespace(to_tracks=to_tracks)
 
     with patch("AMZN.DASH.from_url", return_value=manifest) as from_url:
         tracks = service.get_tracks(title)
 
     from_url.assert_called_once_with(url="https://media.example.test/manifest.mpd", session=service.session)
+    assert manifest_languages == [Language.get("ja-JP")]
+    assert title.language is None
+    assert all(track.is_original_lang is False for track in tracks)
     assert len(tracks.subtitles) == 2
     assert tracks.subtitles[1].sdh is True
     assert tracks.subtitles[1].codec == Subtitle.Codec.TimedTextMarkupLang
