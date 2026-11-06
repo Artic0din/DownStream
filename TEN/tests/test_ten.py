@@ -604,6 +604,20 @@ def test_show_catalogue_maps_episodes_and_ignores_extras() -> None:
     assert all(url != f"{VIDEOS_URL}/extra-1" for _, url, _ in session.calls)
 
 
+def test_title_with_null_video_reports_missing_catalogue_metadata() -> None:
+    title_url = "https://10.com.au/example-show"
+    session = FakeSession()
+    session.add(
+        "GET",
+        title_url,
+        FakeResponse(text='const showPageData = {"video":null};'),
+    )
+    service = make_service(title=title_url, session=session)
+
+    with pytest.raises(ValueError, match="TEN title page did not include catalogue metadata"):
+        service.get_titles()
+
+
 def test_movie_catalogue_maps_one_movie() -> None:
     title_url = "https://10.com.au/example-movie"
     session = FakeSession()

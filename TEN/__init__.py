@@ -88,9 +88,9 @@ class TEN(Service):
         if page_data.get("seasonList"):
             return Series(self._page_series(page_data))
 
-        show_id = page_data.get("video", {}).get("showUrlCode")
-        if not isinstance(show_id, str) or not show_id:
+        if not self._has_catalogue_metadata(page_data):
             raise ValueError("TEN title page did not include catalogue metadata")
+        show_id = page_data["video"]["showUrlCode"]
         show = self._show(show_id)
         if "movie" in str(show.get("subtitle", "")).lower():
             return Movies([self._movie(show)])
