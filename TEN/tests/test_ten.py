@@ -426,6 +426,38 @@ def test_authenticate_refreshes_expired_tokens() -> None:
     assert service.access_token == "refreshed-again"
 
 
+def test_authenticate_logs_in_when_expired_token_refresh_is_unauthorized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = FakeSession()
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse(status_code=401, text="expired refresh token"),
+    )
+    login_tokens = {
+        "accessToken": "new-access",
+        "refreshToken": "new-refresh",
+        "expiresIn": 3600,
+    }
+    session.add("POST", AUTH_URL, FakeResponse({"jwt": login_tokens.copy()}))
+    entry = FakeCacheEntry(
+        {"accessToken": "expired-access", "refreshToken": "expired-refresh"},
+        expired=True,
+    )
+    service = make_service(session=session, cache=entry)
+    monkeypatch.setattr(service, "_auth_header", lambda: "auth-header")
+
+    service.authenticate(credential=Credential("user@example.com", "password"))
+
+    assert [call[:2] for call in session.calls] == [
+        ("POST", REFRESH_URL),
+        ("POST", AUTH_URL),
+    ]
+    assert entry.saved == (login_tokens, 3600)
+    assert service.access_token == "new-access"
+
+
 def test_authenticate_uses_the_current_web_login_without_device_activation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

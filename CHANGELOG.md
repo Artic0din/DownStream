@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fell back to a fresh TEN login when cached authentication could no longer be refreshed.
 - Accepted 7plus' current generic episode labels when building full-series catalogues.
 - Preferred 7plus DASH playback over FairPlay-only HLS so supported Widevine downloads complete.
 - Accepted Netflix subtitle URLs from both current list responses and legacy mapping responses.
