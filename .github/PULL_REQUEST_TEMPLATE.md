@@ -5,11 +5,6 @@ What provider behaviour was missing or broken, and what does this change do?
 Fixes #NNN
 <!-- Use Refs #NNN when this pull request does not complete the issue. -->
 
-## Source and licence
-
-List every imported or consulted implementation and its licence.
-Explain the provenance decision and retained attribution, or state that the implementation is fresh.
-
 ## Documentation checked
 
 List the relevant pages from `reference/unshackle-docs/pages/` and the pinned Unshackle version.
@@ -36,7 +31,6 @@ One past-tense, user-facing sentence.
 ## Checklist
 
 - [ ] The service folder, class, and Click command tags match.
-- [ ] Source licence and provenance are verified.
 - [ ] Account, device, key, signed-URL, and private-media material remains outside Git.
 - [ ] Focused tests cover the changed behaviour and external boundaries.
 - [ ] `CHANGELOG.md` is updated under `[Unreleased]`.

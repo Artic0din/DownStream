@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Clarified that local provider work may inspect private runtime material and removed legal-licensing review gates from repository guidance.
 - Updated the provider inventory and development guide with current live-verification boundaries and the repository-wide test command.
 - Expanded Paramount+ Australia to accept show pages and enumerate paginated episodes for Sonarr workflows.
 - Sent Paramount+ Widevine requests with the server-issued licence session.
