@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Accepted 7plus' current generic episode labels when building full-series catalogues.
 - Preferred 7plus DASH playback over FairPlay-only HLS so supported Widevine downloads complete.
 - Accepted Netflix subtitle URLs from both current list responses and legacy mapping responses.
 - Restored Amazon Prime Video entitlement and track discovery with browser requests and Amazon's default audio language.
