@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Accepted Netflix subtitle URLs from both current list responses and legacy mapping responses.
 - Restored Amazon Prime Video entitlement and track discovery with browser requests and Amazon's default audio language.
 - Sent Binge requests through Unshackle's TLS-fingerprinted session so playback works from container runtimes.
 - Updated TEN authentication for the current timestamp-header login and playback API.

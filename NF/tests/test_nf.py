@@ -344,6 +344,59 @@ def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pyt
     ]
 
 
+def tracks_with_subtitle_download(download: dict[str, object]) -> Tracks:
+    service = make_service(
+        FakeResponse(
+            {
+                "video": {
+                    "id": 80057281,
+                    "type": "movie",
+                    "title": "The Movie",
+                    "year": 2025,
+                }
+            }
+        )
+    )
+    manifest = manifest_payload()
+    subtitle = manifest["timedtexttracks"][0]
+    subtitle["ttDownloadables"]["webvtt-lssdh-ios8"] = download
+    service._msl = FakeMsl(manifest)
+
+    return service.get_tracks(service.get_titles()[0])
+
+
+def test_get_tracks_accepts_list_subtitle_urls() -> None:
+    tracks = tracks_with_subtitle_download({"urls": [{"url": "https://cdn.test/subtitle.vtt"}]})
+
+    assert tracks.subtitles[0].url == "https://cdn.test/subtitle.vtt"
+
+
+def test_get_tracks_falls_back_to_mapped_subtitle_urls() -> None:
+    tracks = tracks_with_subtitle_download(
+        {
+            "urls": [{"url": "not a URL"}],
+            "downloadUrls": {"main": "https://cdn.test/subtitle.vtt"},
+        }
+    )
+
+    assert tracks.subtitles[0].url == "https://cdn.test/subtitle.vtt"
+
+
+@pytest.mark.parametrize(
+    "download",
+    [
+        {},
+        {"urls": []},
+        {"urls": [{"url": "http://cdn.test/subtitle.vtt"}]},
+        {"urls": [{"url": "not a URL"}]},
+        {"downloadUrls": {"main": ""}},
+    ],
+)
+def test_get_tracks_rejects_subtitle_downloads_without_an_https_url(download: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="invalid subtitle URLs"):
+        tracks_with_subtitle_download(download)
+
+
 @pytest.mark.parametrize(
     ("mapper", "profile", "expected"),
     [

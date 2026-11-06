@@ -89,6 +89,23 @@ def _subtitle_codec(profile: str) -> Subtitle.Codec:
     raise ValueError(f"Netflix returned unsupported subtitle profile {profile!r}")
 
 
+def _subtitle_url(download: JsonObject) -> str:
+    candidates: list[object] = []
+    urls = download.get("urls")
+    if isinstance(urls, list):
+        candidates.extend(entry.get("url") for entry in urls if isinstance(entry, dict))
+    download_urls = download.get("downloadUrls")
+    if isinstance(download_urls, dict):
+        candidates.extend(download_urls.values())
+
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            parsed = urlsplit(candidate)
+            if parsed.scheme == "https" and parsed.netloc:
+                return candidate
+    raise ValueError("Netflix returned invalid subtitle URLs")
+
+
 class NF(Service):
     """Netflix (https://www.netflix.com).
 
@@ -395,10 +412,7 @@ class NF(Service):
                 continue
             profile, download_value = next(iter(downloads.items()))
             download = require_object(download_value, "subtitle download")
-            urls = require_object(download.get("downloadUrls"), "subtitle URLs")
-            if not urls:
-                raise ValueError("Netflix returned no subtitle URLs")
-            url = require_string(next(iter(urls.values())), "subtitle URL")
+            url = _subtitle_url(download)
             identifiers = require_object(subtitle.get("downloadableIds"), "subtitle IDs")
             subtitle_id = identifiers.get(profile)
             language = Language.get(self.LANGUAGE_OVERRIDES.get(language_code, language_code))
