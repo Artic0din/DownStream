@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Removed an unreachable status branch from Stan stream-heartbeat retries.
 - Moved the Apple TV+, HBO Max, 9Now, and Stan tests into their service folders.
 - Required test-first behaviour changes and a Ponytail review before every commit.
 - Pinned the test suite to this checkout so a differently configured Unshackle services directory no longer replaces the services under test.

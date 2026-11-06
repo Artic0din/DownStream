@@ -75,14 +75,13 @@ class StreamLease:
         failures = 0
         try:
             while not self._stopped.wait(self._interval):
-                status_code = 0
                 try:
-                    status_code = self._heartbeat_once()
+                    self._heartbeat_once()
                     failures = 0
                 except (requests.RequestException, ValueError):
                     logging.getLogger("STAN").warning("Stan stream heartbeat failed; the stream may expire")
                     failures += 1
-                    if failures >= 3 or status_code in {401, 403, 404}:
+                    if failures >= 3:
                         return
         finally:
             self._release()
