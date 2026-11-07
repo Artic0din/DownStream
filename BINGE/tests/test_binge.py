@@ -14,11 +14,14 @@ import BINGE as binge_module
 import BINGE.lease as lease_module
 from BINGE import BINGE
 from BINGE.lease import PlaybackLease
+from langcodes import Language
+from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
 from unshackle.core.session import MaxRetriesError, RnetSession, session as core_session
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie
-from unshackle.core.tracks import Chapters
+from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.utilities import resolve_sort_langs
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -275,9 +278,18 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     session.add("POST", PLAYBACK_URL, playback_response)
     service = make_service("movie-id", session)
     title = Movie("movie-id", BINGE, "Example", language=None, data={})
-    parsed_track = SimpleNamespace(is_original_lang=True)
-    tracks = [parsed_track]
-    dash = SimpleNamespace(url="", to_tracks=lambda **_kwargs: tracks)
+    tracks = [SimpleNamespace(is_original_lang=True)]
+    fallback_languages: list[object] = []
+
+    def to_tracks(*, language: object) -> list[SimpleNamespace]:
+        fallback_languages.append(language)
+        return tracks
+
+    dash = SimpleNamespace(
+        url="",
+        manifest=DASH.from_text(language_manifest(("en", True)), "https://media.example.test/manifest.mpd").manifest,
+        to_tracks=to_tracks,
+    )
     manifest_urls: list[str] = []
 
     def from_url(url: str, **_kwargs: object) -> SimpleNamespace:
@@ -318,7 +330,7 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
         "https://media.example.test/manifest.mpd?aws.manifestfilter=video_height%3A1-2&existing=yes&cdn-token=signed-value"
     ]
     assert dash.url == "https://media.example.test/manifest.mpd?existing=yes&cdn-token=signed-value"
-    assert parsed_track.is_original_lang is False
+    assert fallback_languages == [Language.get("en")]
     assert title.data["playback"]["LaUrl"] == "https://license.drm.indazn.com/widevine"
     assert leases[0].args == (
         CONCURRENCY_URL,
@@ -328,6 +340,96 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     )
     service.close()
     assert leases[0].closed is True
+
+
+def language_manifest(*audio: tuple[str, bool]) -> str:
+    adaptation_sets = "".join(
+        f"""
+        <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="{language}">
+          {'<Role schemeIdUri="urn:mpeg:dash:role:2011" value="main" />' if is_main else ""}
+          <SegmentTemplate timescale="1000" duration="4000" initialization="{language}-init.mp4" media="{language}-$Number$.m4s" />
+          <Representation id="audio-{language}" codecs="mp4a.40.2" bandwidth="128000" audioSamplingRate="48000" />
+        </AdaptationSet>
+        """
+        for language, is_main in audio
+    )
+    return f"""
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S">
+          <Period id="content" duration="PT60S">
+            <AdaptationSet contentType="video" mimeType="video/mp4" segmentAlignment="true">
+              <SegmentTemplate timescale="1000" duration="4000" initialization="v-init.mp4" media="v-$Number$.m4s" />
+              <Representation id="video" codecs="avc1.64001f" bandwidth="1000000" width="1280" height="720" />
+            </AdaptationSet>
+            {adaptation_sets}
+          </Period>
+        </MPD>
+        """
+
+
+def service_with_manifest(monkeypatch: pytest.MonkeyPatch, manifest: str) -> BINGE:
+    session = FakeSession()
+    session.add(
+        "POST",
+        PLAYBACK_URL,
+        FakeResponse(
+            {
+                "PlaybackDetails": [
+                    {
+                        "ManifestUrl": "https://media.example.test/manifest.mpd",
+                        "LaUrl": "https://license.drm.indazn.com/widevine",
+                    }
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(binge_module.DASH, "from_url", lambda url, **_kwargs: DASH.from_text(manifest, url))
+    return make_service("movie-id", session)
+
+
+@pytest.mark.parametrize(
+    ("audio", "original"),
+    [
+        ((("fr", True), ("en", False)), "fr"),
+        ((("en", True),), "en"),
+        ((("ko", False),), "ko"),
+    ],
+)
+def test_default_orig_selection_follows_the_manifest_language(
+    monkeypatch: pytest.MonkeyPatch,
+    audio: tuple[tuple[str, bool], ...],
+    original: str,
+) -> None:
+    title = Movie("movie-id", BINGE, "Example", language=None, data={})
+
+    tracks = service_with_manifest(monkeypatch, language_manifest(*audio)).get_tracks(title)
+
+    assert title.language == Language.get(original)
+    resolved = resolve_sort_langs(["orig"], title.language)
+    assert Tracks.by_language(tracks.videos, resolved)
+    selected_audio = Tracks.by_language(tracks.audio, resolved)
+    assert [str(track.language) for track in selected_audio] == [original]
+    assert [str(track.language) for track in tracks.audio if track.is_original_lang] == [original]
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [
+        (("en", False), ("es", False)),
+        (("en", True), ("es", True)),
+    ],
+)
+def test_ambiguous_manifest_keeps_explicit_language_selection_working(
+    monkeypatch: pytest.MonkeyPatch,
+    audio: tuple[tuple[str, bool], ...],
+) -> None:
+    title = Movie("movie-id", BINGE, "Example", language=None, data={})
+
+    tracks = service_with_manifest(monkeypatch, language_manifest(*audio)).get_tracks(title)
+
+    assert title.language is None
+    assert not any(track.is_original_lang for track in (*tracks.videos, *tracks.audio))
+    assert Tracks.by_language(tracks.videos, ["en"])
+    assert [str(track.language) for track in Tracks.by_language(tracks.audio, ["en"])] == ["en"]
 
 
 def test_widevine_license_is_limited_to_indazn_https() -> None:

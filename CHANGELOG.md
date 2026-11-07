@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fixed Paramount+ Australia downloads stopping at track selection when the language setting is left at its `orig` default.
 - Scoped the SBS On Demand account credential to the SBS playback API, so it no longer travels with manifest and segment requests.
 - Fixed Amazon Prime Video downloads stopping at track selection when the language setting is left at its `orig` default; `orig` now follows Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
+- Fixed Binge downloads stopping at track selection when the language setting is left at its `orig` default, and stopped labelling tracks as English when the manifest names another original language.
 
 ### Changed
 

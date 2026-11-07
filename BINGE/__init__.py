@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import click
 import requests
+from langcodes import Language
 
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
@@ -348,6 +349,8 @@ class BINGE(Service):
             parsed_url = urlsplit(manifest.url)
             query = [(name, value) for name, value in parse_qsl(parsed_url.query, keep_blank_values=True) if name != "aws.manifestfilter"]
             manifest.url = urlunsplit(parsed_url._replace(query=urlencode(query)))
+            title.language = self._manifest_language(manifest)
+            # An ambiguous manifest keeps explicit language selection working, and marks no track as original.
             tracks = manifest.to_tracks(language=title.language or "en")
             if title.language is None:
                 for track in tracks:
@@ -356,6 +359,40 @@ class BINGE(Service):
         except Exception:
             self.close()
             raise
+
+    @staticmethod
+    def _manifest_language(manifest: DASH) -> Language | None:
+        period = next(
+            (candidate for candidate in manifest.manifest.findall("Period") if DASH.is_content_period(candidate, [])),
+            None,
+        )
+        if period is None:
+            return None
+
+        audio_languages: list[Language] = []
+        main_languages: list[Language] = []
+        for adaptation_set in period.findall("AdaptationSet"):
+            if DASH.is_trick_mode(adaptation_set) or DASH.is_descriptive(adaptation_set):
+                continue
+            is_main = any(
+                role.get("schemeIdUri") == "urn:mpeg:dash:role:2011" and role.get("value") == "main"
+                for role in adaptation_set.findall("Role")
+            )
+            for representation in adaptation_set.findall("Representation"):
+                content_type = DASH.get_attr("contentType", adaptation_set, representation)
+                mime_type = DASH.get_attr("mimeType", adaptation_set, representation) or ""
+                if content_type == "audio" or str(mime_type).startswith("audio/"):
+                    language = DASH.get_language(adaptation_set, representation)
+                    if language is not None and language not in audio_languages:
+                        audio_languages.append(language)
+                    if language is not None and is_main and language not in main_languages:
+                        main_languages.append(language)
+
+        if len(main_languages) == 1:
+            return main_languages[0]
+        if len(audio_languages) == 1:
+            return audio_languages[0]
+        return None
 
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
