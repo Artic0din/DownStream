@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Fixed Paramount+ Australia downloads stopping at track selection when the language setting is left at its `orig` default.
+- Scoped the SBS On Demand account credential to the SBS playback API, so it no longer travels with manifest and segment requests.
 
 ### Changed
 

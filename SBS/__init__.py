@@ -61,6 +61,7 @@ class SBS(Service):
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title_kind, self.title_id = self.parse_title_url(title)
         self._streams: dict[str, JsonObject] = {}
+        self.access_token: str | None = None
         super().__init__(ctx)
 
     @classmethod
@@ -86,8 +87,7 @@ class SBS(Service):
         )
         response.raise_for_status()
         payload = require_object(response.json(), "authentication response")
-        access_token = require_string(payload.get("accessToken"), "access token")
-        self.session.headers["Authorization"] = f"Bearer {access_token}"
+        self.access_token = require_string(payload.get("accessToken"), "access token")
 
     def get_titles(self) -> Titles_T:
         if self.title_kind == "series":
@@ -122,7 +122,7 @@ class SBS(Service):
         catalogue_url = self._https_url(endpoints.get("catalogue"), "catalogue").format(slug=self.title_id)
         response = self.session.get(
             catalogue_url,
-            headers={"Accept-Language": "en", "Authorization": None},
+            headers={"Accept-Language": "en"},
         )
         response.raise_for_status()
         catalogue = require_object(response.json(), "series catalogue")
@@ -198,7 +198,7 @@ class SBS(Service):
         playback_url = self._https_url(endpoints.get("playback"), "playback").format(id=mpx_media_id)
         response = self.session.post(
             playback_url,
-            headers={"Accept-Language": "en"},
+            headers={"Accept-Language": "en", "Authorization": f"Bearer {self.access_token}"},
             json={
                 "deviceClass": "web",
                 "advertising": {"headerBidding": True, "sbsTargetingOptOut": True},

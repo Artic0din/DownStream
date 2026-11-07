@@ -1,7 +1,10 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
+from requests.adapters import HTTPAdapter
 from unshackle.core.credential import Credential
 from unshackle.core.services import load_service
 from unshackle.core.titles import Series
@@ -34,6 +37,25 @@ class FakeSession:
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
         return FakeResponse(self.payloads.pop(0))
+
+
+class RecordingAdapter(HTTPAdapter):
+    """Answers at the transport layer, so tests see the headers a real session would send."""
+
+    def __init__(self, bodies: dict[str, bytes]) -> None:
+        super().__init__()
+        self.bodies = bodies
+        self.sent: dict[str, requests.structures.CaseInsensitiveDict[str]] = {}
+
+    def send(self, request: requests.PreparedRequest, **kwargs: object) -> requests.Response:
+        assert request.url is not None
+        self.sent[request.url] = request.headers
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url
+        response.request = request
+        response._content = self.bodies[request.url]
+        return response
 
 
 def stream_payload() -> dict[str, object]:
@@ -116,6 +138,7 @@ def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "
         }
     }
     service._streams = {}
+    service.access_token = None
     return service
 
 
@@ -155,7 +178,37 @@ def test_authenticate_exchanges_credentials_for_a_bearer_token() -> None:
             {"json": {"email": "viewer@example.test", "password": "example-password"}},
         )
     ]
-    assert service.session.headers["Authorization"] == "Bearer access-token"
+    assert "Authorization" not in service.session.headers
+    assert service.access_token == "access-token"
+
+
+def test_bearer_reaches_only_the_playback_api() -> None:
+    manifest_url = "https://media.example.test/master.m3u8?signature=opaque"
+    playback_url = "https://playback.example.test/stream/2496193091620"
+    auth_url = "https://auth.example.test/login"
+    adapter = RecordingAdapter(
+        {
+            auth_url: b'{"accessToken": "access-token"}',
+            playback_url: json.dumps(stream_payload()).encode(),
+            manifest_url: (
+                b"#EXTM3U\n"
+                b'#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720\n'
+                b"video.m3u8\n"
+            ),
+        }
+    )
+    service = make_service()
+    service.session = requests.Session()
+    service.session.mount("https://", adapter)
+
+    service.authenticate(credential=Credential("viewer@example.test", "password"))
+    tracks = service.get_tracks(SimpleNamespace(id="2496193091620", language="en"))
+
+    assert len(tracks.videos) == 1
+    assert "Authorization" not in adapter.sent[manifest_url]
+    assert "Authorization" not in adapter.sent[auth_url]
+    assert adapter.sent[playback_url]["Authorization"] == "Bearer access-token"
+    assert "Authorization" not in service.session.headers
 
 
 def test_get_titles_maps_current_episode_metadata() -> None:
@@ -188,7 +241,7 @@ def test_get_titles_maps_every_episode_across_series_seasons() -> None:
     assert service.session.calls == [
         (
             "https://catalogue.example.test/tv-series/code-of-silence-auslan",
-            {"headers": {"Accept-Language": "en", "Authorization": None}},
+            {"headers": {"Accept-Language": "en"}},
         )
     ]
 
@@ -204,8 +257,8 @@ def test_series_catalogue_omits_the_playback_bearer() -> None:
 
     service.get_titles()
 
-    assert service.session.headers["Authorization"] == "Bearer access-token"
-    assert service.session.calls[1][1] == {"headers": {"Accept-Language": "en", "Authorization": None}}
+    assert "Authorization" not in service.session.headers
+    assert service.session.calls[1][1] == {"headers": {"Accept-Language": "en"}}
 
 
 def test_get_titles_rejects_malformed_series_catalogues() -> None:
