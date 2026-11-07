@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Disney+ series and movie page URLs as accepted titles, resolved to their entity through the public redirect or an exact-title search.
 - Added a GitHub Actions workflow that runs the repository-wide test suite on pull requests and main.
 - Added a fresh Paramount+ Australia service for cookie-authenticated movie and episode metadata, DASH tracks, chapters, and Widevine licences.
 - Added a fresh Netflix service for cookie-authenticated catalogue, H.264 tracks, subtitles, chapters, and Widevine licences.

@@ -26,6 +26,8 @@ CONFIG = {
         "register": "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql",
         "graphql": "https://disney.api.edge.bamgrid.com/v1/public/graphql",
         "page": "https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{id}",
+        "search": "https://disney.api.edge.bamgrid.com/explore/v1.10/search",
+        "legacy_search": "https://legacy.example.bamgrid.com/search/query/{query}",
         "season": "https://disney.api.edge.bamgrid.com/explore/v1.10/season/{id}",
         "player_experience": "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/{id}",
         "playback": "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular",
@@ -48,6 +50,7 @@ class FakeResponse:
         content: bytes = b"",
         status_code: int = 200,
         headers: dict[str, str] | None = None,
+        url: str = "",
     ) -> None:
         self.payload = payload
         self.text = text
@@ -55,6 +58,7 @@ class FakeResponse:
         self.status_code = status_code
         self.headers = headers or {}
         self.ok = status_code < 400
+        self.url = url
 
     def raise_for_status(self) -> None:
         if not self.ok:
@@ -98,6 +102,7 @@ def service_with(session: FakeSession, title_id: str = "422f6dcc-226f-44e7-98d4-
     service.title_id = title_id
     service._playback = {}
     service._authorization = "Bearer test-session"
+    service._device_authorization = "Bearer test-device"
     return service
 
 
@@ -136,6 +141,321 @@ def test_parse_title_accepts_id_and_disney_url() -> None:
     assert DSNP.parse_title(title_id) == title_id
     assert DSNP.parse_title(f"entity-{title_id}") == title_id
     assert DSNP.parse_title(f"https://www.disneyplus.com/en-au/browse/entity-{title_id}") == title_id
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.disneyplus.com/en-au/series/9-1-1-nashville",
+        "https://www.disneyplus.com/series/9-1-1-nashville/",
+        "https://disneyplus.com/en-gb/series/the-mandalorian/3jLIGMDYINqD",
+        "https://www.disneyplus.com/zh-tw/movies/soul/77zlWrb9vRYp",
+        "https://www.disneyplus.com/es-419/series/the-mandalorian/3jLIGMDYINqD",
+        "https://www.disneyplus.com/en-au/movies/soul",
+    ],
+)
+def test_parse_title_keeps_slug_urls_for_resolution(url: str) -> None:
+    assert DSNP.parse_title(url) == url
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://www.disneyplus.com/en-au/series/9-1-1-nashville",
+        "https://www.example.com/en-au/series/9-1-1-nashville",
+        "https://disneyplus.com.example.com/en-au/series/9-1-1-nashville",
+        "https://www.disneyplus.com@example.com/en-au/series/9-1-1-nashville",
+        "https://www.disneyplus.com/en-au/home",
+        "https://www.disneyplus.com/en-au/series",
+        "https://www.disneyplus.com/en-au/series/a/b/c",
+        "9-1-1-nashville",
+    ],
+)
+def test_parse_title_rejects_other_values(value: str) -> None:
+    with pytest.raises(ValueError, match="Expected a Disney"):
+        DSNP.parse_title(value)
+
+
+def movie_page() -> FakeResponse:
+    return FakeResponse(
+        payload={
+            "data": {
+                "page": {
+                    "containers": [
+                        {
+                            "type": "details",
+                            "visuals": {"title": "Soul"},
+                            "actions": [playback_action("movie-resource", "movie-avail")],
+                        }
+                    ]
+                }
+            }
+        }
+    )
+
+
+def search_result(title: str, entity_id: str) -> dict[str, Any]:
+    return {
+        "visuals": {"title": title},
+        "actions": [{"type": "browse", "pageId": f"entity-{entity_id}"}],
+    }
+
+
+def search_response(*items: dict[str, Any]) -> FakeResponse:
+    return FakeResponse(payload={"data": {"page": {"containers": [{"type": "set", "items": list(items)}]}}})
+
+
+def test_get_titles_follows_the_public_redirect_for_a_legacy_slug_url() -> None:
+    entity_id = "5f055dc5-cc07-43f2-839e-bf073b16a823"
+    url = "https://www.disneyplus.com/en-au/movies/soul/77zlWrb9vRYp"
+    session = FakeSession(
+        {
+            ("GET", url): FakeResponse(url=f"https://www.disneyplus.com/en-au/browse/entity-{entity_id}"),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"): movie_page(),
+            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/movie-avail"): (
+                player_experience("en")
+            ),
+        }
+    )
+    service = service_with(session, url)
+
+    titles = service.get_titles()
+
+    assert titles[0].id == entity_id
+    assert service.title_id == entity_id
+    assert "Authorization" not in session.calls[0][2].get("headers", {})
+
+
+@pytest.mark.parametrize(
+    "final_url",
+    [
+        "https://www.example.com/browse/entity-5f055dc5-cc07-43f2-839e-bf073b16a823",
+        "http://www.disneyplus.com/browse/entity-5f055dc5-cc07-43f2-839e-bf073b16a823",
+        "https://www.disneyplus.com/en-au/home",
+    ],
+)
+def test_legacy_slug_url_rejects_a_redirect_without_a_disney_entity(final_url: str) -> None:
+    url = "https://www.disneyplus.com/en-au/movies/soul/77zlWrb9vRYp"
+    service = service_with(FakeSession({("GET", url): FakeResponse(url=final_url)}), url)
+
+    with pytest.raises(ValueError, match="did not resolve"):
+        service.get_titles()
+
+
+def test_legacy_slug_url_surfaces_a_missing_page_after_retrying() -> None:
+    url = "https://www.disneyplus.com/series/the-mandalorian/notarealid12"
+    session = FakeSession({("GET", url): FakeResponse(status_code=404, url=url)})
+
+    with pytest.raises(requests.HTTPError):
+        service_with(session, url).get_titles()
+    assert len(session.calls) == 3
+
+
+def test_legacy_slug_url_retries_an_intermittent_not_found() -> None:
+    entity_id = "422f6dcc-226f-44e7-98d4-22de69b31cf3"
+    url = "https://www.disneyplus.com/en-au/series/the-mandalorian/3jLIGMDYINqD"
+    session = FakeSession(
+        {
+            ("GET", url): [
+                FakeResponse(status_code=404, url=url),
+                FakeResponse(url=f"https://www.disneyplus.com/en-au/browse/entity-{entity_id}"),
+            ]
+        }
+    )
+
+    assert service_with(session, url)._resolve_title_url(url) == entity_id
+    assert len(session.calls) == 2
+
+
+def legacy_series(title: str, encoded_id: str) -> dict[str, Any]:
+    return {
+        "hit": {
+            "type": "DmcSeries",
+            "encodedSeriesId": encoded_id,
+            "text": {"title": {"full": {"series": {"default": {"content": title}}}}},
+        }
+    }
+
+
+def legacy_movie(title: str, encoded_id: str, program_type: str = "movie") -> dict[str, Any]:
+    return {
+        "hit": {
+            "type": "DmcVideo",
+            "programType": program_type,
+            "family": {"encodedFamilyId": encoded_id},
+            "text": {"title": {"full": {"program": {"default": {"content": title}}}}},
+        }
+    }
+
+
+def legacy_response(*hits: dict[str, Any]) -> FakeResponse:
+    return FakeResponse(payload={"data": {"search": {"hits": list(hits)}}})
+
+
+EXPLORE_SEARCH_URL = "https://disney.api.edge.bamgrid.com/explore/v1.10/search"
+
+
+def test_bare_series_slug_resolves_through_the_exact_legacy_title_and_redirect() -> None:
+    entity_id = "422f6dcc-226f-44e7-98d4-22de69b31cf3"
+    url = "https://www.disneyplus.com/en-au/series/the-mandalorian/?ref=link"
+    page = "https://www.disneyplus.com/en-au/series/the-mandalorian/3jLIGMDYINqD"
+    legacy_url = "https://legacy.example.bamgrid.com/search/query/the%20mandalorian"
+    session = FakeSession(
+        {
+            ("GET", legacy_url): legacy_response(
+                legacy_series("Disney Gallery / Star Wars: The Mandalorian", "2JXj6pZBPAyE"),
+                legacy_movie("The Mandalorian", "movieSameName"),
+                legacy_series("The Mandalorian", "3jLIGMDYINqD"),
+            ),
+            ("GET", page): FakeResponse(url=f"https://www.disneyplus.com/en-au/browse/entity-{entity_id}"),
+        }
+    )
+
+    assert service_with(session, url)._resolve_title_url(url) == entity_id
+    assert session.calls[0][2]["headers"] == {"Authorization": "Bearer test-device"}
+    assert [call[1] for call in session.calls] == [legacy_url, page]
+
+
+def test_bare_movie_slug_takes_the_movie_family_id_and_skips_short_forms() -> None:
+    entity_id = "5f055dc5-cc07-43f2-839e-bf073b16a823"
+    url = "https://www.disneyplus.com/movies/soul"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/soul"): legacy_response(
+                legacy_series("Soul", "seriesSameName"),
+                legacy_movie("Soul", "shortSameName", "short-form"),
+                legacy_movie("Soul", "77zlWrb9vRYp"),
+            ),
+            ("GET", "https://www.disneyplus.com/movies/soul/77zlWrb9vRYp"): FakeResponse(
+                url=f"https://www.disneyplus.com/browse/entity-{entity_id}"
+            ),
+        }
+    )
+
+    assert service_with(session, url)._resolve_title_url(url) == entity_id
+
+
+def test_title_absent_from_legacy_search_falls_back_to_explore_exact_title() -> None:
+    entity_id = "cabb865a-8f10-4e11-8c35-d07d2aae6082"
+    url = "https://www.disneyplus.com/en-au/series/9-1-1-nashville"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/9%201%201%20nashville"): legacy_response(
+                legacy_series("Dance Moms", "HOXlKMzPShW7"),
+            ),
+            ("GET", EXPLORE_SEARCH_URL): search_response(
+                search_result("9-1-1", "e6d2f6f5-1111-4111-8111-111111111111"),
+                search_result("9-1-1: Lone Star", "1a5a4925-15ae-41f5-b4d5-c1318df30732"),
+                {"type": "promo"},
+                {"visuals": {"title": "9-1-1: Nashville"}, "actions": []},
+                search_result("9-1-1: Nashville", entity_id),
+            ),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"): movie_page(),
+            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/movie-avail"): (
+                player_experience("en")
+            ),
+        }
+    )
+    service = service_with(session, url)
+
+    service.get_titles()
+
+    assert service.title_id == entity_id
+    _, called_url, kwargs = session.calls[1]
+    assert called_url == EXPLORE_SEARCH_URL
+    assert kwargs["params"] == {"query": "9 1 1 nashville", "queryType": "ge"}
+    assert kwargs["headers"]["Authorization"] == "Bearer test-session"
+
+
+def test_bare_slug_matches_titles_with_punctuation_and_a_trailing_slash() -> None:
+    entity_id = "cabb865a-8f10-4e11-8c35-d07d2aae6082"
+    url = "https://www.disneyplus.com/series/Marvels-Agent-Carter/"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/Marvels%20Agent%20Carter"): legacy_response(),
+            ("GET", EXPLORE_SEARCH_URL): search_response(search_result("Marvel\u2019s Agent Carter", entity_id)),
+        }
+    )
+
+    assert service_with(session, url)._resolve_title_url(url) == entity_id
+
+
+def test_uppercase_scheme_url_is_still_resolved_before_the_page_request() -> None:
+    entity_id = "5f055dc5-cc07-43f2-839e-bf073b16a823"
+    url = "HTTPS://www.disneyplus.com/movies/soul/77zlWrb9vRYp"
+    session = FakeSession(
+        {
+            ("GET", url): FakeResponse(url=f"https://www.disneyplus.com/browse/entity-{entity_id}"),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"): movie_page(),
+            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/movie-avail"): (
+                player_experience("en")
+            ),
+        }
+    )
+    service = service_with(session, DSNP.parse_title(url))
+
+    service.get_titles()
+
+    assert service.title_id == entity_id
+
+
+@pytest.mark.parametrize(
+    "explore",
+    [
+        search_response(),
+        search_response(search_result("9-1-1", "e6d2f6f5-1111-4111-8111-111111111111")),
+        search_response(
+            search_result("9-1-1: Nashville", "cabb865a-8f10-4e11-8c35-d07d2aae6082"),
+            search_result("9-1-1 Nashville", "1a5a4925-15ae-41f5-b4d5-c1318df30732"),
+        ),
+        FakeResponse(status_code=400),
+    ],
+)
+def test_bare_slug_fails_closed_without_one_exact_explore_title(explore: FakeResponse) -> None:
+    url = "https://www.disneyplus.com/en-au/series/9-1-1-nashville"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/9%201%201%20nashville"): legacy_response(),
+            ("GET", EXPLORE_SEARCH_URL): explore,
+        }
+    )
+
+    with pytest.raises(ValueError, match="entity browse URL"):
+        service_with(session, url).get_titles()
+
+
+def test_ambiguous_legacy_titles_fail_closed_without_searching_explore() -> None:
+    url = "https://www.disneyplus.com/series/doctor-who"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/doctor%20who"): legacy_response(
+                legacy_series("Doctor Who", "firstEncodedId"),
+                legacy_series("Doctor Who", "otherEncodedId"),
+            ),
+        }
+    )
+
+    with pytest.raises(ValueError, match="entity browse URL"):
+        service_with(session, url).get_titles()
+    assert len(session.calls) == 1
+
+
+def test_slug_with_no_latin_letters_never_matches_an_untitled_or_foreign_result() -> None:
+    url = "https://www.disneyplus.com/ja-jp/series/\u9b3c\u6ec5"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/%E9%AC%BC%E6%BB%85"): legacy_response(
+                legacy_series("\u546a\u8853\u5efb\u6226", "otherEncodedId"),
+            ),
+            ("GET", EXPLORE_SEARCH_URL): search_response(
+                search_result("\u546a\u8853\u5efb\u6226", "e6d2f6f5-1111-4111-8111-111111111111"),
+                {"visuals": {}, "actions": [{"pageId": "entity-1a5a4925-15ae-41f5-b4d5-c1318df30732"}]},
+            ),
+        }
+    )
+
+    with pytest.raises(ValueError, match="entity browse URL"):
+        service_with(session, url).get_titles()
 
 
 def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
@@ -184,6 +504,7 @@ def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
     assert service._authorization == "Bearer profile-session"
+    assert service._device_authorization == "Bearer device-session"
     assert "Authorization" not in session.headers
     assert session.headers["x-bamsdk-client-id"] == "disney-web"
     assert [call[0:2] for call in session.calls] == [

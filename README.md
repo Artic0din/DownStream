@@ -18,7 +18,7 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Authorised complete S01E01 temp download verified (1080 best-available) |
 | `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview), [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py), and [UniDL ABC iview](https://github.com/chis47747/unidl/tree/main/src/unidl/services/abciview) | Show catalogues supported; authorised complete S01E01 temp download verified |
 | `BINGE` | Binge Australia | Fresh implementation against Unshackle 6 and the live provider protocol | Web-profile L3 licence fix merged in [#76](https://github.com/Artic0din/unshackle-services/pull/76); complete-download retest tracked in [#83](https://github.com/Artic0din/unshackle-services/issues/83); private session bootstrap tracked in [#41](https://github.com/Artic0din/unshackle-services/issues/41) |
-| `DSNP` | Disney+ | Fresh implementation against the current BAMSDK and Unshackle 6 contracts | Series slug URLs rejected before auth ([#81](https://github.com/Artic0din/unshackle-services/issues/81)); authenticated playback 401s tracked in [#42](https://github.com/Artic0din/unshackle-services/issues/42) |
+| `DSNP` | Disney+ | Fresh implementation against the current BAMSDK and Unshackle 6 contracts | Entity IDs, browse URLs, and series or movie page URLs accepted; live listing of Australia-only slugs tracked in [#81](https://github.com/Artic0din/unshackle-services/issues/81); authenticated playback 401s tracked in [#42](https://github.com/Artic0din/unshackle-services/issues/42) |
 | `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Authorised complete S01E01 temp download verified; the current AU account/title may still advertise no 1080p representation |
 | `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Authorised complete S01E01 temp download verified on the Widevine H.264 SDR web-player path |
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Show catalogues and full episode URLs supported |
@@ -78,8 +78,17 @@ HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the curr
 BINGE requires a private `services.BINGE.session_file` with mode `0600`.
 The supported bootstrap flow is tracked in [issue #41](https://github.com/Artic0din/unshackle-services/issues/41).
 
-DSNP accepts an entity ID or a browse/entity URL today.
-Series slug URLs such as `/series/<slug>` are tracked in [issue #81](https://github.com/Artic0din/unshackle-services/issues/81).
+DSNP accepts an entity ID, a browse/entity URL, or an HTTPS `disneyplus.com` page URL with an optional locale:
+
+- `/series/<slug>/<encoded ID>` and `/movies/<slug>/<encoded ID>` follow Disney's public redirect to the entity.
+- `/series/<slug>` and `/movies/<slug>` search for one exact title, then continue the same way.
+
+Bare slugs are not pages on the live site, so they rely on search:
+
+- The first search needs no sign-in and was verified live, but it reflects the US catalogue, so Australia-only titles such as `9-1-1: Nashville` are missing.
+- Those titles fall back to the signed-in catalogue search, which has only synthetic test coverage until sign-in works ([issue #42](https://github.com/Artic0din/unshackle-services/issues/42)).
+
+If a bare slug fails, use the title's `/browse/entity-<ID>` URL.
 
 NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
 

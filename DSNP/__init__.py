@@ -1,11 +1,11 @@
-"""Disney+ service for entity IDs and browse URLs."""
+"""Disney+ service for entity IDs, browse URLs, and series or movie page URLs."""
 
 from __future__ import annotations
 
 import re
 from http.cookiejar import CookieJar
 from typing import cast
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, quote, urlsplit
 
 import click
 from langcodes import Language
@@ -65,7 +65,8 @@ def require_int(value: object, label: str) -> int:
 class DSNP(Service):
     """Disney+ (https://www.disneyplus.com).
 
-    Accepts a Disney+ entity ID or browse URL. Authentication uses a saved
+    Accepts a Disney+ entity ID, browse URL, or series or movie page URL.
+    Authentication uses a saved
     account, an emailed code when Disney requires one, or Disney's browser-based
     device pairing. The web-player path supports HLS up to 720p with Widevine.
     """
@@ -75,6 +76,11 @@ class DSNP(Service):
     ID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     ID_RE = re.compile(ID_PATTERN, re.IGNORECASE)
     ENTITY_RE = re.compile(rf"entity-(?P<id>{ID_PATTERN})", re.IGNORECASE)
+    REDIRECT_RETRIES = 2
+    TITLE_PATH_RE = re.compile(
+        r"(?:/[a-z]{2}(?:-[a-z0-9]+)*)?/(?P<kind>series|movies)/(?P<slug>[^/]+)(?:/(?P<encoded_id>[^/]+))?/?",
+        re.IGNORECASE,
+    )
 
     REGISTER_DEVICE_QUERY = (
         "mutation registerDevice($input: RegisterDeviceInput!) { "
@@ -118,6 +124,7 @@ class DSNP(Service):
         self.title_id = self.parse_title(title)
         self._playback: dict[str, JsonObject] = {}
         self._authorization = ""
+        self._device_authorization = ""
         super().__init__(ctx)
 
     @classmethod
@@ -129,12 +136,18 @@ class DSNP(Service):
             return entity.group("id").lower()
 
         parsed = urlsplit(value)
+        if cls._is_disney_url(parsed):
+            entity = cls.ENTITY_RE.search(parsed.path)
+            if entity:
+                return entity.group("id").lower()
+            if cls.TITLE_PATH_RE.fullmatch(parsed.path):
+                return value
+        raise ValueError("Expected a Disney+ entity ID, browse URL, or series or movie page URL")
+
+    @staticmethod
+    def _is_disney_url(parsed: SplitResult) -> bool:
         hostname = (parsed.hostname or "").lower()
-        valid_host = hostname == "disneyplus.com" or hostname.endswith(".disneyplus.com")
-        entity = cls.ENTITY_RE.search(parsed.path)
-        if parsed.scheme != "https" or not valid_host or not entity:
-            raise ValueError("Expected a Disney+ entity ID or browse URL")
-        return entity.group("id").lower()
+        return parsed.scheme == "https" and (hostname == "disneyplus.com" or hostname.endswith(".disneyplus.com"))
 
     def authenticate(
         self,
@@ -151,6 +164,7 @@ class DSNP(Service):
             client_key,
         )
         self._set_bamsdk_headers(client_id)
+        self._device_authorization = f"Bearer {self._access_token(device)}"
 
         if credential:
             account, operation = self._credential_login(credential, self._access_token(device))
@@ -512,7 +526,112 @@ class DSNP(Service):
             return unlocked[0]
         raise EnvironmentError("Disney+ has no unlocked profile available")
 
+    def _resolve_title_url(self, url: str) -> str:
+        parsed = urlsplit(url)
+        path = self.TITLE_PATH_RE.fullmatch(parsed.path)
+        if path is None:
+            raise ValueError(f"Disney+ URL did not resolve to a title: {url}")
+        if path.group("encoded_id"):
+            return self._redirect_entity(url)
+
+        slug = path.group("slug")
+        encoded_ids = self._legacy_search(path.group("kind").lower(), slug)
+        if len(encoded_ids) == 1:
+            page = f"{parsed.path.rstrip('/')}/{encoded_ids.pop()}"
+            return self._redirect_entity(parsed._replace(path=page, query="", fragment="").geturl())
+        entity_ids = set() if encoded_ids else self._explore_search(slug)
+        # A near-match could download the wrong show, so anything but one exact title is an error.
+        if len(entity_ids) != 1:
+            raise ValueError(f"Disney+ search did not find one title for {slug!r}; use its entity browse URL")
+        return entity_ids.pop()
+
+    def _redirect_entity(self, url: str) -> str:
+        # Disney+ redirects /series/<slug>/<encoded ID> pages to the entity browse URL without signing in.
+        # It intermittently answers 404 for valid IDs, so retry before treating the ID as unknown.
+        response = self.session.get(url)
+        for _ in range(self.REDIRECT_RETRIES):
+            if response.status_code != 404:
+                break
+            response = self.session.get(url)
+        response.raise_for_status()
+        final = urlsplit(response.url)
+        entity = self.ENTITY_RE.search(final.path)
+        if not self._is_disney_url(final) or not entity:
+            raise ValueError(f"Disney+ URL did not resolve to a title: {url}")
+        return entity.group("id").lower()
+
+    def _legacy_search(self, kind: str, slug: str) -> set[str]:
+        # This index accepts the device token but reflects the US catalogue, so Australia-only titles are absent.
+        response = self.session.get(
+            self._endpoint("legacy_search", query=quote(slug.replace("-", " "), safe="")),
+            headers={"Authorization": self._device_authorization},
+        )
+        response.raise_for_status()
+        data = require_object(require_object(response.json(), "search response").get("data"), "search data")
+        search = require_object(data.get("search"), "search results")
+        wanted = self._title_slug(slug)
+        encoded_ids: set[str] = set()
+        for value in require_list(search.get("hits"), "search hits"):
+            hit = require_object(require_object(value, "search hit").get("hit"), "search hit")
+            if kind == "series" and hit.get("type") == "DmcSeries":
+                encoded_id, source = hit.get("encodedSeriesId"), "series"
+            elif kind == "movies" and hit.get("type") == "DmcVideo" and hit.get("programType") == "movie":
+                encoded_id, source = (
+                    require_object(hit.get("family"), "search hit family").get("encodedFamilyId"),
+                    "program",
+                )
+            else:
+                continue
+            title: JsonObject = hit
+            for key in ("text", "title", "full", source, "default"):
+                title = require_object(title.get(key), "search hit title")
+            if wanted and self._title_slug(require_string(title.get("content"), "search hit title")) == wanted:
+                encoded_ids.add(require_string(encoded_id, "search hit ID"))
+        return encoded_ids
+
+    def _explore_search(self, slug: str) -> set[str]:
+        # shortcut: request and response shape are unconfirmed because Explore refuses device tokens;
+        # capture one signed-in response once #42 is fixed, and treat a refusal as no match until then.
+        response = self.session.get(
+            self._endpoint("search"),
+            params={"query": slug.replace("-", " "), "queryType": "ge"},
+            headers=self._auth_headers(),
+        )
+        if not response.ok:
+            return set()
+        data = require_object(require_object(response.json(), "search response").get("data"), "search data")
+        page = require_object(data.get("page"), "search page")
+        wanted = self._title_slug(slug)
+        entity_ids: set[str] = set()
+        for value in require_list(page.get("containers"), "search containers"):
+            container = require_object(value, "search container")
+            for item in require_list(container.get("items", []), "search results"):
+                result = require_object(item, "search result")
+                visuals = result.get("visuals")
+                title = optional_string(visuals.get("title")) if isinstance(visuals, dict) else None
+                if wanted and title and self._title_slug(title) == wanted:
+                    entity_ids.update(self._result_entity_ids(result))
+        return entity_ids
+
+    @classmethod
+    def _result_entity_ids(cls, result: JsonObject) -> set[str]:
+        entity_ids: set[str] = set()
+        for value in require_list(result.get("actions", []), "search result actions"):
+            action = require_object(value, "search result action")
+            for key in ("pageId", "deeplinkId"):
+                entity = cls.ENTITY_RE.fullmatch(optional_string(action.get(key)) or "")
+                if entity:
+                    entity_ids.add(entity.group("id").lower())
+        return entity_ids
+
+    @staticmethod
+    def _title_slug(value: str) -> str:
+        # shortcut: non-ASCII letters do not match and fail with a clear error; transliterate if a real title needs it
+        return re.sub(r"[^a-z0-9]+", "-", re.sub(r"['\u2019]", "", value.lower())).strip("-")
+
     def get_titles(self) -> Titles_T:
+        if not self.ID_RE.fullmatch(self.title_id):
+            self.title_id = self._resolve_title_url(self.title_id)
         response = self.session.get(
             self._endpoint("page", id=self.title_id),
             params={"disableSmartFocus": "true", "limit": 999, "limitEnhanced": 0},
