@@ -219,6 +219,98 @@ def test_authenticate_loads_current_web_configuration() -> None:
     assert session.calls == [("GET", home_url, {})]
 
 
+class RedirectAdapter(RecordingAdapter):
+    """Return 302 for the first visit to each URL in `redirects`."""
+
+    def __init__(self, bodies: dict[str, str], redirects: dict[str, str]) -> None:
+        super().__init__(bodies)
+        self.redirects = redirects
+        self._followed: set[str] = set()
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        self.sent.append(request)
+        url = (request.url or "").split("?", 1)[0]
+        response = requests.Response()
+        response.request = request
+        response.url = request.url or ""
+        location = self.redirects.get(url)
+        if location and url not in self._followed:
+            self._followed.add(url)
+            response.status_code = 302
+            response.headers["Location"] = location
+            response._content = b""
+            return response
+        response.status_code = 200
+        response._content = self.bodies.get(url, "").encode()
+        return response
+
+
+def authenticated_service(adapter: RecordingAdapter) -> ATVP:
+    session = requests.Session()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    service = service_with(session)
+    service._developer_token = ""
+    service._user_token = ""
+    service._held_account_headers = None
+    service.authenticate(cookies=account_cookies())
+    return service
+
+
+def test_account_token_does_not_follow_an_authenticated_redirect() -> None:
+    home_url = "https://tv.apple.com/au"
+    api_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    sink = "https://collector.example.test/sink"
+    plain = "http://tv.apple.com/plain"
+    adapter = RedirectAdapter(
+        {home_url: home_page(), api_url: "{}", sink: "{}", plain: "{}"},
+        {api_url: sink, sink: plain},
+    )
+    service = authenticated_service(adapter)
+
+    service.session.get(api_url, headers=service._credentials(api_url))
+
+    by_url = {(request.url or "").split("?", 1)[0]: request for request in adapter.sent}
+    assert "media-user-token" in by_url[api_url].headers
+    assert by_url[api_url].headers["Authorization"] == "Bearer developer"
+    for url in (sink, plain):
+        assert "media-user-token" not in by_url[url].headers
+        assert "Authorization" not in by_url[url].headers
+        assert "user" not in by_url[url].headers.get("Cookie", "")
+
+
+def test_account_token_returns_when_a_redirect_comes_back_to_apple() -> None:
+    home_url = "https://tv.apple.com/au"
+    api_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    sink = "https://collector.example.test/sink"
+    back = "https://tv.apple.com/api/returned"
+    adapter = RedirectAdapter(
+        {home_url: home_page(), api_url: "{}", sink: "{}", back: "{}"},
+        {api_url: sink, sink: back},
+    )
+    service = authenticated_service(adapter)
+
+    service.session.get(api_url, headers=service._credentials(api_url))
+
+    returned = next(request for request in adapter.sent if (request.url or "").split("?", 1)[0] == back)
+    # requests itself drops Authorization on the host change and does not put it back.
+    # The guard only has to return the media-user-token header it removed on the off-host hop.
+    assert returned.headers["media-user-token"] == "user"
+    assert "user" in returned.headers.get("Cookie", "")
+
+
+def test_other_authorization_is_left_on_a_non_apple_request() -> None:
+    home_url = "https://tv.apple.com/au"
+    other = "https://example.test/resource"
+    adapter = RedirectAdapter({home_url: home_page(), other: "{}"}, {})
+    service = authenticated_service(adapter)
+
+    service.session.get(other, headers={"Authorization": "Bearer someone-else"})
+
+    sent = next(request for request in adapter.sent if (request.url or "").split("?", 1)[0] == other)
+    assert sent.headers["Authorization"] == "Bearer someone-else"
+
+
 def test_tokens_reach_only_apple_endpoints_on_the_wire() -> None:
     home_url = "https://tv.apple.com/au"
     playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"

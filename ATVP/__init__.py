@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections.abc import Callable
 from datetime import datetime
 from http.cookiejar import CookieJar
 from typing import TypedDict, cast
@@ -80,6 +81,7 @@ class ATVP(Service):
         self.api_params: dict[str, str] = {}
         self._developer_token = ""
         self._user_token = ""
+        self._held_account_headers: dict[str, str] | None = None
         self._playback: dict[str, PlaybackData] = {}
         super().__init__(ctx)
 
@@ -129,10 +131,85 @@ class ATVP(Service):
             raise ValueError(f"Apple TV+ cookies must include {name}")
         return values[0]
 
+    def _apple_https(self, url: str) -> bool:
+        parsed = urlsplit(url)
+        return parsed.scheme == "https" and bool(self.APPLE_HOST_RE.fullmatch(parsed.hostname or ""))
+
+    def _hold_account_header(self, headers: object, name: str, expected: str) -> str | None:
+        """Remove one ATVP credential from a request that is not HTTPS to apple.com."""
+        if not expected:
+            return None
+        value = headers.get(name) if hasattr(headers, "get") else None
+        if value != expected:
+            return None
+        del headers[name]
+        return value
+
+    def _apply_account_token(self, request: object, *, redirect_hop: bool) -> None:
+        """Keep ATVP credentials on HTTPS apple.com requests, including a redirect that returns there.
+
+        `requests` drops `Authorization` when the host changes and leaves `media-user-token`.
+        It also sends that header, and the account cookie, to an `http://` URL on an Apple
+        host. Credentials that are not this account's are left alone. A redirect back to
+        HTTPS apple.com gets the held values again; `requests` rebuilds the cookie itself.
+        """
+        headers = getattr(request, "headers", None)
+        url = getattr(request, "url", "") or ""
+        if headers is None:
+            return
+        if self._apple_https(url):
+            held = self._held_account_headers if redirect_hop else None
+            if held:
+                for name, value in held.items():
+                    if name not in headers:
+                        headers[name] = value
+                self._held_account_headers = None
+            return
+
+        held_now: dict[str, str] = {}
+        authorization = self._hold_account_header(headers, "Authorization", f"Bearer {self._developer_token}")
+        token = self._hold_account_header(headers, "media-user-token", self._user_token)
+        if authorization is not None:
+            held_now["Authorization"] = authorization
+        if token is not None:
+            held_now["media-user-token"] = token
+        cookie = headers.get("Cookie") if hasattr(headers, "get") else None
+        if isinstance(cookie, str) and "media-user-token=" in cookie:
+            kept = [
+                part.strip()
+                for part in cookie.split(";")
+                if part.strip() and not part.strip().startswith("media-user-token=")
+            ]
+            if kept:
+                headers["Cookie"] = "; ".join(kept)
+            else:
+                del headers["Cookie"]
+        if held_now:
+            self._held_account_headers = held_now
+
+    def _guard_account_token(self) -> None:
+        send = getattr(self.session, "send", None)
+        if not callable(send) or getattr(self.session, "_atvp_token_guard", False):
+            return
+        guarded_send: Callable[..., object] = send
+
+        def guarded(request: object, **kwargs: object) -> object:
+            # A redirect follow-up is the only send() with allow_redirects left false.
+            redirect_hop = kwargs.get("allow_redirects", True) is False
+            if not redirect_hop:
+                self._held_account_headers = None
+            self._apply_account_token(request, redirect_hop=redirect_hop)
+            return guarded_send(request, **kwargs)
+
+        self._held_account_headers = None
+        self.session.send = guarded  # type: ignore[method-assign]
+        self.session._atvp_token_guard = True  # type: ignore[attr-defined]
+
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
         country = self._cookie("itua").lower()
         self._user_token = self._cookie("media-user-token")
+        self._guard_account_token()
         home_url = self._endpoint("home", country=country)
         response = self.session.get(home_url)
         response.raise_for_status()

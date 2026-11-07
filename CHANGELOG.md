@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- 9Now numbered seasons are named `SxxExx`. The air date is passed through only for a year-numbered daily season, which is the case Unshackle names by date.
+- Apple TV+ account tokens no longer follow a redirect off HTTPS `apple.com`, including an `http://` URL on an Apple host. Only this account's own `Authorization` and `media-user-token` are removed, and a redirect that returns to HTTPS `apple.com` gets them back. The cookie still stays in the jar for `*.apple.com`, because the home page, API, and licence calls have not been shown to work without it.
 - Amazon Widevine/PlayReady licence posts now send the web `sessionHandoff` field Amazon expects (instead of `sessionHandoffToken`), and HTTP rejections surface the provider message instead of a bare 403.
 - Stopped adding Apple TV+ provider tokens as default headers on every request, including manifest and media requests; they are now sent as headers only on HTTPS API and licence requests to apple.com.
 - Fixed Paramount+ Australia downloads stopping at track selection when the language setting is left at its `orig` default.

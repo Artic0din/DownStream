@@ -139,7 +139,11 @@ def test_get_titles_maps_the_current_season() -> None:
     assert titles[0].title == "Chances"
     assert titles[0].season == 1
     assert titles[0].number == 1
-    assert titles[0].air_date.isoformat() == "2026-10-31"
+    # Season 1 is numbered, so the air date must not replace SxxExx in the file name.
+    assert titles[0].air_date is None
+    assert titles[0].year == 2026
+    assert titles[0].folder_season() == "S01"
+    assert "S01E01" in str(titles[0])
     assert titles[0].data == {"brightcove_id": "6405468467112"}
     assert titles[1].name == "A New Start"
     assert titles[1].year is None
@@ -221,9 +225,31 @@ def test_show_url_builds_a_catalogue_across_seasons(show_url: str) -> None:
         ("Travel Guides", 2, 1),
     ]
     assert titles[0].id == "0101"
+    assert titles[0].air_date is None
+    assert titles[0].folder_season() == "S01"
+    assert "S01E01" in str(titles[0])
     assert titles[0].data == {"brightcove_id": "bc-1-1"}
     # A season the API reports as empty is never requested.
     assert [call[1] for call in session.calls] == [SHOW_API, season_api("season-2"), season_api("season-1")]
+
+
+def test_year_numbered_season_keeps_the_air_date() -> None:
+    show = {"seasons": [{"slug": "2017", "seasonNumber": 2017, "episodeCount": 1}]}
+    session = FakeSession(
+        {
+            SHOW_API: FakeResponse(payload=show),
+            season_api("2017"): FakeResponse(payload=season_payload(2017, 1)),
+        }
+    )
+
+    titles = service_with("https://www.9now.com.au/travel-guides", session).get_titles()
+
+    assert titles[0].season == 2017
+    assert titles[0].air_date is not None
+    assert titles[0].air_date.isoformat() == "2017-02-14"
+    assert titles[0].folder_season() == "2017"
+    assert "2017" in str(titles[0])
+    assert "S2017E01" not in str(titles[0])
 
 
 def test_wanted_selects_one_episode_from_a_show_catalogue() -> None:
