@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from collections import deque
 from pathlib import Path
@@ -29,8 +30,9 @@ CONCURRENCY_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/loc
 
 CONFIG: dict[str, object] = {
     "client": {
-        "app_version": "0.149.13",
-        "player_id": "@dazn/peng-html5-core/web/web-rxplayer",
+        "app_version": "0.150.3",
+        "player_id": "@dazn/peng-html5-core/web/web",
+        "user_agent": "Dalvik/2.1.0 (Linux; U; Android 12; SHIELD Android TV Build/SR1A.211012.001)",
     },
     "endpoints": {
         "rail": RAIL_URL,
@@ -62,6 +64,7 @@ class FakeSession:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, object]]] = []
         self.responses: dict[tuple[str, str], deque[FakeResponse]] = {}
+        self.headers: dict[str, str] = {}
         self.closed = False
 
     def add(self, method: str, url: str, *responses: FakeResponse) -> None:
@@ -91,10 +94,16 @@ def make_service(title: str, session: FakeSession) -> BINGE:
     service.config = CONFIG
     service.session = session
     service.access_token = "session-token"
+    service.dazn_id = "user-id"
     service.device_id = "device-id"
     service._playback_lease = None
     service._playback_finalizer = None
     return service
+
+
+def fake_jwt(**claims: object) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+    return f"header.{payload}.signature"
 
 
 def episode(asset_id: str, number: int) -> dict[str, object]:
@@ -123,12 +132,13 @@ def test_binge_uses_core_tls_fingerprinted_session() -> None:
     transport = BINGE.get_session()
 
     assert isinstance(transport, RnetSession)
-    assert transport.impersonate_name == "Chrome131"
+    assert transport.impersonate_name == "OkHttp4_12"
 
 
 def test_public_config_contains_no_private_session_material() -> None:
     public_config = (REPOSITORY_ROOT / "BINGE/config.yaml").read_text()
 
+    assert 'app_version: "0.150.3"' in public_config
     assert "session_file" not in public_config
     assert "device_id" not in public_config
     assert "token" not in public_config
@@ -138,6 +148,7 @@ def test_authenticate_refreshes_the_private_session_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    refreshed_token = fake_jwt(user="user-id")
     session_file = tmp_path / "session.json"
     session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
     session_file.chmod(0o600)
@@ -145,17 +156,19 @@ def test_authenticate_refreshes_the_private_session_file(
     session.add(
         "POST",
         REFRESH_URL,
-        FakeResponse({"AuthToken": {"Token": "new-token"}}),
+        FakeResponse({"AuthToken": {"Token": refreshed_token}}),
     )
     service = make_service("show-id", session)
+    service.dazn_id = ""
     service.config = {**CONFIG, "session_file": str(session_file)}
     monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
 
     service.authenticate()
 
-    assert service.access_token == "new-token"
+    assert service.access_token == refreshed_token
+    assert service.dazn_id == "user-id"
     assert json.loads(session_file.read_text()) == {
-        "token": "new-token",
+        "token": refreshed_token,
         "device_id": "device-id",
         "profile": "adult",
     }
@@ -246,22 +259,20 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session = FakeSession()
-    session.add(
-        "GET",
-        PLAYBACK_URL,
-        FakeResponse(
-            {
-                "PlaybackDetails": [
-                    {
-                        "ManifestUrl": "https://media.example.test/manifest.mpd?aws.manifestfilter=video_height:1-2&existing=yes",
-                        "CdnToken": {"Name": "cdn-token", "Value": "signed-value"},
-                        "LaUrl": "https://license.drm.indazn.com/widevine",
-                    }
-                ],
-                "PlaybackLock": {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
-            }
-        ),
+    playback_response = FakeResponse(
+        {
+            "PlaybackDetails": [
+                {
+                    "ManifestUrl": "https://media.example.test/manifest.mpd?aws.manifestfilter=video_height:1-2&existing=yes",
+                    "CdnToken": {"Name": "cdn-token", "Value": "signed-value"},
+                    "LaUrl": "https://license.drm.indazn.com/widevine",
+                }
+            ],
+            "PlaybackLock": {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
+        }
     )
+    session.add("GET", PLAYBACK_URL, playback_response)
+    session.add("POST", PLAYBACK_URL, playback_response)
     service = make_service("movie-id", session)
     title = Movie("movie-id", BINGE, "Example", language=None, data={})
     parsed_track = SimpleNamespace(is_original_lang=True)
@@ -294,6 +305,15 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     returned = service.get_tracks(title)
 
     assert returned is tracks
+    method, url, request = session.calls[0]
+    assert method == "POST"
+    assert url == PLAYBACK_URL
+    assert request["json"] == {}
+    assert request["params"]["PlayerId"] == "@dazn/peng-html5-core/web/web"
+    assert request["params"]["Platform"] == "web"
+    assert request["headers"]["X-DAZNID"] == "user-id"
+    assert session.headers["User-Agent"] == CONFIG["client"]["user_agent"]
+    assert "X-DAZNID" not in session.headers
     assert manifest_urls == [
         "https://media.example.test/manifest.mpd?aws.manifestfilter=video_height%3A1-2&existing=yes&cdn-token=signed-value"
     ]
@@ -327,9 +347,8 @@ def test_widevine_license_is_limited_to_indazn_https() -> None:
             {
                 "data": b"challenge",
                 "headers": {
-                    "Authorization": "Bearer session-token",
                     "X-BRAND": "binge",
-                    "x-dazn-device": "device-id",
+                    "X-DAZNID": "user-id",
                 },
                 "timeout": 30,
             },

@@ -1,6 +1,7 @@
 client:
-  app_version: "0.149.13"
-  player_id: "@dazn/peng-html5-core/web/web-rxplayer"
+  app_version: "0.150.3"
+  player_id: "@dazn/peng-html5-core/web/web"
+  user_agent: "Dalvik/2.1.0 (Linux; U; Android 12; SHIELD Android TV Build/SR1A.211012.001)"
 
 endpoints:
   rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"

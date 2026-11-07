@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -67,11 +68,12 @@ class BINGE(Service):
 
     @staticmethod
     def get_session() -> RnetSession:
-        return session("Chrome131")
+        return session("OkHttp4_12")
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
         self.access_token = ""
+        self.dazn_id = ""
         self.device_id = ""
         self._playback_lease: PlaybackLease | None = None
         self._playback_finalizer: weakref.finalize | None = None
@@ -86,7 +88,13 @@ class BINGE(Service):
         return endpoint
 
     @staticmethod
-    def _authorized_headers(access_token: str, device_id: str, *, include_device: bool = True) -> dict[str, str]:
+    def _authorized_headers(
+        access_token: str,
+        device_id: str,
+        dazn_id: str = "",
+        *,
+        include_device: bool = True,
+    ) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {access_token}",
             "X-BRAND": "binge",
@@ -94,6 +102,8 @@ class BINGE(Service):
         }
         if include_device:
             headers["x-dazn-device"] = device_id
+        if dazn_id:
+            headers["X-DAZNID"] = dazn_id
         return headers
 
     def _request_json(
@@ -106,7 +116,7 @@ class BINGE(Service):
         authorized: bool = False,
     ) -> JsonObject:
         headers = (
-            self._authorized_headers(self.access_token, self.device_id)
+            self._authorized_headers(self.access_token, self.device_id, self.dazn_id)
             if authorized
             else {"X-BRAND": "binge"}
         )
@@ -153,6 +163,15 @@ class BINGE(Service):
         )
         auth = require_object(refreshed.get("AuthToken"), "renewed session")
         self.access_token = require_string(auth.get("Token"), "renewed session token")
+        try:
+            payload = self.access_token.split(".")[1]
+            claims = require_object(
+                json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))),
+                "renewed session token",
+            )
+            self.dazn_id = require_string(claims.get("user"), "renewed session user")
+        except (IndexError, UnicodeError, ValueError):
+            raise ValueError("Binge returned an invalid renewed session token") from None
         state["token"] = self.access_token
 
         file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
@@ -278,8 +297,9 @@ class BINGE(Service):
     def get_tracks(self, title: Title_T) -> Tracks:
         self.close()
         client = require_object(self.config.get("client"), "client configuration")
+        self.session.headers["User-Agent"] = require_string(client.get("user_agent"), "user agent")
         response = self._request_json(
-            "GET",
+            "POST",
             self._endpoint("playback"),
             params={
                 "AppVersion": require_string(client.get("app_version"), "app version"),
@@ -297,6 +317,7 @@ class BINGE(Service):
                 "LanguageCode": "en",
                 "SessionId": str(uuid.uuid4()),
             },
+            payload={},
             authorized=True,
         )
         details = require_list(response.get("PlaybackDetails"), "playback details")
@@ -357,9 +378,8 @@ class BINGE(Service):
                 licence_url,
                 data=challenge,
                 headers={
-                    "Authorization": f"Bearer {self.access_token}",
                     "X-BRAND": "binge",
-                    "x-dazn-device": self.device_id,
+                    "X-DAZNID": require_string(self.dazn_id, "session user"),
                 },
                 timeout=30,
             )
