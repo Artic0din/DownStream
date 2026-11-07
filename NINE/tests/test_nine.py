@@ -141,9 +141,10 @@ def test_get_titles_maps_the_current_season() -> None:
     assert titles[0].number == 1
     # Season 1 is numbered, so the air date must not replace SxxExx in the file name.
     assert titles[0].air_date is None
-    assert titles[0].year == 2026
+    assert titles[0].year is None
     assert titles[0].folder_season() == "S01"
     assert "S01E01" in str(titles[0])
+    assert "2026" not in str(titles[0])
     assert titles[0].data == {"brightcove_id": "6405468467112"}
     assert titles[1].name == "A New Start"
     assert titles[1].year is None

@@ -188,7 +188,8 @@ class NINE(Service):
             year = int(air_date[:4]) if air_date and re.match(r"^\d{4}", air_date) else None
             # Unshackle names by air date whenever air_date is set. That is right for a
             # year-numbered daily season (2017) and wrong for a numbered season (S01),
-            # which Sonarr expects as SxxExx. The year still rides on `year`.
+            # which Sonarr expects as SxxExx. Leave year unset there too: it is the
+            # episode's air year, so one show would otherwise be "2026 S09" and "2025 S08".
             dated_season = season_number >= 1900
             name = episode.get("displayName") or episode.get("name")
             if name is not None and not isinstance(name, str):
@@ -206,7 +207,7 @@ class NINE(Service):
                     season=season_number,
                     number=episode_number,
                     name=name,
-                    year=year,
+                    year=year if dated_season else None,
                     language=Language.get("en-AU"),
                     data={"brightcove_id": brightcove_id},
                     description=description,
