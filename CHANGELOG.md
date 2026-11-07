@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stopped adding Apple TV+ provider tokens as default headers on every request, including manifest and media requests; they are now sent as headers only on HTTPS API and licence requests to apple.com.
 - Fixed Paramount+ Australia downloads stopping at track selection when the language setting is left at its `orig` default.
 - Scoped the SBS On Demand account credential to the SBS playback API, so it no longer travels with manifest and segment requests.
+- Fixed Amazon Prime Video downloads stopping at track selection when the language setting is left at its `orig` default; `orig` now follows Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 
 ### Changed
 

@@ -132,6 +132,18 @@ class AMZN(Service):
 
         return next(iter(languages.values())) if len(languages) == 1 else None
 
+    @staticmethod
+    def _manifest_audio_language(dash: DASH) -> Language | None:
+        # None unless every audio stream states the same language; an unlabelled stream must not inherit a guess.
+        languages = {
+            DASH.get_language(adaptation_set, representation)
+            for adaptation_set in dash.manifest.iterfind("Period/AdaptationSet")
+            for representation in adaptation_set.findall("Representation")
+            if DASH.get_attr("contentType", adaptation_set, representation) == "audio"
+            or str(DASH.get_attr("mimeType", adaptation_set, representation) or "").startswith("audio/")
+        }
+        return languages.pop() if len(languages) == 1 else None
+
     def authenticate(
         self,
         cookies: CookieJar | None = None,
@@ -477,11 +489,11 @@ class AMZN(Service):
         if manifest is None:
             raise ValueError("Amazon returned no DASH manifest")
         manifest_url = self._https_url(manifest.get("url"), "manifest")
-        fallback_language = title.language or self._default_audio_language(playback_urls)
-        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=fallback_language)
-        if title.language is None:
-            for track in tracks:
-                track.is_original_lang = False
+        dash = DASH.from_url(url=manifest_url, session=self.session)
+        title.language = (
+            title.language or self._default_audio_language(playback_urls) or self._manifest_audio_language(dash)
+        )
+        tracks = dash.to_tracks(language=title.language)
         for track in tracks:
             track_data = require_object(track.data, "track data")
             amzn_data = require_object(track_data.setdefault("amzn", {}), "Amazon track data")

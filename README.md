@@ -14,7 +14,7 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | Tag | Provider | Preferred starting point | Status |
 | --- | --- | --- | --- |
 | `AMZM` | Amazon Movies | [`n0stal6ic/AMZM`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZM) | Implementation review required |
-| `AMZN` | Amazon Prime Video | Fresh implementation against Unshackle 6 and the provider protocol | Entitled title reaches tracks; Widevine licence HTTP 403 tracked in [#80](https://github.com/Artic0din/unshackle-services/issues/80); related language-selection work in [#77](https://github.com/Artic0din/unshackle-services/issues/77)–[#79](https://github.com/Artic0din/unshackle-services/issues/79) |
+| `AMZN` | Amazon Prime Video | Fresh implementation against Unshackle 6 and the provider protocol | Entitled title reaches tracks; Widevine licence HTTP 403 tracked in [#80](https://github.com/Artic0din/unshackle-services/issues/80) |
 | `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Authorised complete S01E01 temp download verified (1080 best-available) |
 | `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview), [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py), and [UniDL ABC iview](https://github.com/chis47747/unidl/tree/main/src/unidl/services/abciview) | Show catalogues supported; authorised complete S01E01 temp download verified |
 | `BINGE` | Binge Australia | Fresh implementation against Unshackle 6 and the live provider protocol | Web-profile L3 licence fix merged in [#76](https://github.com/Artic0din/unshackle-services/pull/76); complete-download retest tracked in [#83](https://github.com/Artic0din/unshackle-services/issues/83); private session bootstrap tracked in [#41](https://github.com/Artic0din/unshackle-services/issues/41) |
@@ -68,6 +68,8 @@ Each provider lives in a folder matching its service class and tag, such as `NIN
 The first configured source defining a tag wins.
 
 AMZN uses browser cookies and the web-player DASH SDR path.
+With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
+A title with several audio languages and no usable default needs an explicit language.
 Registered-device UHD and HDR flows are outside the current implementation.
 
 NF uses browser cookies and the Widevine H.264 SDR web-player path.

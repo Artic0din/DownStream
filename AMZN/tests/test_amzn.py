@@ -16,6 +16,7 @@ from unshackle.core.manifests import DASH
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.utilities import resolve_sort_langs
 
 
 class FakeResponse:
@@ -301,8 +302,7 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
 
     from_url.assert_called_once_with(url="https://media.example.test/manifest.mpd", session=service.session)
     assert manifest_languages == [Language.get("ja-JP")]
-    assert title.language is None
-    assert all(track.is_original_lang is False for track in tracks)
+    assert title.language == Language.get("ja-JP")
     assert len(tracks.subtitles) == 2
     assert tracks.subtitles[1].sdh is True
     assert tracks.subtitles[1].codec == Subtitle.Codec.TimedTextMarkupLang
@@ -329,7 +329,9 @@ def _mpd(audio_lang_attr: str) -> str:
     )
 
 
-def _tracks_with_manifest(mpd: str) -> Tracks:
+def _title_and_tracks_with_manifest(
+    mpd: str, *, language: Language | None = None, playback_urls: dict[str, object] | None = None
+) -> tuple[SimpleNamespace, Tracks]:
     metadata = {
         "enrichments": {
             "amzn1.dv.gti.movie-1234": {
@@ -344,15 +346,20 @@ def _tracks_with_manifest(mpd: str) -> Tracks:
                 "playbackUrls": {
                     "urlSets": [{"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"}],
                     "urlMetadata": {"streamingProtocol": "DASH"},
+                    **(playback_urls or {}),
                 }
             }
         },
     }
     service = make_service(FakeResponse(metadata), FakeResponse(playback))
-    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=language, data={})
     manifest = DASH.from_text(mpd, "https://media.example.test/manifest.mpd")
     with patch("AMZN.DASH.from_url", return_value=manifest):
-        return service.get_tracks(title)
+        return title, service.get_tracks(title)
+
+
+def _tracks_with_manifest(mpd: str) -> Tracks:
+    return _title_and_tracks_with_manifest(mpd)[1]
 
 
 def test_get_tracks_uses_stream_language_when_playback_has_no_default_audio() -> None:
@@ -364,6 +371,116 @@ def test_get_tracks_uses_stream_language_when_playback_has_no_default_audio() ->
 def test_get_tracks_reports_parser_error_when_stream_needs_missing_fallback() -> None:
     with pytest.raises(ValueError, match="No fallback language was provided"):
         _tracks_with_manifest(_mpd(""))
+
+
+def language_attr(language: str) -> str:
+    return f' lang="{language}"' if language else ""
+
+
+def _av_mpd(*audio_languages: str, video_lang_attr: str = "") -> str:
+    audio_sets = "".join(
+        f'<AdaptationSet contentType="audio" mimeType="audio/mp4"{language_attr(language)}>'
+        f'<Representation id="audio-{language}" codecs="mp4a.40.2" bandwidth="128000">'
+        "<BaseURL>audio.mp4</BaseURL>"
+        '<SegmentBase indexRange="0-100"><Initialization range="0-50"/></SegmentBase>'
+        "</Representation></AdaptationSet>"
+        for language in audio_languages
+    )
+    return (
+        '<?xml version="1.0"?>'
+        '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">'
+        f'<Period><AdaptationSet contentType="video" mimeType="video/mp4"{video_lang_attr}>'
+        '<Representation id="video" codecs="avc1.64001f" bandwidth="1000000" width="1280" height="720">'
+        "<BaseURL>video.mp4</BaseURL>"
+        '<SegmentBase indexRange="0-100"><Initialization range="0-50"/></SegmentBase>'
+        f"</Representation></AdaptationSet>{audio_sets}</Period></MPD>"
+    )
+
+
+def _default_audio(language_code: str = "ja_JP") -> dict[str, object]:
+    return {
+        "audioTracks": [
+            {"audioTrackId": "en-us_dialog_0", "languageCode": "en_US"},
+            {"audioTrackId": "default_dialog_0", "languageCode": language_code},
+        ],
+        "defaultAudioTrackId": "default_dialog_0",
+    }
+
+
+def _assert_orig_selects(title: SimpleNamespace, tracks: Tracks, expected_audio: Language) -> None:
+    resolved = resolve_sort_langs(["orig"], title.language)
+    assert Tracks.by_language(tracks.videos, resolved)
+    assert [track.language for track in Tracks.by_language(tracks.audio, resolved)] == [expected_audio]
+    assert all(track.is_original_lang is True for track in tracks.videos)
+    assert {str(track.language): track.is_original_lang for track in tracks.audio}[str(expected_audio)] is True
+
+
+def test_orig_selection_follows_the_playback_default_audio() -> None:
+    title, tracks = _title_and_tracks_with_manifest(_av_mpd("en-US", "ja-JP"), playback_urls=_default_audio())
+
+    assert title.language == Language.get("ja-JP")
+    _assert_orig_selects(title, tracks, Language.get("ja-JP"))
+    assert {str(track.language): track.is_original_lang for track in tracks.audio}["en-US"] is False
+
+
+def test_orig_selection_follows_a_single_manifest_audio_language_without_playback_default() -> None:
+    title, tracks = _title_and_tracks_with_manifest(_av_mpd("ja-JP"))
+
+    assert title.language == Language.get("ja-JP")
+    _assert_orig_selects(title, tracks, Language.get("ja-JP"))
+
+
+def test_existing_title_language_beats_the_playback_default_audio() -> None:
+    title, tracks = _title_and_tracks_with_manifest(
+        _av_mpd("en-US", "ja-JP"), language=Language.get("en-US"), playback_urls=_default_audio()
+    )
+
+    assert title.language == Language.get("en-US")
+    _assert_orig_selects(title, tracks, Language.get("en-US"))
+    assert {str(track.language): track.is_original_lang for track in tracks.audio}["ja-JP"] is False
+
+
+def test_ambiguous_audio_keeps_tracks_without_claiming_an_original_language() -> None:
+    title, tracks = _title_and_tracks_with_manifest(_av_mpd("en-US", "ja-JP", video_lang_attr=' lang="en-US"'))
+
+    assert title.language is None
+    assert len(tracks.videos) == 1
+    assert len(tracks.audio) == 2
+    assert not any(track.is_original_lang for track in tracks)
+
+
+def test_partly_labelled_audio_still_needs_a_fallback_language() -> None:
+    with pytest.raises(ValueError, match="No fallback language was provided"):
+        _title_and_tracks_with_manifest(_av_mpd("ja-JP", "", video_lang_attr=' lang="ja-JP"'))
+
+
+@pytest.mark.parametrize(
+    "playback_urls",
+    (
+        pytest.param({"defaultAudioTrackId": "missing", "audioTracks": _default_audio()["audioTracks"]}, id="no-match"),
+        pytest.param(
+            {
+                "defaultAudioTrackId": "default_dialog_0",
+                "audioTracks": [
+                    {"audioTrackId": "default_dialog_0", "languageCode": "en_US"},
+                    {"audioTrackId": "default_dialog_0", "languageCode": "ja_JP"},
+                ],
+            },
+            id="disagreeing-matches",
+        ),
+        pytest.param(_default_audio("und"), id="und"),
+        pytest.param(_default_audio("mul"), id="mul"),
+        pytest.param(_default_audio("zxx"), id="zxx"),
+        pytest.param(_default_audio("not a tag"), id="invalid-tag"),
+    ),
+)
+def test_unusable_playback_default_audio_sets_no_title_language(playback_urls: dict[str, object]) -> None:
+    title, tracks = _title_and_tracks_with_manifest(
+        _av_mpd("en-US", "ja-JP", video_lang_attr=' lang="en-US"'), playback_urls=playback_urls
+    )
+
+    assert title.language is None
+    assert len(tracks.audio) == 2
 
 
 @pytest.mark.parametrize(
