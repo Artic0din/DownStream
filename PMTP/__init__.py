@@ -373,7 +373,8 @@ class PMTP(Service):
         if response.status_code != 200:
             raise ValueError(f"Paramount+ manifest request failed (HTTP {response.status_code})")
         manifest = DASH.from_text(response.text, manifest_url)
-        tracks = manifest.to_tracks(language=self._manifest_language(manifest, title))
+        title.language = self._manifest_language(manifest, title)
+        tracks = manifest.to_tracks(language=title.language)
         if not tracks.videos or not tracks.audio:
             raise ValueError("Paramount+ returned no complete video and audio tracks")
         title.data["playback_events"] = self._chapter_metadata(metadata)

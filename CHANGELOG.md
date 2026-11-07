@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Paramount+ Australia downloads stopping at track selection when the language setting is left at its `orig` default.
+
 ### Changed
 
 - Stopped Amazon track discovery failing when the playback response names no single default audio language and every stream already carries its own.

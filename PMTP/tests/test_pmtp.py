@@ -9,7 +9,8 @@ from langcodes import Language
 from lxml.etree import fromstring
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
-from unshackle.core.titles import Movies, Series
+from unshackle.core.titles import Movie, Movies, Series
+from unshackle.core.utilities import resolve_sort_langs
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
 from PMTP import PMTP
@@ -339,6 +340,50 @@ def test_tracks_use_the_current_manifest_and_scoped_widevine_url() -> None:
         "https://media.example.test/content/manifest.mpd?session=temporary",
         {"allow_redirects": False, "timeout": 30},
     )
+
+
+def original_language_manifest() -> str:
+    return """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S">
+          <Period id="content" duration="PT60S">
+            <AdaptationSet contentType="video" mimeType="video/mp4" segmentAlignment="true">
+              <SegmentTemplate timescale="1000" duration="4000" initialization="v-init.mp4" media="v-$Number$.m4s" />
+              <Representation id="video" codecs="avc1.64001f" bandwidth="1000000" width="1280" height="720" />
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="pt-BR">
+              <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main" />
+              <SegmentTemplate timescale="1000" duration="4000" initialization="a-init.mp4" media="a-$Number$.m4s" />
+              <Representation id="audio" codecs="mp4a.40.2" bandwidth="128000" audioSamplingRate="48000" />
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+
+
+def get_tracks_with_manifest_language(language: Language | None) -> tuple[Movie, Tracks]:
+    service = make_service(
+        FakeResponse(text=playback_page()),
+        FakeResponse(text=playback_page()),
+        FakeResponse(text=original_language_manifest()),
+    )
+    title = service.get_titles()[0]
+    title.language = language
+    return title, service.get_tracks(title)
+
+
+def test_default_orig_selection_follows_the_manifest_language() -> None:
+    title, tracks = get_tracks_with_manifest_language(None)
+
+    assert title.language == Language.get("pt-BR")
+    resolved = resolve_sort_langs(["orig"], title.language)
+    assert Tracks.by_language(tracks.videos, resolved)
+    assert Tracks.by_language(tracks.audio, resolved)
+
+
+def test_get_tracks_keeps_an_existing_title_language() -> None:
+    title, _ = get_tracks_with_manifest_language(Language.get("en"))
+
+    assert title.language == Language.get("en")
 
 
 def test_playback_reports_the_account_stream_limit() -> None:
