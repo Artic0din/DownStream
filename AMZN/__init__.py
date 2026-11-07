@@ -544,6 +544,34 @@ class AMZN(Service):
         certificate = self.config.get("certificate")
         return certificate if isinstance(certificate, str) and certificate else None
 
+    def _licence_error_detail(self, response: object) -> str:
+        """Surface Amazon's rejection reason without logging challenges, tokens, or keys."""
+        try:
+            payload = response.json()  # type: ignore[attr-defined]
+        except Exception:
+            text = getattr(response, "text", "")
+            return f": {text[:300]}" if isinstance(text, str) and text.strip() else ""
+        if not isinstance(payload, dict):
+            return ""
+        for key in ("message", "errorMessage", "errorCode", "error"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return f": {value.strip()}"
+            if isinstance(value, dict):
+                nested = value.get("message") or value.get("code")
+                if isinstance(nested, str) and nested.strip():
+                    return f": {nested.strip()}"
+        errors = payload.get("errorsByResource")
+        if isinstance(errors, dict) and errors:
+            first = next(iter(errors.values()))
+            if isinstance(first, str) and first.strip():
+                return f": {first.strip()}"
+            if isinstance(first, dict):
+                nested = first.get("message") or first.get("code")
+                if isinstance(nested, str) and nested.strip():
+                    return f": {nested.strip()}"
+        return ""
+
     def _license(self, system: str, challenge: bytes | str, title: Title_T, track: AnyTrack) -> str:
         track_data = require_object(track.data, "track data")
         amzn_data = require_object(track_data.get("amzn"), "track licence data")
@@ -551,11 +579,13 @@ class AMZN(Service):
         session_handoff_token = require_string(amzn_data.get("session_handoff_token"), "session handoff token")
         device_type = require_string(self.config.get("device_type"), "browser device type")
         challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
+        # Amazon's web GetWidevineLicense body expects sessionHandoff (value still comes from
+        # sessionization.sessionHandoffToken). sessionHandoffToken as a body key is rejected.
         body: JsonObject = {
             "playbackEnvelope": envelope,
             "licenseChallenge": base64.b64encode(challenge_bytes).decode(),
             "deviceCapabilityFamily": "WebPlayer",
-            "sessionHandoffToken": session_handoff_token,
+            "sessionHandoff": session_handoff_token,
         }
         if system == "widevine":
             body["includeHdcpTestKey"] = True
@@ -571,12 +601,24 @@ class AMZN(Service):
                 "titleId": title.id,
             },
             json=body,
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
+                "x-gasc-enabled": "true",
+                "x-request-priority": "CRITICAL",
+            },
         )
+        status = getattr(response, "status_code", 200)
+        if isinstance(status, int) and status >= 400:
+            raise RuntimeError(
+                f"Amazon {system} licence HTTP {status}{self._licence_error_detail(response)}"
+            )
         response.raise_for_status()
         payload = require_object(response.json(), "licence response")
         if payload.get("errorsByResource") or payload.get("error"):
-            raise RuntimeError("Amazon rejected the licence request")
+            raise RuntimeError(
+                f"Amazon rejected the {system} licence request{self._licence_error_detail(response)}"
+            )
         key = "widevineLicense" if system == "widevine" else "playReadyLicense"
         licence = require_object(payload.get(key), f"{system} licence").get("license")
         return require_string(licence, f"{system} licence")

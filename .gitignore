@@ -9,3 +9,6 @@ __pycache__/
 
 # macOS Finder metadata
 .DS_Store
+
+# Local third-party DRM research dumps (never commit)
+reference/drmlab-*

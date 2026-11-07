@@ -513,7 +513,28 @@ def test_license_returns_provider_payload_and_forwards_session_handoff(
         service.endpoints[f"{system}_license"],
     )
     assert request[2]["json"]["licenseChallenge"] == "Y2hhbGxlbmdl"
-    assert request[2]["json"]["sessionHandoffToken"] == "session-token"
+    assert request[2]["json"]["sessionHandoff"] == "session-token"
+    assert "sessionHandoffToken" not in request[2]["json"]
+    assert request[2]["headers"]["Content-Type"] == "application/json; charset=utf-8"
+
+
+def test_license_surfaces_http_rejection_reason() -> None:
+    service = make_service(
+        FakeResponse({"message": "InvalidSessionHandoff"}, status_code=403)
+    )
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234")
+    track = SimpleNamespace(
+        data={
+            "amzn": {
+                "playback_envelope": "full-title-envelope",
+                "session_handoff_token": "session-token",
+            }
+        },
+        kid=None,
+    )
+
+    with pytest.raises(RuntimeError, match="Amazon widevine licence HTTP 403: InvalidSessionHandoff"):
+        service.get_widevine_license(challenge=b"challenge", title=title, track=track)
 
 
 def test_get_chapters_maps_transition_ranges() -> None:
