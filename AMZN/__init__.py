@@ -110,14 +110,19 @@ class AMZN(Service):
         return match.group("id")
 
     @staticmethod
-    def _default_audio_language(playback_urls: JsonObject) -> Language:
-        default_track_id = require_string(playback_urls.get("defaultAudioTrackId"), "default audio track ID")
+    def _default_audio_language(playback_urls: JsonObject) -> Language | None:
+        # None when Amazon names no single usable default; DASH.to_tracks then needs a language per stream.
+        default_track_id = playback_urls.get("defaultAudioTrackId")
+        audio_tracks = playback_urls.get("audioTracks")
+        if not isinstance(default_track_id, str) or not isinstance(audio_tracks, list):
+            return None
         languages: dict[str, Language] = {}
-        for raw_track in require_list(playback_urls.get("audioTracks"), "audio tracks"):
-            track = require_object(raw_track, "audio track")
-            if track.get("audioTrackId") != default_track_id:
+        for track in audio_tracks:
+            if not isinstance(track, dict) or track.get("audioTrackId") != default_track_id:
                 continue
-            tag = require_string(track.get("languageCode"), "default audio language")
+            tag = track.get("languageCode")
+            if not isinstance(tag, str):
+                continue
             try:
                 language = Language.get(tag.replace("_", "-"))
             except LanguageTagError:
@@ -125,9 +130,7 @@ class AMZN(Service):
             if language.is_valid() and language.language not in (None, "mul", "und", "zxx"):
                 languages[str(language)] = language
 
-        if len(languages) != 1:
-            raise ValueError("Amazon returned no unambiguous language for the default audio track")
-        return next(iter(languages.values()))
+        return next(iter(languages.values())) if len(languages) == 1 else None
 
     def authenticate(
         self,

@@ -12,6 +12,7 @@ import yaml
 from langcodes import Language
 
 from AMZN import AMZN
+from unshackle.core.manifests import DASH
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
@@ -314,6 +315,55 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
         "https://playback.primevideo.test/playback/prs/GetVodPlaybackResources",
     )
     assert playback_call[2]["params"]["marketplaceID"] == "marketplace-id"
+
+
+def _mpd(audio_lang_attr: str) -> str:
+    return (
+        '<?xml version="1.0"?>'
+        '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">'
+        '<Period><AdaptationSet contentType="audio" mimeType="audio/mp4"' + audio_lang_attr + ">"
+        '<Representation id="a1" codecs="mp4a.40.2" bandwidth="128000">'
+        "<BaseURL>audio.mp4</BaseURL>"
+        '<SegmentBase indexRange="0-100"><Initialization range="0-50"/></SegmentBase>'
+        "</Representation></AdaptationSet></Period></MPD>"
+    )
+
+
+def _tracks_with_manifest(mpd: str) -> Tracks:
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.movie-1234": {
+                "playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}]
+            }
+        }
+    }
+    playback = {
+        "sessionization": {"sessionHandoffToken": "session-token"},
+        "vodPlaybackUrls": {
+            "result": {
+                "playbackUrls": {
+                    "urlSets": [{"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"}],
+                    "urlMetadata": {"streamingProtocol": "DASH"},
+                }
+            }
+        },
+    }
+    service = make_service(FakeResponse(metadata), FakeResponse(playback))
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
+    manifest = DASH.from_text(mpd, "https://media.example.test/manifest.mpd")
+    with patch("AMZN.DASH.from_url", return_value=manifest):
+        return service.get_tracks(title)
+
+
+def test_get_tracks_uses_stream_language_when_playback_has_no_default_audio() -> None:
+    tracks = _tracks_with_manifest(_mpd(' lang="ja"'))
+
+    assert [track.language for track in tracks.audio] == [Language.get("ja")]
+
+
+def test_get_tracks_reports_parser_error_when_stream_needs_missing_fallback() -> None:
+    with pytest.raises(ValueError, match="No fallback language was provided"):
+        _tracks_with_manifest(_mpd(""))
 
 
 @pytest.mark.parametrize(
