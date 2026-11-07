@@ -38,6 +38,21 @@ Keep the values out of commits, pull requests, issues, chat responses, and share
 `config.yaml` and `tests/` are added only when the service needs them.
 The service folder and class names must match exactly.
 
+## Modules shared between services
+
+`tests/test_shared_module_loading.py` proves that a single-file module in the services directory root loads under Unshackle's real `load_service`, with the repository root absent from the starting search path.
+`load_service` inserts the services directory into `sys.path` itself, so a top-level `import <module>` from a service resolves.
+
+Constraints for any future shared module:
+
+- Use a single `<name>.py` file.
+  A directory containing `__init__.py` is discovered as a service tag, records a load error, and `check_load_errors` then stops every service command.
+- Hot reload (`reload_services`) works per service tag.
+  A change to the shared file reloads nothing, and a changed service re-imports against the old shared module until restart.
+- The services directory is inserted ahead of the standard library and `site-packages`, so give the module a name neither uses.
+
+Nothing is extracted yet; the per-service `require_*` copies stay until a later change extracts them.
+
 ## Development sequence
 
 1. Confirm the provider issue and current provider contract.
