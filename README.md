@@ -21,7 +21,7 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | `DSNP` | Disney+ | Fresh implementation against the current BAMSDK and Unshackle 6 contracts | Series slug URLs rejected before auth ([#81](https://github.com/Artic0din/unshackle-services/issues/81)); authenticated playback 401s tracked in [#42](https://github.com/Artic0din/unshackle-services/issues/42) |
 | `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Authorised complete S01E01 temp download verified; the current AU account/title may still advertise no 1080p representation |
 | `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Authorised complete S01E01 temp download verified on the Widevine H.264 SDR web-player path |
-| `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Full episode URLs work; show-page acceptance for `--wanted` tracked in [#82](https://github.com/Artic0din/unshackle-services/issues/82) |
+| `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Show catalogues and full episode URLs supported |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived |
 | `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Show catalogues supported; account stream-limit retest tracked in [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Series catalogues supported; authorised complete S01E01 temp download verified |
@@ -44,7 +44,7 @@ Each row is one S01E01 attempt at 1080 best-available.
 | `DSNP` | FAIL | Series slug URL rejected — [#81](https://github.com/Artic0din/unshackle-services/issues/81) |
 | `HMAX` | PASS | Complete temp download |
 | `NF` | PASS | Complete temp download |
-| `NINE` | FAIL | Show URL rejected — [#82](https://github.com/Artic0din/unshackle-services/issues/82) |
+| `NINE` | FAIL on `37fe864` | Show URL rejected before show-page support ([#82](https://github.com/Artic0din/unshackle-services/issues/82)); NAS retest pending |
 | `PMTP` | FAIL | Account stream limit — [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
 | `SBS` | PASS | Complete temp download |
 | `SEVEN` | PASS | Complete temp download |
@@ -81,8 +81,7 @@ The supported bootstrap flow is tracked in [issue #41](https://github.com/Artic0
 DSNP accepts an entity ID or a browse/entity URL today.
 Series slug URLs such as `/series/<slug>` are tracked in [issue #81](https://github.com/Artic0din/unshackle-services/issues/81).
 
-NINE accepts a full episode URL today.
-Show-page acceptance for automated `--wanted` selection is tracked in [issue #82](https://github.com/Artic0din/unshackle-services/issues/82).
+NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
 
 TEN also requires its public client signing value in private configuration:
 

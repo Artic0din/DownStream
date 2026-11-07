@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+import yaml
 from langcodes import Language
 
 from NINE import NINE
@@ -24,12 +25,24 @@ CONFIG = {
         "page": "https://www.9now.com.au/{path}",
         "player_config": "https://players.brightcove.net/{account_id}/{player_id}_default/config.json",
         "playback": "https://edge.api.brightcove.com/playback/v1/accounts/{account_id}/videos/{video_id}",
+        "show": "https://tv-api.9now.com.au/v2/pages/tv-series/{show}?device=web",
+        "season_episodes": (
+            "https://tv-api.9now.com.au/v2/pages/tv-series/{show}/seasons/{season}/episodes?device=web&take=500"
+        ),
     },
 }
 
 
 class FakeResponse:
-    def __init__(self, *, text: str = "", payload: dict[str, Any] | None = None, content: bytes = b"") -> None:
+    def __init__(
+        self,
+        *,
+        text: str = "",
+        payload: dict[str, Any] | None = None,
+        content: bytes = b"",
+        status_code: int = 200,
+    ) -> None:
+        self.status_code = status_code
         self.text = text
         self.payload = payload
         self.content = content
@@ -138,6 +151,134 @@ def test_get_titles_rejects_non_9now_urls_before_requesting() -> None:
     service = service_with("https://example.com/chances/season-1/episode-1", session)
 
     with pytest.raises(ValueError, match="9Now episode URL"):
+        service.get_titles()
+
+    assert session.calls == []
+
+
+SHOW_API = "https://tv-api.9now.com.au/v2/pages/tv-series/travel-guides?device=web"
+
+
+def season_api(season: str) -> str:
+    return f"https://tv-api.9now.com.au/v2/pages/tv-series/travel-guides/seasons/{season}/episodes?device=web&take=500"
+
+
+def season_payload(season_number: int, *episode_numbers: int) -> dict[str, Any]:
+    return {
+        "tvSeries": {"name": "Travel Guides"},
+        "season": {"seasonNumber": season_number},
+        "episodes": {
+            "items": [
+                {
+                    "id": season_number * 100 + number,
+                    "displayName": f"Ep {number}",
+                    "episodeNumber": number,
+                    "airDate": "2017-02-14T11:00:00.000Z",
+                    "video": {"brightcoveId": f"bc-{season_number}-{number}"},
+                }
+                for number in episode_numbers
+            ]
+        },
+    }
+
+
+def test_config_declares_the_endpoints_the_service_uses() -> None:
+    config = yaml.safe_load(Path("NINE/config.yaml").read_text(encoding="utf-8"))
+
+    assert config == CONFIG
+
+
+@pytest.mark.parametrize(
+    "show_url",
+    [
+        "https://www.9now.com.au/travel-guides",
+        "https://www.9now.com.au/travel-guides/",
+        "https://9now.com.au/travel-guides",
+    ],
+)
+def test_show_url_builds_a_catalogue_across_seasons(show_url: str) -> None:
+    show = {
+        "seasons": [
+            {"slug": "season-2", "seasonNumber": 2, "episodeCount": 1},
+            {"slug": "2016", "seasonNumber": 2016, "episodeCount": 0},
+            {"slug": "season-1", "seasonNumber": 1, "episodeCount": 2},
+        ]
+    }
+    session = FakeSession(
+        {
+            SHOW_API: FakeResponse(payload=show),
+            season_api("season-2"): FakeResponse(payload=season_payload(2, 1)),
+            season_api("season-1"): FakeResponse(payload=season_payload(1, 1, 2)),
+        }
+    )
+    service = service_with(show_url, session)
+
+    titles = service.get_titles()
+
+    assert [(title.title, title.season, title.number) for title in titles] == [
+        ("Travel Guides", 1, 1),
+        ("Travel Guides", 1, 2),
+        ("Travel Guides", 2, 1),
+    ]
+    assert titles[0].id == "0101"
+    assert titles[0].data == {"brightcove_id": "bc-1-1"}
+    # A season the API reports as empty is never requested.
+    assert [call[1] for call in session.calls] == [SHOW_API, season_api("season-2"), season_api("season-1")]
+
+
+def test_wanted_selects_one_episode_from_a_show_catalogue() -> None:
+    show = {"seasons": [{"slug": "season-1", "seasonNumber": 1, "episodeCount": 2}]}
+    session = FakeSession(
+        {
+            SHOW_API: FakeResponse(payload=show),
+            season_api("season-1"): FakeResponse(payload=season_payload(1, 1, 2)),
+        }
+    )
+
+    titles = service_with("https://www.9now.com.au/travel-guides", session).get_titles()
+
+    assert [title.id for title in titles if title.matches_wanted(["1x1"])] == ["0101"]
+
+
+def test_unknown_show_is_rejected_with_a_clear_error() -> None:
+    session = FakeSession({SHOW_API: FakeResponse(status_code=404)})
+    service = service_with("https://www.9now.com.au/travel-guides", session)
+
+    with pytest.raises(ValueError, match="9Now show not found: travel-guides"):
+        service.get_titles()
+
+
+@pytest.mark.parametrize(
+    "show",
+    [
+        {},
+        {"seasons": []},
+        {"seasons": [{"slug": "season-1", "seasonNumber": 1, "episodeCount": 0}]},
+    ],
+)
+def test_show_without_available_episodes_is_rejected(show: dict[str, Any]) -> None:
+    session = FakeSession({SHOW_API: FakeResponse(payload=show)})
+    service = service_with("https://www.9now.com.au/travel-guides", session)
+
+    with pytest.raises(ValueError, match="9Now show has no available episodes"):
+        service.get_titles()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.9now.com.au/",
+        "https://www.9now.com.au/travel-guides/season-1",
+        "https://www.9now.com.au/travel-guides?tab=clips",
+        "http://www.9now.com.au/travel-guides",
+        "https://example.com/travel-guides",
+    ],
+)
+def test_unsupported_urls_are_rejected_before_requesting(url: str) -> None:
+    session = FakeSession({})
+    service = service_with(url, session)
+
+    with pytest.raises(ValueError, match="9Now show URL"):
         service.get_titles()
 
     assert session.calls == []

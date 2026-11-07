@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Updated the provider inventory and development guide with current live-verification boundaries and the repository-wide test command.
 - Expanded ABC iview to accept show pages and enumerate every available episode for Sonarr workflows.
 - Expanded Paramount+ Australia to accept show pages and enumerate paginated episodes for Sonarr workflows.
+- Expanded 9Now to accept show pages and enumerate every available season for `--wanted` selection.
 - Sent Paramount+ Widevine requests with the server-issued licence session.
 
 ### Added

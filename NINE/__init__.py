@@ -1,4 +1,4 @@
-"""9Now service for individual episode URLs."""
+"""9Now service for show and episode URLs."""
 
 from __future__ import annotations
 
@@ -19,8 +19,9 @@ from unshackle.core.tracks import Chapters, Subtitle, Tracks
 class NINE(Service):
     """9Now Australia (https://www.9now.com.au).
 
-    Accepts a full episode URL such as
-    https://www.9now.com.au/chances/season-1/episode-1.
+    Accepts a show URL such as https://www.9now.com.au/chances, which lists every
+    available season, or a full episode URL such as
+    https://www.9now.com.au/chances/season-1/episode-1, which lists that season.
     """
 
     ALIASES = ("9NOW",)
@@ -30,6 +31,7 @@ class NINE(Service):
         r"^https://(?:www\.)?9now\.com\.au/(?P<path>[^/?#]+/[^/?#]+/episode-[^/?#]+)/?$",
         re.IGNORECASE,
     )
+    SHOW_RE = re.compile(r"^https://(?:www\.)?9now\.com\.au/(?P<show>[^/?#]+)/?$", re.IGNORECASE)
     FLIGHT_RE = re.compile(r"<script\b[^>]*>self\.__next_f\.push\((\[.+?\])\)</script>", re.DOTALL)
 
     @staticmethod
@@ -112,17 +114,50 @@ class NINE(Service):
         return account_id, player_id, endpoints
 
     def get_titles(self) -> Titles_T:
-        match = self.TITLE_RE.fullmatch(self.title)
-        if not match:
-            raise ValueError("Expected a full 9Now episode URL")
+        episode_match = self.TITLE_RE.fullmatch(self.title)
+        show_match = self.SHOW_RE.fullmatch(self.title)
+        if not episode_match and not show_match:
+            raise ValueError("Expected a 9Now show URL or a full 9Now episode URL")
 
         _, _, endpoints = self._brightcove_config()
+        if show_match:
+            return Series(self._show_episodes(show_match.group("show"), endpoints))
+
         page_template = self._text(endpoints.get("page"), "page endpoint")
-        page_url = page_template.format(path=match.group("path"))
+        page_url = page_template.format(path=episode_match.group("path"))
         response = self.session.get(page_url)
         response.raise_for_status()
-        payload = self._extract_payload(response.text)
+        return Series(self._season_episodes(self._extract_payload(response.text)))
 
+    def _show_episodes(self, show: str, endpoints: dict[str, Any]) -> list[Episode]:
+        show_template = self._text(endpoints.get("show"), "show endpoint")
+        season_template = self._text(endpoints.get("season_episodes"), "season episodes endpoint")
+        response = self.session.get(show_template.format(show=show))
+        if response.status_code == 404:
+            raise ValueError(f"9Now show not found: {show}")
+        response.raise_for_status()
+
+        seasons = self._mapping(response.json(), "show data").get("seasons") or []
+        if not isinstance(seasons, list):
+            raise ValueError("9Now season list is invalid")
+
+        titles: list[Episode] = []
+        for raw_season in seasons:
+            season = self._mapping(raw_season, "season data")
+            if season.get("episodeCount") == 0:
+                continue
+            season_slug = self._text(season.get("slug"), "season slug")
+            # shortcut: reads one page of 500 episodes per season (the API cap; largest seen is 68),
+            # paginate with `skip` if a season ever exceeds it.
+            season_response = self.session.get(season_template.format(show=show, season=season_slug))
+            season_response.raise_for_status()
+            titles += self._season_episodes(self._mapping(season_response.json(), "season episodes"))
+
+        if not titles:
+            raise ValueError("9Now show has no available episodes")
+        return titles
+
+    def _season_episodes(self, payload: dict[str, Any]) -> list[Episode]:
         series = self._mapping(payload.get("tvSeries"), "series data")
         season = self._mapping(payload.get("season"), "season data")
         episode_list = self._mapping(payload.get("episodes"), "episode list").get("items")
@@ -160,7 +195,8 @@ class NINE(Service):
 
             titles.append(
                 Episode(
-                    id_=str(episode_id),
+                    # Unshackle rejects IDs under four characters; older 9Now seasons use IDs as low as 1.
+                    id_=str(episode_id).zfill(4),
                     service=self.__class__,
                     title=series_name,
                     season=season_number,
@@ -174,7 +210,7 @@ class NINE(Service):
                 )
             )
 
-        return Series(titles)
+        return titles
 
     def get_tracks(self, title: Title_T) -> Tracks:
         account_id, player_id, endpoints = self._brightcove_config()
