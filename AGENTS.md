@@ -14,6 +14,7 @@ Before implementing or reviewing provider code:
 
 Do not treat documentation review as runtime proof.
 Focused synthetic tests and separately reported live-provider evidence are still required.
+When live checks use Unshacklarr or Sonarr titles, confirm the adapter accepts the stored URL shape before classifying failures as authentication or DRM problems; see `README.md` and `DEVELOPMENT.md`.
 
 ## Runtime material
 

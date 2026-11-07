@@ -54,3 +54,18 @@ uv run --group test pytest
 ```
 
 For a focused provider run, pass its test directory, such as `uv run --group test pytest NF/tests`.
+
+## Live download evidence
+
+When reporting live readiness, keep these boundaries separate:
+
+1. Title URL acceptance (show/series page vs episode/entity/browse URL).
+2. Catalogue listing.
+3. Track discovery.
+4. Licence acquisition.
+5. Complete download and resulting file.
+6. Playback spot-check when authorised.
+
+Unshacklarr and Sonarr often store show or series pages.
+If the adapter rejects that URL shape, record it as a title-acceptance gap before treating the run as an auth, DRM, or account failure.
+The current inventory matrix and open follow-ups are in `README.md` and [issue #1](https://github.com/Artic0din/unshackle-services/issues/1).
