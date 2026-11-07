@@ -99,21 +99,28 @@ class SEVEN(Service):
         response.raise_for_status()
         seen_urls: set[str] = set()
         for raw_result in require_list(response.json(), "search response"):
-            result = require_object(raw_result, "search result")
-            link = require_object(result.get("contentLink"), "search result link")
-            path = require_string(link.get("url"), "search result path").strip("/")
-            image = require_object(result.get("image"), "search result image")
-            url = f"https://7plus.com.au/{path}"
-            self.parse_title_url(url)
-            if url in seen_urls:
+            try:
+                result = self.search_result(raw_result)
+            except ValueError:
                 continue
-            seen_urls.add(url)
-            yield SearchResult(
-                id_=require_string(result.get("id"), "search result ID"),
-                title=require_string(image.get("altTag"), "search result title"),
-                label=require_string(result.get("type"), "search result type"),
-                url=url,
-            )
+            if result.url in seen_urls:
+                continue
+            seen_urls.add(result.url)
+            yield result
+
+    def search_result(self, raw_result: object) -> SearchResult:
+        result = require_object(raw_result, "search result")
+        link = require_object(result.get("contentLink"), "search result link")
+        path = require_string(link.get("url"), "search result path").strip("/")
+        image = require_object(result.get("image"), "search result image")
+        url = f"https://7plus.com.au/{path}"
+        self.parse_title_url(url)
+        return SearchResult(
+            id_=require_string(result.get("id"), "search result ID"),
+            title=require_string(image.get("altTag"), "search result title"),
+            label=require_string(result.get("type"), "search result type"),
+            url=url,
+        )
 
     def get_titles(self) -> Titles_T:
         if not self.title_path:

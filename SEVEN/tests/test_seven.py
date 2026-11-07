@@ -250,6 +250,22 @@ def test_search_maps_canonical_show_results() -> None:
     ]
 
 
+def test_search_skips_entries_it_cannot_map() -> None:
+    valid = search_payload()[0]
+    payload = [
+        "not an object",
+        {"id": "1", "type": "SeriesCard", "contentLink": {"url": "/no-image"}},
+        {**valid, "contentLink": {"url": "/ncis"}, "id": ""},
+        valid,
+        valid,
+    ]
+    service = make_service(payload, title="NCIS", title_path="", episode_id=None)
+
+    results = list(service.search())
+
+    assert [result.url for result in results] == ["https://7plus.com.au/ncis"]
+
+
 def test_search_returns_no_results_for_an_empty_response() -> None:
     service = make_service([], title="missing", title_path="", episode_id=None)
 
