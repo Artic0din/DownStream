@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Updated the README inventory and live matrices, and added a download-capability table covering protocol, DRM, adapter max path, and verified download ceilings per service.
 - Stopped Amazon track discovery failing when the playback response names no single default audio language and every stream already carries its own.
 - Fetched the Disney+ series original language once per catalogue instead of once per episode.
 - Proved that a single-file module shared between services loads under Unshackle's real service loader, and recorded the constraints for extracting the duplicated validation helpers.

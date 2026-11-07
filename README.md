@@ -14,43 +14,79 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | Tag | Provider | Preferred starting point | Status |
 | --- | --- | --- | --- |
 | `AMZM` | Amazon Movies | [`n0stal6ic/AMZM`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZM) | Implementation review required |
-| `AMZN` | Amazon Prime Video | Fresh implementation against Unshackle 6 and the provider protocol | Entitled title reaches tracks; Widevine licence HTTP 403 tracked in [#80](https://github.com/Artic0din/unshackle-services/issues/80) |
-| `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Authorised complete S01E01 temp download verified (1080 best-available) |
-| `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview), [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py), and [UniDL ABC iview](https://github.com/chis47747/unidl/tree/main/src/unidl/services/abciview) | Show catalogues supported; authorised complete S01E01 temp download verified |
-| `BINGE` | Binge Australia | Fresh implementation against Unshackle 6 and the live provider protocol | Web-profile L3 licence fix merged in [#76](https://github.com/Artic0din/unshackle-services/pull/76); complete-download retest tracked in [#83](https://github.com/Artic0din/unshackle-services/issues/83); private session bootstrap tracked in [#41](https://github.com/Artic0din/unshackle-services/issues/41) |
-| `DSNP` | Disney+ | Fresh implementation against the current BAMSDK and Unshackle 6 contracts | Entity IDs, browse URLs, and series or movie page URLs accepted; live listing of Australia-only slugs tracked in [#81](https://github.com/Artic0din/unshackle-services/issues/81); authenticated playback 401s tracked in [#42](https://github.com/Artic0din/unshackle-services/issues/42) |
-| `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Authorised complete S01E01 temp download verified; the current AU account/title may still advertise no 1080p representation |
-| `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Authorised complete S01E01 temp download verified on the Widevine H.264 SDR web-player path |
-| `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Show catalogues and full episode URLs supported |
+| `AMZN` | Amazon Prime Video | Fresh implementation against Unshackle 6 and the provider protocol | Entitled titles reach tracks with `orig` language; Widevine licence HTTP 403 tracked in [#80](https://github.com/Artic0din/unshackle-services/issues/80) |
+| `ATVP` | Apple TV+ | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) | Authorised complete S01E01 download verified (1080 best-available PlayReady) |
+| `AUBC` | ABC iview | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview), [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py), and [UniDL ABC iview](https://github.com/chis47747/unidl/tree/main/src/unidl/services/abciview) | Show catalogues supported; authorised complete S01E01 download verified |
+| `BINGE` | Binge Australia | Fresh implementation against Unshackle 6 and the live provider protocol | Authorised complete S01E01 download verified after web-profile L3 fix; private session bootstrap tracked in [#41](https://github.com/Artic0din/unshackle-services/issues/41) |
+| `DSNP` | Disney+ | Fresh implementation against the current BAMSDK and Unshackle 6 contracts | Entity, browse, and series/movie page URLs accepted; Australia-only bare slugs need signed-in search ([#81](https://github.com/Artic0din/unshackle-services/issues/81)); authenticated playback tracked in [#42](https://github.com/Artic0din/unshackle-services/issues/42) |
+| `HMAX` | HBO Max | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) | Authorised complete S01E01 download verified; current AU account/title may advertise no 1080p — [#43](https://github.com/Artic0din/unshackle-services/issues/43) |
+| `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Authorised complete S01E01 download verified on the Widevine H.264 SDR web-player path |
+| `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Show catalogues and full episode URLs supported; live `--wanted` track listing verified |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived |
 | `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Show catalogues supported; account stream-limit retest tracked in [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
-| `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Series catalogues supported; authorised complete S01E01 temp download verified |
-| `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Search and multi-season catalogues supported; authorised complete S01E01 temp download verified |
+| `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Series catalogues supported; authorised complete S01E01 download verified |
+| `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Search and multi-season catalogues supported; authorised complete S01E01 download verified |
 | `STAN` | Stan Australia | Fresh implementation against the current web protocol | Parent-series catalogues supported; playback denial after cookie refresh tracked in [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
-| `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Title search and full-series catalogues supported; authorised complete S01E01 temp download verified after [#72](https://github.com/Artic0din/unshackle-services/pull/72)/[#74](https://github.com/Artic0din/unshackle-services/pull/74)/[#75](https://github.com/Artic0din/unshackle-services/pull/75) |
+| `TEN` | 10 Play | Fresh implementation against Unshackle 6 and the provider protocol | Title search and full-series catalogues supported; authorised complete S01E01 download verified |
 | `TUBI` | Tubi | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) | Implementation review required |
 
-## Live end-to-end download matrix (2026-11-07)
+## Download capability
 
-Authorised temp downloads on the NAS Unshackle stack (core `6ca2503a`, services synced to `37fe864`; `#76` later landed on `main` as `d570f51`).
-Each row is one S01E01 attempt at 1080 best-available.
+What each **loaded** adapter can fetch today, what path it uses, and the highest quality that path is built for.
+**Max path** is the adapter ceiling (not every title or account offers that high).
+**Verified download** is the highest complete authorised download observed on the AU NAS stack; track-only proof is called out when the licence or mux step has not passed.
+
+| Tag | Can download | Protocol | DRM | Max path | Verified download |
+| --- | --- | --- | --- | --- | --- |
+| `AMZN` | Movies and series episodes from Prime IDs / URLs; cookies | DASH (web player) | Widevine L3 | 1080p AVC SDR (no UHD/HDR device path) | Tracks listed through 1080 ladder; complete download blocked by licence 403 ([#80](https://github.com/Artic0din/unshackle-services/issues/80)) |
+| `ATVP` | Movies and series episodes from Apple IDs / URLs; cookies | HLS | PlayReady (SL3000 path verified) | 1080p | 1080p complete S01E01 |
+| `AUBC` | Show pages and episodes; clear streams | HLS | None (clear) | Best clear representation the show publishes (typically ≤1080p) | Complete S01E01 |
+| `BINGE` | Show pages and episodes; needs private `session_file` | DASH | Widevine L3 (web profile) | Best DASH rung the web profile returns (often 720p–1080p) | 720p complete S01E01 (title had no 1080p track) |
+| `DSNP` | Entity / browse / series or movie page URLs; account login | HLS | Widevine | Best HLS rung the account receives | Catalogue/auth incomplete on NAS ([#42](https://github.com/Artic0din/unshackle-services/issues/42), [#81](https://github.com/Artic0din/unshackle-services/issues/81)); no complete download yet |
+| `HMAX` | Series/movies via cookies | DASH | Widevine (PlayReady 1080 tracked separately) | 1080p when the account advertises it; else 720p | 720p complete S01E01 on current AU account/title |
+| `NF` | Series/movies via cookies | MSL / web player | Widevine L3 | 1080p H.264 SDR web path (no HDR / Dolby Vision / PlayReady) | Complete S01E01 on H.264 SDR path |
+| `NINE` | Show pages (`--wanted`) and full episode URLs; clear streams | DASH | None (clear) | Best clear representation (typically ≤1080p) | Live `--list` on show URL (5 video tracks); complete download not re-run after show-page support |
+| `PMTP` | Movie, episode, and paginated show URLs; cookies | DASH | Widevine | Best DASH rung the account receives | Catalogue OK; tracks blocked by account stream limit ([#45](https://github.com/Artic0din/unshackle-services/issues/45)) |
+| `SBS` | Series pages and episodes; clear streams | HLS | None (clear) | Best clear representation (1080p when published) | 720p complete S01E01 on a title without 1080p; earlier 1080p clear tracks also verified |
+| `SEVEN` | Search, multi-season catalogues, and episodes | DASH (preferred) / HLS | Widevine | Best DASH rung the account receives | Complete S01E01 |
+| `STAN` | Parent-series catalogues and episodes; cookies | DASH | Widevine | Best DASH rung the account receives | Catalogue OK; tracks denied after cookie refresh ([#49](https://github.com/Artic0din/unshackle-services/issues/49)) |
+| `TEN` | Search, full-series catalogues, and episodes; needs `api_key` | HLS | Account / clear per title | Best HLS rung the account receives | Complete S01E01 |
+| `AMZM` / `PLEX` / `TUBI` | Not loaded | — | — | — | Reference / review only |
+
+## Live end-to-end download matrix
+
+Authorised temp downloads on the NAS Unshackle stack.
+Unless noted, each row is one S01E01 attempt at 1080 best-available.
+
+### 2026-11-07 (services `37fe864`, before later main fixes)
 
 | Tag | Result | Boundary |
 | --- | --- | --- |
 | `AMZN` | FAIL | Widevine licence HTTP 403 — [#80](https://github.com/Artic0din/unshackle-services/issues/80) |
 | `ATVP` | PASS | Complete temp download |
 | `AUBC` | PASS | Complete temp download |
-| `BINGE` | FAIL on `37fe864` | Licence denied before [#76](https://github.com/Artic0din/unshackle-services/pull/76); retest [#83](https://github.com/Artic0din/unshackle-services/issues/83) |
-| `DSNP` | FAIL | Series slug URL rejected — [#81](https://github.com/Artic0din/unshackle-services/issues/81) |
+| `BINGE` | FAIL | Licence denied before web-profile fix [#76](https://github.com/Artic0din/unshackle-services/pull/76) |
+| `DSNP` | FAIL | Series slug URL rejected before [#106](https://github.com/Artic0din/unshackle-services/pull/106) |
 | `HMAX` | PASS | Complete temp download |
 | `NF` | PASS | Complete temp download |
-| `NINE` | FAIL on `37fe864` | Show URL rejected before show-page support ([#82](https://github.com/Artic0din/unshackle-services/issues/82)); NAS retest pending |
+| `NINE` | FAIL | Show URL rejected before [#105](https://github.com/Artic0din/unshackle-services/pull/105) |
 | `PMTP` | FAIL | Account stream limit — [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
 | `SBS` | PASS | Complete temp download |
 | `SEVEN` | PASS | Complete temp download |
 | `STAN` | FAIL | Session/access denied — [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
 | `TEN` | PASS | Complete temp download |
 | `AMZM` / `PLEX` / `TUBI` | Not run | Reference / review only |
+
+### Later NAS retests on `main` (through `07f14f0`)
+
+| Tag | Result | Boundary |
+| --- | --- | --- |
+| `AMZN` | Tracks PASS / licence FAIL | `-l orig` lists tracks; Widevine still 403 — [#80](https://github.com/Artic0din/unshackle-services/issues/80) |
+| `ATVP` | PASS | PlayReady licence keys cached on `--skip-dl` after token scoping |
+| `BINGE` | PASS | Complete 720p download after [#76](https://github.com/Artic0din/unshackle-services/pull/76); `-l orig` track list OK |
+| `DSNP` | BLOCKED | Slug URLs accepted; NAS login hits OTP / Identity errors — [#42](https://github.com/Artic0din/unshackle-services/issues/42), [#81](https://github.com/Artic0din/unshackle-services/issues/81) |
+| `NINE` | Tracks PASS | Show URL + `--wanted S01E01` lists clear tracks after [#105](https://github.com/Artic0din/unshackle-services/pull/105) |
+| `SBS` | PASS | Complete 720p download after bearer scoping |
 
 Migration progress and remaining acceptance criteria live in [issue #1](https://github.com/Artic0din/unshackle-services/issues/1).
 
