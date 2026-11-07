@@ -60,6 +60,8 @@ class ATVP(Service):
         r'<script[^>]*id=["\']serialized-server-data["\'][^>]*>(.*?)</script>',
         re.DOTALL,
     )
+    # A strict pattern, because urlsplit and requests disagree on the host of a URL containing a backslash.
+    APPLE_HOST_RE = re.compile(r"(?:[a-z0-9-]+\.)*apple\.com")
     PLAYREADY_FORMATS = (
         "com.microsoft.playready",
         "urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95",
@@ -76,6 +78,8 @@ class ATVP(Service):
         self.title_id = self.parse_title(title)
         self.api_base = ""
         self.api_params: dict[str, str] = {}
+        self._developer_token = ""
+        self._user_token = ""
         self._playback: dict[str, PlaybackData] = {}
         super().__init__(ctx)
 
@@ -103,6 +107,17 @@ class ATVP(Service):
             raise ValueError(f"Apple TV+ {name} URL must use HTTPS")
         return url
 
+    def _credentials(self, url: str) -> dict[str, str]:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.username
+            or parsed.password
+            or not self.APPLE_HOST_RE.fullmatch(parsed.hostname or "")
+        ):
+            raise ValueError("Apple TV+ credentials are only sent over HTTPS to apple.com hosts")
+        return {"Authorization": f"Bearer {self._developer_token}", "media-user-token": self._user_token}
+
     def _endpoint(self, name: str, **values: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         template = require_string(endpoints.get(name), f"{name} endpoint")
@@ -117,7 +132,7 @@ class ATVP(Service):
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
         country = self._cookie("itua").lower()
-        user_token = self._cookie("media-user-token")
+        self._user_token = self._cookie("media-user-token")
         home_url = self._endpoint("home", country=country)
         response = self.session.get(home_url)
         response.raise_for_status()
@@ -144,11 +159,9 @@ class ATVP(Service):
 
         self.api_base = self.https_url(configure.get("baseUrl"), "API base")
         self.api_params = cast(dict[str, str], default_parameters)
-        developer_token = require_string(configure.get("developerToken"), "developer token")
+        self._developer_token = require_string(configure.get("developerToken"), "developer token")
         self.session.headers.update(
             {
-                "Authorization": f"Bearer {developer_token}",
-                "media-user-token": user_token,
                 "Origin": "https://tv.apple.com",
                 "Referer": f"{home_url}/",
             }
@@ -156,7 +169,7 @@ class ATVP(Service):
 
     def _content(self, kind: str) -> JsonObject | None:
         url = self._endpoint(kind, api=self.api_base, id=self.title_id)
-        response = self.session.get(url, params=self.api_params)
+        response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -229,7 +242,7 @@ class ATVP(Service):
                 "includeSeasonSummary": "false",
                 "selectedSeasonEpisodesOnly": "false",
             }
-            response = self.session.get(url, params=params)
+            response = self.session.get(url, headers=self._credentials(url), params=params)
             response.raise_for_status()
             data = require_object(require_object(response.json(), "episodes response").get("data"), "episodes data")
             returned_total = data.get("totalEpisodeCount")
@@ -266,7 +279,7 @@ class ATVP(Service):
     def get_tracks(self, title: Title_T) -> Tracks:
         title_id = str(title.id)
         url = self._endpoint("playables", api=self.api_base, id=title_id)
-        response = self.session.get(url, params=self.api_params)
+        response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         response.raise_for_status()
         data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
         playables = [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
@@ -324,6 +337,7 @@ class ATVP(Service):
         challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
         response = self.session.post(
             playback["licence_url"],
+            headers=self._credentials(playback["licence_url"]),
             json={
                 "streaming-request": {
                     "version": 1,

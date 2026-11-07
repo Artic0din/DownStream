@@ -71,7 +71,28 @@ class FakeSession:
         return self.responses[("POST", url)]
 
 
-def service_with(session: FakeSession) -> ATVP:
+class RecordingAdapter(requests.adapters.BaseAdapter):
+    """Answer from a URL map and keep each request as it would go on the wire."""
+
+    def __init__(self, bodies: dict[str, str]) -> None:
+        super().__init__()
+        self.bodies = bodies
+        self.sent: list[requests.PreparedRequest] = []
+
+    def send(self, request: requests.PreparedRequest, **_: Any) -> requests.Response:
+        self.sent.append(request)
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url or ""
+        response.request = request
+        response._content = self.bodies[response.url.split("?", 1)[0]].encode()
+        return response
+
+    def close(self) -> None:
+        pass
+
+
+def service_with(session: FakeSession | requests.Session) -> ATVP:
     service = object.__new__(ATVP)
     service.config = CONFIG
     service.session = session
@@ -86,7 +107,12 @@ def service_with(session: FakeSession) -> ATVP:
         "v": "101",
     }
     service._playback = {}
+    service._developer_token = "developer"
+    service._user_token = "user"
     return service
+
+
+API_HEADERS = {"Authorization": "Bearer developer", "media-user-token": "user"}
 
 
 def response_data(content: dict[str, Any]) -> dict[str, Any]:
@@ -140,10 +166,7 @@ def test_parse_title_accepts_ids_and_apple_urls(title: str, expected: str) -> No
     assert ATVP.parse_title(title) == expected
 
 
-def test_authenticate_loads_current_web_configuration() -> None:
-    cookies = RequestsCookieJar()
-    cookies.set("itua", "AU", domain=".apple.com")
-    cookies.set("media-user-token", "user", domain=".apple.com")
+def home_page() -> str:
     payload = {
         "data": [
             {
@@ -170,18 +193,138 @@ def test_authenticate_loads_current_web_configuration() -> None:
             }
         ]
     }
-    html = f'<script id="serialized-server-data">{json.dumps(payload)}</script>'
+    return f'<script id="serialized-server-data">{json.dumps(payload)}</script>'
+
+
+def account_cookies() -> RequestsCookieJar:
+    cookies = RequestsCookieJar()
+    cookies.set("itua", "AU", domain=".apple.com")
+    cookies.set("media-user-token", "user", domain=".apple.com")
+    return cookies
+
+
+def test_authenticate_loads_current_web_configuration() -> None:
+    cookies = account_cookies()
     home_url = "https://tv.apple.com/au"
-    session = FakeSession({("GET", home_url): FakeResponse(text=html)}, cookies)
+    session = FakeSession({("GET", home_url): FakeResponse(text=home_page())}, cookies)
     service = service_with(session)
 
     service.authenticate(cookies=cookies)
 
     assert service.api_base == "https://tv.apple.com/api"
     assert service.api_params["sf"] == "143460"
-    assert session.headers["Authorization"] == "Bearer developer"
-    assert session.headers["media-user-token"] == "user"
+    assert "Authorization" not in session.headers
+    assert "media-user-token" not in session.headers
+    assert session.headers["Origin"] == "https://tv.apple.com"
     assert session.calls == [("GET", home_url, {})]
+
+
+def test_tokens_reach_only_apple_endpoints_on_the_wire() -> None:
+    home_url = "https://tv.apple.com/au"
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    manifest_url = "https://media.example.test/master.m3u8"
+    playlist_url = "https://media.example.test/video.m3u8"
+    licence_url = "https://play.itunes.apple.com/fps"
+    playable = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": manifest_url,
+            "fpsKeyServerUrl": licence_url,
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    adapter = RecordingAdapter(
+        {
+            home_url: home_page(),
+            playable_url: json.dumps(response_data({"playables": [playable]})),
+            manifest_url: (
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720\n'
+                "video.m3u8\n"
+            ),
+            playlist_url: (
+                "#EXTM3U\n"
+                '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHNzaA==",'
+                'KEYFORMAT="com.microsoft.playready"\n'
+                "#EXTINF:1,\nsegment.mp4\n"
+            ),
+            licence_url: json.dumps({"streaming-response": {"streaming-keys": [{"license": "licence"}]}}),
+        }
+    )
+    session = requests.Session()
+    session.mount("https://", adapter)
+    service = service_with(session)
+    service._developer_token = ""
+    service._user_token = ""
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU"))
+
+    service.authenticate(cookies=account_cookies())
+    tracks = service.get_tracks(title)
+    licence = service.get_playready_license(challenge="challenge", title=title, track=next(iter(tracks)))
+
+    assert licence == "licence"
+    assert "Authorization" not in session.headers
+    assert "media-user-token" not in session.headers
+    carrying_tokens = [
+        request.url.split("?", 1)[0]
+        for request in adapter.sent
+        if "Authorization" in request.headers and "media-user-token" in request.headers
+    ]
+    assert carrying_tokens == [playable_url, licence_url]
+    for request in adapter.sent:
+        if request.url.split("?", 1)[0] in (manifest_url, playlist_url):
+            assert "Authorization" not in request.headers
+            assert "media-user-token" not in request.headers
+            assert "user" not in request.headers.get("Cookie", "")
+    assert {request.url.split("?", 1)[0] for request in adapter.sent} == {
+        home_url,
+        playable_url,
+        manifest_url,
+        playlist_url,
+        licence_url,
+    }
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://example.invalid/api",
+        "https://user:password@tv.apple.com/api",
+        "https://tv.apple.com.example.invalid/api",
+        "https://notapple.com/api",
+        "https://evil.example\\.apple.com/api",
+    ],
+)
+def test_api_requests_refuse_to_send_tokens_off_apple_hosts(api_base: str) -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    service.api_base = api_base
+
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+        service.get_titles()
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+        service.get_tracks(SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU")))
+
+    assert session.calls == []
+
+
+def test_licence_request_refuses_to_send_tokens_off_apple_hosts() -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    service._playback["umc.cmc.episode-1"] = {
+        "licence_url": "https://license.example.invalid/fps",
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+    }
+
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+        service.get_playready_license(
+            challenge="challenge",
+            title=SimpleNamespace(id="umc.cmc.episode-1"),
+            track=SimpleNamespace(url="https://media.example.test/video.m3u8"),
+        )
+
+    assert session.calls == []
 
 
 def test_get_titles_paginates_every_show_episode() -> None:
@@ -213,6 +356,7 @@ def test_get_titles_paginates_every_show_episode() -> None:
     assert titles[0].number == 1
     assert titles[-1].season == 2
     assert titles[-1].number == 2
+    assert all(call.kwargs["headers"] == API_HEADERS for call in get.call_args_list)
     assert get.call_args_list[1].kwargs["params"]["nextToken"] == "0:10"
     assert get.call_args_list[2].kwargs["params"]["nextToken"] == "10:10"
 
@@ -242,12 +386,13 @@ def test_get_titles_maps_a_movie() -> None:
     assert titles[0].id == "umc.cmc.show"
     assert titles[0].name == "Example Movie"
     assert titles[0].language == Language.get("en-AU")
+    assert all(call[2]["headers"] == API_HEADERS for call in session.calls)
 
 
 def test_get_tracks_uses_entitled_playable_and_keeps_one_cdn() -> None:
     playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
     manifest_url = "https://media.example.test/master.m3u8"
-    licence_url = "https://license.example.test/fps"
+    licence_url = "https://play.itunes.apple.com/fps"
     playable = {
         "canonicalId": "umc.cmc.episode-1",
         "isEntitledToPlay": True,
@@ -308,7 +453,7 @@ def test_get_tracks_rejects_unentitled_content() -> None:
 
 
 def test_playready_license_uses_media_pssh_and_playable_parameters() -> None:
-    licence_url = "https://license.example.test/fps"
+    licence_url = "https://play.itunes.apple.com/fps"
     playlist_url = "https://media.example.test/video.m3u8"
     playlist = """#EXTM3U
 #EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHNzaA==",KEYFORMAT="com.microsoft.playready"
@@ -338,6 +483,7 @@ segment.mp4
         "POST",
         licence_url,
         {
+            "headers": API_HEADERS,
             "json": {
                 "streaming-request": {
                     "version": 1,
