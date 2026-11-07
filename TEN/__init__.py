@@ -66,8 +66,9 @@ class TEN(Service):
             tokens = cache.data
         elif cache and cache.expired:
             try:
-                tokens = {**cache.data, **self._refresh_tokens(cache.data)}
-            except (HTTPError, PermissionError):
+                refreshed = self._refresh_tokens(cache.data)
+                tokens = {**cache.data, **refreshed}
+            except (RequestException, PermissionError):
                 tokens = self._login(credential)
             cache.set(tokens, expiration=tokens.get("expiresIn"))
         else:

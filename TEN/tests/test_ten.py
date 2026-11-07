@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import requests
 from requests import HTTPError, RequestException
 
 from unshackle.core.credential import Credential
@@ -456,6 +457,63 @@ def test_authenticate_logs_in_when_expired_token_refresh_is_unauthorized(
     ]
     assert entry.saved == (login_tokens, 3600)
     assert service.access_token == "new-access"
+
+
+@pytest.mark.parametrize(
+    ("cached", "refresh_response", "expected_calls"),
+    [
+        pytest.param(
+            {"accessToken": "expired-access", "refreshToken": "expired-refresh"},
+            requests.ConnectionError("refresh endpoint unreachable"),
+            [("POST", REFRESH_URL), ("POST", AUTH_URL)],
+            id="network-failure",
+        ),
+        pytest.param("not-a-dictionary", None, [("POST", AUTH_URL)], id="string-cache"),
+    ],
+)
+def test_authenticate_logs_in_when_expired_token_cannot_be_refreshed(
+    monkeypatch: pytest.MonkeyPatch,
+    cached: object,
+    refresh_response: Exception | None,
+    expected_calls: list[tuple[str, str]],
+) -> None:
+    session = FakeSession()
+    if refresh_response:
+        session.add("POST", REFRESH_URL, refresh_response)
+    login_tokens = {
+        "accessToken": "new-access",
+        "refreshToken": "new-refresh",
+        "expiresIn": 3600,
+    }
+    session.add("POST", AUTH_URL, FakeResponse({"jwt": login_tokens.copy()}))
+    entry = FakeCacheEntry(cached, expired=True)
+    service = make_service(session=session, cache=entry)
+    monkeypatch.setattr(service, "_auth_header", lambda: "auth-header")
+
+    service.authenticate(credential=Credential("user@example.com", "password"))
+
+    assert [call[:2] for call in session.calls] == expected_calls
+    assert entry.saved == (login_tokens, 3600)
+    assert service.access_token == "new-access"
+
+
+def test_authenticate_surfaces_login_failure_after_failed_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, requests.ConnectionError("refresh endpoint unreachable"))
+    session.add("POST", AUTH_URL, FakeResponse(status_code=401, text="bad credentials"))
+    entry = FakeCacheEntry(
+        {"accessToken": "expired-access", "refreshToken": "expired-refresh"},
+        expired=True,
+    )
+    service = make_service(session=session, cache=entry)
+    monkeypatch.setattr(service, "_auth_header", lambda: "auth-header")
+
+    with pytest.raises(HTTPError):
+        service.authenticate(credential=Credential("user@example.com", "password"))
+
+    assert entry.saved is None
 
 
 def test_authenticate_uses_the_current_web_login_without_device_activation(

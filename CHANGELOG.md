@@ -54,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restricted TEN bearer credentials to HTTPS requests on 10.com.au.
 - Reported missing TEN catalogue metadata cleanly when a title page contains a null video record.
 - Fell back to a fresh TEN login when cached authentication could no longer be refreshed.
+- Fell back to a fresh TEN login when refreshing a saved token fails on a network error or the saved entry is not a dictionary, not only on an HTTP error.
 - Accepted 7plus' current generic episode labels when building full-series catalogues.
 - Preferred 7plus DASH playback over FairPlay-only HLS so supported Widevine downloads complete.
 - Accepted Netflix subtitle URLs from both current list responses and legacy mapping responses.
