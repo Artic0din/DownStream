@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Stopped Amazon track discovery failing when the playback response names no single default audio language and every stream already carries its own.
+- Fetched the Disney+ series original language once per catalogue instead of once per episode.
 - Recorded the 2026-11-07 authorised end-to-end download matrix and linked the open follow-up issues for Amazon licence 403, Disney+ series URLs, 9Now show pages, and the Binge post-#76 retest.
 - Removed an unreachable status branch from Stan stream-heartbeat retries.
 - Moved the Apple TV+, HBO Max, 9Now, and Stan tests into their service folders.

@@ -552,11 +552,15 @@ class DSNP(Service):
     def _episodes(self, show_name: str, container: JsonObject) -> list[Episode]:
         seasons = [require_object(value, "season") for value in require_list(container.get("seasons"), "seasons")]
         episodes: list[Episode] = []
+        language: Language | None = None
         for season in seasons:
             season_id = require_string(season.get("id"), "season ID")
             for item in self._season_items(season_id):
                 visuals = require_object(item.get("visuals"), "episode visuals")
                 action = self._playback_action(item)
+                if language is None:
+                    # shortcut: one language per series, from the first episode; upgrade if per-episode originals appear
+                    language = self._language(action)
                 episodes.append(
                     Episode(
                         id_=require_string(item.get("id"), "episode ID"),
@@ -566,7 +570,7 @@ class DSNP(Service):
                         number=require_int(visuals.get("episodeNumber"), "episode number"),
                         name=optional_string(visuals.get("episodeTitle")),
                         year=self._year(visuals),
-                        language=self._language(action),
+                        language=language,
                         data={"resource_id": require_string(action.get("resourceId"), "episode resource ID")},
                         description=self._description(visuals),
                     )

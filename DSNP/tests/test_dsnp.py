@@ -512,9 +512,6 @@ def test_get_titles_paginates_series_episodes() -> None:
             ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/avail-1"): player_experience(
                 "en"
             ),
-            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/avail-2"): player_experience(
-                "es"
-            ),
         }
     )
     service = service_with(session, title_id)
@@ -526,9 +523,67 @@ def test_get_titles_paginates_series_episodes() -> None:
         (1, 1, "Chapter 1"),
         (1, 2, "Chapter 2"),
     ]
-    assert [episode.language for episode in titles] == [Language.get("en"), Language.get("es")]
+    assert [episode.language for episode in titles] == [Language.get("en"), Language.get("en")]
     season_calls = [call for call in session.calls if call[1] == season_url]
     assert [call[2]["params"]["offset"] for call in season_calls] == [0, 1]
+
+
+def test_get_titles_looks_up_the_series_language_once() -> None:
+    title_id = "422f6dcc-226f-44e7-98d4-22de69b31cf3"
+    base = "https://disney.api.edge.bamgrid.com/explore/v1.10"
+
+    def season_response(season: int) -> FakeResponse:
+        items = [
+            {
+                "id": f"episode-{season}-{number}",
+                "visuals": {"seasonNumber": season, "episodeNumber": number},
+                "actions": [playback_action(f"resource-{season}-{number}", f"avail-{season}-{number}")],
+            }
+            for number in range(1, 11)
+        ]
+        return FakeResponse(
+            payload={
+                "data": {
+                    "season": {
+                        "items": items,
+                        "pagination": {"hasMore": False, "hasPrev": False, "currentOffset": 0, "totalCount": 10},
+                    }
+                }
+            }
+        )
+
+    session = FakeSession(
+        {
+            ("GET", f"{base}/page/entity-{title_id}"): FakeResponse(
+                payload={
+                    "data": {
+                        "page": {
+                            "containers": [
+                                {"type": "details", "visuals": {"title": "Bluey"}},
+                                {"type": "episodes", "seasons": [{"id": "season-1"}, {"id": "season-2"}]},
+                            ]
+                        }
+                    }
+                }
+            ),
+            ("GET", f"{base}/season/season-1"): season_response(1),
+            ("GET", f"{base}/season/season-2"): season_response(2),
+            ("GET", f"{base}/playerExperience/avail-1-1"): player_experience("en"),
+        }
+    )
+    service = service_with(session, title_id)
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Series)
+    assert len(titles) == 20
+    assert {episode.language for episode in titles} == {Language.get("en")}
+    assert [call[1] for call in session.calls if "playerExperience" in call[1]] == [
+        f"{base}/playerExperience/avail-1-1"
+    ]
+    assert [episode.data["resource_id"] for episode in titles] == [
+        f"resource-{season}-{number}" for season in (1, 2) for number in range(1, 11)
+    ]
 
 
 def test_season_pagination_rejects_a_repeated_page() -> None:
