@@ -23,7 +23,7 @@ Prefer a maintained current source when one exists; otherwise implement the serv
 | `NF` | Netflix | Fresh implementation against Netflix MSL and Unshackle 6 | Authorised complete S01E01 download verified on the Widevine H.264 SDR web-player path |
 | `NINE` | 9Now | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) | Show catalogues and full episode URLs supported; live `--wanted` track listing verified |
 | `PLEX` | Plex | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) | Reference only; source repository is archived |
-| `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Show catalogues supported; account stream-limit retest tracked in [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
+| `PMTP` | Paramount+ Australia | Fresh implementation for movie, episode, and paginated show catalogue URLs | Show catalogues and track listing verified to 1080p; downloads blocked by Irdeto unverified-CDM licence policy ([#45](https://github.com/Artic0din/unshackle-services/issues/45)) |
 | `SBS` | SBS On Demand | [StingoDL](https://github.com/stingodl/stingodl) | Series catalogues supported; authorised complete S01E01 download verified |
 | `SEVEN` | 7plus | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) | Search and multi-season catalogues supported; authorised complete S01E01 download verified |
 | `STAN` | Stan Australia | Fresh implementation against the current web protocol | Parent-series catalogues supported; playback denial after cookie refresh tracked in [#49](https://github.com/Artic0din/unshackle-services/issues/49) |
@@ -46,7 +46,7 @@ What each **loaded** adapter can fetch today, what path it uses, and the highest
 | `HMAX` | Series/movies via cookies | DASH | Widevine (PlayReady 1080 tracked separately) | 1080p when the account advertises it; else 720p | 720p complete S01E01 on current AU account/title |
 | `NF` | Series/movies via cookies | MSL / web player | Widevine L3 | 1080p H.264 SDR web path (no HDR / Dolby Vision / PlayReady) | Complete S01E01 on H.264 SDR path |
 | `NINE` | Show pages (`--wanted`) and full episode URLs; clear streams | DASH | None (clear) | Best clear representation (typically ≤1080p) | Live `--list` on show URL (5 video tracks); complete download not re-run after show-page support |
-| `PMTP` | Movie, episode, and paginated show URLs; cookies | DASH | Widevine | Best DASH rung the account receives | Catalogue OK; tracks blocked by account stream limit ([#45](https://github.com/Artic0din/unshackle-services/issues/45)) |
+| `PMTP` | Movie, episode, and paginated show URLs; cookies | DASH | Widevine | Best DASH rung the account receives | Catalogue and track listing OK; licence blocked by unverified-CDM platform policy ([#45](https://github.com/Artic0din/unshackle-services/issues/45)) |
 | `SBS` | Series pages and episodes; clear streams | HLS | None (clear) | Best clear representation (1080p when published) | 720p complete S01E01 on a title without 1080p; earlier 1080p clear tracks also verified |
 | `SEVEN` | Search, multi-season catalogues, and episodes | DASH (preferred) / HLS | Widevine | Best DASH rung the account receives | Complete S01E01 |
 | `STAN` | Parent-series catalogues and episodes; cookies | DASH | Widevine | Best DASH rung the account receives | Catalogue OK; tracks denied after cookie refresh ([#49](https://github.com/Artic0din/unshackle-services/issues/49)) |
@@ -70,7 +70,7 @@ Unless noted, each row is one S01E01 attempt at 1080 best-available.
 | `HMAX` | PASS | Complete temp download |
 | `NF` | PASS | Complete temp download |
 | `NINE` | FAIL | Show URL rejected before [#105](https://github.com/Artic0din/unshackle-services/pull/105) |
-| `PMTP` | FAIL | Account stream limit — [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
+| `PMTP` | FAIL | Tracks listed to 1080p; licence denied by unverified-CDM platform policy — [#45](https://github.com/Artic0din/unshackle-services/issues/45) |
 | `SBS` | PASS | Complete temp download |
 | `SEVEN` | PASS | Complete temp download |
 | `STAN` | FAIL | Session/access denied — [#49](https://github.com/Artic0din/unshackle-services/issues/49) |

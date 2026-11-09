@@ -76,7 +76,6 @@ class PMTP(Service):
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.content_kind, self.content_id, self.title_path = self.parse_title_url(title)
-        self.licence_authorizations: dict[str, tuple[str, str]] = {}
         super().__init__(ctx)
         self.playready = is_playready_cdm(ctx.obj.cdm)
 
@@ -121,7 +120,7 @@ class PMTP(Service):
         return require_object(data, "catalogue metadata")
 
     @staticmethod
-    def _assignment(page: str, name: str) -> JsonObject:
+    def _assignment(page: str, name: str, *, required: bool = True) -> JsonObject | None:
         result: JsonObject | None = None
         for match in re.finditer(r"(?<![\w.])" + re.escape(name) + r"\s*=\s*", page):
             try:
@@ -130,7 +129,7 @@ class PMTP(Service):
                 raise ValueError("Paramount+ returned invalid page metadata") from None
             if isinstance(value, dict):
                 result = require_object(value, f"{name} metadata")
-        if result is None:
+        if result is None and required:
             raise ValueError(f"Paramount+ returned no {name} metadata")
         return result
 
@@ -142,6 +141,8 @@ class PMTP(Service):
         super().authenticate(cookies, credential)
         if cookies is None:
             raise ValueError("Paramount+ requires current signed-in browser cookies")
+        client = require_object(self.config.get("client"), "client configuration")
+        self.session.headers["User-Agent"] = require_string(client.get("user_agent"), "user agent")
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         page = self._request_page(require_string(endpoints.get("home"), "home endpoint"))
         checks = (
@@ -166,13 +167,21 @@ class PMTP(Service):
             raise ValueError("Paramount+ account is not entitled to this title")
         return playback, metadata
 
-    def _playback(self, title_path: str, content_id: str) -> tuple[JsonObject, JsonObject, JsonObject]:
+    def _playback(self, title_path: str, content_id: str) -> tuple[JsonObject, JsonObject | None]:
         page = self._request_page(title_path)
-        if "maximum number of streams allowed" in page:
-            raise ValueError("Paramount+ playback is blocked by the account stream limit")
-        video = self._assignment(page, "CBS.Registry.Watchlist.video")
-        playback, metadata = self._video_metadata(video, content_id)
-        return playback, metadata, video
+        playback = self._assignment(page, "player.apiMetadata", required=False)
+        if playback is None:
+            # The lock-slate string is static page furniture, so a missing playback
+            # assignment cannot be attributed to the account stream limit.
+            raise ValueError("Paramount+ returned no player.apiMetadata metadata")
+        drm = self._assignment(page, "player.drm", required=False)
+        if playback.get("contentId") != content_id:
+            raise ValueError("Paramount+ playback identity did not match the requested title")
+        if playback.get("fullEpisode") is not True or playback.get("isLive") is not False:
+            raise ValueError("Paramount+ returned a clip, trailer, or live stream")
+        if playback.get("status") != "AVAILABLE" or playback.get("expired") is True:
+            raise ValueError("Paramount+ account is not entitled to this title")
+        return playback, drm
 
     def _catalogue_entries(self, slug: str) -> list[JsonObject]:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
@@ -236,15 +245,15 @@ class PMTP(Service):
         )
 
     @staticmethod
-    def _chapter_metadata(metadata: JsonObject) -> JsonObject:
-        playback_events = metadata.get("playbackEvents")
+    def _chapter_metadata(source: JsonObject) -> JsonObject:
+        playback_events = source.get("playbackEvents")
         return {} if playback_events is None else require_object(playback_events, "chapter metadata")
 
     @classmethod
-    def _title_data(cls, title_path: str, metadata: JsonObject) -> JsonObject:
+    def _title_data(cls, title_path: str, source: JsonObject) -> JsonObject:
         return {
             "title_path": title_path,
-            "playback_events": cls._chapter_metadata(metadata),
+            "playback_events": cls._chapter_metadata(source),
         }
 
     def get_titles(self) -> Titles_T:
@@ -255,8 +264,8 @@ class PMTP(Service):
                 raise ValueError("Paramount+ has no full episodes available for this series")
             return Series(episodes)
 
-        playback, metadata, _ = self._playback(self.title_path, self.content_id)
-        title_data = self._title_data(self.title_path, metadata)
+        playback, _ = self._playback(self.title_path, self.content_id)
+        title_data = self._title_data(self.title_path, playback)
         description = playback.get("description")
         if description is not None and not isinstance(description, str):
             raise ValueError("Paramount+ returned invalid description")
@@ -296,24 +305,28 @@ class PMTP(Service):
             )
         raise ValueError("Paramount+ returned an unsupported content type")
 
-    def _widevine_authorization(self, video: JsonObject, content_id: str) -> tuple[str, str]:
-        drm = require_object(video.get("drm"), "Widevine metadata")
-        url = require_string(drm.get("url"), "Widevine licence URL")
-        session = require_string(drm.get("ls_session"), "Widevine licence session")
+    def _widevine_authorization(self, drm: JsonObject, content_id: str) -> tuple[str, str]:
+        widevine = require_object(drm.get("widevine"), "Widevine metadata")
+        url = require_string(widevine.get("url"), "Widevine licence URL")
+        header = require_object(widevine.get("header"), "Widevine licence header")
+        authorization = require_string(header.get("Authorization"), "Widevine licence authorization")
+        scheme, _, token = authorization.partition(" ")
+        if scheme != "Bearer" or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+            raise ValueError("Paramount+ returned no valid Widevine licence authorization")
         expected = require_object(self.config.get("widevine"), "Widevine configuration")
         parsed = urlsplit(url)
         if (
-            drm.get("success") is not True
+            drm.get("enabled") is not True
+            or drm.get("name") != "Widevine"
             or parsed.scheme != "https"
             or parsed.hostname != require_string(expected.get("host"), "Widevine host")
             or parsed.username
             or parsed.port
             or parsed.path != require_string(expected.get("path"), "Widevine path")
             or parse_qs(parsed.query).get("ContentId") != [content_id]
-            or not re.fullmatch(r"[A-Za-z0-9._-]+", session)
         ):
             raise ValueError("Paramount+ returned no valid Widevine licence authorization")
-        return url, session
+        return url, token
 
     @staticmethod
     def _manifest_language(manifest: DASH, title: Title_T) -> Language | None:
@@ -357,13 +370,14 @@ class PMTP(Service):
         return None
 
     def get_tracks(self, title: Title_T) -> Tracks:
-        self.licence_authorizations.pop(title.id, None)
         if self.playready:
             raise ValueError("Paramount+ web playback requires a Widevine device")
         title_data = require_object(title.data, "title data")
         title_path = require_string(title_data.get("title_path"), "title path")
-        playback, metadata, video = self._playback(title_path, title.id)
-        licence_authorization = self._widevine_authorization(video, title.id)
+        playback, drm = self._playback(title_path, title.id)
+        if drm is None:
+            raise ValueError("Paramount+ returned no player.drm metadata")
+        licence_authorization = self._widevine_authorization(drm, title.id)
         manifest_url = require_string(playback.get("streamingUrl"), "DASH manifest URL")
         parsed = urlsplit(manifest_url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or not parsed.path.endswith(".mpd"):
@@ -377,8 +391,8 @@ class PMTP(Service):
         tracks = manifest.to_tracks(language=title.language)
         if not tracks.videos or not tracks.audio:
             raise ValueError("Paramount+ returned no complete video and audio tracks")
-        title.data["playback_events"] = self._chapter_metadata(metadata)
-        self.licence_authorizations[title.id] = licence_authorization
+        title.data["playback_events"] = self._chapter_metadata(playback)
+        title.data["licence_authorization"] = licence_authorization
         return tracks
 
     def get_chapters(self, title: Title_T) -> Chapters:
@@ -392,7 +406,8 @@ class PMTP(Service):
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
         del track
-        authorization = self.licence_authorizations.get(title.id)
+        title_data = require_object(title.data, "title data")
+        authorization = title_data.get("licence_authorization")
         if authorization is None:
             raise ValueError("Paramount+ has no current licence authorization; request tracks again")
         url, session = authorization
