@@ -172,7 +172,9 @@ class DSNP(Service):
         self._set_bamsdk_headers(client_id)
         self._device_authorization = f"Bearer {self._access_token(device)}"
 
-        authenticated = self._restore_session(client_key)
+        # An explicitly supplied credential identifies the intended account, so it
+        # takes precedence over any stored session (which may belong to another one).
+        authenticated = None if credential else self._restore_session(client_key)
         if authenticated is None:
             if credential:
                 account, operation = self._credential_login(credential, self._access_token(device))

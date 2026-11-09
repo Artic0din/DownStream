@@ -66,6 +66,30 @@ def test_bootstrap_allows_overwrite_with_force(tmp_path: Path) -> None:
     assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "new"}
 
 
+def test_bootstrap_force_unlinks_the_existing_session_before_pairing(tmp_path: Path) -> None:
+    # A forced bootstrap must start a fresh pairing; if the old session file is
+    # still present the adapter refreshes that account instead of pairing a new one.
+    target = tmp_path / "dsnp-session.json"
+    target.write_text('{"refresh_token": "existing"}', encoding="utf-8")
+    existed_at_pairing: list[bool] = []
+
+    def runner(config: dict) -> None:
+        session_file = Path(config["session_file"])
+        existed_at_pairing.append(session_file.exists())
+        session_file.write_text('{"refresh_token": "new"}', encoding="utf-8")
+
+    assert bootstrap.main(["--output", str(target), "--force"], runner=runner) == 0
+    assert existed_at_pairing == [False]
+    assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "new"}
+
+
+def test_bootstrap_fails_when_pairing_stores_no_session(tmp_path: Path) -> None:
+    target = tmp_path / "dsnp-session.json"
+
+    with pytest.raises(SystemExit):
+        bootstrap.main(["--output", str(target)], runner=lambda config: None)
+
+
 def test_bootstrap_refuses_a_symlink(tmp_path: Path) -> None:
     target = tmp_path / "dsnp-session.json"
     target.symlink_to(tmp_path / "elsewhere.json")

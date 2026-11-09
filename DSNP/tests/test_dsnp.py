@@ -585,6 +585,63 @@ def test_authenticate_uses_emailed_otp_when_disney_requires_it() -> None:
     assert service._authorization == "Bearer profile-access"
 
 
+def test_authenticate_with_credentials_bypasses_the_stored_session(tmp_path: Path) -> None:
+    # An explicitly supplied credential identifies the intended account; the
+    # stored session may belong to a different account and must not win.
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}
+            ),
+            ("POST", graphql): [
+                FakeResponse(payload={"data": {"check": {"operations": ["password"], "nextOperation": "password"}}}),
+                FakeResponse(
+                    payload={
+                        "data": {
+                            "login": {
+                                "account": {
+                                    "profiles": [
+                                        {
+                                            "id": "profile-1",
+                                            "attributes": {
+                                                "isDefault": True,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                        "extensions": {"sdk": {"token": {"accessToken": "account-session"}}},
+                    }
+                ),
+                FakeResponse(
+                    payload={
+                        "data": {"switchProfile": {"account": {"id": "account-1"}}},
+                        "extensions": {"sdk": {"token": {"accessToken": "profile-session"}}},
+                    }
+                ),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    assert service._authorization == "Bearer profile-session"
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert "refreshToken" not in operations
+    assert operations == ["registerDevice", "Check", "login", "switchProfile"]
+
+
 def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
     session_file = tmp_path / "dsnp-session.json"
     session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
@@ -620,7 +677,7 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
 
 
-def test_authenticate_falls_back_to_login_when_the_stored_session_is_rejected(tmp_path: Path) -> None:
+def test_authenticate_with_credentials_ignores_a_stale_stored_session(tmp_path: Path) -> None:
     session_file = tmp_path / "dsnp-session.json"
     session_file.write_text(json.dumps({"refresh_token": "stale-refresh"}), encoding="utf-8")
     os.chmod(session_file, 0o600)
@@ -673,7 +730,7 @@ def test_authenticate_falls_back_to_login_when_the_stored_session_is_rejected(tm
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
-    assert operations == ["registerDevice", "refreshToken", "Check", "login", "switchProfile"]
+    assert operations == ["registerDevice", "Check", "login", "switchProfile"]
     assert service._authorization == "Bearer profile-session"
     assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "fresh-refresh"}
 

@@ -55,10 +55,17 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
         raise SystemExit("The session file must live outside this repository")
     if target.is_symlink():
         raise SystemExit("Refusing to write through a symbolic link")
-    if target.exists() and not args.force:
-        raise SystemExit("The session file already exists; pass --force to replace it")
+    if target.exists():
+        if not args.force:
+            raise SystemExit("The session file already exists; pass --force to replace it")
+        # A forced bootstrap must pair a fresh account; leaving the file in place
+        # would make the adapter refresh the existing session instead of pairing.
+        target.unlink()
 
     runner({"session_file": str(target)})
+
+    if not target.exists():
+        raise SystemExit("Pairing finished without storing a session; no file was written")
 
     print(f"Disney+ session stored at {target} (mode 0600).")
     print("Point services.DSNP.session_file at this path in your private unshackle configuration.")
