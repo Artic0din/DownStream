@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import base64
+import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -580,6 +583,152 @@ def test_authenticate_uses_emailed_otp_when_disney_requires_it() -> None:
     ]
     assert "saved-value" not in repr(session.calls[2:])
     assert service._authorization == "Bearer profile-access"
+
+
+def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
+                FakeResponse(
+                    payload={
+                        "data": {"refreshToken": {"activeSession": {"sessionId": "session-1"}}},
+                        "extensions": {
+                            "sdk": {"token": {"accessToken": "restored-session", "refreshToken": "rotated-refresh"}}
+                        },
+                    }
+                ),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate()
+
+    assert service._authorization == "Bearer restored-session"
+    assert [call[0:2] for call in session.calls] == [("GET", home), ("POST", register), ("POST", register)]
+    assert session.calls[2][2]["json"]["operationName"] == "refreshToken"
+    assert session.calls[2][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "rotated-refresh"}
+    assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
+
+
+def test_authenticate_falls_back_to_login_when_the_stored_session_is_rejected(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stale-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
+                FakeResponse(payload={"errors": [{"message": "invalid refresh token"}]}),
+            ],
+            ("POST", graphql): [
+                FakeResponse(payload={"data": {"check": {"operations": ["password"], "nextOperation": "password"}}}),
+                FakeResponse(
+                    payload={
+                        "data": {
+                            "login": {
+                                "account": {
+                                    "profiles": [
+                                        {
+                                            "id": "profile-1",
+                                            "attributes": {
+                                                "isDefault": True,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                        "extensions": {"sdk": {"token": {"accessToken": "account-session"}}},
+                    }
+                ),
+                FakeResponse(
+                    payload={
+                        "data": {"switchProfile": {"account": {"id": "account-1"}}},
+                        "extensions": {
+                            "sdk": {"token": {"accessToken": "profile-session", "refreshToken": "fresh-refresh"}}
+                        },
+                    }
+                ),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert operations == ["registerDevice", "refreshToken", "Check", "login", "switchProfile"]
+    assert service._authorization == "Bearer profile-session"
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "fresh-refresh"}
+
+
+def test_authenticate_stores_the_session_after_login(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}
+            ),
+            ("POST", graphql): [
+                FakeResponse(payload={"data": {"check": {"operations": ["password"], "nextOperation": "password"}}}),
+                FakeResponse(
+                    payload={
+                        "data": {
+                            "login": {
+                                "account": {
+                                    "profiles": [
+                                        {
+                                            "id": "profile-1",
+                                            "attributes": {
+                                                "isDefault": True,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                        "extensions": {"sdk": {"token": {"accessToken": "account-session"}}},
+                    }
+                ),
+                FakeResponse(
+                    payload={
+                        "data": {"switchProfile": {"account": {"id": "account-1"}}},
+                        "extensions": {
+                            "sdk": {"token": {"accessToken": "profile-session", "refreshToken": "profile-refresh"}}
+                        },
+                    }
+                ),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "profile-refresh"}
+    assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
 
 
 def test_authenticate_uses_device_pairing_without_credentials() -> None:

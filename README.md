@@ -143,6 +143,24 @@ Bare slugs are not pages on the live site, so they rely on search:
 
 If a bare slug fails, use the title's `/browse/entity-<ID>` URL.
 
+DSNP requires an interactive login (device pairing or an emailed code) that unattended workers cannot complete on every run.
+Create a private session once, outside this repository, with the supported bootstrap:
+
+```console
+$ uv run python -m DSNP.bootstrap --output ~/.config/unshackle/dsnp-session.json
+```
+
+Approve the shown code at <https://www.disneyplus.com/begin> while signed in; the bootstrap stores the account refresh token with mode `0600`.
+Then point the private configuration at the file, and later runs refresh it silently without another interactive login:
+
+```yaml
+services:
+  DSNP:
+    session_file: /home/user/.config/unshackle/dsnp-session.json
+```
+
+Keep the session file and account credentials outside this repository, and never commit or log them.
+
 NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
 
 TEN also requires its public client signing value in private configuration:

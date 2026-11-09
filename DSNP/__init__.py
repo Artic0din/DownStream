@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import stat
+import tempfile
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import SplitResult, quote, urlsplit
 
 import click
+import requests
 from langcodes import Language
 from requests import Response
 
@@ -166,20 +172,71 @@ class DSNP(Service):
         self._set_bamsdk_headers(client_id)
         self._device_authorization = f"Bearer {self._access_token(device)}"
 
-        if credential:
-            account, operation = self._credential_login(credential, self._access_token(device))
-            profile_id = self._default_profile(account, operation)
-            authenticated = self._graphql(
-                self._endpoint("graphql"),
-                "switchProfile",
-                self.SWITCH_PROFILE_QUERY,
-                {"input": {"profileId": profile_id}},
-                self._access_token(account),
-            )
-        else:
-            authenticated = self._device_login(device, region, client_key)
+        authenticated = self._restore_session(client_key)
+        if authenticated is None:
+            if credential:
+                account, operation = self._credential_login(credential, self._access_token(device))
+                profile_id = self._default_profile(account, operation)
+                authenticated = self._graphql(
+                    self._endpoint("graphql"),
+                    "switchProfile",
+                    self.SWITCH_PROFILE_QUERY,
+                    {"input": {"profileId": profile_id}},
+                    self._access_token(account),
+                )
+            else:
+                authenticated = self._device_login(device, region, client_key)
 
         self._authorization = f"Bearer {self._access_token(authenticated)}"
+        self._store_session(authenticated)
+
+    def _session_path(self) -> Path | None:
+        configured = self.config.get("session_file")
+        if not isinstance(configured, str) or not configured:
+            return None
+        return Path(configured).expanduser()
+
+    def _restore_session(self, client_key: str) -> JsonObject | None:
+        path = self._session_path()
+        if path is None:
+            return None
+        try:
+            file_stat = path.stat()
+            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
+                raise ValueError("unsafe permissions")
+            state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
+            refresh_token = require_string(state.get("refresh_token"), "stored session")
+        except (OSError, TypeError, ValueError):
+            return None
+        try:
+            return self._graphql(
+                self._endpoint("register"),
+                "refreshToken",
+                self.REFRESH_TOKEN_QUERY,
+                {"input": {"refreshToken": refresh_token}},
+                client_key,
+            )
+        except (ValueError, requests.RequestException):
+            return None
+
+    def _store_session(self, payload: JsonObject) -> None:
+        path = self._session_path()
+        if path is None:
+            return
+        try:
+            refresh_token = self._refresh_token(payload)
+        except ValueError:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file_descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
+        try:
+            os.fchmod(file_descriptor, 0o600)
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
+                json.dump({"refresh_token": refresh_token}, temporary_file)
+            os.replace(temporary_path, path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
 
     def _set_bamsdk_headers(self, client_id: str) -> None:
         bamsdk = require_object(self.config.get("bamsdk"), "BAMSDK configuration")
