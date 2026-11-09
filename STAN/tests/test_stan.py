@@ -100,6 +100,9 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance.session = StubSession(responses)
     instance.track_request = TrackRequest()
     instance._session_value = "synthetic-session"
+    instance._cookie_token = "synthetic-cookie"
+    instance._playback_token = "synthetic-session"
+    instance._playback_token_expiry = time.time() + 3600
     instance._endpoints = {
         "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
         "search": {"v12": "https://api.stan.com.au/search/v12"},
@@ -127,18 +130,20 @@ def login_endpoints() -> dict[str, object]:
 
 
 def test_authentication_accepts_current_cookie_and_loads_live_endpoints() -> None:
-    playback_value = encoded_session(int(time.time()) + 3600)
     instance = service(
         "51543",
         [
             StubResponse(login_endpoints()),
-            StubResponse({"jwToken": playback_value}),
         ],
     )
 
-    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
+    cookie_value = encoded_session(int(time.time()) + 60)
+    instance.authenticate(cookie_jar(cookie_value), None)
 
-    assert instance._session_value == playback_value
+    # The exchange is deferred until playback: catalogue operations only need
+    # the cookie token, and a login-service outage must not block them.
+    assert instance._session_value == cookie_value
+    assert len(instance.session.calls) == 1  # config fetch only, no exchange
     assert instance._endpoints["cat"]["v12"].endswith("/programs/v1/legacy")
     assert instance.session.headers["Origin"] == "https://app.stan.com.au"
 
@@ -150,8 +155,8 @@ def test_authentication_rejects_expired_cookie() -> None:
         instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
 
 
-def test_authentication_exchanges_cookie_for_a_playback_session() -> None:
-    cookie_value = encoded_session(int(time.time()) + 60)
+def test_playback_session_is_exchanged_lazily_and_cached_until_expiry() -> None:
+    cookie_value = encoded_session(int(time.time()) + 3600)
     playback_value = encoded_session(int(time.time()) + 3600)
     instance = service(
         "51543",
@@ -160,17 +165,47 @@ def test_authentication_exchanges_cookie_for_a_playback_session() -> None:
             StubResponse({"jwToken": playback_value, "userId": "user-id"}),
         ],
     )
-
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
     instance.authenticate(cookie_jar(cookie_value), None)
+
+    token = instance._playback_session()
 
     method, url, kwargs = instance.session.calls[1]
     assert method == "POST"
     assert url == "https://api.stan.com.au/login/v1/sessions/web/app"
     assert kwargs["data"] == {"jwToken": cookie_value}
-    assert instance._session_value == playback_value
+    assert token == playback_value
+    # Cached while valid: a second request performs no further exchange.
+    assert instance._playback_session() == playback_value
+    assert len(instance.session.calls) == 2
 
 
-def test_authentication_rejects_a_denied_session_exchange() -> None:
+def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> None:
+    cookie_value = encoded_session(int(time.time()) + 3600)
+    first_value = encoded_session(int(time.time()) + 10)
+    second_value = encoded_session(int(time.time()) + 3600)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": first_value}),
+            StubResponse({"jwToken": second_value}),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._playback_session() == first_value
+    # The first token is inside the refresh margin almost immediately.
+    instance._playback_token_expiry = time.time() - 1
+    assert instance._playback_session() == second_value
+    assert len(instance.session.calls) == 3
+    assert instance.session.calls[2][2]["data"] == {"jwToken": cookie_value}
+
+
+def test_playback_session_denial_surfaces_at_playback_not_at_login() -> None:
     instance = service(
         "51543",
         [
@@ -179,11 +214,14 @@ def test_authentication_rejects_a_denied_session_exchange() -> None:
         ],
     )
 
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
     with pytest.raises(ValueError, match="cookies"):
-        instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
+        instance._playback_session()
 
 
-def test_authentication_requires_the_exchanged_playback_token() -> None:
+def test_playback_session_requires_the_exchanged_token_field() -> None:
     instance = service(
         "51543",
         [
@@ -192,8 +230,11 @@ def test_authentication_requires_the_exchanged_playback_token() -> None:
         ],
     )
 
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
     with pytest.raises(ValueError, match="session"):
-        instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
+        instance._playback_session()
 
 
 def test_episode_input_resolves_parent_series_catalogue() -> None:

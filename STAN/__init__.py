@@ -34,6 +34,22 @@ from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
 JsonObject = dict[str, object]
 
 
+def _jwt_expiry(token: str) -> float | None:
+    """Return the JWT exp claim as a POSIX timestamp, or None when unreadable."""
+    try:
+        payload_segment = token.split(".")[1]
+        payload_segment += "=" * (-len(payload_segment) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload_segment))
+        if not isinstance(claims, dict):
+            return None
+        expiry = claims.get("exp")
+        if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
+            return None
+        return float(expiry)
+    except (IndexError, TypeError, binascii.Error, json.JSONDecodeError):
+        return None
+
+
 def require_object(value: object, name: str) -> JsonObject:
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         raise ValueError(f"Stan returned invalid {name}")
@@ -79,6 +95,9 @@ class STAN(Service):
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
         self._session_value = ""
+        self._cookie_token = ""
+        self._playback_token = ""
+        self._playback_token_expiry = 0.0
         self._endpoints: JsonObject = {}
         self._stream_leases: list[StreamLease] = []
         self._stream_cleanups: list[weakref.finalize] = []
@@ -99,6 +118,7 @@ class STAN(Service):
         if expiry <= time.time():
             raise ValueError("Stan session expired; sign in and export STAN.txt again")
 
+        self._cookie_token = session_value
         self._session_value = session_value
         self.session.headers.update(
             {
@@ -111,14 +131,23 @@ class STAN(Service):
         endpoints = require_object(config.get("endpoints"), "endpoint configuration")
         self._endpoints = self._request_json("GET", require_string(endpoints.get("config"), "configuration URL"))
 
-        # The cookie token authorizes catalogue reads, but playback requires a freshly minted
-        # app-session token; the concurrency service rejects the cookie token with
-        # Streamco.Concurrency.InvalidMPXToken (provider shortCode L9, "session expired").
+    def _playback_session(self) -> str:
+        """Return a freshly minted app-session token for playback.
+
+        The cookie token authorizes catalogue reads, but playback requires the
+        exchange token; the concurrency service rejects the cookie token with
+        Streamco.Concurrency.InvalidMPXToken (provider shortCode L9, "session
+        expired"). The exchange is deferred until the first stream so catalogue
+        operations survive a login-service outage, and the exchanged token is
+        refreshed once its JWT expiry (or a conservative fallback TTL) passes.
+        """
+        if self._playback_token and self._playback_token_expiry > time.time() + 60:
+            return self._playback_token
         exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
         try:
             exchange_response = self.session.post(
                 exchange_url,
-                data={"jwToken": session_value},
+                data={"jwToken": self._cookie_token},
                 headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
@@ -130,7 +159,11 @@ class STAN(Service):
         if exchange_response.status_code >= 400:
             raise ValueError("Stan session exchange failed; check account access")
         exchanged = require_object(exchange_payload, "session exchange")
-        self._session_value = require_string(exchanged.get("jwToken"), "exchanged session token")
+        token = require_string(exchanged.get("jwToken"), "exchanged session token")
+        self._playback_token = token
+        self._session_value = token
+        self._playback_token_expiry = _jwt_expiry(token) or (time.time() + 30 * 60)
+        return token
 
     def search(self) -> Generator[SearchResult, None, None]:
         payload = self._request_json("GET", f"{self._endpoint('search', 'v12')}/search", params={"q": self.title})
@@ -205,12 +238,13 @@ class STAN(Service):
 
         client_id = str(uuid.uuid4())
         concurrency_url = self._endpoint("concurrency", "v1")
+        playback_token = self._playback_session()
         payload = self._request_json(
             "POST",
             f"{concurrency_url}/streams",
             params={
                 "programId": str(title.id),
-                "jwToken": self._session_value,
+                "jwToken": playback_token,
                 "clientId": client_id,
                 "cid": str(uuid.uuid4()),
                 "format": "dash",
@@ -231,7 +265,7 @@ class STAN(Service):
         )
         lease = StreamLease(
             concurrency_url,
-            self._session_value,
+            playback_token,
             client_id,
             require_object(payload.get("concurrency"), "stream session"),
             self.session,
