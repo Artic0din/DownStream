@@ -322,7 +322,9 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     assert url == PLAYBACK_URL
     assert request["json"] == {}
     assert request["params"]["PlayerId"] == "@dazn/peng-html5-core/web/web"
-    assert request["params"]["Platform"] == "web"
+    assert request["params"]["Platform"] == "androidtv"
+    assert request["params"]["Model"] == "SHIELD Android TV"
+    assert request["params"]["Manufacturer"] == "NVIDIA"
     assert request["headers"]["X-DAZNID"] == "user-id"
     assert session.headers["User-Agent"] == CONFIG["client"]["user_agent"]
     assert "X-DAZNID" not in session.headers
