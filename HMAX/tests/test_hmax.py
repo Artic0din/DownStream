@@ -10,7 +10,7 @@ from langcodes import Language
 from requests.cookies import RequestsCookieJar
 from yaml import safe_load
 
-from HMAX import HMAX
+from HMAX import HMAX, playready_max_security_level
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.tracks import Chapters, Tracks, Video
@@ -95,6 +95,7 @@ def service_with(title: str, session: FakeSession) -> HMAX:
     service.session = session
     service.device_id = "device-id"
     service.drm_system = "widevine"
+    service.playready_security_level = "sl2000"
     service._api_headers = {}
     return service
 
@@ -317,6 +318,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
             }
         ],
         "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "manifest": {"url": "https://cdn.example.test/primary.mpd"},
         "fallback": {"manifest": {"url": "https://cdn.example.test/manifest.mpd"}},
     }
     session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
@@ -337,7 +339,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
     assert title.language == Language.get("en-AU")
     assert title.data["annotations"] == playback["videos"][0]["annotations"]
     assert video.data["hmax_license_url"] == "https://license.example.test/widevine"
-    from_url.assert_called_once_with(url="https://cdn.example.test/manifest.mpd", session=session)
+    from_url.assert_called_once_with(url="https://cdn.example.test/primary.mpd", session=session)
     request_body = session.calls[0][2]["json"]
     assert session.calls[0][2]["headers"] == service._api_headers
     assert request_body["editId"] == "edit-1"
@@ -351,7 +353,8 @@ def test_get_tracks_rejects_non_https_provider_urls() -> None:
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
         "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
-        "fallback": {"manifest": {"url": "http://cdn.example.test/manifest.mpd"}},
+        "manifest": {"url": "http://cdn.example.test/primary.mpd"},
+        "fallback": {"manifest": {"url": "https://cdn.example.test/manifest.mpd"}},
     }
     service = service_with(
         "show/show-id",
@@ -360,6 +363,89 @@ def test_get_tracks_rejects_non_https_provider_urls() -> None:
 
     with pytest.raises(ValueError, match="manifest URL must use HTTPS"):
         service.get_tracks(SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en")))
+
+
+def test_playready_playback_body_requests_sl3000() -> None:
+    playback_url = CONFIG["endpoints"]["playback"]
+    playback = {
+        "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
+        "drm": {"schemes": {"playready": {"licenseUrl": "https://license.example.test/playready"}}},
+        "manifest": {"url": "https://cdn.example.test/primary.mpd"},
+    }
+    session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
+    service = service_with("show/show-id", session)
+    service.drm_system = "playready"
+    service.playready_security_level = "sl3000"
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+    video = Video(url="https://cdn.example.test/video.mp4", language="en", id_="video-1")
+    tracks = Tracks(video)
+    manifest = SimpleNamespace(to_tracks=lambda **_: tracks)
+
+    with patch("HMAX.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    request_body = session.calls[0][2]["json"]
+    assert request_body["capabilities"]["contentProtection"] == {
+        "contentDecryptionModules": [
+            {
+                "drmKeySystem": "playready",
+                "maxSecurityLevel": "sl3000",
+            }
+        ]
+    }
+
+
+def test_playready_playback_body_uses_configured_security_level() -> None:
+    playback_url = CONFIG["endpoints"]["playback"]
+    playback = {
+        "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
+        "drm": {"schemes": {"playready": {"licenseUrl": "https://license.example.test/playready"}}},
+        "manifest": {"url": "https://cdn.example.test/primary.mpd"},
+    }
+    session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
+    service = service_with("show/show-id", session)
+    service.drm_system = "playready"
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+    video = Video(url="https://cdn.example.test/video.mp4", language="en", id_="video-1")
+    tracks = Tracks(video)
+    manifest = SimpleNamespace(to_tracks=lambda **_: tracks)
+
+    with patch("HMAX.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    request_body = session.calls[0][2]["json"]
+    assert request_body["capabilities"]["contentProtection"] == {
+        "contentDecryptionModules": [
+            {
+                "drmKeySystem": "playready",
+                "maxSecurityLevel": "sl2000",
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("security_level", "expected"),
+    [
+        (3000, "sl3000"),
+        ("3000", "sl3000"),
+        (2000, "sl2000"),
+        (150, "sl2000"),
+        (None, "sl2000"),
+        ("invalid", "sl2000"),
+    ],
+)
+def test_playready_max_security_level_matches_cdm(security_level: object, expected: str) -> None:
+    cdm = SimpleNamespace(security_level=security_level)
+
+    assert playready_max_security_level(cdm) == expected
+
+
+def test_playready_max_security_level_handles_missing_attribute() -> None:
+    assert playready_max_security_level(SimpleNamespace()) == "sl2000"
+    assert playready_max_security_level(None) == "sl2000"
 
 
 def test_drm_hooks_forward_challenges_unchanged() -> None:

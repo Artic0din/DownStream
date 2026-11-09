@@ -50,6 +50,21 @@ def require_integer(value: object, name: str) -> int:
     return value
 
 
+def playready_max_security_level(cdm: object) -> str:
+    """Return the highest PlayReady security level the CDM can decrypt.
+
+    The HBO Max playback request advertises this value, so it must not exceed
+    the selected CDM's level or licences may arrive that it cannot decrypt.
+    Falls back to sl2000 when the level is unknown, matching the most common
+    PlayReady device tier.
+    """
+    try:
+        level = int(getattr(cdm, "security_level", None) or 0)
+    except (TypeError, ValueError):
+        level = 0
+    return "sl3000" if level >= 3000 else "sl2000"
+
+
 class HMAX(Service):
     """Fetch HBO Max metadata, DASH tracks, chapters, and DRM licences."""
 
@@ -68,7 +83,9 @@ class HMAX(Service):
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.content_type, self.content_id = self.parse_title(title)
         self.device_id = str(uuid.uuid4())
-        self.drm_system = "playready" if is_playready_cdm(getattr(ctx.obj, "cdm", None)) else "widevine"
+        cdm = getattr(ctx.obj, "cdm", None)
+        self.drm_system = "playready" if is_playready_cdm(cdm) else "widevine"
+        self.playready_security_level = playready_max_security_level(cdm)
         self._api_headers: dict[str, str] = {}
         super().__init__(ctx)
 
@@ -325,8 +342,7 @@ class HMAX(Service):
         schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
         scheme = require_object(schemes.get(self.drm_system), f"{self.drm_system} DRM scheme")
         license_url = self.https_url(scheme.get("licenseUrl"), "licence")
-        fallback = require_object(playback.get("fallback"), "fallback playback")
-        manifest = require_object(fallback.get("manifest"), "fallback manifest")
+        manifest = require_object(playback.get("manifest"), "playback manifest")
         manifest_url = self.https_url(manifest.get("url"), "manifest")
 
         tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
@@ -342,7 +358,7 @@ class HMAX(Service):
         height = require_integer(device.get("height"), "device height")
         drm_module: JsonObject = {"drmKeySystem": self.drm_system}
         if self.drm_system == "playready":
-            drm_module["maxSecurityLevel"] = "sl2000"
+            drm_module["maxSecurityLevel"] = self.playready_security_level
 
         return {
             "appBundle": require_string(device.get("app_bundle"), "application bundle"),

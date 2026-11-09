@@ -19,23 +19,23 @@ time_zone: Australia/Melbourne
 
 device:
   headers:
-    User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0
-    x-disco-client: "WEB:NT 10.0:hbomax:7.8.0"
+    User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.2903.99
+    x-disco-client: "ANDROIDTV:15:hbomax:7.8.0"
     x-disco-params: realm=bolt,bid=beam,features=ar
-    x-device-info: "hbomax/7.8.0 (desktop/desktop; Windows/NT 10.0; {device_id})"
+    x-device-info: "hbomax/7.8.0 (tv/tv; Android/15; {device_id})"
   playback:
     app_bundle: hbomax
     platform: WEB
-    device_type: web
-    make: desktop
-    model: desktop
-    browser: Firefox
-    browser_version: "153.0"
+    device_type: tv
+    make: Samsung
+    model: QE65Q80C
+    browser: Edge
+    browser_version: "131.0"
     os_name: Windows
     os_version: NT 10.0
     player_sdk: Beam Player Desktop
     player_version: 7.8.0
     media_engine: GLUON_BROWSER
     media_engine_version: 9.0.0
-    width: 1920
-    height: 1080
+    width: 3840
+    height: 2160
