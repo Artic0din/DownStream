@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Parsed the HBO Max primary playback manifest with an Android TV device profile, unlocking the 1080p-and-above ladder and PlayReady offers; verified end-to-end with a 1080p H.265 and DD+ Atmos download.
+- Requested Binge playback through the Android TV profile so entitled 1080p tracks and licences are offered; verified with a complete 1080p download.
+- Exchanged Stan's cookie token for a real playback session at the web login endpoint before stream requests, matching the browser player.
+- Read the Paramount+ player bootstrap and sent a browser user agent so playback requests match the current site contract.
 - 9Now numbered seasons are named `SxxExx` with no air year. The air date and its year are passed through only for a year-numbered daily season, which is the case Unshackle names by date.
 - Apple TV+ account tokens no longer follow a redirect off HTTPS `apple.com`, including an `http://` URL on an Apple host. Only this account's own `Authorization` and `media-user-token` are removed. A redirect that returns to HTTPS `apple.com` gets `media-user-token` back; `requests` does not restore `Authorization` after a host change. The cookie still stays in the jar for `*.apple.com`, because the home page, API, and licence calls have not been shown to work without it.
 - Amazon Widevine/PlayReady licence posts now send the web `sessionHandoff` field Amazon expects (instead of `sessionHandoffToken`), and HTTP rejections surface the provider message instead of a bare 403.
@@ -42,6 +46,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added a supported Binge session importer (`BINGE.bootstrap`) that validates a captured authorisation pair and stores it privately with mode `0600`.
+- Added Disney+ session persistence: a one-time pairing bootstrap (`DSNP.bootstrap`) stores the account refresh token, and later runs restore and rotate it without another interactive login.
 - Added Disney+ series and movie page URLs as accepted titles, resolved to their entity through the public redirect or an exact-title search.
 - Added a GitHub Actions workflow that runs the repository-wide test suite on pull requests and main.
 - Added a fresh Paramount+ Australia service for cookie-authenticated movie and episode metadata, DASH tracks, chapters, and Widevine licences.
