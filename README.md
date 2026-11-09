@@ -111,8 +111,25 @@ Registered-device UHD and HDR flows are outside the current implementation.
 NF uses browser cookies and the Widevine H.264 SDR web-player path.
 HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
 
-BINGE requires a private `services.BINGE.session_file` with mode `0600`.
-The supported bootstrap flow is tracked in [issue #41](https://github.com/Artic0din/unshackle-services/issues/41).
+BINGE requires a private `services.BINGE.session_file` with mode `0600`, stored outside this repository.
+Create or refresh it with the supported import flow:
+
+1. Sign in at <https://binge.com.au> in a desktop browser.
+2. Open the developer tools network panel, filter for `indazn`, and pick any API request.
+3. Copy the request's `Authorization` header value and its `x-dazn-device` header value.
+4. From the repository root, run `uv run python -m BINGE.bootstrap --output ~/.config/unshackle/binge-session.json` and paste both values at the hidden prompts.
+
+The importer validates the pair against the provider, then writes the private file with mode `0600`; pass `--force` to replace an existing file.
+Tokens rotate, so capture shortly before importing, and re-import if the file ever becomes invalid.
+Then point the private configuration at the file:
+
+```yaml
+services:
+  BINGE:
+    session_file: /home/user/.config/unshackle/binge-session.json
+```
+
+Keep the session file, the captured values, and account credentials outside this repository, and never commit or log them.
 
 DSNP accepts an entity ID, a browse/entity URL, or an HTTPS `disneyplus.com` page URL with an optional locale:
 
