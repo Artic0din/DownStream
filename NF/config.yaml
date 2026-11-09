@@ -4,6 +4,14 @@ endpoints:
   metadata: https://www.netflix.com/nq/website/memberapi/release/metadata
   manifest: https://www.netflix.com/msl/playapi/cadmium/licensedmanifest/1
   license: https://www.netflix.com/nq/msl_v1/cadmium/pbo_licenses/%5E1.0.0/router
+  android_appboot: https://android15.appboot.netflix.com/appboot/NFANDROID1-PRV-P-
+  android_handshake: https://android.prod.ftl.netflix.com/nq/androidui/pbo_license/~1.0.0/router
+  android_verify: https://android.prod.ftl.netflix.com/nq/androidui/samurai/v1/config
+
+android:
+  user_agent: com.netflix.mediaclient/63988 (Linux; U; Android 15; en_US; SM-F711N; Build/AP3A.240905.015.A2; Cronet/143.0.7445.0)
+  app_version: "9.60.0"
+  device_model: SM-F711N
 
 profiles:
   video:
@@ -14,6 +22,16 @@ profiles:
     - playready-h264hpl22-dash
     - playready-h264hpl30-dash
     - playready-h264hpl31-dash
+    - playready-h264hpl40-dash
+  # Android-app path: SD profiles are requested first, then the HD hpl40 set.
+  # The license URL and PSSH must be taken from the SD response.
+  video_sd:
+    - playready-h264bpl30-dash
+    - playready-h264mpl30-dash
+    - playready-h264hpl22-dash
+    - playready-h264hpl30-dash
+    - playready-h264hpl31-dash
+  video_hd:
     - playready-h264hpl40-dash
   audio:
     - heaac-2-dash

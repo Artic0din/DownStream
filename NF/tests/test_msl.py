@@ -68,8 +68,15 @@ class FakeMslSession:
         self.user_auth: dict[str, object] | None = None
         self.posts = 0
 
-    def post(self, url: str, *, data: str, params: dict[str, object] | None = None) -> FakeResponse:
-        del url, params
+    def post(
+        self,
+        url: str,
+        *,
+        data: str,
+        params: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> FakeResponse:
+        del url, params, headers
         self.posts += 1
         objects = decode_objects(data)
         if self.posts == 1:

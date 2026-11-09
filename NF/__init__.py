@@ -24,6 +24,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 
+from .android import AndroidSession
 from .msl import MslClient
 
 
@@ -109,12 +110,14 @@ def _subtitle_url(download: JsonObject) -> str:
 class NF(Service):
     """Netflix (https://www.netflix.com).
 
-    Accepts a Netflix title ID or URL. Authentication uses browser cookies.
-    This service implements the Widevine H.264 SDR web-player path.
+    Accepts a Netflix title ID or URL. Authentication uses account credentials
+    (email:password) via the Android-app session path, which unlocks 1080p
+    (playready-h264hpl40-dash). Browser cookies remain as a fallback that uses
+    the web-player path, which Netflix caps at 540p.
     """
 
     ALIASES = ("Netflix",)
-    AUTH_METHODS = ("cookies",)
+    AUTH_METHODS = ("cookies", "credentials")
     ID_RE = re.compile(r"\d+")
     LANGUAGE_OVERRIDES = {"es": "es-419", "pt": "pt-PT"}
 
@@ -133,6 +136,7 @@ class NF(Service):
         self._manifest_challenge = ""
         self._user_auth: JsonObject = {}
         self._msl: MslClient | None = None
+        self._android: AndroidSession | None = None
 
     @classmethod
     def parse_title(cls, value: str) -> str:
@@ -156,15 +160,18 @@ class NF(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        if not cookies:
-            raise EnvironmentError("Netflix requires NetflixId and SecureNetflixId browser cookies")
         if not is_widevine_cdm(self.cdm):
             raise ValueError("Netflix currently requires a Widevine CDM")
+        if credential:
+            self._authenticate_android(credential)
+            return
         cookie_values = self.session.cookies.get_dict()
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
         if not netflix_id or not secure_netflix_id:
-            raise EnvironmentError("Netflix requires NetflixId and SecureNetflixId browser cookies")
+            raise EnvironmentError(
+                "Netflix requires account credentials or NetflixId and SecureNetflixId browser cookies"
+            )
 
         self.esn = f"NFCDIE-03-{secrets.token_hex(15).upper()}"
         self._manifest_challenge = self._create_manifest_challenge()
@@ -173,6 +180,24 @@ class NF(Service):
             "scheme": "NETFLIXID",
             "authdata": {"netflixid": netflix_id, "securenetflixid": secure_netflix_id},
         }
+
+    def _authenticate_android(self, credential: Credential) -> None:
+        device_type = str(getattr(self.cdm, "device_type", ""))
+        if not device_type.endswith("ANDROID"):
+            raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
+        cached = self.cache.get(f"android_session_{credential.sha1}")
+        if cached and not cached.expired and cached.data:
+            self._android = AndroidSession.from_cache(self.session, cached.data)
+        if self._android is None:
+            self._android = AndroidSession.bootstrap(
+                session=self.session,
+                cdm=self.cdm,
+                config=self.config,
+                username=credential.username,
+                password=credential.password,
+            )
+            cached.set(self._android.cache_data(), expiration=self._android.expires)
+        self._user_auth = self._android.user_auth
 
     def _create_manifest_challenge(self) -> str:
         pssh = PSSH.new(system_id=Cdm.uuid, init_data=MANIFEST_PSSH_DATA)
@@ -256,6 +281,8 @@ class NF(Service):
         return self._tracks_from_manifest(manifest, original_language)
 
     def _request_manifest(self, title: Title_T) -> object:
+        if self._android is not None:
+            return self._request_manifest_android(title)
         profiles_config = require_object(self.config.get("profiles"), "profile configuration")
         profile_groups = [
             require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("video", "audio", "subtitles")
@@ -315,6 +342,106 @@ class NF(Service):
             user_auth=self._user_auth,
         )
 
+    def _request_manifest_android(self, title: Title_T) -> JsonObject:
+        """Two-request Android manifest: SD profiles, then the HD hpl40 profile.
+
+        Netflix returns a different license URL in each response, and only the
+        SD response's URL accepts the Widevine challenge (the HD one fails with
+        playapi-1049 NoKeysInLicenseResponse), so the merged manifest keeps the
+        SD response's links while combining video tracks from both.
+        """
+        profiles_config = require_object(self.config.get("profiles"), "profile configuration")
+        base_profiles = sorted(
+            {
+                require_string(value, "profile")
+                for value in chain.from_iterable(
+                    require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("audio", "subtitles")
+                )
+            }
+        )
+        title_data = require_object(title.data, "title data")
+        viewable_id = title_data.get("episodeId", title_data.get("id", title.id))
+        if not isinstance(viewable_id, (int, str)):
+            raise ValueError("Netflix returned invalid viewable ID")
+
+        def application_data(video_kind: str) -> JsonObject:
+            profiles = base_profiles + [
+                require_string(value, "profile")
+                for value in require_list(profiles_config.get(video_kind), f"{video_kind} profiles")
+            ]
+            return {
+                "version": 2,
+                "url": "/manifest",
+                "id": int(time.time() * 1000000),
+                "languages": ["en-US"],
+                "params": {
+                    "type": "standard",
+                    "manifestVersion": "v2",
+                    "viewableId": viewable_id,
+                    "profiles": profiles,
+                    "flavor": "STANDARD",
+                    "drmType": "widevine",
+                    "drmVersion": 25,
+                    "usePsshBox": True,
+                    "isBranching": False,
+                    "useHttpsStreams": True,
+                    "imageSubtitleHeight": 1080,
+                    "supportsPreReleasePin": True,
+                    "showAllSubDubTracks": True,
+                    "videoOutputInfo": [
+                        {
+                            "type": "DigitalVideoOutputDescriptor",
+                            "outputType": "unknown",
+                            "supportedHdcpVersions": ["2.2"],
+                            "isHdcpEngaged": True,
+                        }
+                    ],
+                    "titleSpecificData": {str(viewable_id): {"unletterboxed": True}},
+                    "isUIAutoPlay": True,
+                    "isNonMember": False,
+                    "desiredVmaf": "plus_lts",
+                    "desiredSegmentVmaf": "plus_lts",
+                    "requestSegmentVmaf": False,
+                    "contentPlaygraph": ["v2"],
+                    "useBetterTextUrls": True,
+                },
+            }
+
+        android = self._android_session()
+        sd_manifest = require_object(
+            android.msl.request(
+                self._endpoint("manifest"),
+                params={},
+                application_data=application_data("video_sd"),
+                user_auth=self._user_auth,
+            ),
+            "SD manifest",
+        )
+        hd_manifest = require_object(
+            android.msl.request(
+                self._endpoint("manifest"),
+                params={},
+                application_data=application_data("video_hd"),
+                user_auth=self._user_auth,
+            ),
+            "HD manifest",
+        )
+        merged = dict(hd_manifest)
+        merged["video_tracks"] = require_list(sd_manifest.get("video_tracks"), "SD video tracks") + require_list(
+            hd_manifest.get("video_tracks"), "HD video tracks"
+        )
+        merged["links"] = require_object(sd_manifest.get("links"), "SD manifest links")
+        if not merged.get("audio_tracks"):
+            merged["audio_tracks"] = sd_manifest.get("audio_tracks", [])
+        if not merged.get("timedtexttracks"):
+            merged["timedtexttracks"] = sd_manifest.get("timedtexttracks", [])
+        return merged
+
+    def _android_session(self) -> AndroidSession:
+        if self._android is None:
+            raise RuntimeError("Netflix Android session is not authenticated")
+        return self._android
+
     def _tracks_from_manifest(self, manifest: JsonObject, original_language: Language) -> Tracks:
         tracks = Tracks()
         links = require_object(manifest.get("links"), "manifest links")
@@ -335,37 +462,38 @@ class NF(Service):
         video_groups = require_list(manifest.get("video_tracks"), "video tracks")
         if not video_groups:
             raise ValueError("Netflix returned no video tracks")
-        group = require_object(video_groups[0], "video track group")
-        drm_header = require_object(group.get("drmHeader"), "DRM header")
-        pssh = PSSH(require_string(drm_header.get("bytes"), "DRM header bytes"))
-        for stream_value in require_list(group.get("streams"), "video streams"):
-            stream = require_object(stream_value, "video stream")
-            profile = require_string(stream.get("content_profile"), "video profile")
-            urls = require_list(stream.get("urls"), "video URLs")
-            url = require_string(require_object(urls[0], "video URL").get("url"), "video URL")
-            fps = None
-            if "framerate_value" in stream and "framerate_scale" in stream:
-                fps = require_number(stream.get("framerate_value"), "frame rate") / require_number(
-                    stream.get("framerate_scale"), "frame-rate scale"
+        for group_value in video_groups:
+            group = require_object(group_value, "video track group")
+            drm_header = require_object(group.get("drmHeader"), "DRM header")
+            pssh = PSSH(require_string(drm_header.get("bytes"), "DRM header bytes"))
+            for stream_value in require_list(group.get("streams"), "video streams"):
+                stream = require_object(stream_value, "video stream")
+                profile = require_string(stream.get("content_profile"), "video profile")
+                urls = require_list(stream.get("urls"), "video URLs")
+                url = require_string(require_object(urls[0], "video URL").get("url"), "video URL")
+                fps = None
+                if "framerate_value" in stream and "framerate_scale" in stream:
+                    fps = require_number(stream.get("framerate_value"), "frame rate") / require_number(
+                        stream.get("framerate_scale"), "frame-rate scale"
+                    )
+                tracks.add(
+                    Video(
+                        id_=require_string(stream.get("downloadable_id"), "video ID"),
+                        url=url,
+                        codec=_video_codec(profile),
+                        range_=Video.Range.SDR,
+                        bitrate=require_number(stream.get("bitrate"), "video bitrate") * 1000,
+                        width=int(require_number(stream.get("res_w"), "video width")),
+                        height=int(require_number(stream.get("res_h"), "video height")),
+                        fps=fps,
+                        language=original_language,
+                        edition=profile,
+                        drm=[Widevine(pssh=pssh, kid=require_string(stream.get("drmHeaderId"), "DRM key ID"))],
+                        data={"license_url": license_url},
+                        needs_repack=True,
+                        session=self.session,
+                    )
                 )
-            tracks.add(
-                Video(
-                    id_=require_string(stream.get("downloadable_id"), "video ID"),
-                    url=url,
-                    codec=_video_codec(profile),
-                    range_=Video.Range.SDR,
-                    bitrate=require_number(stream.get("bitrate"), "video bitrate") * 1000,
-                    width=int(require_number(stream.get("res_w"), "video width")),
-                    height=int(require_number(stream.get("res_h"), "video height")),
-                    fps=fps,
-                    language=original_language,
-                    edition=profile,
-                    drm=[Widevine(pssh=pssh, kid=require_string(stream.get("drmHeaderId"), "DRM key ID"))],
-                    data={"license_url": license_url},
-                    needs_repack=True,
-                    session=self.session,
-                )
-            )
 
     def _add_audio_tracks(
         self,
@@ -473,28 +601,52 @@ class NF(Service):
         del title
         track_data = require_object(track.data, "track data")
         license_url = require_string(track_data.get("license_url"), "licence URL")
-        result = self._msl_client().request(
-            self._endpoint("license"),
-            params={"reqAttempt": 1, "reqName": "license"},
-            application_data={
-                "version": 2,
-                "url": license_url,
-                "id": int(time.time() * 10000),
-                "esn": self.esn,
-                "languages": ["en-US"],
-                "clientVersion": "6.0026.291.011",
-                "params": [
-                    {
-                        "sessionId": base64.b64encode(secrets.token_bytes(16)).decode(),
-                        "clientTime": int(time.time()),
-                        "challengeBase64": base64.b64encode(challenge).decode(),
-                        "xid": str(int(time.time() * 1000)),
-                    }
-                ],
-                "echo": "sessionId",
-            },
-            user_auth=self._user_auth,
-        )
+        if self._android is not None:
+            android = self._android_session()
+            result = android.msl.request(
+                self._endpoint("manifest"),
+                params={},
+                application_data={
+                    "version": 2,
+                    "url": license_url,
+                    "id": int(time.time() * 10000),
+                    "esn": android.esn,
+                    "languages": ["en-US"],
+                    "params": [
+                        {
+                            "sessionId": str(time.time()).replace(".", "")[:-2],
+                            "clientTime": int(time.time()),
+                            "challengeBase64": base64.b64encode(challenge).decode(),
+                            "xid": str(int((int(time.time()) + 0.1612) * 1000)),
+                        }
+                    ],
+                    "echo": "drmsessionId",
+                },
+                user_auth=self._user_auth,
+            )
+        else:
+            result = self._msl_client().request(
+                self._endpoint("license"),
+                params={"reqAttempt": 1, "reqName": "license"},
+                application_data={
+                    "version": 2,
+                    "url": license_url,
+                    "id": int(time.time() * 10000),
+                    "esn": self.esn,
+                    "languages": ["en-US"],
+                    "clientVersion": "6.0026.291.011",
+                    "params": [
+                        {
+                            "sessionId": base64.b64encode(secrets.token_bytes(16)).decode(),
+                            "clientTime": int(time.time()),
+                            "challengeBase64": base64.b64encode(challenge).decode(),
+                            "xid": str(int(time.time() * 1000)),
+                        }
+                    ],
+                    "echo": "sessionId",
+                },
+                user_auth=self._user_auth,
+            )
         responses = require_list(result, "licence response")
         if not responses:
             raise ValueError("Netflix returned no licence response")

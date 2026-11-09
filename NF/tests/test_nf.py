@@ -123,6 +123,7 @@ def make_service(*responses: FakeResponse) -> NF:
         "authdata": {"netflixid": "cookie-one", "securenetflixid": "cookie-two"},
     }
     service._msl = FakeMsl()
+    service._android = None
     return service
 
 

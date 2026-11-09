@@ -5,6 +5,7 @@ import binascii
 import gzip
 import hmac
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from Cryptodome.Hash import HMAC, SHA256
 from Cryptodome.PublicKey import RSA
 from Cryptodome.Random import get_random_bytes
 from Cryptodome.Util.Padding import pad, unpad
+from pywidevine.pssh import PSSH
 
 
 JsonObject = dict[str, object]
@@ -33,7 +35,20 @@ class HttpSession(Protocol):
         *,
         data: str,
         params: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> HttpResponse: ...
+
+
+class WidevineCdm(Protocol):
+    def open(self) -> bytes: ...
+
+    def get_license_challenge(self, session_id: bytes, pssh: PSSH) -> bytes: ...
+
+    def parse_license(self, session_id: bytes, license_message: object) -> None: ...
+
+    def get_keys(self, session_id: bytes) -> list[object]: ...
+
+    def close(self, session_id: bytes) -> None: ...
 
 
 def require_object(value: object, label: str) -> JsonObject:
@@ -113,6 +128,84 @@ class MslClient:
         keys = cls._read_handshake(response.text, rsa_key)
         return cls(session, sender, keys, message_id)
 
+    @classmethod
+    def widevine_handshake(
+        cls,
+        session: HttpSession,
+        endpoint: str,
+        sender: str,
+        cdm: WidevineCdm,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> MslClient:
+        """Android-app MSL handshake using the WIDEVINE key-exchange scheme.
+
+        The web path uses ASYMMETRIC_WRAPPED RSA; the Android app instead sends a
+        Widevine CDM challenge and receives the MSL session keys wrapped in a
+        CDM license response (OPERATOR_SESSION keys). This is what unlocks the
+        1080p hpl40 manifest profiles.
+        """
+        message_id = secrets.randbelow(2**52)
+        cdm_session = cdm.open()
+        try:
+            challenge = cdm.get_license_challenge(cdm_session, PSSH.new(system_id=PSSH.SystemId.Widevine))
+            key_request = {
+                "scheme": "WIDEVINE",
+                "keydata": {"keyrequest": base64.b64encode(challenge).decode()},
+            }
+            header_data = cls._header_data(message_id, sender, handshake=True, key_request=key_request)
+            header = {
+                "entityauthdata": {"scheme": "NONE", "authdata": {"identity": sender}},
+                "headerdata": base64.b64encode(compact_json(header_data).encode()).decode(),
+                "signature": "",
+            }
+            payload = {
+                "payload": base64.b64encode(
+                    compact_json({"messageid": message_id, "data": "", "sequencenumber": 1, "endofmsg": True}).encode()
+                ).decode(),
+                "signature": "",
+            }
+            response = session.post(endpoint, data=compact_json(header) + compact_json(payload), headers=headers)
+            response.raise_for_status()
+            keys = cls._read_widevine_handshake(response.text, cdm, cdm_session)
+        finally:
+            cdm.close(cdm_session)
+        return cls(session, sender, keys, message_id)
+
+    @staticmethod
+    def _read_widevine_handshake(message: str, cdm: WidevineCdm, cdm_session: bytes) -> MslKeys:
+        objects = decode_objects(message)
+        if not objects:
+            raise ValueError("Netflix MSL returned an empty handshake")
+        header = objects[0]
+        MslClient._raise_error(header)
+        decoded_header = require_object(
+            json.loads(base64.b64decode(require_string(header.get("headerdata"), "handshake header"))),
+            "handshake header",
+        )
+        response = require_object(decoded_header.get("keyresponsedata"), "key response")
+        if response.get("scheme") != "WIDEVINE":
+            raise ValueError("Netflix MSL returned an unexpected key exchange scheme")
+        key_data = require_object(response.get("keydata"), "key data")
+        cdm.parse_license(cdm_session, require_string(key_data.get("cdmkeyresponse"), "CDM key response"))
+        session_keys = [key for key in cdm.get_keys(cdm_session) if getattr(key, "type", None) == "OPERATOR_SESSION"]
+        encryption = MslClient._operator_key(session_keys, {"allow_encrypt", "allow_decrypt"})
+        signing = MslClient._operator_key(session_keys, {"allow_sign", "allow_signature_verify"})
+        master_token = require_object(response.get("mastertoken"), "master token")
+        return MslKeys(encryption=encryption, signing=signing, master_token=master_token)
+
+    @staticmethod
+    def _operator_key(keys: list[object], required: set[str]) -> bytes:
+        for key in keys:
+            permissions = {
+                re.sub(r"(?<!^)(?=[A-Z])", "_", p).lower() for p in (getattr(key, "permissions", None) or [])
+            }
+            if required <= permissions:
+                value = getattr(key, "key", None)
+                if isinstance(value, bytes) and value:
+                    return value
+        raise ValueError(f"Netflix MSL handshake did not return an operator session key for {sorted(required)}")
+
     @staticmethod
     def _read_handshake(message: str, rsa_key: RSA.RsaKey) -> MslKeys:
         objects = decode_objects(message)
@@ -146,12 +239,26 @@ class MslClient:
         *,
         params: dict[str, object],
         application_data: JsonObject,
-        user_auth: JsonObject,
+        user_auth: JsonObject | None,
+        headers: dict[str, str] | None = None,
     ) -> object:
+        return self.request_with_header(
+            endpoint, params=params, application_data=application_data, user_auth=user_auth, headers=headers
+        )[1]
+
+    def request_with_header(
+        self,
+        endpoint: str,
+        *,
+        params: dict[str, object],
+        application_data: JsonObject,
+        user_auth: JsonObject | None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[JsonObject, object]:
         message = self._create_message(application_data, user_auth)
-        response = self.session.post(endpoint, data=message, params=params)
+        response = self.session.post(endpoint, data=message, params=params, headers=headers)
         response.raise_for_status()
-        return self.parse_response(response.text)
+        return self.parse_response_with_header(response.text)
 
     def _create_message(self, application_data: JsonObject, user_auth: JsonObject) -> str:
         self.message_id += 1
@@ -163,6 +270,9 @@ class MslClient:
             "signature": self._sign(header_envelope),
             "mastertoken": self.keys.master_token,
         }
+        return compact_json(header) + "".join(self._payload_segments(application_data))
+
+    def _payload_segments(self, application_data: JsonObject) -> list[str]:
         compressed = base64.b64encode(gzip.compress(compact_json(application_data).encode())).decode()
         payload_envelope = self._encrypt(
             compact_json(
@@ -175,19 +285,26 @@ class MslClient:
                 }
             )
         )
-        payload = {
-            "payload": base64.b64encode(payload_envelope.encode()).decode(),
-            "signature": self._sign(payload_envelope),
-        }
-        return compact_json(header) + compact_json(payload)
+        return [
+            compact_json(
+                {
+                    "payload": base64.b64encode(payload_envelope.encode()).decode(),
+                    "signature": self._sign(payload_envelope),
+                }
+            )
+        ]
 
     def parse_response(self, message: str) -> object:
+        return self.parse_response_with_header(message)[1]
+
+    def parse_response_with_header(self, message: str) -> tuple[JsonObject, object]:
         objects = decode_objects(message)
         if not objects:
             raise ValueError("Netflix MSL returned an empty response")
         self._raise_error(objects[0])
+        header = objects[0]
         if len(objects) == 1:
-            return {}
+            return header, {}
         chunks: list[bytes] = []
         for payload in objects[1:]:
             envelope = base64.b64decode(require_string(payload.get("payload"), "payload")).decode()
@@ -214,9 +331,11 @@ class MslClient:
         error = body.get("error")
         if error is not None:
             raise ValueError(f"Netflix MSL request failed: {error}")
+        # Android-app endpoints (e.g. VerifyLogin) return their payload
+        # unwrapped; web/cadmium endpoints wrap it in a "result" key.
         if "result" not in body:
-            raise ValueError("Netflix MSL response did not include a result")
-        return body["result"]
+            return header, body
+        return header, body["result"]
 
     @staticmethod
     def _header_data(

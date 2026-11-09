@@ -1,0 +1,533 @@
+"""Tests for the Netflix Android-app session path (1080p-capable).
+
+The cookie/web path is capped at 540p by Netflix. The Android path
+(appboot + WIDEVINE MSL handshake + VerifyLogin) unlocks hpl40 1080p.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hmac
+import json
+import time
+from hashlib import sha256
+from typing import NamedTuple
+from unittest.mock import patch
+from uuid import UUID
+
+import pytest
+from Cryptodome.Cipher import AES
+from Cryptodome.Util.Padding import pad
+from pywidevine.pssh import PSSH
+from requests.cookies import RequestsCookieJar
+
+from NF import NF
+from NF.android import AndroidSession, build_esn
+from NF.msl import MslClient
+from unshackle.core.credential import Credential
+from unshackle.core.tracks import Audio
+
+
+def compact_json(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+class FakePostResponse:
+    def __init__(self, text: str = "", status_code: int = 200) -> None:
+        self.text = text
+        self.status_code = status_code
+        self.headers: dict[str, str] = {}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise ValueError(f"HTTP {self.status_code}")
+
+
+class FakeKey(NamedTuple):
+    type: str
+    permissions: list[str]
+    kid: bytes
+    key: bytes
+
+
+class FakeAndroidCdm:
+    is_playready = False
+    device_type = "ANDROID"
+    system_id = 12063
+
+    def __init__(self) -> None:
+        self.closed_sessions: list[bytes] = []
+        self.challenges: list[UUID] = []
+        self.parsed_licenses: list[bytes] = []
+
+    def open(self) -> bytes:
+        return b"msl-session"
+
+    def get_license_challenge(
+        self,
+        session_id: bytes,
+        pssh: PSSH,
+        license_type: str = "STREAMING",
+        privacy_mode: bool = True,
+    ) -> bytes:
+        assert session_id == b"msl-session"
+        self.challenges.append(pssh.system_id)
+        return b"wv-challenge"
+
+    def parse_license(self, session_id: bytes, license_message: bytes) -> None:
+        assert session_id == b"msl-session"
+        self.parsed_licenses.append(license_message)
+
+    def get_keys(self, session_id: bytes) -> list[FakeKey]:
+        assert session_id == b"msl-session"
+        return [
+            FakeKey("OPERATOR_SESSION", ["AllowEncrypt", "AllowDecrypt"], b"\x01" * 16, b"E" * 16),
+            FakeKey("OPERATOR_SESSION", ["AllowSign", "AllowSignatureVerify"], b"\x02" * 16, b"S" * 32),
+            FakeKey("CONTENT", [], b"\x03" * 16, b"C" * 16),
+        ]
+
+    def close(self, session_id: bytes) -> None:
+        self.closed_sessions.append(session_id)
+
+
+def mastertoken(renewal_offset: int = 48 * 3600) -> dict[str, object]:
+    tokendata = {"sequencenumber": 1, "renewalwindow": int(time.time()) + renewal_offset}
+    return {
+        "tokendata": base64.b64encode(compact_json(tokendata).encode()).decode(),
+        "signature": "signature",
+    }
+
+
+def handshake_response() -> str:
+    header = {
+        "headerdata": base64.b64encode(
+            compact_json(
+                {
+                    "keyresponsedata": {
+                        "scheme": "WIDEVINE",
+                        "keydata": {
+                            "cdmkeyresponse": base64.b64encode(b"cdm-key-response").decode(),
+                            "encryptionkeyid": base64.b64encode(b"\x01" * 16).decode(),
+                            "hmackeyid": base64.b64encode(b"\x02" * 16).decode(),
+                        },
+                        "mastertoken": mastertoken(),
+                    }
+                }
+            ).encode()
+        ).decode(),
+        "signature": "",
+    }
+    payload = {
+        "payload": base64.b64encode(b"{}").decode(),
+        "signature": "",
+    }
+    return compact_json(header) + compact_json(payload)
+
+
+class FakeHttpSession:
+    def __init__(self) -> None:
+        self.cookies = RequestsCookieJar()
+        self.headers: dict[str, str] = {}
+        self.posts: list[tuple[str, dict[str, object]]] = []
+        self.post_responses: list[FakePostResponse] = []
+
+    def post(self, url: str, **kwargs: object) -> FakePostResponse:
+        self.posts.append((url, kwargs))
+        return self.post_responses.pop(0)
+
+
+def test_build_esn_uses_android_phone_shape_with_device_system_id() -> None:
+    esn = build_esn(12063, "SM-F711N")
+
+    prefix, _, suffix = esn.partition("-12063-")
+    assert prefix == "NFANDROID1-PRV-P-SAMSUSM-F711N"
+    assert len(suffix) == 64
+    assert all(char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for char in suffix)
+
+
+def test_widevine_handshake_posts_cdm_challenge_and_extracts_operator_session_keys() -> None:
+    session = FakeHttpSession()
+    session.post_responses.append(FakePostResponse(handshake_response()))
+    cdm = FakeAndroidCdm()
+
+    client = MslClient.widevine_handshake(session, "https://netflix.test/android-handshake", "ESN-TEST", cdm)
+
+    assert client.keys.encryption == b"E" * 16
+    assert client.keys.signing == b"S" * 32
+    assert client.keys.master_token["tokendata"] == mastertoken()["tokendata"]
+    assert cdm.parsed_licenses == [base64.b64encode(b"cdm-key-response").decode()]
+    assert cdm.closed_sessions == [b"msl-session"]
+
+    url, kwargs = session.posts[0]
+    assert url == "https://netflix.test/android-handshake"
+    body = str(kwargs["data"])
+    header = json.loads(body[: body.index("}{") + 1])
+    header_data = json.loads(base64.b64decode(header["headerdata"]))
+    key_request = header_data["keyrequestdata"][0]
+    assert key_request["scheme"] == "WIDEVINE"
+    assert base64.b64decode(key_request["keydata"]["keyrequest"]) == b"wv-challenge"
+    assert header["entityauthdata"] == {"scheme": "NONE", "authdata": {"identity": "ESN-TEST"}}
+    # Android handshake challenges use a bare Widevine PSSH, not a manifest PSSH.
+    assert cdm.challenges == [PSSH.SystemId.Widevine]
+
+
+def test_android_session_cache_roundtrip_and_expiry() -> None:
+    data = {
+        "esn": "NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST",
+        "keys": {
+            "encryption": base64.b64encode(b"E" * 16).decode(),
+            "signing": base64.b64encode(b"S" * 32).decode(),
+            "master_token": mastertoken(),
+        },
+        "user_auth": {"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {"tokendata": "t", "signature": "s"}}},
+        "message_id": 42,
+    }
+
+    restored = AndroidSession.from_cache(FakeHttpSession(), data)
+
+    assert restored is not None
+    assert restored.esn == data["esn"]
+    assert restored.user_auth == data["user_auth"]
+    assert restored.msl.keys.encryption == b"E" * 16
+    assert restored.msl.keys.signing == b"S" * 32
+    assert restored.msl.message_id == 42
+
+    stale = dict(data)
+    stale["keys"] = {**data["keys"], "master_token": mastertoken(renewal_offset=3600)}
+    assert AndroidSession.from_cache(FakeHttpSession(), stale) is None
+
+
+def android_config() -> dict[str, object]:
+    return {
+        "certificate": "public-netflix-certificate",
+        "endpoints": {
+            "metadata": "https://netflix.test/metadata",
+            "manifest": "https://netflix.test/manifest",
+            "license": "https://netflix.test/license",
+            "android_appboot": "https://netflix.test/appboot/NFANDROID1-PRV-P-",
+            "android_handshake": "https://netflix.test/android-handshake",
+            "android_verify": "https://netflix.test/verify",
+        },
+        "android": {
+            "user_agent": "com.netflix.mediaclient/63988 (Linux; U; Android 15; en_US; SM-F711N)",
+            "app_version": "9.60.0",
+            "device_model": "SM-F711N",
+        },
+        "profiles": {
+            "video": ["playready-h264bpl30-dash", "playready-h264hpl40-dash"],
+            "video_sd": ["playready-h264bpl30-dash", "playready-h264hpl31-dash"],
+            "video_hd": ["playready-h264hpl40-dash"],
+            "audio": ["heaac-2-dash", "ddplus-5.1-dash"],
+            "subtitles": ["webvtt-lssdh-ios8"],
+        },
+    }
+
+
+class FakeCacheEntry:
+    def __init__(self, data: object = None) -> None:
+        self.data = data
+        self.expired = data is None
+        self.stored: object = None
+
+    def set(self, data: object, expiration: object = None) -> None:
+        self.stored = data
+
+
+class FakeCache:
+    def __init__(self, entry: FakeCacheEntry | None = None) -> None:
+        self.entry = entry or FakeCacheEntry()
+
+    def get(self, key: str) -> FakeCacheEntry:
+        return self.entry
+
+
+class FakeAndroidMsl:
+    def __init__(self, *results: object) -> None:
+        self.results = list(results)
+        self.calls: list[tuple[str, dict[str, object], dict[str, object], dict[str, object]]] = []
+        self.keys = type(
+            "Keys",
+            (),
+            {"encryption": b"E" * 16, "signing": b"S" * 32, "master_token": mastertoken()},
+        )()
+        self.message_id = 1
+
+    def request(
+        self,
+        endpoint: str,
+        *,
+        params: dict[str, object],
+        application_data: dict[str, object],
+        user_auth: dict[str, object],
+    ) -> object:
+        self.calls.append((endpoint, params, application_data, user_auth))
+        return self.results.pop(0)
+
+
+def make_android_service(*msl_results: object) -> NF:
+    service = object.__new__(NF)
+    service.title = "80057281"
+    service.session = FakeHttpSession()
+    service.config = android_config()
+    service.cdm = FakeAndroidCdm()
+    service.cache = FakeCache()
+    service.esn = ""
+    service._manifest_challenge = ""
+    service._user_auth = {}
+    service._msl = None
+    service._android = AndroidSession(
+        msl=FakeAndroidMsl(*msl_results),
+        esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {}, "mastertoken": {}}},
+        expires=time.time() + 3600,
+    )
+    service._user_auth = service._android.user_auth
+    return service
+
+
+def test_authenticate_with_credentials_bootstraps_android_session() -> None:
+    service = make_android_service()
+    service._android = None
+    credential = Credential("user@test.com", "secret")
+    bootstrapped = AndroidSession(
+        msl=FakeAndroidMsl(),
+        esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-NEW",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {"tokendata": "t", "signature": "s"}}},
+        expires=time.time() + 3600,
+    )
+
+    with patch("NF.AndroidSession.bootstrap", return_value=bootstrapped) as bootstrap:
+        service.authenticate(None, credential)
+
+    assert service._android is bootstrapped
+    assert service._user_auth["scheme"] == "USER_ID_TOKEN"
+    bootstrap.assert_called_once()
+    assert bootstrap.call_args.kwargs["username"] == "user@test.com"
+    assert bootstrap.call_args.kwargs["password"] == "secret"
+    assert service.cache.entry.stored is not None
+
+
+def test_authenticate_with_credentials_restores_valid_cache() -> None:
+    cache_data = {
+        "esn": "NFANDROID1-PRV-P-SAMSUSM-F711N-12063-CACHED",
+        "keys": {
+            "encryption": base64.b64encode(b"E" * 16).decode(),
+            "signing": base64.b64encode(b"S" * 32).decode(),
+            "master_token": mastertoken(),
+        },
+        "user_auth": {"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {"tokendata": "t", "signature": "s"}}},
+        "message_id": 7,
+    }
+    service = make_android_service()
+    service._android = None
+    service.cache = FakeCache(FakeCacheEntry(cache_data))
+
+    with patch("NF.AndroidSession.bootstrap") as bootstrap:
+        service.authenticate(None, Credential("user@test.com", "secret"))
+
+    bootstrap.assert_not_called()
+    assert service._android is not None
+    assert service._android.esn.endswith("-CACHED")
+    assert service._user_auth["scheme"] == "USER_ID_TOKEN"
+
+
+def android_manifest(resolution: tuple[int, int], license_href: str, downloadable_id: str) -> dict[str, object]:
+    key_id = UUID("00000000-03d2-6749-0000-000000000000")
+    pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[key_id])
+    return {
+        "links": {"license": {"href": license_href}},
+        "video_tracks": [
+            {
+                "drmHeader": {"bytes": pssh.dumps()},
+                "streams": [
+                    {
+                        "downloadable_id": downloadable_id,
+                        "urls": [{"url": "https://cdn.test/video.mp4"}],
+                        "content_profile": "playready-h264hpl40-dash",
+                        "bitrate": 5000,
+                        "res_w": resolution[0],
+                        "res_h": resolution[1],
+                        "drmHeaderId": key_id.hex,
+                    }
+                ],
+            }
+        ],
+        "audio_tracks": [
+            {
+                "language": "en",
+                "languageDescription": "English [Original]",
+                "rawTrackType": "primary",
+                "streams": [
+                    {
+                        "downloadable_id": "audio-1",
+                        "urls": [{"url": "https://cdn.test/audio.mp4"}],
+                        "content_profile": "ddplus-5.1-dash",
+                        "bitrate": 640,
+                        "channels": "5.1",
+                    }
+                ],
+            }
+        ],
+        "timedtexttracks": [],
+    }
+
+
+def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    service = make_android_service(sd, hd)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    # The license URL and PSSH must come from the SD manifest response: the HD
+    # response carries a different license URL that rejects challenges with
+    # playapi-1049 NoKeysInLicenseResponse.
+    assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
+    assert all(audio.data == {"license_url": "https://netflix.test/license/sd"} for audio in tracks.audio)
+
+    assert len(service._android.msl.calls) == 2
+    sd_profiles = service._android.msl.calls[0][2]["params"]["profiles"]
+    hd_profiles = service._android.msl.calls[1][2]["params"]["profiles"]
+    assert "playready-h264hpl40-dash" not in sd_profiles
+    assert "playready-h264hpl40-dash" in hd_profiles
+    # Android manifest requests must not carry web-player fields.
+    for _, _, application_data, user_auth in service._android.msl.calls:
+        assert "challenge" not in application_data["params"]
+        assert "clientVersion" not in application_data
+        assert user_auth["scheme"] == "USER_ID_TOKEN"
+
+
+def test_android_license_request_uses_manifest_endpoint_and_drmsession_echo() -> None:
+    service = make_android_service([{"licenseResponseBase64": "license-response"}])
+    title = type("Title", (), {"data": {"id": 80057281}})()
+    track = Audio(
+        id_="audio-1",
+        url="https://cdn.test/audio.mp4",
+        language="en",
+        codec=Audio.Codec.EC3,
+        data={"license_url": "https://netflix.test/license/sd"},
+    )
+
+    response = service.get_widevine_license(challenge=b"challenge", title=title, track=track)
+
+    assert response == "license-response"
+    endpoint, _, application_data, user_auth = service._android.msl.calls[0]
+    assert endpoint == "https://netflix.test/manifest"
+    assert application_data["url"] == "https://netflix.test/license/sd"
+    assert application_data["esn"] == "NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST"
+    assert application_data["echo"] == "drmsessionId"
+    assert "clientVersion" not in application_data
+    parameters = application_data["params"][0]
+    assert parameters["challengeBase64"] == base64.b64encode(b"challenge").decode()
+    assert user_auth["scheme"] == "USER_ID_TOKEN"
+
+
+def test_bootstrap_runs_appboot_handshake_login_verify_chain() -> None:
+    session = FakeHttpSession()
+    cdm = FakeAndroidCdm()
+    useridtoken = {"tokendata": base64.b64encode(b"token-data").decode(), "signature": "sig"}
+
+    def encrypt_header(payload: dict[str, object]) -> str:
+        iv = b"\x00" * 16
+        ciphertext = AES.new(b"E" * 16, AES.MODE_CBC, iv).encrypt(pad(compact_json(payload).encode(), 16))
+        return base64.b64encode(
+            compact_json(
+                {"ciphertext": base64.b64encode(ciphertext).decode(), "iv": base64.b64encode(iv).decode()}
+            ).encode()
+        ).decode()
+
+    verify_header = {"headerdata": encrypt_header({"useridtoken": useridtoken}), "signature": ""}
+    # VerifyLogin returns its jsonGraph payload unwrapped (no "result" key).
+    verify_payload_data = base64.b64encode(gzip.compress(compact_json({"jsonGraph": {}}).encode())).decode()
+    envelope_str = compact_json(
+        {
+            "ciphertext": base64.b64encode(
+                AES.new(b"E" * 16, AES.MODE_CBC, b"\x00" * 16).encrypt(
+                    pad(
+                        compact_json(
+                            {
+                                "messageid": 1,
+                                "data": verify_payload_data,
+                                "compressionalgo": "GZIP",
+                                "sequencenumber": 1,
+                                "endofmsg": True,
+                            }
+                        ).encode(),
+                        16,
+                    )
+                )
+            ).decode(),
+            "iv": base64.b64encode(b"\x00" * 16).decode(),
+        }
+    )
+    encrypted_payload = base64.b64encode(envelope_str.encode()).decode()
+    payload_signature = base64.b64encode(hmac.new(b"S" * 32, envelope_str.encode(), sha256).digest()).decode()
+    verify_body = compact_json(verify_header) + compact_json(
+        {"payload": encrypted_payload, "signature": payload_signature}
+    )
+
+    session.post_responses.extend(
+        [
+            FakePostResponse("", status_code=400),  # appboot (400 MSL_PARSE_ERROR is expected)
+            FakePostResponse(handshake_response()),
+            FakePostResponse(verify_body),
+        ]
+    )
+    session.cookies.set("nfvdid", "nfvdid-value", domain=".netflix.com")
+
+    class GetSession(FakeHttpSession):
+        def get(self, url: str, **kwargs: object) -> FakePostResponse:
+            self.cookies.set("flwssn", "flwssn-value", domain=".netflix.com")
+            return FakePostResponse("")
+
+    get_session = GetSession()
+    get_session.cookies.set("nfvdid", "nfvdid-value", domain=".netflix.com")
+    get_session.post_responses.extend(session.post_responses)
+
+    android_session = AndroidSession.bootstrap(
+        session=get_session,
+        cdm=cdm,
+        config=android_config(),
+        username="user@test.com",
+        password="secret",
+    )
+
+    assert android_session.user_auth["scheme"] == "USER_ID_TOKEN"
+    authdata = android_session.user_auth["authdata"]
+    assert authdata["useridtoken"] == useridtoken
+    assert "mastertoken" in authdata
+    assert android_session.esn.startswith("NFANDROID1-PRV-P-SAMSUSM-F711N-12063-")
+
+    urls = [url for url, _ in get_session.posts]
+    assert urls[0].startswith("https://netflix.test/appboot/NFANDROID1-PRV-P-")
+    assert urls[1] == "https://netflix.test/android-handshake"
+    assert urls[2] == "https://netflix.test/verify"
+    _, verify_kwargs = get_session.posts[2]
+    verify_params = verify_kwargs.get("params") or {}
+    assert verify_params["userLoginId"] == "user@test.com"
+    assert verify_params["password"] == "secret"
+    assert verify_params["flwssn"] == "flwssn-value"
+    assert verify_params["path"] == '["signInVerify"]'
+
+
+def test_cookie_path_still_requires_cookies_without_credentials() -> None:
+    service = make_android_service()
+    service._android = None
+
+    with pytest.raises(EnvironmentError, match="NetflixId and SecureNetflixId"):
+        service.authenticate(RequestsCookieJar(), None)
+
+    with pytest.raises((EnvironmentError, ValueError), match="credentials|NetflixId"):
+        service.authenticate(None, None)
+
+
+def test_android_path_requires_android_cdm() -> None:
+    service = make_android_service()
+    service._android = None
+    service.cdm.device_type = "CHROME"
+
+    with pytest.raises(ValueError, match="Android"):
+        service.authenticate(None, Credential("user@test.com", "secret"))
