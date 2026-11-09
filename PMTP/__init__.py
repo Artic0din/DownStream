@@ -1,431 +1,1110 @@
-"""Paramount+ Australia service for movie, episode, and show URLs."""
-
 from __future__ import annotations
 
-import json
+import base64
+import os
+import random
 import re
-from http.cookiejar import CookieJar
-from typing import cast
-from urllib.parse import parse_qs, urlsplit
+import time
+import traceback
+import uuid
+from importlib.util import find_spec
+from typing import Generator, Optional, Union
+from urllib.parse import urljoin
 
 import click
-from langcodes import Language
+import requests
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from unshackle.core.cdm.detect import is_playready_cdm
+from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
-from unshackle.core.manifests import DASH
+from unshackle.core.manifests import DASH, HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapter, Chapters, Tracks
+from unshackle.core.tracks import Chapters, Tracks, Video
 
-
-JsonObject = dict[str, object]
-
-CHAPTER_NAMES = {
-    "endCreditChapterTimeMs": "Credits",
-    "openCreditStartTime": "Opening Credits",
-    "openCreditEndTimeMs": "End of Opening Credits",
-    "previewStartTimeMs": "Preview",
-    "previewEndTimeMs": "End of Preview",
-}
-
-
-def require_object(value: object, label: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Paramount+ returned invalid {label}")
-    return cast(JsonObject, value)
-
-
-def require_string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Paramount+ returned invalid {label}")
-    return value
-
-
-def require_int(value: object, label: str, *, minimum: int = 0) -> int:
-    if isinstance(value, str) and value.isdigit():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(f"Paramount+ returned invalid {label}")
-    return value
+# Newer unshackle releases probe HDR10+ properly themselves; older ones need
+# the manual representation-string check in get_tracks.
+HDR10PLUS_PROBE_AVAILABLE = find_spec("unshackle.core.utils.hdr10plus") is not None
 
 
 class PMTP(Service):
-    """Paramount+ Australia (https://www.paramountplus.com/au/).
-
-    Accepts Australian movie, episode, and show catalogue URLs.
-    Authentication uses current browser cookies and the web-player Widevine path.
     """
+    Service code for Paramount+ streaming service (https://paramountplus.com).
 
-    ALIASES = ("ParamountPlus", "Paramount+")
-    AUTH_METHODS = ("cookies",)
-    GEOFENCE = ("AU",)
-    TITLE_RE = re.compile(
-        r"/au/(?P<kind>movies|shows)/(?:[a-z0-9_-]+/)?video/(?P<id>[A-Za-z0-9_-]{4,})/?",
-        re.IGNORECASE,
-    )
-    SHOW_RE = re.compile(r"/(?:au/)?shows/(?P<slug>[a-z0-9_-]+)/?", re.IGNORECASE)
+    Authorization: Credentials (Android Login)
+    Security Levels:
+    - WV L1 2160p DDP5.1 Atmos, L3: up to 1080p DDP5.1 Atmos
+    - PR SL3000/SL2000: up to 4K DDP5.1 Atmos
+
+    --updated at 05-11-2026
+
+    Use the url from web page for Movies, Tv Show, Single Episode and Sports Playback.
+   """
+    ALIASES = ("pmtp", "paramountplus", "paramount+")
+    GEOFENCE = ("US", "GB", "AU", "AT", "FR", "DE", "IT", "IE", "CH", "CA", "MX", "AR", "BO", "BR", "CL", "CO", "CR", "DO", "EC", "SV", "GT", "HN", "NI", "PA", "PY", "PE", "UY", "VE", "SE", "FI", "DK", "NO")
+    ANONYMOUS_SEARCH = True
+
+#    TITLE_RE = r"https?://(?:www\.)?paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
+    TITLE_RE = r"https?://(?:[a-z0-9-]+\.)*paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?:video/)?(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
+
+    VIDEO_RANGE_MAP = {
+        Video.Range.SDR: "sdr",
+        Video.Range.HLG: "hlg",
+        Video.Range.HDR10: "hdr10",
+        Video.Range.HDR10P: "hdr10plus",
+        Video.Range.DV: "dolby_vision",
+    }
+
 
     @staticmethod
-    @click.command(name="PMTP", short_help="https://www.paramountplus.com/au/", help=__doc__)
-    @click.argument("title", type=str)
+    @click.command(name="PMTP", short_help="https://paramountplus.com")
+    @click.argument("title", type=str, required=False)
+    @click.option("-r", "--region", default=None, help="Specify region (us, intl, fr). Auto-detects if omitted.")
+    @click.option("-c", "--clips", is_flag=True, default=False, help="Download clips instead of full episodes")
+
     @click.pass_context
-    def cli(ctx: click.Context, title: str) -> PMTP:
-        return PMTP(ctx, title)
+    def cli(ctx, **kwargs):
+        return PMTP(ctx, **kwargs)
 
-    def __init__(self, ctx: click.Context, title: str) -> None:
-        self.content_kind, self.content_id, self.title_path = self.parse_title_url(title)
+    def __init__(self, ctx, title: str, region: str = None, clips: bool = False ):
+        self.title = title
+        self.clips = clips
+        self.region = region
+
+
+        # super().__init__ wires up self.config, self.log, self.session (rnet TLS),
+        # self.cache, self.title_cache, self.request_input, self.current_region,
+        # and builds self.track_request from the global `dl` flags.
         super().__init__(ctx)
-        self.playready = is_playready_cdm(ctx.obj.cdm)
 
-    @classmethod
-    def parse_title_url(cls, value: str) -> tuple[str, str | None, str]:
-        parsed = urlsplit(value)
-        hostname = (parsed.hostname or "").lower()
-        if (
-            parsed.scheme != "https"
-            or hostname not in ("paramountplus.com", "www.paramountplus.com")
-            or parsed.username
-            or parsed.port
-        ):
-            raise ValueError("Expected a Paramount+ Australia movie, episode, or show URL")
-        if match := cls.TITLE_RE.fullmatch(parsed.path):
-            path = parsed.path.strip("/").split("/", 1)[1]
-            return match.group("kind").lower(), match.group("id"), path
-        if match := cls.SHOW_RE.fullmatch(parsed.path):
-            slug = match.group("slug").lower()
-            return "shows", None, f"shows/{slug}"
-        raise ValueError("Expected a Paramount+ Australia movie, episode, or show URL")
+        self.cdm = ctx.obj.cdm
 
-    def _base_url(self) -> str:
-        base_url = require_string(self.config.get("base_url"), "base URL").rstrip("/")
-        parsed = urlsplit(base_url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.port:
-            raise ValueError("Paramount+ base URL must use HTTPS")
-        return base_url
+        self.is_playready = is_playready_cdm(self.cdm)
+        self.is_widevine = is_widevine_cdm(self.cdm)
 
-    def _request_page(self, path: str) -> str:
-        url = f"{self._base_url()}/{path.strip('/')}/"
-        response = self.session.get(url, allow_redirects=False, timeout=30)
-        if response.status_code != 200:
-            raise ValueError(f"Paramount+ request failed (HTTP {response.status_code})")
-        return response.text
+        if self.is_playready:
+        #    self.device = "playready_tv"
+            self.log.info(" + PlayReady CDM detected")
+        elif self.is_widevine:
+            self.log.info(" + Widevine CDM detected")
 
-    def _request_json(self, path: str) -> JsonObject:
+        #pmtp auth profile selection (default to "default" if not provided)
+        self.profile = (ctx.parent.params.get("profile") if ctx.parent else None) or "default"
+
+        if self.is_widevine and getattr(self.cdm, "security_level", None) == 3:
+            self.log.warning(" ! L3 CDM detected - clamping to AVC/SDR")
+            self.track_request.codecs = [Video.Codec.AVC]
+            self.track_request.ranges = [Video.Range.SDR]
+
+        if self.config is None:
+            raise EnvironmentError("config.yaml is missing for this service.")
+
+
+
+        proxies = getattr(self.session, "proxies", None) or {}
+        proxy_value = proxies.get("all") or proxies.get("https") or proxies.get("http") or None
+
+        class _TimedSession(requests.Session):
+            def request(self, method, url, **kwargs):
+                kwargs.setdefault("timeout", 30)
+                return super().request(method, url, **kwargs)
+
+        self.client = _TimedSession()
+        self.client.headers.update({
+            "User-Agent": self.config.get("user_agent", "Paramount+/17.1.1 (com.cbs.app; build:420000873; Android SDK 34; androidphone; SM-S911B) okhttp/5.5.0"),
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.paramountplus.com/",
+        })
+        if proxy_value:
+            self.client.proxies.update({"http": proxy_value, "https": proxy_value})
+
+        self.region= None
+        self.app_secret = '3c99000d0faa8dd6'  # default to US app secret
         try:
-            data = json.loads(self._request_page(path))
-        except json.JSONDecodeError:
-            raise ValueError("Paramount+ returned invalid catalogue metadata") from None
-        return require_object(data, "catalogue metadata")
+            self.log.info("Auto-detecting region...")
+            ip_info = self.client.get("https://www.intl.paramountplus.com/apps/user/ip.json").json()
+            self.country = ip_info.get("region", "US").upper()
+            self.log.info(f" + Detected region: {self.country}")
 
-    @staticmethod
-    def _assignment(page: str, name: str, *, required: bool = True) -> JsonObject | None:
-        result: JsonObject | None = None
-        for match in re.finditer(r"(?<![\w.])" + re.escape(name) + r"\s*=\s*", page):
-            try:
-                value, _ = json.JSONDecoder().raw_decode(page[match.end() :])
-            except ValueError:
-                raise ValueError("Paramount+ returned invalid page metadata") from None
-            if isinstance(value, dict):
-                result = require_object(value, f"{name} metadata")
-        if result is None and required:
-            raise ValueError(f"Paramount+ returned no {name} metadata")
-        return result
+            if self.country not in self.GEOFENCE:
+                self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
 
-    def authenticate(
-        self,
-        cookies: CookieJar | None = None,
-        credential: Credential | None = None,
-    ) -> None:
-        super().authenticate(cookies, credential)
-        if cookies is None:
-            raise ValueError("Paramount+ requires current signed-in browser cookies")
-        client = require_object(self.config.get("client"), "client configuration")
-        self.session.headers["User-Agent"] = require_string(client.get("user_agent"), "user agent")
-        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        page = self._request_page(require_string(endpoints.get("home"), "home endpoint"))
-        checks = (
-            (r"CBS\.UserAuthStatus\s*=\s*true\s*;", "signed-in session"),
-            (r"CBS\.Registry\.userSubscriptionCountry\s*=\s*['\"]AU['\"]", "Australian subscription"),
-            (r"property\s*:\s*['\"]AU['\"]", "Australian region"),
-            (r"CBS\.Registry\.user\.sub_status\s*=\s*['\"]SUBSCRIBER['\"]", "active subscription"),
-        )
-        for pattern, label in checks:
-            if not re.search(pattern, page):
-                raise ValueError(f"Paramount+ requires an {label}")
+            if self.country == "US":
+                self.region = "US"
+                self.app_secret= self.config.get("app_secret_us")
+            elif self.country == "FR":
+                self.region = "FR"
+                self.app_secret= self.config.get("app_secret_int")
+                self.client.headers["User-Agent"] = self.config.get("user_agent_int")
+            else:
+                self.region = "INTL"
+                self.app_secret= self.config.get("app_secret_int")
+                self.client.headers["User-Agent"] = self.config.get("user_agent_int")
 
-    @staticmethod
-    def _video_metadata(video: JsonObject, content_id: str) -> tuple[JsonObject, JsonObject]:
-        playback = require_object(video.get("apiMetadata"), "playback metadata")
-        metadata = require_object(video.get("metaData"), "entitlement metadata")
-        if playback.get("contentId") != content_id or metadata.get("contentId") != content_id:
-            raise ValueError("Paramount+ playback identity did not match the requested title")
-        if playback.get("fullEpisode") is not True or playback.get("isLive") is not False:
-            raise ValueError("Paramount+ returned a clip, trailer, or live stream")
-        if metadata.get("isServiceAllowed") is not True:
-            raise ValueError("Paramount+ account is not entitled to this title")
-        return playback, metadata
+        except Exception as e:
+            self.log.debug(f" + Region detection failed: {e}")
+            self.log.warning(" + Could not detect region, using US as default.")
+            self.region = "US"
 
-    def _playback(self, title_path: str, content_id: str) -> tuple[JsonObject, JsonObject | None]:
-        page = self._request_page(title_path)
-        playback = self._assignment(page, "player.apiMetadata", required=False)
-        if playback is None:
-            # The lock-slate string is static page furniture, so a missing playback
-            # assignment cannot be attributed to the account stream limit.
-            raise ValueError("Paramount+ returned no player.apiMetadata metadata")
-        drm = self._assignment(page, "player.drm", required=False)
-        if playback.get("contentId") != content_id:
-            raise ValueError("Paramount+ playback identity did not match the requested title")
-        if playback.get("fullEpisode") is not True or playback.get("isLive") is not False:
-            raise ValueError("Paramount+ returned a clip, trailer, or live stream")
-        if playback.get("status") != "AVAILABLE" or playback.get("expired") is True:
-            raise ValueError("Paramount+ account is not entitled to this title")
-        return playback, drm
 
-    def _catalogue_entries(self, slug: str) -> list[JsonObject]:
-        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        template = require_string(endpoints.get("catalogue"), "catalogue endpoint")
-        entries: list[JsonObject] = []
-        seen: set[str] = set()
-        total: int | None = None
-        page = 0
-        while True:
-            data = self._request_json(template.format(slug=slug, page=page))
-            result = require_object(data.get("result"), "catalogue result")
-            values = result.get("data")
-            if not isinstance(values, list):
-                raise ValueError("Paramount+ returned invalid catalogue entries")
-            count = require_int(result.get("total"), "catalogue total")
-            if total is not None and count != total:
-                raise ValueError("Paramount+ changed the catalogue total during pagination")
-            total = count
-            for value in values:
-                entry = require_object(value, "catalogue entry")
-                content_id = require_string(entry.get("content_id"), "catalogue content ID")
-                if not re.fullmatch(r"[A-Za-z0-9_-]{4,}", content_id):
-                    raise ValueError("Paramount+ returned invalid catalogue content ID")
-                if content_id in seen:
-                    raise ValueError("Paramount+ repeated catalogue entries during pagination")
-                seen.add(content_id)
-                entries.append(entry)
-            if len(entries) == total:
-                return entries
-            if not values or len(entries) > total:
-                raise ValueError("Paramount+ returned an incomplete catalogue")
-            page += 1
+        self.session.headers.update({
+            "User-Agent": self.client.headers["User-Agent"]
+        })
 
-    def _catalogue_episode(self, entry: JsonObject, slug: str) -> Episode:
-        content_id = require_string(entry.get("content_id"), "catalogue content ID")
-        playback, metadata = self._video_metadata(entry, content_id)
-        if entry.get("type") != "Full Episode" or metadata.get("fullEpisode") is not True:
-            raise ValueError("Paramount+ catalogue returned non-episode content")
-        expected_show_path = f"shows/{slug}/video"
-        if metadata.get("showPageURL") != expected_show_path:
-            raise ValueError("Paramount+ catalogue returned a different series")
-        series_title = require_string(entry.get("series_title"), "series title")
-        if metadata.get("seriesTitle") != series_title:
-            raise ValueError("Paramount+ catalogue returned inconsistent series metadata")
-        description = entry.get("description")
-        if description is not None and not isinstance(description, str):
-            raise ValueError("Paramount+ returned invalid description")
-        return Episode(
-            id_=content_id,
-            service=self.__class__,
-            title=series_title,
-            season=require_int(entry.get("season_number"), "season number"),
-            number=require_int(entry.get("episode_number"), "episode number"),
-            name=require_string(entry.get("label"), "episode title"),
-            language=None,
-            data={
-                "title_path": f"shows/video/{content_id}",
-                "playback_events": self._chapter_metadata(metadata),
-            },
-            description=description,
-        )
 
-    @staticmethod
-    def _chapter_metadata(source: JsonObject) -> JsonObject:
-        playback_events = source.get("playbackEvents")
-        return {} if playback_events is None else require_object(playback_events, "chapter metadata")
+        # Get region config
+        regions = self.config.get("regions", {})
 
-    @classmethod
-    def _title_data(cls, title_path: str, source: JsonObject) -> JsonObject:
-        return {
-            "title_path": title_path,
-            "playback_events": cls._chapter_metadata(source),
-        }
+        if "regions" not in self.config:
+            self._fail(" - No 'regions' section found in configuration file")
+
+        if self.region in regions:
+            region_key = self.region
+        elif self.region == "FR":
+            region_key = "FR"
+        else:
+            region_key = "INTL" if "INTL" in regions else "US" if "US" in regions else list(regions.keys())[0]
+
+        self.log.info(f" + Using configuration for: {region_key}")
+        self._region_key = region_key
+        self.region_config = regions[region_key]
+
+        if not self.region_config:
+            self._fail(f" - No configuration found for region {region_key}")
+
+
+        self.endpoints = self.region_config.get("endpoints", {})
+
+        # P0: irdeto session cache (content_id → response dict)
+        self._session_cache: dict = {}
+
+
+    def _fail(self, message: str):
+        self.log.error(message)
+        raise EnvironmentError(message)
+
+    def _generate_at_token(self) -> str:
+
+        #AES-256-CBC key (32 bytes) for token generation.
+        # This is a fixed key used by Paramount+ for generating the 'at' token. search "[r1 / 2] = (byte) (Character.digit(" in jadx to find it.
+        KEY = bytes.fromhex("302a6a0d70a7e9b967f91d39fef3e387816e3095925ae4537bce96063311f9c5")
+        # Generate the 'at' token using the current timestamp and the app_secret.
+        timestamp_ms = time.time_ns() // 1_000_000
+        if not self.app_secret or len(self.app_secret) != 16:
+            self._fail("app_secret must be 16 bytes long (32 hex characters). Check your config.yaml.")
+        plaintext = f"{timestamp_ms}|{self.app_secret}"
+        iv = os.urandom(16) #random 16-byte IV for AES-CBC
+        padder = padding.PKCS7(128).padder() # PKCS7 padding for AES
+        padded = padder.update(plaintext.encode("utf-8")) + padder.finalize()
+        enc = Cipher(algorithms.AES(KEY), modes.CBC(iv)).encryptor() # AES-256-CBC encryption
+        ciphertext = enc.update(padded) + enc.finalize()
+        package = len(iv).to_bytes(2, "big") + iv + ciphertext # Package the token with IV and ciphertext
+        return base64.b64encode(package).decode("utf-8")
+
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        results = self.client.get(
+            url=self.endpoints["search"],
+            params=self._get_params({"term": self.title,"showCanVids": "false","showBadges": "true","termCount": "10", "locale": "en-us"}),
+        ).json()
+
+        for result in results["terms"]:
+            if result.get("term_type") == "movie":
+                content_slug = "/movies/video/" + result.get("movie_content_id")+"/"
+            elif result.get("term_type") == "show":
+                content_slug = result.get("path")
+            content_url = urljoin(self.region_config["base_url"], content_slug)
+            available_features=result.get("premiumFeatures", [])
+            #search api usually returns correct premium features but result for some content doesn't have correct info, check tracks of content manually.
+            yield SearchResult(
+                id_=content_url or result["cms_id"],
+                title=result["title"],
+                description=f"Available features: {', '.join(available_features)}" if available_features else "No premium features",
+                label="SERIES" if result["term_type"] == "show" else result["term_type"].upper(),
+                url=content_url,
+            )
+
+
+    def _get_params(self, extra: dict = None) -> dict:
+        """Get base parameters for API calls."""
+        params = dict(extra) if extra else {}
+        params["at"] = self._generate_at_token()
+        return params
+
+
+    def authenticate(self, cookies=None, credential=None):
+        """Authenticate with Paramount+.
+           We will use cookies from android login.
+           Credentials are required to get cookies first.
+           Then it will keep using it as long as CBS_COM cookie is valid.
+        """
+
+        if self.region != "US" and not credential:
+             self.log.warning("INTL/FR regions usually require credentials.")
+
+        cache_key = f"cookies_{credential.sha1}"
+
+        cached_cookies = self.cache.get(cache_key).data
+
+        if cached_cookies and "CBS_COM" in cached_cookies:
+            self.log.info(" + Using cached cookies for Paramount+")
+            self.client.cookies.update(cached_cookies)
+            if not self._check_login_status():
+                self.client.cookies.update(self._pmtp_login(credential))
+        else:
+            self.client.cookies.update(self._pmtp_login(credential))
+            self._check_login_status()
+
+
+
+    def _pmtp_login(self, credential: Credential):
+            """Perform login to Paramount+ and return cookies."""
+            random_deviceID = uuid.uuid4().hex[:16]
+
+            self.log.info(" + Logging in...")
+
+            params = self._get_params()
+            data = {
+                "j_username": credential.username,
+                "j_password": credential.password,
+                'deviceId': random_deviceID,
+                "j_rememberMe": "true",
+            }
+
+            random_CBS_DeviceID = "".join(str(random.randint(0, 9)) for _ in range(38))
+
+            response = self.client.post(
+                self.endpoints["login"],
+                params=params,
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                cookies={"CBS_DEVICEID": random_CBS_DeviceID}
+            )
+
+            if response.status_code != 200:
+                self.log.error(f" - Login error: {response.status_code}")
+                if response.text:
+                    try:
+                        error_json = response.json()
+                        self.log.error(f" - Error: {error_json.get('errorCode', 'Unknown')} - {error_json.get('message', '')}")
+                    except Exception:
+                        self.log.error(f" - Response: {response.text[:200]}")
+                        self._fail(" - Login failed. Check your credentials.")
+
+            data = response.json()
+
+            if not data.get("success"):
+                self.log.error(f" - Login rejected: {data.get('message', data.get('errorMessage', 'Unknown'))}")
+                self._fail(" - Login failed. Check your credentials.")
+
+            self.log.info(" + Login successful")
+
+            cache_key = f"cookies_{credential.sha1}"
+            self.cache.get(cache_key).set(dict(self.client.cookies))
+
+            return dict(self.client.cookies)
+
+    def _check_login_status(self) -> bool:
+        status_url = self.endpoints.get("login_status")
+        headers = {"Cache-Control": "no-cache", "Accept-Encoding": "gzip"}
+
+        try:
+            response = self.client.get(
+                status_url,
+                params=self._get_params({"locale": "en-us"}),
+                headers=headers,
+            )
+
+            if response.status_code != 200:
+                self.log.debug(f"Login status check returned HTTP {response.status_code}")
+                return False
+
+            data = response.json()
+        except Exception as e:
+            self.log.debug(f"Failed to check login status: {e}")
+            return False
+
+        if not (data.get("isLoggedIn") or data.get("success")):
+            self.log.debug("Session invalid or user not logged in.")
+            return False
+
+        self.log.debug(" + Successfully logged in.")
+        self.log.info(f" + Session started for: {data.get('maskedEmail', 'Unknown')}")
+
+        cbs_info = data.get("cbsPackageInfo")
+        if isinstance(cbs_info, list) and len(cbs_info) > 0:
+            if cbs_info[0].get("planType") == "ads":
+                self.log.info(" + User has standard with ads plan.")
+            else:
+                plan_type = f"{cbs_info[0].get('planType', 'Unknown')} plan"
+                self.log.info(f" + User has {plan_type}.")
+
+        return True
 
     def get_titles(self) -> Titles_T:
-        if self.content_id is None:
-            slug = self.title_path.split("/", 1)[1]
-            episodes = [self._catalogue_episode(entry, slug) for entry in self._catalogue_entries(slug)]
-            if not episodes:
-                raise ValueError("Paramount+ has no full episodes available for this series")
-            return Series(episodes)
+            """Get title(s) from URL."""
+            match = re.search(self.TITLE_RE, self.title)
+            if not match:
+                return None
 
-        playback, _ = self._playback(self.title_path, self.content_id)
-        title_data = self._title_data(self.title_path, playback)
-        description = playback.get("description")
-        if description is not None and not isinstance(description, str):
-            raise ValueError("Paramount+ returned invalid description")
+            content_type = match.group("type")  # "movies" or "shows"
+            p1 = match.group("p1")              # ID or slug
+            is_video_url = "/video/" in self.title
 
-        if self.content_kind == "movies" and playback.get("mediaType") == "Movie":
-            year = playback.get("originalReleaseYear")
-            parsed_year = require_int(year, "release year") if year is not None else 0
-            return Movies(
-                [
-                    Movie(
-                        id_=self.content_id,
-                        service=self.__class__,
-                        name=require_string(playback.get("title"), "movie title"),
-                        year=parsed_year or None,
-                        language=None,
-                        data=title_data,
-                        description=description,
-                    )
-                ]
-            )
+            if content_type == "movies":
+                return self._get_movie(p1)
+            elif content_type == "shows" and not is_video_url:
+                return self._get_series(p1)
+            elif content_type == "shows" and is_video_url:
+                return self._single_video(p1)
+            else:
+                return None
 
-        if self.content_kind == "shows" and playback.get("mediaType") == "Full Episode":
-            return Series(
-                [
-                    Episode(
-                        id_=self.content_id,
-                        service=self.__class__,
-                        title=require_string(playback.get("seriesTitle"), "series title"),
-                        season=require_int(playback.get("seasonNum"), "season number"),
-                        number=require_int(playback.get("episodeNum"), "episode number"),
-                        name=require_string(playback.get("label"), "episode title"),
-                        language=None,
-                        data=title_data,
-                        description=description,
-                    )
-                ]
-            )
-        raise ValueError("Paramount+ returned an unsupported content type")
+    def _single_video(self, content_id):
+            video_cid_url = self.endpoints["single_video"] .format(content_id=content_id)
 
-    def _widevine_authorization(self, drm: JsonObject, content_id: str) -> tuple[str, str]:
-        widevine = require_object(drm.get("widevine"), "Widevine metadata")
-        url = require_string(widevine.get("url"), "Widevine licence URL")
-        header = require_object(widevine.get("header"), "Widevine licence header")
-        authorization = require_string(header.get("Authorization"), "Widevine licence authorization")
-        scheme, _, token = authorization.partition(" ")
-        if scheme != "Bearer" or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
-            raise ValueError("Paramount+ returned no valid Widevine licence authorization")
-        expected = require_object(self.config.get("widevine"), "Widevine configuration")
-        parsed = urlsplit(url)
-        if (
-            drm.get("enabled") is not True
-            or drm.get("name") != "Widevine"
-            or parsed.scheme != "https"
-            or parsed.hostname != require_string(expected.get("host"), "Widevine host")
-            or parsed.username
-            or parsed.port
-            or parsed.path != require_string(expected.get("path"), "Widevine path")
-            or parse_qs(parsed.query).get("ContentId") != [content_id]
-        ):
-            raise ValueError("Paramount+ returned no valid Widevine licence authorization")
-        return url, token
+            response = self.client.get(
+                video_cid_url,
+                params=self._get_params({
+                    "locale": "en-us",
+                    }),
+                headers={"Cache-Control": "no-cache", "Accept-Encoding": "gzip"}
+                )
 
-    @staticmethod
-    def _manifest_language(manifest: DASH, title: Title_T) -> Language | None:
-        if title.language is not None:
-            return title.language
-        period = next(
-            (candidate for candidate in manifest.manifest.findall("Period") if DASH.is_content_period(candidate, [])),
-            None,
-        )
-        if period is None:
-            raise ValueError("Paramount+ manifest supplies no playable content period")
+            if response.status_code == 404:
+                self._fail(f" - Show not found with ID: {content_id}")
 
-        audio_languages: list[Language] = []
-        main_languages: list[Language] = []
-        unlabelled_video = False
-        for adaptation_set in period.findall("AdaptationSet"):
-            if DASH.is_trick_mode(adaptation_set) or DASH.is_descriptive(adaptation_set):
+            response.raise_for_status()
+            data = response.json()
+
+            if not data.get("success"):
+                    error_msg = data.get("errors") or "Unknown error"
+                    self._fail(f" - Error getting show: {error_msg}")
+
+
+            episodes = []
+
+            episodes = data.get("itemList", [])
+
+            return Series([
+                Episode(
+                    id_=ep.get("contentId") or ep.get("content_id"),
+                    service=self.__class__,
+                    title=ep.get("seriesTitle") or ep.get("series_title"),
+                    season=ep.get("seasonNum") or ep.get("season_number") or 0,
+                    number=ep["episodeNum"] if ep.get("fullEpisode") else ep.get("positionNum"),
+                    name=ep.get("label"),
+                    description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
+                    year = ep.get("_airDateISO", "")[:4] if ep.get("_airDateISO") else "",
+                    language="en",
+                    data=ep
+                ) for ep in episodes if ep.get("contentId") or ep.get("content_id")
+            ])
+
+    def _get_movie(self, content_id: str):
+
+            url = self.endpoints["movie"].format(title_id=content_id)
+
+            params = self._get_params({
+                "locale": "en-us",
+                'includeTrailerInfo': False,
+                'packageCode': 'CBS_ALL_ACCESS_AD_FREE_PACKAGE',
+                'platformType': 'androidphone',
+                'start':0,
+                'rows': 12,
+                'includeContentInfo': True,
+            })
+
+            response = self.client.get(url, params=params)
+
+            if response.status_code == 404:
+                self._fail(f" - Movie not found with ID: {content_id}")
+
+            response.raise_for_status()
+            metadata = response.json()
+
+            if not metadata.get("success"):
+                error_msg = metadata.get("errors") or "Unknown error"
+                self._fail(f" - Error getting show: {error_msg}")
+
+            data = metadata["movie"]["movieContent"]
+
+
+            return Movies([
+                Movie(
+                    id_=data["contentId"],
+                    service=self.__class__,
+                    name=metadata["movie"].get("title") or data.get("title"),
+                    description=data.get("shortDescription", "") if data.get("shortDescription") else "",
+                    year = data.get("_airDateISO", "")[:4] if data.get("_airDateISO") else "",
+                    language="en",
+                    data=data
+                )
+            ])
+
+    def _get_series(self, content_id: str):
+        """Get series episodes or clips."""
+        # P0: Support numeric show ID in addition to slug
+
+        url = self.endpoints["shows"].format(title=content_id)
+
+        response = self.client.get(url, params=self._get_params({"locale": "en-us"}))
+
+        if response.status_code == 404:
+            self._fail(f" - Show not found with ID: {content_id}")
+
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("success"):
+            self._fail(f" - Error getting show: {data.get('message', 'Unknown error')}")
+
+        # Get show_id
+        show_id = None
+        show_info = None
+
+        show_results = data.get("show", {}).get("results", [])
+        for result in show_results:
+            if result.get("type") == "show":
+                show_id = result.get("show_id") or result.get("id")
+                show_info = result
+                break
+
+        if not show_id:
+            show_id = data.get("show_id") or data.get("id")
+
+        if not show_id:
+            for key in ["cbsShowId", "showId", "seriesId"]:
+                if data.get(key):
+                    show_id = data[key]
+                    break
+
+        if not show_id:
+            self._fail(" - Could not find show_id")
+
+        self.log.info(f" + Found show_id: {show_id}")
+
+        # Get seasons
+        seasons = self._get_seasons(data, show_id)
+        self.log.info(f" + Seasons to fetch: {seasons[:10]}{'...' if len(seasons) > 10 else ''}")
+
+        # Determine content type based on clips flag
+        clips_mode = getattr(self, 'clips', False)
+
+        if clips_mode:
+            self.log.info(" + Clip mode enabled - searching for clips")
+
+        episodes = []
+
+        # P0: FIRST — try independent menu endpoint
+        menu_configs = []
+        menu_data = self._fetch_menu(show_id)
+        if menu_data:
+            menu_configs = self._extract_configs_from_menu(menu_data, clips_mode)
+
+        # Fallback: try show data's showMenu (usually empty for INTL but may work for US)
+        if not menu_configs:
+            menu_configs = self._extract_configs_from_menu(data, clips_mode)
+
+        if menu_configs:
+            self.log.debug(f" + Found menu configs: {menu_configs}")
+            episodes = self._fetch_from_configs(show_id, menu_configs, seasons, show_info, clips_mode)
+
+        # SECOND: If no titles found, try fallback configs
+        if not episodes:
+            return None
+
+        # FIX: final deduplication pass by content ID before returning
+        seen_ids = set()
+        unique_episodes = []
+        for ep in episodes:
+            if ep.get("contentId") not in seen_ids:
+                seen_ids.add(ep.get("contentId"))
+                unique_episodes.append(ep)
+
+        if len(unique_episodes) < len(episodes):
+            self.log.debug(f" + Deduplicated {len(episodes) - len(unique_episodes)} duplicate episode(s)")
+
+        episodes = unique_episodes
+
+        # Sort by season and episode
+        episodes.sort(key=lambda x: (x.get("seasonNum") or 0, x.get("episodeNum") or 0))
+
+        return Series([
+                Episode(
+                    id_=ep.get("contentId") or ep.get("content_id"),
+                    service=self.__class__,
+                    title=ep.get("seriesTitle") or ep.get("series_title"),
+                    season=ep.get("seasonNum") or ep.get("season_number") or 0,
+                    number=ep["episodeNum"] if ep.get("fullEpisode") else ep.get("positionNum"),
+                    name=ep.get("label"),
+                    description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
+                    year = ep.get("_airDateISO", "")[:4] if ep.get("_airDateISO") else "",
+                    language="en",
+                    data=ep
+                ) for ep in episodes if ep.get("contentId") or ep.get("content_id")
+            ])
+
+    def _fetch_menu(self, show_id: str) -> Optional[dict]:
+        """P0: Fetch show menu from independent endpoint."""
+
+        menu_url = self.endpoints["menu"].format(show_id=show_id)
+
+        try:
+            resp = self.client.get(menu_url, params=self._get_params())
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("showMenu"):
+                    self.log.debug(f" + Got menu from independent endpoint ({len(data['showMenu'])} items)")
+                    return data
+        except Exception as e:
+            self.log.debug(f" + Menu endpoint failed: {e}")
+
+        return None
+
+    def _extract_configs_from_menu(self, data: dict, clips_mode: bool) -> list:
+        """Extract video config names from show menu data."""
+        configs = []
+        show_menu = data.get("showMenu", [])
+
+        # Keywords for episodes vs clips
+        episode_keywords = ["Episodes", "Full Episodes", "Episodios", "Fight Selector"]
+        clip_keywords = ["Clips", "Match Replays", "Highlights", "Most Recent Clips"]
+
+        target_keywords = clip_keywords if clips_mode else episode_keywords
+
+        for menu_item in show_menu:
+            links = menu_item.get("links", [])
+            for link in links:
+                title_text = link.get("title", "").strip()
+
+                # Check if title matches any target keyword
+                for keyword in target_keywords:
+                    if keyword.lower() in title_text.lower():
+                        config_name = link.get("videoConfigUniqueName")
+                        if config_name and config_name not in configs:
+                            configs.append(config_name)
+                            self.log.debug(f" + Found config from menu: {title_text} -> {config_name}")
+
+        return configs
+
+    def _get_seasons(self, data: dict, show_id: str) -> list:
+        """Get available seasons."""
+        seasons = []
+
+        # Method 1: available_video_seasons
+        available_seasons = data.get("available_video_seasons", {})
+        if isinstance(available_seasons, dict):
+            items = available_seasons.get("itemList", [])
+            for season in items:
+                if season.get("seasonNum"):
+                    seasons.append(str(season["seasonNum"]))
+            # Sort numerical strings in ascending order
+            seasons.sort(key=int)
+            return seasons
+
+        # Method 2: availability API (P1: v3.0)
+        if not seasons:
+            try:
+                device_type = self.config.get("device_type", "androidphone")
+                season_endpoint = f"/apps-api/v3.0/{device_type}/shows/{show_id}/video/season/availability.json"
+                season_url = urljoin(self.region_config["base_url"], season_endpoint)
+
+                season_resp = self.client.get(season_url, params=self._get_params())
+                if season_resp.status_code == 200:
+                    season_data = season_resp.json()
+                    if season_data.get("success") and "video_available_season" in season_data:
+                        season_items = season_data["video_available_season"].get("itemList", [])
+                        seasons = [str(item.get("seasonNum")) for item in season_items if item.get("seasonNum")]
+            except Exception as e:
+                self.log.debug(f" + Error fetching seasons from API: {e}")
+
+        if not seasons:
+            self.log.warning(" + No seasons list found, will discover from content")
+            seasons = ["all"]
+
+        return seasons
+
+    def _is_full_episode(self, ep: dict) -> bool:
+        full_ep = ep.get("fullEpisode")
+        if full_ep is True or (isinstance(full_ep, str) and full_ep.lower() == "true") or full_ep == 1:
+            return True
+
+        media_type = str(ep.get("mediaType", "")).lower().replace(" ", "").replace("-", "")
+        if media_type in ("fullepisode", "episode", "full"):
+            return True
+
+        ep_type = str(ep.get("type", "")).lower().replace(" ", "").replace("-", "")
+        if ep_type in ("fullepisode", "episode", "full"):
+            return True
+
+        if ep.get("seasonNum") and ep.get("episodeNum"):
+            clip_flag = ep.get("isClip") or ep.get("clip")
+            if clip_flag is not True and str(clip_flag).lower() != "true":
+                return True
+
+        return False
+
+    def _is_clip(self, ep: dict) -> bool:
+        full_ep = ep.get("fullEpisode")
+        if full_ep is False or (isinstance(full_ep, str) and full_ep.lower() == "false") or full_ep == 0:
+            return True
+
+        clip_flag = ep.get("isClip") or ep.get("clip")
+        if clip_flag is True or (isinstance(clip_flag, str) and clip_flag.lower() == "true"):
+            return True
+
+        media_type = str(ep.get("mediaType", "")).lower().replace(" ", "").replace("-", "")
+        if media_type in ("clip", "highlight", "replay"):
+            return True
+
+        return False
+
+    def _fetch_from_configs(self, show_id: str, configs: list, seasons: list, show_info: dict, clips_mode: bool):
+        episode_list = []
+        device_type = self.config.get("device_type", "androidphone")
+
+        content_filter = self._is_clip if clips_mode else self._is_full_episode
+
+        seen_ids = set()
+
+        first_page_ids = None
+        api_ignores_season = False
+
+        for config in configs:
+            self.log.debug(f" + Trying config: {config}")
+
+            config_url = f"/apps-api/v2.0/{device_type}/shows/{show_id}/videos/config/{config}.json"
+            config_full_url = urljoin(self.region_config["base_url"], config_url)
+
+            try:
+                config_resp = self.client.get(
+                    config_full_url,
+                    params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"})
+                )
+
+                if config_resp.status_code != 200:
+                    continue
+
+                config_data = config_resp.json()
+                if not config_data.get("success", True):
+                    continue
+
+                section_ids = config_data.get("sectionIds", [])
+                if not section_ids:
+                    for result in config_data.get("results", []):
+                        if result.get("id"):
+                            section_ids.append(result["id"])
+
+                if not section_ids:
+                    continue
+
+                self.log.debug(f" + Found section_ids: {section_ids} with config {config}")
+
+                section_metadata = config_data.get("videoSectionMetadata", [])
+                display_seasons = False
+                for meta in section_metadata:
+                    if meta.get("sectionId") in section_ids:
+                        display_seasons = meta.get("display_seasons", False)
+
+                for section_id in section_ids:
+                    if display_seasons and seasons and seasons[0] != "all":
+                        all_items = []
+
+                        for i, season in enumerate(seasons):
+                            if season == "all":
+                                continue
+
+                            items = self._fetch_items_from_section(section_id, show_id, season)
+
+                            if i == 0:
+                                first_page_ids = {item.get("contentId") or item.get("content_id") or item.get("id") for item in items}
+                            elif not api_ignores_season and first_page_ids:
+                                current_ids = {item.get("contentId") or item.get("content_id") or item.get("id") for item in items}
+                                overlap = len(first_page_ids & current_ids)
+                                if len(first_page_ids) > 0 and overlap / len(first_page_ids) > 0.8:
+                                    api_ignores_season = True
+                                    self.log.debug(f" + API appears to ignore seasonNum param (overlap: {overlap}/{len(first_page_ids)}), switching to client-side filter")
+                                    all_items = self._fetch_items_from_section(section_id, show_id, None)
+                                    break
+
+                            all_items.extend(items)
+
+                        if api_ignores_season:
+                            season_set = set(str(s) for s in seasons if s != "all")
+                            for item in all_items:
+                                ep_id = item.get("contentId") or item.get("content_id") or item.get("id")
+                                item_season = str(item.get("seasonNum") or item.get("seasonNumber") or "")
+                                if ep_id and ep_id not in seen_ids and item_season in season_set and content_filter(item):
+                                    seen_ids.add(ep_id)
+                                    episode_list.append(item) #(self._create_episode_from_item(item, show_info))
+                        else:
+                            for item in all_items:
+                                ep_id = item.get("contentId") or item.get("content_id") or item.get("id")
+                                if ep_id and ep_id not in seen_ids and content_filter(item):
+                                    seen_ids.add(ep_id)
+                                    episode_list.append(item) #(self._create_episode_from_item(item, show_info))
+                    else:
+                        items = self._fetch_items_from_section(section_id, show_id, None)
+                        for item in items:
+                            ep_id = item.get("contentId") or item.get("content_id") or item.get("id")
+                            if ep_id and ep_id not in seen_ids and content_filter(item):
+                                seen_ids.add(ep_id)
+                                episode_list.append(item) #(self._create_episode_from_item(item, show_info))
+
+                if episode_list:
+                    return episode_list
+
+            except Exception as e:
+                self.log.error(f" + Error with config {config}: {e}")
+                self.log.error(traceback.format_exc())
                 continue
-            is_main = any(
-                role.get("schemeIdUri") == "urn:mpeg:dash:role:2011" and role.get("value") == "main"
-                for role in adaptation_set.findall("Role")
-            )
-            for representation in adaptation_set.findall("Representation"):
-                content_type = DASH.get_attr("contentType", adaptation_set, representation)
-                mime_type = DASH.get_attr("mimeType", adaptation_set, representation) or ""
-                language = DASH.get_language(adaptation_set, representation)
-                if content_type == "video" or str(mime_type).startswith("video/"):
-                    unlabelled_video = unlabelled_video or language is None
-                elif content_type == "audio" or str(mime_type).startswith("audio/"):
-                    if language is not None and language not in audio_languages:
-                        audio_languages.append(language)
-                    if language is not None and is_main and language not in main_languages:
-                        main_languages.append(language)
 
-        if len(main_languages) == 1:
-            return main_languages[0]
-        if len(audio_languages) == 1:
-            return audio_languages[0]
-        if unlabelled_video:
-            raise ValueError("Paramount+ manifest has no unambiguous original audio language")
+        return episode_list
+
+    def _fetch_items_from_section(self, section_id: str, show_id: str, season_num: str = None):
+        """Fetch items (episodes/clips) from a section ID."""
+        items = []
+        device_type = self.config.get("device_type", "androidphone")
+
+        section_url = f"/apps-api/v2.0/{device_type}/videos/section/{section_id}.json"
+        full_url = urljoin(self.region_config["base_url"], section_url)
+
+        page = 0
+        # P1: rows=30 (matches APP behavior; API response has no itemCount)
+        rows = self.config.get("streaming", {}).get("rows", 30)
+
+        while True:
+            params = self._get_params({
+                "begin": str(page * rows),
+                "rows": str(rows),
+                "locale": "en-us"
+            })
+
+            # P1: Double-pass seasonNum (both direct param and params=)
+            if season_num:
+                params["seasonNum"] = season_num
+                params["params"] = f"seasonNum={season_num}"
+
+            self.log.debug(f" + Fetching section {section_id} page {page}" + (f" season {season_num}" if season_num else ""))
+
+            try:
+                resp = self.client.get(full_url, params=params)
+                if resp.status_code != 200:
+                    self.log.debug(f" + Section request failed: {resp.status_code}")
+                    break
+
+                data = resp.json()
+                page_items = []
+
+                # Method 1: results array (INTL)
+                if "results" in data:
+                    for result in data["results"]:
+                        section_items = result.get("sectionItems", {})
+                        item_list = section_items.get("itemList", [])
+                        if item_list:
+                            page_items.extend(item_list)
+
+                # Method 2: sectionItems direct
+                elif "sectionItems" in data:
+                    item_list = data["sectionItems"].get("itemList", [])
+                    if item_list:
+                        page_items.extend(item_list)
+
+                # Method 3: itemList direct
+                elif "itemList" in data:
+                    page_items = data["itemList"]
+
+                if not page_items:
+                    self.log.debug(f" + No items found on page {page}")
+                    break
+
+                items.extend(page_items)
+
+                # P1: itemCount may not exist in response; rely on page_items < rows
+                total_count = None
+                if "results" in data and data["results"]:
+                    total_count = data["results"][0].get("sectionItems", {}).get("itemCount", 0)
+                elif "sectionItems" in data:
+                    total_count = data["sectionItems"].get("itemCount", 0)
+                elif "itemCount" in data:
+                    total_count = data["itemCount"]
+
+                if page == 0:
+                    self.log.debug(f" + Section {section_id} itemCount={total_count}, page_items={len(page_items)}")
+
+                # Prefer itemCount if available
+                if total_count and len(items) >= total_count:
+                    self.log.debug(f" + Reached total count: {total_count}")
+                    break
+
+                # P1: Fallback — last page when fewer items than rows
+                if len(page_items) < rows:
+                    self.log.debug(f" + Last page reached (got {len(page_items)} < {rows})")
+                    break
+
+                page += 1
+
+                if page > 50:
+                    self.log.warning(f" + Too many pages, stopping at {page}")
+                    break
+
+            except Exception as e:
+                self.log.error(f" + Error fetching section {section_id}: {e}")
+                self.log.debug(traceback.format_exc())
+                break
+
+        self.log.debug(f" + Returning {len(items)} items from section {section_id}")
+        return items
+
+    def _get_section_from_config(self, show_id: str, config: str):
+        """Get section ID from config name."""
+        device_type = self.config.get("device_type", "androidphone")
+        config_url = f"/apps-api/v2.0/{device_type}/shows/{show_id}/videos/config/{config}.json"
+        config_full_url = urljoin(self.region_config["base_url"], config_url)
+
+        try:
+            resp = self.client.get(
+                config_full_url,
+                params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"})
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                section_ids = data.get("sectionIds", [])
+                if section_ids:
+                    return str(section_ids[0])
+        except Exception:
+            pass
+
         return None
 
     def get_tracks(self, title: Title_T) -> Tracks:
-        if self.playready:
-            raise ValueError("Paramount+ web playback requires a Widevine device")
-        title_data = require_object(title.data, "title data")
-        title_path = require_string(title_data.get("title_path"), "title path")
-        playback, drm = self._playback(title_path, title.id)
-        if drm is None:
-            raise ValueError("Paramount+ returned no player.drm metadata")
-        licence_authorization = self._widevine_authorization(drm, title.id)
-        manifest_url = require_string(playback.get("streamingUrl"), "DASH manifest URL")
-        parsed = urlsplit(manifest_url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or not parsed.path.endswith(".mpd"):
-            raise ValueError("Paramount+ returned no secure DASH manifest")
 
-        response = self.session.get(manifest_url, allow_redirects=False, timeout=30)
-        if response.status_code != 200:
-            raise ValueError(f"Paramount+ manifest request failed (HTTP {response.status_code})")
-        manifest = DASH.from_text(response.text, manifest_url)
-        title.language = self._manifest_language(manifest, title)
-        tracks = manifest.to_tracks(language=title.language)
-        if not tracks.videos or not tracks.audio:
-            raise ValueError("Paramount+ returned no complete video and audio tracks")
-        title.data["playback_events"] = self._chapter_metadata(playback)
-        title.data["licence_authorization"] = licence_authorization
+        """Get tracks for the title."""
+        self.log.info(f" + Getting tracks for: {title.name}")
+
+        # ── Primary: streamingUrl from episode/movie metadata ──
+        raw_url = title.data.get("streamingUrl")
+
+        raw_url = self._replace_asset_type(raw_url)
+
+        self.log.info(f" Manifest URL: {raw_url}")
+
+        if raw_url.endswith('.mpd') or 'mpd' in raw_url.lower():
+            if raw_url:
+                dash_manifest = DASH.from_url(url=raw_url, session=self.session)
+                tracks = dash_manifest.to_tracks(language=title.language)
+        #i am not sure if pmtp supports hls but i will add it just in case
+        elif raw_url.endswith('.m3u8') or 'm3u8' in raw_url.lower():
+            if raw_url:
+                hls_manifest = HLS.from_url(url=raw_url, session=self.session)
+                tracks = hls_manifest.to_tracks(language=title.language)
+
+        if not tracks.videos and not tracks.audios:
+            self._fail(" - No tracks could be obtained for this title.")
+
+        if not HDR10PLUS_PROBE_AVAILABLE:
+            #fixing hdr10 vs hdr10+ detection,
+            for video in tracks.videos:
+                #for debugging purposes, prints some info.
+    #            self.log.info(f" + Video track: {video.height}, {video.width}, {video.bitrate}, {video.codec}, {video.range if video.range else 'SDR'}")
+                dash_data = video.data.get("dash", {})
+                rep = dash_data.get("representation")
+
+                if rep is not None:
+                    base_url = (rep.findtext("BaseURL") or "").lower()
+
+                    seg_base = rep.find("SegmentBase")
+                    init_elem = seg_base.find("Initialization") if seg_base is not None else None
+                    init_attrs = str(init_elem.attrib).lower() if init_elem is not None else ""
+
+                    combined = f"{base_url} {init_attrs}"
+
+                    if "hdr10plus" in combined:
+                        video.range = Video.Range.HDR10P
+                    elif "hdr10" in combined:
+                        video.range = Video.Range.HDR10
+
         return tracks
 
+    def _replace_asset_type(self, url: str) -> str:
+        """Normalize manifest URL."""
+
+        # Remove language /l(...)/ and omit /o(...)/ and resolution prefixes
+        url = re.sub(r"/l\([^)]*\)/", "/", url)
+        url = re.sub(r"/o\([^)]*\)/", "/", url)
+        url = url.replace("r(3840x2160)/", "")
+        url = url.replace("r(2560x1440)/", "")
+        url = url.replace("r(1920x1080)/", "")
+
+        # Replace bakery hostname
+        url = url.replace("bakery.pplus.paramount.tech", "vod.pplus.paramount.tech",)
+
+        if "cenc_precon_" in url:
+            candidate_url = url.replace("cenc_precon_", "cenc_")
+            # Try cenc_ instead of cenc_precon_, httpx client is getting 404 for some reason, requests works here.
+            try:
+                response = requests.get(
+                    candidate_url,
+                    headers={"Accept": "*/*", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"},
+                    timeout=10,
+                    )
+
+                self.log.debug("%s ---> HTTP %s", candidate_url,response.status_code)
+                if response.status_code == 200:
+                    return candidate_url
+            except requests.RequestException as exc:
+                self.log.debug("%s ---> request failed: %s", candidate_url, exc)
+
+        return url
+
     def get_chapters(self, title: Title_T) -> Chapters:
-        title_data = require_object(title.data, "title data")
-        events = require_object(title_data.get("playback_events", {}), "chapter metadata")
-        timestamps: dict[int, str] = {}
-        for name, value in events.items():
-            if name in CHAPTER_NAMES and isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-                timestamps.setdefault(int(value), CHAPTER_NAMES[name])
-        return Chapters(Chapter(timestamp, name) for timestamp, name in sorted(timestamps.items()))
+        chapters = []
+        return Chapters(chapters)
 
-    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        del track
-        title_data = require_object(title.data, "title data")
-        authorization = title_data.get("licence_authorization")
-        if authorization is None:
-            raise ValueError("Paramount+ has no current licence authorization; request tracks again")
-        url, session = authorization
-        response = self.session.post(
-            url,
-            allow_redirects=False,
-            data=challenge,
-            headers={
-                "Authorization": f"Bearer {session}",
-                "Content-Type": "application/octet-stream",
-            },
-            timeout=30,
-        )
-        content_type = response.headers.get("Content-Type", "").lower()
-        if response.status_code == 200 and response.content and "json" not in content_type:
+    def _get_irdeto_session(self, content_id: str) -> dict:
+        #api returns bearer token, mpd url and widevine license url for the content id
+
+        # Return cached if available
+        if content_id in self._session_cache:
+            return self._session_cache[content_id].get("ls_session")
+
+        irdeto_url = self.region_config["endpoints"].get("irdeto_session")
+        if not irdeto_url:
+            self._fail(" - irdeto_session endpoint not configured in YAML")
+
+        device_cfg = self.config.get("device", {})
+        platform = device_cfg.get("platform", "PP_AndroidApp")
+        app_version = device_cfg.get("app_version", "17.2.0")
+
+        params = self._get_params({
+            "contentId": content_id,
+            "model": device_cfg.get("model", "SM-S911B"),
+            "firmwareVersion": device_cfg.get("firmware_version", "14"),
+            "version": f"{platform} {app_version}",
+            "platform": platform,
+            "locale": "en-us",
+        })
+
+        response = self.client.get(
+            irdeto_url,
+            params=params,
+            headers={"Cache-Control": "max-age=10", "Accept-Encoding": "gzip"}
+            )
+
+        if response.status_code != 200:
+            self._fail(f" - Failed to get irdeto session: {response.status_code}")
+
+        data = response.json()
+
+        if not data.get("success"):
+            self._fail(f" - irdeto session error: {data.get('message', 'Unknown error')}")
+
+        # Cache for reuse by license()
+        self._session_cache[content_id] = data
+        self.log.debug(f" + irdeto session OK for {content_id} (JWT ~2h TTL)")
+
+        return data.get("ls_session")
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> Optional[Union[bytes, str]]:
+        content_id = title.data.get("contentId") or title.data.get("content_id")
+
+        token = self._get_irdeto_session(content_id)
+
+        license_url = self.endpoints["wv_license"]
+
+        params = self._get_params({
+            "CrmId": "cbsi",
+            "AccountId": "cbsi",
+            "SubContentType": "Default",
+            "ContentId": content_id,
+        })
+
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Host": "cbsi.live.ott.irdeto.com",
+            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; SM-S911B Build/UE1A.230829.050)",
+            "Connection": "Keep-Alive",
+            "Accept-Encoding": "gzip",
+            "Authorization": f"Bearer {token}",
+            "X-DEVICE-CAPS": "GAAAGA",
+        }
+
+
+
+        response = self.client.post(license_url,
+                             params=params,
+                             headers=headers,
+                             data=challenge,
+                             timeout=30
+                            )
+
+        if not response.ok:
+            self._fail(f" - License request failed: {response.text}")
+
+        # Services return the license either as raw bytes or wrapped in JSON.
+        try:
+            return response.json()["license"]
+        except (ValueError, KeyError):
             return response.content
-        raise ValueError(f"Paramount+ Widevine licence denied (HTTP {response.status_code})")
 
-    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        del challenge, title, track
-        raise ValueError("Paramount+ web playback requires a Widevine device")
+    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> Optional[Union[bytes, str]]:
+
+        content_id = title.data.get("contentId") or title.data.get("content_id")
+
+        token = self._get_irdeto_session(content_id)
+
+        license_url = self.endpoints["pr_license"]
+
+        params = self._get_params({
+            "CrmId": "cbsi",
+            "AccountId": "cbsi",
+            "SubContentType": "Default",
+            "ContentId": content_id,
+        })
+
+        headers = {
+            "Content-Type": "text/xml; charset=utf-8",
+            "Host": "cbsi.live.ott.irdeto.com",
+            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; SM-S911B Build/UE1A.230829.050)",
+            "Accept-Encoding": "gzip",
+            "Authorization": f"Bearer {token}",
+            "X-DEVICE-CAPS": "GAAAGA",
+        }
+
+        response = self.client.post(
+            url=license_url,
+            params=params,
+            headers=headers,
+            data=challenge,
+            timeout=30
+        )
+        response.raise_for_status()
+        return response.content
+
+    def _duration_to_seconds(self, duration) -> float:
+        """Parse ISO 8601 duration (e.g., P1DT2H27M25.208542S) to float seconds."""
+        if isinstance(duration, (int, float)):
+            return float(duration)
+        if not duration or not isinstance(duration, str):
+            return 0.0
+
+        # Matches optional Days (D), Hours (H), Minutes (M), and Seconds (S)
+        pattern = r"P(?:(?P<days>[\d.]+)D)?(?:T(?:(?P<hours>[\d.]+)H)?(?:(?P<minutes>[\d.]+)M)?(?:(?P<seconds>[\d.]+)S)?)?"
+        match = re.match(pattern, duration.strip(), re.IGNORECASE)
+
+        if not match or not match.group(0):
+            return 0.0
+
+        days = float(match.group("days") or 0)
+        hours = float(match.group("hours") or 0)
+        minutes = float(match.group("minutes") or 0)
+        seconds = float(match.group("seconds") or 0)
+
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+    def certificate(self, **kwargs):
+        return None
