@@ -426,10 +426,23 @@ class NF(Service):
             ),
             "HD manifest",
         )
+        sd_groups = require_list(sd_manifest.get("video_tracks"), "SD video tracks")
+        hd_groups = require_list(hd_manifest.get("video_tracks"), "HD video tracks")
         merged = dict(hd_manifest)
-        merged["video_tracks"] = require_list(sd_manifest.get("video_tracks"), "SD video tracks") + require_list(
-            hd_manifest.get("video_tracks"), "HD video tracks"
-        )
+        merged["video_tracks"] = list(sd_groups)
+        if hd_groups:
+            # Only the SD response's PSSH pairs with the SD license URL we keep below:
+            # challenging with the HD PSSH is rejected with playapi-1049. HD tracks keep
+            # their own per-stream KID metadata but must challenge with the SD DRM header.
+            if not sd_groups:
+                raise ValueError("Netflix returned no SD video tracks for the DRM header")
+            sd_group = require_object(sd_groups[0], "SD video track group")
+            sd_header = require_object(sd_group.get("drmHeader"), "SD DRM header")
+            for group_value in hd_groups:
+                group = require_object(group_value, "HD video track group")
+                hd_header = require_object(group.get("drmHeader"), "HD DRM header")
+                PSSH(require_string(hd_header.get("bytes"), "HD DRM header bytes"))
+                merged["video_tracks"].append({**group, "drmHeader": sd_header})
         merged["links"] = require_object(sd_manifest.get("links"), "SD manifest links")
         if not merged.get("audio_tracks"):
             merged["audio_tracks"] = sd_manifest.get("audio_tracks", [])

@@ -17,6 +17,7 @@ from Cryptodome.PublicKey import RSA
 from Cryptodome.Random import get_random_bytes
 from Cryptodome.Util.Padding import pad, unpad
 from pywidevine.pssh import PSSH
+import requests
 
 
 JsonObject = dict[str, object]
@@ -257,7 +258,15 @@ class MslClient:
     ) -> tuple[JsonObject, object]:
         message = self._create_message(application_data, user_auth)
         response = self.session.post(endpoint, data=message, params=params, headers=headers)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError:
+            # VerifyLogin puts account credentials in the query string, and the stock
+            # HTTPError message includes the full URL. Re-raise without the query.
+            redacted = response.url.split("?")[0]
+            raise requests.HTTPError(
+                f"{response.status_code} Error for url: {redacted}", response=response
+            ) from None
         return self.parse_response_with_header(response.text)
 
     def _create_message(self, application_data: JsonObject, user_auth: JsonObject) -> str:

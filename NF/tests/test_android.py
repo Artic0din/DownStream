@@ -16,6 +16,8 @@ from typing import NamedTuple
 from unittest.mock import patch
 from uuid import UUID
 
+import requests
+
 import pytest
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
@@ -332,8 +334,12 @@ def test_authenticate_with_credentials_restores_valid_cache() -> None:
     assert service._user_auth["scheme"] == "USER_ID_TOKEN"
 
 
-def android_manifest(resolution: tuple[int, int], license_href: str, downloadable_id: str) -> dict[str, object]:
-    key_id = UUID("00000000-03d2-6749-0000-000000000000")
+def android_manifest(
+    resolution: tuple[int, int],
+    license_href: str,
+    downloadable_id: str,
+    key_id: UUID = UUID("00000000-03d2-6749-0000-000000000000"),
+) -> dict[str, object]:
     pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[key_id])
     return {
         "links": {"license": {"href": license_href}},
@@ -398,6 +404,57 @@ def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() ->
         assert "challenge" not in application_data["params"]
         assert "clientVersion" not in application_data
         assert user_auth["scheme"] == "USER_ID_TOKEN"
+
+
+def test_hd_tracks_challenge_with_the_sd_pssh_when_pssh_values_differ() -> None:
+    # Only the SD response's PSSH + license URL pairing is accepted by the
+    # licence server (playapi-1049 otherwise), so HD groups must challenge
+    # with the SD DRM header even when the responses carry distinct PSSHs.
+    sd_kid = UUID("11111111-1111-1111-1111-111111111111")
+    hd_kid = UUID("22222222-2222-2222-2222-222222222222")
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd", key_id=sd_kid)
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd", key_id=hd_kid)
+    service = make_android_service(sd, hd)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    sd_pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[sd_kid]).dumps()
+    assert len(merged["video_tracks"]) == 2
+    # Both groups challenge with the SD DRM header; per-stream KIDs are untouched.
+    assert merged["video_tracks"][0]["drmHeader"] == {"bytes": sd_pssh}
+    assert merged["video_tracks"][1]["drmHeader"] == {"bytes": sd_pssh}
+    assert merged["video_tracks"][0]["streams"][0]["drmHeaderId"] == sd_kid.hex
+    assert merged["video_tracks"][1]["streams"][0]["drmHeaderId"] == hd_kid.hex
+    assert merged["links"] == {"license": {"href": "https://netflix.test/license/sd"}}
+
+
+def test_msl_http_error_redacts_credentials_from_the_request_query() -> None:
+    class FailSession:
+        def post(self, endpoint: str, data=None, params=None, headers=None) -> requests.Response:
+            prepared = requests.Request("POST", endpoint, params=params).prepare()
+            response = requests.Response()
+            response.status_code = 400
+            response.reason = "Bad Request"
+            response.url = prepared.url
+            response.request = prepared
+            return response
+
+    client = object.__new__(MslClient)
+    client.session = FailSession()
+    client._create_message = lambda application_data, user_auth: "message"
+
+    with pytest.raises(requests.HTTPError) as excinfo:
+        client.request_with_header(
+            "https://android.test/verify",
+            params={"userLoginId": "user@example.com", "password": "hunter2"},
+            application_data={},
+            user_auth=None,
+        )
+
+    assert "hunter2" not in str(excinfo.value)
+    assert "user%40example.com" not in str(excinfo.value)
+    assert "user@example.com" not in str(excinfo.value)
 
 
 def test_android_license_request_uses_manifest_endpoint_and_drmsession_echo() -> None:
