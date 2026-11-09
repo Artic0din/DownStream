@@ -432,7 +432,11 @@ def test_playready_playback_body_uses_configured_security_level() -> None:
         (3000, "sl3000"),
         ("3000", "sl3000"),
         (2000, "sl2000"),
-        (150, "sl2000"),
+        (150, "sl150"),
+        ("150", "sl150"),
+        # The Widevine-style default of 3 means "undeclared" for a PlayReady
+        # device (PlayReady tiers are 150/2000/3000); stay conservative.
+        (3, "sl2000"),
         (None, "sl2000"),
         ("invalid", "sl2000"),
     ],

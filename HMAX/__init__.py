@@ -55,14 +55,22 @@ def playready_max_security_level(cdm: object) -> str:
 
     The HBO Max playback request advertises this value, so it must not exceed
     the selected CDM's level or licences may arrive that it cannot decrypt.
-    Falls back to sl2000 when the level is unknown, matching the most common
-    PlayReady device tier.
+    Declared tiers map exactly (3000/2000/150). Anything else — including the
+    Widevine-style default of 3 that unshackle's CustomRemoteCDM uses when no
+    PlayReady tier is declared — means "undeclared" and stays at the
+    conservative sl2000, the most common PlayReady device tier.
     """
     try:
         level = int(getattr(cdm, "security_level", None) or 0)
     except (TypeError, ValueError):
         level = 0
-    return "sl3000" if level >= 3000 else "sl2000"
+    if level >= 3000:
+        return "sl3000"
+    if level >= 2000:
+        return "sl2000"
+    if level >= 150:
+        return "sl150"
+    return "sl2000"
 
 
 class HMAX(Service):
