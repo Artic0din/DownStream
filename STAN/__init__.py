@@ -111,6 +111,27 @@ class STAN(Service):
         endpoints = require_object(config.get("endpoints"), "endpoint configuration")
         self._endpoints = self._request_json("GET", require_string(endpoints.get("config"), "configuration URL"))
 
+        # The cookie token authorizes catalogue reads, but playback requires a freshly minted
+        # app-session token; the concurrency service rejects the cookie token with
+        # Streamco.Concurrency.InvalidMPXToken (provider shortCode L9, "session expired").
+        exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
+        try:
+            exchange_response = self.session.post(
+                exchange_url,
+                data={"jwToken": session_value},
+                headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            exchange_payload = exchange_response.json()
+        except (requests.RequestException, ValueError, json.JSONDecodeError):
+            raise ValueError("Stan session exchange failed or returned invalid JSON") from None
+        if exchange_response.status_code in {401, 403}:
+            raise ValueError("Stan session exchange was denied; export current Australian account cookies")
+        if exchange_response.status_code >= 400:
+            raise ValueError("Stan session exchange failed; check account access")
+        exchanged = require_object(exchange_payload, "session exchange")
+        self._session_value = require_string(exchanged.get("jwToken"), "exchanged session token")
+
     def search(self) -> Generator[SearchResult, None, None]:
         payload = self._request_json("GET", f"{self._endpoint('search', 'v12')}/search", params={"q": self.title})
         for raw_entry in require_list(payload.get("entries"), "search entries"):

@@ -119,13 +119,26 @@ def test_service_discovery_loads_tag_named_class() -> None:
     assert discovered.GEOFENCE == ("AU",)
 
 
+def login_endpoints() -> dict[str, object]:
+    return {
+        "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
+        "login": {"v1": "https://api.stan.com.au/login/v1"},
+    }
+
+
 def test_authentication_accepts_current_cookie_and_loads_live_endpoints() -> None:
-    instance = service("51543", [StubResponse({"cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"}})])
-    session_value = encoded_session(int(time.time()) + 60)
+    playback_value = encoded_session(int(time.time()) + 3600)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": playback_value}),
+        ],
+    )
 
-    instance.authenticate(cookie_jar(session_value), None)
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
 
-    assert instance._session_value == session_value
+    assert instance._session_value == playback_value
     assert instance._endpoints["cat"]["v12"].endswith("/programs/v1/legacy")
     assert instance.session.headers["Origin"] == "https://app.stan.com.au"
 
@@ -135,6 +148,52 @@ def test_authentication_rejects_expired_cookie() -> None:
 
     with pytest.raises(ValueError, match="expired"):
         instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
+
+
+def test_authentication_exchanges_cookie_for_a_playback_session() -> None:
+    cookie_value = encoded_session(int(time.time()) + 60)
+    playback_value = encoded_session(int(time.time()) + 3600)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": playback_value, "userId": "user-id"}),
+        ],
+    )
+
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    method, url, kwargs = instance.session.calls[1]
+    assert method == "POST"
+    assert url == "https://api.stan.com.au/login/v1/sessions/web/app"
+    assert kwargs["data"] == {"jwToken": cookie_value}
+    assert instance._session_value == playback_value
+
+
+def test_authentication_rejects_a_denied_session_exchange() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="cookies"):
+        instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
+
+
+def test_authentication_requires_the_exchanged_playback_token() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"userId": "user-id"}),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="session"):
+        instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
 
 
 def test_episode_input_resolves_parent_series_catalogue() -> None:
