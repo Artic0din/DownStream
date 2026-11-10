@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Disney+ title search for Unshacklarr's "Find it on Disney+" button: `DSNP.search()` queries the signed-in Explore endpoint (the one the Disney+ app's own search box uses) with the free-text query, yielding one result per titled entity with description, release year, and browse URL. The constructor now keeps a bare free-text query for search instead of rejecting it at startup, while non-Disney+ URLs still fail fast and `get_titles` keeps failing closed on bare text. Refs [#146](https://github.com/Artic0din/Molt/issues/146).
 - Added Stan's `stan.com.au/activate` pairing bootstrap: a stored paired TV session restores without any cookie export, and with neither the adapter mints an activation code the account approves on the website. Paired sessions play through the Android TV device profile (form-encoded stream allocation, verified live to a 1080p track with DRM Today licensing), and renew through the login service near expiry, falling back to cookies or a fresh pairing when a renewal is refused.
 
 ### Changed

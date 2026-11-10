@@ -8,6 +8,7 @@ import re
 import stat
 import tempfile
 import threading
+from collections.abc import Generator
 from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -24,6 +25,7 @@ from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
@@ -157,7 +159,14 @@ class DSNP(Service):
         return DSNP(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title_id = self.parse_title(title)
+        try:
+            self.title_id = self.parse_title(title)
+        except ValueError:
+            if urlsplit(title).scheme or urlsplit(title).netloc:
+                raise
+            # Serve's search route passes the user's free-text query; keep it for search() and
+            # let get_titles keep failing closed on it via _resolve_title_url.
+            self.title_id = title
         self._playback: dict[str, JsonObject] = {}
         self._authorization = ""
         self._device_authorization = ""
@@ -775,6 +784,38 @@ class DSNP(Service):
     def _title_slug(value: str) -> str:
         # shortcut: non-ASCII letters do not match and fail with a clear error; transliterate if a real title needs it
         return re.sub(r"[^a-z0-9]+", "-", re.sub(r"['\u2019]", "", value.lower())).strip("-")
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on Disney+" button: the signed-in Explore endpoint is the one
+        # the Disney+ app's own search box uses, so free text yields title pages directly.
+        response = self.session.get(
+            self._endpoint("search"),
+            params={"query": self.title_id, "queryType": "ge"},
+            headers=self._auth_headers(),
+        )
+        response.raise_for_status()
+        data = require_object(require_object(response.json(), "search response").get("data"), "search data")
+        page = require_object(data.get("page"), "search page")
+        seen: set[str] = set()
+        for value in require_list(page.get("containers"), "search containers"):
+            container = require_object(value, "search container")
+            for item in require_list(container.get("items", []), "search results"):
+                result = require_object(item, "search result")
+                visuals = result.get("visuals")
+                visuals = visuals if isinstance(visuals, dict) else {}
+                title = optional_string(visuals.get("title"))
+                entity_ids = sorted(self._result_entity_ids(result))
+                if not title or not entity_ids or entity_ids[0] in seen:
+                    continue
+                seen.add(entity_ids[0])
+                year = self._year(visuals)
+                yield SearchResult(
+                    id_=entity_ids[0],
+                    title=title,
+                    description=self._description(visuals),
+                    label=str(year) if year is not None else None,
+                    url=f"https://www.disneyplus.com/browse/entity-{entity_ids[0]}",
+                )
 
     def get_titles(self) -> Titles_T:
         if not self.ID_RE.fullmatch(self.title_id):

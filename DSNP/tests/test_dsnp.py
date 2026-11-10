@@ -471,6 +471,86 @@ def test_bare_series_slug_resolves_through_the_signed_in_explore_shape() -> None
     assert kwargs["headers"]["Authorization"] == "Bearer test-session"
 
 
+def test_search_yields_the_live_explore_results() -> None:
+    # Unshacklarr's "Find it on Disney+" button: a free-text query against the same signed-in
+    # Explore endpoint the slug resolver uses (#140 shape), one SearchResult per titled entity.
+    entity_id = "f3c3093b-8674-43dd-a0a8-a154ac024985"
+    special = live_search_result("The Artful Dodger Season 2: A Special Look", "bafd4fef-87ff-4b78-99b1-45be51b4cff1")
+    dodger = live_search_result("The Artful Dodger", entity_id)
+    dodger["visuals"]["description"] = {
+        "brief": "A reformed thief.",
+        "medium": "A reformed thief tries to survive.",
+        "full": "A reformed thief tries to survive while keeping his past at bay.",
+    }
+    dodger["visuals"]["metastringParts"] = {"releaseYearRange": {"startYear": "2023"}}
+    session = FakeSession({("GET", EXPLORE_SEARCH_URL): search_response(special, dodger)})
+    service = service_with(session, "the artful dodger")
+
+    results = list(service.search())
+
+    assert [(result.id, result.title) for result in results] == [
+        ("bafd4fef-87ff-4b78-99b1-45be51b4cff1", "The Artful Dodger Season 2: A Special Look"),
+        (entity_id, "The Artful Dodger"),
+    ]
+    assert results[1].description == "A reformed thief tries to survive while keeping his past at bay."
+    assert results[1].label == "2023"
+    assert results[1].url == f"https://www.disneyplus.com/browse/entity-{entity_id}"
+    _, called_url, kwargs = session.calls[0]
+    assert called_url == EXPLORE_SEARCH_URL
+    assert kwargs["params"] == {"query": "the artful dodger", "queryType": "ge"}
+    assert kwargs["headers"]["Authorization"] == "Bearer test-session"
+
+
+def test_search_skips_results_without_a_title_or_entity() -> None:
+    session = FakeSession(
+        {
+            ("GET", EXPLORE_SEARCH_URL): search_response(
+                {"type": "view", "actions": []},  # no visuals title
+                {  # no entity id in the actions
+                    "type": "view",
+                    "visuals": {"title": "Ghost"},
+                    "actions": [{"pageId": "browse"}],
+                },
+                live_search_result("The Aristocats", "ddf5fd68-acd7-47ae-8632-22aa3b6a4ba8"),
+            )
+        }
+    )
+    service = service_with(session, "aristocats")
+
+    assert [result.title for result in service.search()] == ["The Aristocats"]
+
+
+def test_search_deduplicates_entities_across_containers() -> None:
+    entity_id = "10b2725c-2f6c-4646-929c-400a26c5e6fa"
+    payload = {
+        "data": {
+            "page": {
+                "containers": [
+                    {"type": "set", "items": [live_search_result("Oliver & Company", entity_id)]},
+                    {"type": "set", "items": [live_search_result("Oliver & Company", entity_id)]},
+                ]
+            }
+        }
+    }
+    session = FakeSession({("GET", EXPLORE_SEARCH_URL): FakeResponse(payload=payload)})
+    service = service_with(session, "oliver")
+
+    assert [result.id for result in service.search()] == [entity_id]
+
+
+def test_constructor_keeps_a_free_text_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = DSNP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "the artful dodger")
+
+    assert service.title_id == "the artful dodger"
+
+
+def test_constructor_still_rejects_non_disney_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    with pytest.raises(ValueError, match="Expected a Disney"):
+        DSNP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/en-au/series/9-1-1-nashville")
+
+
 def test_bare_slug_matches_titles_with_punctuation_and_a_trailing_slash() -> None:
     entity_id = "cabb865a-8f10-4e11-8c35-d07d2aae6082"
     url = "https://www.disneyplus.com/series/Marvels-Agent-Carter/"
