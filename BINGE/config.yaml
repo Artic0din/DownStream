@@ -5,6 +5,7 @@ client:
 
 endpoints:
   rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"
+  search: "https://search-binge.discovery.indazn.com/v1/search"
   event: "https://event.discovery.indazn.com/jp/v7/Event"
   playback: "https://api.playback.indazn.com/v5/Playback"
   refresh: "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"

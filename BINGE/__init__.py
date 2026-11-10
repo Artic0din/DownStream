@@ -10,6 +10,7 @@ import stat
 import tempfile
 import uuid
 import weakref
+from collections.abc import Generator
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
@@ -22,6 +23,7 @@ from langcodes import Language
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.session import MaxRetriesError, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
@@ -57,6 +59,7 @@ class BINGE(Service):
     ALIASES = ("BINGE",)
     AUTH_METHODS = ()
     GEOFENCE = ("AU",)
+    ANONYMOUS_SEARCH = True
     TITLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
     URL_ID_RE = re.compile(r"(?:^|/)ArticleId:(?P<id>[A-Za-z0-9_-]+)(?:/|$)")
 
@@ -187,7 +190,9 @@ class BINGE(Service):
 
     @staticmethod
     def _tiles(response: JsonObject) -> list[JsonObject]:
-        return [require_object(tile, "catalogue tile") for tile in require_list(response.get("Tiles"), "catalogue tiles")]
+        return [
+            require_object(tile, "catalogue tile") for tile in require_list(response.get("Tiles"), "catalogue tiles")
+        ]
 
     def _rail(self, rail: str, content: str) -> JsonObject:
         return self._request_json(
@@ -203,14 +208,18 @@ class BINGE(Service):
             },
         )
 
-    def _parse_title(self) -> tuple[str, bool]:
-        if self.TITLE_ID_RE.fullmatch(self.title):
-            return self.title, False
-        parsed = urlsplit(self.title)
-        match = self.URL_ID_RE.search(parsed.path)
+    @classmethod
+    def _parse_title_value(cls, value: str) -> tuple[str, bool]:
+        if cls.TITLE_ID_RE.fullmatch(value):
+            return value, False
+        parsed = urlsplit(value)
+        match = cls.URL_ID_RE.search(parsed.path)
         if parsed.scheme != "https" or parsed.hostname not in ("binge.com.au", "www.binge.com.au") or not match:
             raise ValueError("Expected a Binge title URL or asset ID")
         return match.group("id"), "/watch" in parsed.path
+
+    def _parse_title(self) -> tuple[str, bool]:
+        return self._parse_title_value(self.title)
 
     def _title_from(self, item: JsonObject) -> Episode | Movie:
         asset_id = require_string(item.get("AssetId"), "asset ID")
@@ -247,6 +256,60 @@ class BINGE(Service):
             )
         raise ValueError("Binge asset is not a movie or episode")
 
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on Binge" button — the one that started all this. Binge's
+        # catalogue search is the binge-specific index the web app uses (the startup
+        # ServiceDictionary's SearchV2.bingev1 path), and it answers without any login, so
+        # search runs anonymously. One page only: the index returns its full ranked list in
+        # a single response and silently ignores paging parameters. Only Show/Movie entries
+        # map to assets get_titles can list — catch-ups, highlights and collections are
+        # skipped — and a genuine no-hit query returns an empty "all" list.
+        response = self._request_json(
+            "GET",
+            self._endpoint("search"),
+            params={"searchTerm": self.title, "langCode": "en", "country": "au", "brand": "binge"},
+        )
+        categories = require_object(response.get("categories", {}), "search categories")
+        ordered_ids = require_list(categories.get("all", []), "search results")
+        metadata = require_object(response.get("metadata", {}), "search metadata")
+        seen: set[str] = set()
+        for raw_id in ordered_ids:
+            if not isinstance(raw_id, str) or not raw_id or raw_id in seen:
+                continue
+            seen.add(raw_id)
+            result = self._search_result(raw_id, metadata.get(raw_id))
+            if result is not None:
+                yield result
+
+    def _search_result(self, asset_id: str, item: object) -> SearchResult | None:
+        if not isinstance(item, dict):
+            return None
+        item_type = item.get("Type")
+        if item_type not in ("Show", "Movie"):
+            return None
+        title = item.get("Title")
+        if not isinstance(title, str) or not title:
+            return None
+        if item.get("Id") != asset_id or not self.TITLE_ID_RE.fullmatch(asset_id):
+            return None
+        url = f"https://binge.com.au/title/ArticleId:{asset_id}"
+        try:
+            parsed_id, direct_episode = self._parse_title_value(url)
+        except ValueError:
+            return None
+        if direct_episode or parsed_id != asset_id:
+            return None
+        description = item.get("Synopsis")
+        if not isinstance(description, str) or not description:
+            description = item.get("Description") if isinstance(item.get("Description"), str) else None
+        return SearchResult(
+            id_=asset_id,
+            title=title,
+            label="Movie" if item_type == "Movie" else "TV Show",
+            url=url,
+            description=description,
+        )
+
     def get_titles(self) -> Titles_T:
         asset_id, direct_episode = self._parse_title()
         if direct_episode:
@@ -261,9 +324,7 @@ class BINGE(Service):
                 },
             )
         else:
-            hero = self._tiles(
-                self._rail("Hero", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}")
-            )
+            hero = self._tiles(self._rail("Hero", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}"))
             if not hero:
                 raise ValueError("Binge returned no title")
             item = hero[0]
@@ -274,9 +335,7 @@ class BINGE(Service):
         if item.get("Type") != "Show":
             raise ValueError("Binge asset is not a supported show or movie")
 
-        seasons = self._tiles(
-            self._rail("Seasons", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}")
-        )
+        seasons = self._tiles(self._rail("Seasons", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}"))
         episodes: list[Episode] = []
         for season in seasons:
             season_id = require_string(season.get("AssetId"), "season asset ID")
@@ -333,21 +392,29 @@ class BINGE(Service):
         if cdn_token is not None:
             cdn = require_object(cdn_token, "CDN token")
             query = parse_qsl(parsed_manifest.query, keep_blank_values=True)
-            query.append((require_string(cdn.get("Name"), "CDN token name"), require_string(cdn.get("Value"), "CDN token value")))
+            query.append(
+                (require_string(cdn.get("Name"), "CDN token name"), require_string(cdn.get("Value"), "CDN token value"))
+            )
             manifest_url = urlunsplit(parsed_manifest._replace(query=urlencode(query)))
 
         title_data = require_object(title.data, "title data")
         title_data["playback"] = playback
         lock = response.get("PlaybackLock")
         if lock is not None:
-            lease = PlaybackLease(self._endpoint("concurrency"), self.access_token, require_object(lock, "playback lock"), self.session)
+            lease = PlaybackLease(
+                self._endpoint("concurrency"), self.access_token, require_object(lock, "playback lock"), self.session
+            )
             self._playback_lease = lease
             self._playback_finalizer = weakref.finalize(self, lease.request_close)
 
         try:
             manifest = DASH.from_url(manifest_url, session=self.session, timeout=30)
             parsed_url = urlsplit(manifest.url)
-            query = [(name, value) for name, value in parse_qsl(parsed_url.query, keep_blank_values=True) if name != "aws.manifestfilter"]
+            query = [
+                (name, value)
+                for name, value in parse_qsl(parsed_url.query, keep_blank_values=True)
+                if name != "aws.manifestfilter"
+            ]
             manifest.url = urlunsplit(parsed_url._replace(query=urlencode(query)))
             title.language = self._manifest_language(manifest)
             # An ambiguous manifest keeps explicit language selection working, and marks no track as original.

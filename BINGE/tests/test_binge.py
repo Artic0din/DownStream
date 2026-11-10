@@ -30,6 +30,7 @@ EVENT_URL = "https://event.discovery.indazn.com/jp/v7/Event"
 PLAYBACK_URL = "https://api.playback.indazn.com/v5/Playback"
 REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
 CONCURRENCY_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"
+SEARCH_URL = "https://search-binge.discovery.indazn.com/v1/search"
 
 CONFIG: dict[str, object] = {
     "client": {
@@ -43,6 +44,7 @@ CONFIG: dict[str, object] = {
         "playback": PLAYBACK_URL,
         "refresh": REFRESH_URL,
         "concurrency": CONCURRENCY_URL,
+        "search": SEARCH_URL,
     },
 }
 
@@ -529,3 +531,111 @@ def test_get_chapters_returns_an_empty_collection() -> None:
     service = make_service("movie-id", FakeSession())
 
     assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+
+
+# ---------------------------------------------------------------------------
+# search() — the binge-specific discovery index (no login needed)
+# ---------------------------------------------------------------------------
+
+
+def search_item(asset_id: str, item_type: str, title: object, synopsis: object = None) -> dict[str, object]:
+    return {
+        "Id": asset_id,
+        "AssetId": asset_id,
+        "Type": item_type,
+        "Title": title,
+        "Synopsis": synopsis,
+        "NavParams": f"PageType:ShowDetail;ContentType:Show;ContentId:{asset_id}",
+    }
+
+
+def search_payload(*items: dict[str, object]) -> dict[str, object]:
+    return {
+        "categories": {"all": [item["Id"] for item in items], "shows": [], "movies": [], "live": [], "collections": []},
+        "metadata": {item["Id"]: item for item in items},
+    }
+
+
+def test_search_is_anonymous_and_yields_shows_and_movies() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            search_payload(
+                search_item("show-id-1", "Show", "Colin From Accounts", "A comedy."),
+                search_item("movie-id-1", "Movie", "Twelve Monkeys"),
+                search_item("catchup-id", "CatchUp", "Fiji Day 9"),
+            )
+        ),
+    )
+    service = make_service("colin", session)
+
+    results = list(service.search())
+
+    assert BINGE.ANONYMOUS_SEARCH is True
+    assert [(r.id, r.title, r.label, r.url, r.description) for r in results] == [
+        (
+            "show-id-1",
+            "Colin From Accounts",
+            "TV Show",
+            "https://binge.com.au/title/ArticleId:show-id-1",
+            "A comedy.",
+        ),
+        ("movie-id-1", "Twelve Monkeys", "Movie", "https://binge.com.au/title/ArticleId:movie-id-1", None),
+    ]
+    method, url, kwargs = session.calls[0]
+    assert url == SEARCH_URL
+    assert kwargs["params"] == {"searchTerm": "colin", "langCode": "en", "country": "au", "brand": "binge"}
+    headers = kwargs["headers"]
+    assert headers == {"X-BRAND": "binge"}
+
+
+def test_search_skips_junk_and_duplicate_items() -> None:
+    session = FakeSession()
+    payload = search_payload(
+        search_item("show-id-1", "Show", "The Twelve"),
+        search_item("show-id-1", "Show", "The Twelve"),
+        search_item("bad-id-1", "Show", ""),
+        search_item("bad id 2", "Show", "Broken ID"),
+        search_item("mismatch-id", "Show", "Mismatched"),
+    )
+    payload["metadata"]["mismatch-id"]["Id"] = "other-id"
+    payload["metadata"]["orphan"] = search_item("orphan", "Movie", "Not In All")
+    session.add("GET", SEARCH_URL, FakeResponse(payload))
+    service = make_service("the twelve", session)
+
+    results = list(service.search())
+
+    assert [(r.id, r.title) for r in results] == [("show-id-1", "The Twelve")]
+
+
+def test_search_empty_when_no_results() -> None:
+    session = FakeSession()
+    session.add("GET", SEARCH_URL, FakeResponse(search_payload()))
+    service = make_service("zzqxv", session)
+
+    assert list(service.search()) == []
+
+
+def test_search_result_urls_feed_back_into_title_parsing() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(search_payload(search_item("w2bszq8dmctavdn40tx3ejz825", "Show", "The Twelve"))),
+    )
+    service = make_service("the twelve", session)
+
+    (result,) = list(service.search())
+
+    assert result.url is not None
+    assert BINGE._parse_title_value(result.url) == ("w2bszq8dmctavdn40tx3ejz825", False)
+    assert BINGE._parse_title_value(result.id) == ("w2bszq8dmctavdn40tx3ejz825", False)
+
+
+def test_get_titles_still_fails_closed_on_free_text() -> None:
+    service = make_service("game of thrones", FakeSession())
+
+    with pytest.raises(ValueError, match="Binge title URL or asset ID"):
+        service.get_titles()
