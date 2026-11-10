@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Refreshed the README open-issues line: AMZN [#80](https://github.com/Artic0din/Molt/issues/80) is closed with the 1080p vault-CDM path verified downloading (licence gating is CDM-family dependent, follow-ups in [#118](https://github.com/Artic0din/Molt/issues/118)), and DSNP's above-720p work now points at [#136](https://github.com/Artic0din/Molt/issues/136).
 
+### Added
+
+- Added Stan's `stan.com.au/activate` pairing bootstrap: a stored paired TV session restores without any cookie export, and with neither the adapter mints an activation code the account approves on the website. Paired sessions play through the Android TV device profile (form-encoded stream allocation, verified live to a 1080p track with DRM Today licensing), and renew through the login service near expiry, falling back to cookies or a fresh pairing when a renewal is refused.
+
 ### Changed
 
 - Replaced the Paramount+ web-cookies service with the Android-app architecture: dynamic `at` request tokens, Android login with cached CBS_COM cookies, US/FR/INTL region configs, irdeto session-token authorisation for Widevine and PlayReady licences, and show-menu driven episode discovery. Reaches 1080p on a Widevine L3 CDM and 2160p H.265 on a PlayReady SL3000 CDM (verified against an AU account on the INTL platform), superseding the licence-policy dead end in [#45](https://github.com/Artic0din/Molt/issues/45).

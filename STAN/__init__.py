@@ -5,13 +5,19 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
+import os
 import re
+import stat
+import tempfile
 import threading
 import time
 import uuid
 import weakref
 from collections.abc import Callable, Generator, Mapping
+from contextlib import nullcontext
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -29,10 +35,41 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
+from .pairing import FORM_CONTENT_TYPE, DevicePairing, renew_paired_token
 from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
 
 
 JsonObject = dict[str, object]
+
+# The Android TV device profile the pairing bootstrap presents, mirroring
+# the official TV app's DeviceSpec (reference/stan-androidtv-contract.md).
+# The video codec is variant-specific and is added per request.
+TV_DEVICE = {
+    "appName": "Stan-AndroidTV",
+    "appVersion": "5.24.0",
+    "type": "tv",
+    "manufacturer": "Google",
+    "model": "AndroidTV",
+    "product": "AndroidTV",
+    "device": "androidtv",
+    "os": "Android-14",
+    "sdk": "34",
+    "drm": "widevine",
+    "hdcpVersion": "2.2",
+    "audioCodec": "aac",
+    "screenSize": "1920x1080",
+    "colorSpace": "sdr",
+    "timezone": "Australia/Melbourne",
+}
+
+# Per-session-file locks serializing restores, pairings, and stores in-process.
+_session_file_locks: dict[str, threading.Lock] = {}
+_session_file_locks_guard = threading.Lock()
+
+
+def _session_file_lock(path: Path) -> threading.Lock:
+    with _session_file_locks_guard:
+        return _session_file_locks.setdefault(str(path), threading.Lock())
 
 
 def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
@@ -93,7 +130,11 @@ def require_int(value: object, name: str) -> int:
 
 
 class STAN(Service):
-    """Fetch Stan Australia metadata and Widevine DASH tracks."""
+    """Fetch Stan Australia metadata and Widevine DASH tracks.
+
+    Authenticates with an exported browser cookie, a stored stan.com.au/activate
+    paired TV session, or a fresh activation code when neither exists.
+    """
 
     ALIASES = ("stan",)
     AUTH_METHODS = ("cookies",)
@@ -121,6 +162,17 @@ class STAN(Service):
         self._profile_id = ""
         self._playback_token = ""
         self._playback_token_expiry = 0.0
+        self._paired = False
+        self._paired_profile_id = ""
+        self._paired_device_id = ""
+        # Bumped on every session install (cookie re-authentication, paired
+        # adoption). Stream allocations capture it around the token mint and
+        # at lease registration, so any identity switch — including an ABA
+        # flip that restores the same values — is detected and retried.
+        self._session_generation = 0
+        # The last state this instance persisted (or restored); future
+        # persistence compares the file against it, not the in-memory token.
+        self._persisted_state: JsonObject | None = None
         self._token_lock = threading.Lock()
         self._endpoints: JsonObject = {}
         self._stream_leases: list[StreamLease] = []
@@ -128,7 +180,27 @@ class STAN(Service):
         super().__init__(ctx)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
-        session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
+        # A stored paired session is the durable identity: it survives cookie
+        # exports and carries its own playback device. It is adopted first so
+        # an expiring STAN.txt can never strand the account.
+        session_path = self._session_state_path()
+        lock = _session_file_lock(session_path) if session_path is not None else nullcontext()
+        # Serialize the restore/renew/pair sequence per session file so a
+        # concurrent run cannot overwrite this session with another pairing.
+        with lock:
+            state = self._read_session_state()
+            if state is not None:
+                # The file's content is the persisted state this instance
+                # compares future persistence against.
+                self._persisted_state = dict(state)
+            if state is not None and self._adopt_or_renew_paired_session(state):
+                return
+            session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
+            if not session_value:
+                # No paired session and no cookie export: bootstrap the account
+                # with the stan.com.au/activate code flow.
+                self._pair_interactively()
+                return
         try:
             payload_segment = session_value.split(".")[1]
             payload_segment += "=" * (-len(payload_segment) % 4)
@@ -156,6 +228,10 @@ class STAN(Service):
         # changes the playback device or profile severs its locks the same
         # way: the retained leases keep heartbeating under the old identity.
         if session_switched or (identity_changed and self._stream_leases):
+            # Mark the transition before releasing the outgoing leases: an
+            # allocation in flight while the registry snapshot runs must not
+            # register its lease against the outgoing identity afterwards.
+            self._begin_session_transition()
             self.close()
         # The exported web session rides on the HTTP session like a browser:
         # the concurrency service resolves stream allocations against it. It
@@ -184,10 +260,17 @@ class STAN(Service):
                 self._device_id = ""
             self._user_id = ""
             self._profile_id = ""
+            # The web path and the paired TV path are distinct playback
+            # identities: an already-paired instance falling back to cookies
+            # must not keep renewing or streaming as the TV device.
+            self._paired = False
+            self._paired_profile_id = ""
+            self._paired_device_id = ""
             # A new cookie belongs to a new session: never serve the previous
             # account's cached playback token for it.
             self._playback_token = ""
             self._playback_token_expiry = 0.0
+            self._session_generation += 1
         self.session.headers.update(
             {
                 "Content-Type": "application/json",
@@ -195,9 +278,7 @@ class STAN(Service):
                 "Referer": "https://app.stan.com.au/",
             }
         )
-        config = require_object(self.config, "service configuration")
-        endpoints = require_object(config.get("endpoints"), "endpoint configuration")
-        self._endpoints = self._request_json("GET", require_string(endpoints.get("config"), "configuration URL"))
+        self._load_endpoints()
 
         # Exchange while the cookie is fresh so a cookie that expires during
         # browsing cannot strand playback; if the login service is down the
@@ -206,6 +287,184 @@ class STAN(Service):
             self._playback_session()
         except ValueError:
             pass
+
+    def _load_endpoints(self) -> None:
+        """Fetch the flat service configuration and its endpoint groups."""
+        config = require_object(self.config, "service configuration")
+        endpoints = require_object(config.get("endpoints"), "endpoint configuration")
+        self._endpoints = self._request_json("GET", require_string(endpoints.get("config"), "configuration URL"))
+
+    def _session_state_path(self) -> Path | None:
+        configured = self.config.get("session_file")
+        if not isinstance(configured, str) or not configured:
+            return None
+        return Path(configured).expanduser()
+
+    def _read_session_state(self) -> JsonObject | None:
+        """Return the stored paired session, or None when absent or unsafe."""
+        path = self._session_state_path()
+        if path is None:
+            return None
+        try:
+            file_stat = path.stat()
+            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
+                return None
+            state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
+            require_string(state.get("jwToken"), "stored session token")
+            require_string(state.get("clientId"), "stored client id")
+            require_string(state.get("deviceID"), "stored device id")
+            # An unusable profile cannot adopt the session, and adopting must
+            # not abort authentication mid-way: reject the state here so the
+            # caller falls back to cookies or a fresh pairing.
+            if not isinstance(state.get("profileId"), str):
+                raise ValueError("stored session has an invalid profile")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        return state
+
+    def _store_session_state(self, state: JsonObject) -> None:
+        """Persist the paired session atomically with owner-only permissions."""
+        path = self._session_state_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
+                json.dump(state, temporary_file)
+            os.replace(temporary_path, path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
+    def _adopt_or_renew_paired_session(self, state: JsonObject) -> bool:
+        """Adopt the stored paired session, renewing it first when expired."""
+        token = require_string(state.get("jwToken"), "stored session token")
+        expiry = _jwt_expiry(token)
+        if expiry is not None and expiry <= time.time() + 60:
+            # The stored token is inside its refresh margin: load the endpoint
+            # groups and renew through the login service before adopting it.
+            self._load_endpoints()
+            profile_id = state.get("profileId")
+            if not isinstance(profile_id, str):
+                profile_id = ""
+            client_id = require_string(state.get("clientId"), "stored client id")
+            device_id = require_string(state.get("deviceID"), "stored device id")
+            try:
+                state["jwToken"] = renew_paired_token(
+                    self.session,
+                    self._endpoint("login", "v1"),
+                    {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id},
+                    token,
+                    profile_id,
+                )
+            except (ValueError, requests.RequestException):
+                # A renewal the login service refuses is a dead session, not a
+                # reason to stop: fall back to cookies or a fresh pairing.
+                return False
+            self._store_session_state(state)
+            self._persisted_state = dict(state)
+        self._adopt_paired_session(state)
+        return True
+
+    def _begin_session_transition(self) -> None:
+        """Mark the identity transition before releasing outgoing leases.
+
+        An allocation in flight while the registry snapshot runs must not
+        register its lease against the outgoing identity afterwards: bumping
+        the generation first makes its registration check refuse the lease.
+        """
+        with self._token_lock:
+            self._session_generation += 1
+
+    def _adopt_paired_session(self, state: JsonObject) -> None:
+        token = require_string(state.get("jwToken"), "paired session token")
+        profile_id = state.get("profileId")
+        if not isinstance(profile_id, str):
+            raise ValueError("Stan paired session has an invalid profile")
+        client_id = require_string(state.get("clientId"), "paired client id")
+        device_id = require_string(state.get("deviceID"), "paired device id")
+        expiry = _jwt_expiry(token)
+        if self._stream_leases and (
+            client_id != self._device_id or profile_id != self._paired_profile_id or device_id != self._paired_device_id
+        ):
+            # A different paired identity cannot maintain the previous
+            # identity's locks: its heartbeats would carry the new account's
+            # token to the old account's device and lock. Release them before
+            # switching, exactly like the cookie re-authentication path. The
+            # comparison uses stable identity fields, not the rotating token:
+            # another instance's renewal of the same session must not
+            # interrupt this instance's active streams. The transition is
+            # marked first, so an allocation registering between the registry
+            # snapshot and the install is refused by its generation check.
+            self._begin_session_transition()
+            self.close()
+        self.session.headers.update(
+            {
+                "Content-Type": "application/json",
+                "Origin": "https://app.stan.com.au",
+                "Referer": "https://app.stan.com.au/",
+            }
+        )
+        with self._token_lock:
+            self._paired = True
+            self._paired_profile_id = profile_id
+            self._paired_device_id = device_id
+            # The paired token plays every role itself: it authorizes
+            # catalogue reads and is the playback token for streams.
+            self._cookie_token = token
+            self._session_value = token
+            self._cookie_device_id = ""
+            self._device_id = client_id
+            self._user_id = state.get("userId") if isinstance(state.get("userId"), str) else ""
+            self._profile_id = profile_id
+            self._playback_token = token
+            self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
+            self._session_generation += 1
+        self._load_endpoints()
+
+    def _pair_interactively(self) -> None:
+        """Bootstrap the account with the stan.com.au/activate code flow."""
+        self._load_endpoints()
+        client_id = str(uuid.uuid4())
+        device_id = str(uuid.uuid4())
+        device = {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id}
+        pairing = DevicePairing(self.session, self._endpoint("login", "v1"), device)
+        try:
+            pairing.start()
+            paired = self.wait_for_approval(
+                f"Open {pairing.approval_url}, sign in, and enter code {pairing.code}",
+                pairing.poll,
+                timeout=300,
+                interval=5,
+            )
+        finally:
+            pairing.close()
+        profile_id = paired.get("profileId")
+        if not isinstance(profile_id, str):
+            profile_id = ""
+        jw_token = require_string(paired.get("jwToken"), "paired session token")
+        # The activation token is a bootstrap credential: the login service
+        # exchanges it at the app session endpoint for the durable session
+        # token the TV client plays with (verified live: /streams rejects the
+        # bootstrap token with an auth denial).
+        jw_token = renew_paired_token(
+            self.session,
+            self._endpoint("login", "v1"),
+            device,
+            jw_token,
+            profile_id,
+        )
+        state: JsonObject = {
+            "jwToken": jw_token,
+            "profileId": profile_id,
+            "clientId": client_id,
+            "deviceID": device_id,
+        }
+        self._store_session_state(state)
+        self._persisted_state = dict(state)
+        self._adopt_paired_session(state)
 
     def _playback_device_id(self) -> str:
         """Return the stable playback device identity.
@@ -287,6 +546,8 @@ class STAN(Service):
         """
         if self._playback_token and self._playback_token_expiry > time.time() + 60:
             return self._playback_token
+        if self._paired:
+            return self._renew_playback_session()
         cookie = self._cookie_token
         user_id, profile_id = self._playback_profile()
         exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
@@ -401,6 +662,142 @@ class STAN(Service):
             self.close()
             raise
 
+    def _renew_playback_session(self) -> str:
+        """Renew the paired TV session's playback token through the login service."""
+        token = self._playback_token or self._cookie_token
+        # Capture the full in-memory identity the renewal is made for and
+        # build the request from that snapshot alone: a re-authentication
+        # swapping any of it while the renewal is in flight must not have the
+        # result grafted onto the new session.
+        client_id = self._playback_device_id()
+        profile_id = self._paired_profile_id
+        device_id = self._paired_device_id
+        renewed = renew_paired_token(
+            self.session,
+            self._endpoint("login", "v1"),
+            {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id},
+            token,
+            profile_id,
+        )
+        expiry = _jwt_expiry(renewed)
+        if expiry is not None and expiry <= time.time() + 60:
+            raise ValueError("Stan session renewal returned an already expired token")
+        with self._token_lock:
+            identity_intact = (
+                token == self._playback_token or token == self._cookie_token
+            ) and self._paired and self._device_id == client_id
+            identity_intact = identity_intact and self._paired_profile_id == profile_id
+            identity_intact = identity_intact and self._paired_device_id == device_id
+            if not identity_intact:
+                # Re-pairing or re-authentication switched sessions or the
+                # in-memory identity mid-renewal; the stale result must not
+                # overwrite the new session's token or be persisted for it.
+                raise ValueError("Stan session changed during renewal")
+            self._playback_token = renewed
+            self._session_value = renewed
+            self._cookie_token = renewed
+            self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
+
+        def memory_still_holds_the_renewal() -> bool:
+            # Re-validate under the token lock inside the file lock: a
+            # re-authentication between the token install and this write (a
+            # restore of the same stored session, for example) leaves memory
+            # holding its own token, and the renewal is not this session's
+            # to persist.
+            with self._token_lock:
+                return (
+                    self._playback_token == renewed
+                    and self._paired
+                    and self._device_id == client_id
+                    and self._paired_profile_id == profile_id
+                    and self._paired_device_id == device_id
+                )
+
+        self._store_session_state_locked(
+            {
+                "jwToken": renewed,
+                "profileId": profile_id,
+                "clientId": client_id,
+                "deviceID": device_id,
+            },
+            memory_guard=memory_still_holds_the_renewal,
+        )
+        return renewed
+
+    def _store_session_state_locked(
+        self,
+        state: JsonObject,
+        *,
+        memory_guard: Callable[[], bool] | None = None,
+    ) -> None:
+        """Persist the session under the per-file lock, surviving store errors.
+
+        The write is skipped when the file no longer matches the last state
+        this instance persisted (a newer pairing superseded it), when the
+        in-memory identity changed since the write was prepared
+        (memory_guard), or when the file lock stays held for a request timeout
+        (authentication may be pairing; heartbeat persistence is best-effort
+        and must never block lease cleanup, which joins this thread while
+        holding the file lock). The last persisted state is remembered
+        separately so a transient write failure cannot wedge the comparison:
+        once the filesystem recovers, the next renewal compares against the
+        last *successfully written* state instead of the advanced in-memory
+        token, and persistence resumes.
+        """
+        path = self._session_state_path()
+        if path is None:
+            return
+        lock = _session_file_lock(path)
+        # A one-second wait, not a request timeout: a heartbeat holding this
+        # wait would stretch a beat's worst case past the lease cleanup
+        # budget that close() joins with. Persistence is best-effort — under
+        # contention with an active pairing the store skips and the next
+        # renewal persists.
+        if not lock.acquire(timeout=1.0):
+            logging.getLogger("STAN").warning(
+                "Stan paired session store skipped; another session operation holds the session file"
+            )
+            return
+        try:
+            persisted = self._persisted_state
+            if persisted is None:
+                return
+            current = self._read_session_state()
+            if current is None:
+                return
+            if any(
+                current.get(key) != persisted.get(key)
+                for key in ("profileId", "clientId", "deviceID")
+            ):
+                # Another pairing superseded the file; never overwrite it.
+                return
+            if current.get("jwToken") != persisted.get("jwToken"):
+                # A peer instance of the same pairing renewed first and stored
+                # its rotation: adopt the file as the persistence baseline so
+                # the next renewal writes again instead of being rejected
+                # forever. The peer's token stays authoritative on disk.
+                self._persisted_state = dict(current)
+                return
+            if memory_guard is not None and not memory_guard():
+                return
+            new_expiry = _jwt_expiry(state.get("jwToken"))
+            current_expiry = _jwt_expiry(current.get("jwToken"))
+            if new_expiry is not None and current_expiry is not None and current_expiry > new_expiry:
+                # The stored rotation outlives this renewal; keep it so a
+                # restart in that window cannot lose a still-valid
+                # credential and force a re-pair.
+                return
+            try:
+                self._store_session_state(state)
+            except OSError as error:
+                logging.getLogger("STAN").warning(
+                    "Stan paired session could not be stored; the next run restores the previous token: %s", error
+                )
+            else:
+                self._persisted_state = dict(state)
+        finally:
+            lock.release()
+
     def _get_tracks_variant(self, title: Title_T, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
         if range_ != Video.Range.SDR:
             raise ValueError("Stan web playback currently supports SDR video only")
@@ -411,33 +808,100 @@ class STAN(Service):
         else:
             raise ValueError("Stan supports AVC or HEVC for this web client")
 
-        client_id = self._playback_device_id()
+        # Pin the fallback device id before the identity snapshots so the
+        # snapshots are stable across retries.
+        with self._token_lock:
+            if not self._device_id and not self._cookie_device_id:
+                self._device_id = str(uuid.uuid4())
+        for _ in range(3):
+            with self._token_lock:
+                before = (self._session_generation, self._paired, self._cookie_device_id or self._device_id)
+            playback_token = self._playback_session()
+            # Capture the playback identity after the mint and require it to
+            # be unchanged across the mint, so a re-authentication landing
+            # mid-allocation cannot mix one session's token with the other's
+            # request shape or device id. The generation catches account and
+            # profile switches that keep the same device values, and ABA
+            # flips that restore them. A flip during the mint retries the
+            # allocation against the new identity instead of sending a mixed
+            # request.
+            with self._token_lock:
+                paired = self._paired
+                client_id = self._cookie_device_id or self._device_id
+                if not client_id:
+                    # A re-authentication may have cleared the pinned fallback
+                    # id; re-pin it so the request always carries a client id,
+                    # and so the re-pin itself makes the identities disagree.
+                    client_id = self._device_id = str(uuid.uuid4())
+                generation = self._session_generation
+            if (generation, paired, client_id) == before:
+                break
+        else:
+            raise ValueError("Stan playback identity kept changing during the stream request")
         concurrency_url = self._endpoint("concurrency", "v1")
-        playback_token = self._playback_session()
-        payload = self._request_json(
-            "POST",
-            f"{concurrency_url}/streams",
-            params={
-                "programId": str(title.id),
-                "jwToken": playback_token,
-                "clientId": client_id,
-                "cid": str(uuid.uuid4()),
-                "format": "dash",
-                "capabilities.drm": "widevine",
-                "player": "html5",
-                "quality": "high",
-                "stanName": "Stan-Web",
-                "appName": "Stan-Web",
-                "encryption": "cenc",
-                "mediapackagev2": "true",
-                "insertionMode": "STITCHED",
-                "dnt": "true",
-                "videoCodec": video_codec,
-                "position": "0",
-                "manifestproxy.audioType": "all",
-                "manifestproxy.type": "chrome",
-            },
-        )
+        if paired:
+            # Paired sessions speak the Android TV profile: the official TV
+            # app sends the stream allocation as a form-encoded POST with its
+            # device spec (verified live; the shape is in the TV contract).
+            # The session-level JSON content type serves catalogue reads; the
+            # stream body is form data and must say so.
+            payload = self._request_json(
+                "POST",
+                f"{concurrency_url}/streams",
+                headers={"Content-Type": FORM_CONTENT_TYPE},
+                data={
+                    "jwToken": playback_token,
+                    "programId": str(title.id),
+                    "appName": TV_DEVICE["appName"],
+                    "appVersion": TV_DEVICE["appVersion"],
+                    "quality": "high",
+                    "format": "dash",
+                    "capabilities.audioCodec": TV_DEVICE["audioCodec"],
+                    "capabilities.drm": "widevine",
+                    "capabilities.screenSize": TV_DEVICE["screenSize"],
+                    "capabilities.videoCodec": video_codec,
+                    "clientId": client_id,
+                    "features": "",
+                    "manufacturer": TV_DEVICE["manufacturer"],
+                    "model": TV_DEVICE["model"],
+                    "os": TV_DEVICE["os"],
+                    "sdk": TV_DEVICE["sdk"],
+                    "type": TV_DEVICE["type"],
+                    "colorSpace": TV_DEVICE["colorSpace"],
+                    "mediapackagev2": "true",
+                    "encryption": "cenc",
+                    "insertionMode": "STITCHED",
+                    "rdid": "",
+                    "rdidtype": "",
+                    "dnt": "true",
+                    "position": "0",
+                },
+            )
+        else:
+            payload = self._request_json(
+                "POST",
+                f"{concurrency_url}/streams",
+                params={
+                    "programId": str(title.id),
+                    "jwToken": playback_token,
+                    "clientId": client_id,
+                    "cid": str(uuid.uuid4()),
+                    "format": "dash",
+                    "capabilities.drm": "widevine",
+                    "player": "html5",
+                    "quality": "high",
+                    "stanName": "Stan-Web",
+                    "appName": "Stan-Web",
+                    "encryption": "cenc",
+                    "mediapackagev2": "true",
+                    "insertionMode": "STITCHED",
+                    "dnt": "true",
+                    "videoCodec": video_codec,
+                    "position": "0",
+                    "manifestproxy.audioType": "all",
+                    "manifestproxy.type": "chrome",
+                },
+            )
         # The provider reaches the service through a weak reference so the
         # lease cannot keep a discarded service alive (which would defeat the
         # finalizer that stops heartbeats). The lease seeds with the token
@@ -452,8 +916,21 @@ class STAN(Service):
             initial_token=playback_token,
         )
         cleanup = weakref.finalize(self, lease.request_close)
-        self._stream_leases.append(lease)
-        self._stream_cleanups.append(cleanup)
+        # Registration is atomic with close()'s registry snapshot under the
+        # token lock, and the generation check catches a re-authentication
+        # that landed while the lock response was in flight: such a lease
+        # belongs to the previous identity and is released immediately
+        # instead of outliving the switch and heartbeating with the new
+        # session's token provider.
+        with self._token_lock:
+            stale = self._session_generation != generation
+            if not stale:
+                self._stream_leases.append(lease)
+                self._stream_cleanups.append(cleanup)
+        if stale:
+            cleanup.detach()
+            lease.close()
+            raise ValueError("Stan session changed during the stream allocation")
         try:
             return self._load_tracks(title, payload.get("media"))
         except Exception:
@@ -501,12 +978,18 @@ class STAN(Service):
             raise ValueError("Stan license request failed") from None
 
     def close(self) -> None:
-        for cleanup in self._stream_cleanups:
+        # The lease and finalizer registries swap under the token lock so a
+        # concurrent stream registration either lands before this snapshot
+        # (and is released with the rest) or is caught by its own generation
+        # check. The network releases run outside the lock: a heartbeat
+        # refresh takes the token lock and close() joins the heartbeat thread.
+        with self._token_lock:
+            cleanups, self._stream_cleanups = self._stream_cleanups, []
+            leases, self._stream_leases = self._stream_leases, []
+        for cleanup in cleanups:
             cleanup.detach()
-        self._stream_cleanups.clear()
 
         cleanup_error: ValueError | None = None
-        leases, self._stream_leases = self._stream_leases, []
         for lease in leases:
             try:
                 lease.close()
@@ -614,10 +1097,15 @@ class STAN(Service):
         url: str,
         *,
         params: Mapping[str, str] | None = None,
+        data: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> JsonObject:
         provider_url = self._provider_url(url, "provider URL")
         try:
-            response = self.session.request(method, provider_url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            response = self.session.request(
+                method, provider_url, params=params, data=data, headers=dict(headers) if headers else None,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
             payload = response.json()
         except (requests.RequestException, ValueError, json.JSONDecodeError):
             raise ValueError("Stan network request failed or returned invalid JSON") from None
