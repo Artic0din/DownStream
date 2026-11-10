@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import stat
 import sys
 from pathlib import Path
@@ -129,6 +130,50 @@ def test_bootstrap_force_keeps_the_existing_session_when_pairing_stores_nothing(
         bootstrap.main(["--output", str(target), "--force"], runner=lambda config: None)
 
     assert target.read_text(encoding="utf-8") == '{"refresh_token": "existing"}'
+
+
+def test_run_pairing_wires_the_attributes_wait_for_approval_needs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """run_pairing bypasses Service.__init__ with object.__new__; the instance
+    must still carry the attributes the pairing path touches. Regression: the
+    real device-pairing run crashed in wait_for_approval on self.log (and
+    self._input_bridge was next)."""
+    from DSNP import DSNP as DSNPService
+
+    seen: dict[str, object] = {}
+
+    def fake_authenticate(self) -> None:
+        seen["log_name"] = self.log.name
+        seen["approval"] = self.wait_for_approval("approve", lambda: "paired", timeout=5, interval=0)
+
+    monkeypatch.setattr(DSNPService, "authenticate", fake_authenticate)
+
+    bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
+
+    assert seen == {"log_name": "DSNP", "approval": "paired"}
+
+
+def test_bootstrap_makes_the_pairing_log_visible(tmp_path: Path) -> None:
+    """The pairing code is shown through self.log.info; with the root logger at
+    its WARNING default the code never reaches the user (regression: the real
+    pairing run polled silently until the device code expired)."""
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    root.handlers.clear()
+    try:
+        target = tmp_path / "dsnp-session.json"
+
+        def runner(config: dict) -> None:
+            Path(config["session_file"]).write_text(json.dumps({"refresh_token": "account-refresh"}))
+
+        assert bootstrap.main(["--output", str(target)], runner=runner) == 0
+
+        assert root.handlers, "bootstrap must install a log handler"
+        assert logging.getLogger("DSNP").getEffectiveLevel() == logging.INFO
+    finally:
+        root.handlers[:] = saved_handlers
+        root.level = saved_level
 
 
 def test_bootstrap_refuses_an_invalid_stored_session(tmp_path: Path) -> None:

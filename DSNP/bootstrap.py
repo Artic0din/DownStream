@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import uuid
@@ -41,6 +42,11 @@ def run_pairing(config: dict) -> None:
     instance._playback = {}
     instance._authorization = ""
     instance._device_authorization = ""
+    # Service.__init__ is bypassed above, so provide the attributes it would
+    # set that the pairing path touches: wait_for_approval reads self.log and
+    # self._input_bridge.
+    instance.log = logging.getLogger(DSNP.__name__)
+    instance._input_bridge = None
     instance.authenticate()
 
 
@@ -79,6 +85,10 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
         # new one is fully stored. The destination is replaced atomically.
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         try:
+            # The pairing code reaches the user through the adapter's log:
+            # core's show_notice is inert without a registered handler, and the
+            # root logger defaults to WARNING, so make INFO visible.
+            logging.basicConfig(level=logging.INFO, format="%(message)s")
             runner({"session_file": str(temporary)})
             if not temporary.exists():
                 raise SystemExit("Pairing finished without storing a session; no file was written")
