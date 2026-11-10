@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Minted Stan's web playback token through the browser's device-bound exchange (client id, user and profile ids, web client identity) instead of a bare `jwToken`, and kept the exported cookies on the HTTP session; Stan had begun rejecting the bare exchange with `Streamco.Concurrency.VideoNotFound`, breaking every stream request with a 404. Verified live: episode tracks allocate again and the lock releases cleanly.
+- Pinned Stan's playback device identity to the exported `streamco_device_id` cookie so stream locks belong to the browser's stable device instead of a freshly minted one per request.
 - Parsed the HBO Max primary playback manifest with an Android TV device profile, unlocking the 1080p-and-above ladder and PlayReady offers; verified end-to-end with a 1080p H.265 and DD+ Atmos download.
 - Requested Binge playback through the Android TV profile so entitled 1080p tracks and licences are offered; verified with a complete 1080p download.
 - Exchanged Stan's cookie token for a real playback session at the web login endpoint before stream requests, matching the browser player.

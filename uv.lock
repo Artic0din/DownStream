@@ -1051,6 +1051,25 @@ version = "0.1.0"
 source = { git = "https://github.com/unshackle-dl/mediaexport?rev=main#0ed846cb4d40d514c3b9f55e1814ea2f3090b884" }
 
 [[package]]
+name = "molt"
+version = "0.0.0"
+source = { virtual = "." }
+
+[package.dev-dependencies]
+test = [
+    { name = "pytest" },
+    { name = "unshackle" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+test = [
+    { name = "pytest", specifier = ">=8.3,<9" },
+    { name = "unshackle", git = "https://github.com/unshackle-dl/unshackle.git?rev=6.0.0" },
+]
+
+[[package]]
 name = "more-itertools"
 version = "11.2.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1999,25 +2018,6 @@ dependencies = [
     { name = "unidecode" },
     { name = "urllib3" },
     { name = "wasmtime" },
-]
-
-[[package]]
-name = "unshackle-services"
-version = "0.0.0"
-source = { virtual = "." }
-
-[package.dev-dependencies]
-test = [
-    { name = "pytest" },
-    { name = "unshackle" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-test = [
-    { name = "pytest", specifier = ">=8.3,<9" },
-    { name = "unshackle", git = "https://github.com/unshackle-dl/unshackle.git?rev=6.0.0" },
 ]
 
 [[package]]

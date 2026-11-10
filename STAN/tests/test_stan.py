@@ -54,6 +54,7 @@ class StubSession:
         self.headers: dict[str, str] = {}
         self.proxies: dict[str, str] = {}
         self.trust_env = True
+        self.cookies = requests.cookies.RequestsCookieJar()
 
     def request(self, method: str, url: str, **kwargs: Any) -> StubResponse:
         self.calls.append((method, url, kwargs))
@@ -70,29 +71,42 @@ def encoded_session(expiry: int) -> str:
     return f"{encode({'alg': 'none'})}.{encode({'exp': expiry})}.signature"
 
 
+DEVICE_ID = "synthetic-device-id"
+PROFILE_ID = "synthetic-profile-id"
+USER_ID = "synthetic-user-id"
+
+
+def stan_cookie(name: str, value: str) -> Cookie:
+    return Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=".stan.com.au",
+        domain_specified=True,
+        domain_initial_dot=True,
+        path="/",
+        path_specified=True,
+        secure=True,
+        expires=None,
+        discard=False,
+        comment=None,
+        comment_url=None,
+        rest={},
+    )
+
+
 def cookie_jar(session_value: str) -> CookieJar:
     jar = CookieJar()
-    jar.set_cookie(
-        Cookie(
-            version=0,
-            name="streamco_token",
-            value=session_value,
-            port=None,
-            port_specified=False,
-            domain=".stan.com.au",
-            domain_specified=True,
-            domain_initial_dot=True,
-            path="/",
-            path_specified=True,
-            secure=True,
-            expires=None,
-            discard=False,
-            comment=None,
-            comment_url=None,
-            rest={},
-        )
-    )
+    jar.set_cookie(stan_cookie("streamco_token", session_value))
+    jar.set_cookie(stan_cookie("streamco_device_id", DEVICE_ID))
+    jar.set_cookie(stan_cookie("streamco_profileid", PROFILE_ID))
     return jar
+
+
+def profiles_response() -> list[dict[str, object]]:
+    return [{"id": PROFILE_ID, "userId": USER_ID, "isPrimary": True}]
 
 
 def service(title: str, responses: list[StubResponse]) -> STAN:
@@ -103,12 +117,18 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance.track_request = TrackRequest()
     instance._session_value = "synthetic-cookie-token"
     instance._cookie_token = "synthetic-cookie-token"
+    instance._cookie_device_id = ""
+    instance._cookie_profile_id = ""
+    instance._device_id = ""
+    instance._user_id = USER_ID
+    instance._profile_id = PROFILE_ID
     instance._playback_token = "synthetic-playback-token"
     instance._playback_token_expiry = time.time() + 3600
     instance._endpoints = {
         "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
         "search": {"v12": "https://api.stan.com.au/search/v12"},
         "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"},
+        "accounts": {"v1": "https://api.stan.com.au/accounts/v1"},
     }
     instance._token_lock = threading.Lock()
     instance._stream_leases = []
@@ -129,6 +149,7 @@ def login_endpoints() -> dict[str, object]:
     return {
         "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
         "login": {"v1": "https://api.stan.com.au/login/v1"},
+        "accounts": {"v1": "https://api.stan.com.au/accounts/v1"},
     }
 
 
@@ -139,6 +160,7 @@ def test_authentication_accepts_current_cookie_and_loads_live_endpoints() -> Non
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": playback_value}),
         ],
     )
@@ -151,11 +173,22 @@ def test_authentication_accepts_current_cookie_and_loads_live_endpoints() -> Non
     # cannot strand playback later.
     assert instance._playback_token == playback_value
     assert instance._session_value == playback_value
-    assert len(instance.session.calls) == 2  # config fetch + eager exchange
-    method, url, kwargs = instance.session.calls[1]
+    # Config fetch + profile lookup + eager exchange, and the web session
+    # cookies ride on the HTTP session like a browser.
+    assert len(instance.session.calls) == 3
+    assert any(cookie.name == "streamco_token" for cookie in instance.session.cookies)
+    method, url, kwargs = instance.session.calls[2]
     assert method == "POST"
     assert url == "https://api.stan.com.au/login/v1/sessions/web/app"
-    assert kwargs["data"] == {"jwToken": cookie_value}
+    # The exchange mirrors the web client's device-bound mint: a bare
+    # jwToken mints a token the concurrency service cannot resolve.
+    assert kwargs["data"]["jwToken"] == cookie_value
+    assert kwargs["data"]["userId"] == USER_ID
+    assert kwargs["data"]["profileId"] == PROFILE_ID
+    assert kwargs["data"]["clientId"] == DEVICE_ID
+    assert kwargs["data"]["source"] == "play"
+    assert kwargs["data"]["appName"] == "Stan-Web"
+    assert kwargs["data"]["type"] == "web"
     assert instance._endpoints["cat"]["v12"].endswith("/programs/v1/legacy")
     assert instance.session.headers["Origin"] == "https://app.stan.com.au"
 
@@ -197,6 +230,7 @@ def test_playback_session_is_cached_until_expiry() -> None:
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": playback_value, "userId": "user-id"}),
         ],
     )
@@ -209,7 +243,7 @@ def test_playback_session_is_cached_until_expiry() -> None:
     assert token == playback_value
     # Cached while valid: further requests perform no further exchange.
     assert instance._playback_session() == playback_value
-    assert len(instance.session.calls) == 2
+    assert len(instance.session.calls) == 3
 
 
 def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> None:
@@ -220,6 +254,7 @@ def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> Non
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": first_value}),
             StubResponse({"jwToken": second_value}),
         ],
@@ -232,8 +267,92 @@ def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> Non
     # The first token is inside the refresh margin almost immediately.
     instance._playback_token_expiry = time.time() - 1
     assert instance._playback_session() == second_value
-    assert len(instance.session.calls) == 3
-    assert instance.session.calls[2][2]["data"] == {"jwToken": cookie_value}
+    assert len(instance.session.calls) == 4
+    assert instance.session.calls[3][2]["data"]["jwToken"] == cookie_value
+
+
+def test_playback_profile_prefers_the_exported_profile_cookie() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(
+                [
+                    {"id": "primary-profile", "userId": "primary-user", "isPrimary": True},
+                    {"id": "secondary-profile", "userId": "secondary-user", "isPrimary": False},
+                ]
+            )
+        ],
+    )
+    # A new export may carry the account's non-primary profile selection.
+    instance._cookie_profile_id = "secondary-profile"
+    instance._user_id = ""
+    instance._profile_id = ""
+
+    assert instance._playback_profile() == ("secondary-user", "secondary-profile")
+
+
+def test_playback_profile_discards_a_lookup_that_crosses_reauthentication() -> None:
+    instance = service("51543", [StubResponse(profiles_response())])
+    instance._cookie_token = "first-cookie-token"
+    instance._user_id = ""
+    instance._profile_id = ""
+    original_request = instance.session.request
+
+    def request_then_reauthenticate(method: str, url: str, **kwargs: Any) -> StubResponse:
+        response = original_request(method, url, **kwargs)
+        # The account changes while the profile lookup is in flight.
+        with instance._token_lock:
+            instance._cookie_token = "different-cookie-token"
+            instance._user_id = "fresh-user-id"
+            instance._profile_id = "fresh-profile-id"
+        return response
+
+    instance.session.request = request_then_reauthenticate
+
+    with pytest.raises(ValueError, match="session changed"):
+        instance._playback_profile()
+
+    # The previous account's identifiers must not be cached for the new one.
+    assert instance._user_id == "fresh-user-id"
+    assert instance._profile_id == "fresh-profile-id"
+
+
+def test_reauthentication_without_a_device_cookie_keeps_the_fallback_id_for_leases() -> None:
+    future = int(time.time()) + 3600
+    same_cookie = encoded_session(future)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": encoded_session(future)}),
+        ],
+    )
+    instance._cookie_token = same_cookie
+    # A cookie export without the device cookie left a pinned fallback id.
+    instance._cookie_device_id = ""
+    instance._cookie_profile_id = PROFILE_ID
+    instance._device_id = "pinned-fallback-id"
+    closed: list[str] = []
+
+    class FakeLease:
+        def close(self) -> None:
+            closed.append("closed")
+
+    instance._stream_leases.append(FakeLease())
+    instance._stream_cleanups.append(weakref.finalize(instance, lambda: None))
+
+    jar = CookieJar()
+    jar.set_cookie(stan_cookie("streamco_token", same_cookie))
+    jar.set_cookie(stan_cookie("streamco_profileid", PROFILE_ID))
+    instance.authenticate(jar, None)
+
+    # The re-export keeps the session and its identity, so retained leases
+    # survive and the exchanges refreshing their tokens mint for the same
+    # fallback id their locks were granted under.
+    assert closed == []
+    assert len(instance._stream_leases) == 1
+    assert instance._playback_device_id() == "pinned-fallback-id"
 
 
 def test_playback_session_denial_surfaces_at_playback_not_at_login() -> None:
@@ -259,6 +378,7 @@ def test_playback_session_requires_the_exchanged_token_field() -> None:
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"userId": "user-id"}),
             StubResponse({"userId": "user-id"}),
         ],
@@ -280,8 +400,10 @@ def test_authentication_discards_the_previous_accounts_playback_token() -> None:
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": first_value}),
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": second_value}),
         ],
     )
@@ -297,7 +419,7 @@ def test_authentication_discards_the_previous_accounts_playback_token() -> None:
     # account's cached token (still valid) must not be served for it.
     assert instance._playback_token == second_value
     exchanges = [call for call in instance.session.calls if call[1].endswith("/sessions/web/app")]
-    assert [call[2]["data"] for call in exchanges] == [{"jwToken": first_cookie}, {"jwToken": second_cookie}]
+    assert [call[2]["data"]["jwToken"] for call in exchanges] == [first_cookie, second_cookie]
 
 
 def test_authentication_closes_stream_leases_from_the_previous_session() -> None:
@@ -306,6 +428,7 @@ def test_authentication_closes_stream_leases_from_the_previous_session() -> None
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": encoded_session(future)}),
         ],
     )
@@ -333,10 +456,13 @@ def test_authentication_with_the_same_cookie_keeps_stream_leases() -> None:
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": encoded_session(future)}),
         ],
     )
     instance._cookie_token = same_cookie
+    instance._cookie_device_id = DEVICE_ID
+    instance._cookie_profile_id = PROFILE_ID
     closed: list[str] = []
 
     class FakeLease:
@@ -348,9 +474,67 @@ def test_authentication_with_the_same_cookie_keeps_stream_leases() -> None:
 
     instance.authenticate(cookie_jar(same_cookie), None)
 
-    # Re-authenticating the current session must not interrupt its streams.
+    # Re-authenticating the current session and its playback identity must
+    # not interrupt its streams.
     assert closed == []
     assert len(instance._stream_leases) == 1
+
+
+def test_authentication_releases_leases_when_the_playback_identity_changes() -> None:
+    future = int(time.time()) + 3600
+    same_cookie = encoded_session(future)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": encoded_session(future)}),
+        ],
+    )
+    instance._cookie_token = same_cookie
+    # A re-export kept the session cookie but carried a different device.
+    instance._cookie_device_id = "previous-device-id"
+    instance._cookie_profile_id = PROFILE_ID
+    closed: list[str] = []
+
+    class FakeLease:
+        def close(self) -> None:
+            closed.append("closed")
+
+    instance._stream_leases.append(FakeLease())
+    instance._stream_cleanups.append(weakref.finalize(instance, lambda: None))
+
+    instance.authenticate(cookie_jar(same_cookie), None)
+
+    # Retained leases heartbeat under the old identity; a changed device or
+    # profile severs them exactly like a changed session.
+    assert closed == ["closed"]
+    assert instance._stream_leases == []
+
+
+def test_failed_reauthentication_leaves_the_installed_session_untouched() -> None:
+    future = int(time.time()) + 3600
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": encoded_session(future)}),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+
+    instance.authenticate(cookie_jar(encoded_session(future)), None)
+    installed = {cookie.value for cookie in instance.session.cookies if cookie.name == "streamco_token"}
+
+    with pytest.raises(ValueError, match="expired"):
+        instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
+
+    # The rejected cookie is validated before installation, so the HTTP
+    # session keeps the cookie jar the previous token was minted against.
+    assert {cookie.value for cookie in instance.session.cookies if cookie.name == "streamco_token"} == installed
+    assert instance._cookie_token == encoded_session(future)
 
 
 def test_playback_session_discards_an_exchange_that_crosses_reauthentication() -> None:
@@ -388,6 +572,7 @@ def test_playback_session_applies_the_fallback_ttl_only_when_exp_is_missing() ->
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": no_exp}),
         ],
     )
@@ -405,6 +590,7 @@ def test_playback_session_treats_a_zero_expiry_as_expired() -> None:
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": encoded_session(0)}),
             StubResponse({"jwToken": encoded_session(0)}),
         ],
@@ -426,6 +612,7 @@ def test_playback_session_rejects_a_near_expiry_exchanged_token() -> None:
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
             StubResponse({"jwToken": encoded_session(int(time.time()) + 10)}),
             StubResponse({"jwToken": encoded_session(int(time.time()) + 10)}),
         ],

@@ -114,6 +114,11 @@ class STAN(Service):
         self.title = title
         self._session_value = ""
         self._cookie_token = ""
+        self._cookie_device_id = ""
+        self._cookie_profile_id = ""
+        self._device_id = ""
+        self._user_id = ""
+        self._profile_id = ""
         self._playback_token = ""
         self._playback_token_expiry = 0.0
         self._token_lock = threading.Lock()
@@ -123,7 +128,6 @@ class STAN(Service):
         super().__init__(ctx)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
-        del credential
         session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
         try:
             payload_segment = session_value.split(".")[1]
@@ -137,15 +141,49 @@ class STAN(Service):
         if expiry <= time.time():
             raise ValueError("Stan session expired; sign in and export STAN.txt again")
 
+        # Read the identity cookies before touching any state: an unchanged
+        # session cookie keeps its streams only when the playback identity it
+        # carries is unchanged too.
+        device_id = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_device_id"), "")
+        profile_id = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_profileid"), "")
+        session_switched = session_value != self._cookie_token
+        identity_changed = device_id != self._cookie_device_id or profile_id != self._cookie_profile_id
+
         # A re-authentication with a different cookie switches sessions:
         # existing stream locks belong to the previous one and cannot be
         # maintained with the new session's playback tokens, so release them
-        # before swapping credentials. An unchanged cookie keeps its streams.
-        if session_value != self._cookie_token:
+        # before swapping credentials. A re-export that keeps the session but
+        # changes the playback device or profile severs its locks the same
+        # way: the retained leases keep heartbeating under the old identity.
+        if session_switched or (identity_changed and self._stream_leases):
             self.close()
+        # The exported web session rides on the HTTP session like a browser:
+        # the concurrency service resolves stream allocations against it. It
+        # is installed only after the cookie has been validated, so a rejected
+        # re-authentication cannot leave the jar paired with the previous
+        # session's playback token.
+        super().authenticate(cookies, credential)
         with self._token_lock:
             self._cookie_token = session_value
             self._session_value = session_value
+            # The web client persists one playback device identity in a
+            # ten-year streamco_device_id cookie; a new export may carry a new
+            # device, so re-derive on the next stream.
+            self._cookie_device_id = device_id
+            # The web session names its selected profile in a
+            # streamco_profileid cookie; a new export may carry another
+            # profile, so re-read the account profiles on the next exchange.
+            self._cookie_profile_id = profile_id
+            # A re-export without the device cookie keeps the previously
+            # pinned fallback id: retained leases keep heartbeating under the
+            # id their locks were granted, and the token exchanges refreshing
+            # them must mint for the same id. Rotating it here would silently
+            # detach those locks, so it is reset only when the exported device
+            # cookie appears, changes, or the session itself switches.
+            if device_id or identity_changed or session_switched:
+                self._device_id = ""
+            self._user_id = ""
+            self._profile_id = ""
             # A new cookie belongs to a new session: never serve the previous
             # account's cached playback token for it.
             self._playback_token = ""
@@ -169,24 +207,112 @@ class STAN(Service):
         except ValueError:
             pass
 
+    def _playback_device_id(self) -> str:
+        """Return the stable playback device identity.
+
+        Stan scopes stream locks to a clientId. The web client persists one id
+        in a ten-year streamco_device_id cookie, so prefer the exported value;
+        otherwise pin one per session. Minting a fresh id per /streams call
+        presents each request as a brand-new device, which the provider flags.
+        """
+        with self._token_lock:
+            if not self._device_id:
+                self._device_id = self._cookie_device_id or str(uuid.uuid4())
+            return self._device_id
+
+    def _playback_profile(self) -> tuple[str, str]:
+        """Return the user and profile identifiers the web client exchanges for.
+
+        The web login mint is bound to an account profile: a bare jwToken
+        exchange yields a token the concurrency service cannot resolve, which
+        it rejects with Streamco.Concurrency.VideoNotFound. The exported
+        streamco_profileid cookie names the profile the web session was
+        using; otherwise the account's primary profile is selected. An
+        in-flight lookup can cross a re-authentication, so the session
+        identity is captured before the request and a lookup that outlives
+        its session is discarded rather than cached.
+        """
+        cookie = self._cookie_token
+        with self._token_lock:
+            if self._user_id and self._profile_id:
+                return self._user_id, self._profile_id
+        # The profiles endpoint returns a bare array, so it bypasses the
+        # object-typed provider request helper.
+        try:
+            response = self.session.request(
+                "GET",
+                f"{self._endpoint('accounts', 'v1')}/accounts/profiles",
+                params={"jwToken": cookie},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            payload = response.json()
+        except (requests.RequestException, ValueError, json.JSONDecodeError):
+            raise ValueError("Stan profile request failed or returned invalid JSON") from None
+        if response.status_code in {401, 403}:
+            raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
+        if response.status_code >= 400:
+            raise ValueError("Stan profile request failed; check account access")
+        parsed_profiles = [require_object(raw_profile, "profile") for raw_profile in require_list(payload, "profile list")]
+        selected: JsonObject | None = next(
+            (profile for profile in parsed_profiles if self._cookie_profile_id and profile.get("id") == self._cookie_profile_id),
+            None,
+        )
+        if selected is None:
+            selected = next((profile for profile in parsed_profiles if profile.get("isPrimary") is True), None)
+        if selected is None and parsed_profiles:
+            selected = parsed_profiles[0]
+        if selected is None:
+            raise ValueError("Stan returned no account profiles")
+        user_id = require_string(selected.get("userId"), "profile user ID")
+        profile_id = require_string(selected.get("id"), "profile ID")
+        with self._token_lock:
+            if cookie != self._cookie_token:
+                # The account changed while the lookup was in flight: the
+                # previous account's identifiers must not be cached for it.
+                raise ValueError("Stan session changed during profile lookup")
+            self._user_id = user_id
+            self._profile_id = profile_id
+        return user_id, profile_id
+
     def _playback_session(self) -> str:
         """Return a freshly minted app-session token for playback.
 
         The cookie token authorizes catalogue reads, but playback requires the
-        exchange token; the concurrency service rejects the cookie token with
-        Streamco.Concurrency.InvalidMPXToken (provider shortCode L9, "session
-        expired"). The exchange is deferred until the first stream so catalogue
+        exchange token; the concurrency service rejects a bare-cookie exchange
+        with Streamco.Concurrency.VideoNotFound, so the exchange mirrors the
+        web client's device-bound mint (client, profile, browser identity).
+        The exchange is deferred until the first stream so catalogue
         operations survive a login-service outage, and the exchanged token is
         refreshed once its JWT expiry (or a conservative fallback TTL) passes.
         """
         if self._playback_token and self._playback_token_expiry > time.time() + 60:
             return self._playback_token
         cookie = self._cookie_token
+        user_id, profile_id = self._playback_profile()
         exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
         try:
             exchange_response = self.session.post(
                 exchange_url,
-                data={"jwToken": cookie},
+                data={
+                    "clientId": self._playback_device_id(),
+                    "source": "play",
+                    "stanName": "Stan-Web",
+                    "appName": "Stan-Web",
+                    "userId": user_id,
+                    "profileId": profile_id,
+                    "jwToken": cookie,
+                    "type": "web",
+                    "manufacturer": "Google",
+                    "os": "MacIntel",
+                    "sdk": "Macintosh; Intel Mac OS X 10_15_7",
+                    "model": "Chrome/157.0.0.0 Safari/537.36",
+                    "stanVersion": "5101f4a",
+                    "appVersion": "5101f4a",
+                    "audioCodec": "aac",
+                    "videoCodec": "h264,av1",
+                    "screen": "1440x900",
+                    "tz": "Australia/Melbourne",
+                },
                 headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
@@ -285,7 +411,7 @@ class STAN(Service):
         else:
             raise ValueError("Stan supports AVC or HEVC for this web client")
 
-        client_id = str(uuid.uuid4())
+        client_id = self._playback_device_id()
         concurrency_url = self._endpoint("concurrency", "v1")
         playback_token = self._playback_session()
         payload = self._request_json(
