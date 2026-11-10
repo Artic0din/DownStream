@@ -162,10 +162,12 @@ class DSNP(Service):
         try:
             self.title_id = self.parse_title(title)
         except ValueError:
-            if urlsplit(title).scheme or urlsplit(title).netloc:
+            parsed = urlsplit(title)
+            if parsed.netloc or parsed.scheme in ("http", "https"):
                 raise
             # Serve's search route passes the user's free-text query; keep it for search() and
-            # let get_titles keep failing closed on it via _resolve_title_url.
+            # let get_titles keep failing closed on it via _resolve_title_url. Colon titles like
+            # "Alien: Romulus" parse with a scheme-shaped prefix and are still free text.
             self.title_id = title
         self._playback: dict[str, JsonObject] = {}
         self._authorization = ""
@@ -804,17 +806,22 @@ class DSNP(Service):
                 visuals = result.get("visuals")
                 visuals = visuals if isinstance(visuals, dict) else {}
                 title = optional_string(visuals.get("title"))
-                entity_ids = sorted(self._result_entity_ids(result))
-                if not title or not entity_ids or entity_ids[0] in seen:
+                entity_ids = self._result_entity_ids(result)
+                # An item whose actions name different entities has no safe pick for the
+                # displayed title — drop it rather than link the wrong browse page.
+                if not title or len(entity_ids) != 1:
                     continue
-                seen.add(entity_ids[0])
+                entity_id = next(iter(entity_ids))
+                if entity_id in seen:
+                    continue
+                seen.add(entity_id)
                 year = self._year(visuals)
                 yield SearchResult(
-                    id_=entity_ids[0],
+                    id_=entity_id,
                     title=title,
                     description=self._description(visuals),
                     label=str(year) if year is not None else None,
-                    url=f"https://www.disneyplus.com/browse/entity-{entity_ids[0]}",
+                    url=f"https://www.disneyplus.com/browse/entity-{entity_id}",
                 )
 
     def get_titles(self) -> Titles_T:

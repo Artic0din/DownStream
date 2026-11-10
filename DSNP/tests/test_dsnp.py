@@ -551,6 +551,38 @@ def test_constructor_still_rejects_non_disney_urls(monkeypatch: pytest.MonkeyPat
         DSNP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/en-au/series/9-1-1-nashville")
 
 
+def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Review follow-up: urlsplit reads "Alien: Romulus" as scheme "alien", so a scheme-shaped
+    # free-text query must not count as a URL — Disney+ titles are full of colons.
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = DSNP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "Alien: Romulus")
+
+    assert service.title_id == "Alien: Romulus"
+
+
+def test_search_skips_items_with_multiple_entities() -> None:
+    # Review follow-up: when one item's actions name different entities, no entity id is a safe
+    # pick for the displayed title — fail closed and drop the item instead of linking the wrong one.
+    confused = live_search_result("Confused", "ddf5fd68-acd7-47ae-8632-22aa3b6a4ba8")
+    confused["actions"].append(
+        {
+            "pageId": "entity-10b2725c-2f6c-4646-929c-400a26c5e6fa",
+            "deeplinkId": "entity-10b2725c-2f6c-4646-929c-400a26c5e6fa",
+        }
+    )
+    session = FakeSession(
+        {
+            ("GET", EXPLORE_SEARCH_URL): search_response(
+                confused,
+                live_search_result("The Aristocats", "ddf5fd68-acd7-47ae-8632-22aa3b6a4ba8"),
+            )
+        }
+    )
+    service = service_with(session, "aristocats")
+
+    assert [result.title for result in service.search()] == ["The Aristocats"]
+
+
 def test_bare_slug_matches_titles_with_punctuation_and_a_trailing_slash() -> None:
     entity_id = "cabb865a-8f10-4e11-8c35-d07d2aae6082"
     url = "https://www.disneyplus.com/series/Marvels-Agent-Carter/"
