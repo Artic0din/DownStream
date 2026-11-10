@@ -29,8 +29,115 @@ CONFIG = {
         "season_episodes": (
             "https://tv-api.9now.com.au/v2/pages/tv-series/{show}/seasons/{season}/episodes?device=web&take=500"
         ),
+        "search": "https://tv-api.9now.com.au/v2/pages/search?device=web",
     },
 }
+
+SEARCH_URL = "https://tv-api.9now.com.au/v2/pages/search?device=web"
+
+
+def search_series_item(name: str, slug: str, seasons: int) -> dict[str, Any]:
+    # Mirrors the live /v2/pages/search?q= capture of 2026-11-10: type "tv-series", name, slug,
+    # description, episode/season counts, and a link.webUrl of "/<slug>".
+    return {
+        "type": "tv-series",
+        "id": 5381,
+        "name": name,
+        "slug": slug,
+        "description": f"{name} description.",
+        "episodeCount": 126,
+        "seasonCount": seasons,
+        "genre": {"id": 1, "slug": "drama", "name": "Drama"},
+        "link": {"type": "tv-series", "id": 5381, "webUrl": f"/{slug}"},
+    }
+
+
+def search_payload(*items: dict[str, Any], rail: str = "Search results") -> dict[str, Any]:
+    return {"version": 3, "results": [{"title": rail, "count": len(items), "items": list(items)}]}
+
+
+def curated_payload() -> dict[str, Any]:
+    # The live no-match shape: the "Search results" rail is absent and curated rails return.
+    return {
+        "version": 3,
+        "results": [
+            {"title": "Featured Shows", "count": 1, "items": [search_series_item("Chances", "chances", 2)]},
+            {"title": "Top Drama", "count": 1, "items": [search_series_item("Love My Way", "love-my-way", 3)]},
+        ],
+    }
+
+
+def test_search_yields_the_live_shape_results() -> None:
+    # Unshacklarr's "Find it on 9Now" button: the tv-api search page's "Search results" rail,
+    # one result per series, the id being a show URL get_titles accepts directly.
+    session = FakeSession(
+        {
+            SEARCH_URL: FakeResponse(
+                payload=search_payload(
+                    search_series_item("Chances", "chances", 2),
+                    search_series_item("Second Chance", "second-chance", 1),
+                )
+            )
+        }
+    )
+    service = service_with("chances", session)
+
+    results = list(service.search())
+
+    assert [(result.id, result.title) for result in results] == [
+        ("https://www.9now.com.au/chances", "Chances"),
+        ("https://www.9now.com.au/second-chance", "Second Chance"),
+    ]
+    assert results[0].description == "Chances description."
+    assert results[0].label == "2 seasons"
+    assert results[1].label == "1 season"
+    assert results[0].url == "https://www.9now.com.au/chances"
+    _, called_url, kwargs = session.calls[0]
+    assert called_url == SEARCH_URL
+    assert kwargs["params"] == {"q": "chances"}
+
+
+def test_search_ignores_curated_rails_when_nothing_matches() -> None:
+    # Fail closed: a no-hit query returns curated rails instead of a "Search results" rail;
+    # those are browse promotions, not matches, so the search must come back empty.
+    session = FakeSession({SEARCH_URL: FakeResponse(payload=curated_payload())})
+    service = service_with("xyzzy-not-a-show", session)
+
+    assert list(service.search()) == []
+
+
+def test_search_skips_items_without_a_name_or_valid_show_link() -> None:
+    episode_item = {
+        "type": "episode",
+        "name": "Chances: Series 2 Episode 3",
+        "link": {"type": "episode", "webUrl": "/chances/season-2/episode-3"},
+    }
+    no_name = {"type": "tv-series", "slug": "ghost", "link": {"webUrl": "/ghost"}}
+    bad_slug = search_series_item("Bad Slug", "nested/path", 1)  # SHOW_RE takes one path segment
+    session = FakeSession(
+        {
+            SEARCH_URL: FakeResponse(
+                payload=search_payload(episode_item, no_name, bad_slug, search_series_item("Chances", "chances", 2))
+            )
+        }
+    )
+    service = service_with("chances", session)
+
+    assert [result.title for result in service.search()] == ["Chances"]
+
+
+def test_search_deduplicates_shows_across_rails() -> None:
+    payload = {
+        "version": 3,
+        "results": [
+            {"title": "Search results", "count": 1, "items": [search_series_item("Chances", "chances", 2)]},
+            {"title": "Search results", "count": 1, "items": [search_series_item("Chances", "chances", 2)]},
+        ],
+    }
+    session = FakeSession({SEARCH_URL: FakeResponse(payload=payload)})
+    service = service_with("chances", session)
+
+    assert [result.id for result in service.search()] == ["https://www.9now.com.au/chances"]
 
 
 class FakeResponse:

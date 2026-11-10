@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Generator
 from typing import Any
 
 import click
@@ -11,6 +12,7 @@ from langcodes import Language
 
 from unshackle.core.constants import AnyTrack
 from unshackle.core.manifests import DASH
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
@@ -26,6 +28,7 @@ class NINE(Service):
 
     ALIASES = ("9NOW",)
     AUTH_METHODS = ()
+    ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     TITLE_RE = re.compile(
         r"^https://(?:www\.)?9now\.com\.au/(?P<path>[^/?#]+/[^/?#]+/episode-[^/?#]+)/?$",
@@ -55,6 +58,12 @@ class NINE(Service):
     @staticmethod
     def _text(value: object, label: str) -> str:
         if not isinstance(value, str) or not value:
+            raise ValueError(f"9Now {label} is missing or invalid")
+        return value
+
+    @staticmethod
+    def _list(value: object, label: str) -> list[Any]:
+        if not isinstance(value, list):
             raise ValueError(f"9Now {label} is missing or invalid")
         return value
 
@@ -112,6 +121,47 @@ class NINE(Service):
         account_id = self._text(brightcove.get("account_id"), "Brightcove account ID")
         player_id = self._text(brightcove.get("player_id"), "Brightcove player ID")
         return account_id, player_id, endpoints
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on 9Now" button: the tv-api search page with the q parameter,
+        # whose "Search results" rail only appears when there are genuine matches — a no-hit
+        # query returns curated browse rails instead, which must not be mistaken for results.
+        endpoints = self._mapping(self.config.get("endpoints"), "endpoint configuration")
+        search_url = self._text(endpoints.get("search"), "search endpoint")
+        response = self.session.get(search_url, params={"q": self.title})
+        response.raise_for_status()
+        payload = self._mapping(response.json(), "search response")
+        seen: set[str] = set()
+        for raw_rail in self._list(payload.get("results"), "search rails"):
+            rail = self._mapping(raw_rail, "search rail")
+            if rail.get("title") != "Search results":
+                continue
+            for raw_item in self._list(rail.get("items"), "search items"):
+                item = self._mapping(raw_item, "search item")
+                if item.get("type") != "tv-series":
+                    continue
+                name = item.get("name")
+                slug = item.get("slug")
+                if not isinstance(name, str) or not name or not isinstance(slug, str):
+                    continue
+                url = f"https://www.9now.com.au/{slug}"
+                if not self.SHOW_RE.fullmatch(url):
+                    continue
+                if url in seen:
+                    continue
+                seen.add(url)
+                description = item.get("description")
+                seasons = item.get("seasonCount")
+                label = None
+                if isinstance(seasons, int) and not isinstance(seasons, bool) and seasons > 0:
+                    label = f"{seasons} season" if seasons == 1 else f"{seasons} seasons"
+                yield SearchResult(
+                    id_=url,
+                    title=name,
+                    description=description if isinstance(description, str) else None,
+                    label=label,
+                    url=url,
+                )
 
     def get_titles(self) -> Titles_T:
         episode_match = self.TITLE_RE.fullmatch(self.title)
