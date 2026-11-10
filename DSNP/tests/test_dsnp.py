@@ -14,7 +14,7 @@ import pytest
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
-from DSNP import DSNP
+from DSNP import DSNP, _session_file_lock
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -640,6 +640,9 @@ def test_authenticate_with_credentials_bypasses_the_stored_session(tmp_path: Pat
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert "refreshToken" not in operations
     assert operations == ["registerDevice", "Check", "login", "switchProfile"]
+    # The login response carried no persistable refresh token, so the previous
+    # account's stored session must not survive for a later restore.
+    assert not session_file.exists()
 
 
 def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
@@ -675,6 +678,143 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
     assert session.calls[2][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
     assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "rotated-refresh"}
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
+
+
+def refreshed_session(access: str = "restored-session", refresh: str = "rotated-refresh") -> FakeResponse:
+    return FakeResponse(
+        payload={
+            "data": {"refreshToken": {"activeSession": {"sessionId": "session-1"}}},
+            "extensions": {"sdk": {"token": {"accessToken": access, "refreshToken": refresh}}},
+        }
+    )
+
+
+def credential_login_chain(refresh: str = "fresh-refresh") -> list[FakeResponse]:
+    return [
+        FakeResponse(payload={"data": {"check": {"operations": ["password"], "nextOperation": "password"}}}),
+        FakeResponse(
+            payload={
+                "data": {
+                    "login": {
+                        "account": {
+                            "profiles": [
+                                {
+                                    "id": "profile-1",
+                                    "attributes": {"isDefault": True, "parentalControls": {"isPinProtected": False}},
+                                }
+                            ]
+                        }
+                    }
+                },
+                "extensions": {"sdk": {"token": {"accessToken": "account-session"}}},
+            }
+        ),
+        FakeResponse(
+            payload={
+                "data": {"switchProfile": {"account": {"id": "account-1"}}},
+                "extensions": {"sdk": {"token": {"accessToken": "profile-session", "refreshToken": refresh}}},
+            }
+        ),
+    ]
+
+
+def session_file_config(session_file: Path, content: dict[str, str]) -> Path:
+    session_file.write_text(json.dumps(content), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    return session_file
+
+
+def test_authenticate_with_credentials_reuses_a_session_labelled_for_the_same_account(tmp_path: Path) -> None:
+    # A stored session labelled for the configured credential's account is
+    # refreshed instead of triggering another (possibly emailed-OTP) login.
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "stored-refresh", "account": "Viewer@Example.test"},
+    )
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
+                refreshed_session(),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    assert service._authorization == "Bearer restored-session"
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert operations == ["registerDevice", "refreshToken"]
+    assert session.calls[2][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
+    # The label is rewritten with the credential's canonical casing.
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "rotated-refresh",
+        "account": "viewer@example.test",
+    }
+
+
+def test_authenticate_with_credentials_ignores_a_session_labelled_for_another_account(tmp_path: Path) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "stored-refresh", "account": "other@example.test"},
+    )
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}
+            ),
+            ("POST", graphql): credential_login_chain(),
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert "refreshToken" not in operations
+    assert operations == ["registerDevice", "Check", "login", "switchProfile"]
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "fresh-refresh",
+        "account": "viewer@example.test",
+    }
+
+
+def test_authenticate_restore_preserves_the_account_label_without_credentials(tmp_path: Path) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "stored-refresh", "account": "viewer@example.test"},
+    )
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
+                refreshed_session(),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    service.authenticate()
+
+    assert service._authorization == "Bearer restored-session"
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "rotated-refresh",
+        "account": "viewer@example.test",
+    }
 
 
 def test_authenticate_with_credentials_ignores_a_stale_stored_session(tmp_path: Path) -> None:
@@ -732,7 +872,10 @@ def test_authenticate_with_credentials_ignores_a_stale_stored_session(tmp_path: 
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert operations == ["registerDevice", "Check", "login", "switchProfile"]
     assert service._authorization == "Bearer profile-session"
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "fresh-refresh"}
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "fresh-refresh",
+        "account": "viewer@example.test",
+    }
 
 
 def test_authenticate_stores_the_session_after_login(tmp_path: Path) -> None:
@@ -784,8 +927,46 @@ def test_authenticate_stores_the_session_after_login(tmp_path: Path) -> None:
 
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "profile-refresh"}
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "profile-refresh",
+        "account": "viewer@example.test",
+    }
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
+
+
+def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_label(tmp_path: Path) -> None:
+    # The stored session is labelled for one account but no longer refreshes;
+    # the interactive pairing that follows may approve any account, so its
+    # session must be stored without the previous label.
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "stale-refresh", "account": "viewer@example.test"},
+    )
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
+                FakeResponse(payload={"errors": [{"message": "invalid refresh token"}]}),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    paired = {"extensions": {"sdk": {"token": {"accessToken": "paired-access", "refreshToken": "paired-refresh"}}}}
+
+    with patch.object(service, "_device_login", return_value=paired):
+        service.authenticate()
+
+    assert service._authorization == "Bearer paired-access"
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "paired-refresh"}
+
+
+def test_session_file_lock_shares_one_lock_across_path_spellings(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert _session_file_lock(Path("dsnp-session.json")) is _session_file_lock(tmp_path / "dsnp-session.json")
 
 
 def test_authenticate_uses_device_pairing_without_credentials() -> None:

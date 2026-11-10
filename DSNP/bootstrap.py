@@ -17,7 +17,10 @@ this repository, and the refresh token inside it is never printed.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
+import uuid
 from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -55,21 +58,51 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
         raise SystemExit("The session file must live outside this repository")
     if target.is_symlink():
         raise SystemExit("Refusing to write through a symbolic link")
-    if target.exists():
-        if not args.force:
+
+    # The destination's parent may not exist on a first run; the lock file and
+    # the temporary pairing target both live there.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Serialize the existence check, pairing, and replacement per output path so
+    # concurrent bootstraps (including separate processes) cannot interleave.
+    lock_path = target.with_name(target.name + ".lock")
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise SystemExit(f"Another bootstrap holds {lock_path}; if a previous run was interrupted, delete it")
+    os.close(lock_fd)
+    try:
+        if target.exists() and not args.force:
             raise SystemExit("The session file already exists; pass --force to replace it")
-        # A forced bootstrap must pair a fresh account; leaving the file in place
-        # would make the adapter refresh the existing session instead of pairing.
-        target.unlink()
 
-    runner({"session_file": str(target)})
-
-    if not target.exists():
-        raise SystemExit("Pairing finished without storing a session; no file was written")
+        # Pair against a private temporary sibling: a forced bootstrap must not
+        # refresh the existing session, and the old session stays usable until a
+        # new one is fully stored. The destination is replaced atomically.
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            runner({"session_file": str(temporary)})
+            if not temporary.exists():
+                raise SystemExit("Pairing finished without storing a session; no file was written")
+            if not _valid_session(temporary):
+                raise SystemExit("Pairing finished without storing a valid session; keeping the existing one")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, target)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+    finally:
+        lock_path.unlink(missing_ok=True)
 
     print(f"Disney+ session stored at {target} (mode 0600).")
     print("Point services.DSNP.session_file at this path in your private unshackle configuration.")
     return 0
+
+
+def _valid_session(path: Path) -> bool:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(state, dict) and isinstance(state.get("refresh_token"), str) and bool(state["refresh_token"])
 
 
 if __name__ == "__main__":

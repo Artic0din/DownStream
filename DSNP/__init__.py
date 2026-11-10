@@ -7,6 +7,8 @@ import os
 import re
 import stat
 import tempfile
+import threading
+from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
@@ -27,6 +29,17 @@ from unshackle.core.tracks import Chapter, Chapters, Tracks
 
 
 JsonObject = dict[str, object]
+
+_SESSION_FILE_LOCKS: dict[str, threading.Lock] = {}
+_SESSION_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _session_file_lock(path: Path) -> threading.Lock:
+    """Per-session-file lock serializing restores, logins, and stores in-process."""
+    # Resolve so relative and absolute spellings of one file share a lock.
+    key = str(path.resolve())
+    with _SESSION_FILE_LOCKS_GUARD:
+        return _SESSION_FILE_LOCKS.setdefault(key, threading.Lock())
 
 
 def require_object(value: object, label: str) -> JsonObject:
@@ -172,25 +185,39 @@ class DSNP(Service):
         self._set_bamsdk_headers(client_id)
         self._device_authorization = f"Bearer {self._access_token(device)}"
 
-        # An explicitly supplied credential identifies the intended account, so it
-        # takes precedence over any stored session (which may belong to another one).
-        authenticated = None if credential else self._restore_session(client_key)
-        if authenticated is None:
-            if credential:
-                account, operation = self._credential_login(credential, self._access_token(device))
-                profile_id = self._default_profile(account, operation)
-                authenticated = self._graphql(
-                    self._endpoint("graphql"),
-                    "switchProfile",
-                    self.SWITCH_PROFILE_QUERY,
-                    {"input": {"profileId": profile_id}},
-                    self._access_token(account),
-                )
-            else:
-                authenticated = self._device_login(device, region, client_key)
+        # An explicitly supplied credential identifies the intended account; a
+        # stored session is reused only when it is labelled for that account.
+        account_label = credential.username if credential else None
+        session_path = self._session_path()
+        lock = _session_file_lock(session_path) if session_path is not None else nullcontext()
+        # Serialize the restore/login/store sequence per session file so a
+        # concurrent refresh of another account cannot overwrite this login.
+        with lock:
+            authenticated = self._restore_session(client_key, account=account_label)
+            restored_session = authenticated is not None
+            fresh_credential_login = False
+            if authenticated is None:
+                if credential:
+                    account, operation = self._credential_login(credential, self._access_token(device))
+                    profile_id = self._default_profile(account, operation)
+                    authenticated = self._graphql(
+                        self._endpoint("graphql"),
+                        "switchProfile",
+                        self.SWITCH_PROFILE_QUERY,
+                        {"input": {"profileId": profile_id}},
+                        self._access_token(account),
+                    )
+                    fresh_credential_login = True
+                else:
+                    authenticated = self._device_login(device, region, client_key)
 
-        self._authorization = f"Bearer {self._access_token(authenticated)}"
-        self._store_session(authenticated)
+            self._authorization = f"Bearer {self._access_token(authenticated)}"
+            self._store_session(
+                authenticated,
+                account=account_label,
+                keep_label=restored_session,
+                evict_on_failure=fresh_credential_login,
+            )
 
     def _session_path(self) -> Path | None:
         configured = self.config.get("session_file")
@@ -198,7 +225,7 @@ class DSNP(Service):
             return None
         return Path(configured).expanduser()
 
-    def _restore_session(self, client_key: str) -> JsonObject | None:
+    def _restore_session(self, client_key: str, *, account: str | None = None) -> JsonObject | None:
         path = self._session_path()
         if path is None:
             return None
@@ -208,7 +235,14 @@ class DSNP(Service):
                 raise ValueError("unsafe permissions")
             state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
             refresh_token = require_string(state.get("refresh_token"), "stored session")
+            stored_account = state.get("account")
+            if stored_account is not None and not isinstance(stored_account, str):
+                raise ValueError("invalid stored account")
         except (OSError, TypeError, ValueError):
+            return None
+        if account is not None and (not isinstance(stored_account, str) or stored_account.lower() != account.lower()):
+            # The stored session belongs to another account (or predates account
+            # labelling); refreshing it would sign the wrong account back in.
             return None
         try:
             return self._graphql(
@@ -221,24 +255,59 @@ class DSNP(Service):
         except (ValueError, requests.RequestException):
             return None
 
-    def _store_session(self, payload: JsonObject) -> None:
+    def _store_session(
+        self,
+        payload: JsonObject,
+        *,
+        account: str | None = None,
+        keep_label: bool = False,
+        evict_on_failure: bool = False,
+    ) -> None:
         path = self._session_path()
         if path is None:
             return
         try:
             refresh_token = self._refresh_token(payload)
         except ValueError:
+            if evict_on_failure:
+                # A successful credential login that cannot be persisted must not
+                # leave a previous account's session available for later restores.
+                self._evict_session(path)
             return
+        if account is None and keep_label:
+            # Only a session that was actually restored keeps the file's account
+            # label; a fresh pairing may be for any account and stores unlabelled.
+            account = self._stored_account(path)
+        state: JsonObject = {"refresh_token": refresh_token}
+        if account is not None:
+            state["account"] = account
         path.parent.mkdir(parents=True, exist_ok=True)
         file_descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
         try:
             os.fchmod(file_descriptor, 0o600)
             with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
-                json.dump({"refresh_token": refresh_token}, temporary_file)
+                json.dump(state, temporary_file)
             os.replace(temporary_path, path)
         finally:
             if os.path.exists(temporary_path):
                 os.unlink(temporary_path)
+
+    @staticmethod
+    def _stored_account(path: Path) -> str | None:
+        try:
+            state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
+        except (OSError, TypeError, ValueError):
+            return None
+        account = state.get("account")
+        return account if isinstance(account, str) and account else None
+
+    @staticmethod
+    def _evict_session(path: Path) -> None:
+        try:
+            if not path.is_symlink():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _set_bamsdk_headers(self, client_id: str) -> None:
         bamsdk = require_object(self.config.get("bamsdk"), "BAMSDK configuration")
