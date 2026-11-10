@@ -434,6 +434,15 @@ def test_playready_playback_body_uses_configured_security_level() -> None:
         (2000, "sl2000"),
         (150, "sl150"),
         ("150", "sl150"),
+        # Intermediate levels advertise the highest tier they support, never
+        # one above the reported level.
+        (1999, "sl150"),
+        (151, "sl150"),
+        # Only declared tiers map: anything else stays at the conservative
+        # sl2000 rather than advertising a capability the CDM never declared.
+        (3001, "sl2000"),
+        (2500, "sl2000"),
+        (149, "sl2000"),
         # The Widevine-style default of 3 means "undeclared" for a PlayReady
         # device (PlayReady tiers are 150/2000/3000); stay conservative.
         (3, "sl2000"),
