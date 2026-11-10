@@ -348,7 +348,10 @@ class NF(Service):
         Netflix returns a different license URL in each response, and only the
         SD response's URL accepts the Widevine challenge (the HD one fails with
         playapi-1049 NoKeysInLicenseResponse), so the merged manifest keeps the
-        SD response's links while combining video tracks from both.
+        SD response's links while combining video tracks from both. When the
+        account or device class is capped below 1080p, Netflix strips every
+        stream from the HD-only request (playapi-535 maximum video height
+        exceeded); the run then continues with the SD manifest alone.
         """
         profiles_config = require_object(self.config.get("profiles"), "profile configuration")
         base_profiles = sorted(
@@ -417,15 +420,25 @@ class NF(Service):
             ),
             "SD manifest",
         )
-        hd_manifest = require_object(
-            android.msl.request(
-                self._endpoint("manifest"),
-                params={},
-                application_data=application_data("video_hd"),
-                user_auth=self._user_auth,
-            ),
-            "HD manifest",
-        )
+        try:
+            hd_manifest = require_object(
+                android.msl.request(
+                    self._endpoint("manifest"),
+                    params={},
+                    application_data=application_data("video_hd"),
+                    user_auth=self._user_auth,
+                ),
+                "HD manifest",
+            )
+        except ValueError as error:
+            if "maximum video height exceeded" not in str(error):
+                raise
+            # The account's playback setting or the device class caps this title below the
+            # HD ladder, so Netflix strips every stream from the HD-only request (playapi-535).
+            # The SD manifest already carries every track the cap allows; continue with it and
+            # leave the quality decision to track selection.
+            self.log.warning("Netflix capped this title below the HD ladder; continuing with the SD manifest")
+            return sd_manifest
         sd_groups = require_list(sd_manifest.get("video_tracks"), "SD video tracks")
         hd_groups = require_list(hd_manifest.get("video_tracks"), "HD video tracks")
         merged = dict(hd_manifest)

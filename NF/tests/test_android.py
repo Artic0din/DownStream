@@ -10,6 +10,7 @@ import base64
 import gzip
 import hmac
 import json
+import logging
 import time
 from hashlib import sha256
 from typing import NamedTuple
@@ -264,7 +265,10 @@ class FakeAndroidMsl:
         user_auth: dict[str, object],
     ) -> object:
         self.calls.append((endpoint, params, application_data, user_auth))
-        return self.results.pop(0)
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
 
 
 def make_android_service(*msl_results: object) -> NF:
@@ -274,6 +278,7 @@ def make_android_service(*msl_results: object) -> NF:
     service.config = android_config()
     service.cdm = FakeAndroidCdm()
     service.cache = FakeCache()
+    service.log = logging.getLogger("NF")
     service.esn = ""
     service._manifest_challenge = ""
     service._user_auth = {}
@@ -427,6 +432,36 @@ def test_hd_tracks_challenge_with_the_sd_pssh_when_pssh_values_differ() -> None:
     assert merged["video_tracks"][0]["streams"][0]["drmHeaderId"] == sd_kid.hex
     assert merged["video_tracks"][1]["streams"][0]["drmHeaderId"] == hd_kid.hex
     assert merged["links"] == {"license": {"href": "https://netflix.test/license/sd"}}
+
+
+def test_cup_stripped_hd_manifest_falls_back_to_the_sd_ladder() -> None:
+    # playapi-535: an account playback cap or an uncertified device strips every stream
+    # from the HD-only request (only hpl40 is advertised), so the run must continue with
+    # the SD ladder instead of dying before track selection.
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    cup_error = ValueError(
+        "Netflix MSL request failed: {'code': 'FAIL', 'detail': 'manifest/playapi-535: "
+        "All video streams were removed by CUP due to maximum video height exceeded'}"
+    )
+    service = make_android_service(sd, cup_error)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged is sd
+    assert len(service._android.msl.calls) == 2
+
+
+def test_unrelated_hd_manifest_failures_still_raise() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    other_error = ValueError(
+        "Netflix MSL request failed: {'code': 'FAIL', 'detail': 'manifest/playapi-1049: NoKeysInLicenseResponse'}"
+    )
+    service = make_android_service(sd, other_error)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    with pytest.raises(ValueError, match="playapi-1049"):
+        service._request_manifest_android(title)
 
 
 def msl_client_for(session: object) -> MslClient:
