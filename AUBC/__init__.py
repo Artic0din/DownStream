@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import re
 import time
+from collections.abc import Generator
 from html import unescape
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -14,6 +15,7 @@ import click
 from langcodes import Language
 
 from unshackle.core.manifests import HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
@@ -50,6 +52,7 @@ class AUBC(Service):
     """Fetch ABC iview metadata, HLS tracks, and captions."""
 
     AUTH_METHODS = ()
+    ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     SIGNING_KEY = b"android.content.res.Resources"
     EPISODE_TITLE_RE = re.compile(
@@ -65,7 +68,16 @@ class AUBC(Service):
         return AUBC(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title_type, self.title_id = self.parse_title_url(title)
+        try:
+            self.title_type, self.title_id = self.parse_title_url(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or parsed.scheme in ("http", "https"):
+                raise
+            # Serve's search route passes the user's free-text query; keep it for search() and
+            # let get_titles keep failing closed on it. Colon titles like "Bluey: The Sign"
+            # parse with a scheme-shaped prefix and are still free text.
+            self.title_type, self.title_id = "query", title
         super().__init__(ctx)
 
     @staticmethod
@@ -97,7 +109,62 @@ class AUBC(Service):
                 return entry
         raise ValueError("ABC iview returned no program stream")
 
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on ABC iview" button: the public v2 keyword index (the same
+        # endpoint the Kodi iView add-on uses), one result per show or one-off video, the id
+        # being an iview URL the constructor accepts for list-titles.
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        search_url = self.https_url(require_string(endpoints.get("search"), "search endpoint"), "search")
+        response = self.session.get(search_url, params={"keyword": self.title_id})
+        response.raise_for_status()
+        results = require_object(require_object(response.json(), "search response").get("results"), "search results")
+        seen: set[str] = set()
+        for raw_item in require_list(results.get("items", []), "search items"):
+            item = require_object(raw_item, "search item")
+            entity = item.get("_entity")
+            if entity not in ("show", "video"):
+                continue
+            raw_title = item.get("title") if entity == "show" else item.get("showTitle") or item.get("title")
+            href = self._search_item_href(item, ("deeplink", "self") if entity == "show" else ("self",))
+            if not isinstance(raw_title, str) or not raw_title or href is None:
+                continue
+            url = f"https://iview.abc.net.au{href}"
+            try:
+                self.parse_title_url(url)
+            except ValueError:
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            description = item.get("description")
+            label = None
+            count = item.get("episodeCount")
+            if entity == "show" and isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                label = f"{count} episode" if count == 1 else f"{count} episodes"
+            yield SearchResult(
+                id_=url,
+                title=unescape(raw_title),
+                description=unescape(description) if isinstance(description, str) else None,
+                label=label,
+                url=url,
+            )
+
+    @staticmethod
+    def _search_item_href(item: JsonObject, link_keys: tuple[str, ...]) -> str | None:
+        links = item.get("_links")
+        if not isinstance(links, dict):
+            return None
+        for key in link_keys:
+            link = links.get(key)
+            if isinstance(link, dict):
+                href = link.get("href")
+                if isinstance(href, str) and href.startswith("/"):
+                    return href
+        return None
+
     def get_titles(self) -> Titles_T:
+        if self.title_type == "query":
+            raise ValueError(f"Expected an ABC iview show or video URL, not the search query {self.title_id!r}")
         if self.title_type == "show":
             return self.get_show_titles()
         return self.titles_from_program(self.get_program(self.title_id))
@@ -305,10 +372,7 @@ class AUBC(Service):
                     subtitle
                     for subtitle in tracks.subtitles
                     if subtitle.url == caption_url
-                    or (
-                        subtitle.codec == Subtitle.Codec.WebVTT
-                        and subtitle.language.language == language.language
-                    )
+                    or (subtitle.codec == Subtitle.Codec.WebVTT and subtitle.language.language == language.language)
                 ),
                 None,
             )

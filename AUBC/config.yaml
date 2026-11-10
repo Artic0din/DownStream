@@ -3,5 +3,6 @@ endpoints:
   show: https://api.iview.abc.net.au/v3/show/{id}
   season: https://api.iview.abc.net.au/v3{path}
   signer: https://iview.abc.net.au/auth/hls/sign
+  search: https://api.iview.abc.net.au/v2/search
 
 device: android-tablet

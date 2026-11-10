@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
@@ -41,7 +42,9 @@ class FakeSession:
         return self.responses.pop(0)
 
 
-def program_payload(*, movie: bool = False, manifest_url: str = "https://media.example.test/master.m3u8") -> dict[str, object]:
+def program_payload(
+    *, movie: bool = False, manifest_url: str = "https://media.example.test/master.m3u8"
+) -> dict[str, object]:
     video_id = "ZW4899A001S00" if movie else "CO1211V001S00"
     return {
         "title": None if movie else "Series 1 Ep 1 Wood For The Trees",
@@ -120,10 +123,143 @@ def make_service(title_id: str, *responses: FakeResponse, kind: str = "video") -
             "show": "https://api.example.test/v3/show/{id}",
             "season": "https://api.example.test/v3{path}",
             "signer": "https://iview.example.test/auth/hls/sign",
+            "search": "https://api.example.test/v2/search",
         },
         "device": "android-tablet",
     }
     return service
+
+
+def search_show_item(title: str, slug: str, episode_count: int) -> dict[str, object]:
+    # Mirrors the live /v2/search?keyword=bluey capture of 2026-11-10: _entity "show", both
+    # _links entries pointing at the /show/<slug> path, and an episodeCount for the label.
+    return {
+        "id": 164089,
+        "type": "series",
+        "title": title,
+        "displayTitle": title,
+        "kickerTitle": "For Real Life!",
+        "description": f"{title} description.",
+        "thumbnail": f"https://cdn.example.test/{slug}.jpg",
+        "status": {"title": "ALL EPISODES", "theme": "default"},
+        "episodeCount": episode_count,
+        "updated": "2026-09-17 13:55:55",
+        "_entity": "show",
+        "_links": {
+            "self": {"href": f"/show/{slug}"},
+            "deeplink": {"href": f"/show/{slug}"},
+        },
+    }
+
+
+def search_response(*items: dict[str, object]) -> FakeResponse:
+    return FakeResponse(
+        payload={"results": {"title": "Shows", "items": list(items)}, "_meta": {"limits": {"results": 16}}}
+    )
+
+
+def test_search_yields_the_live_shape_results() -> None:
+    # Unshacklarr's "Find it on ABC iview" button: keyword search against the public v2 index,
+    # one SearchResult per show, the id being a URL the constructor accepts for list-titles.
+    service = make_service(
+        "bluey",
+        search_response(
+            search_show_item("Bluey", "bluey", 153),
+            search_show_item("Bluey Tunes", "bluey-tunes", 12),
+        ),
+        kind="query",
+    )
+
+    results = list(service.search())
+
+    assert [(result.id, result.title) for result in results] == [
+        ("https://iview.abc.net.au/show/bluey", "Bluey"),
+        ("https://iview.abc.net.au/show/bluey-tunes", "Bluey Tunes"),
+    ]
+    assert results[0].description == "Bluey description."
+    assert results[0].label == "153 episodes"
+    assert results[0].url == "https://iview.abc.net.au/show/bluey"
+    called_url, kwargs = service.session.calls[0]
+    assert called_url == "https://api.example.test/v2/search"
+    assert kwargs["params"] == {"keyword": "bluey"}
+
+
+def test_search_returns_nothing_when_the_index_has_no_items_block() -> None:
+    # The live empty-result shape is {"results": {"title": "Shows"}} with no items key at all.
+    service = make_service("castle", FakeResponse(payload={"results": {"title": "Shows"}}), kind="query")
+
+    assert list(service.search()) == []
+
+
+def test_search_skips_items_without_a_title_or_recognised_link() -> None:
+    service = make_service(
+        "bluey",
+        search_response(
+            {"_entity": "show", "_links": {"self": {"href": "/show/bluey"}}},  # no title
+            {"_entity": "show", "title": "Ghost", "_links": {"self": {"href": "/programmes/ghost"}}},  # bad path
+            {"_entity": "collection", "title": "Collections are not titles"},  # unknown entity
+            search_show_item("Bluey", "bluey", 153),
+        ),
+        kind="query",
+    )
+
+    assert [result.title for result in service.search()] == ["Bluey"]
+
+
+def test_search_maps_video_entities_to_program_urls() -> None:
+    # Evidence: the Kodi iView add-on maps _entity "video" to showTitle + _links.self.href.
+    video = {
+        "_entity": "video",
+        "showTitle": "Storm Boy",
+        "houseNumber": "ZW2816A001S00",
+        "duration": 5340,
+        "description": "A boy and his pelican.",
+        "_links": {"self": {"href": "/video/ZW2816A001S00"}},
+    }
+    service = make_service("storm boy", search_response(video), kind="query")
+
+    results = list(service.search())
+
+    assert [(result.id, result.title, result.label) for result in results] == [
+        ("https://iview.abc.net.au/video/ZW2816A001S00", "Storm Boy", None)
+    ]
+
+
+def test_search_deduplicates_urls() -> None:
+    service = make_service(
+        "bluey",
+        search_response(search_show_item("Bluey", "bluey", 153), search_show_item("Bluey", "bluey", 153)),
+        kind="query",
+    )
+
+    assert [result.id for result in service.search()] == ["https://iview.abc.net.au/show/bluey"]
+
+
+def test_constructor_keeps_a_free_text_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = AUBC(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "bluey")
+
+    assert (service.title_type, service.title_id) == ("query", "bluey")
+
+
+def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = AUBC(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "Bluey: The Sign")
+
+    assert (service.title_type, service.title_id) == ("query", "Bluey: The Sign")
+
+
+def test_constructor_still_rejects_non_iview_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    with pytest.raises(ValueError, match="Expected an ABC iview"):
+        AUBC(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/show/bluey")
+
+
+def test_get_titles_fails_closed_on_a_query() -> None:
+    service = make_service("bluey", kind="query")
+
+    with pytest.raises(ValueError, match="search query"):
+        service.get_titles()
 
 
 def test_unshackle_loader_finds_tag_named_service() -> None:
@@ -134,9 +270,10 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
 
 
 def test_title_url_parser_accepts_canonical_show_and_video_urls() -> None:
-    assert AUBC.parse_title_url(
-        "https://iview.abc.net.au/show/utopia/series/1/video/CO1211V001S00"
-    ) == ("video", "CO1211V001S00")
+    assert AUBC.parse_title_url("https://iview.abc.net.au/show/utopia/series/1/video/CO1211V001S00") == (
+        "video",
+        "CO1211V001S00",
+    )
     assert AUBC.parse_title_url("https://iview.abc.net.au/video/MP2638H031C00GN1") == (
         "video",
         "MP2638H031C00GN1",
@@ -281,8 +418,9 @@ def test_get_tracks_signs_the_hls_manifest_and_adds_captions() -> None:
         captured["session"] = session
         return FakeManifest()
 
-    with patch.object(aubc_module.time, "time", return_value=1_700_000_000), patch.object(
-        aubc_module.HLS, "from_url", side_effect=fake_from_url
+    with (
+        patch.object(aubc_module.time, "time", return_value=1_700_000_000),
+        patch.object(aubc_module.HLS, "from_url", side_effect=fake_from_url),
     ):
         tracks = service.get_tracks(title)
 
