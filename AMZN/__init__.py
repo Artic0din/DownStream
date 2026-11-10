@@ -8,10 +8,12 @@ import json
 import re
 import secrets
 import string
+from collections.abc import Generator
+from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import PurePosixPath
 from typing import cast
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import click
 from langcodes import Language
@@ -21,12 +23,46 @@ from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
 
 JsonObject = dict[str, object]
+
+
+class SearchCardParser(HTMLParser):
+    """Collect the server-rendered result cards of the Prime Video /search page.
+
+    Each card is an <article data-card-title=… data-card-entity-type=…> whose first
+    /detail/<title ID> anchor names the title. Cards never nest, so no depth tracking.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.cards: list[dict[str, str]] = []
+        self._current: dict[str, str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = {name: value or "" for name, value in attrs}
+        if tag == "article" and "data-card-title" in attributes:
+            self._current = {
+                "title": attributes["data-card-title"],
+                "entity_type": attributes.get("data-card-entity-type", ""),
+                "href": "",
+            }
+        elif self._current is not None and tag == "a" and not self._current["href"]:
+            href = attributes.get("href", "")
+            # Cards can carry unrelated anchors (badges, actor links) before the detail
+            # link, so keep the first /detail/ anchor rather than the first anchor.
+            if "/detail/" in href:
+                self._current["href"] = href
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "article" and self._current is not None:
+            self.cards.append(self._current)
+            self._current = None
 
 
 def require_object(value: object, label: str) -> JsonObject:
@@ -68,16 +104,21 @@ class AMZN(Service):
         return AMZN(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title = self.parse_title(title)
+        try:
+            self.title = self.parse_title(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
+                raise
+            # Bare free text is kept for search(); get_titles fails closed on it.
+            self.title = title
         self.endpoints: dict[str, str] = {}
         self.marketplace_id = ""
         self.device_id = ""
         self.drm_type = "Widevine"
         super().__init__(ctx)
         headers = require_object(self.config.get("headers"), "header configuration")
-        self.session.headers.update(
-            {name: require_string(value, f"{name} header") for name, value in headers.items()}
-        )
+        self.session.headers.update({name: require_string(value, f"{name} header") for name, value in headers.items()})
         self.drm_type = "PlayReady" if is_playready_cdm(ctx.obj.cdm) else "Widevine"
 
     @classmethod
@@ -168,6 +209,7 @@ class AMZN(Service):
         self.endpoints = {
             "home": home_url,
             "details": self._https_url(configured_endpoints.get("details"), "details"),
+            "search": self._https_url(configured_endpoints.get("search"), "search"),
             "widgets": self._https_url(configured_endpoints.get("widgets"), "widgets"),
             "metadata": self._https_url(configured_endpoints.get("metadata"), "metadata"),
             "playback": self._https_url(
@@ -219,7 +261,61 @@ class AMZN(Service):
             raise ValueError(f"Amazon {message}")
         return widgets
 
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on Prime Video" button: the signed-in /search page
+        # server-renders the first grid of result cards as HTML (further pages only exist
+        # as client-side RPC pagination), so the cards are the contract: data-card-title,
+        # data-card-entity-type, and the /detail/<title ID> anchor.
+        response = self.session.get(self.endpoints["search"], params={"phrase": self.title})
+        response.raise_for_status()
+        parser = SearchCardParser()
+        parser.feed(response.text)
+        parser.close()
+        if not parser.cards:
+            # Expired cookies redirect to the sign-in/challenge flow; an empty parse of
+            # that page must not masquerade as "no results". Match URL paths only — the
+            # query string can carry the searched phrase ("the signing" contains signin).
+            final_url = getattr(response, "url", "") or ""
+            history = getattr(response, "history", None) or []
+            urls = [final_url, *(str(getattr(r, "url", "") or "") for r in history)]
+            paths = [urlsplit(url).path.lower() for url in urls if url]
+            if any("signin" in path or path.startswith("/ap/") or "captcha" in path for path in paths):
+                raise ValueError(
+                    "Amazon returned the sign-in/challenge flow instead of the search page — "
+                    "refresh the Prime Video cookies"
+                )
+
+        seen: set[str] = set()
+        for card in parser.cards:
+            if card["entity_type"].strip().lower() in ("episode", "episodes"):
+                # Episode detail pages have no season structure get_titles can list;
+                # the show itself appears as its own card.
+                continue
+            href = card["href"]
+            if href.startswith("//"):
+                # Protocol-relative hrefs would smuggle a foreign host past validation:
+                # prefixed with the primevideo.com origin, //evil.example/detail/<id> still
+                # parses as a primevideo /detail link.
+                continue
+            try:
+                # urljoin, not a "://" sniff: a relative href can carry :// inside its
+                # own query string without being an absolute URL.
+                title_id = self.parse_title(urljoin("https://www.primevideo.com", href))
+            except ValueError:
+                continue
+            if title_id in seen:
+                continue
+            seen.add(title_id)
+            yield SearchResult(
+                id_=title_id,
+                title=card["title"],
+                label=card["entity_type"] or None,
+                url=f"https://www.primevideo.com/detail/{title_id}",
+            )
+
     def get_titles(self) -> Titles_T:
+        if not self.ID_RE.fullmatch(self.title):
+            raise ValueError(f"Amazon Prime Video titles must be a title ID or URL, not a search query: {self.title!r}")
         widgets = self._details(self.title, ("Atf", "Btf"))
         page_context = require_object(widgets.get("pageContext"), "page context")
         detail = require_object(
@@ -610,15 +706,11 @@ class AMZN(Service):
         )
         status = getattr(response, "status_code", 200)
         if isinstance(status, int) and status >= 400:
-            raise RuntimeError(
-                f"Amazon {system} licence HTTP {status}{self._licence_error_detail(response)}"
-            )
+            raise RuntimeError(f"Amazon {system} licence HTTP {status}{self._licence_error_detail(response)}")
         response.raise_for_status()
         payload = require_object(response.json(), "licence response")
         if payload.get("errorsByResource") or payload.get("error"):
-            raise RuntimeError(
-                f"Amazon rejected the {system} licence request{self._licence_error_detail(response)}"
-            )
+            raise RuntimeError(f"Amazon rejected the {system} licence request{self._licence_error_detail(response)}")
         key = "widevineLicense" if system == "widevine" else "playReadyLicense"
         licence = require_object(payload.get(key), f"{system} licence").get("license")
         return require_string(licence, f"{system} licence")

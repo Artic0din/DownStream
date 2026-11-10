@@ -13,6 +13,7 @@ from langcodes import Language
 
 from AMZN import AMZN
 from unshackle.core.manifests import DASH
+from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
@@ -20,9 +21,12 @@ from unshackle.core.utilities import resolve_sort_langs
 
 
 class FakeResponse:
-    def __init__(self, payload: object, *, status_code: int = 200) -> None:
+    def __init__(self, payload: object, *, status_code: int = 200, text: str = "", url: str = "") -> None:
         self.payload = payload
         self.status_code = status_code
+        self.text = text
+        self.url = url
+        self.history: list[FakeResponse] = []
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -36,6 +40,7 @@ class FakeSession:
     def __init__(self, *responses: FakeResponse) -> None:
         self.responses = list(responses)
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.headers: dict[str, str] = {}
 
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         self.calls.append(("GET", url, kwargs))
@@ -519,9 +524,7 @@ def test_license_returns_provider_payload_and_forwards_session_handoff(
 
 
 def test_license_surfaces_http_rejection_reason() -> None:
-    service = make_service(
-        FakeResponse({"message": "InvalidSessionHandoff"}, status_code=403)
-    )
+    service = make_service(FakeResponse({"message": "InvalidSessionHandoff"}, status_code=403))
     title = SimpleNamespace(id="amzn1.dv.gti.movie-1234")
     track = SimpleNamespace(
         data={
@@ -557,3 +560,195 @@ def test_get_chapters_maps_transition_ranges() -> None:
         ("Main Content", "00:01:10.000"),
         ("Credits", "02:00:00.000"),
     ]
+
+
+ROGUE_ID = "0R89H4GSVVJRGFAKXMTBS0PSLT"
+ROGUE_ONE_ID = "0HBJS7VJ4TQW0G8M5W3QK9XYZ1"
+
+
+def search_card(title: str, entity_type: str, href: str | None, position: int = 1) -> str:
+    link = f'<a class="card-link" href="{href}">watch</a>' if href is not None else ""
+    return (
+        f'<article class="card" data-card-title="{title}" data-card-entity-type="{entity_type}" '
+        f'data-card-entitlement="Unentitled" data-card-position="{position}" data-testid="card" role="listitem">'
+        f'<section class="card-section"><div><button aria-label="Rogue"></button>{link}</div></section></article>'
+    )
+
+
+def search_html(*cards: str) -> str:
+    return "<html><body><div>" + "".join(cards) + "</div></body></html>"
+
+
+def search_service(*responses: FakeResponse, title: str = "rogue") -> AMZN:
+    service = make_service(*responses)
+    service.title = title
+    service.config["endpoints"]["search"] = "https://www.primevideo.test/search"
+    service.endpoints = service.config["endpoints"]
+    return service
+
+
+def test_search_yields_constructor_compatible_results() -> None:
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                search_card("Rogue", "TV Show", f"/detail/{ROGUE_ID}?ref_=atv_sr_1"),
+                search_card("Rogue One: A Star Wars Story", "Movie", f"/detail/{ROGUE_ONE_ID}?ref_=atv_sr_2", 2),
+                search_card("No Link Documentary", "Movie", None, 3),
+                search_card("Rogue", "TV Show", f"/detail/{ROGUE_ID}?ref_=atv_sr_4", 4),
+            ),
+        )
+    )
+
+    results = list(service.search())
+
+    assert [result.title for result in results] == ["Rogue", "Rogue One: A Star Wars Story"]
+    show, movie = results
+    assert show.id == ROGUE_ID
+    assert show.label == "TV Show"
+    assert show.url == f"https://www.primevideo.com/detail/{ROGUE_ID}"
+    assert show.description is None
+    assert movie.id == ROGUE_ONE_ID
+    assert movie.label == "Movie"
+    assert movie.url == f"https://www.primevideo.com/detail/{ROGUE_ONE_ID}"
+
+    called_url, kwargs = service.session.calls[0][1], service.session.calls[0][2]
+    assert called_url == "https://www.primevideo.test/search"
+    assert kwargs["params"] == {"phrase": "rogue"}
+
+
+def test_search_without_cards_yields_nothing() -> None:
+    service = search_service(FakeResponse(None, text=search_html()))
+
+    assert list(service.search()) == []
+
+
+def test_search_skips_episode_cards() -> None:
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                search_card("Rogue: Part One", "Episode", f"/detail/{ROGUE_ONE_ID}", 1),
+                search_card("Rogue", "TV Show", f"/detail/{ROGUE_ID}?ref_=atv_sr_2", 2),
+            ),
+        )
+    )
+
+    assert [result.title for result in service.search()] == ["Rogue"]
+
+
+def test_search_query_text_never_triggers_the_signin_guard() -> None:
+    page = FakeResponse(
+        None,
+        text=search_html(),
+        url="https://www.primevideo.test/search?phrase=the+signing+captcha",
+    )
+    service = search_service(page, title="the signing captcha")
+
+    assert list(service.search()) == []
+
+
+def test_search_skips_cards_with_invalid_detail_links() -> None:
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                search_card("Junk ID", "Movie", "/detail/not valid!", 1),
+                search_card("Wrong Path", "Movie", f"/browse/{ROGUE_ID}", 2),
+                search_card("Foreign Host", "Movie", f"https://www.example.com/detail/{ROGUE_ID}", 3),
+                search_card("Protocol Relative", "Movie", f"//evil.example/detail/{ROGUE_ONE_ID}", 4),
+                search_card("Rogue", "TV Show", f"/detail/{ROGUE_ID}?ref_=atv_sr_5", 5),
+            ),
+        )
+    )
+
+    assert [result.title for result in service.search()] == ["Rogue"]
+
+
+def test_search_keeps_cards_whose_first_anchor_is_unrelated() -> None:
+    card = (
+        f'<article class="card" data-card-title="Rogue" data-card-entity-type="TV Show" role="listitem">'
+        f'<a class="badge" href="/help">help</a>'
+        f'<a class="card-link" href="/detail/{ROGUE_ID}?ref_=atv_sr_1">watch</a>'
+        f"</article>"
+    )
+    service = search_service(FakeResponse(None, text=search_html(card)))
+
+    results = list(service.search())
+
+    assert [(result.id, result.title) for result in results] == [(ROGUE_ID, "Rogue")]
+
+
+def test_search_raises_when_the_login_flow_answers() -> None:
+    signin = FakeResponse(None, text="<html><body>Sign-In</body></html>", url="https://www.primevideo.com/ap/signin")
+    service = search_service(signin)
+
+    with pytest.raises(ValueError, match="sign-in"):
+        list(service.search())
+
+
+def test_search_keeps_relative_links_with_urls_in_their_query() -> None:
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                search_card("Rogue", "TV Show", f"/detail/{ROGUE_ID}?ref_=atv_sr_1&target=https://example.com/x"),
+            ),
+        )
+    )
+
+    assert [result.id for result in service.search()] == [ROGUE_ID]
+
+
+def test_search_decodes_entities_in_card_titles() -> None:
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                search_card("Roger Corman&#x27;s Operation Rogue", "Movie", f"/detail/{ROGUE_ID}"),
+            ),
+        )
+    )
+
+    assert [result.title for result in service.search()] == ["Roger Corman's Operation Rogue"]
+
+
+def seed_config(self: AMZN, ctx: object) -> None:
+    self.config = {"headers": {}}
+    self.session = FakeSession()
+
+
+def test_constructor_keeps_a_free_text_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", seed_config)
+    service = AMZN(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "rogue one")
+
+    assert service.title == "rogue one"
+
+
+def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", seed_config)
+    service = AMZN(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "Rogue One: A Star Wars Story")
+
+    assert service.title == "Rogue One: A Star Wars Story"
+
+
+def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", seed_config)
+    service = AMZN(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "HTTP: The Story of the Web")
+
+    assert service.title == "HTTP: The Story of the Web"
+
+
+def test_constructor_still_rejects_non_amazon_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", seed_config)
+    with pytest.raises(ValueError, match="Expected an Amazon Prime Video"):
+        AMZN(
+            SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/detail/0R89H4GSVVJRGFAKXMTBS0PSLT"
+        )
+
+
+def test_get_titles_fails_closed_on_a_query() -> None:
+    service = search_service(title="rogue")
+
+    with pytest.raises(ValueError, match="search query"):
+        service.get_titles()

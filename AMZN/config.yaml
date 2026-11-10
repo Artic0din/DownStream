@@ -11,6 +11,7 @@ stacks:
 endpoints:
   home: https://www.primevideo.com/
   configuration: /acm/GetConfiguration/WebClient
+  search: https://www.primevideo.com/search
   details: https://www.primevideo.com/gp/video/api/getDetailPage
   widgets: https://www.primevideo.com/gp/video/api/getDetailWidgets
   metadata: https://www.primevideo.com/api/enrichItemMetadata
