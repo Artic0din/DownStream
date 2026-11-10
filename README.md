@@ -55,7 +55,7 @@ Highest tier the adapter path offers. ✓ = available · ✗ = not offered on th
 | `ATVP` | Apple TV+ | ✓ | ✓ | ✓ | ✗ |
 | `AUBC` | ABC iview | ✓ | ✓ | — | ✗ |
 | `BINGE` | Binge | ✓ | ✓ | ✓ | ✗ |
-| `DSNP` | Disney+ | — | — | — | — |
+| `DSNP` | Disney+ | ✓ | ✓ | — | — |
 | `HMAX` | HBO Max | ✓ | ✓ | ✓ | — |
 | `NF` | Netflix | ✓ | ✓ | ✓ | ✗ |
 | `NINE` | 9Now | ✓ | ✓ | — | ✗ |
@@ -65,7 +65,9 @@ Highest tier the adapter path offers. ✓ = available · ✗ = not offered on th
 | `STAN` | Stan | — | — | — | — |
 | `TEN` | 10 Play | ✓ | — | — | ✗ |
 
-Open playback issues: AMZN [#80](https://github.com/Artic0din/Molt/issues/80), DSNP [#42](https://github.com/Artic0din/Molt/issues/42), STAN [#49](https://github.com/Artic0din/Molt/issues/49).
+Open playback issues: STAN [#49](https://github.com/Artic0din/Molt/issues/49).
+AMZN's 1080p path is verified downloading through remote vault CDMs ([#80](https://github.com/Artic0din/Molt/issues/80) closed); Amazon gates licences by CDM family, so local file-CDM follow-ups live in [#118](https://github.com/Artic0din/Molt/issues/118).
+DSNP above 720p is tracked in [#136](https://github.com/Artic0din/Molt/issues/136).
 
 ## Configuration
 

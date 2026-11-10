@@ -737,7 +737,8 @@ class DSNP(Service):
 
     def _explore_search(self, slug: str) -> set[str]:
         # shortcut: request and response shape are unconfirmed because Explore refuses device tokens;
-        # capture one signed-in response once #42 is fixed, and treat a refusal as no match until then.
+        # #42 is fixed, so capture one signed-in response and finish this under #140; until then a
+        # refusal is treated as no match and bare series slugs stay unresolved.
         response = self.session.get(
             self._endpoint("search"),
             params={"query": slug.replace("-", " "), "queryType": "ge"},
