@@ -6,6 +6,7 @@ import pytest
 import requests
 from requests.adapters import HTTPAdapter
 from unshackle.core.credential import Credential
+from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Series
 from unshackle.core.tracks import Chapters, Tracks
@@ -135,11 +136,175 @@ def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "
             "auth": "https://auth.example.test/login",
             "catalogue": "https://catalogue.example.test/tv-series/{slug}",
             "playback": "https://playback.example.test/stream/{id}",
-        }
+            "search": "https://search.example.test/catalogue",
+        },
+        "search_api_key": "test-api-key",
     }
     service._streams = {}
     service.access_token = None
     return service
+
+
+def search_series_item(title: str, slug: str, seasons: int) -> dict[str, object]:
+    # Mirrors the live content-search capture of 2026-11-10: uuid id, entityType TV_SERIES,
+    # slug, title, description, images list, seasonCount, availability, genres, languages.
+    return {
+        "id": "9dbcd53a-bb54-50e1-9436-d07260f58487",
+        "entityType": "TV_SERIES",
+        "slug": slug,
+        "title": title,
+        "description": f"{title} description.",
+        "images": [{"id": "3a3e6107-32d0-514d-89c6-db9de22661a9", "category": "16:9|1920|1080|BANNER"}],
+        "seasonCount": seasons,
+        "availability": {"start": "2025-01-01T00:00:00Z"},
+        "genres": ["drama"],
+        "languages": ["en"],
+    }
+
+
+def search_payload(*items: dict[str, object]) -> dict[str, object]:
+    return {"meta": {"count": len(items), "total": len(items)}, "items": list(items)}
+
+
+def test_search_yields_the_live_shape_series() -> None:
+    # Unshacklarr's "Find it on SBS" button: the web app's public content-search index, one
+    # result per series, the id being a tv-series URL the constructor accepts for list-titles.
+    service = make_service(
+        search_payload(
+            search_series_item("Rogue Heroes", "rogue-heroes", 2),
+            search_series_item("Rogue One: A Story", "rogue-one-a-story", 1),
+        ),
+        title_kind="query",
+        title_id="rogue heroes",
+    )
+
+    results = list(service.search())
+
+    assert [(result.id, result.title) for result in results] == [
+        ("https://www.sbs.com.au/ondemand/tv-series/rogue-heroes", "Rogue Heroes"),
+        ("https://www.sbs.com.au/ondemand/tv-series/rogue-one-a-story", "Rogue One: A Story"),
+    ]
+    assert results[0].description == "Rogue Heroes description."
+    assert results[0].label == "2 seasons"
+    assert results[1].label == "1 season"
+    assert results[0].url == "https://www.sbs.com.au/ondemand/tv-series/rogue-heroes"
+    called_url, kwargs = service.session.calls[0]
+    assert called_url == "https://search.example.test/catalogue"
+    assert kwargs["params"] == {"q": "rogue heroes"}
+    assert kwargs["headers"]["x-api-key"] == "test-api-key"
+
+
+def test_search_skips_entity_types_the_service_cannot_list() -> None:
+    # Movies, one-off programs and news series have site paths this service's constructor and
+    # catalogue endpoints do not support yet — skip them rather than hand back a dead URL.
+    movie = {"entityType": "MOVIE", "slug": "mad-bastards", "title": "Mad Bastards", "releaseYear": 2011}
+    program = {"entityType": "TV_PROGRAM", "slug": "nicolas-cage-hollywoods-mad-genius", "title": "Nicolas Cage"}
+    news = {"entityType": "NEWS_SERIES", "slug": "insight", "title": "Insight"}
+    page = {"entityType": "PAGE", "slug": "best-of-insight", "title": "The Best of Insight"}
+    service = make_service(
+        search_payload(movie, program, news, page, search_series_item("Rogue Heroes", "rogue-heroes", 2)),
+        title_kind="query",
+        title_id="insight",
+    )
+
+    assert [result.title for result in service.search()] == ["Rogue Heroes"]
+
+
+def test_search_skips_items_without_a_title_or_slug_and_deduplicates() -> None:
+    service = make_service(
+        search_payload(
+            {"entityType": "TV_SERIES", "slug": "ghost", "seasonCount": 1},  # no title
+            {"entityType": "TV_SERIES", "title": "No Slug"},  # no slug
+            search_series_item("Rogue Heroes", "rogue-heroes", 2),
+            search_series_item("Rogue Heroes", "rogue-heroes", 2),
+        ),
+        title_kind="query",
+        title_id="rogue",
+    )
+
+    assert [result.id for result in service.search()] == ["https://www.sbs.com.au/ondemand/tv-series/rogue-heroes"]
+
+
+def test_search_returns_nothing_when_the_index_has_no_items() -> None:
+    service = make_service(search_payload(), title_kind="query", title_id="taskmaster")
+
+    assert list(service.search()) == []
+
+
+def test_search_paginates_until_the_cursor_is_exhausted() -> None:
+    # The index pages with a meta.nextCursor token: 50 items per page, so a broad query like
+    # "love" (59 series live) silently lost page two before pagination was implemented.
+    page_one = {
+        "meta": {"count": 1, "total": 3, "nextCursor": "cursor-two"},
+        "items": [search_series_item("Rogue Heroes", "rogue-heroes", 2)],
+    }
+    page_two = {
+        "meta": {"count": 1, "total": 3, "nextCursor": "cursor-three"},
+        "items": [search_series_item("Love on the Spectrum", "love-on-the-spectrum", 2)],
+    }
+    page_three = {
+        "meta": {"count": 1, "total": 3},
+        "items": [search_series_item("Rogue Heroes", "rogue-heroes", 2)],  # duplicate across pages
+    }
+    service = make_service(page_one, page_two, page_three, title_kind="query", title_id="love")
+
+    results = list(service.search())
+
+    assert [result.title for result in results] == ["Rogue Heroes", "Love on the Spectrum"]
+    assert service.session.calls[0][1]["params"] == {"q": "love"}
+    assert service.session.calls[1][1]["params"] == {"q": "love", "cursor": "cursor-two"}
+    assert service.session.calls[2][1]["params"] == {"q": "love", "cursor": "cursor-three"}
+    assert len(service.session.calls) == 3
+
+
+def test_search_stops_when_the_cursor_repeats() -> None:
+    page = {
+        "meta": {"count": 1, "total": 9, "nextCursor": "same-cursor"},
+        "items": [search_series_item("Rogue Heroes", "rogue-heroes", 2)],
+    }
+    stuck = {
+        "meta": {"count": 0, "total": 9, "nextCursor": "same-cursor"},
+        "items": [],
+    }
+    service = make_service(page, stuck, title_kind="query", title_id="love")
+
+    assert [result.title for result in service.search()] == ["Rogue Heroes"]
+    assert len(service.session.calls) == 2
+
+
+def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    # urlsplit reads the "HTTP:" prefix as a scheme; only a real http(s):// URL should reject.
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = SBS(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "HTTP: The Story of the Web")
+
+    assert (service.title_kind, service.title_id) == ("query", "HTTP: The Story of the Web")
+
+
+def test_constructor_keeps_a_free_text_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = SBS(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "rogue heroes")
+
+    assert (service.title_kind, service.title_id) == ("query", "rogue heroes")
+
+
+def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = SBS(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "Going Places with Ernie Dingo: Western Australia")
+
+    assert service.title_id == "Going Places with Ernie Dingo: Western Australia"
+
+
+def test_constructor_still_rejects_non_sbs_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    with pytest.raises(ValueError, match="Expected an SBS"):
+        SBS(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/ondemand/tv-series/rogue-heroes")
+
+
+def test_get_titles_fails_closed_on_a_query() -> None:
+    service = make_service(title_kind="query", title_id="rogue heroes")
+
+    with pytest.raises(ValueError, match="search query"):
+        service.get_titles()
 
 
 def test_unshackle_loader_finds_tag_named_service() -> None:

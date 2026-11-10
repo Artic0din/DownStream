@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Generator
 from http.cookiejar import CookieJar
 from typing import cast
 from urllib.parse import urlsplit
@@ -11,6 +12,7 @@ import click
 
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
@@ -47,6 +49,7 @@ class SBS(Service):
     """Fetch SBS On Demand metadata and direct HLS tracks."""
 
     AUTH_METHODS = ("credentials",)
+    ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     WATCH_PATH = re.compile(r"^/ondemand/watch/(?P<id>\d+)/?$")
     SERIES_PATH = re.compile(r"^/ondemand/tv-series/(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)/?$")
@@ -59,7 +62,16 @@ class SBS(Service):
         return SBS(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title_kind, self.title_id = self.parse_title_url(title)
+        try:
+            self.title_kind, self.title_id = self.parse_title_url(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
+                raise
+            # Serve's search route passes the user's free-text query; keep it for search() and
+            # let get_titles keep failing closed on it. Colon titles parse with a scheme-shaped
+            # prefix and are still free text.
+            self.title_kind, self.title_id = "query", title
         self._streams: dict[str, JsonObject] = {}
         self.access_token: str | None = None
         super().__init__(ctx)
@@ -89,7 +101,71 @@ class SBS(Service):
         payload = require_object(response.json(), "authentication response")
         self.access_token = require_string(payload.get("accessToken"), "access token")
 
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on SBS" button: the SBS On Demand web app's own content-search
+        # index (its public x-api-key ships in the site's JS, so no login is needed). Only
+        # TV_SERIES items map to URLs this service can list titles for today — movies, one-off
+        # programs and news series live on paths the constructor does not support yet.
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        search_url = require_string(endpoints.get("search"), "search endpoint")
+        api_key = require_string(self.config.get("search_api_key"), "search API key")
+        seen: set[str] = set()
+        cursor: str | None = None
+        while True:
+            params = {"q": self.title_id}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = self.session.get(
+                search_url,
+                params=params,
+                headers={"x-api-key": api_key, "Accept-Language": "en"},
+            )
+            response.raise_for_status()
+            payload = require_object(response.json(), "search response")
+            for raw_item in require_list(payload.get("items", []), "search items"):
+                result = self._search_result(require_object(raw_item, "search item"))
+                if result is None or result.url is None or result.url in seen:
+                    continue
+                seen.add(result.url)
+                yield result
+            meta = require_object(payload.get("meta", {}), "search metadata")
+            next_cursor = meta.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+
+    def _search_result(self, item: JsonObject) -> SearchResult | None:
+        # Only TV_SERIES items map to URLs this service can list titles for today — movies,
+        # one-off programs and news series live on paths the constructor does not support yet.
+        if item.get("entityType") != "TV_SERIES":
+            return None
+        title = item.get("title")
+        slug = item.get("slug")
+        if not isinstance(title, str) or not title or not isinstance(slug, str) or not slug:
+            return None
+        url = f"https://www.sbs.com.au/ondemand/tv-series/{slug}"
+        try:
+            self.parse_title_url(url)
+        except ValueError:
+            return None
+        description = item.get("description")
+        seasons = item.get("seasonCount")
+        label = None
+        if isinstance(seasons, int) and not isinstance(seasons, bool) and seasons > 0:
+            label = f"{seasons} season" if seasons == 1 else f"{seasons} seasons"
+        return SearchResult(
+            id_=url,
+            title=title,
+            description=description if isinstance(description, str) else None,
+            label=label,
+            url=url,
+        )
+
     def get_titles(self) -> Titles_T:
+        if self.title_kind == "query":
+            raise ValueError(
+                f"Expected an SBS On Demand watch or TV series URL, not the search query {self.title_id!r}"
+            )
         if self.title_kind == "series":
             return self._get_series_titles()
 

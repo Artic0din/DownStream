@@ -2,3 +2,7 @@ endpoints:
   auth: https://auth.sbs.com.au/login
   catalogue: https://catalogue.pr.sbsod.com/tv-series/{slug}
   playback: https://playback.pr.sbsod.com/stream/{id}
+  search: https://content-search.pr.sbsod.com/catalogue
+
+# Public API key from the SBS On Demand web app's shipped JavaScript (content-search client).
+search_api_key: 49a46461-b9eb-4904-b519-176c59c386ef
