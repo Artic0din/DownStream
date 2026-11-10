@@ -20,6 +20,7 @@ from langcodes import Language
 from requests import Response
 
 from .pairing import DevicePairing
+from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
@@ -72,6 +73,22 @@ def optional_int(value: object) -> int | None:
     if isinstance(value, str) and value.isdigit():
         return int(value)
     return None
+
+
+def _is_high_security_cdm(cdm: object) -> bool:
+    """Whether the configured CDM qualifies for Disney+'s ``ctr-high`` playback scenario.
+
+    Mirrors the reference client split: PlayReady SL3000 and Widevine L1/L2 devices
+    are offered the full ladder; Widevine L3 and PlayReady SL2000/SL150 stay on
+    ``ctr-regular``.
+    """
+    try:
+        level = int(getattr(cdm, "security_level", None) or 0)
+    except (TypeError, ValueError):
+        return False
+    if is_playready_cdm(cdm):
+        return level >= 3000
+    return is_widevine_cdm(cdm) and 0 < level < 3
 
 
 def require_int(value: object, label: str) -> int:
@@ -144,6 +161,7 @@ class DSNP(Service):
         self._playback: dict[str, JsonObject] = {}
         self._authorization = ""
         self._device_authorization = ""
+        self._cdm = getattr(ctx.obj, "cdm", None)
         super().__init__(ctx)
 
     @classmethod
@@ -869,8 +887,20 @@ class DSNP(Service):
             require_object(response.json(), "player experience response").get("data"), "player experience data"
         )
         experience = require_object(data.get("playerExperience"), "player experience")
-        audio = require_object(experience.get("audioSelection"), "audio selection")
-        return Language.get(require_string(audio.get("default"), "original language"))
+        # Live responses carry the language at the top level; the older
+        # audioSelection shape still appears in some catalogues. audioSelection
+        # describes the content's default audio, while targetLanguage is the
+        # viewer's playback locale, so targetLanguage is only a last resort.
+        language = optional_string(experience.get("originalLanguage"))
+        if language is None:
+            audio = experience.get("audioSelection")
+            if isinstance(audio, dict):
+                language = optional_string(audio.get("default"))
+        if language is None:
+            language = optional_string(experience.get("targetLanguage"))
+        if language is None:
+            raise ValueError("Disney+ returned no original language")
+        return Language.get(language)
 
     @staticmethod
     def _playback_action(value: JsonObject) -> JsonObject:
@@ -905,21 +935,28 @@ class DSNP(Service):
     def get_tracks(self, title: Title_T) -> Tracks:
         title_data = require_object(title.data, "title data")
         resource_id = require_string(title_data.get("resource_id"), "playback resource ID")
+        attributes: JsonObject = {
+            "codecs": {"supportsMultiCodecMaster": False},
+            "protocol": "HTTPS",
+            "frameRates": [60],
+            "assetInsertionStrategy": "SGAI",
+            "playbackInitializationContext": "ONLINE",
+            "resolution": {"max": ["1280x720"]},
+        }
+        scenario = "ctr-regular"
+        if _is_high_security_cdm(self._cdm):
+            scenario = "ctr-high"
+            attributes["resolution"] = {"max": ["3840x2160"]}
+            attributes["codecs"] = {"supportsMultiCodecMaster": False, "video": ["h.264", "h.265"]}
+            attributes["audioTypes"] = ["ATMOS", "DTS_X"]
         payload = {
             "playbackId": resource_id,
             "playback": {
-                "attributes": {
-                    "codecs": {"supportsMultiCodecMaster": False},
-                    "protocol": "HTTPS",
-                    "frameRates": [60],
-                    "assetInsertionStrategy": "SGAI",
-                    "playbackInitializationContext": "ONLINE",
-                    "resolution": {"max": ["1280x720"]},
-                }
+                "attributes": attributes,
             },
         }
         response = self.session.post(
-            self._endpoint("playback"),
+            self._endpoint("playback", scenario=scenario),
             json=payload,
             headers=self._auth_headers(Accept="application/vnd.media-service+json"),
         )
@@ -963,6 +1000,26 @@ class DSNP(Service):
             self._endpoint("license"),
             data=challenge,
             headers=self._auth_headers(**{"Content-Type": "application/octet-stream"}),
+        )
+        response.raise_for_status()
+        return response.content
+
+    def get_playready_license(
+        self,
+        *,
+        challenge: bytes,
+        title: Title_T,
+        track: AnyTrack,
+    ) -> bytes:
+        del title, track
+        response = self.session.post(
+            self._endpoint("license_playready"),
+            data=challenge,
+            headers=self._auth_headers(
+                Accept="application/xml, application/vnd.media-service+json; version=2",
+                SOAPAction="http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense",
+                **{"Content-Type": "text/xml; charset=utf-8"},
+            ),
         )
         response.raise_for_status()
         return response.content

@@ -8,8 +8,9 @@ endpoints:
   search: https://disney.api.edge.bamgrid.com/explore/v1.10/search
   season: https://disney.api.edge.bamgrid.com/explore/v1.10/season/{id}
   player_experience: https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/{id}
-  playback: https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular
+  playback: https://disney.playback.edge.bamgrid.com/v7/playback/{scenario}
   license: https://disney.playback.edge.bamgrid.com/widevine/v1/obtain-license
+  license_playready: https://disney.playback.edge.bamgrid.com/playready/v1/obtain-license.asmx
 bamsdk:
   platform: javascript/windows/chrome
   version: "32.6"

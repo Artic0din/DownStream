@@ -33,8 +33,9 @@ CONFIG = {
         "legacy_search": "https://legacy.example.bamgrid.com/search/query/{query}",
         "season": "https://disney.api.edge.bamgrid.com/explore/v1.10/season/{id}",
         "player_experience": "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/{id}",
-        "playback": "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular",
+        "playback": "https://disney.playback.edge.bamgrid.com/v7/playback/{scenario}",
         "license": "https://disney.playback.edge.bamgrid.com/widevine/v1/obtain-license",
+        "license_playready": "https://disney.playback.edge.bamgrid.com/playready/v1/obtain-license.asmx",
     },
     "bamsdk": {
         "platform": "javascript/windows/chrome",
@@ -106,6 +107,7 @@ def service_with(session: FakeSession, title_id: str = "422f6dcc-226f-44e7-98d4-
     service._playback = {}
     service._authorization = "Bearer test-session"
     service._device_authorization = "Bearer test-device"
+    service._cdm = None
     return service
 
 
@@ -1236,6 +1238,55 @@ def test_get_titles_paginates_series_episodes() -> None:
     assert [call[2]["params"]["offset"] for call in season_calls] == [0, 1]
 
 
+def test_language_reads_the_live_top_level_original_language() -> None:
+    """Live playerExperience responses carry originalLanguage at the top level
+    with no audioSelection object (verified against a paired AU account)."""
+    base = "https://disney.api.edge.bamgrid.com/explore/v1.10"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/playerExperience/avail-live"): FakeResponse(
+                payload={
+                    "data": {
+                        "playerExperience": {
+                            "availId": "avail-live",
+                            "title": "The Bear",
+                            "targetLanguage": "en",
+                            "originalLanguage": "en",
+                        }
+                    }
+                }
+            ),
+        }
+    )
+    service = service_with(session)
+
+    assert service._language(playback_action("resource-live", "avail-live")) == Language.get("en")
+
+
+def test_language_prefers_audio_selection_over_target_language() -> None:
+    """Legacy responses omit originalLanguage: the content's default audio is the
+    original language, not the viewer's playback locale (targetLanguage)."""
+    base = "https://disney.api.edge.bamgrid.com/explore/v1.10"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/playerExperience/avail-legacy"): FakeResponse(
+                payload={
+                    "data": {
+                        "playerExperience": {
+                            "availId": "avail-legacy",
+                            "targetLanguage": "en",
+                            "audioSelection": {"default": "es"},
+                        }
+                    }
+                }
+            ),
+        }
+    )
+    service = service_with(session)
+
+    assert service._language(playback_action("resource-legacy", "avail-legacy")) == Language.get("es")
+
+
 def test_get_titles_looks_up_the_series_language_once() -> None:
     title_id = "422f6dcc-226f-44e7-98d4-22de69b31cf3"
     base = "https://disney.api.edge.bamgrid.com/explore/v1.10"
@@ -1384,6 +1435,49 @@ def test_playback_chapters_and_widevine_license() -> None:
     playback_payload = session.calls[0][2]["json"]
     assert playback_payload["playbackId"] == "movie-resource"
     assert playback_payload["playback"]["attributes"]["resolution"] == {"max": ["1280x720"]}
+    assert session.calls[0][1].endswith("/v7/playback/ctr-regular")
+
+
+def test_playback_requests_ctr_high_ladder_for_high_security_cdm() -> None:
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-high"
+    manifest_url = "https://media.example.test/master.m3u8"
+    session = FakeSession(
+        {
+            ("POST", playback_url): FakeResponse(
+                payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}}
+            )
+        }
+    )
+    service = service_with(session)
+    service._cdm = SimpleNamespace(drm="playready", security_level=3000)
+    title = Movie(
+        id_="movie-1",
+        service=DSNP,
+        name="Example Movie",
+        year=2024,
+        data={"resource_id": "movie-resource"},
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **kwargs: Tracks())
+    with patch("DSNP.HLS.from_url", return_value=manifest):
+        service.get_tracks(title)
+    playback_payload = session.calls[0][2]["json"]
+    assert session.calls[0][1] == playback_url
+    attributes = playback_payload["playback"]["attributes"]
+    assert attributes["resolution"] == {"max": ["3840x2160"]}
+    assert attributes["codecs"] == {"supportsMultiCodecMaster": False, "video": ["h.264", "h.265"]}
+    assert attributes["audioTypes"] == ["ATMOS", "DTS_X"]
+
+
+def test_get_playready_license_posts_soap_challenge() -> None:
+    license_url = "https://disney.playback.edge.bamgrid.com/playready/v1/obtain-license.asmx"
+    session = FakeSession({("POST", license_url): FakeResponse(content=b"playready-license")})
+    service = service_with(session)
+    result = service.get_playready_license(challenge=b"challenge", title=object(), track=object())
+    assert result == b"playready-license"
+    headers = session.calls[0][2]["headers"]
+    assert headers["Authorization"] == "Bearer test-session"
+    assert headers["Content-Type"] == "text/xml; charset=utf-8"
+    assert headers["SOAPAction"] == "http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense"
 
 
 def test_playback_rejects_an_insecure_manifest_url() -> None:
