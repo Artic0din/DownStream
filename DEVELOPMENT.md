@@ -14,7 +14,7 @@ Add this repository's absolute path to the private Unshackle configuration while
 ```yaml
 directories:
   services:
-    - /absolute/path/to/unshackle-services
+    - /absolute/path/to/Molt
 ```
 
 Do not commit the private configuration.
@@ -83,4 +83,24 @@ When reporting live readiness, keep these boundaries separate:
 
 Unshacklarr and Sonarr often store show or series pages.
 If the adapter rejects that URL shape, record it as a title-acceptance gap before treating the run as an auth, DRM, or account failure.
-The current inventory matrix and open follow-ups are in `README.md` and [issue #1](https://github.com/Artic0din/unshackle-services/issues/1).
+Verification history and open follow-ups live in the knowledge tracker [issue #118](https://github.com/Artic0din/Molt/issues/118) and the migration epic [issue #1](https://github.com/Artic0din/Molt/issues/1), not in the README.
+
+## Service provenance
+
+The archived `Artic0din/unshackled` repository is a behaviour reference only.
+Prefer a maintained current source when one exists; otherwise the service was implemented fresh against the current provider contract.
+Do not use code from `Artic0din/unshackled` when a cleaner maintained source or a fresh implementation can replace it.
+
+| Tag | Starting point |
+| --- | --- |
+| `AMZM` | [`n0stal6ic/AMZM`](https://github.com/n0stal6ic/unshackle-services/tree/main/AMZM) — implementation review required, not loaded |
+| `ATVP` | [`ncxcy/ATVP`](https://github.com/ncxcy/Unshackle-Services/tree/main/ATVP) |
+| `AUBC` | [Freevine ABC iview](https://github.com/stabbedbybrick/freevine/tree/main/services/abciview), [yt-dlp ABC](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/abc.py), [UniDL ABC iview](https://github.com/chis47747/unidl/tree/main/src/unidl/services/abciview) |
+| `HMAX` | [`n0stal6ic/HMAX`](https://github.com/n0stal6ic/unshackle-services/tree/main/HMAX) |
+| `NINE` | [yt-dlp 9Now extractor](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/ninenow.py) |
+| `PLEX` | [`stabbedbybrick/PLEX`](https://git.gay/stabbedbybrick/unshackle-services/src/branch/master/PLEX) — reference only, source archived, not loaded |
+| `PMTP` | Android-app implementation (community drop, hardened) |
+| `SBS` | [StingoDL](https://github.com/stingodl/stingodl) |
+| `SEVEN` | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) |
+| `TUBI` | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) — implementation review required, not loaded |
+| `AMZN` / `BINGE` / `DSNP` / `NF` / `STAN` / `TEN` | Fresh implementations against Unshackle 6 and the current provider protocol |
