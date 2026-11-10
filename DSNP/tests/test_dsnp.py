@@ -372,6 +372,105 @@ def test_title_absent_from_legacy_search_falls_back_to_explore_exact_title() -> 
     assert kwargs["headers"]["Authorization"] == "Bearer test-session"
 
 
+def live_search_result(title: str, entity_id: str) -> dict[str, Any]:
+    # Mirrors the signed-in Explore capture of 2026-11-10 (#140): items are type "view" with a
+    # bare-uuid id/refreshId, and every action carries both pageId and deeplinkId alongside
+    # pageStyle, params, visuals, and infoBlock payloads.
+    return {
+        "type": "view",
+        "id": entity_id,
+        "infoBlock": "EiR1cm46ZXZlbnQ=",
+        "personalization": {"hidden": False},
+        "refreshId": entity_id,
+        "visuals": {"title": title},
+        "actions": [
+            {
+                "pageId": f"entity-{entity_id}",
+                "deeplinkId": f"entity-{entity_id}",
+                "pageStyle": {"name": "details_standard", "fallback": "details_standard"},
+                "params": {},
+                "visuals": {"displayText": "DETAILS", "title": title},
+                "infoBlock": "EiR1cm46ZXZlbnQ=",
+            }
+        ],
+    }
+
+
+def test_bare_series_slug_resolves_through_the_signed_in_explore_shape() -> None:
+    # The Artful Dodger capture: one "set" container of fifty results where the exact title
+    # sits among near-matches. The exact match is placed last so an early-exit parser fails,
+    # and the season special must not count as a second match.
+    entity_id = "f3c3093b-8674-43dd-a0a8-a154ac024985"
+    url = "https://www.disneyplus.com/en-au/series/the-artful-dodger"
+    page_url = f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"
+    season_url = "https://disney.api.edge.bamgrid.com/explore/v1.10/season/season-1"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/the%20artful%20dodger"): legacy_response(),
+            ("GET", EXPLORE_SEARCH_URL): search_response(
+                live_search_result(
+                    "The Artful Dodger Season 2: A Special Look", "bafd4fef-87ff-4b78-99b1-45be51b4cff1"
+                ),
+                {"type": "promo"},
+                live_search_result("Oliver & Company", "10b2725c-2f6c-4646-929c-400a26c5e6fa"),
+                live_search_result("The Aristocats", "ddf5fd68-acd7-47ae-8632-22aa3b6a4ba8"),
+                live_search_result("The Artful Dodger", entity_id),
+            ),
+            ("GET", page_url): FakeResponse(
+                payload={
+                    "data": {
+                        "page": {
+                            "containers": [
+                                {"type": "details", "visuals": {"title": "The Artful Dodger"}},
+                                {"type": "episodes", "seasons": [{"id": "season-1"}]},
+                            ]
+                        }
+                    }
+                }
+            ),
+            ("GET", season_url): FakeResponse(
+                payload={
+                    "data": {
+                        "season": {
+                            "items": [
+                                {
+                                    "id": "episode-1",
+                                    "visuals": {
+                                        "seasonNumber": 1,
+                                        "episodeNumber": 1,
+                                        "episodeTitle": "The Nobody",
+                                    },
+                                    "actions": [playback_action("resource-1", "avail-1")],
+                                }
+                            ],
+                            "pagination": {
+                                "hasMore": False,
+                                "hasPrev": False,
+                                "currentOffset": 0,
+                                "totalCount": 1,
+                            },
+                        }
+                    }
+                }
+            ),
+            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/avail-1"): (
+                player_experience("en")
+            ),
+        }
+    )
+    service = service_with(session, url)
+
+    titles = service.get_titles()
+
+    assert service.title_id == entity_id
+    assert isinstance(titles, Series)
+    assert [(episode.season, episode.number, episode.name) for episode in titles] == [(1, 1, "The Nobody")]
+    _, called_url, kwargs = session.calls[1]
+    assert called_url == EXPLORE_SEARCH_URL
+    assert kwargs["params"] == {"query": "the artful dodger", "queryType": "ge"}
+    assert kwargs["headers"]["Authorization"] == "Bearer test-session"
+
+
 def test_bare_slug_matches_titles_with_punctuation_and_a_trailing_slash() -> None:
     entity_id = "cabb865a-8f10-4e11-8c35-d07d2aae6082"
     url = "https://www.disneyplus.com/series/Marvels-Agent-Carter/"
@@ -1442,11 +1541,7 @@ def test_playback_requests_ctr_high_ladder_for_high_security_cdm() -> None:
     playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-high"
     manifest_url = "https://media.example.test/master.m3u8"
     session = FakeSession(
-        {
-            ("POST", playback_url): FakeResponse(
-                payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}}
-            )
-        }
+        {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
     )
     service = service_with(session)
     service._cdm = SimpleNamespace(drm="playready", security_level=3000)

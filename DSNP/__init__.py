@@ -736,9 +736,9 @@ class DSNP(Service):
         return encoded_ids
 
     def _explore_search(self, slug: str) -> set[str]:
-        # shortcut: request and response shape are unconfirmed because Explore refuses device tokens;
-        # #42 is fixed, so capture one signed-in response and finish this under #140; until then a
-        # refusal is treated as no match and bare series slugs stay unresolved.
+        # Signed-in Explore search (shape confirmed against a live capture under #140): results
+        # arrive as data.page.containers[].items[] with visuals.title and entity actions. Explore
+        # refuses device tokens, so without a signed-in session the refusal reads as no match.
         response = self.session.get(
             self._endpoint("search"),
             params={"query": slug.replace("-", " "), "queryType": "ge"},

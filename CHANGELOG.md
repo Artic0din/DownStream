@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Confirmed Disney+ bare series slug resolution through signed-in Explore search and locked the contract in with a live-shape fixture: `/series/<slug>` URLs absent from the legacy US index (Australia-only titles) resolve through Explore's exact-title match, verified live on The Artful Dodger (one exact title among fifty results, full episode catalogue listed). A signed-in session is required; Explore refuses device tokens, so without one the lookup still fails closed and asks for the entity browse URL. Closes [#140](https://github.com/Artic0din/Molt/issues/140).
 - Minted Stan's web playback token through the browser's device-bound exchange (client id, user and profile ids, web client identity) instead of a bare `jwToken`, and kept the exported cookies on the HTTP session; Stan had begun rejecting the bare exchange with `Streamco.Concurrency.VideoNotFound`, breaking every stream request with a 404. Verified live: episode tracks allocate again and the lock releases cleanly.
 - Pinned Stan's playback device identity to the exported `streamco_device_id` cookie so stream locks belong to the browser's stable device instead of a freshly minted one per request.
 - Parsed the HBO Max primary playback manifest with an Android TV device profile, unlocking the 1080p-and-above ladder and PlayReady offers; verified end-to-end with a 1080p H.265 and DD+ Atmos download.
