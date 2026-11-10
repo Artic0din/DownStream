@@ -24,6 +24,7 @@ CONFIG = {
         "movie": "{api}/uts/v3/movies/{id}",
         "episodes": "{api}/uts/v3/shows/{id}/episodes",
         "playables": "{api}/uts/v3/playables/{id}",
+        "search": "{api}/uts/v3/search",
     }
 }
 
@@ -592,7 +593,7 @@ segment.mp4
                         }
                     ],
                 }
-            }
+            },
         },
     )
 
@@ -601,3 +602,223 @@ def test_get_chapters_returns_an_empty_collection() -> None:
     service = service_with(FakeSession({}))
 
     assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+
+
+HOME_PAGE = """<html><head>
+<script id="serialized-server-data" type="application/json">{"data":[{"data":{"configureParams":{"baseUrl":"https://tv.apple.com/api","developerToken":"developer"},"configuration":{"applicationProps":{"requiredParamsMap":{"Default":{"caller":"web","locale":"en-AU","pfm":"web","sf":"143460","utsk":"public","v":"101"}}}}}}]}</script>
+</head><body></body></html>"""
+
+SEVERANCE_URL = "https://tv.apple.com/au/show/severance/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"
+WOLFS_URL = "https://tv.apple.com/au/movie/wolfs/umc.cmc.62rn7pvtl6aekyhqk2v9w5s0d"
+
+
+def search_item(**overrides: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": "umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i",
+        "type": "Show",
+        "title": "Severance",
+        "releaseDate": 1_644_799_200_000,
+        "isAppleOriginal": True,
+        "url": SEVERANCE_URL,
+    }
+    item.update(overrides)
+    return item
+
+
+def search_payload(*shelves: dict[str, Any]) -> dict[str, Any]:
+    canvas: dict[str, Any] = {"id": "uts.cvs.search"}
+    if shelves:
+        canvas["shelves"] = list(shelves)
+    return {"data": {"canvas": canvas}}
+
+
+def shelf(*items: dict[str, Any], shelf_id: str = "uts.col.search.TR") -> dict[str, Any]:
+    return {"id": shelf_id, "header": {"title": "Top Results"}, "items": list(items)}
+
+
+def default_search_items() -> list[dict[str, Any]]:
+    return [
+        search_item(),
+        search_item(
+            id="umc.cmc.62rn7pvtl6aekyhqk2v9w5s0d",
+            type="Movie",
+            title="Wolfs",
+            releaseDate=1_727_397_600_000,
+            url=WOLFS_URL,
+        ),
+        search_item(
+            id="umc.cmc.episode-1",
+            type="Episode",
+            title="Good News About Hell",
+            url="https://tv.apple.com/au/episode/good-news-about-hell/umc.cmc.episode-1",
+        ),
+    ]
+
+
+def search_service(
+    session: FakeSession,
+    title: str = "severance",
+    *,
+    configured: bool = True,
+) -> ATVP:
+    service = service_with(session)
+    service.title = title
+    service.title_id = title
+    if not configured:
+        service.api_base = ""
+        service.api_params = {}
+        service._developer_token = ""
+        service._user_token = ""
+    return service
+
+
+def test_search_bootstraps_public_config_and_yields_results() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://tv.apple.com/au"): FakeResponse(text=HOME_PAGE),
+            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(
+                payload=search_payload(shelf(*default_search_items()))
+            ),
+        }
+    )
+    service = search_service(session, configured=False)
+
+    results = list(service.search())
+
+    assert [result.title for result in results] == ["Severance", "Wolfs"]
+    severance = results[0]
+    assert severance.id == "umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"
+    assert severance.label == "2022"
+    assert severance.url == SEVERANCE_URL
+    assert severance.description is None
+    assert results[1].label == "2024"
+
+    home_call = session.calls[0]
+    assert home_call == ("GET", "https://tv.apple.com/au", {})
+    search_call = session.calls[1]
+    assert search_call[1] == "https://tv.apple.com/api/uts/v3/search"
+    params = search_call[2]["params"]
+    assert params["searchTerm"] == "severance"
+    assert params["topResultsOnly"] == "true"
+    assert params["caller"] == "web"
+    # Anonymous search has no account token to send.
+    assert search_call[2]["headers"] == {"Authorization": "Bearer developer"}
+
+
+def test_search_reuses_authenticated_configuration() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(
+                payload=search_payload(shelf(*default_search_items()))
+            ),
+        }
+    )
+    service = search_service(session)
+
+    results = list(service.search())
+
+    assert [result.title for result in results] == ["Severance", "Wolfs"]
+    assert [call[1] for call in session.calls] == ["https://tv.apple.com/api/uts/v3/search"]
+    assert session.calls[0][2]["headers"] == {
+        "Authorization": "Bearer developer",
+        "media-user-token": "user",
+    }
+
+
+def test_search_skips_unsupported_types_and_bad_urls() -> None:
+    items = [
+        search_item(id="umc.cmc.episode-1", type="Episode"),
+        search_item(id="umc.cmc.person1", type="Person"),
+        search_item(id="umc.cmc.store", isAppleOriginal=None),
+        search_item(id="umc.cmc.rental", isAppleOriginal=False),
+        search_item(id="umc.cmc.badhttp", url="http://tv.apple.com/au/show/x/umc.cmc.badhttp"),
+        search_item(id="umc.cmc.mismatch", url=SEVERANCE_URL),
+        search_item(id="umc.cmc.nopath", url="https://tv.apple.com/"),
+        search_item(),
+    ]
+    session = FakeSession(
+        {
+            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(payload=search_payload(shelf(*items))),
+        }
+    )
+    service = search_service(session)
+
+    results = list(service.search())
+
+    assert [result.id for result in results] == ["umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"]
+
+
+def test_search_without_shelves_yields_nothing() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(payload=search_payload()),
+        }
+    )
+    service = search_service(session)
+
+    assert list(service.search()) == []
+
+
+def test_search_deduplicates_across_shelves() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(
+                payload=search_payload(
+                    shelf(search_item()),
+                    shelf(search_item(), shelf_id="uts.col.search.SH"),
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    results = list(service.search())
+
+    assert [result.id for result in results] == ["umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"]
+
+
+def test_search_raises_on_http_error() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(payload={}, status_code=500),
+        }
+    )
+    service = search_service(session)
+
+    with pytest.raises(requests.HTTPError):
+        list(service.search())
+
+
+def test_constructor_keeps_a_free_text_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = ATVP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "severance")
+
+    assert (service.title, service.title_id) == ("severance", "severance")
+
+
+def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = ATVP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "Slow Horses: Dead Lions")
+
+    assert (service.title, service.title_id) == ("Slow Horses: Dead Lions", "Slow Horses: Dead Lions")
+
+
+def test_constructor_still_rejects_non_apple_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    with pytest.raises(ValueError, match="Expected an Apple TV\\+"):
+        ATVP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/show/severance")
+
+
+def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    # urlsplit reads the "HTTP:" prefix as a scheme; only a real http(s):// URL should reject.
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = ATVP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "HTTP: The Story of the Web")
+
+    assert (service.title, service.title_id) == ("HTTP: The Story of the Web", "HTTP: The Story of the Web")
+
+
+def test_get_titles_fails_closed_on_a_query() -> None:
+    service = search_service(FakeSession({}))
+
+    with pytest.raises(ValueError, match="search query"):
+        service.get_titles()

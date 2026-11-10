@@ -4,3 +4,4 @@ endpoints:
   movie: "{api}/uts/v3/movies/{id}"
   episodes: "{api}/uts/v3/shows/{id}/episodes"
   playables: "{api}/uts/v3/playables/{id}"
+  search: "{api}/uts/v3/search"

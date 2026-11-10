@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from datetime import datetime
 from http.cookiejar import CookieJar
 from typing import TypedDict, cast
@@ -19,6 +19,7 @@ from langcodes import Language
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
@@ -55,6 +56,7 @@ class ATVP(Service):
     """Fetch Apple TV+ metadata, HLS tracks, and PlayReady licences."""
 
     AUTH_METHODS = ("cookies",)
+    ANONYMOUS_SEARCH = True
     PAGE_SIZE = 10
     TITLE_RE = re.compile(r"umc\.cmc\.[a-z0-9-]+", re.IGNORECASE)
     SERVER_DATA_RE = re.compile(
@@ -76,7 +78,15 @@ class ATVP(Service):
         return ATVP(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title_id = self.parse_title(title)
+        self.title = title
+        try:
+            self.title_id = self.parse_title(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
+                raise
+            # Bare free text is kept for search(); get_titles fails closed on it.
+            self.title_id = title
         self.api_base = ""
         self.api_params: dict[str, str] = {}
         self._developer_token = ""
@@ -210,6 +220,10 @@ class ATVP(Service):
         country = self._cookie("itua").lower()
         self._user_token = self._cookie("media-user-token")
         self._guard_account_token()
+        self._load_web_config(country)
+
+    def _load_web_config(self, country: str) -> None:
+        """Fetch the public web configuration: API base, request parameters, developer token."""
         home_url = self._endpoint("home", country=country)
         response = self.session.get(home_url)
         response.raise_for_status()
@@ -243,6 +257,61 @@ class ATVP(Service):
                 "Referer": f"{home_url}/",
             }
         )
+
+    def _search_country(self) -> str:
+        """Storefront country for an anonymous search: the account's when cookies exist, else AU."""
+        for cookie in self.session.cookies:
+            if cookie.name == "itua" and cookie.value:
+                return cookie.value.lower()
+        return "au"
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        if not self.api_base:
+            self._load_web_config(self._search_country())
+        url = self._endpoint("search", api=self.api_base)
+        headers = {name: value for name, value in self._credentials(url).items() if value}
+        response = self.session.get(
+            url,
+            headers=headers,
+            params={**self.api_params, "searchTerm": self.title, "topResultsOnly": "true"},
+        )
+        response.raise_for_status()
+        canvas = require_object(
+            require_object(require_object(response.json(), "search response").get("data"), "search data").get("canvas"),
+            "search canvas",
+        )
+
+        seen: set[str] = set()
+        for raw_shelf in require_list(canvas.get("shelves") or [], "search shelves"):
+            shelf = require_object(raw_shelf, "search shelf")
+            for raw_item in require_list(shelf.get("items") or [], "search shelf items"):
+                item = require_object(raw_item, "search result")
+                if item.get("type") not in ("Show", "Movie"):
+                    continue
+                # The store-wide index also returns rent/buy titles (no subscription
+                # entitlement, so get_tracks would refuse them); Apple TV+ titles are
+                # the only ones flagged as Apple originals.
+                if item.get("isAppleOriginal") is not True:
+                    continue
+                title_id = require_string(item.get("id"), "search result ID")
+                if not self.TITLE_RE.fullmatch(title_id) or title_id in seen:
+                    continue
+                result_url = item.get("url")
+                if not isinstance(result_url, str):
+                    continue
+                try:
+                    if self.parse_title(result_url) != title_id:
+                        continue
+                except ValueError:
+                    continue
+                seen.add(title_id)
+                year = self._year(item)
+                yield SearchResult(
+                    id_=title_id,
+                    title=require_string(item.get("title"), "search result title"),
+                    label=str(year) if year is not None else None,
+                    url=result_url,
+                )
 
     def _content(self, kind: str) -> JsonObject | None:
         url = self._endpoint(kind, api=self.api_base, id=self.title_id)
@@ -282,6 +351,10 @@ class ATVP(Service):
         return description
 
     def get_titles(self) -> Titles_T:
+        if not self.TITLE_RE.fullmatch(self.title_id):
+            raise ValueError(
+                f"Apple TV+ titles must be a show or movie ID or URL, not a search query: {self.title_id!r}"
+            )
         show = self._content("show")
         if show is not None:
             return Series(self._episodes(show))
