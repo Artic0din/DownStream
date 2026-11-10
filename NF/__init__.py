@@ -6,6 +6,7 @@ import base64
 import re
 import secrets
 import time
+from collections.abc import Generator
 from http.cookiejar import CookieJar
 from itertools import chain
 from typing import cast
@@ -20,6 +21,7 @@ from unshackle.core.cdm.detect import is_widevine_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.drm import Widevine
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
@@ -31,6 +33,106 @@ from .msl import MslClient
 JsonObject = dict[str, object]
 Number = int | float
 MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
+
+# The website's search page runs the pre-persisted GraphQL document SearchPageQueryResults
+# against the shakti gateway. The gateway only accepts registered query IDs, and the ID
+# rotates with the akira web bundle, so a fresh ID is recovered from the bundle when the
+# pinned one goes stale. This ID is from akiraClient.8e5102af0e27a1fbe1d1.js (2026-11).
+GRAPHQL_PERSISTED_QUERY_ID = "a55510de-dd9d-4698-929b-05d6579e6496"
+GRAPHQL_PERSISTED_QUERY_VERSION = 102
+GRAPHQL_QUERY_ID_CACHE_KEY = "graphql_search_query_id"
+SEARCH_VIDEO_ENTITY_KINDS = ["MOVIE", "SHOW", "EPISODE", "SEASON", "SUPPLEMENTAL", "SPORT_EVENT"]
+SEARCH_ARTWORK_PARAMS: JsonObject = {
+    "artworkType": "SDP",
+    "dimension": {"width": 342, "height": 192},
+    "features": {"enableLockBadgeChecks": True, "fallbackStrategy": "STILL"},
+}
+
+
+def _search_variables(term: str, session_id: str) -> JsonObject:
+    """The variables the web client sends with SearchPageQueryResults.
+
+    The gateway validates this shape strictly; the pageCapabilities block mirrors the
+    akira bundle's builder with games, destination cards and channels switched off.
+    """
+    gallery_treatment = {
+        "pinotStandardBoxshot": {"base": {"canHandleEntityKinds": SEARCH_VIDEO_ENTITY_KINDS}},
+        "pinotStandardCloudAppIcon": {"base": {"canHandleEntityKinds": ["GAME"]}},
+        "pinotStandardMobileAppIcon": {"base": {"canHandleEntityKinds": ["GAME"]}},
+    }
+    gallery_section = {"base": {"capabilitiesByEntityTreatment": gallery_treatment, "maxTotalEntities": 300}}
+    suggestions = {
+        "base": {
+            "capabilitiesByEntityTreatment": {
+                "pinotSuggestion": {
+                    "base": {
+                        "canHandleEntityKinds": [
+                            "AUTOCOMPLETE",
+                            *SEARCH_VIDEO_ENTITY_KINDS,
+                            "CHARACTER",
+                            "GENERIC_CONTAINER",
+                            "GENRE",
+                            "PERSON",
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    options = {
+        "pageCapabilities": {
+            "base": {
+                "canHandlePlayingCloudGames": False,
+                "capabilitiesBySection": {
+                    "pinotGallery": {
+                        "base": {
+                            "capabilitiesBySectionTreatment": {
+                                "pinotCreatorHome": gallery_section,
+                                "pinotStandard": gallery_section,
+                            }
+                        }
+                    },
+                    "pinotList": {"base": {"capabilitiesBySectionTreatment": {"pinotSuggestions": suggestions}}},
+                },
+                "maxTotalSections": 24,
+            },
+            "canHandleComplexSectionId": True,
+            "canSupportPreLaunchGames": False,
+        },
+        "session": {"id": session_id},
+    }
+    return {
+        "searchTerm": term,
+        "pageSize": 48,
+        "options": options,
+        "eddEnabled": False,
+        "loceEnabled": False,
+        "includeSearchDestinationCards": False,
+        "channelsCardV2Enabled": False,
+        "endCursor": None,
+        "galleryVersion": None,
+        "selectedSuggestionId": None,
+        "carouselPageSize": 12,
+        "carouselAfterCursor": None,
+        "carouselVersion": None,
+        "fetchHighResCards": False,
+        "imageParamsForStandardBoxart": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForStandardBoxartHighRes": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForCloudGameBoxart": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForCloudGameBoxartHighRes": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForMobileGameBoxart": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForPodcastEpisodicStill": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForPodcastEpisodicStillHighRes": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForPodcastEpisodicLogo": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForRankedBoxart": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForContinueWatchingBoxart": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForContinueWatchingBoxartHighRes": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForCharacterCircle": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForChannel": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForChannelLogo": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForEntryPointBackground": SEARCH_ARTWORK_PARAMS,
+        "imageParamsForEntryPointLogo": SEARCH_ARTWORK_PARAMS,
+    }
 
 
 def require_object(value: object, label: str) -> JsonObject:
@@ -129,7 +231,14 @@ class NF(Service):
         return NF(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.title = self.parse_title(title)
+        try:
+            self.title = self.parse_title(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
+                raise
+            # Serve's search flow passes the raw query text through the constructor.
+            self.title = title
         super().__init__(ctx)
         self.cdm = ctx.obj.cdm
         self.esn = ""
@@ -217,6 +326,10 @@ class NF(Service):
         return base64.b64encode(challenge).decode()
 
     def get_titles(self) -> Titles_T:
+        if not self.ID_RE.fullmatch(self.title):
+            raise ValueError(
+                f"Expected a Netflix title ID, not the search query {self.title!r}; use search() to find title IDs"
+            )
         response = self.session.get(
             self._endpoint("metadata"),
             params={
@@ -273,6 +386,139 @@ class NF(Service):
                     )
                 )
         return Series(episodes)
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on Netflix": the website's own Pinot search page over the
+        # shakti GraphQL gateway, using the web client's pre-persisted SearchPageQueryResults
+        # document. The gateway safelists registered query IDs only, so the pinned ID is
+        # refreshed from the deployed akira bundle when Netflix rotates it. Pinot is a fuzzy
+        # related-titles engine that always fills the gallery, so queries with no exact match
+        # return Netflix's own related rows — exactly what the website shows for that query.
+        # Only the first gallery page (48 titles) is read; deeper pages are client-side
+        # fetch-more calls and add nothing for an exact-title auto-match.
+        if not any(cookie.name in ("NetflixId", "SecureNetflixId") for cookie in self.session.cookies):
+            # A credential-only configuration authenticates over the Android path and
+            # never establishes web cookies, and the member GraphQL gateway does not
+            # accept the Android session — fail loudly instead of an opaque gateway 401.
+            raise ValueError(
+                "Netflix search uses the website's GraphQL gateway and needs browser cookies "
+                "(Cookies/NF.txt); a credential-only Android session cannot authenticate it"
+            )
+        graphql = self._endpoint("graphql")
+        page = self._search_page(graphql, self._persisted_query_id())
+        if page is None:
+            page = self._search_page(graphql, self._refresh_persisted_query_id())
+        if page is None:
+            raise ValueError("Netflix rejected the persisted search query even after a refresh")
+        sections = require_object(page.get("sections", {}), "search sections")
+        for edge in require_list(sections.get("edges", []), "search sections"):
+            node = require_object(edge, "search section").get("node")
+            if not isinstance(node, dict) or node.get("__typename") != "PinotGallerySection":
+                continue
+            entities = node.get("entities")
+            if not isinstance(entities, dict):
+                continue
+            for entity_edge in require_list(entities.get("edges", []), "search results"):
+                result = self._search_result(entity_edge)
+                if result is not None:
+                    yield result
+
+    def _search_page(self, graphql: str, query_id: str) -> JsonObject | None:
+        """One SearchPageQueryResults call; None only when the query ID went stale."""
+        body = {
+            "operationName": "SearchPageQueryResults",
+            "variables": _search_variables(self.title, secrets.token_hex(16)),
+            "extensions": {"persistedQuery": {"id": query_id, "version": GRAPHQL_PERSISTED_QUERY_VERSION}},
+        }
+        response = self.session.post(
+            graphql,
+            json=body,
+            headers={"Content-Type": "application/json", "Origin": "https://www.netflix.com"},
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "search response")
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            stale = False
+            for error in errors:
+                if not isinstance(error, dict):
+                    continue
+                extensions = error.get("extensions")
+                if error.get("message") == "PersistedQueryNotFound" or (
+                    isinstance(extensions, dict) and extensions.get("code") == "PERSISTED_QUERY_NOT_FOUND"
+                ):
+                    stale = True
+            if stale:
+                return None
+            raise ValueError(f"Netflix search failed: {errors[0]}")
+        data = require_object(payload.get("data", {}), "search response data")
+        return require_object(data.get("page", {}), "search page")
+
+    def _search_result(self, edge: object) -> SearchResult | None:
+        if not isinstance(edge, dict):
+            return None
+        node = edge.get("node")
+        if not isinstance(node, dict):
+            return None
+        unified = node.get("unifiedEntity")
+        if not isinstance(unified, dict):
+            return None
+        kind = unified.get("__typename")
+        if kind not in ("Movie", "Show"):
+            return None
+        video_id = unified.get("videoId")
+        if not isinstance(video_id, int) or isinstance(video_id, bool):
+            return None
+        display = node.get("displayString")
+        if not isinstance(display, str) or not display:
+            return None
+        id_ = str(video_id)
+        url = f"https://www.netflix.com/title/{id_}"
+        try:
+            if self.parse_title(url) != id_:
+                return None
+        except ValueError:
+            return None
+        return SearchResult(
+            id_=id_,
+            title=display,
+            label="Movie" if kind == "Movie" else "TV Show",
+            url=url,
+        )
+
+    def _persisted_query_id(self) -> str:
+        # Core's root Cacher is falsy while empty, so presence — not truthiness — decides.
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return GRAPHQL_PERSISTED_QUERY_ID
+        cached = cache.get(GRAPHQL_QUERY_ID_CACHE_KEY)
+        if cached and not cached.expired and cached.data:
+            return str(cached.data)
+        return GRAPHQL_PERSISTED_QUERY_ID
+
+    def _refresh_persisted_query_id(self) -> str:
+        """Recover the live SearchPageQueryResults ID from the deployed web bundle."""
+        browse = self._endpoint("browse")
+        html = self._fetch_text(browse)
+        bundle_match = re.search(r"https://[^\"\s]+/akiraClient\.[a-f0-9]+\.js", html)
+        if not bundle_match:
+            raise ValueError("Netflix browse page did not reference the web client bundle")
+        bundle = self._fetch_text(bundle_match.group(0))
+        id_match = re.search(r'SearchPageQueryResultsDocument\s*=\s*\{__meta__:\{q:"([0-9a-f-]{36})"\}', bundle)
+        if not id_match:
+            raise ValueError("Netflix web client bundle did not contain the search query ID")
+        query_id = id_match.group(1)
+        cache = getattr(self, "cache", None)
+        if cache is not None:
+            # Seconds-until-expiration: a datetime mixes naive and aware comparisons in
+            # core's Cacher, and set() belongs to the keyed entry, not the root.
+            cache.get(GRAPHQL_QUERY_ID_CACHE_KEY).set(query_id, expiration=7 * 24 * 60 * 60)
+        return query_id
+
+    def _fetch_text(self, url: str) -> str:
+        response = self.session.get(url)
+        response.raise_for_status()
+        return response.text
 
     def get_tracks(self, title: Title_T) -> Tracks:
         manifest = require_object(self._request_manifest(title), "manifest")

@@ -2,6 +2,8 @@ certificate:
 
 endpoints:
   metadata: https://www.netflix.com/nq/website/memberapi/release/metadata
+  graphql: https://www.netflix.com/graphql
+  browse: https://www.netflix.com/browse
   manifest: https://www.netflix.com/msl/playapi/cadmium/licensedmanifest/1
   license: https://www.netflix.com/nq/msl_v1/cadmium/pbo_licenses/%5E1.0.0/router
   android_appboot: https://android15.appboot.netflix.com/appboot/NFANDROID1-PRV-P-

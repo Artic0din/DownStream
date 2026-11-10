@@ -4,6 +4,7 @@ import base64
 from collections.abc import Callable
 from http.cookiejar import CookieJar
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
@@ -14,14 +15,16 @@ from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
 from NF import NF, _audio_codec, _subtitle_codec, _video_codec
+from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
 
 class FakeResponse:
-    def __init__(self, payload: object) -> None:
+    def __init__(self, payload: object, text: str = "") -> None:
         self.payload = payload
+        self.text = text
 
     def raise_for_status(self) -> None:
         return None
@@ -35,9 +38,14 @@ class FakeSession:
         self.responses = list(responses)
         self.cookies = RequestsCookieJar()
         self.calls: list[tuple[str, dict[str, object]]] = []
+        self.post_calls: list[tuple[str, dict[str, object]]] = []
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
+        return self.responses.pop(0)
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
+        self.post_calls.append((url, kwargs))
         return self.responses.pop(0)
 
 
@@ -97,6 +105,8 @@ def config() -> dict[str, object]:
             "metadata": "https://netflix.test/metadata",
             "manifest": "https://netflix.test/manifest",
             "license": "https://netflix.test/license",
+            "graphql": "https://netflix.test/graphql",
+            "browse": "https://netflix.test/browse",
         },
         "profiles": {
             "video": [
@@ -467,3 +477,343 @@ def test_audio_widevine_license_returns_provider_payload() -> None:
     parameters = application_data["params"]
     assert isinstance(parameters, list)
     assert parameters[0]["challengeBase64"] == base64.b64encode(b"challenge").decode()
+
+
+# ---------------------------------------------------------------------------
+# search() — the website's Pinot GraphQL search page
+# ---------------------------------------------------------------------------
+
+
+class FakeCacheEntry:
+    """Mirrors core's keyed Cacher entry: falsy while empty, set() writes in place."""
+
+    def __init__(self, data: object = None) -> None:
+        self.data = data
+        self.expired = False
+        self.sets: list[tuple[object, object]] = []
+
+    def __bool__(self) -> bool:
+        return bool(self.data)
+
+    def set(self, data: object, expiration: object = None) -> None:
+        self.sets.append((data, expiration))
+        self.data = data
+
+
+class FakeCache:
+    """Mirrors core's root Cacher: an empty root is falsy, and get() always returns the keyed entry."""
+
+    def __init__(self, data: object = None) -> None:
+        self.entry = FakeCacheEntry(data)
+
+    def __bool__(self) -> bool:
+        return False
+
+    def get(self, key: str) -> FakeCacheEntry:
+        return self.entry
+
+
+def gallery_entity(kind: str, video_id: int, display: str) -> dict[str, object]:
+    return {
+        "node": {
+            "__typename": "PinotStandardBoxshotEntityTreatment",
+            "displayString": display,
+            "unifiedEntity": {"__typename": kind, "unifiedEntityId": f"Video:{video_id}", "videoId": video_id},
+        }
+    }
+
+
+def gallery_section(*entities: dict[str, object]) -> dict[str, object]:
+    return {
+        "__typename": "PinotGallerySection",
+        "displayString": "Movies & TV",
+        "entities": {"edges": list(entities), "totalCount": len(entities)},
+    }
+
+
+def suggestion_section() -> dict[str, object]:
+    return {
+        "__typename": "PinotListSection",
+        "displayString": "More to explore",
+        "entities": {"edges": [{"node": {"__typename": "PinotSuggestionEntityTreatment", "displayString": "rogue"}}]},
+    }
+
+
+def search_page(*sections: dict[str, object]) -> dict[str, object]:
+    return {
+        "data": {
+            "page": {
+                "__typename": "PinotDefaultQuerySearchPage",
+                "sections": {"edges": [{"node": section} for section in sections], "totalCount": len(sections)},
+            }
+        }
+    }
+
+
+def make_search_service(*responses: FakeResponse, cache: FakeCache | None = None) -> NF:
+    service = make_service(*responses)
+    service.title = "rogue"
+    service.session.cookies.set("NetflixId", "test-web-session", domain=".netflix.test")
+    if cache is not None:
+        service.cache = cache
+    return service
+
+
+def test_search_requires_web_cookies() -> None:
+    service = make_search_service(FakeResponse(search_page(gallery_section())))
+    service.session.cookies.clear()
+
+    with pytest.raises(ValueError, match="browser cookies"):
+        list(service.search())
+
+    assert service.session.post_calls == []
+
+
+def test_search_yields_movie_and_show_results() -> None:
+    page = search_page(
+        gallery_section(
+            gallery_entity("Movie", 81607404, "Rogue Agent"),
+            gallery_entity("Show", 81556755, "Rogue City"),
+        ),
+        suggestion_section(),
+    )
+    service = make_search_service(FakeResponse(page))
+
+    results = list(service.search())
+
+    assert [(r.id, r.title, r.label, r.url) for r in results] == [
+        ("81607404", "Rogue Agent", "Movie", "https://www.netflix.com/title/81607404"),
+        ("81556755", "Rogue City", "TV Show", "https://www.netflix.com/title/81556755"),
+    ]
+    url, kwargs = service.session.post_calls[0]
+    assert url == "https://netflix.test/graphql"
+    body = kwargs["json"]
+    assert body["operationName"] == "SearchPageQueryResults"
+    assert body["variables"]["searchTerm"] == "rogue"
+    assert body["variables"]["options"]["session"]["id"]
+    persisted = body["extensions"]["persistedQuery"]
+    assert persisted["version"] == 102
+    assert isinstance(persisted["id"], str) and persisted["id"]
+
+
+def test_search_skips_junk_and_unsupported_entities() -> None:
+    page = search_page(
+        gallery_section(
+            gallery_entity("Game", 70000001, "A Game"),
+            gallery_entity("Movie", 81607404, ""),
+            {"node": {"__typename": "PinotStandardBoxshotEntityTreatment", "displayString": "No Entity"}},
+            gallery_entity("Show", 81556755, "Rogue City"),
+        )
+    )
+    service = make_search_service(FakeResponse(page))
+
+    results = list(service.search())
+
+    assert [(r.id, r.title) for r in results] == [("81556755", "Rogue City")]
+
+
+def test_search_empty_when_no_gallery_sections() -> None:
+    service = make_search_service(FakeResponse(search_page(suggestion_section())))
+
+    assert list(service.search()) == []
+
+
+def test_search_raises_on_graphql_errors() -> None:
+    payload = {"errors": [{"message": " boom "}], "data": None}
+    service = make_search_service(FakeResponse(payload))
+
+    with pytest.raises(ValueError, match="Netflix search failed"):
+        list(service.search())
+
+
+def test_search_refreshes_stale_persisted_query_id() -> None:
+    stale = {"errors": [{"message": "PersistedQueryNotFound", "extensions": {"code": "PERSISTED_QUERY_NOT_FOUND"}}]}
+    browse_html = '<html><script src="https://assets.test/web/ffe/wp/ui/akira/akiraClient.deadbeef.js"></script></html>'
+    bundle_js = 'i.SearchPageQueryResultsDocument={__meta__:{q:"11111111-2222-3333-4444-555555555555"},kind:"Document"}'
+    fresh_id = "11111111-2222-3333-4444-555555555555"
+    page = search_page(gallery_section(gallery_entity("Movie", 81607404, "Rogue Agent")))
+    cache = FakeCache()
+    service = make_search_service(
+        FakeResponse(stale),
+        FakeResponse(None, text=browse_html),
+        FakeResponse(None, text=bundle_js),
+        FakeResponse(page),
+        cache=cache,
+    )
+
+    results = list(service.search())
+
+    assert [(r.id, r.title) for r in results] == [("81607404", "Rogue Agent")]
+    assert len(service.session.post_calls) == 2
+    retry_body = service.session.post_calls[1][1]["json"]
+    assert retry_body["extensions"]["persistedQuery"]["id"] == fresh_id
+    assert cache.entry.sets and cache.entry.sets[0][0] == fresh_id
+    # core's Cacher accepts seconds-until-expiration; a datetime mixes naive and aware
+    # comparisons, so the cache must use a duration.
+    expiration = cache.entry.sets[0][1]
+    assert isinstance(expiration, int) and expiration > 0
+    get_urls = [url for url, _ in service.session.calls]
+    assert get_urls == [
+        "https://netflix.test/browse",
+        "https://assets.test/web/ffe/wp/ui/akira/akiraClient.deadbeef.js",
+    ]
+
+
+def test_search_prefers_cached_persisted_query_id() -> None:
+    page = search_page(gallery_section(gallery_entity("Movie", 81607404, "Rogue Agent")))
+    service = make_search_service(FakeResponse(page), cache=FakeCache("cached-query-id"))
+
+    list(service.search())
+
+    body = service.session.post_calls[0][1]["json"]
+    assert body["extensions"]["persistedQuery"]["id"] == "cached-query-id"
+
+
+def test_search_request_body_matches_the_live_gateway_contract() -> None:
+    """The full request body Netflix accepted live 2026-11-10, normalizing the session id."""
+    page = search_page(gallery_section(gallery_entity("Movie", 81607404, "Rogue Agent")))
+    service = make_search_service(FakeResponse(page))
+
+    list(service.search())
+
+    body = service.session.post_calls[0][1]["json"]
+    session_id = body["variables"]["options"]["session"]["id"]
+    assert isinstance(session_id, str) and len(session_id) == 32
+    artwork = {
+        "artworkType": "SDP",
+        "dimension": {"width": 342, "height": 192},
+        "features": {"enableLockBadgeChecks": True, "fallbackStrategy": "STILL"},
+    }
+    video_kinds = ["MOVIE", "SHOW", "EPISODE", "SEASON", "SUPPLEMENTAL", "SPORT_EVENT"]
+    gallery_treatment = {
+        "pinotStandardBoxshot": {"base": {"canHandleEntityKinds": video_kinds}},
+        "pinotStandardCloudAppIcon": {"base": {"canHandleEntityKinds": ["GAME"]}},
+        "pinotStandardMobileAppIcon": {"base": {"canHandleEntityKinds": ["GAME"]}},
+    }
+    gallery_section_caps = {"base": {"capabilitiesByEntityTreatment": gallery_treatment, "maxTotalEntities": 300}}
+    expected = {
+        "operationName": "SearchPageQueryResults",
+        "variables": {
+            "searchTerm": "rogue",
+            "pageSize": 48,
+            "options": {
+                "pageCapabilities": {
+                    "base": {
+                        "canHandlePlayingCloudGames": False,
+                        "capabilitiesBySection": {
+                            "pinotGallery": {
+                                "base": {
+                                    "capabilitiesBySectionTreatment": {
+                                        "pinotCreatorHome": gallery_section_caps,
+                                        "pinotStandard": gallery_section_caps,
+                                    }
+                                }
+                            },
+                            "pinotList": {
+                                "base": {
+                                    "capabilitiesBySectionTreatment": {
+                                        "pinotSuggestions": {
+                                            "base": {
+                                                "capabilitiesByEntityTreatment": {
+                                                    "pinotSuggestion": {
+                                                        "base": {
+                                                            "canHandleEntityKinds": [
+                                                                "AUTOCOMPLETE",
+                                                                *video_kinds,
+                                                                "CHARACTER",
+                                                                "GENERIC_CONTAINER",
+                                                                "GENRE",
+                                                                "PERSON",
+                                                            ]
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        },
+                        "maxTotalSections": 24,
+                    },
+                    "canHandleComplexSectionId": True,
+                    "canSupportPreLaunchGames": False,
+                },
+                "session": {"id": session_id},
+            },
+            "eddEnabled": False,
+            "loceEnabled": False,
+            "includeSearchDestinationCards": False,
+            "channelsCardV2Enabled": False,
+            "endCursor": None,
+            "galleryVersion": None,
+            "selectedSuggestionId": None,
+            "carouselPageSize": 12,
+            "carouselAfterCursor": None,
+            "carouselVersion": None,
+            "fetchHighResCards": False,
+            "imageParamsForStandardBoxart": artwork,
+            "imageParamsForStandardBoxartHighRes": artwork,
+            "imageParamsForCloudGameBoxart": artwork,
+            "imageParamsForCloudGameBoxartHighRes": artwork,
+            "imageParamsForMobileGameBoxart": artwork,
+            "imageParamsForPodcastEpisodicStill": artwork,
+            "imageParamsForPodcastEpisodicStillHighRes": artwork,
+            "imageParamsForPodcastEpisodicLogo": artwork,
+            "imageParamsForRankedBoxart": artwork,
+            "imageParamsForContinueWatchingBoxart": artwork,
+            "imageParamsForContinueWatchingBoxartHighRes": artwork,
+            "imageParamsForCharacterCircle": artwork,
+            "imageParamsForChannel": artwork,
+            "imageParamsForChannelLogo": artwork,
+            "imageParamsForEntryPointBackground": artwork,
+            "imageParamsForEntryPointLogo": artwork,
+        },
+        "extensions": {"persistedQuery": {"id": "a55510de-dd9d-4698-929b-05d6579e6496", "version": 102}},
+    }
+    assert body == expected
+
+
+def test_constructor_keeps_free_text_search_query() -> None:
+    ctx = SimpleNamespace(obj=SimpleNamespace(cdm=None))
+    with patch.object(Service, "__init__", lambda self, ctx: None):
+        service = NF(ctx, "rogue one")
+    assert service.title == "rogue one"
+
+
+def test_constructor_keeps_http_prefixed_title_text() -> None:
+    ctx = SimpleNamespace(obj=SimpleNamespace(cdm=None))
+    with patch.object(Service, "__init__", lambda self, ctx: None):
+        service = NF(ctx, "HTTP: The Story of the Web")
+    assert service.title == "HTTP: The Story of the Web"
+
+
+def test_constructor_rejects_foreign_urls() -> None:
+    ctx = SimpleNamespace(obj=SimpleNamespace(cdm=None))
+    with (
+        patch.object(Service, "__init__", lambda self, ctx: None),
+        pytest.raises(ValueError, match="Netflix title ID or URL"),
+    ):
+        NF(ctx, "https://example.com/title/80057281")
+
+
+def test_get_titles_rejects_a_search_query() -> None:
+    service = make_service()
+    service.title = "rogue"
+
+    with pytest.raises(ValueError, match="search query"):
+        service.get_titles()
+
+
+def test_search_result_urls_round_trip_parse_title() -> None:
+    page = search_page(
+        gallery_section(
+            gallery_entity("Movie", 81607404, "Rogue Agent"),
+            gallery_entity("Show", 81556755, "Rogue City"),
+        )
+    )
+    service = make_search_service(FakeResponse(page))
+
+    for result in service.search():
+        assert result.url is not None
+        assert NF.parse_title(result.url) == result.id
