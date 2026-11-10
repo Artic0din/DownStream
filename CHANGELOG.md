@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Replaced the Paramount+ web-cookies service with the Android-app architecture: dynamic `at` request tokens, Android login with cached CBS_COM cookies, US/FR/INTL region configs, irdeto session-token authorisation for Widevine and PlayReady licences, and show-menu driven episode discovery. Reaches 1080p on a Widevine L3 CDM and 2160p H.265 on a PlayReady SL3000 CDM (verified against an AU account on the INTL platform), superseding the licence-policy dead end in [#45](https://github.com/Artic0din/unshackle-services/issues/45).
+- Replaced the Paramount+ web-cookies service with the Android-app architecture: dynamic `at` request tokens, Android login with cached CBS_COM cookies, US/FR/INTL region configs, irdeto session-token authorisation for Widevine and PlayReady licences, and show-menu driven episode discovery. Reaches 1080p on a Widevine L3 CDM and 2160p H.265 on a PlayReady SL3000 CDM (verified against an AU account on the INTL platform), superseding the licence-policy dead end in [#45](https://github.com/Artic0din/Molt/issues/45).
 
 ### Fixed
 
