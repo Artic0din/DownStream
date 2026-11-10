@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import uuid
+from collections.abc import Generator
 from datetime import date, datetime, timezone
 from http.cookiejar import CookieJar
 from typing import cast
@@ -18,6 +19,7 @@ from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
+from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
@@ -89,7 +91,15 @@ class HMAX(Service):
         return HMAX(ctx, title)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
-        self.content_type, self.content_id = self.parse_title(title)
+        self.title = title
+        try:
+            self.content_type, self.content_id = self.parse_title(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
+                raise
+            # Bare free text is kept for search(); get_titles fails closed on it.
+            self.content_type, self.content_id = "query", title
         self.device_id = str(uuid.uuid4())
         cdm = getattr(ctx.obj, "cdm", None)
         self.drm_system = "playready" if is_playready_cdm(cdm) else "widevine"
@@ -179,7 +189,122 @@ class HMAX(Service):
         device_id = payload.get("uuid") or payload.get("deviceId") or payload.get("id")
         return device_id if isinstance(device_id, str) and device_id else None
 
+    def search(self) -> Generator[SearchResult, None, None]:
+        # Unshacklarr's "Find it on HBO Max" button: the app's own search-results collection.
+        # The /search route's warm-start page names the results rail ("search-page-rail-results");
+        # filling it with pf[query] returns one page of 25 results — the endpoint silently
+        # ignores every page/offset parameter (verified live 2026-11-10), so a single page it is.
+        collection_id = self._search_collection_id()
+        response = self.session.get(
+            self.endpoint("search", collection_id=collection_id),
+            headers=self._api_headers,
+            params={"pf[query]": self.title},
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "search response")
+        included = self._search_included(payload)
+        data = require_object(payload.get("data"), "search collection")
+        # A no-hit query returns the collection without any relationships at all.
+        relationships = require_object(data.get("relationships") or {}, "search collection relationships")
+        items = require_object(relationships.get("items") or {}, "search collection items")
+        seen: set[str] = set()
+        for raw_ref in require_list(items.get("data", []), "search collection item refs"):
+            ref = require_object(raw_ref, "search item ref")
+            collection_item = included.get(("collectionItem", ref.get("id")))
+            if collection_item is None:
+                continue
+            result = self._search_result(collection_item, included)
+            if result is None or result.url is None or result.url in seen:
+                continue
+            seen.add(result.url)
+            yield result
+
+    def _search_collection_id(self) -> str:
+        response = self.session.get(self.endpoint("search_page"), headers=self._api_headers)
+        response.raise_for_status()
+        payload = require_object(response.json(), "search page response")
+        for raw_item in require_list(payload.get("included", []), "search page included"):
+            item = require_object(raw_item, "search page entry")
+            if item.get("type") != "collection":
+                continue
+            attributes = require_object(item.get("attributes", {}), "collection attributes")
+            if attributes.get("alias") == "search-page-rail-results":
+                return require_string(item.get("id"), "search results collection ID")
+        raise ValueError("HBO Max search page did not include a results collection")
+
+    @staticmethod
+    def _search_included(payload: JsonObject) -> dict[tuple[object, object], JsonObject]:
+        included: dict[tuple[object, object], JsonObject] = {}
+        for raw_entry in require_list(payload.get("included", []), "search included"):
+            entry = require_object(raw_entry, "search included entry")
+            included[(entry.get("type"), entry.get("id"))] = entry
+        return included
+
+    def _search_result(
+        self, collection_item: JsonObject, included: dict[tuple[object, object], JsonObject]
+    ) -> SearchResult | None:
+        relationships = require_object(collection_item.get("relationships"), "search item relationships")
+        target = None
+        for kind in ("show", "video"):
+            reference = relationships.get(kind)
+            if isinstance(reference, dict):
+                ref_data = require_object(reference, "search target").get("data")
+                if isinstance(ref_data, dict):
+                    target = included.get((ref_data.get("type"), ref_data.get("id")))
+                break
+        if target is None:
+            return None
+        attributes = require_object(target.get("attributes", {}), "search result attributes")
+        target_relationships = require_object(target.get("relationships", {}), "search result relationships")
+
+        route_url = None
+        routes = target_relationships.get("routes")
+        if isinstance(routes, dict):
+            for raw_route in require_list(routes.get("data", []), "search result routes"):
+                route = included.get(("route", require_object(raw_route, "route ref").get("id")))
+                if route is None:
+                    continue
+                candidate = require_object(route.get("attributes", {}), "route attributes").get("url")
+                if isinstance(candidate, str) and candidate:
+                    route_url = candidate
+                    break
+        if route_url is None:
+            # Episodes and other route-less items can't be listed or downloaded by this service.
+            return None
+        url = f"https://www.hbomax.com{route_url}" if route_url.startswith("/") else route_url
+        try:
+            content_type, content_id = self.parse_title(url)
+        except ValueError:
+            return None
+        if content_type not in self.CONTENT_TYPES or content_id != target.get("id"):
+            return None
+
+        name = attributes.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        description = attributes.get("longDescription") or attributes.get("description")
+        seasons = target_relationships.get("seasons")
+        season_count = len(seasons.get("data", [])) if isinstance(seasons, dict) else 0
+        label = None
+        if season_count:
+            label = f"{season_count} season" if season_count == 1 else f"{season_count} seasons"
+        else:
+            premiere = attributes.get("premiereDate")
+            if isinstance(premiere, str) and re.match(r"\d{4}-", premiere):
+                label = premiere[:4]
+        return SearchResult(
+            id_=url,
+            title=name,
+            description=description if isinstance(description, str) else None,
+            label=label,
+            url=url,
+        )
+
     def get_titles(self) -> Titles_T:
+        if self.content_type == "query":
+            raise ValueError(
+                f"HBO Max titles must be a show or movie URL or type/ID, not a search query: {self.content_id!r}"
+            )
         response = self.session.get(
             self.endpoint("content", content_type=self.content_type, content_id=self.content_id),
             headers=self._api_headers,

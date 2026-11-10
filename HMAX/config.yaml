@@ -3,6 +3,8 @@ endpoints:
   collection: https://default.prd.api.hbomax.com/cms/collections/{collection_id}?include=default&pf[show.id]={content_id}&{parameter}
   content: https://default.prd.api.hbomax.com/cms/routes/{content_type}/{content_id}?include=default
   playback: https://default.prd.api.hbomax.com/any/playback/v1/playbackInfo
+  search_page: https://default.prd.api.hbomax.com/cms/routes/search?include=default
+  search: https://default.prd.api.hbomax.com/cms/collections/{collection_id}?include=default
 
 headers:
   Accept: "application/json, text/plain, */*"

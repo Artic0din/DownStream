@@ -22,6 +22,8 @@ CONFIG = {
         "content": "https://api.example.test/cms/routes/{content_type}/{content_id}?include=default",
         "collection": "https://api.example.test/cms/collections/{collection_id}?include=default&pf[show.id]={content_id}&{parameter}",
         "playback": "https://api.example.test/playback",
+        "search_page": "https://api.example.test/cms/routes/search?include=default",
+        "search": "https://api.example.test/cms/collections/{collection_id}?include=default",
     },
     "headers": {"Accept": "application/json"},
     "device": {
@@ -533,3 +535,286 @@ def test_get_chapters_maps_intro_and_credits_ranges() -> None:
         ("00:00:50.000", "Credits"),
         ("00:01:00.000", None),
     ]
+
+
+TLOU_ID = "93ba22b1-833e-47ba-ae94-8ee7b9eefa9a"
+PM_ID = "0e03cb4b-546b-4c49-a46a-25458223c859"
+
+
+def search_page_payload(collection_id: str = "results-collection") -> dict[str, Any]:
+    return {
+        "data": {"id": "route-id", "type": "route", "attributes": {"url": "/search"}},
+        "included": [
+            {
+                "id": collection_id,
+                "type": "collection",
+                "attributes": {"alias": "search-page-rail-results", "name": "search-page-rail-results"},
+            },
+            {
+                "id": "warm-start-rail",
+                "type": "collection",
+                "attributes": {"alias": "home-page-rail-comedy-oceania-apac"},
+            },
+        ],
+    }
+
+
+def search_show_entries(
+    ci: str,
+    show_id: str,
+    name: str,
+    route_url: str | None,
+    *,
+    show_type: str = "SERIES",
+    seasons: int = 0,
+    premiere: str | None = None,
+    description: str | None = None,
+    long_description: str | None = None,
+) -> list[dict[str, Any]]:
+    attributes: dict[str, Any] = {"name": name, "showType": show_type}
+    if premiere is not None:
+        attributes["premiereDate"] = premiere
+    if description is not None:
+        attributes["description"] = description
+    if long_description is not None:
+        attributes["longDescription"] = long_description
+    routes = [{"id": f"{ci}-route", "type": "route"}] if route_url is not None else []
+    entries: list[dict[str, Any]] = [
+        {"id": ci, "type": "collectionItem", "relationships": {"show": {"data": {"id": show_id, "type": "show"}}}},
+        {
+            "id": show_id,
+            "type": "show",
+            "attributes": attributes,
+            "relationships": {
+                "routes": {"data": routes},
+                "seasons": {"data": [{"id": f"{ci}-season-{n}", "type": "season"} for n in range(seasons)]},
+            },
+        },
+    ]
+    if route_url is not None:
+        entries.append({"id": f"{ci}-route", "type": "route", "attributes": {"url": route_url}})
+    return entries
+
+
+def search_video_entries(ci: str, video_id: str, name: str) -> list[dict[str, Any]]:
+    return [
+        {"id": ci, "type": "collectionItem", "relationships": {"video": {"data": {"id": video_id, "type": "video"}}}},
+        {"id": video_id, "type": "video", "attributes": {"name": name, "videoType": "EPISODE"}},
+    ]
+
+
+def search_results_payload(*entry_groups: list[dict[str, Any]]) -> dict[str, Any]:
+    refs = []
+    included = []
+    for entries in entry_groups:
+        refs.append({"id": entries[0]["id"], "type": "collectionItem"})
+        included.extend(entries)
+    return {
+        "data": {
+            "id": "results-collection",
+            "type": "collection",
+            "relationships": {"items": {"data": refs}},
+            "meta": {"itemsCurrentPage": 1, "itemsPageSize": 25, "itemsTotalPages": 1, "itemsTotalResults": len(refs)},
+        },
+        "included": included,
+    }
+
+
+def search_service(session: FakeSession, title: str = "the last of us") -> HMAX:
+    service = object.__new__(HMAX)
+    service.content_type, service.content_id = "query", title
+    service.title = title
+    service.config = CONFIG
+    service.session = session
+    service.device_id = "device-id"
+    service.drm_system = "widevine"
+    service.playready_security_level = "sl2000"
+    service._api_headers = {"Authorization": "Bearer session-token", "x-wbd-session-state": "state"}
+    return service
+
+
+def test_search_yields_constructor_compatible_results() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload()
+            ),
+            ("GET", "https://api.example.test/cms/collections/results-collection?include=default"): FakeResponse(
+                payload=search_results_payload(
+                    search_show_entries(
+                        "c:0",
+                        TLOU_ID,
+                        "The Last of Us",
+                        f"/show/{TLOU_ID}",
+                        seasons=2,
+                        premiere="2023-01-15T00:01:00Z",
+                        description="Short blurb.",
+                        long_description="Twenty years after a fungal outbreak.",
+                    ),
+                    search_show_entries(
+                        "c:1",
+                        PM_ID,
+                        "Practical Magic",
+                        f"/movie/{PM_ID}",
+                        show_type="MOVIE",
+                        premiere="1998-10-16T00:01:00Z",
+                        description="Two sisters stir up trouble.",
+                    ),
+                    search_video_entries("c:2", "episode-id", "Pilot"),
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    results = list(service.search())
+
+    assert [result.title for result in results] == ["The Last of Us", "Practical Magic"]
+    series, movie = results
+    assert series.id == f"https://www.hbomax.com/show/{TLOU_ID}"
+    assert series.url == f"https://www.hbomax.com/show/{TLOU_ID}"
+    assert series.description == "Twenty years after a fungal outbreak."
+    assert series.label == "2 seasons"
+    assert movie.id == f"https://www.hbomax.com/movie/{PM_ID}"
+    assert movie.description == "Two sisters stir up trouble."
+    assert movie.label == "1998"
+
+    page_call = session.calls[0]
+    assert page_call[1] == "https://api.example.test/cms/routes/search?include=default"
+    assert page_call[2]["headers"] == {"Authorization": "Bearer session-token", "x-wbd-session-state": "state"}
+    search_call = session.calls[1]
+    assert search_call[1] == "https://api.example.test/cms/collections/results-collection?include=default"
+    assert search_call[2]["params"] == {"pf[query]": "the last of us"}
+    assert search_call[2]["headers"]["Authorization"] == "Bearer session-token"
+
+
+def test_search_resolves_the_results_collection_from_the_page() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload(collection_id="resolved-collection-123")
+            ),
+            ("GET", "https://api.example.test/cms/collections/resolved-collection-123?include=default"): FakeResponse(
+                payload=search_results_payload(
+                    search_show_entries("c:0", TLOU_ID, "The Last of Us", f"/show/{TLOU_ID}", seasons=2)
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert [result.title for result in service.search()] == ["The Last of Us"]
+    assert session.calls[1][1] == "https://api.example.test/cms/collections/resolved-collection-123?include=default"
+
+
+def test_search_raises_when_the_page_has_no_results_collection() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload={"data": {"id": "route-id", "type": "route"}, "included": []}
+            ),
+        }
+    )
+    service = search_service(session)
+
+    with pytest.raises(ValueError, match="results collection"):
+        list(service.search())
+
+
+def test_search_without_items_yields_nothing() -> None:
+    # A no-hit query returns the collection with no relationships key at all (live shape).
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload()
+            ),
+            ("GET", "https://api.example.test/cms/collections/results-collection?include=default"): FakeResponse(
+                payload={
+                    "data": {
+                        "id": "results-collection",
+                        "type": "collection",
+                        "meta": {"itemsCurrentPage": 1, "itemsPageSize": 25, "itemsTotalPages": 0, "itemsTotalResults": 0},
+                    },
+                    "included": [],
+                }
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert list(service.search()) == []
+
+
+def test_search_skips_items_without_a_constructor_compatible_route() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload()
+            ),
+            ("GET", "https://api.example.test/cms/collections/results-collection?include=default"): FakeResponse(
+                payload=search_results_payload(
+                    search_show_entries("c:0", TLOU_ID, "No Route Show", None),
+                    search_show_entries("c:1", PM_ID, "Unsupported Path", f"/watch/{PM_ID}"),
+                    search_show_entries("c:2", PM_ID, "Mismatched ID", f"/movie/{TLOU_ID}"),
+                    search_show_entries("c:3", PM_ID, "Not HTTPS", f"http://www.hbomax.com/movie/{PM_ID}"),
+                    search_show_entries("c:4", TLOU_ID, "The Last of Us", f"/show/{TLOU_ID}", seasons=2),
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert [result.title for result in service.search()] == ["The Last of Us"]
+
+
+def test_search_deduplicates_by_url() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload()
+            ),
+            ("GET", "https://api.example.test/cms/collections/results-collection?include=default"): FakeResponse(
+                payload=search_results_payload(
+                    search_show_entries("c:0", TLOU_ID, "The Last of Us", f"/show/{TLOU_ID}", seasons=2),
+                    search_show_entries("c:1", TLOU_ID, "The Last of Us", f"/show/{TLOU_ID}", seasons=2),
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert [result.title for result in service.search()] == ["The Last of Us"]
+
+
+def test_constructor_keeps_a_free_text_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = HMAX(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "the last of us")
+
+    assert (service.content_type, service.content_id, service.title) == ("query", "the last of us", "the last of us")
+
+
+def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = HMAX(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "Making of: The Last of Us")
+
+    assert (service.content_type, service.content_id) == ("query", "Making of: The Last of Us")
+
+
+def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = HMAX(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "HTTP: The Story of the Web")
+
+    assert (service.content_type, service.content_id) == ("query", "HTTP: The Story of the Web")
+
+
+def test_constructor_still_rejects_non_hbo_max_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    with pytest.raises(ValueError, match="Expected an HBO Max"):
+        HMAX(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "https://www.example.com/show/some-id")
+
+
+def test_get_titles_fails_closed_on_a_query() -> None:
+    service = search_service(FakeSession({}))
+
+    with pytest.raises(ValueError, match="search query"):
+        service.get_titles()
