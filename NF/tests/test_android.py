@@ -429,6 +429,30 @@ def test_hd_tracks_challenge_with_the_sd_pssh_when_pssh_values_differ() -> None:
     assert merged["links"] == {"license": {"href": "https://netflix.test/license/sd"}}
 
 
+def msl_client_for(session: object) -> MslClient:
+    client = object.__new__(MslClient)
+    client.session = session
+    client._create_message = lambda application_data, user_auth: "message"
+    return client
+
+
+def verify_login_request(client: MslClient) -> None:
+    client.request_with_header(
+        "https://android.test/verify",
+        params={"userLoginId": "user@example.com", "password": "hunter2"},
+        application_data={},
+        user_auth=None,
+    )
+
+
+def assert_no_credentials_leaked(error: requests.RequestException) -> None:
+    assert "hunter2" not in str(error)
+    assert "user%40example.com" not in str(error)
+    assert "user@example.com" not in str(error)
+    assert error.response is None
+    assert error.request is None
+
+
 def test_msl_http_error_redacts_credentials_from_the_request_query() -> None:
     class FailSession:
         def post(self, endpoint: str, data=None, params=None, headers=None) -> requests.Response:
@@ -440,21 +464,73 @@ def test_msl_http_error_redacts_credentials_from_the_request_query() -> None:
             response.request = prepared
             return response
 
-    client = object.__new__(MslClient)
-    client.session = FailSession()
-    client._create_message = lambda application_data, user_auth: "message"
+    with pytest.raises(requests.HTTPError) as excinfo:
+        verify_login_request(msl_client_for(FailSession()))
+
+    assert_no_credentials_leaked(excinfo.value)
+    # The replacement error must not attach the response: response.url and
+    # response.request.url both still carry the credential query.
+    assert "https://android.test/verify" in str(excinfo.value)
+
+
+def test_msl_http_error_tolerates_a_response_without_url_or_status_code() -> None:
+    class BareResponse:
+        text = ""
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("500 Server Error")
+
+    class BareSession:
+        def post(self, endpoint: str, data=None, params=None, headers=None) -> BareResponse:
+            return BareResponse()
 
     with pytest.raises(requests.HTTPError) as excinfo:
-        client.request_with_header(
-            "https://android.test/verify",
-            params={"userLoginId": "user@example.com", "password": "hunter2"},
-            application_data={},
-            user_auth=None,
-        )
+        verify_login_request(msl_client_for(BareSession()))
 
-    assert "hunter2" not in str(excinfo.value)
-    assert "user%40example.com" not in str(excinfo.value)
-    assert "user@example.com" not in str(excinfo.value)
+    assert_no_credentials_leaked(excinfo.value)
+    # Without a response URL the query-less endpoint is the fallback.
+    assert "https://android.test/verify" in str(excinfo.value)
+
+
+def test_msl_transport_error_redacts_credentials_and_drops_metadata() -> None:
+    class DownSession:
+        def post(self, endpoint: str, data=None, params=None, headers=None) -> object:
+            prepared = requests.Request("POST", endpoint, params=params).prepare()
+            raise requests.ConnectionError(
+                f"HTTPSConnectionPool: Max retries exceeded with url: {prepared.url} "
+                "(Caused by NewConnectionError('connection refused'))",
+                request=prepared,
+            )
+
+    with pytest.raises(requests.ConnectionError) as excinfo:
+        verify_login_request(msl_client_for(DownSession()))
+
+    assert_no_credentials_leaked(excinfo.value)
+    # The cause detail survives; only the query string is stripped.
+    assert "Max retries exceeded with url: https://android.test/verify" in str(excinfo.value)
+    assert "connection refused" in str(excinfo.value)
+
+
+def test_hd_license_challenge_pairs_the_sd_pssh_with_every_stream_kid() -> None:
+    # The licence server only answers the SD response's PSSH + license URL pairing
+    # (playapi-1049 otherwise), so HD groups carry the SD DRM header with their own
+    # per-stream drmHeaderId. Unshackle's Widevine constructor folds any stream KID
+    # missing from the PSSH into the challenge, so the HD KID is challenged too.
+    sd_kid = UUID("11111111-1111-1111-1111-111111111111")
+    hd_kid = UUID("22222222-2222-2222-2222-222222222222")
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd", key_id=sd_kid)
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd", key_id=hd_kid)
+    service = make_android_service(sd, hd)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    challenges = {video.height: video.drm[0].pssh for video in tracks.videos}
+    assert challenges[720].key_ids == [sd_kid]
+    # The actual challenge, not just the merged manifest: the HD track challenges
+    # with the SD PSSH plus its own KID, so the licence can return both keys.
+    assert set(challenges[1080].key_ids) == {sd_kid, hd_kid}
+    assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
 
 
 def test_android_license_request_uses_manifest_endpoint_and_drmsession_echo() -> None:

@@ -86,6 +86,11 @@ def decode_urlsafe(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
+def redact_url_queries(message: str) -> str:
+    """Strip the query string from every URL embedded in an error message."""
+    return re.sub(r"([^\s()'\"]+)\?[^\s()'\"]*", r"\1", message)
+
+
 @dataclass(frozen=True)
 class MslKeys:
     encryption: bytes
@@ -257,16 +262,28 @@ class MslClient:
         headers: dict[str, str] | None = None,
     ) -> tuple[JsonObject, object]:
         message = self._create_message(application_data, user_auth)
-        response = self.session.post(endpoint, data=message, params=params, headers=headers)
+        # VerifyLogin puts account credentials in the query string. Nothing that
+        # leaves this method — transport errors, HTTP errors, or their attached
+        # request/response metadata — may carry that query.
+        try:
+            response = self.session.post(endpoint, data=message, params=params, headers=headers)
+        except requests.RequestException as error:
+            # Connection/timeout errors embed the failing URL ("Max retries
+            # exceeded with url: ...") and carry request/response metadata.
+            # Re-raise the same type with the queries stripped and no metadata.
+            raise type(error)(redact_url_queries(str(error))) from None
         try:
             response.raise_for_status()
         except requests.HTTPError:
-            # VerifyLogin puts account credentials in the query string, and the stock
-            # HTTPError message includes the full URL. Re-raise without the query.
-            redacted = response.url.split("?")[0]
-            raise requests.HTTPError(
-                f"{response.status_code} Error for url: {redacted}", response=response
-            ) from None
+            # The stock HTTPError message includes the full URL, and attaching the
+            # response would expose it again through response.url/request.url.
+            # Custom sessions need not provide url/status_code, so read both
+            # defensively and fall back to the (query-less) endpoint.
+            status = getattr(response, "status_code", None)
+            url = getattr(response, "url", None)
+            redacted = redact_url_queries(url) if isinstance(url, str) and url else endpoint
+            label = f"{status} Error" if status is not None else "HTTP error"
+            raise requests.HTTPError(f"{label} for url: {redacted}") from None
         return self.parse_response_with_header(response.text)
 
     def _create_message(self, application_data: JsonObject, user_auth: JsonObject) -> str:
