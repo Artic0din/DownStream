@@ -110,6 +110,7 @@ class SBS(Service):
         search_url = require_string(endpoints.get("search"), "search endpoint")
         api_key = require_string(self.config.get("search_api_key"), "search API key")
         seen: set[str] = set()
+        seen_cursors: set[str] = set()
         cursor: str | None = None
         while True:
             params = {"q": self.title_id}
@@ -130,8 +131,11 @@ class SBS(Service):
                 yield result
             meta = require_object(payload.get("meta", {}), "search metadata")
             next_cursor = meta.get("nextCursor")
-            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            # Any repeated cursor ends pagination, not just a consecutive repeat:
+            # an upstream cycle (A → B → A) would otherwise page forever.
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
                 break
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
 
     def _search_result(self, item: JsonObject) -> SearchResult | None:

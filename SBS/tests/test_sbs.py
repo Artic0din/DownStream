@@ -272,6 +272,27 @@ def test_search_stops_when_the_cursor_repeats() -> None:
     assert len(service.session.calls) == 2
 
 
+def test_search_stops_when_cursors_cycle() -> None:
+    # A cycle (A → B → A) never repeats consecutively, so only tracking every seen cursor
+    # terminates it; the fake session would raise once its responses run out otherwise.
+    page_a = {
+        "meta": {"count": 1, "total": 9, "nextCursor": "cursor-b"},
+        "items": [search_series_item("Rogue Heroes", "rogue-heroes", 2)],
+    }
+    page_b = {
+        "meta": {"count": 1, "total": 9, "nextCursor": "cursor-a"},
+        "items": [search_series_item("Love on the Spectrum", "love-on-the-spectrum", 2)],
+    }
+    page_a_again = {
+        "meta": {"count": 1, "total": 9, "nextCursor": "cursor-b"},
+        "items": [],
+    }
+    service = make_service(page_a, page_b, page_a_again, title_kind="query", title_id="love")
+
+    assert [result.title for result in service.search()] == ["Rogue Heroes", "Love on the Spectrum"]
+    assert len(service.session.calls) == 3
+
+
 def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
     # urlsplit reads the "HTTP:" prefix as a scheme; only a real http(s):// URL should reject.
     monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
