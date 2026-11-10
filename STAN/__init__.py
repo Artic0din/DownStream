@@ -6,10 +6,11 @@ import base64
 import binascii
 import json
 import re
+import threading
 import time
 import uuid
 import weakref
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from http.cookiejar import CookieJar
 from typing import cast
 from urllib.parse import urlsplit
@@ -34,6 +35,23 @@ from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
 JsonObject = dict[str, object]
 
 
+def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
+    """Return a token provider that reaches its owner through a weak reference.
+
+    A stream lease outlives normal attribute ownership (its heartbeat thread
+    and atexit hook retain the lease), so a strong reference back to the
+    service would prevent the service's finalizers from ever running. The
+    provider returns None once the owner is gone.
+    """
+    weak_method = weakref.WeakMethod(method)
+
+    def provider() -> str | None:
+        resolved = weak_method()
+        return resolved() if resolved is not None else None
+
+    return provider
+
+
 def _jwt_expiry(token: str) -> float | None:
     """Return the JWT exp claim as a POSIX timestamp, or None when unreadable."""
     try:
@@ -46,7 +64,7 @@ def _jwt_expiry(token: str) -> float | None:
         if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
             return None
         return float(expiry)
-    except (IndexError, TypeError, binascii.Error, json.JSONDecodeError):
+    except (IndexError, TypeError, UnicodeDecodeError, OverflowError, binascii.Error, json.JSONDecodeError):
         return None
 
 
@@ -98,6 +116,7 @@ class STAN(Service):
         self._cookie_token = ""
         self._playback_token = ""
         self._playback_token_expiry = 0.0
+        self._token_lock = threading.Lock()
         self._endpoints: JsonObject = {}
         self._stream_leases: list[StreamLease] = []
         self._stream_cleanups: list[weakref.finalize] = []
@@ -118,8 +137,19 @@ class STAN(Service):
         if expiry <= time.time():
             raise ValueError("Stan session expired; sign in and export STAN.txt again")
 
-        self._cookie_token = session_value
-        self._session_value = session_value
+        # A re-authentication with a different cookie switches sessions:
+        # existing stream locks belong to the previous one and cannot be
+        # maintained with the new session's playback tokens, so release them
+        # before swapping credentials. An unchanged cookie keeps its streams.
+        if session_value != self._cookie_token:
+            self.close()
+        with self._token_lock:
+            self._cookie_token = session_value
+            self._session_value = session_value
+            # A new cookie belongs to a new session: never serve the previous
+            # account's cached playback token for it.
+            self._playback_token = ""
+            self._playback_token_expiry = 0.0
         self.session.headers.update(
             {
                 "Content-Type": "application/json",
@@ -130,6 +160,14 @@ class STAN(Service):
         config = require_object(self.config, "service configuration")
         endpoints = require_object(config.get("endpoints"), "endpoint configuration")
         self._endpoints = self._request_json("GET", require_string(endpoints.get("config"), "configuration URL"))
+
+        # Exchange while the cookie is fresh so a cookie that expires during
+        # browsing cannot strand playback; if the login service is down the
+        # exchange stays deferred to the first stream as before.
+        try:
+            self._playback_session()
+        except ValueError:
+            pass
 
     def _playback_session(self) -> str:
         """Return a freshly minted app-session token for playback.
@@ -143,11 +181,12 @@ class STAN(Service):
         """
         if self._playback_token and self._playback_token_expiry > time.time() + 60:
             return self._playback_token
+        cookie = self._cookie_token
         exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
         try:
             exchange_response = self.session.post(
                 exchange_url,
-                data={"jwToken": self._cookie_token},
+                data={"jwToken": cookie},
                 headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
@@ -160,9 +199,19 @@ class STAN(Service):
             raise ValueError("Stan session exchange failed; check account access")
         exchanged = require_object(exchange_payload, "session exchange")
         token = require_string(exchanged.get("jwToken"), "exchanged session token")
-        self._playback_token = token
-        self._session_value = token
-        self._playback_token_expiry = _jwt_expiry(token) or (time.time() + 30 * 60)
+        expiry = _jwt_expiry(token)
+        if expiry is not None and expiry <= time.time() + 60:
+            # An exp of zero lands here too: it is an expired token, not a
+            # missing claim, so the fallback TTL must not rescue it.
+            raise ValueError("Stan session exchange returned an already expired token")
+        with self._token_lock:
+            if cookie != self._cookie_token:
+                # Re-authentication switched sessions mid-exchange; a stale
+                # result must not overwrite the new session's cached token.
+                raise ValueError("Stan session changed during token exchange")
+            self._playback_token = token
+            self._session_value = token
+            self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
         return token
 
     def search(self) -> Generator[SearchResult, None, None]:
@@ -263,12 +312,18 @@ class STAN(Service):
                 "manifestproxy.type": "chrome",
             },
         )
+        # The provider reaches the service through a weak reference so the
+        # lease cannot keep a discarded service alive (which would defeat the
+        # finalizer that stops heartbeats). The lease seeds with the token
+        # that allocated the stream: refreshing again at construction could
+        # fail and strand the provider's brand-new lock.
         lease = StreamLease(
             concurrency_url,
-            playback_token,
+            _weak_token_provider(self._playback_session),
             client_id,
             require_object(payload.get("concurrency"), "stream session"),
             self.session,
+            initial_token=playback_token,
         )
         cleanup = weakref.finalize(self, lease.request_close)
         self._stream_leases.append(lease)

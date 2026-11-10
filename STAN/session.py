@@ -6,12 +6,15 @@ import atexit
 import logging
 import re
 import threading
+from collections.abc import Callable
 
 import requests
 
 
 REQUEST_TIMEOUT_SECONDS = 10
-CLEANUP_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS * 2 + 5
+# A heartbeat during close() can run an exchange, an update, and the unlock
+# sequentially, so the cleanup budget must cover three request timeouts.
+CLEANUP_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS * 3 + 5
 
 
 class QueryTokenFilter(logging.Filter):
@@ -36,10 +39,12 @@ class StreamLease:
     def __init__(
         self,
         base_url: str,
-        session_value: str,
+        token_provider: Callable[[], str | None],
         client_id: str,
         metadata: dict[str, object],
         source: requests.Session,
+        *,
+        initial_token: str,
     ) -> None:
         lock_id = metadata.get("lockID")
         sequence = metadata.get("lockSequenceToken")
@@ -52,6 +57,11 @@ class StreamLease:
             raise ValueError("Stan returned invalid stream update interval")
 
         self._base_url = base_url.rstrip("/")
+        # Heartbeats outlive the token minted at /streams time, so the lease
+        # asks the provider for the current playback token on every beat. The
+        # provider may be a weak reference (returning None once its owner is
+        # gone); the lease must not keep the service alive by itself.
+        self._token_provider = token_provider
         self._params = {
             "form": "json",
             "schema": "1.0",
@@ -59,7 +69,9 @@ class StreamLease:
             "_id": str(lock_id),
             "_sequenceToken": str(sequence),
             "_encryptedLock": "STAN",
-            "jwToken": session_value,
+            # Seed with the token that allocated the stream: a fresh exchange
+            # here could fail and strand the provider's brand-new lock.
+            "jwToken": initial_token,
         }
         self._interval = max(1.0, float(interval))
         self._stopped = threading.Event()
@@ -87,6 +99,15 @@ class StreamLease:
             self._release()
 
     def _heartbeat_once(self) -> int:
+        try:
+            token = self._token_provider()
+        except (requests.RequestException, ValueError):
+            token = None
+        # A failed refresh (or a provider whose owner is gone) must not stop
+        # the beat: the last token can remain valid for up to the refresh
+        # margin, so keep using it and retry the refresh on the next beat.
+        if token:
+            self._params["jwToken"] = token
         response = self._transport.put(
             f"{self._base_url}/update",
             params=self._params,

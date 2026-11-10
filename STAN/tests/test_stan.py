@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import threading
 import time
+import weakref
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
@@ -19,8 +21,8 @@ from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.tracks import Tracks, Video
 
 import STAN as stan_module
-from STAN import STAN
-from STAN.session import REQUEST_TIMEOUT_SECONDS, QueryTokenFilter, StreamLease
+from STAN import STAN, _jwt_expiry, _weak_token_provider
+from STAN.session import CLEANUP_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS, QueryTokenFilter, StreamLease
 
 
 class StubResponse:
@@ -99,15 +101,16 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance.config = {"endpoints": {"config": "https://api.stan.com.au/config/web/app.json"}}
     instance.session = StubSession(responses)
     instance.track_request = TrackRequest()
-    instance._session_value = "synthetic-session"
-    instance._cookie_token = "synthetic-cookie"
-    instance._playback_token = "synthetic-session"
+    instance._session_value = "synthetic-cookie-token"
+    instance._cookie_token = "synthetic-cookie-token"
+    instance._playback_token = "synthetic-playback-token"
     instance._playback_token_expiry = time.time() + 3600
     instance._endpoints = {
         "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
         "search": {"v12": "https://api.stan.com.au/search/v12"},
         "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"},
     }
+    instance._token_lock = threading.Lock()
     instance._stream_leases = []
     instance._stream_cleanups = []
     return instance
@@ -130,22 +133,54 @@ def login_endpoints() -> dict[str, object]:
 
 
 def test_authentication_accepts_current_cookie_and_loads_live_endpoints() -> None:
+    cookie_value = encoded_session(int(time.time()) + 3600)
+    playback_value = encoded_session(int(time.time()) + 3600)
     instance = service(
         "51543",
         [
             StubResponse(login_endpoints()),
+            StubResponse({"jwToken": playback_value}),
         ],
     )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
 
-    cookie_value = encoded_session(int(time.time()) + 60)
     instance.authenticate(cookie_jar(cookie_value), None)
 
-    # The exchange is deferred until playback: catalogue operations only need
-    # the cookie token, and a login-service outage must not block them.
-    assert instance._session_value == cookie_value
-    assert len(instance.session.calls) == 1  # config fetch only, no exchange
+    # The cookie is exchanged while fresh, so a cookie expiring during browsing
+    # cannot strand playback later.
+    assert instance._playback_token == playback_value
+    assert instance._session_value == playback_value
+    assert len(instance.session.calls) == 2  # config fetch + eager exchange
+    method, url, kwargs = instance.session.calls[1]
+    assert method == "POST"
+    assert url == "https://api.stan.com.au/login/v1/sessions/web/app"
+    assert kwargs["data"] == {"jwToken": cookie_value}
     assert instance._endpoints["cat"]["v12"].endswith("/programs/v1/legacy")
     assert instance.session.headers["Origin"] == "https://app.stan.com.au"
+
+
+def test_authentication_defers_the_exchange_when_the_login_service_is_down() -> None:
+    cookie_value = encoded_session(int(time.time()) + 3600)
+    program = {"id": "51543", "title": "Yellowstone", "programType": "movie", "audioTracks": []}
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAVAILABLE"}]}, status_code=500),
+            StubResponse(program),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+
+    # A login-service outage must not block catalogue operations.
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._playback_token == ""
+    titles = instance.get_titles()
+    assert isinstance(titles, Movies)
+    assert instance.session.calls[-1][1].endswith("/programs/51543.json")
 
 
 def test_authentication_rejects_expired_cookie() -> None:
@@ -155,7 +190,7 @@ def test_authentication_rejects_expired_cookie() -> None:
         instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
 
 
-def test_playback_session_is_exchanged_lazily_and_cached_until_expiry() -> None:
+def test_playback_session_is_cached_until_expiry() -> None:
     cookie_value = encoded_session(int(time.time()) + 3600)
     playback_value = encoded_session(int(time.time()) + 3600)
     instance = service(
@@ -171,19 +206,15 @@ def test_playback_session_is_exchanged_lazily_and_cached_until_expiry() -> None:
 
     token = instance._playback_session()
 
-    method, url, kwargs = instance.session.calls[1]
-    assert method == "POST"
-    assert url == "https://api.stan.com.au/login/v1/sessions/web/app"
-    assert kwargs["data"] == {"jwToken": cookie_value}
     assert token == playback_value
-    # Cached while valid: a second request performs no further exchange.
+    # Cached while valid: further requests perform no further exchange.
     assert instance._playback_session() == playback_value
     assert len(instance.session.calls) == 2
 
 
 def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> None:
     cookie_value = encoded_session(int(time.time()) + 3600)
-    first_value = encoded_session(int(time.time()) + 10)
+    first_value = encoded_session(int(time.time()) + 3600)
     second_value = encoded_session(int(time.time()) + 3600)
     instance = service(
         "51543",
@@ -206,17 +237,19 @@ def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> Non
 
 
 def test_playback_session_denial_surfaces_at_playback_not_at_login() -> None:
+    denied = StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403)
     instance = service(
         "51543",
         [
             StubResponse(login_endpoints()),
+            denied,
             StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
         ],
     )
 
     instance._playback_token = ""
     instance._playback_token_expiry = 0.0
-    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
     with pytest.raises(ValueError, match="cookies"):
         instance._playback_session()
 
@@ -227,14 +260,197 @@ def test_playback_session_requires_the_exchanged_token_field() -> None:
         [
             StubResponse(login_endpoints()),
             StubResponse({"userId": "user-id"}),
+            StubResponse({"userId": "user-id"}),
         ],
     )
 
     instance._playback_token = ""
     instance._playback_token_expiry = 0.0
-    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 60)), None)
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
     with pytest.raises(ValueError, match="session"):
         instance._playback_session()
+
+
+def test_authentication_discards_the_previous_accounts_playback_token() -> None:
+    first_cookie = encoded_session(int(time.time()) + 3600)
+    second_cookie = encoded_session(int(time.time()) + 3600)
+    first_value = encoded_session(int(time.time()) + 3600)
+    second_value = encoded_session(int(time.time()) + 3600)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": first_value}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_value}),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+
+    instance.authenticate(cookie_jar(first_cookie), None)
+    assert instance._playback_token == first_value
+
+    instance.authenticate(cookie_jar(second_cookie), None)
+
+    # The new cookie must be exchanged for its own playback token; the previous
+    # account's cached token (still valid) must not be served for it.
+    assert instance._playback_token == second_value
+    exchanges = [call for call in instance.session.calls if call[1].endswith("/sessions/web/app")]
+    assert [call[2]["data"] for call in exchanges] == [{"jwToken": first_cookie}, {"jwToken": second_cookie}]
+
+
+def test_authentication_closes_stream_leases_from_the_previous_session() -> None:
+    future = int(time.time()) + 3600
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": encoded_session(future)}),
+        ],
+    )
+    closed: list[str] = []
+
+    class FakeLease:
+        def close(self) -> None:
+            closed.append("closed")
+
+    instance._stream_leases.append(FakeLease())
+    instance._stream_cleanups.append(weakref.finalize(instance, lambda: None))
+
+    instance.authenticate(cookie_jar(encoded_session(future)), None)
+
+    # Locks allocated under the old session cannot be maintained with the new
+    # session's playback tokens, so re-authentication releases them first.
+    assert closed == ["closed"]
+    assert instance._stream_leases == []
+
+
+def test_authentication_with_the_same_cookie_keeps_stream_leases() -> None:
+    future = int(time.time()) + 3600
+    same_cookie = encoded_session(future)
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": encoded_session(future)}),
+        ],
+    )
+    instance._cookie_token = same_cookie
+    closed: list[str] = []
+
+    class FakeLease:
+        def close(self) -> None:
+            closed.append("closed")
+
+    instance._stream_leases.append(FakeLease())
+    instance._stream_cleanups.append(weakref.finalize(instance, lambda: None))
+
+    instance.authenticate(cookie_jar(same_cookie), None)
+
+    # Re-authenticating the current session must not interrupt its streams.
+    assert closed == []
+    assert len(instance._stream_leases) == 1
+
+
+def test_playback_session_discards_an_exchange_that_crosses_reauthentication() -> None:
+    instance = service(
+        "51543",
+        [StubResponse({"jwToken": encoded_session(int(time.time()) + 3600)})],
+    )
+    instance._endpoints["login"] = {"v1": "https://api.stan.com.au/login/v1"}
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+    original_post = instance.session.post
+
+    def post_then_reauthenticate(url: str, **kwargs: Any) -> StubResponse:
+        response = original_post(url, **kwargs)
+        # The account changes while the exchange is in flight.
+        with instance._token_lock:
+            instance._cookie_token = "different-cookie-token"
+            instance._playback_token = "fresh-account-token"
+            instance._playback_token_expiry = time.time() + 3600
+        return response
+
+    instance.session.post = post_then_reauthenticate
+
+    with pytest.raises(ValueError, match="session changed"):
+        instance._playback_session()
+
+    # The stale exchange result must not overwrite the new session's token.
+    assert instance._playback_token == "fresh-account-token"
+
+
+def test_playback_session_applies_the_fallback_ttl_only_when_exp_is_missing() -> None:
+    no_exp = f"{base64.urlsafe_b64encode(json.dumps({'alg': 'none'}).encode()).decode().rstrip('=')}"
+    no_exp = f"{no_exp}.{base64.urlsafe_b64encode(json.dumps({'sub': '1'}).encode()).decode().rstrip('=')}.sig"
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": no_exp}),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+
+    # No exp claim: the conservative 30-minute fallback applies.
+    assert instance._playback_token == no_exp
+    assert 0 < instance._playback_token_expiry - time.time() <= 30 * 60
+
+
+def test_playback_session_treats_a_zero_expiry_as_expired() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": encoded_session(0)}),
+            StubResponse({"jwToken": encoded_session(0)}),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+
+    # The dead token is not cached: playback cannot reuse it for 30 minutes.
+    assert instance._playback_token == ""
+    # ...and the rejection surfaces when playback retries the exchange.
+    with pytest.raises(ValueError, match="expired"):
+        instance._playback_session()
+
+
+def test_playback_session_rejects_a_near_expiry_exchanged_token() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": encoded_session(int(time.time()) + 10)}),
+            StubResponse({"jwToken": encoded_session(int(time.time()) + 10)}),
+        ],
+    )
+    instance._playback_token = ""
+    instance._playback_token_expiry = 0.0
+
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+
+    assert instance._playback_token == ""
+    with pytest.raises(ValueError, match="expired"):
+        instance._playback_session()
+
+
+def test_jwt_expiry_tolerates_malformed_payloads() -> None:
+    def token_with(payload: bytes) -> str:
+        segment = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+        return f"header.{segment}.signature"
+
+    # Non-UTF-8 payloads and out-of-range exp values fall back instead of
+    # aborting playback.
+    assert _jwt_expiry(token_with(b"\xff\xfe\xfd")) is None
+    assert _jwt_expiry(token_with(json.dumps({"exp": 10**400}).encode())) is None
+    assert _jwt_expiry(token_with(json.dumps({"exp": "soon"}).encode())) is None
+    assert _jwt_expiry(token_with(json.dumps({"exp": 123}).encode())) == 123.0
 
 
 def test_episode_input_resolves_parent_series_catalogue() -> None:
@@ -398,10 +614,12 @@ def test_tracks_honour_avc_and_attach_playback(monkeypatch: Any) -> None:
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("7777", STAN, "Example", data={})
     lease_args: list[tuple[object, ...]] = []
+    lease_kwargs: list[dict[str, object]] = []
 
     class DummyLease:
-        def __init__(self, *args: object) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             lease_args.append(args)
+            lease_kwargs.append(kwargs)
 
         def close(self) -> None:
             return None
@@ -423,9 +641,17 @@ def test_tracks_honour_avc_and_attach_playback(monkeypatch: Any) -> None:
     stream_call = instance.session.calls[1]
     assert stream_call[0] == "POST"
     assert stream_call[2]["params"]["videoCodec"] == "h264"
-    assert stream_call[2]["params"]["jwToken"] == "synthetic-session"
+    # The stream and its lease must use the exchanged playback token, never the
+    # cookie/catalogue token (the fields hold distinct values on purpose).
+    assert stream_call[2]["params"]["jwToken"] == "synthetic-playback-token"
     assert title.data["playback"]["format"] == "dash"
-    assert lease_args
+    (lease_call,) = lease_args
+    (lease_kw,) = lease_kwargs
+    token_provider = lease_call[1]
+    # The provider reaches the session lazily through a weak reference, and
+    # the lease seeds with the very token that allocated the stream.
+    assert token_provider() == "synthetic-playback-token"
+    assert lease_kw["initial_token"] == "synthetic-playback-token"
 
 
 def test_tracks_fetch_each_requested_codec_and_keep_variant_drm(monkeypatch: Any) -> None:
@@ -468,7 +694,7 @@ def test_tracks_fetch_each_requested_codec_and_keep_variant_drm(monkeypatch: Any
     leases: list[object] = []
 
     class DummyLease:
-        def __init__(self, *args: object) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             leases.append(args)
 
         def close(self) -> None:
@@ -531,20 +757,12 @@ def test_license_uses_the_selected_track_variant() -> None:
         "7777",
         STAN,
         "Example",
-        data={
-            "playback": {
-                "drm": {"licenseServerUrl": "https://license.example.test/hevc", "customData": "hevc"}
-            }
-        },
+        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/hevc", "customData": "hevc"}}},
     )
     track = Video(
         url="https://stream.example.test/avc",
         language="en",
-        data={
-            "stan_playback": {
-                "drm": {"licenseServerUrl": "https://license.example.test/avc", "customData": "avc"}
-            }
-        },
+        data={"stan_playback": {"drm": {"licenseServerUrl": "https://license.example.test/avc", "customData": "avc"}}},
     )
 
     instance.get_widevine_license(challenge=b"challenge", title=title, track=track)
@@ -587,7 +805,8 @@ def test_stream_lease_updates_sequence_then_releases() -> None:
     transport = LeaseTransport()
     lease = object.__new__(StreamLease)
     lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1"}
+    lease._params = {"_sequenceToken": "1", "jwToken": "stale-token"}
+    lease._token_provider = lambda: "fresh-token"
     lease._transport = transport
 
     assert lease._heartbeat_once() == 200
@@ -595,7 +814,33 @@ def test_stream_lease_updates_sequence_then_releases() -> None:
 
     assert lease._params["_sequenceToken"] == "2"
     assert [call[0] for call in transport.calls] == ["PUT", "DELETE"]
+    assert transport.calls[0][2]["params"]["jwToken"] == "fresh-token"
     assert transport.closed is True
+
+
+def test_stream_lease_heartbeats_use_the_refreshed_playback_token() -> None:
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+    tokens = iter(["token-second-beat", "token-third-beat"])
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-first-beat"}
+    lease._token_provider = lambda: next(tokens)
+    lease._transport = transport
+
+    lease._heartbeat_once()
+    lease._heartbeat_once()
+
+    # A download outliving its initial token keeps the provider lock because
+    # every heartbeat carries the current playback token, not the captured one.
+    assert transport.tokens == ["token-second-beat", "token-third-beat"]
 
 
 def test_stream_lease_close_allows_heartbeat_and_release_timeouts() -> None:
@@ -622,6 +867,91 @@ def test_stream_lease_close_allows_heartbeat_and_release_timeouts() -> None:
 
     assert lease._stopped.stopped is True
     assert lease._thread.joined_for >= 20
+
+
+def test_stream_lease_seeds_with_the_allocating_token(monkeypatch: Any) -> None:
+    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
+    provider_calls: list[str] = []
+
+    def provider() -> str:
+        provider_calls.append("called")
+        return "refreshed-token"
+
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        provider,
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
+        requests.Session(),
+        initial_token="allocating-token",
+    )
+    lease.request_close()
+
+    # No second exchange at construction: a refresh failing right after
+    # /streams would otherwise strand the provider's brand-new lock.
+    assert provider_calls == []
+    assert lease._params["jwToken"] == "allocating-token"
+
+
+def test_stream_lease_token_provider_does_not_retain_its_owner(monkeypatch: Any) -> None:
+    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
+
+    class Provider:
+        def token(self) -> str:
+            return "token"
+
+    provider = Provider()
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        _weak_token_provider(provider.token),
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
+        requests.Session(),
+        initial_token="allocating-token",
+    )
+    reference = weakref.ref(provider)
+
+    del provider
+
+    assert reference() is None
+    assert lease._token_provider() is None
+    lease.request_close()
+
+
+def test_stream_lease_keeps_the_last_token_when_a_refresh_fails() -> None:
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+    outcomes: list[str | ValueError | None] = ["token-beat-two", ValueError("exchange down"), None, "token-beat-five"]
+
+    def provider() -> str | None:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, ValueError):
+            raise outcome
+        return outcome
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = provider
+    lease._transport = transport
+
+    lease._heartbeat_once()
+    lease._heartbeat_once()  # refresh raises: beat with the last token
+    lease._heartbeat_once()  # provider gone (None): beat with the last token
+    lease._heartbeat_once()
+
+    assert transport.tokens == ["token-beat-two", "token-beat-two", "token-beat-two", "token-beat-five"]
+
+
+def test_stream_lease_cleanup_budget_covers_exchange_update_and_unlock() -> None:
+    assert CLEANUP_TIMEOUT_SECONDS >= REQUEST_TIMEOUT_SECONDS * 3
 
 
 def test_transport_logging_redacts_session_query_value() -> None:
