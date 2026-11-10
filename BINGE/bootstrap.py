@@ -23,8 +23,8 @@ import json
 import os
 import stat
 import sys
-import tempfile
 import uuid
+import warnings
 from pathlib import Path
 from typing import Callable
 
@@ -41,6 +41,7 @@ def _renew_token(session: object, token: str, device_id: str) -> str:
             "Authorization": f"Bearer {token}",
             "X-BRAND": "binge",
             "x-correlation-id": str(uuid.uuid4()),
+            "x-dazn-device": device_id,
         },
         timeout=30,
     )
@@ -55,18 +56,96 @@ def _renew_token(session: object, token: str, device_id: str) -> str:
     return renewed
 
 
-def _write_session_file(path: Path, *, token: str, device_id: str, profile: str | None) -> None:
-    state = {"device_id": device_id, "profile": profile, "token": token}
-    file_descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
+def _remove_only_if_ours(directory_fd: int, final_name: str, final_fd: int) -> None:
+    """Unlink the fallback destination only while it is still the file we created.
+
+    A concurrent ``--force`` import can replace the destination after our write
+    fails; comparing device and inode keeps us from deleting its session file.
+    """
     try:
-        os.fchmod(file_descriptor, 0o600)
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
-            json.dump(state, temporary_file)
-        os.replace(temporary_path, path)
+        current = os.stat(final_name, dir_fd=directory_fd)
+        ours = os.fstat(final_fd)
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) == (ours.st_dev, ours.st_ino):
+        os.unlink(final_name, dir_fd=directory_fd)
+
+
+def _install_without_clobber(directory_fd: int, temporary_name: str, final_name: str, state: dict) -> None:
+    """Atomically install the session file without overwriting an existing one."""
+    try:
+        os.link(temporary_name, final_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        return
+    except FileExistsError:
+        raise SystemExit("The session file already exists; pass --force to replace it") from None
+    except OSError:
+        # Filesystems without hard-link support (SMB, some FUSE mounts): fall
+        # back to an exclusive create, which is also an atomic no-clobber.
+        pass
+    try:
+        final_fd = os.open(final_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+    except FileExistsError:
+        raise SystemExit("The session file already exists; pass --force to replace it") from None
+    try:
+        # A restrictive umask can strip the mode bits given at creation time.
+        os.fchmod(final_fd, 0o600)
+        # One fully buffered write keeps the window where a concurrent reader
+        # could observe an empty destination as small as the filesystem allows
+        # without rename-without-clobber support.
+        payload = json.dumps(state).encode()
+        view = memoryview(payload)
+        while view:
+            written = os.write(final_fd, view)
+            view = view[written:]
+        os.fsync(final_fd)
     except BaseException:
-        if os.path.exists(temporary_path):
-            os.unlink(temporary_path)
+        _remove_only_if_ours(directory_fd, final_name, final_fd)
         raise
+    finally:
+        os.close(final_fd)
+
+
+def _write_session_file(path: Path, *, token: str, device_id: str, profile: str | None, force: bool) -> None:
+    state = {"device_id": device_id, "profile": profile, "token": token}
+    # Pin the destination directory and run every step relative to its
+    # descriptor: swapping path.parent for a symlink after validation cannot
+    # redirect the token into another directory (such as the repository).
+    # O_PATH needs only search permission, so use it where the platform has it.
+    directory_fd = os.open(
+        path.parent, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
+    )
+    # A fixed-length temporary name stays under the 255-byte component limit no
+    # matter how long the destination basename is.
+    temporary_name = f".session-{uuid.uuid4().hex}.tmp"
+    try:
+        file_descriptor = os.open(
+            temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd
+        )
+        installed = False
+        try:
+            os.fchmod(file_descriptor, 0o600)
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
+                json.dump(state, temporary_file)
+            if force:
+                os.replace(temporary_name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                installed = True
+            else:
+                _install_without_clobber(directory_fd, temporary_name, path.name, state)
+        finally:
+            if not installed:
+                try:
+                    os.unlink(temporary_name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+    finally:
+        os.close(directory_fd)
+
+
+def _validate_target(target: Path) -> None:
+    if REPOSITORY_ROOT in target.resolve().parents or target.resolve() == REPOSITORY_ROOT:
+        raise SystemExit("The session file must live outside this repository")
+    if target.is_symlink():
+        raise SystemExit("Refusing to write through a symbolic link")
 
 
 def main(
@@ -85,28 +164,36 @@ def main(
     args = parser.parse_args(argv)
 
     target = Path(args.output).expanduser()
-    if REPOSITORY_ROOT in target.resolve().parents or target.resolve() == REPOSITORY_ROOT:
-        raise SystemExit("The session file must live outside this repository")
-    if target.is_symlink():
-        raise SystemExit("Refusing to write through a symbolic link")
+    _validate_target(target)
     if target.exists() and not args.force:
         raise SystemExit("The session file already exists; pass --force to replace it")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     hidden = prompt or getpass.getpass
-    token = hidden("Authorization Bearer token (input hidden): ").strip()
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-    device_id = hidden("x-dazn-device value (input hidden): ").strip()
+    try:
+        with warnings.catch_warnings():
+            # getpass falls back to echoed input when the terminal cannot hide it;
+            # a bearer token must never appear on screen, so treat that as fatal.
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = hidden("Authorization Bearer token (input hidden): ").strip()
+            if token.lower().startswith("bearer "):
+                token = token[7:].strip()
+            device_id = hidden("x-dazn-device value (input hidden): ").strip()
+    except getpass.GetPassWarning:
+        raise SystemExit("Hidden input is unavailable; aborting session import") from None
     if not token or not device_id:
         raise SystemExit("Both the bearer token and the device value are required")
+
+    # The prompts above take real time; re-validate in case the output directory
+    # was swapped for a symlink while input was being entered.
+    _validate_target(target)
 
     if session is None:
         from . import BINGE
 
         session = BINGE.get_session()
     renewed = _renew_token(session, token, device_id)
-    _write_session_file(target, token=renewed, device_id=device_id, profile=args.profile)
+    _write_session_file(target, token=renewed, device_id=device_id, profile=args.profile, force=args.force)
 
     mode = stat.S_IMODE(target.stat().st_mode)
     print(f"Binge session imported to {target} (mode {mode:03o}).")
