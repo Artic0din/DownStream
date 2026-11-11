@@ -9,7 +9,7 @@ import traceback
 import uuid
 from importlib.util import find_spec
 from typing import Generator, Optional, Union
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import click
 import requests
@@ -996,19 +996,51 @@ class PMTP(Service):
 
         raw_url = self._replace_asset_type(raw_url)
 
-        self.log.info(f" Manifest URL: {raw_url}")
-
-        if raw_url.endswith('.mpd') or 'mpd' in raw_url.lower():
-            dash_manifest = DASH.from_url(url=raw_url, session=self.session)
-            tracks = dash_manifest.to_tracks(language=title.language)
-        #i am not sure if pmtp supports hls but i will add it just in case
-        elif raw_url.endswith('.m3u8') or 'm3u8' in raw_url.lower():
-            hls_manifest = HLS.from_url(url=raw_url, session=self.session)
-            tracks = hls_manifest.to_tracks(language=title.language)
+        try:
+            # .port forces the lazy port validation: urlsplit alone accepts
+            # a non-numeric port that requests would reject mid-fetch.
+            urlsplit(raw_url).port
+        except ValueError:
+            malformed_url = True
         else:
-            # No URL in the error: signed manifests carry credentials in the
-            # query string. The full URL is INFO-logged above for debugging.
-            self._fail(" - Unsupported manifest type (not DASH or HLS).")
+            malformed_url = False
+        if malformed_url:
+            # requests' InvalidURL embeds the full URL — signed query and
+            # user-info included — and is an OSError, so it would surface
+            # like a controlled failure while leaking credentials. Reject
+            # here with a sanitized message instead (Kody review on #209).
+            # Fail outside the handler: urlsplit's NFKC message embeds the
+            # netloc (user-info included), and chaining it via __context__
+            # would leak credentials into formatted tracebacks.
+            self._fail(" - Manifest URL is malformed; cannot fetch tracks.")
+
+        # The manifest fetch below still uses the full signed URL; the log
+        # shows only the debuggable scheme/host/path (#209).
+        self.log.info(f" Manifest URL: {self._loggable_url(raw_url)}")
+
+        invalid_url = False
+        try:
+            if raw_url.endswith('.mpd') or 'mpd' in raw_url.lower():
+                dash_manifest = DASH.from_url(url=raw_url, session=self.session)
+                tracks = dash_manifest.to_tracks(language=title.language)
+            #i am not sure if pmtp supports hls but i will add it just in case
+            elif raw_url.endswith('.m3u8') or 'm3u8' in raw_url.lower():
+                hls_manifest = HLS.from_url(url=raw_url, session=self.session)
+                tracks = hls_manifest.to_tracks(language=title.language)
+            else:
+                # No URL in the error: signed manifests carry credentials in the
+                # query string. The INFO log above carries the query-free URL.
+                self._fail(" - Unsupported manifest type (not DASH or HLS).")
+        except requests.exceptions.InvalidURL:
+            # The guard above covers the shapes urlsplit rejects; requests
+            # can still refuse other forms. Flag and fail below, outside
+            # the handler (Kody #209).
+            invalid_url = True
+        if invalid_url:
+            # requests' InvalidURL message embeds the full signed URL;
+            # failing inside the handler would chain it via __context__
+            # and leak credentials into formatted tracebacks.
+            self._fail(" - Manifest URL is malformed; cannot fetch tracks.")
 
         if not tracks.videos and not tracks.audios:
             self._fail(" - No tracks could be obtained for this title.")
@@ -1037,6 +1069,20 @@ class PMTP(Service):
 
         return tracks
 
+    @staticmethod
+    def _loggable_url(url: str) -> str:
+        """Scheme/host/path only: signed manifests carry credentials in the
+        query string (and possibly user-info), so logs show only the
+        debuggable parts (#209). Fetches always use the full signed URL."""
+        try:
+            parsed_url = urlsplit(url)
+        except ValueError:
+            # A malformed authority makes urlsplit raise; the unparseable
+            # string may still carry credentials, so log a placeholder and
+            # let the fetch fail with the controlled manifest error instead.
+            return "<invalid URL>"
+        return urlunsplit((parsed_url.scheme, parsed_url.netloc.rpartition("@")[-1], parsed_url.path, "", ""))
+
     def _replace_asset_type(self, url: str) -> str:
         """Normalize manifest URL."""
 
@@ -1060,11 +1106,13 @@ class PMTP(Service):
                     timeout=10,
                     )
 
-                self.log.debug("%s ---> HTTP %s", candidate_url,response.status_code)
+                self.log.debug("%s ---> HTTP %s", self._loggable_url(candidate_url), response.status_code)
                 if response.status_code == 200:
                     return candidate_url
             except requests.RequestException as exc:
-                self.log.debug("%s ---> request failed: %s", candidate_url, exc)
+                # requests exception messages embed the failed URL; log the
+                # type, not the text, so the signed query cannot leak (#209).
+                self.log.debug("%s ---> request failed: %s", self._loggable_url(candidate_url), type(exc).__name__)
 
         return url
 

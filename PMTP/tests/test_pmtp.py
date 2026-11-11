@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import re
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -212,6 +213,62 @@ class TestAssetTypeNormalization:
             mock_get.return_value = SimpleNamespace(status_code=404)
             normalized = service._replace_asset_type(url)
         assert normalized == url
+
+    class FormattingLog:
+        """FakeLog drops %-positional args; the probe logs pass the URL that way."""
+
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        def debug(self, fmt: object, *args: object) -> None:
+            self.messages.append(str(fmt) % args if args else str(fmt))
+
+        def info(self, msg: object, *args: object) -> None:
+            self.messages.append(str(msg) % args if args else str(msg))
+
+    def test_precon_probe_debug_log_strips_signed_query_and_user_info(self) -> None:
+        # Sol round 1 on #209: the cenc_ probe logged the full candidate URL at
+        # DEBUG, leaking the signed query and user-info the INFO scrub removed.
+        service = make_service()
+        service.log = self.FormattingLog()
+        url = "https://user:pass@vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET&token=SECRET2"
+        with patch("PMTP.requests.get") as mock_get:
+            mock_get.return_value = SimpleNamespace(status_code=200)
+            service._replace_asset_type(url)
+        combined = "\n".join(service.log.messages)
+        assert service.log.messages, "the probe must log its outcome"
+        assert "SECRET" not in combined
+        assert "user:pass" not in combined
+        assert "vod.pplus.paramount.tech" in combined and "stream.mpd" in combined
+        # The probe itself still fetches the full signed candidate.
+        assert mock_get.call_args.args[0] == url.replace("cenc_precon_", "cenc_")
+
+    def test_precon_probe_failure_log_strips_url_and_exception_text(self) -> None:
+        # requests exception messages embed the failed URL, so the failure log
+        # must not interpolate the exception at all.
+        service = make_service()
+        service.log = self.FormattingLog()
+        url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
+        with patch("PMTP.requests.get") as mock_get:
+            mock_get.side_effect = requests.ConnectionError(
+                "HTTPSConnectionPool(host='vod.pplus.paramount.tech'): Max retries exceeded "
+                "with url: /intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
+            )
+            service._replace_asset_type(url)
+        combined = "\n".join(service.log.messages)
+        assert service.log.messages, "the failed probe must log its outcome"
+        assert "SECRET" not in combined
+        assert "vod.pplus.paramount.tech" in combined and "stream.mpd" in combined
+
+    def test_malformed_url_logs_placeholder_without_raising(self) -> None:
+        # Kody review on #209: `urlsplit` raises on a malformed authority, so
+        # the scrub itself aborted track selection during logging — and the
+        # unparseable string may still carry credentials, so it must not be
+        # echoed back either.
+        broken = "https://[broken/manifest.ism?sig=SECRET"
+        redacted = make_service()._loggable_url(broken)
+        assert redacted == "<invalid URL>"
+        assert "SECRET" not in redacted and "broken" not in redacted
 
     def test_bakery_host_is_replaced(self) -> None:
         service = make_service()
@@ -656,6 +713,89 @@ class TestGetTracksUrlGuard:
             mock_hls.from_url.return_value.to_tracks.return_value = tracks
             result = service.get_tracks(self.make_title({"streamingUrl": "https://vod.example.com/x/master.m3u8"}))
         assert result is tracks
+
+    def test_manifest_log_strips_signed_query_and_user_info(self) -> None:
+        # Paramount+ manifest URLs carry signed credentials in their query
+        # string; the INFO log must keep the debuggable host/path without
+        # leaking the signature (#209).
+        service = self.make_tracks_service()
+        tracks = self.fake_tracks()
+        signed_url = "https://user:pw@vod.example.com/x/stream.mpd?sig=secret-token&expires=999"
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.return_value.to_tracks.return_value = tracks
+            service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        logged = "\n".join(service.log.messages)
+        assert "secret-token" not in logged
+        assert "user:pw" not in logged
+        assert "https://vod.example.com/x/stream.mpd" in logged
+        # The manifest fetch itself still receives the full signed URL.
+        assert mock_dash.from_url.call_args.kwargs["url"] == signed_url
+
+    def test_malformed_manifest_url_fails_before_the_fetch_without_leaking(self) -> None:
+        # Kody review on #209: a malformed signed URL reaching DASH.from_url
+        # makes requests raise InvalidURL with the full URL (credentials
+        # included) in the message. Reject it with a sanitized error before
+        # the fetch is attempted.
+        service = self.make_tracks_service()
+        signed_url = "https://[broken/x/stream.mpd?sig=secret-token"
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.side_effect = requests.exceptions.InvalidURL(f"Invalid URL: {signed_url}")
+            with pytest.raises(EnvironmentError, match="malformed") as exc_info:
+                service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        assert "secret-token" not in str(exc_info.value)
+        mock_dash.from_url.assert_not_called()
+
+    def test_malformed_port_fails_before_the_fetch_without_leaking(self) -> None:
+        # Kody review on #209: urlsplit accepts a non-numeric port (port
+        # validation is lazy), so the guard must force it; otherwise
+        # requests rejects the URL mid-fetch with the signed URL in the
+        # exception message.
+        service = self.make_tracks_service()
+        signed_url = "https://vod.example.com:bad/x/stream.mpd?sig=secret-token"
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.side_effect = requests.exceptions.InvalidURL(f"Invalid URL: {signed_url}")
+            with pytest.raises(EnvironmentError, match="malformed") as exc_info:
+                service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        assert "secret-token" not in str(exc_info.value)
+        mock_dash.from_url.assert_not_called()
+
+    def test_fetch_rejection_is_sanitized_when_the_guard_misses(self) -> None:
+        # Kody review on #209: urlsplit cannot anticipate every shape
+        # requests rejects, so an InvalidURL from the fetch itself must be
+        # re-raised sanitized rather than propagate the signed URL.
+        service = self.make_tracks_service()
+        signed_url = "https://vod.example.com/x/stream.mpd?sig=secret-token"
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.side_effect = requests.exceptions.InvalidURL(f"Invalid URL: {signed_url}")
+            with pytest.raises(EnvironmentError, match="malformed") as exc_info:
+                service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        assert "secret-token" not in str(exc_info.value)
+
+    def test_malformed_url_traceback_does_not_chain_the_parse_error(self) -> None:
+        # Kody review on #209: urlsplit's NFKC error message embeds the
+        # netloc — user-info included. Failing inside the handler chains
+        # that ValueError into __context__, so a formatted traceback leaks
+        # the credentials even though the raised message is sanitized.
+        service = self.make_tracks_service()
+        nfkc_url = "https://user:secret@example.com／x/stream.mpd?sig=token"
+        with pytest.raises(EnvironmentError, match="malformed") as exc_info:
+            service.get_tracks(self.make_title({"streamingUrl": nfkc_url}))
+        assert exc_info.value.__context__ is None
+        formatted = "".join(traceback.format_exception(exc_info.value))
+        assert "user:secret" not in formatted
+
+    def test_fetch_rejection_traceback_does_not_chain_invalid_url(self) -> None:
+        # Kody review on #209: the same chaining leak applies to the fetch
+        # handler — requests' InvalidURL message embeds the full signed URL.
+        service = self.make_tracks_service()
+        signed_url = "https://vod.example.com/x/stream.mpd?sig=secret-token"
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.side_effect = requests.exceptions.InvalidURL(f"Invalid URL: {signed_url}")
+            with pytest.raises(EnvironmentError, match="malformed") as exc_info:
+                service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        assert exc_info.value.__context__ is None
+        formatted = "".join(traceback.format_exception(exc_info.value))
+        assert "secret-token" not in formatted
 
 
 class TestSearchTermTypes:
