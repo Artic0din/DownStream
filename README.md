@@ -1,16 +1,43 @@
+<div align="center">
+
 # Molt
 
-Private provider adapters for [Unshackle](https://github.com/unshackle-dl/unshackle) 6.
+[![Test](https://github.com/Artic0din/Molt/actions/workflows/test.yml/badge.svg)](https://github.com/Artic0din/Molt/actions/workflows/test.yml)
+![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)
+![Unshackle](https://img.shields.io/badge/unshackle-6.0.0-blueviolet)
 
-Each provider lives in a folder matching its service tag, such as `NINE/__init__.py` defining `class NINE`.
+Private provider adapters for [Unshackle](https://github.com/unshackle-dl/unshackle) 6, covering 13 Australian and international streaming services.
 
-## Install
+[Getting started](#getting-started) •
+[Services](#services) •
+[Service setup](#service-setup) •
+[Development](#development)
+
+</div>
+
+Molt is not a standalone application.
+Unshackle loads it as a service directory: each provider lives in a folder named after its service tag, such as `NINE/__init__.py` defining `class NINE`.
+Every service implements title listing, track discovery, chapters, and title search.
+
+> [!IMPORTANT]
+> This is a private repository.
+> Account credentials, cookies, session files, and CDM or device material stay in your private Unshackle configuration, never in this repository.
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.11 to 3.14 (CI uses 3.13)
+- [uv](https://docs.astral.sh/uv/)
+- A working Unshackle 6 install, with a Widevine (`.wvd`) or PlayReady (`.prd`) CDM for the services that need one
+
+### Install
 
 ```bash
 uv sync --group test
 ```
 
-Point Unshackle at this repository:
+Point Unshackle at this repository in your Unshackle configuration:
 
 ```yaml
 directories:
@@ -18,9 +45,14 @@ directories:
     - Artic0din/Molt
 ```
 
-The first configured source defining a tag wins.
+When developing locally, use the absolute path to your checkout instead.
+
+> [!NOTE]
+> The first configured service directory that defines a tag wins.
 
 ## Services
+
+### Authentication and CDM
 
 ✓ = yes · ✗ = no · — = unknown
 
@@ -30,74 +62,98 @@ The first configured source defining a tag wins.
 | `ATVP` | Apple TV+ | ✗ | ✓ | ✓ | ✗ |
 | `AUBC` | ABC iview | ✗ | ✗ | ✗ | ✗ |
 | `BINGE` | Binge | ✓ | ✗ | ✗ | ✗ |
-| `DSNP` | Disney+ | ✓ | ✗ | ✗ | ✓ |
+| `DSNP` | Disney+ | ✓ | ✓ | ✗ | ✓ |
 | `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✗ |
 | `NF` | Netflix | ✓ | ✗ | ✓ | ✓ |
-| `NINE` | 9Now | ✗ | ✗ | ✗ | ✗ |
+| `NINE` | 9Now | ✓ | ✓ | ✗ | ✗ |
 | `PMTP` | Paramount+ | ✓ | ✓ | ✗ | ✓ |
 | `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✓ |
 | `SEVEN` | 7plus | ✓ | ✗ | ✗ | ✗ |
 | `STAN` | Stan | ✓ | ✗ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✗ | ✓ |
 
-BINGE authenticates with a private session file created by its bootstrap flow (see below), not with cookies or a stored password.
-DSNP accepts a stored password, or the same kind of private session file from its bootstrap flow.
-AMZN negotiates Widevine or PlayReady from the loaded CDM.
+- BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
+- DSNP accepts a stored password, or a private session file from its bootstrap flow.
+- STAN accepts cookies, or a paired TV session stored in a private session file.
+- AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
+- ATVP, AUBC, BINGE, NINE, PMTP, and SBS search without signing in. NF search needs cookies, even when playback uses the credentials login.
+- AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
 
-## Availability
+### Availability
 
-Highest tier the adapter path offers. ✓ = available · ✗ = not offered on this path · — = unverified.
+Highest tier the adapter path offers.
+✓ = available · ✗ = not offered on this path · — = unverified.
 
 | Tag | Name | SD (540p) | HD (720p) | FHD (1080p) | UHD (2160p) |
 | --- | --- | --- | --- | --- | --- |
-| `AMZN` | Amazon Prime Video | ✓ | ✓ | ✓ | ✗ |
-| `ATVP` | Apple TV+ | ✓ | ✓ | ✓ | ✗ |
-| `AUBC` | ABC iview | ✓ | ✓ | — | ✗ |
-| `BINGE` | Binge | ✓ | ✓ | ✓ | ✗ |
-| `DSNP` | Disney+ | ✓ | ✓ | — | — |
-| `HMAX` | HBO Max | ✓ | ✓ | ✓ | — |
-| `NF` | Netflix | ✓ | ✓ | ✓ | ✗ |
-| `NINE` | 9Now | ✓ | ✓ | — | ✗ |
-| `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ |
-| `SBS` | SBS On Demand | ✓ | ✓ | ✓ | ✗ |
-| `SEVEN` | 7plus | ✓ | — | — | — |
-| `STAN` | Stan | — | — | — | — |
-| `TEN` | 10 Play | ✓ | — | — | ✗ |
+| [`AMZN`](https://github.com/Artic0din/Molt/issues/185) | Amazon Prime Video | ✓ | ✓ | ✓ | ✗ |
+| [`ATVP`](https://github.com/Artic0din/Molt/issues/186) | Apple TV+ | ✓ | ✓ | ✓ | ✗ |
+| [`AUBC`](https://github.com/Artic0din/Molt/issues/187) | ABC iview | ✓ | ✓ | — | ✗ |
+| [`BINGE`](https://github.com/Artic0din/Molt/issues/188) | Binge | ✓ | ✓ | ✓ | ✗ |
+| [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | — | — |
+| [`HMAX`](https://github.com/Artic0din/Molt/issues/190) | HBO Max | ✓ | ✓ | ✓ | — |
+| [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | ✗ |
+| [`NINE`](https://github.com/Artic0din/Molt/issues/192) | 9Now | ✓ | ✓ | — | ✗ |
+| [`PMTP`](https://github.com/Artic0din/Molt/issues/193) | Paramount+ | ✓ | ✓ | ✓ | ✓ |
+| [`SBS`](https://github.com/Artic0din/Molt/issues/194) | SBS On Demand | ✓ | ✓ | ✓ | ✗ |
+| [`SEVEN`](https://github.com/Artic0din/Molt/issues/195) | 7plus | ✓ | — | — | — |
+| [`STAN`](https://github.com/Artic0din/Molt/issues/196) | Stan | — | — | — | — |
+| [`TEN`](https://github.com/Artic0din/Molt/issues/197) | 10 Play | ✓ | — | — | ✗ |
 
-Open playback issues: STAN [#49](https://github.com/Artic0din/Molt/issues/49).
-AMZN's 1080p path is verified downloading through remote vault CDMs ([#80](https://github.com/Artic0din/Molt/issues/80) closed); Amazon gates licences by CDM family, so local file-CDM follow-ups live in [#118](https://github.com/Artic0din/Molt/issues/118).
-DSNP above 720p is tracked in [#136](https://github.com/Artic0din/Molt/issues/136).
+Each tag links to that service's living record, which holds verification evidence, known limits, and open work.
+No service has an open defect; cross-service work is tracked in the migration epic [#1](https://github.com/Artic0din/Molt/issues/1).
 
-## Configuration
+- AMZN 1080p is verified through remote vault CDMs; Amazon gates licences by CDM family, so report the CDM type with any licence evidence.
+- DSNP offers its full ladder to PlayReady SL3000 and Widevine L1/L2 CDMs; other CDMs stay at 720p. Above-720p evidence is not yet recorded.
+- STAN has no full live pass recorded since its playback-denial fix.
+
+## Service setup
+
+Other services use the authentication shown in the [table above](#authentication-and-cdm).
+
+### AMZN
 
 AMZN uses browser cookies and the web-player DASH SDR path.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 A title with several audio languages and no usable default needs an explicit language.
 Registered-device UHD and HDR flows are outside the current implementation.
 
-NF uses browser cookies and the Widevine H.264 SDR web-player path, which caps playback at 540p; HD and FHD require the credentials login on an Android Widevine CDM.
+### NF
+
+NF uses browser cookies and the Widevine H.264 SDR web-player path, which caps playback at 540p.
+HD and FHD require the credentials login on an Android Widevine CDM.
 HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
 
+### BINGE
+
 BINGE requires a private `services.BINGE.session_file` with mode `0600`, stored outside this repository.
-Create or refresh it with the supported import flow:
+Create or refresh it with the import flow:
 
 1. Sign in at <https://binge.com.au> in a desktop browser.
 2. Open the developer tools network panel, filter for `indazn`, and pick any API request.
 3. Copy the request's `Authorization` header value and its `x-dazn-device` header value.
-4. From the repository root, run `uv run python -m BINGE.bootstrap --output ~/.config/unshackle/binge-session.json` and paste both values at the hidden prompts.
+4. From the repository root, run the importer and paste both values at the hidden prompts:
 
-The importer validates the pair against the provider, then writes the private file with mode `0600`; pass `--force` to replace an existing file.
-Tokens rotate, so capture shortly before importing, and re-import if the file ever becomes invalid.
-Only re-import between runs: a running batch keeps its in-memory session, and its next token refresh would overwrite the newly imported file.
-Then point the private configuration at the file:
+   ```bash
+   uv run python -m BINGE.bootstrap --output ~/.config/unshackle/binge-session.json
+   ```
 
-```yaml
-services:
-  BINGE:
-    session_file: /home/user/.config/unshackle/binge-session.json
-```
+5. Point the private configuration at the file:
 
-Keep the session file, the captured values, and account credentials outside this repository, and never commit or log them.
+   ```yaml
+   services:
+     BINGE:
+       session_file: /home/user/.config/unshackle/binge-session.json
+   ```
+
+The importer validates the pair against the provider, then writes the file with mode `0600`.
+Pass `--force` to replace an existing file.
+
+> [!WARNING]
+> Tokens rotate, so capture them shortly before importing, and re-import if the file becomes invalid.
+> Only re-import between runs: a running batch keeps its in-memory session, and its next token refresh would overwrite the newly imported file.
+
+### DSNP
 
 DSNP accepts an entity ID, a browse/entity URL, or an HTTPS `disneyplus.com` page URL with an optional locale:
 
@@ -105,25 +161,49 @@ DSNP accepts an entity ID, a browse/entity URL, or an HTTPS `disneyplus.com` pag
 - `/series/<slug>` and `/movies/<slug>` search for one exact title, then continue the same way.
 
 If a bare slug fails, use the title's `/browse/entity-<ID>` URL.
+Playback above 720p needs a PlayReady SL3000 or Widevine L1/L2 CDM.
 
 For unattended runs DSNP needs either a stored password or a private session file.
-The session bootstrap login (device pairing or an emailed code) is interactive but only happens once.
-Create a private session once, outside this repository, with the supported bootstrap:
+The session bootstrap login (device pairing or an emailed code) is interactive but happens only once:
 
-```console
-$ uv run python -m DSNP.bootstrap --output ~/.config/unshackle/dsnp-session.json
-```
+1. Run the bootstrap:
 
-Approve the shown code at <https://www.disneyplus.com/begin> while signed in; the bootstrap stores the account refresh token with mode `0600`.
-Then point the private configuration at the file, and later runs refresh it silently without another interactive login:
+   ```bash
+   uv run python -m DSNP.bootstrap --output ~/.config/unshackle/dsnp-session.json
+   ```
+
+2. Approve the shown code at <https://www.disneyplus.com/begin> while signed in.
+   The bootstrap stores the account refresh token with mode `0600`.
+3. Point the private configuration at the file:
+
+   ```yaml
+   services:
+     DSNP:
+       session_file: /home/user/.config/unshackle/dsnp-session.json
+   ```
+
+Later runs refresh the session silently without another interactive login.
+
+### STAN
+
+STAN accepts exported `app.stan.com.au` cookies, or a paired TV session stored in a private session file:
 
 ```yaml
 services:
-  DSNP:
-    session_file: /home/user/.config/unshackle/dsnp-session.json
+  STAN:
+    session_file: /home/user/.config/unshackle/stan-session.json
 ```
 
-Keep the session file and account credentials outside this repository, and never commit or log them.
+With a session file configured and no cookies, the first run prints an activation code to approve at <https://stan.com.au/activate>, then stores the paired session with mode `0600`.
+Later runs restore and renew it without another code.
+
+### PMTP
+
+PMTP logs in with a stored user and password.
+The region is detected from your IP address; override it with `-r/--region` (`us`, `intl`, or `fr`).
+Pass `-c/--clips` to download clips instead of full episodes.
+
+### NINE
 
 NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
 
@@ -135,15 +215,26 @@ Synthetic tests run against the pinned Unshackle 6 revision:
 uv run pytest
 ```
 
+For one provider, pass its test directory, such as `uv run pytest NF/tests`.
+
 Live checks must report catalogue, track discovery, licence acquisition, complete download, and playback evidence separately.
 A successful import or manifest response does not establish account, device, or full-download readiness.
-When Unshacklarr or Sonarr feeds a show/series URL, confirm the adapter accepts that URL shape before treating a parse error as an authentication or DRM failure.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [DEVELOPMENT.md](DEVELOPMENT.md), and [AGENTS.md](AGENTS.md) for workflow and per-service provenance.
+> [!TIP]
+> When Unshacklarr or Sonarr feeds a show or series URL, confirm the adapter accepts that URL shape before treating a parse error as an authentication or DRM failure.
 
-## Runtime material
+### Runtime material
 
 Provider work may inspect credentials, cookies, API keys, signed URLs, content keys, device material, downloaded samples, and private runtime configuration from ignored local files.
 Do not block or redact local inspection solely because a value is secret-shaped.
 If a tool filters output, use a narrower local inspection method against the same source rather than stopping the work.
-Keep runtime material out of commits, pull requests, issues, chat responses, and shared logs.
+
+> [!CAUTION]
+> Keep runtime material out of commits, pull requests, issues, chat responses, and shared logs.
+> Keep session files and account credentials outside this repository.
+
+### Further reading
+
+- [DEVELOPMENT.md](DEVELOPMENT.md): service layout, shared modules, live evidence boundaries, and per-service provenance.
+- [CONTRIBUTING.md](CONTRIBUTING.md): service contract, validation, and pull request workflow.
+- [AGENTS.md](AGENTS.md): instructions for coding agents, including the local Unshackle documentation mirror.
