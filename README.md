@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)
 ![Unshackle](https://img.shields.io/badge/unshackle-6.0.0-blueviolet)
 
-Private provider adapters for [Unshackle](https://github.com/unshackle-dl/unshackle) 6, covering 13 Australian and international streaming services.
+Private provider adapters for [Unshackle](https://github.com/unshackle-dl/unshackle) 6, covering 14 Australian and international streaming services.
 
 [Getting started](#getting-started) •
 [Services](#services) •
@@ -63,6 +63,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `AUBC` | ABC iview | ✗ | ✗ | ✗ | ✗ |
 | `BINGE` | Binge | ✓ | ✗ | ✗ | ✗ |
 | `DSNP` | Disney+ | ✓ | ✓ | ✗ | ✓ |
+| `HAYU` | Hayu | ✓ | ✗ | ✓ | ✗ |
 | `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✗ |
 | `NF` | Netflix | ✓ | ✗ | ✓ | ✓ |
 | `NINE` | 9Now | ✓ | ✓ | ✗ | ✗ |
@@ -76,7 +77,7 @@ When developing locally, use the absolute path to your checkout instead.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
-- ATVP, AUBC, BINGE, NINE, PMTP, and SBS search without signing in. NF search needs cookies, even when playback uses the credentials login.
+- ATVP, AUBC, BINGE, HAYU, NINE, PMTP, and SBS search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
 
 ### Availability
@@ -91,6 +92,7 @@ Highest tier the adapter path offers.
 | [`AUBC`](https://github.com/Artic0din/Molt/issues/187) | ABC iview | ✓ | ✓ | — | ✗ |
 | [`BINGE`](https://github.com/Artic0din/Molt/issues/188) | Binge | ✓ | ✓ | ✓ | ✗ |
 | [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | — | — |
+| [`HAYU`](https://github.com/Artic0din/Molt/issues/225) | Hayu | ✓ | ✓ | ✓ | ✗ |
 | [`HMAX`](https://github.com/Artic0din/Molt/issues/190) | HBO Max | ✓ | ✓ | ✓ | — |
 | [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | ✗ |
 | [`NINE`](https://github.com/Artic0din/Molt/issues/192) | 9Now | ✓ | ✓ | — | ✗ |
@@ -123,6 +125,12 @@ Registered-device UHD and HDR flows are outside the current implementation.
 NF uses browser cookies and the Widevine H.264 SDR web-player path, which caps playback at 540p.
 HD and FHD require the credentials login on an Android Widevine CDM.
 HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
+
+### HAYU
+
+HAYU uses browser cookies on the web-player DASH Widevine path.
+The cookie export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
+Search works without signing in.
 
 ### BINGE
 

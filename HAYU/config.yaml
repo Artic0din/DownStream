@@ -1,0 +1,23 @@
+endpoints:
+  show: https://api.hayu.com/page/show/{show_id}?portabilityEcho=true&platform=web
+  season: https://api.hayu.com/content/season/{season_id}?portabilityEcho=true&platform=web
+  episode: https://api.hayu.com/content/episode/{episode_id}?portabilityEcho=true&platform=web
+  search: https://api.hayu.com/content/search?q={query}&portabilityEcho=true&platform=web
+  # The Gigya JWT endpoint the web SDK posts to; the browser's idp.hayu.com session
+  # cookies (gmid, ucid, hasGmid) must be in the exported cookie jar for it to accept
+  # the login token.
+  jwt: https://idp.hayu.com/accounts.getJWT
+  authorize: https://api.hayu.com/user/authorize?portabilityEcho=true&platform=web
+
+gigya:
+  # Production Gigya (SAP CDC) site key used by idp.hayu.com; the EU1 datacenter hosts the accounts.
+  site_id: 4_cJXki4a9PS8vVb_bDlQxCQ
+  jwt_expiration: 86400
+  jwt_fields: firstName,lastName,loginProvider,data.country,data.subscriptionCountry,data.subscriptionpartner_name,data.amazon_token_reference,data.cignal_token_reference,data.tv2play_token_reference,data.subscriptionpartner_user_is_entitled,data.pin_reference,data.parental_control_setting,data.onboarded,data.terms
+
+mpx:
+  # Refresh the MPX token this many seconds before its stated duration ends.
+  token_guard_seconds: 100
+  # thePlatform release URL and Widevine licence templates, mirroring the web player's app/player values.
+  release_url: "{media_url}?auth={auth_token}&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+  license_url: "https://widevine.entitlement.theplatform.eu/wv/web/ModularDrm/getRawWidevineLicense?schema=1.0&token={auth_token}&account=http://access.auth.theplatform.com/data/Account/2669535363&releasePid={release_pid}"

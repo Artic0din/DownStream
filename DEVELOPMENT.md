@@ -103,4 +103,4 @@ Do not use code from `Artic0din/unshackled` when a cleaner maintained source or 
 | `SBS` | [StingoDL](https://github.com/stingodl/stingodl) |
 | `SEVEN` | [yt-dlp SevenPlus](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/sevenplus.py) |
 | `TUBI` | [`ncxcy/TUBI`](https://github.com/ncxcy/Unshackle-Services/tree/main/TUBI) — implementation review required, not loaded |
-| `AMZN` / `BINGE` / `DSNP` / `NF` / `STAN` / `TEN` | Fresh implementations against Unshackle 6 and the current provider protocol |
+| `AMZN` / `BINGE` / `DSNP` / `HAYU` / `NF` / `STAN` / `TEN` | Fresh implementations against Unshackle 6 and the current provider protocol |

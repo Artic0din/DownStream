@@ -1,0 +1,384 @@
+"""Hayu service for show, season, and episode URLs."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+from collections.abc import Generator
+from http.cookiejar import CookieJar
+from typing import cast
+from urllib.parse import quote, unquote, urlsplit
+from xml.etree import ElementTree
+
+import click
+from langcodes import Language
+from requests import RequestException
+
+from unshackle.core.credential import Credential
+from unshackle.core.manifests import DASH
+from unshackle.core.search_result import SearchResult
+from unshackle.core.service import Service
+from unshackle.core.titles import Episode, Series, Title_T, Titles_T
+from unshackle.core.tracks import Chapters, Tracks
+
+
+JsonObject = dict[str, object]
+
+
+def require_object(value: object, name: str) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError(f"Hayu returned invalid {name}")
+    return cast(JsonObject, value)
+
+
+def require_list(value: object, name: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"Hayu returned invalid {name}")
+    return value
+
+
+def require_string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Hayu returned invalid {name}")
+    return value
+
+
+def require_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+        raise ValueError(f"Hayu returned invalid {name}")
+    return int(value)
+
+
+def identifier(value: object, name: str) -> str:
+    """Hayu ids are strings in list payloads but numbers in single-item payloads."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(f"Hayu returned invalid {name}")
+    text = str(value)
+    if not text:
+        raise ValueError(f"Hayu returned invalid {name}")
+    return text
+
+
+class HAYU(Service):
+    """Fetch Hayu title metadata, DASH tracks, and Widevine licences.
+
+    Hayu is NBCUniversal's reality-TV SVOD on the Accedo One CMS, thePlatform
+    MPX playback, and Gigya (SAP CDC) authentication. It is not sold in the US,
+    so US IPs are refused. Authentication is cookies-only: the web login sits
+    behind a CAPTCHA, so the browser's Gigya login-token cookie is exchanged
+    for a JWT (posting to idp.hayu.com with the browser's idp session cookies,
+    which must be in the exported cookie jar) and then for an MPX playback
+    token.
+    """
+
+    AUTH_METHODS = ("cookies",)
+    GEOBLOCK = ("US",)
+    ANONYMOUS_SEARCH = True
+    HOSTS = ("hayu.com", "www.hayu.com")
+
+    @staticmethod
+    @click.command(name="HAYU", short_help="https://www.hayu.com", help=__doc__)
+    @click.argument("title", type=str)
+    @click.pass_context
+    def cli(ctx: click.Context, title: str) -> HAYU:
+        return HAYU(ctx, title)
+
+    def __init__(self, ctx: click.Context, title: str) -> None:
+        self.title = title
+        try:
+            self.content_type, self.content_id = self.parse_title(title)
+        except ValueError:
+            parsed = urlsplit(title)
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
+                raise
+            # Bare free text is kept for search(); get_titles fails closed on it.
+            self.content_type, self.content_id = "query", title
+        self._glt: str | None = None
+        self._jwt: str | None = None
+        self._jwt_exp: int = 0
+        self._mpx_token: str | None = None
+        self._mpx_exp: float = 0.0
+        super().__init__(ctx)
+
+    @classmethod
+    def parse_title(cls, title: str) -> tuple[str, str]:
+        parsed = urlsplit(title)
+        if parsed.scheme != "https" or parsed.hostname not in cls.HOSTS:
+            raise ValueError("Expected a Hayu show, season, or episode URL")
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) == 2 and parts[0] == "show" and parts[1].isdigit():
+            return "show", parts[1]
+        if len(parts) == 3 and parts[0] == "show" and parts[2].isdigit() and parts[1] in {"season", "episode"}:
+            return parts[1], parts[2]
+        # Legacy /watch/episode/{show-slug}/{episode-slug}/{id} redirects to /show/episode/{id}.
+        if len(parts) == 5 and parts[0] == "watch" and parts[1] == "episode" and parts[4].isdigit():
+            return "episode", parts[4]
+        raise ValueError("Expected a Hayu show, season, or episode URL")
+
+    def endpoint(self, name: str, **values: str) -> str:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        return require_string(endpoints.get(name), f"{name} endpoint").format(**values)
+
+    def gigya_config(self, name: str) -> object:
+        gigya = require_object(self.config.get("gigya"), "Gigya configuration")
+        return require_string(gigya.get(name), f"Gigya {name}")
+
+    def mpx_template(self, name: str, **values: str) -> str:
+        mpx = require_object(self.config.get("mpx"), "MPX configuration")
+        return require_string(mpx.get(name), f"MPX {name}").format(**values)
+
+    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        super().authenticate(cookies, credential)
+        cookie_name = f"glt_{self.gigya_config('site_id')}"
+        source = cookies or self.session.cookies
+        glt = next((cookie.value for cookie in source if cookie.name == cookie_name), None)
+        if not glt:
+            raise ValueError(f"Hayu cookies must include the {cookie_name} Gigya login-token cookie")
+        if not next(
+            (
+                cookie.value
+                for cookie in source
+                if cookie.name == "gmid" and cookie.domain.lstrip(".") == "idp.hayu.com"
+            ),
+            None,
+        ):
+            raise ValueError("Hayu cookies must include the idp.hayu.com gmid session cookie")
+        if glt != self._glt:
+            # A new login token means a new account: drop every token the old one minted.
+            self._jwt = None
+            self._jwt_exp = 0
+            self._mpx_token = None
+            self._mpx_exp = 0.0
+        self._glt = glt
+        self._mpx_token = self.mpx_token()
+
+    def mpx_token(self) -> str:
+        if self._mpx_token and time.time() < self._mpx_exp:
+            return self._mpx_token
+        if not self._glt:
+            raise ValueError("Hayu is not authenticated: no Gigya login token")
+        response = self.session.post(
+            self.endpoint("authorize"),
+            headers={"Authorization": f"Bearer {self.gigya_jwt()}"},
+            json={},
+        )
+        response.raise_for_status()
+        payload = self.api_payload(response.json(), "authorize")
+        self._mpx_token = require_string(payload.get("token"), "MPX token")
+        duration = require_int(payload.get("duration"), "MPX token duration")
+        guard = require_int(
+            require_object(self.config.get("mpx"), "MPX configuration").get("token_guard_seconds"),
+            "MPX token guard",
+        )
+        self._mpx_exp = time.time() + duration - guard
+        return self._mpx_token
+
+    def gigya_jwt(self) -> str:
+        if self._jwt and time.time() < self._jwt_exp:
+            return self._jwt
+        gigya = require_object(self.config.get("gigya"), "Gigya configuration")
+        # The web SDK posts the login token to the idp.hayu.com Gigya endpoint; the
+        # browser's idp.hayu.com cookies (gmid, ucid) ride the shared session cookie jar.
+        response = self.session.post(
+            self.endpoint("jwt"),
+            data={
+                "APIKey": require_string(gigya.get("site_id"), "Gigya site ID"),
+                "login_token": self.login_token(require_string(self._glt, "Gigya login token")),
+                "expiration": require_int(gigya.get("jwt_expiration"), "Gigya JWT expiration"),
+                "fields": require_string(gigya.get("jwt_fields"), "Gigya JWT fields"),
+            },
+        )
+        response.raise_for_status()
+        payload = self.api_payload(response.json(), "Gigya JWT")
+        self._jwt = require_string(payload.get("id_token"), "Gigya JWT")
+        self._jwt_exp = self.jwt_expiration(self._jwt)
+        return self._jwt
+
+    @staticmethod
+    def login_token(glt: str) -> str:
+        """The glt cookie is percent-encoded and ends with a |UUID= suffix; the web SDK
+        percent-decodes the value and strips the suffix before posting it as login_token."""
+        return unquote(glt).split("|", 1)[0]
+
+    @staticmethod
+    def jwt_expiration(token: str) -> int:
+        """Read the exp claim without verifying; the token goes back to its issuer anyway."""
+        try:
+            segment = token.split(".")[1]
+            padded = segment + "=" * (-len(segment) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded))
+        except (IndexError, ValueError) as error:
+            raise ValueError("Hayu returned an unreadable Gigya JWT") from error
+        return require_int(payload.get("exp"), "Gigya JWT expiry")
+
+    @staticmethod
+    def api_payload(value: object, name: str) -> JsonObject:
+        payload = require_object(value, f"{name} response")
+        if payload.get("success") is False or require_int(payload.get("statusCode", 200), f"{name} status") >= 400:
+            message = payload.get("message") or payload.get("errorMessage") or f"{name} request failed"
+            raise ValueError(f"Hayu: {message}")
+        return payload
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        response = self.session.get(self.endpoint("search", query=quote(self.title, safe="")))
+        response.raise_for_status()
+        payload = self.api_payload(response.json(), "search")
+        if payload.get("shows") is None:
+            return
+        shows = require_object(payload.get("shows"), "search shows")
+        for item in require_list(shows.get("items") or [], "search results"):
+            result = require_object(item, "search result")
+            show_id = identifier(result.get("id"), "search result ID")
+            yield SearchResult(
+                id_=show_id,
+                title=require_string(result.get("title"), "search result title"),
+                description=result.get("description") if isinstance(result.get("description"), str) else None,
+                label="show",
+                url=f"https://www.hayu.com/show/{show_id}",
+            )
+
+    def get_titles(self) -> Titles_T:
+        if self.content_type == "query":
+            raise ValueError(f"Hayu titles must be a show, season, or episode URL, not a search query: {self.title!r}")
+        if self.content_type == "show":
+            show_title, items = self.show_titles(self.content_id)
+        elif self.content_type == "season":
+            items = self.season_items(self.content_id)
+            first_episode = next((item for item in items if self.is_episode(item)), None)
+            if first_episode is None:
+                raise ValueError("Hayu returned a season with no episodes")
+            show_title = self.episode_show_title(identifier(first_episode.get("id"), "episode ID"))
+        else:
+            episode = self.episode(self.content_id)
+            show_title = require_string(
+                require_object(episode.get("show"), "episode show").get("title"), "episode show title"
+            )
+            items = self.season_items(identifier(episode.get("seasonId"), "episode season ID"))
+        return Series(
+            [self.episode_title(item, show_title) for item in items if self.is_episode(item)]
+        )
+
+    def show_titles(self, show_id: str) -> tuple[str, list[JsonObject]]:
+        response = self.session.get(self.endpoint("show", show_id=show_id))
+        response.raise_for_status()
+        payload = self.api_payload(response.json(), "show")
+        header = require_object(payload.get("header"), "show header")
+        show = require_object(header.get("show"), "show")
+        show_title = require_string(show.get("title"), "show title")
+        items: list[JsonObject] = []
+        for season in require_list(payload.get("seasons"), "show seasons"):
+            entry = require_object(season, "show season")
+            items.extend(self.season_items(identifier(entry.get("id"), "season ID")))
+        return show_title, items
+
+    def season_items(self, season_id: str) -> list[JsonObject]:
+        response = self.session.get(self.endpoint("season", season_id=season_id))
+        response.raise_for_status()
+        payload = self.api_payload(response.json(), "season")
+        return [
+            require_object(item, "season episode")
+            for item in require_list(payload.get("items"), "season episodes")
+        ]
+
+    def episode(self, episode_id: str) -> JsonObject:
+        response = self.session.get(self.endpoint("episode", episode_id=episode_id))
+        response.raise_for_status()
+        return self.api_payload(response.json(), "episode")
+
+    def episode_show_title(self, episode_id: str) -> str:
+        episode = self.episode(episode_id)
+        return require_string(require_object(episode.get("show"), "episode show").get("title"), "episode show title")
+
+    @staticmethod
+    def is_episode(item: JsonObject) -> bool:
+        # isAvailable is an auth-state flag (false for every item when anonymous), not a filter.
+        return item.get("subtype") == "episode" and item.get("isTrailer") is not True
+
+    def episode_title(self, item: JsonObject, show_title: str) -> Episode:
+        return Episode(
+            id_=identifier(item.get("id"), "episode ID"),
+            service=self.__class__,
+            title=show_title,
+            season=require_int(item.get("tvSeasonNumber"), "episode season number"),
+            number=require_int(item.get("tvSeasonEpisodeNumber"), "episode number"),
+            name=item.get("episodeTitle") if isinstance(item.get("episodeTitle"), str) else None,
+            language=Language.get("en"),
+            data={"media_url": require_string(item.get("mediaUrl"), "episode media URL")},
+        )
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        title_data = require_object(title.data, "title data")
+        media_url = require_string(title_data.get("media_url"), "episode media URL")
+        parsed_media_url = urlsplit(media_url)
+        if (
+            parsed_media_url.scheme != "https"
+            or parsed_media_url.hostname != "link.theplatform.eu"
+            or parsed_media_url.username
+            or parsed_media_url.password
+        ):
+            raise ValueError("Hayu episode media URL must use HTTPS on link.theplatform.eu")
+        try:
+            response = self.session.get(
+                self.mpx_template("release_url", media_url=media_url, auth_token=self.mpx_token())
+            )
+            response.raise_for_status()
+        except RequestException:
+            raise ValueError("Hayu playback request failed") from None
+        manifest_url, release_pid = self.parse_smil(response.content)
+        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        for track in tracks:
+            track.data["hayu_release_pid"] = release_pid
+        return tracks
+
+    @staticmethod
+    def parse_smil(content: bytes) -> tuple[str, str]:
+        try:
+            smil = ElementTree.fromstring(content)
+        except ElementTree.ParseError as error:
+            raise ValueError("Hayu returned an unreadable playback SMIL") from error
+        # The web player's own parse: the first <video src> is the manifest, a bare <ref src>
+        # is the fallback, and a <ref title> carries the provider's error (e.g. InvalidAuthToken).
+        refs = [element for element in smil.iter() if element.tag.rsplit("}", 1)[-1] in {"video", "ref"}]
+        media = next(
+            (element for element in refs if element.tag.rsplit("}", 1)[-1] == "video" and element.get("src")),
+            None,
+        )
+        if media is None:
+            first = refs[0] if refs else None
+            if first is not None and first.get("title"):
+                raise ValueError(f"Hayu playback failed: {first.get('title')}")
+            if first is None or not first.get("src"):
+                raise ValueError("Hayu returned a playback SMIL with no manifest")
+            media = first
+        manifest_url = require_string(media.get("src"), "manifest URL")
+        tracking = next(
+            (
+                element.get("value")
+                for element in smil.iter()
+                if element.tag.rsplit("}", 1)[-1] == "param"
+                and element.get("name") == "trackingData"
+                and element.get("value")
+            ),
+            None,
+        )
+        release_pid = re.search(r"pid=([^|]+)", tracking or "")
+        if not release_pid:
+            raise ValueError("Hayu returned a playback SMIL with no releasePid")
+        return manifest_url, release_pid.group(1)
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        return Chapters()
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: object) -> bytes:
+        release_pid = require_string(getattr(track, "data", {}).get("hayu_release_pid"), "release PID")
+        try:
+            response = self.session.post(
+                self.mpx_template("license_url", auth_token=self.mpx_token(), release_pid=release_pid),
+                data=challenge,
+            )
+            response.raise_for_status()
+        except RequestException:
+            raise ValueError("Hayu licence request failed") from None
+        return response.content
