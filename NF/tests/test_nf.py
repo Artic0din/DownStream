@@ -442,6 +442,52 @@ def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pyt
     ]
 
 
+def tracks_service_with(manifest: dict[str, object]) -> NF:
+    service = make_service(
+        FakeResponse(
+            {
+                "video": {
+                    "id": 80057281,
+                    "type": "movie",
+                    "title": "The Movie",
+                    "year": 2025,
+                }
+            }
+        )
+    )
+    service._msl = FakeMsl(manifest)
+    return service
+
+
+def test_get_tracks_rejects_a_video_stream_with_no_urls() -> None:
+    # An empty urls list must fail with a clear error, not an IndexError.
+    manifest = manifest_payload()
+    manifest["video_tracks"][0]["streams"][0]["urls"] = []
+    service = tracks_service_with(manifest)
+
+    with pytest.raises(ValueError, match="no video URLs"):
+        service.get_tracks(service.get_titles()[0])
+
+
+def test_get_tracks_rejects_an_audio_stream_with_no_urls() -> None:
+    manifest = manifest_payload()
+    manifest["audio_tracks"][0]["streams"][0]["urls"] = []
+    service = tracks_service_with(manifest)
+
+    with pytest.raises(ValueError, match="no audio URLs"):
+        service.get_tracks(service.get_titles()[0])
+
+
+def test_get_tracks_rejects_a_zero_framerate_scale() -> None:
+    # A zero scale must fail with a clear error, not a ZeroDivisionError.
+    manifest = manifest_payload()
+    manifest["video_tracks"][0]["streams"][0]["framerate_scale"] = 0
+    service = tracks_service_with(manifest)
+
+    with pytest.raises(ValueError, match="frame-rate scale"):
+        service.get_tracks(service.get_titles()[0])
+
+
 def tracks_with_subtitle_download(download: dict[str, object]) -> Tracks:
     service = make_service(
         FakeResponse(

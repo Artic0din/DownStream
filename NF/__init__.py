@@ -148,6 +148,13 @@ def require_list(value: object, label: str) -> list[object]:
     return value
 
 
+def require_non_empty_list(value: object, label: str) -> list[object]:
+    items = require_list(value, label)
+    if not items:
+        raise ValueError(f"Netflix returned no {label}")
+    return items
+
+
 def require_string(value: object, label: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Netflix returned invalid {label}")
@@ -756,13 +763,14 @@ class NF(Service):
             for stream_value in require_list(group.get("streams"), "video streams"):
                 stream = require_object(stream_value, "video stream")
                 profile = require_string(stream.get("content_profile"), "video profile")
-                urls = require_list(stream.get("urls"), "video URLs")
+                urls = require_non_empty_list(stream.get("urls"), "video URLs")
                 url = require_string(require_object(urls[0], "video URL").get("url"), "video URL")
                 fps = None
                 if "framerate_value" in stream and "framerate_scale" in stream:
-                    fps = require_number(stream.get("framerate_value"), "frame rate") / require_number(
-                        stream.get("framerate_scale"), "frame-rate scale"
-                    )
+                    framerate_scale = require_number(stream.get("framerate_scale"), "frame-rate scale")
+                    if framerate_scale <= 0:
+                        raise ValueError("Netflix returned invalid frame-rate scale")
+                    fps = require_number(stream.get("framerate_value"), "frame rate") / framerate_scale
                 tracks.add(
                     Video(
                         id_=require_string(stream.get("downloadable_id"), "video ID"),
@@ -795,7 +803,7 @@ class NF(Service):
             language = Language.get(self.LANGUAGE_OVERRIDES.get(language_code, language_code))
             for stream_value in require_list(audio.get("streams"), "audio streams"):
                 stream = require_object(stream_value, "audio stream")
-                urls = require_list(stream.get("urls"), "audio URLs")
+                urls = require_non_empty_list(stream.get("urls"), "audio URLs")
                 url = require_string(require_object(urls[0], "audio URL").get("url"), "audio URL")
                 profile = require_string(stream.get("content_profile"), "audio profile")
                 tracks.add(

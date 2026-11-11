@@ -813,6 +813,72 @@ def test_direct_episode_url_maps_one_episode_without_show_lookup() -> None:
     assert [call[:2] for call in session.calls] == [("GET", f"{VIDEOS_URL}/tpv123")]
 
 
+def test_movie_url_on_the_www_host_is_accepted() -> None:
+    # www.10.com.au 301-redirects to the apex host; a pasted www URL must not
+    # be rejected before any request.
+    title_url = "https://www.10.com.au/example-movie"
+    session = FakeSession()
+    session.add(
+        "GET",
+        title_url,
+        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"movie"}};'),
+    )
+    session.add(
+        "GET",
+        f"{SHOWS_URL}/movie",
+        FakeResponse(
+            [
+                {
+                    "subtitle": "Movie",
+                    "seasons": [{"menuItems": [{"apiEndpoint": "https://10.com.au/api/movie"}]}],
+                }
+            ]
+        ),
+    )
+    session.add(
+        "GET",
+        "https://10.com.au/api/movie",
+        FakeResponse([{"id": "movie-1", "title": "Example Movie", "season": 2025}]),
+    )
+    service = make_service(title=title_url, session=session)
+
+    movies = list(service.get_titles())
+
+    assert len(movies) == 1
+    assert (movies[0].name, movies[0].year) == ("Example Movie", 2025)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "label"),
+    [
+        ("season", None, "season number"),
+        ("season", "one", "season number"),
+        # Kody review on #217: negative ints produced invalid identifiers even
+        # though the equivalent strings are rejected by isdigit().
+        ("season", -1, "season number"),
+        ("episode", None, "episode number"),
+        ("episode", "x", "episode number"),
+        ("episode", -2, "episode number"),
+    ],
+)
+def test_episode_rejects_a_missing_or_non_numeric_season_or_episode_number(
+    field: str, value: object, label: str
+) -> None:
+    # Bad catalogue data must fail loudly here, not silently become S00/E00.
+    service = make_service()
+    payload: dict[str, object] = {
+        "id": "episode-1",
+        "tvShow": "Example Show",
+        "season": 1,
+        "episode": 2,
+        "vodTitle": "Example Show - First Episode",
+    }
+    payload[field] = value
+
+    with pytest.raises(ValueError, match=f"TEN returned invalid {label}"):
+        service._episode_from_data(payload)
+
+
 @pytest.mark.parametrize("dai_auth", [None, "test-dai-auth"])
 def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     monkeypatch: pytest.MonkeyPatch,

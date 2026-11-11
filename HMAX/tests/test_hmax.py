@@ -276,6 +276,93 @@ def test_get_titles_maps_only_playable_show_episodes() -> None:
     ]
 
 
+def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
+    # Kody review on #217: an attribute-less video in a season-filtered
+    # episode-collection fetch is an episode by provenance — extras carry
+    # no seasonNumber and never appear there — so broken metadata must
+    # abort the listing rather than silently shorten the season.
+    content_url = "https://api.example.test/cms/routes/show/show-id?include=default"
+    season_url = (
+        "https://api.example.test/cms/collections/episodes-collection"
+        "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
+    )
+    season_two = {
+        "included": [
+            {
+                "id": "episode-broken",
+                "type": "video",
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": "edit-broken"}},
+                },
+            }
+        ]
+    }
+    session = FakeSession(
+        {
+            ("GET", content_url): FakeResponse(payload=episode_payload()),
+            ("GET", season_url): FakeResponse(payload=season_two),
+        }
+    )
+    service = service_with("show/show-id", session)
+
+    with pytest.raises(ValueError, match="video attributes"):
+        service.get_titles()
+
+
+def test_get_titles_skips_an_attributeless_playable_extra() -> None:
+    # Kody review on #217: trailers and extras can carry their own
+    # playable edits, so an attribute-less video in the default include
+    # cannot be confirmed as an episode — aborting the listing over a
+    # broken extra would kill an otherwise complete series.
+    content_url = "https://api.example.test/cms/routes/show/show-id?include=default"
+    season_url = (
+        "https://api.example.test/cms/collections/episodes-collection"
+        "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
+    )
+    season_two = {
+        "included": [
+            {
+                "id": "episode-3",
+                "type": "video",
+                "attributes": {
+                    "videoType": "EPISODE",
+                    "name": "Third",
+                    "seasonNumber": 2,
+                    "episodeNumber": 1,
+                    "airDate": "2026-11-03T00:01:00Z",
+                },
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": "edit-3"}},
+                },
+            }
+        ]
+    }
+    payload = episode_payload()
+    payload["included"].append(
+        {
+            "id": "extra-broken",
+            "type": "video",
+            "relationships": {
+                "show": {"data": {"id": "show-id"}},
+                "edit": {"data": {"id": "edit-broken"}},
+            },
+        }
+    )
+    session = FakeSession(
+        {
+            ("GET", content_url): FakeResponse(payload=payload),
+            ("GET", season_url): FakeResponse(payload=season_two),
+        }
+    )
+    service = service_with("show/show-id", session)
+
+    titles = service.get_titles()
+
+    assert [title.id for title in titles] == ["episode-1", "episode-2", "episode-3"]
+
+
 def test_get_titles_maps_a_playable_movie() -> None:
     content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
     payload = {
@@ -303,6 +390,162 @@ def test_get_titles_maps_a_playable_movie() -> None:
     assert titles[0].id == "movie-id"
     assert titles[0].name == "Example Movie"
     assert titles[0].year == 2025
+    assert titles[0].data == {"edit_id": "feature-edit"}
+
+
+def test_get_titles_skips_a_trailer_with_a_null_edit_relation() -> None:
+    # JSON:API sends an empty to-one relation as "edit": {"data": null}; a
+    # trailer or bonus item like that must not kill the whole movie listing.
+    content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
+    payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "generic-movie-blueprint-page", "title": "Example Movie"},
+            },
+            {
+                "id": "trailer-id",
+                "type": "video",
+                "attributes": {"videoType": "TRAILER"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": None},
+                },
+            },
+            {
+                "id": "feature-id",
+                "type": "video",
+                "attributes": {"videoType": "FEATURE", "airDate": "2025-05-04T00:01:00Z"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "feature-edit"}},
+                },
+            },
+        ]
+    }
+    service = service_with("movie/movie-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    assert titles[0].data == {"edit_id": "feature-edit"}
+
+
+def test_get_titles_selects_the_feature_over_a_playable_trailer() -> None:
+    # Kody review on #217: once null-edit trailers are skipped, a trailer that
+    # DOES have an edit relation would be picked as the playable movie. Only
+    # feature-typed items may be selected.
+    content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
+    payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "generic-movie-blueprint-page", "title": "Example Movie"},
+            },
+            {
+                "id": "trailer-id",
+                "type": "video",
+                "attributes": {"videoType": "TRAILER"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "trailer-edit"}},
+                },
+            },
+            {
+                "id": "feature-id",
+                "type": "video",
+                "attributes": {"videoType": "FEATURE", "airDate": "2025-05-04T00:01:00Z"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "feature-edit"}},
+                },
+            },
+        ]
+    }
+    service = service_with("movie/movie-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    assert titles[0].data == {"edit_id": "feature-edit"}
+
+
+def test_get_titles_skips_an_unplayable_video_without_attributes() -> None:
+    # Kody review on #217: `_video_type` requires `attributes`, so an
+    # unplayable item without them raised before `_edit_id` could skip it,
+    # aborting the listing even when a playable feature followed. The edit
+    # check must run first.
+    content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
+    payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "generic-movie-blueprint-page", "title": "Example Movie"},
+            },
+            {
+                "id": "broken-id",
+                "type": "video",
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": None},
+                },
+            },
+            {
+                "id": "feature-id",
+                "type": "video",
+                "attributes": {"videoType": "FEATURE", "airDate": "2025-05-04T00:01:00Z"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "feature-edit"}},
+                },
+            },
+        ]
+    }
+    service = service_with("movie/movie-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    assert titles[0].data == {"edit_id": "feature-edit"}
+
+
+def test_get_titles_skips_a_trailer_with_a_null_edit() -> None:
+    # Kody review on #217: JSON:API can send the whole to-one relation as
+    # "edit": null; _edit_id raised on it before the type check could skip
+    # the trailer, aborting the listing even when a playable feature
+    # followed.
+    content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
+    payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "generic-movie-blueprint-page", "title": "Example Movie"},
+            },
+            {
+                "id": "trailer-id",
+                "type": "video",
+                "attributes": {"videoType": "TRAILER"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": None,
+                },
+            },
+            {
+                "id": "feature-id",
+                "type": "video",
+                "attributes": {"videoType": "FEATURE", "airDate": "2025-05-04T00:01:00Z"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "feature-edit"}},
+                },
+            },
+        ]
+    }
+    service = service_with("movie/movie-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
     assert titles[0].data == {"edit_id": "feature-edit"}
 
 

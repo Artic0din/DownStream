@@ -315,18 +315,54 @@ class HMAX(Service):
         title_name = self._title_name(included)
 
         if self.content_type == "show":
-            included.extend(self._other_seasons(included))
+            season_items = self._other_seasons(included)
+            included.extend(season_items)
             videos_by_id = {
                 require_string(item.get("id"), "video ID"): item for item in included if self._belongs_to_content(item)
             }
             videos = list(videos_by_id.values())
-            episodes = [self._episode(item, title_name) for item in videos if self._video_type(item) == "EPISODE"]
+            # A season-filtered collection fetch is the episodes rail, so
+            # every video it returns is an episode by provenance — extras
+            # carry no seasonNumber and never appear there. An
+            # unclassifiable but playable item from a season fetch is a
+            # broken episode: abort rather than silently shorten the
+            # season. The default include mixes episodes with show-level
+            # extras, which share the same shape, so unclassifiable items
+            # there are skipped instead of aborting a complete series
+            # (Kody review on #217).
+            episode_ids = {item.get("id") for item in season_items}
+            episodes: list[Episode] = []
+            for item in videos:
+                video_type = self._video_type(item)
+                if video_type == "EPISODE":
+                    episodes.append(self._episode(item, title_name))
+                elif (
+                    video_type is None
+                    and item.get("id") in episode_ids
+                    and not isinstance(item.get("attributes"), dict)
+                    and self._edit_id(item)
+                ):
+                    require_object(item.get("attributes"), "video attributes")
             if not episodes:
                 raise ValueError(f"HBO Max returned no episodes for {self.content_id}")
             return Series(episodes)
 
         videos = [item for item in included if self._belongs_to_content(item)]
-        playable = next((item for item in videos if self._edit_id(item)), None)
+        playable = next(
+            (
+                item
+                for item in videos
+                # A trailer or bonus extra can carry its own playable edit;
+                # only the feature itself may be selected as the movie. The
+                # type check runs first so a trailer's empty edit relation
+                # is never inspected; both helpers tolerate stub items (no
+                # attributes, a null edit) by returning None instead of
+                # raising, so a broken stub cannot abort the listing while
+                # a playable feature follows.
+                if self._video_type(item) not in ("TRAILER", "EXTRA") and self._edit_id(item)
+            ),
+            None,
+        )
         if not playable:
             raise ValueError(f"HBO Max returned no playable movie for {self.content_id}")
         attributes = require_object(playable.get("attributes"), "movie attributes")
@@ -404,14 +440,27 @@ class HMAX(Service):
 
     @staticmethod
     def _video_type(item: JsonObject) -> str | None:
-        value = require_object(item.get("attributes"), "video attributes").get("videoType")
+        attributes = item.get("attributes")
+        if not isinstance(attributes, dict):
+            # An unplayable stub may carry no attributes at all; treat it
+            # as untyped rather than aborting the listing.
+            return None
+        value = attributes.get("videoType")
         return value if isinstance(value, str) else None
 
     @staticmethod
     def _edit_id(item: JsonObject) -> str | None:
         relationships = require_object(item.get("relationships", {}), "video relationships")
-        edit = require_object(relationships.get("edit", {}), "edit relationship")
-        data = require_object(edit.get("data", {}), "edit relationship data")
+        edit = relationships.get("edit")
+        if not isinstance(edit, dict):
+            # JSON:API can send the whole empty to-one relation as
+            # "edit": null; a trailer or bonus item like that has no
+            # playable edit.
+            return None
+        data = edit.get("data")
+        if not isinstance(data, dict):
+            # The equally common empty shape is "edit": {"data": null}.
+            return None
         value = data.get("id")
         return value if isinstance(value, str) and value else None
 

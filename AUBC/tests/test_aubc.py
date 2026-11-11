@@ -287,6 +287,8 @@ def test_title_url_parser_accepts_canonical_show_and_video_urls() -> None:
         "MP2638H031C00GN1",
     )
     assert AUBC.parse_title_url("https://iview.abc.net.au/show/bad-company") == ("show", "bad-company")
+    # The season page a browser shows for a series still identifies the show.
+    assert AUBC.parse_title_url("https://iview.abc.net.au/show/utopia/series/1") == ("show", "utopia")
 
     with pytest.raises(ValueError, match="ABC iview show or video URL"):
         AUBC.parse_title_url("https://example.com/video/CO1211V001S00")

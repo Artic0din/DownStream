@@ -32,7 +32,7 @@ class TEN(Service):
     AUTH_METHODS = ("credentials",)
 
     TITLE_RE = re.compile(
-        r"^https://10\.com\.au/[a-z0-9-]+"
+        r"^https://(?:www\.)?10\.com\.au/[a-z0-9-]+"
         r"(?:/episodes/(?:season-)?[a-z0-9-]+/(?:episode-)?[a-z0-9-]+/(?P<id>[a-z0-9]+))?/?$"
     )
 
@@ -407,16 +407,27 @@ class TEN(Service):
             id_=episode.get("id"),
             service=self.__class__,
             title=episode.get("tvShow"),
-            season=self._number(episode.get("season")),
-            number=self._number(episode.get("episode")),
+            season=self._number(episode.get("season"), "season number"),
+            number=self._number(episode.get("episode"), "episode number"),
             name=name,
             language=ORIGINAL_LANGUAGE,
             data=episode,
         )
 
     @staticmethod
-    def _number(value: object) -> int:
-        return int(value) if isinstance(value, (int, str)) and str(value).isdigit() else 0
+    def _number(value: object, name: str) -> int:
+        # Bad catalogue data must fail loudly here, not silently become S00/E00.
+        if isinstance(value, bool):
+            raise ValueError(f"TEN returned invalid {name}")
+        if isinstance(value, int):
+            # Negative ints must fail like the equivalent strings (isdigit
+            # rejects "-1"): they produce invalid S-1/E-1 identifiers.
+            if value < 0:
+                raise ValueError(f"TEN returned invalid {name}")
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+        raise ValueError(f"TEN returned invalid {name}")
 
     @staticmethod
     def _provider_url(url: str, name: str) -> str:

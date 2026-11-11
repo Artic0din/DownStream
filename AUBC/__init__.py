@@ -93,7 +93,7 @@ class AUBC(Service):
         video_match = re.fullmatch(r"(?:/[^/]+)*/video/(?P<id>[A-Za-z0-9]{4,})/?", parsed.path)
         if video_match:
             return "video", video_match.group("id")
-        show_match = re.fullmatch(r"/show/(?P<id>[A-Za-z0-9_-]+)/?", parsed.path)
+        show_match = re.fullmatch(r"/show/(?P<id>[A-Za-z0-9_-]+)(?:/series/\d+)?/?", parsed.path)
         if show_match:
             return "show", show_match.group("id")
         raise ValueError("Expected an ABC iview show or video URL")
