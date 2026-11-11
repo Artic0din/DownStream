@@ -43,7 +43,6 @@ The first configured source defining a tag wins.
 BINGE authenticates with a private session file created by its bootstrap flow (see below), not with cookies or a stored password.
 DSNP accepts a stored password, or the same kind of private session file from its bootstrap flow.
 AMZN negotiates Widevine or PlayReady from the loaded CDM.
-TEN also needs its provider `api_key` in private configuration (see below).
 
 ## Availability
 
@@ -127,16 +126,6 @@ services:
 Keep the session file and account credentials outside this repository, and never commit or log them.
 
 NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
-
-TEN also requires its public client signing value in private configuration:
-
-```yaml
-services:
-  TEN:
-    api_key: <provider client signing value>
-```
-
-Keep the signing value and account credentials outside this repository.
 
 ## Development
 

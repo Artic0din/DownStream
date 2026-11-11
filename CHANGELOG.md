@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Documentation
 
+- Removed the obsolete TEN `api_key` setup instructions; the current timestamp-header login does not read a private signing value.
 - Refreshed the README open-issues line: AMZN [#80](https://github.com/Artic0din/Molt/issues/80) is closed with the 1080p vault-CDM path verified downloading (licence gating is CDM-family dependent, follow-ups in [#118](https://github.com/Artic0din/Molt/issues/118)), and DSNP's above-720p work now points at [#136](https://github.com/Artic0din/Molt/issues/136).
 
 ### Added
