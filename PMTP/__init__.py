@@ -237,6 +237,9 @@ class PMTP(Service):
                 content_slug = "/movies/video/" + result.get("movie_content_id")+"/"
             elif result.get("term_type") == "show":
                 content_slug = result.get("path")
+            else:
+                # Sports, collections, and other term types have no movie/show URL shape.
+                continue
             content_url = urljoin(self.region_config["base_url"], content_slug)
             available_features=result.get("premiumFeatures", [])
             #search api usually returns correct premium features but result for some content doesn't have correct info, check tracks of content manually.

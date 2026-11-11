@@ -656,3 +656,49 @@ class TestGetTracksUrlGuard:
             mock_hls.from_url.return_value.to_tracks.return_value = tracks
             result = service.get_tracks(self.make_title({"streamingUrl": "https://vod.example.com/x/master.m3u8"}))
         assert result is tracks
+
+
+class TestSearchTermTypes:
+    """#167: mixed-type search results must not crash the whole search."""
+
+    def make_search_service(self, terms: list) -> PMTP:
+        service = make_service()
+        service.title = "landman"
+        service.endpoints = {"search": "https://example.test/search"}
+        service.region_config = {"base_url": "https://www.intl.paramountplus.com"}
+        service.client = FakeClient(FakeResponse({"terms": terms}))
+        return service
+
+    def test_leading_non_movie_non_show_term_does_not_crash(self) -> None:
+        # With no previous iteration to bind content_slug, the first mixed
+        # type raises UnboundLocalError on the unfixed code path.
+        service = self.make_search_service(
+            [
+                {"term_type": "sport", "title": "Match", "cms_id": "c2"},
+                {"term_type": "show", "path": "/shows/landman/", "title": "Landman", "cms_id": "c3"},
+            ]
+        )
+        results = list(service.search())
+        assert [r.title for r in results] == ["Landman"]
+
+    def test_non_movie_non_show_terms_are_skipped(self) -> None:
+        service = self.make_search_service(
+            [
+                {"term_type": "movie", "movie_content_id": "abc123", "title": "Film", "cms_id": "c1"},
+                {"term_type": "sport", "title": "Match", "cms_id": "c2"},
+                {"term_type": "show", "path": "/shows/landman/", "title": "Landman", "cms_id": "c3"},
+            ]
+        )
+        results = list(service.search())
+        assert [r.title for r in results] == ["Film", "Landman"]
+
+    def test_movie_and_show_urls_resolve_against_base(self) -> None:
+        service = self.make_search_service(
+            [
+                {"term_type": "movie", "movie_content_id": "abc123", "title": "Film", "cms_id": "c1"},
+                {"term_type": "show", "path": "/shows/landman/", "title": "Landman", "cms_id": "c3"},
+            ]
+        )
+        results = list(service.search())
+        assert results[0].url == "https://www.intl.paramountplus.com/movies/video/abc123/"
+        assert results[1].url == "https://www.intl.paramountplus.com/shows/landman/"
