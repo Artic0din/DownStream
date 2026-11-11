@@ -30,6 +30,14 @@ from unshackle.core.tracks import Chapters, Tracks, Video
 HDR10PLUS_PROBE_AVAILABLE = find_spec("unshackle.core.utils.hdr10plus") is not None
 
 
+class _PartialSectionError(EnvironmentError):
+    """A section listing failed after some items were already fetched.
+
+    Distinct from a plain EnvironmentError so _fetch_from_configs can tell a
+    real mid-pagination failure (worth re-raising when nothing recovers) from
+    an unrelated config error (legacy silent fallback)."""
+
+
 class PMTP(Service):
     """
     Service code for Paramount+ streaming service (https://paramountplus.com).
@@ -701,10 +709,16 @@ class PMTP(Service):
 
         seen_ids = set()
 
-        first_page_ids = None
-        api_ignores_season = False
+        last_error = None
+        clean_empty = False
 
         for config in configs:
+            # Per-config state: a failed config must not leak partial episodes,
+            # dedup state, the season-detection verdict, or a soft section
+            # failure into the fallback.
+            first_page_ids = None
+            api_ignores_season = False
+            self._section_fetch_failed = False
             self.log.debug(f" + Trying config: {config}")
 
             config_url = f"/apps-api/v2.0/{device_type}/shows/{show_id}/videos/config/{config}.json"
@@ -730,6 +744,10 @@ class PMTP(Service):
                             section_ids.append(result["id"])
 
                 if not section_ids:
+                    # A successful config with no sections is a legitimate
+                    # empty answer and suppresses other configs' failures,
+                    # same as sections that all return zero items.
+                    clean_empty = True
                     continue
 
                 self.log.debug(f" + Found section_ids: {section_ids} with config {config}")
@@ -788,10 +806,32 @@ class PMTP(Service):
                 if episode_list:
                     return episode_list
 
+                # A config that completes with zero items and no failed
+                # section fetch is a legitimate empty answer (clips rail,
+                # unmatched seasons) and suppresses other configs' failures.
+                if not self._section_fetch_failed:
+                    clean_empty = True
+
+            except _PartialSectionError as e:
+                self.log.error(f" + Error with config {config}: {e}")
+                # A real mid-pagination failure is preserved; if no fallback
+                # recovers, it surfaces instead of an empty listing.
+                last_error = e
+                episode_list = []
+                seen_ids = set()
+                continue
+
             except Exception as e:
                 self.log.error(f" + Error with config {config}: {e}")
                 self.log.error(traceback.format_exc())
+                # Unrelated config error (bad JSON, dead endpoint, ...): the
+                # legacy silent fallback — discard and try the next config.
+                episode_list = []
+                seen_ids = set()
                 continue
+
+        if last_error is not None and not clean_empty:
+            raise last_error
 
         return episode_list
 
@@ -824,6 +864,16 @@ class PMTP(Service):
             try:
                 resp = self.client.get(full_url, params=params)
                 if resp.status_code != 200:
+                    if items:
+                        self.log.error(
+                            f" - Section {section_id} page {page} failed with HTTP {resp.status_code} "
+                            f"after {len(items)} items; refusing to return a partial section."
+                        )
+                        raise _PartialSectionError(
+                            f" - Section {section_id} page {page} failed with HTTP {resp.status_code} "
+                            f"after {len(items)} items; refusing to return a partial section."
+                        )
+                    self._section_fetch_failed = True
                     self.log.debug(f" + Section request failed: {resp.status_code}")
                     break
 
@@ -882,7 +932,22 @@ class PMTP(Service):
                     self.log.warning(f" + Too many pages, stopping at {page}")
                     break
 
+            except _PartialSectionError:
+                raise  # raised above inside the try; do not re-wrap
             except Exception as e:
+                if items:
+                    self.log.error(
+                        f" - Section {section_id} page {page} failed after {len(items)} items "
+                        f"({e}); refusing to return a partial section."
+                    )
+                    raise _PartialSectionError(
+                        f" - Section {section_id} page {page} failed after {len(items)} items "
+                        f"({e}); refusing to return a partial section."
+                    ) from e
+                # First-page failure: this config cannot serve the section.
+                # Flag it so the caller does not mistake the empty result for
+                # a cleanly completed (genuinely empty) config.
+                self._section_fetch_failed = True
                 self.log.error(f" + Error fetching section {section_id}: {e}")
                 self.log.debug(traceback.format_exc())
                 break

@@ -702,3 +702,169 @@ class TestSearchTermTypes:
         results = list(service.search())
         assert results[0].url == "https://www.intl.paramountplus.com/movies/video/abc123/"
         assert results[1].url == "https://www.intl.paramountplus.com/shows/landman/"
+
+
+class TestSectionPagination:
+    """#168: a mid-pagination failure must not silently return a partial list."""
+
+    def make_section_service(self, *responses: FakeResponse) -> PMTP:
+        service = make_service()
+        service.config = {"streaming": {"rows": 2}}
+        service.region_config = {"base_url": "https://example.test"}
+        service.client = FakeClient(*responses)
+        return service
+
+    @staticmethod
+    def page(*ids: str) -> FakeResponse:
+        return FakeResponse({"itemList": [{"contentId": i} for i in ids]})
+
+    def test_http_error_after_first_page_raises_instead_of_returning_partial(self) -> None:
+        service = self.make_section_service(self.page("a", "b"), FakeResponse(status_code=500))
+        with pytest.raises(EnvironmentError, match="page 1"):
+            service._fetch_items_from_section("sec-1", "show-1")
+
+    def test_exception_after_first_page_raises_instead_of_returning_partial(self) -> None:
+        service = self.make_section_service(self.page("a", "b"), FakeResponse(None))
+        with pytest.raises(EnvironmentError, match="page 1"):
+            service._fetch_items_from_section("sec-1", "show-1")
+
+    def test_http_error_on_first_page_returns_empty(self) -> None:
+        service = self.make_section_service(FakeResponse(status_code=500))
+        assert service._fetch_items_from_section("sec-1", "show-1") == []
+
+    def test_complete_pagination_collects_all_pages(self) -> None:
+        service = self.make_section_service(self.page("a", "b"), self.page("c"))
+        items = service._fetch_items_from_section("sec-1", "show-1")
+        assert [i["contentId"] for i in items] == ["a", "b", "c"]
+
+
+class TestConfigFallback:
+    """#168 (Kody review on PR #206): a failed config must not leave partial
+    episodes, season-detection state, or a swallowed error for the fallback
+    configs that follow it."""
+
+    def make_config_service(self, *responses: FakeResponse) -> PMTP:
+        service = make_service()
+        service.config = {"streaming": {"rows": 2}}
+        service.region_config = {"base_url": "https://example.test"}
+        service.client = FakeClient(*responses)
+        return service
+
+    @staticmethod
+    def config_payload(*section_ids: str, display_seasons: bool = False) -> FakeResponse:
+        return FakeResponse(
+            {
+                "success": True,
+                "sectionIds": list(section_ids),
+                "videoSectionMetadata": [
+                    {"sectionId": section_id, "display_seasons": display_seasons} for section_id in section_ids
+                ],
+            }
+        )
+
+    @staticmethod
+    def item(content_id: str, **extra: object) -> dict:
+        return {"contentId": content_id, "fullEpisode": True, **extra}
+
+    def test_error_surfaces_when_every_config_fails(self) -> None:
+        service = self.make_config_service(
+            self.config_payload("s1", "s2"),
+            FakeResponse({"itemList": [self.item("a")]}),  # s1 completes (< rows)
+            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),  # s2 page 0 (== rows)
+            FakeResponse(status_code=500),  # s2 page 1 dies mid-pagination
+            self.config_payload("sB"),
+            FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),  # sB page 0
+            FakeResponse(status_code=500),  # sB page 1 dies too
+        )
+        with pytest.raises(EnvironmentError, match="partial"):
+            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False)
+
+    def test_clean_empty_fallback_suppresses_pagination_error(self) -> None:
+        # Sol review R2 on PR #206: a config that completes cleanly with zero
+        # items is a legitimate empty answer (clips rail, unmatched season
+        # filter), so it suppresses a failed config's error in either order.
+        service = self.make_config_service(
+            self.config_payload("s1", "s2"),
+            FakeResponse({"itemList": [self.item("a")]}),
+            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+            FakeResponse(status_code=500),
+            self.config_payload("sB"),
+            FakeResponse({"itemList": []}),  # fallback completes cleanly, empty
+        )
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+
+    def test_clean_empty_first_config_suppresses_later_error(self) -> None:
+        service = self.make_config_service(
+            self.config_payload("sA"),
+            FakeResponse({"itemList": []}),  # first config completes cleanly, empty
+            self.config_payload("sB"),
+            FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),
+            FakeResponse(status_code=500),  # second config dies mid-pagination
+        )
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+
+    def test_fallback_with_failed_section_fetch_is_not_a_clean_empty(self) -> None:
+        # Codex review on PR #206: a fallback whose own section fetch fails on
+        # its first page did not complete cleanly, so it must not suppress the
+        # first config's mid-pagination error.
+        service = self.make_config_service(
+            self.config_payload("s1", "s2"),
+            FakeResponse({"itemList": [self.item("a")]}),
+            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+            FakeResponse(status_code=500),  # cfgA dies mid-pagination
+            self.config_payload("sB"),
+            FakeResponse(status_code=500),  # cfgB's section fails on page 0
+        )
+        with pytest.raises(EnvironmentError, match="partial"):
+            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False)
+
+    def test_empty_sections_fallback_suppresses_pagination_error(self) -> None:
+        # Kody review on PR #206: a successful config whose response yields no
+        # sections is a legitimate empty answer; skipping it without setting
+        # clean_empty wrongly re-raises the earlier pagination error.
+        service = self.make_config_service(
+            self.config_payload("s1"),
+            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+            FakeResponse(status_code=500),  # cfgA dies mid-pagination
+            FakeResponse({"success": True, "sectionIds": []}),  # cfgB: healthy, no sections
+        )
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+
+    def test_unrelated_config_error_keeps_legacy_silent_fallback(self) -> None:
+        # Kody review on PR #206: a config response that is not valid JSON is
+        # not a pagination failure; with no clean fallback the legacy result
+        # is an empty listing, not a raised error.
+        service = self.make_config_service(
+            FakeResponse(None),  # cfgA's config response is invalid JSON
+            FakeResponse(status_code=404),  # cfgB is unavailable
+        )
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+
+    def test_recovering_fallback_is_not_contaminated_by_failed_config(self) -> None:
+        service = self.make_config_service(
+            self.config_payload("s1", "s2"),
+            FakeResponse({"itemList": [self.item("a")]}),
+            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+            FakeResponse(status_code=500),
+            self.config_payload("sB"),
+            FakeResponse({"itemList": [self.item("b1")]}),
+        )
+        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False)
+        assert [i["contentId"] for i in items] == ["b1"]
+
+    def test_season_detection_state_resets_between_configs(self) -> None:
+        service = self.make_config_service(
+            # cfgA: season fetches return identical ids, so the API is judged
+            # season-blind; the unfiltered retry then filters to zero items.
+            self.config_payload("secA", display_seasons=True),
+            FakeResponse({"itemList": [self.item("x1", seasonNum=1)]}),  # season 1
+            FakeResponse({"itemList": [self.item("x1", seasonNum=2)]}),  # season 2 -> overlap
+            FakeResponse({"itemList": [self.item("x1", seasonNum=3)]}),  # unfiltered retry
+            # cfgB: items carry no season fields; a leaked api_ignores_season
+            # would discard them via the client-side season filter.
+            self.config_payload("secB", display_seasons=True),
+            FakeResponse({"itemList": [self.item("b1")]}),  # season 1
+            FakeResponse({"itemList": [self.item("b2")]}),  # season 2
+        )
+        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["1", "2"], {}, False)
+        assert [i["contentId"] for i in items] == ["b1", "b2"]
