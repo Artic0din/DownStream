@@ -221,6 +221,26 @@ def test_get_titles_follows_episode_pagination() -> None:
     ]
 
 
+def test_get_titles_treats_null_episode_actions_as_no_pagination() -> None:
+    payload = series_payload()
+    payload["widgets"]["episodeList"]["actions"] = None
+    service = make_service(FakeResponse(payload))
+
+    titles = service.get_titles()
+
+    assert [episode.id for episode in titles] == ["amzn1.dv.gti.episode-1234"]
+    assert len(service.session.calls) == 1
+
+
+def test_get_titles_rejects_malformed_episode_actions() -> None:
+    payload = series_payload()
+    payload["widgets"]["episodeList"]["actions"] = []
+    service = make_service(FakeResponse(payload))
+
+    with pytest.raises(ValueError, match="Amazon returned invalid episode actions"):
+        service.get_titles()
+
+
 def test_get_tracks_rejects_preroll_when_account_lacks_entitlement() -> None:
     metadata = {
         "enrichments": {
@@ -320,6 +340,51 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
         "https://playback.primevideo.test/playback/prs/GetVodPlaybackResources",
     )
     assert playback_call[2]["params"]["marketplaceID"] == "marketplace-id"
+
+
+def _null_blob_service(**playback_overrides: object) -> AMZN:
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.movie-1234": {
+                "playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}]
+            }
+        }
+    }
+    playback = {
+        "sessionization": {"sessionHandoffToken": "session-token"},
+        "vodPlaybackUrls": {
+            "result": {
+                "playbackUrls": {
+                    "urlSets": [{"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"}],
+                    "urlMetadata": {"streamingProtocol": "DASH"},
+                }
+            }
+        },
+        **playback_overrides,
+    }
+    return make_service(FakeResponse(metadata), FakeResponse(playback))
+
+
+def test_get_tracks_treats_null_timed_text_urls_as_no_subtitles() -> None:
+    service = _null_blob_service(timedTextUrls=None)
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=Language.get("en"), data={})
+    manifest = SimpleNamespace(to_tracks=lambda *, language: Tracks())
+
+    with patch("AMZN.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert len(tracks.subtitles) == 0
+
+
+def test_get_tracks_treats_null_transition_timecodes_as_no_events() -> None:
+    service = _null_blob_service(transitionTimecodes=None)
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=Language.get("en"), data={})
+    manifest = SimpleNamespace(to_tracks=lambda *, language: Tracks())
+
+    with patch("AMZN.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert title.data["amzn_transitions"] == []
 
 
 def _mpd(audio_lang_attr: str) -> str:
@@ -559,6 +624,86 @@ def test_get_chapters_maps_transition_ranges() -> None:
         ("Intro", "00:00:10.000"),
         ("Main Content", "00:01:10.000"),
         ("Credits", "02:00:00.000"),
+    ]
+
+
+def test_get_chapters_converts_float_milliseconds_to_int() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_INTRO", "startTimeMs": 10_000.0, "endTimeMs": 70_000.0},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Intro", "00:00:10.000"),
+        ("Main Content", "00:01:10.000"),
+    ]
+
+
+def test_get_chapters_skips_bad_timestamps_and_keeps_valid_chapters() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_RECAP", "startTimeMs": "30000"},
+                {"eventType": "END_CREDITS", "startTimeMs": 7_200_000},
+                {"eventType": "SKIP_INTRO", "startTimeMs": True, "endTimeMs": 70_000},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Credits", "02:00:00.000"),
+    ]
+
+
+def test_get_chapters_skips_non_finite_timestamps() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_RECAP", "startTimeMs": float("inf")},
+                {"eventType": "SKIP_INTRO", "startTimeMs": 10_000, "endTimeMs": float("nan")},
+                {"eventType": "END_CREDITS", "startTimeMs": 7_200_000},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Intro", "00:00:10.000"),
+        ("Credits", "02:00:00.000"),
+    ]
+
+
+def test_get_chapters_drops_duplicate_timestamps() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_INTRO", "startTimeMs": 10_000, "endTimeMs": 70_000.0},
+                {"eventType": "SKIP_RECAP", "startTimeMs": 70_000},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Intro", "00:00:10.000"),
+        ("Recap", "00:01:10.000"),
     ]
 
 

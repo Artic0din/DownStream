@@ -77,6 +77,11 @@ def require_list(value: object, label: str) -> list[object]:
     return value
 
 
+def optional_object(value: object, label: str) -> JsonObject:
+    """Read an optional object the provider may send as null instead of omitting."""
+    return require_object({} if value is None else value, label)
+
+
 def require_string(value: object, label: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Amazon returned invalid {label}")
@@ -399,7 +404,7 @@ class AMZN(Service):
                     seen_ids.add(episode_id)
 
                 pagination = require_list(
-                    require_object(episode_list.get("actions", {}), "episode actions").get("pagination", []),
+                    optional_object(episode_list.get("actions"), "episode actions").get("pagination", []),
                     "episode pagination",
                 )
                 next_page_token = next(
@@ -597,7 +602,7 @@ class AMZN(Service):
             amzn_data["session_handoff_token"] = session_handoff_token
 
         timed_text = require_object(
-            require_object(playback.get("timedTextUrls", {}), "timed text").get("result", {}), "timed text result"
+            optional_object(playback.get("timedTextUrls"), "timed text").get("result", {}), "timed text result"
         )
         subtitle_entries = require_list(timed_text.get("subtitleUrls", []), "subtitles") + require_list(
             timed_text.get("forcedNarrativeUrls", []), "forced subtitles"
@@ -630,7 +635,7 @@ class AMZN(Service):
             )
         title_data = require_object(title.data, "title data")
         transition_result = require_object(
-            require_object(playback.get("transitionTimecodes", {}), "transition timecodes").get("result", {}),
+            optional_object(playback.get("transitionTimecodes"), "transition timecodes").get("result", {}),
             "transition result",
         )
         title_data["amzn_transitions"] = require_list(transition_result.get("events", []), "transition events")
@@ -724,20 +729,37 @@ class AMZN(Service):
     def get_chapters(self, title: Title_T) -> Chapters:
         title_data = require_object(title.data, "title data")
         events = require_list(title_data.get("amzn_transitions", []), "transition events")
-        chapters: list[Chapter] = []
-        for raw_event in sorted(events, key=lambda item: item.get("startTimeMs", 0) if isinstance(item, dict) else 0):
+
+        def timestamp_ms(value: object) -> int | None:
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return None
+            try:
+                return int(value)
+            except (OverflowError, ValueError):
+                return None
+
+        timed_events: list[tuple[int, JsonObject]] = []
+        for raw_event in events:
             event = require_object(raw_event, "transition event")
-            start = event.get("startTimeMs")
-            if not isinstance(start, (int, float)) or isinstance(start, bool):
+            start = timestamp_ms(event.get("startTimeMs"))
+            if start is None:
                 continue
+            timed_events.append((start, event))
+        markers: list[tuple[int, str]] = []
+        for start, event in sorted(timed_events, key=lambda item: item[0]):
             event_type = event.get("eventType")
             if event_type == "SKIP_INTRO":
-                chapters.append(Chapter(timestamp=start, name="Intro"))
-                end = event.get("endTimeMs")
-                if isinstance(end, (int, float)) and not isinstance(end, bool):
-                    chapters.append(Chapter(timestamp=end, name="Main Content"))
+                markers.append((start, "Intro"))
+                end = timestamp_ms(event.get("endTimeMs"))
+                if end is not None:
+                    markers.append((end, "Main Content"))
             elif event_type == "SKIP_RECAP":
-                chapters.append(Chapter(timestamp=start, name="Recap"))
+                markers.append((start, "Recap"))
             elif event_type == "END_CREDITS":
-                chapters.append(Chapter(timestamp=start, name="Credits"))
-        return Chapters(chapters)
+                markers.append((start, "Credits"))
+        unique_markers: dict[int, str] = {}
+        for timestamp, name in markers:
+            existing = unique_markers.get(timestamp)
+            if existing is None or (existing == "Main Content" and name != "Main Content"):
+                unique_markers[timestamp] = name
+        return Chapters([Chapter(timestamp=timestamp, name=name) for timestamp, name in unique_markers.items()])

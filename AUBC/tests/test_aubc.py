@@ -397,6 +397,25 @@ def test_get_titles_maps_movie_metadata() -> None:
     assert titles[0].description == "A movie."
 
 
+def test_get_titles_treats_null_captions_as_missing() -> None:
+    payload = program_payload()
+    payload["playlist"][1]["captions"] = None
+    service = make_service("CO1211V001S00", FakeResponse(payload=payload))
+
+    titles = service.get_titles()
+
+    assert titles[0].data["captions"] == {}
+
+
+def test_get_titles_rejects_malformed_captions() -> None:
+    payload = program_payload()
+    payload["playlist"][1]["captions"] = []
+    service = make_service("CO1211V001S00", FakeResponse(payload=payload))
+
+    with pytest.raises(ValueError, match="ABC iview returned invalid captions"):
+        service.get_titles()
+
+
 def test_get_titles_rejects_a_mismatched_provider_identity() -> None:
     payload = program_payload()
     payload["episodeHouseNumber"] = "DIFFERENT-001"
@@ -470,6 +489,45 @@ def test_get_tracks_loads_stream_metadata_for_a_catalogue_episode() -> None:
         service.get_tracks(title)
 
     assert service.session.calls[1] == ("https://iview.example.test/api/programs/CO1211V001S00", {})
+
+
+def test_get_tracks_treats_null_program_captions_as_missing() -> None:
+    payload = program_payload()
+    payload["playlist"][1]["captions"] = None
+    selected = season_payload(
+        1,
+        catalogue_episode("CO1211V001S00", 1, 1, "Copious Totes"),
+    )
+    service = make_service(
+        "bad-company",
+        FakeResponse(payload=show_payload(selected=selected)),
+        FakeResponse(payload=payload),
+        FakeResponse(text="short-lived-token"),
+        kind="show",
+    )
+    title = service.get_titles()[0]
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch.object(aubc_module.HLS, "from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert len(tracks.subtitles) == 0
+
+
+def test_get_tracks_treats_null_stored_captions_as_missing() -> None:
+    service = make_service("CO1211V001S00", FakeResponse(text="short-lived-token"))
+    program = program_payload()["playlist"][1]
+    title = SimpleNamespace(
+        id="CO1211V001S00",
+        language=None,
+        data={"streams": program["streams"], "captions": None},
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch.object(aubc_module.HLS, "from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert len(tracks.subtitles) == 0
 
 
 def test_get_tracks_rejects_non_https_provider_urls() -> None:

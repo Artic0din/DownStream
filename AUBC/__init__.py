@@ -36,6 +36,11 @@ def require_list(value: object, name: str) -> list[object]:
     return value
 
 
+def optional_object(value: object, name: str) -> JsonObject:
+    """Read an optional object the provider may send as null instead of omitting."""
+    return require_object({} if value is None else value, name)
+
+
 def require_string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"ABC iview returned invalid {name}")
@@ -187,7 +192,7 @@ class AUBC(Service):
         program = self.program(payload)
         title_data = {
             "streams": require_object(program.get("streams"), "stream groups"),
-            "captions": require_object(program.get("captions", {}), "captions"),
+            "captions": optional_object(program.get("captions"), "captions"),
         }
         description = payload.get("description")
         if description is not None and not isinstance(description, str):
@@ -335,7 +340,7 @@ class AUBC(Service):
             program = self.program(self.get_program(title.id))
             title_data = {
                 "streams": require_object(program.get("streams"), "stream groups"),
-                "captions": require_object(program.get("captions", {}), "captions"),
+                "captions": optional_object(program.get("captions"), "captions"),
             }
         stream_groups = require_object(title_data.get("streams"), "stream groups")
         hls_streams = next(
@@ -363,7 +368,7 @@ class AUBC(Service):
         language = Language.get(title.language or "en-AU")
         tracks = HLS.from_url(signed_manifest_url, session=self.session).to_tracks(language=language)
 
-        captions = require_object(title_data.get("captions", {}), "captions")
+        captions = optional_object(title_data.get("captions"), "captions")
         raw_caption_url = captions.get("src-vtt")
         if raw_caption_url is not None:
             caption_url = self.https_url(raw_caption_url, "caption")
