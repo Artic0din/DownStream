@@ -1,4 +1,4 @@
-"""Apple TV+ service for show and movie IDs or URLs."""
+"""Apple TV+ service for show, movie, and episode IDs or URLs."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
 
 JsonObject = dict[str, object]
@@ -105,10 +105,10 @@ class ATVP(Service):
         if (
             parsed.scheme != "https"
             or parsed.hostname != "tv.apple.com"
-            or not re.fullmatch(r"/(?:[a-z]{2}/)?(?:show|movie)/[^/]+/[^/]+/?", parsed.path, re.IGNORECASE)
+            or not re.fullmatch(r"/(?:[a-z]{2}/)?(?:show|movie|episode)/[^/]+/[^/]+/?", parsed.path, re.IGNORECASE)
             or not match
         ):
-            raise ValueError("Expected an Apple TV+ show or movie ID or URL")
+            raise ValueError("Expected an Apple TV+ show, movie, or episode ID or URL")
         return match.group(0)
 
     @staticmethod
@@ -353,30 +353,36 @@ class ATVP(Service):
     def get_titles(self) -> Titles_T:
         if not self.TITLE_RE.fullmatch(self.title_id):
             raise ValueError(
-                f"Apple TV+ titles must be a show or movie ID or URL, not a search query: {self.title_id!r}"
+                f"Apple TV+ titles must be a show, movie, or episode ID or URL, not a search query: {self.title_id!r}"
             )
         show = self._content("show")
         if show is not None:
             return Series(self._episodes(show))
 
         movie = self._content("movie")
-        if movie is None:
+        if movie is not None:
+            if movie.get("type") != "Movie":
+                raise ValueError("Apple TV+ returned invalid movie type")
+            return Movies(
+                [
+                    Movie(
+                        id_=self.title_id,
+                        service=self.__class__,
+                        name=require_string(movie.get("title"), "movie title"),
+                        year=self._year(movie),
+                        language=self._language(movie),
+                        data=movie,
+                        description=self._description(movie),
+                    )
+                ]
+            )
+
+        episode = self._content("episode")
+        if episode is None:
             raise ValueError(f"Apple TV+ title {self.title_id!r} was not found")
-        if movie.get("type") != "Movie":
-            raise ValueError("Apple TV+ returned invalid movie type")
-        return Movies(
-            [
-                Movie(
-                    id_=self.title_id,
-                    service=self.__class__,
-                    name=require_string(movie.get("title"), "movie title"),
-                    year=self._year(movie),
-                    language=self._language(movie),
-                    data=movie,
-                    description=self._description(movie),
-                )
-            ]
-        )
+        if episode.get("type") != "Episode":
+            raise ValueError("Apple TV+ returned invalid episode type")
+        return Series([self._episode(episode)])
 
     def _episodes(self, show: JsonObject) -> list[Episode]:
         if show.get("type") != "Show":
@@ -403,28 +409,29 @@ class ATVP(Service):
                 episode = require_object(raw_episode, "episode")
                 if require_string(episode.get("showId"), "episode show identity") != self.title_id:
                     raise ValueError("Apple TV+ returned an episode from another show")
-                season = episode.get("seasonNumber")
-                number = episode.get("episodeNumber")
-                if not isinstance(season, int) or not isinstance(number, int):
-                    raise ValueError("Apple TV+ returned invalid episode numbering")
-                episodes.append(
-                    Episode(
-                        id_=require_string(episode.get("id"), "episode identity"),
-                        service=self.__class__,
-                        title=require_string(episode.get("showTitle"), "show title"),
-                        season=season,
-                        number=number,
-                        name=require_string(episode.get("title"), "episode title"),
-                        year=self._year(episode),
-                        language=self._language(episode),
-                        data=episode,
-                        description=self._description(episode),
-                    )
-                )
+                episodes.append(self._episode(episode))
             offset += self.PAGE_SIZE
         if len(episodes) != total:
             raise ValueError(f"Apple TV+ returned {len(episodes)} of {total} episodes")
         return episodes
+
+    def _episode(self, payload: JsonObject) -> Episode:
+        season = payload.get("seasonNumber")
+        number = payload.get("episodeNumber")
+        if not isinstance(season, int) or not isinstance(number, int):
+            raise ValueError("Apple TV+ returned invalid episode numbering")
+        return Episode(
+            id_=require_string(payload.get("id"), "episode identity"),
+            service=self.__class__,
+            title=require_string(payload.get("showTitle"), "show title"),
+            season=season,
+            number=number,
+            name=require_string(payload.get("title"), "episode title"),
+            year=self._year(payload),
+            language=self._language(payload),
+            data=payload,
+            description=self._description(payload),
+        )
 
     def get_tracks(self, title: Title_T) -> Tracks:
         title_id = str(title.id)
@@ -446,8 +453,63 @@ class ATVP(Service):
             "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
         }
         tracks = HLS.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
-        apple_cdn_tracks = [track for track in tracks if self._uses_apple_cdn(track)]
-        return Tracks(apple_cdn_tracks or list(tracks))
+        return Tracks(self._prefer_apple_cdn(tracks))
+
+    @classmethod
+    def _prefer_apple_cdn(cls, tracks: Tracks) -> list[AnyTrack]:
+        """Keep the Apple-CDN members of each set of interchangeable alternates.
+
+        Apple's manifests repeat some renditions with `cdn=vod-ap-*` and
+        `cdn=vod-ak-*` URLs. The preference applies only within a group of
+        alternates of the same type and identity; a track with no Apple-CDN
+        counterpart (an untagged subtitle or audio track, a unique variant)
+        is always kept.
+        """
+        groups: dict[tuple[object, ...], list[AnyTrack]] = {}
+        for track in tracks:
+            groups.setdefault(cls._alternate_key(track), []).append(track)
+        kept: list[AnyTrack] = []
+        for group in groups.values():
+            apple = [track for track in group if cls._uses_apple_cdn(track)]
+            chosen = set(map(id, apple or group))
+            kept.extend(track for track in group if id(track) in chosen)
+        return kept
+
+    @classmethod
+    def _alternate_key(cls, track: AnyTrack) -> tuple[object, ...]:
+        """Identity shared by CDN alternates of one rendition."""
+        if isinstance(track, Video):
+            return (Video, track.codec, track.range, track.bitrate, track.width, track.height, track.fps, track.name)
+        if isinstance(track, Audio):
+            return (
+                Audio,
+                track.language,
+                track.codec,
+                track.bitrate,
+                track.channels,
+                track.joc,
+                track.descriptive,
+                track.name,
+                cls._rendition_name(track),
+            )
+        if isinstance(track, Subtitle):
+            return (
+                Subtitle,
+                track.language,
+                track.codec,
+                track.cc,
+                track.sdh,
+                track.forced,
+                track.name,
+                cls._rendition_name(track),
+            )
+        raise TypeError(f"Apple TV+ returned an unexpected track type: {type(track).__name__}")
+
+    @staticmethod
+    def _rendition_name(track: AnyTrack) -> str | None:
+        """The rendition's NAME in the HLS master, which the parser keeps in track.data."""
+        media = track.data.get("hls", {}).get("media")
+        return getattr(media, "name", None)
 
     @staticmethod
     def _track_url(track: AnyTrack) -> str:

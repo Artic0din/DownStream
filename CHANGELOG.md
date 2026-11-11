@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added Apple TV+ `/episode/` share-URL acceptance: the title parser now takes the `tv.apple.com/<cc>/episode/<slug>/<umc.cmc…>` links Apple's share sheet produces (with or without the `?showId=` query), and `get_titles` resolves an episode ID through the new `uts/v3/episodes/{id}` endpoint into a one-item `Series` carrying the episode's own season, number, name, language, year, and description. The endpoint's live anonymous payload shape was confirmed against the AU storefront (Slow Horses S01E01: complete metadata, clean 404s for show, movie, and bogus IDs), and show and movie flows are unchanged. Fixes [#183](https://github.com/Artic0din/Molt/issues/183).
+
 ### Documentation
 
 - Refreshed the README open-issues line: AMZN [#80](https://github.com/Artic0din/Molt/issues/80) is closed with the 1080p vault-CDM path verified downloading (licence gating is CDM-family dependent, follow-ups in [#118](https://github.com/Artic0din/Molt/issues/118)), and DSNP's above-720p work now points at [#136](https://github.com/Artic0din/Molt/issues/136).
@@ -30,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Fixed Disney+ and ABC iview search rejecting queries that start with "HTTP:" (for example "HTTP: The Story of the Web"): the constructor now treats input as a URL only when it has a host or an `http://`/`https://` prefix, matching the other search-capable services. Fixes [#151](https://github.com/Artic0din/Molt/issues/151).
+- Apple TV+ manifests that mix CDN-tagged and untagged track URLs no longer lose audio, subtitles, or unique variants: the Apple-CDN (`cdn=vod-ap-*`) preference now applies only within groups of interchangeable alternates (same track type and identity), so a track with no Apple-CDN counterpart — an untagged subtitle or audio track, or a variant offered only off Apple's CDN — is always kept. Competing dual-CDN alternates still prefer the Apple variants, and manifests with no CDN parameters are untouched. Fixes [#161](https://github.com/Artic0din/Molt/issues/161).
 - Binge show pages whose slug starts with "watch" (Watchmen is on Binge) no longer misroute to the episode Event API: title parsing now matches a literal `/watch/` path segment instead of the substring `/watch`, so the show lists its seasons ([#160](https://github.com/Artic0din/Molt/issues/160)).
 - Binge access tokens are now refreshed mid-run: an authorized call that answers 401 re-runs the session refresh (with its atomic 0600 session-file write) once and retries before failing the title, and the playback lease now takes a token provider — a weak reference to the service's current token, refreshed once the JWT enters its 60-second expiry margin — so heartbeats stop carrying the frozen authenticate-time bearer on long batches. The heartbeat keeps a fresh bearer through refresh failures: a session-file write error is retried, then logged and treated like any other refresh failure — and when the mint succeeded but the write failed, the lease switches to the minted in-memory token (rotation invalidates the previous bearer server-side) and the write is retried at the next refresh. The heartbeat also skips its PUT when `close()` lands mid-refresh, and `close()` joins for the worst-case capped beat (60s) so a slow refresh cannot fail the next title ([#175](https://github.com/Artic0din/Molt/issues/175)).
 - Binge `close()` no longer re-stalls on every later call after a playback-lease join times out: the lease is cleared before the join, so the timeout is paid once instead of poisoning the rest of a batch ([#181](https://github.com/Artic0din/Molt/issues/181)).

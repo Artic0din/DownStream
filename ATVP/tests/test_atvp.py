@@ -12,9 +12,10 @@ from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
 from ATVP import ATVP
+from unshackle.core.manifests import HLS
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
 
 CONFIG = {
@@ -22,6 +23,7 @@ CONFIG = {
         "home": "https://tv.apple.com/{country}",
         "show": "{api}/uts/v3/shows/{id}",
         "movie": "{api}/uts/v3/movies/{id}",
+        "episode": "{api}/uts/v3/episodes/{id}",
         "episodes": "{api}/uts/v3/shows/{id}/episodes",
         "playables": "{api}/uts/v3/playables/{id}",
         "search": "{api}/uts/v3/search",
@@ -161,6 +163,9 @@ def test_unshackle_discovers_atvp_service() -> None:
         ("umc.cmc.show", "umc.cmc.show"),
         ("https://tv.apple.com/au/show/example/umc.cmc.show", "umc.cmc.show"),
         ("https://tv.apple.com/au/movie/example/umc.cmc.movie", "umc.cmc.movie"),
+        ("https://tv.apple.com/au/episode/example/umc.cmc.episode-1", "umc.cmc.episode-1"),
+        ("https://tv.apple.com/episode/example/umc.cmc.episode-1", "umc.cmc.episode-1"),
+        ("https://tv.apple.com/au/episode/example/umc.cmc.episode-1?showId=umc.cmc.show", "umc.cmc.episode-1"),
     ],
 )
 def test_parse_title_accepts_ids_and_apple_urls(title: str, expected: str) -> None:
@@ -482,6 +487,70 @@ def test_get_titles_maps_a_movie() -> None:
     assert all(call[2]["headers"] == API_HEADERS for call in session.calls)
 
 
+def episode_payload() -> dict[str, Any]:
+    # Mirrors the live uts/v3/episodes/{id} content shape confirmed on 2026-11-11.
+    return {
+        "type": "Episode",
+        "id": "umc.cmc.show",
+        "title": "Failure's Contagious",
+        "showId": "umc.cmc.parent-show",
+        "showTitle": "Example Show",
+        "seasonNumber": 1,
+        "episodeNumber": 1,
+        "releaseDate": 1_700_000_000_000,
+        "originalSpokenLanguages": [{"locale": "en"}],
+        "description": "A test episode.",
+    }
+
+
+def test_get_titles_maps_a_single_episode() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.show"): FakeResponse(status_code=404),
+            ("GET", f"{base}/episodes/umc.cmc.show"): FakeResponse(
+                payload=response_data({"content": episode_payload()})
+            ),
+        }
+    )
+    service = service_with(session)
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    episode = titles[0]
+    assert episode.id == "umc.cmc.show"
+    assert episode.title == "Example Show"
+    assert episode.season == 1
+    assert episode.number == 1
+    assert episode.name == "Failure's Contagious"
+    assert episode.language == Language.get("en")
+    assert [call[1] for call in session.calls] == [
+        f"{base}/shows/umc.cmc.show",
+        f"{base}/movies/umc.cmc.show",
+        f"{base}/episodes/umc.cmc.show",
+    ]
+    assert all(call[2]["headers"] == API_HEADERS for call in session.calls)
+
+
+def test_get_titles_rejects_a_non_episode_from_the_episode_endpoint() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.show"): FakeResponse(status_code=404),
+            ("GET", f"{base}/episodes/umc.cmc.show"): FakeResponse(
+                payload=response_data({"content": {**episode_payload(), "type": "Movie"}})
+            ),
+        }
+    )
+    service = service_with(session)
+
+    with pytest.raises(ValueError, match="invalid episode type"):
+        service.get_titles()
+
+
 def test_get_tracks_uses_entitled_playable_and_keeps_one_cdn() -> None:
     playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
     manifest_url = "https://media.example.test/master.m3u8"
@@ -518,6 +587,148 @@ def test_get_tracks_uses_entitled_playable_and_keeps_one_cdn() -> None:
     from_url.assert_called_once_with(url=manifest_url, session=session)
     assert list(tracks) == [apple_track]
     assert service._playback["umc.cmc.episode-1"]["licence_url"] == licence_url
+
+
+APPLE_CDN = "vod-ap-aoc.tv.apple.com"
+AKAMAI_CDN = "vod-ak-aoc.tv.apple.com"
+
+
+def video_track(id_: str, cdn: str | None, height: int = 720) -> Video:
+    query = f"?cdn={cdn}" if cdn else ""
+    return Video(
+        url=f"https://play.example.test/{id_}.m3u8{query}",
+        language="en",
+        codec=Video.Codec.AVC,
+        height=height,
+        id_=id_,
+    )
+
+
+def audio_track(id_: str, cdn: str | None, language: str = "en") -> Audio:
+    query = f"?cdn={cdn}" if cdn else ""
+    return Audio(
+        url=f"https://play.example.test/{id_}.m3u8{query}",
+        language=language,
+        codec=Audio.Codec.AAC,
+        channels=2.0,
+        id_=id_,
+    )
+
+
+def subtitle_track(id_: str, cdn: str | None, language: str = "en") -> Subtitle:
+    query = f"?cdn={cdn}" if cdn else ""
+    return Subtitle(
+        url=f"https://play.example.test/{id_}.vtt{query}",
+        language=language,
+        codec=Subtitle.Codec.WebVTT,
+        id_=id_,
+    )
+
+
+def get_tracks_with(manifest_tracks: list) -> Tracks:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    playable = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": "https://media.example.test/master.m3u8",
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=response_data({"playables": [playable]}))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU"))
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks(*manifest_tracks))
+    with patch("ATVP.HLS.from_url", return_value=manifest):
+        return service.get_tracks(title)
+
+
+def test_get_tracks_keeps_untagged_audio_and_subtitles() -> None:
+    tracks = get_tracks_with(
+        [
+            video_track("video-720-apple", APPLE_CDN),
+            audio_track("audio-en", None),
+            subtitle_track("subs-en", None),
+        ]
+    )
+
+    assert sorted(track.id for track in tracks) == ["audio-en", "subs-en", "video-720-apple"]
+
+
+def test_get_tracks_prefers_apple_cdn_only_among_competing_alternates() -> None:
+    tracks = get_tracks_with(
+        [
+            video_track("video-720-apple", APPLE_CDN),
+            video_track("video-720-akamai", AKAMAI_CDN),
+            audio_track("audio-en-apple", APPLE_CDN),
+            audio_track("audio-en-akamai", AKAMAI_CDN),
+        ]
+    )
+
+    assert sorted(track.id for track in tracks) == ["audio-en-apple", "video-720-apple"]
+
+
+def test_get_tracks_keeps_variants_without_an_apple_cdn_counterpart() -> None:
+    tracks = get_tracks_with(
+        [
+            video_track("video-720-apple", APPLE_CDN),
+            video_track("video-720-akamai", AKAMAI_CDN),
+            video_track("video-480-akamai", AKAMAI_CDN, height=480),
+            audio_track("audio-fr", None, language="fr"),
+        ]
+    )
+
+    assert sorted(track.id for track in tracks) == ["audio-fr", "video-480-akamai", "video-720-apple"]
+
+
+def test_get_tracks_without_cdn_parameters_keeps_everything() -> None:
+    tracks = get_tracks_with(
+        [
+            video_track("video-720", None),
+            audio_track("audio-en", None),
+            subtitle_track("subs-en", None),
+        ]
+    )
+
+    assert sorted(track.id for track in tracks) == ["audio-en", "subs-en", "video-720"]
+
+
+MIXED_CDN_MASTER = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",URI="audio-en.m3u8?cdn=vod-ap-aoc.tv.apple.com"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English Commentary",LANGUAGE="en",URI="audio-commentary.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs-en.vtt"
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="audio",SUBTITLES="subs"
+video.m3u8?cdn=vod-ap-aoc.tv.apple.com
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="audio",SUBTITLES="subs"
+video.m3u8?cdn=vod-ak-aoc.tv.apple.com
+"""
+
+
+def test_get_tracks_keeps_distinct_renditions_in_a_real_mixed_cdn_manifest() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    playable = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": "https://media.example.test/master.m3u8",
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=response_data({"playables": [playable]}))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en"))
+    manifest = HLS.from_text(MIXED_CDN_MASTER, "https://media.example.test/master.m3u8")
+
+    with patch("ATVP.HLS.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    rendition_names = {track.data["hls"]["media"].name for track in tracks.audio}
+    assert rendition_names == {"English", "English Commentary"}
+    assert len(tracks.videos) == 1
+    assert "cdn=vod-ap-" in tracks.videos[0].url
+    assert len(tracks.subtitles) == 1
 
 
 def test_get_tracks_rejects_unentitled_content() -> None:
