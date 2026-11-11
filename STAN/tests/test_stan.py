@@ -1883,7 +1883,26 @@ def test_the_heartbeat_store_skips_promptly_when_the_file_lock_is_held(tmp_path:
     instance._playback_token_expiry = time.time() - 1
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
     lock = stan_module._session_file_lock(session_file)
-    lock.acquire()
+    # Contention is cross-thread in production (an authentication thread
+    # holds the lock while a heartbeat thread stores), so hold it in a
+    # background thread: the re-entrant lock permits same-thread re-entry.
+    import threading as threading_module
+
+    release = threading_module.Event()
+    holder_started = threading_module.Event()
+
+    def hold_until_released() -> None:
+        holder_started.set()
+        lock.acquire()
+        try:
+            release.wait(10)
+        finally:
+            lock.release()
+
+    holding = threading_module.Thread(target=hold_until_released, daemon=True)
+    holding.start()
+    holder_started.wait(5)
+    time.sleep(0.2)
     started = time.monotonic()
     try:
         # Authentication (pairing or adoption) may hold the file lock for a
@@ -1893,7 +1912,8 @@ def test_the_heartbeat_store_skips_promptly_when_the_file_lock_is_held(tmp_path:
         assert time.monotonic() - started < 30
         assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == original_token
     finally:
-        lock.release()
+        release.set()
+        holding.join(10)
 
     # Once the lock frees, the next renewal persists again.
     instance._playback_token_expiry = time.time() - 1
@@ -2125,3 +2145,818 @@ def test_the_common_access_token_lookup_survives_mixed_case_header_names(monkeyp
 
     (kwargs,) = lease_kwargs
     assert kwargs["common_access_token"] == "mixed-case-cat"
+def test_a_failed_pairing_store_does_not_strand_the_adopted_token(monkeypatch: Any, tmp_path: Path) -> None:
+    # #169: the bootstrap is already spent when the store runs, so a disk
+    # error must not strand the only durable token — adopt first, warn.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    def failing_mkstemp(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", failing_mkstemp)
+
+    instance.authenticate(None, None)
+
+    # The durable token is adopted in memory and the run proceeds; only the
+    # on-disk state is lost until the next store.
+    assert instance._paired is True
+    assert instance._playback_token == renewed_token
+
+
+def test_a_failed_renewal_store_does_not_strand_the_renewed_token(monkeypatch: Any, tmp_path: Path) -> None:
+    # #169: the expired-restore path renews before adopting; a store error
+    # after the renewal must not strand the just-renewed token either.
+    expired = encoded_session(int(time.time()) - 10)
+    renewed = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, expired)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": renewed}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+
+    def failing_store(state: JsonObject) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(instance, "_store_session_state", failing_store)
+
+    instance.authenticate(None, None)
+
+    assert instance._paired is True
+    assert instance._playback_token == renewed
+
+
+def test_a_failed_endpoint_load_still_persists_the_paired_session(monkeypatch: Any, tmp_path: Path) -> None:
+    # The bootstrap is already spent; a configuration outage right after the
+    # exchange must not leave the new session unpersisted.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+    loads: list[int] = []
+    real_load = instance._load_endpoints
+
+    def load_endpoints() -> None:
+        if loads:
+            raise ValueError("configuration outage")
+        loads.append(1)
+        real_load()
+
+    monkeypatch.setattr(instance, "_load_endpoints", load_endpoints)
+
+    with pytest.raises(ValueError, match="configuration outage"):
+        instance.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == renewed_token
+    assert stored["profileId"] == "approved-profile"
+
+
+def test_a_failed_endpoint_load_during_restore_still_persists_the_renewed_token(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # The expired-restore path renews, then adopts, then persists. An
+    # endpoint outage at adoption must not lose the just-renewed token: the
+    # login service already accepted the renewal.
+    expired = encoded_session(int(time.time()) - 10)
+    renewed = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, expired)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": renewed}),
+        ],
+    )
+    loads: list[int] = []
+    real_load = instance._load_endpoints
+
+    def load_endpoints() -> None:
+        if loads:
+            raise ValueError("configuration outage")
+        loads.append(1)
+        real_load()
+
+    monkeypatch.setattr(instance, "_load_endpoints", load_endpoints)
+
+    with pytest.raises(ValueError, match="configuration outage"):
+        instance.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == renewed
+
+
+def test_renewal_persistence_recovers_after_a_failed_initial_store(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # A failed initial store leaves no baseline, and the guarded renewal
+    # store must not then refuse forever: a missing session file can be
+    # created, an existing unverifiable one is not overwritten.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    second_renewed = encoded_session(int(time.time()) + 10800)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+    real_mkstemp = stan_module.tempfile.mkstemp
+    stores: list[int] = []
+
+    def mkstemp_failing_once_then_recovering(*args: object, **kwargs: object) -> tuple[int, object]:
+        stores.append(1)
+        if len(stores) == 1:
+            raise OSError("disk full")
+        return real_mkstemp(*args, **kwargs)  # type: ignore[arg-types, return-value]
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", mkstemp_failing_once_then_recovering)
+
+    # Pairing adopts with a failed initial store: no file, no baseline.
+    instance.authenticate(None, None)
+    assert not session_file.exists()
+
+    # A later renewal recreates the missing file despite the missing baseline.
+    instance._playback_token_expiry = time.time() - 1
+    assert instance._playback_session() == second_renewed
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == second_renewed
+
+
+def test_a_missing_session_file_after_a_baseline_skips_persistence_without_crashing(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # The file can vanish between authentication and a heartbeat renewal;
+    # persistence must skip, never abort the renewal with an AttributeError.
+    stored = encoded_session(int(time.time()) + 3600)
+    renewed = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, stored)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    session_file.unlink()
+    instance._playback_token_expiry = time.time() - 1
+    instance.session.responses = iter([StubResponse({"jwToken": renewed})])
+
+    # Before the fix this raised AttributeError from current.get on None.
+    assert instance._playback_session() == renewed
+
+
+def test_recovery_never_overwrites_an_unverifiable_existing_file(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # A file the reader rejects (unsafe permissions here) may belong to
+    # another pairing; without a baseline, recovery must not replace it.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    second_renewed = encoded_session(int(time.time()) + 10800)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+    real_mkstemp = stan_module.tempfile.mkstemp
+    stores: list[int] = []
+
+    def mkstemp_failing_once_then_recovering(*args: object, **kwargs: object) -> tuple[int, object]:
+        stores.append(1)
+        if len(stores) == 1:
+            raise OSError("disk full")
+        return real_mkstemp(*args, **kwargs)  # type: ignore[arg-types, return-value]
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", mkstemp_failing_once_then_recovering)
+    instance.authenticate(None, None)
+    # An unverifiable file (unsafe permissions) appears at the path.
+    session_file.write_text(json.dumps({"jwToken": "other-pairing", "profileId": "p", "clientId": "c", "deviceID": "d"}))
+    session_file.chmod(0o644)
+
+    instance._playback_token_expiry = time.time() - 1
+    assert instance._playback_session() == second_renewed
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == "other-pairing"
+
+
+def test_recovery_honours_the_in_memory_identity_guard(monkeypatch: Any, tmp_path: Path) -> None:
+    # A cookie re-authentication that lands during a recovery renewal must
+    # leave the outgoing paired session unwritten.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    second_renewed = encoded_session(int(time.time()) + 10800)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    def failing_mkstemp(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", failing_mkstemp)
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+    original_renew = stan_module.renew_paired_token
+
+    def renew_then_reauthenticate(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
+        result = original_renew(session, url, device, jw_token, profile_id)
+        with instance._token_lock:
+            instance._paired = False
+            instance._playback_token = "web-exchanged-token"
+        return result
+
+    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_reauthenticate)
+    # The identity switch aborts the stale renewal before any store; the
+    # recovery write is never reached either.
+    with pytest.raises(ValueError, match="session changed during renewal"):
+        instance._playback_session()
+    assert not session_file.exists()
+
+
+def test_recovery_survives_a_persistently_failing_filesystem(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # The in-memory token is already renewed; a filesystem that is still
+    # full during recovery must warn and continue, never abort playback.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    second_renewed = encoded_session(int(time.time()) + 10800)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    def failing_store(state: JsonObject) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(instance, "_store_session_state", failing_store)
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+
+    import os as os_module
+
+    def failing_open(*args: object, **kwargs: object) -> int:
+        raise OSError("still full")
+
+    monkeypatch.setattr(stan_module.os, "open", failing_open)
+
+    # Before the fix this raised OSError out of the recovery branch.
+    assert instance._playback_session() == second_renewed
+
+
+def test_a_crashed_recovery_write_leaves_no_truncated_file(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # A write that dies mid-serialization must not leave a partial file at
+    # the final path: an existing path would block every later recovery.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    second_renewed = encoded_session(int(time.time()) + 10800)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    real_mkstemp = stan_module.tempfile.mkstemp
+    stores: list[int] = []
+
+    def mkstemp_failing_once_then_recovering(*args: object, **kwargs: object) -> tuple[int, object]:
+        stores.append(1)
+        if len(stores) == 1:
+            raise OSError("disk full")
+        return real_mkstemp(*args, **kwargs)  # type: ignore[arg-types, return-value]
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", mkstemp_failing_once_then_recovering)
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+
+    def exploding_dump(*args: object, **kwargs: object) -> None:
+        raise OSError("device out of space")
+
+    monkeypatch.setattr(stan_module.json, "dump", exploding_dump)
+    assert instance._playback_session() == second_renewed
+    # No truncated file may remain at the final path: the temporary is
+    # unlinked and the final path is only ever linked from a complete write.
+    assert not session_file.exists()
+def test_a_renewal_does_not_clobber_a_newer_pairing_written_mid_flight(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # Another process can land a different pairing between our read and our
+    # write; a renewal during the expired-restore may not overwrite it.
+    stored = encoded_session(int(time.time()) - 10)
+    renewed = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, stored)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": renewed}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    original_renew = stan_module.renew_paired_token
+
+    def renew_then_foreign_pairing(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
+        result = original_renew(session, url, device, jw_token, profile_id)
+        write_paired_state(session_file, encoded_session(int(time.time()) + 10800))
+        state_text = session_file.read_text(encoding="utf-8").replace('"paired-client"', '"foreign-client"')
+        session_file.write_text(state_text, encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_foreign_pairing)
+
+    # The foreign pairing written mid-renewal stays on disk.
+    instance.authenticate(None, None)
+    assert instance._paired is True
+    assert json.loads(session_file.read_text(encoding="utf-8"))["clientId"] == "foreign-client"
+
+
+def test_a_failed_session_store_does_not_leak_the_descriptor(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # A failed fchmod in the raw store must close the mkstemp descriptor;
+    # repeated failures must not exhaust file descriptors.
+    stored = encoded_session(int(time.time()) - 10)
+    renewed = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, stored)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": renewed}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    captured_fds: list[int] = []
+    real_mkstemp = stan_module.tempfile.mkstemp
+
+    def capturing_mkstemp(*args: object, **kwargs: object) -> tuple[int, object]:
+        fd, path = real_mkstemp(*args, **kwargs)  # type: ignore[arg-types]
+        captured_fds.append(fd)
+        return fd, path
+
+    def failing_fchmod(*_args: object, **_kwargs: object) -> None:
+        raise OSError("fchmod denied")
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", capturing_mkstemp)
+    monkeypatch.setattr(stan_module.os, "fchmod", failing_fchmod)
+
+    instance.authenticate(None, None)
+
+    import os as os_module
+    assert captured_fds, "mkstemp must have run"
+    for fd in captured_fds:
+        with pytest.raises(OSError):
+            os_module.fstat(fd)
+
+
+def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
+    monkeypatch: Any, tmp_path: Path, caplog: Any
+) -> None:
+    # When no previous session file exists, "the next run restores the
+    # previous state" is false: the run must re-pair. The warning says so.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    def failing_mkstemp(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", failing_mkstemp)
+
+    import logging as logging_module
+    with caplog.at_level(logging_module.WARNING, logger="STAN"):
+        instance.authenticate(None, None)
+
+    assert "re-pair" in caplog.text or "re-pairs" in caplog.text
+
+
+def test_a_fresh_pairing_replaces_a_rejected_session_file(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # A malformed or insecure session file is why the pairing ran at all;
+    # the fresh pairing must replace it instead of being blocked forever.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    session_file.write_text("{not json", encoding="utf-8")
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    instance.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == renewed_token
+    assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_fresh_pairing_does_not_clobber_a_valid_file_appearing_mid_flight(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # The rejected file may be replaced by a concurrent process's VALID
+    # pairing before our write lands; that file wins.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    session_file.write_text("{not json", encoding="utf-8")
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+    original_renew = stan_module.renew_paired_token
+
+    def renew_then_foreign_pairing(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
+        result = original_renew(session, url, device, jw_token, profile_id)
+        # A concurrent process installs a valid pairing over the rejected file.
+        write_paired_state(session_file, encoded_session(int(time.time()) + 10800))
+        return result
+
+    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_foreign_pairing)
+
+    instance.authenticate(None, None)
+
+    foreign = json.loads(session_file.read_text(encoding="utf-8"))
+    assert foreign["clientId"] == "paired-client"
+    assert foreign["jwToken"] == encoded_session(int(time.time()) + 10800) or foreign["jwToken"] != renewed_token
+
+
+def test_the_first_pairing_persists_without_hard_link_support(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # FAT-style filesystems reject hard links even when creation and rename
+    # work; the first pairing must still persist through the fallback.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    def unsupported_link(*args: object, **kwargs: object) -> None:
+        raise OSError("Operation not supported")
+
+    monkeypatch.setattr(stan_module.os, "link", unsupported_link)
+
+    instance.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == renewed_token
+
+
+def test_a_foreign_pairing_that_wins_the_link_is_never_overwritten_later(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # Another process publishes a foreign pairing between our read and our
+    # link; it must survive not just the collision but every later renewal
+    # of this instance's session.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    later_renewed = encoded_session(int(time.time()) + 10800)
+    foreign_token = encoded_session(int(time.time()) + 1800)  # shorter-lived
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": later_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+
+    def link_publishes_foreign_first(source: object, destination: object) -> None:
+        foreign = {
+            "jwToken": foreign_token,
+            "profileId": "foreign-profile",
+            "clientId": "foreign-client",
+            "deviceID": "foreign-device",
+        }
+        session_file.write_text(json.dumps(foreign), encoding="utf-8")
+        session_file.chmod(0o600)
+        raise FileExistsError("concurrent publish")
+
+    monkeypatch.setattr(stan_module.os, "link", link_publishes_foreign_first)
+
+    instance.authenticate(None, None)
+    assert json.loads(session_file.read_text(encoding="utf-8"))["clientId"] == "foreign-client"
+
+    # A later renewal of this instance's session: on the previous code the
+    # foreign file had become the baseline, the identity checks passed, and
+    # the shorter-lived foreign rotation was overwritten.
+    instance._playback_token_expiry = time.time() - 1
+    assert instance._playback_session() == later_renewed
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["clientId"] == "foreign-client"
+    assert stored["jwToken"] == foreign_token
+
+
+def test_recovery_skips_persistence_without_hard_link_support(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # Baseline-free recovery is best-effort: on a filesystem that rejects
+    # hard links it must skip rather than replace an unverified target —
+    # os.replace is not no-clobber, and the in-process lock cannot see
+    # another process publishing in the gap.
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    second_renewed = encoded_session(int(time.time()) + 10800)
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": second_renewed}),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+    real_mkstemp = stan_module.tempfile.mkstemp
+    stores: list[int] = []
+
+    def mkstemp_failing_once_then_recovering(*args: object, **kwargs: object) -> tuple[int, object]:
+        stores.append(1)
+        if len(stores) == 1:
+            raise OSError("disk full")
+        return real_mkstemp(*args, **kwargs)  # type: ignore[arg-types, return-value]
+
+    monkeypatch.setattr(stan_module.tempfile, "mkstemp", mkstemp_failing_once_then_recovering)
+
+    def unsupported_link(*args: object, **kwargs: object) -> None:
+        raise OSError("Operation not supported")
+
+    monkeypatch.setattr(stan_module.os, "link", unsupported_link)
+
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+
+    # The renewal plays on the in-memory token; persistence skips because
+    # no no-clobber publication exists on this filesystem.
+    assert instance._playback_session() == second_renewed
+    assert not session_file.exists()
+
+
+def test_a_repair_pairing_persists_over_a_rejected_file_with_a_retained_baseline(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # After a successful authentication, the file corrupts; the next
+    # authenticate pairs afresh, and that pairing must persist even though
+    # this instance still holds the earlier baseline.
+    first_token = encoded_session(int(time.time()) + 3600)
+    paired_token = encoded_session(int(time.time()) + 5400)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, first_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    assert instance._playback_token == first_token
+    # The session file corrupts between runs.
+    session_file.write_text("{not json", encoding="utf-8")
+
+    repair = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    repair.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+    )
+    repair._persisted_state = dict(instance._persisted_state or {"baseline": "retained"})
+
+    repair.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == renewed_token
+    assert stored["profileId"] == "approved-profile"
+
+
+def test_a_pairing_after_a_refused_renewal_replaces_the_dead_session_file(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # The stored session is structurally valid but the login service refuses
+    # its renewal: authenticate pairs afresh, and that pairing must replace
+    # the dead token on disk instead of being blocked by its readability.
+    dead_token = encoded_session(int(time.time()) - 10)
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, dead_token)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "paired-profile"}
+    )
+
+    # The refused renewal falls back to pairing; the pairing must persist.
+    instance.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == renewed_token
+
+
+def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # A peer may install a renewed rotation of the refused session in the
+    # gap between the store's entry check and the link: the re-verify must
+    # refuse to replace it with the fresh pairing.
+    dead_token = encoded_session(int(time.time()) - 10)
+    peer_rotation = encoded_session(int(time.time()) + 10800)
+    paired_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, dead_token)
+    # The file goes unreadable before the store's entry check, so the
+    # pairing reaches publication; the rotation lands during it.
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://api.stan.com.au/login/v1/activation-codes/?code=x"}),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(login_endpoints()),
+        ],
+    )
+    instance.wait_for_approval = (  # type: ignore[method-assign]
+        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "paired-profile"}
+    )
+
+    def link_installs_peer_rotation_first(source: object, destination: object) -> None:
+        session_file.write_text(
+            json.dumps({"jwToken": peer_rotation, "profileId": "paired-profile",
+                        "clientId": "paired-client", "deviceID": "paired-device"}),
+            encoding="utf-8",
+        )
+        session_file.chmod(0o600)
+        raise FileExistsError("concurrent rotation")
+
+    monkeypatch.setattr(stan_module.os, "link", link_installs_peer_rotation_first)
+    # The first read (authenticate) sees the dead session so the renewal is
+    # refused; the second read (the store's entry check) sees corruption so
+    # the pairing reaches publication; the third (the re-verify) sees the
+    # peer rotation.
+    original_read = instance._read_session_state
+    reads: list[int] = []
+
+    def staged_read() -> JsonObject | None:
+        reads.append(1)
+        if len(reads) == 2:
+            session_file.write_text("{not json", encoding="utf-8")
+            return None
+        return original_read()
+
+    instance._read_session_state = staged_read  # type: ignore[method-assign]
+
+    instance.authenticate(None, None)
+
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == peer_rotation

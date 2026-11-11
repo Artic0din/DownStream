@@ -63,13 +63,15 @@ TV_DEVICE = {
 }
 
 # Per-session-file locks serializing restores, pairings, and stores in-process.
-_session_file_locks: dict[str, threading.Lock] = {}
+# Re-entrant: the adopt paths run inside authenticate's lock and persist
+# through the guarded store, which re-acquires the same lock.
+_session_file_locks: dict[str, threading.RLock] = {}
 _session_file_locks_guard = threading.Lock()
 
 
-def _session_file_lock(path: Path) -> threading.Lock:
+def _session_file_lock(path: Path) -> threading.RLock:
     with _session_file_locks_guard:
-        return _session_file_locks.setdefault(str(path), threading.Lock())
+        return _session_file_locks.setdefault(str(path), threading.RLock())
 
 
 def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
@@ -329,14 +331,37 @@ class STAN(Service):
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
+        ownership_taken = False
         try:
             os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
+                ownership_taken = True
                 json.dump(state, temporary_file)
             os.replace(temporary_path, path)
         finally:
+            if not ownership_taken:
+                # fdopen never took ownership: close the descriptor or
+                # repeated failures exhaust them.
+                os.close(descriptor)
             if os.path.exists(temporary_path):
                 os.unlink(temporary_path)
+
+    def _store_session_state_best_effort(
+        self, state: JsonObject, *, replace_rejected: bool = False
+    ) -> None:
+        """Persist a freshly adopted session without ever stranding its token.
+
+        The token is already installed in memory when this runs, so the
+        write goes through the guarded locked store: filesystem errors warn
+        and continue, a file another pairing owns is never overwritten, and
+        the persisted baseline only advances on a successful write. A
+        renewal that discovers a peer's newer rotation adopts it as the
+        baseline instead of clobbering it. A fresh pairing passes
+        ``replace_rejected`` so it may replace the file its read rejected —
+        that rejection is why the pairing ran — while a valid file installed
+        by a concurrent process still wins.
+        """
+        self._store_session_state_locked(state, replace_rejected=replace_rejected)
 
     def _adopt_or_renew_paired_session(self, state: JsonObject) -> bool:
         """Adopt the stored paired session, renewing it first when expired."""
@@ -363,8 +388,14 @@ class STAN(Service):
                 # A renewal the login service refuses is a dead session, not a
                 # reason to stop: fall back to cookies or a fresh pairing.
                 return False
-            self._store_session_state(state)
-            self._persisted_state = dict(state)
+            try:
+                self._adopt_paired_session(state)
+            finally:
+                # The renewal was accepted: persist it even when adoption
+                # fails at the endpoint load, so the renewed token survives
+                # to the next run instead of being re-minted from the old.
+                self._store_session_state_best_effort(state)
+            return True
         self._adopt_paired_session(state)
         return True
 
@@ -462,9 +493,19 @@ class STAN(Service):
             "clientId": client_id,
             "deviceID": device_id,
         }
-        self._store_session_state(state)
-        self._persisted_state = dict(state)
-        self._adopt_paired_session(state)
+        # Adopt in memory before touching the disk: the bootstrap is already
+        # spent, so a failed write must not strand the only durable token —
+        # this run plays on, and the next run re-pairs (#169). The store also
+        # runs when adoption fails after the install (a configuration outage
+        # at the endpoint load, say): the exchanged session is authoritative
+        # either way, and the spent bootstrap must not leave it undurable.
+        # The store replaces the file the read rejected — that rejection is
+        # why the pairing ran — while a valid file another process installed
+        # still wins.
+        try:
+            self._adopt_paired_session(state)
+        finally:
+            self._store_session_state_best_effort(state, replace_rejected=True)
 
     def _playback_device_id(self) -> str:
         """Return the stable playback device identity.
@@ -724,11 +765,37 @@ class STAN(Service):
         )
         return renewed
 
+    def _session_replacement_allowed(self) -> bool:
+        """Report whether a fresh pairing may replace the current file.
+
+        The file is replaceable when nothing readable is on disk, or when it
+        still holds the exact session this process watched the login service
+        refuse — that refusal is why the pairing ran, so that token is dead.
+        A rotation of the same pairing installed in the meantime is a live
+        credential and wins; a different identity is another process's file
+        and wins too.
+        """
+        stored_now = self._read_session_state()
+        if stored_now is None:
+            return True
+        baseline = self._persisted_state
+        if baseline is None:
+            return False
+        if stored_now.get("jwToken") != baseline.get("jwToken"):
+            # The file rotated since the refusal: another process renewed,
+            # and its live token is never replaced.
+            return False
+        return all(
+            stored_now.get(key) == baseline.get(key)
+            for key in ("profileId", "clientId", "deviceID")
+        )
+
     def _store_session_state_locked(
         self,
         state: JsonObject,
         *,
         memory_guard: Callable[[], bool] | None = None,
+        replace_rejected: bool = False,
     ) -> None:
         """Persist the session under the per-file lock, surviving store errors.
 
@@ -760,32 +827,129 @@ class STAN(Service):
             return
         try:
             persisted = self._persisted_state
-            if persisted is None:
-                return
             current = self._read_session_state()
-            if current is None:
-                return
-            if any(
-                current.get(key) != persisted.get(key)
-                for key in ("profileId", "clientId", "deviceID")
-            ):
-                # Another pairing superseded the file; never overwrite it.
-                return
-            if current.get("jwToken") != persisted.get("jwToken"):
-                # A peer instance of the same pairing renewed first and stored
-                # its rotation: adopt the file as the persistence baseline so
-                # the next renewal writes again instead of being rejected
-                # forever. The peer's token stays authoritative on disk.
-                self._persisted_state = dict(current)
-                return
+            if replace_rejected and current is None:
+                # A fresh pairing replaces the file its read rejected — that
+                # rejection is why the pairing ran — whether or not this
+                # process still holds an earlier baseline: a retained
+                # baseline must not strand the new pairing's token the way
+                # a vanished file strands a renewal. A valid file that
+                # appeared meanwhile belongs to a concurrent process and
+                # wins (the current check above).
+                pass
+            elif persisted is None:
+                if not replace_rejected:
+                    # Baseline-free renewal recovery may only create a
+                    # genuinely missing file: an existing one may belong to
+                    # another pairing, and one that cannot be verified
+                    # (unreadable, malformed, or insecure) is never
+                    # overwritten.
+                    if current is not None or path.exists():
+                        return
+            else:
+                if current is None:
+                    # The file vanished or became unreadable: skip, never
+                    # abort the renewal that is about to play.
+                    return
+                if any(
+                    current.get(key) != persisted.get(key)
+                    for key in ("profileId", "clientId", "deviceID")
+                ):
+                    # Another pairing superseded the file; never overwrite it.
+                    return
+                if current.get("jwToken") != persisted.get("jwToken"):
+                    # A peer instance of the same pairing renewed first and stored
+                    # its rotation: adopt the file as the persistence baseline so
+                    # the next renewal writes again instead of being rejected
+                    # forever. The peer's token stays authoritative on disk.
+                    self._persisted_state = dict(current)
+                    return
+                new_expiry = _jwt_expiry(state.get("jwToken"))
+                current_expiry = _jwt_expiry(current.get("jwToken"))
+                if new_expiry is not None and current_expiry is not None and current_expiry > new_expiry:
+                    # The stored rotation outlives this renewal; keep it so a
+                    # restart in that window cannot lose a still-valid
+                    # credential and force a re-pair.
+                    return
             if memory_guard is not None and not memory_guard():
                 return
-            new_expiry = _jwt_expiry(state.get("jwToken"))
-            current_expiry = _jwt_expiry(current.get("jwToken"))
-            if new_expiry is not None and current_expiry is not None and current_expiry > new_expiry:
-                # The stored rotation outlives this renewal; keep it so a
-                # restart in that window cannot lose a still-valid
-                # credential and force a re-pair.
+            if persisted is None or replace_rejected:
+                # Publish a complete file: write a same-directory temporary,
+                # then hard-link it into place — atomic and no-clobber, so a
+                # reader never sees partial JSON, a crashed write cannot
+                # leave a truncated file blocking recovery forever, and a
+                # pairing created by another process is never replaced. The
+                # in-process lock cannot see other processes; the link can.
+                # A filesystem error warns and continues: the in-memory
+                # token is already renewed and must keep playing.
+                published = False
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
+                    ownership_taken = False
+                    try:
+                        os.fchmod(descriptor, 0o600)
+                        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                            ownership_taken = True
+                            json.dump(state, file)
+                        try:
+                            os.link(temporary_path, path)
+                        except FileExistsError:
+                            if replace_rejected and self._session_replacement_allowed():
+                                # The refused target is the file the read
+                                # rejected or the dead session the service
+                                # refused; a valid pairing installed meanwhile
+                                # still wins this re-check.
+                                os.replace(temporary_path, path)
+                                published = True
+                        except OSError:
+                            # No hard-link support on this filesystem (FAT,
+                            # some SMB shares). A fresh pairing may replace
+                            # the file its read rejected or the dead session
+                            # the service refused (the re-verify guards a
+                            # pairing another process installed meanwhile)
+                            # because that replacement is its purpose.
+                            # Baseline-free recovery is best-effort: it
+                            # skips instead — os.replace is not no-clobber,
+                            # and an unverified target may be another
+                            # process's pairing published in the gap.
+                            if replace_rejected and self._session_replacement_allowed():
+                                os.replace(temporary_path, path)
+                                published = True
+                        else:
+                            published = True
+                    finally:
+                        if not ownership_taken:
+                            os.close(descriptor)
+                        if os.path.exists(temporary_path):
+                            os.unlink(temporary_path)
+                except FileExistsError:
+                    # Another process published first; never replace it.
+                    return
+                except OSError as error:
+                    logging.getLogger("STAN").warning(
+                        "Stan paired session could not be stored; the next run restores the previous state or re-pairs: %s", error
+                    )
+                    return
+                if not published and not path.exists():
+                    return
+                if not published:
+                    # The link refused a file that appeared concurrently:
+                    # another process's pairing wins. Adopt it as the
+                    # persistence baseline only when it is a rotation of
+                    # this same pairing; a foreign identity must not become
+                    # the baseline, or the next renewal's identity checks
+                    # would pass against it and overwrite it.
+                    stored_now = self._read_session_state()
+                    if stored_now is None:
+                        return
+                    if all(
+                        stored_now.get(key) == state.get(key)
+                        for key in ("profileId", "clientId", "deviceID")
+                    ):
+                        self._persisted_state = dict(stored_now)
+                    return
+                self._persisted_state = dict(state)
                 return
             try:
                 self._store_session_state(state)

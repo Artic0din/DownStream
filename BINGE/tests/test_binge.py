@@ -639,3 +639,74 @@ def test_get_titles_still_fails_closed_on_free_text() -> None:
 
     with pytest.raises(ValueError, match="Binge title URL or asset ID"):
         service.get_titles()
+
+
+def test_a_failed_session_store_does_not_kill_the_refreshed_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #169: the refreshed token is already in memory when the store runs; a
+    # disk error must not kill the run with only the old token on disk.
+    refreshed_token = fake_jwt(user="user-id")
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("show-id", session)
+    service.dazn_id = ""
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(binge_module.tempfile, "mkstemp", failing_mkstemp)
+
+    service.authenticate()
+
+    assert service.access_token == refreshed_token
+    assert service.dazn_id == "user-id"
+    # The on-disk state keeps the old token; the next login stores again.
+    assert json.loads(session_file.read_text())["token"] == "old-token"
+
+
+def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The mkstemp descriptor must be closed when fchmod fails before
+    # fdopen takes ownership; the run itself continues on the outer warning.
+    refreshed_token = fake_jwt(user="user-id")
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("show-id", session)
+    service.dazn_id = ""
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    captured_fds: list[int] = []
+    real_mkstemp = binge_module.tempfile.mkstemp
+
+    def capturing_mkstemp(*args: object, **kwargs: object) -> tuple[int, object]:
+        fd, path = real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
+        captured_fds.append(fd)
+        return fd, path
+
+    def failing_fchmod(*_args: object, **_kwargs: object) -> None:
+        raise OSError("fchmod denied")
+
+    monkeypatch.setattr(binge_module.tempfile, "mkstemp", capturing_mkstemp)
+    monkeypatch.setattr(binge_module.os, "fchmod", failing_fchmod)
+
+    service.authenticate()
+
+    assert service.access_token == refreshed_token
+    assert captured_fds, "mkstemp must have run"
+    import os as os_module
+    for fd in captured_fds:
+        with pytest.raises(OSError):
+            os_module.fstat(fd)

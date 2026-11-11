@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import stat
@@ -178,15 +179,27 @@ class BINGE(Service):
             raise ValueError("Binge returned an invalid renewed session token") from None
         state["token"] = self.access_token
 
-        file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
+        # The refreshed token is already in memory; a failed write must not
+        # kill the run with only the old (possibly invalidated) token on disk.
+        # Warn and continue — the next successful login stores again (#169).
         try:
-            os.fchmod(file_descriptor, 0o600)
-            with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
-                json.dump(state, temporary_file)
-            os.replace(temporary_path, session_path)
-        finally:
-            if os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+            file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
+            ownership_taken = False
+            try:
+                os.fchmod(file_descriptor, 0o600)
+                with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
+                    ownership_taken = True
+                    json.dump(state, temporary_file)
+                os.replace(temporary_path, session_path)
+            finally:
+                if not ownership_taken:
+                    os.close(file_descriptor)
+                if os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+        except OSError as error:
+            logging.getLogger("BINGE").warning(
+                "Binge session could not be stored; the next login may require re-importing the browser session: %s", error
+            )
 
     @staticmethod
     def _tiles(response: JsonObject) -> list[JsonObject]:
