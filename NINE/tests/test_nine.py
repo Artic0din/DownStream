@@ -189,6 +189,7 @@ def service_with(title: str, session: FakeSession) -> NINE:
     service.config = CONFIG
     service.session = session
     service._license_urls = {}
+    service._policy_key = None
     return service
 
 
@@ -414,8 +415,22 @@ def test_unsupported_urls_are_rejected_before_requesting(url: str) -> None:
 
     with pytest.raises(ValueError, match="9Now show URL"):
         service.get_titles()
-
     assert session.calls == []
+
+
+def test_episode_url_with_a_player_query_or_fragment_lists_the_season() -> None:
+    # A browser-copied player URL carries ?autoplay=1 or a #fragment; neither
+    # changes which episode the path names. Show URLs keep rejecting queries:
+    # there a query like ?tab=clips selects different page content.
+    page_url = "https://www.9now.com.au/chances/season-1/episode-1"
+    for title in (f"{page_url}?autoplay=1", f"{page_url}#play"):
+        session = FakeSession({page_url: FakeResponse(text=flight_page(title_payload()))})
+        service = service_with(title, session)
+
+        titles = service.get_titles()
+
+        assert [episode.id for episode in titles] == ["167923", "167924"]
+        assert session.calls == [("GET", page_url, {})]
 
 
 def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
@@ -484,6 +499,34 @@ def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
         "com.microsoft.playready": "https://license.example.test/playready",
     }
     assert session.calls[1] == ("GET", playback_url, {"headers": {"Accept": "application/json;pk=policy"}})
+
+
+def test_get_tracks_caches_the_brightcove_policy_key_across_episodes() -> None:
+    # The policy key is account/player-scoped, not per video: a season run must
+    # not re-fetch the identical player configuration for every episode.
+    player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
+    playback_one = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
+    playback_two = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467113"
+    playback_payload = {
+        "sources": [{"type": "application/dash+xml", "src": "https://media.example.test/manifest.mpd"}],
+        "text_tracks": [],
+    }
+    session = FakeSession(
+        {
+            player_url: FakeResponse(payload={"video_cloud": {"policy_key": "policy"}}),
+            playback_one: FakeResponse(payload=playback_payload),
+            playback_two: FakeResponse(payload=playback_payload),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch("NINE.DASH.from_url", return_value=manifest):
+        service.get_tracks(SimpleNamespace(data={"brightcove_id": "6405468467112"}, language=Language.get("en-AU")))
+        service.get_tracks(SimpleNamespace(data={"brightcove_id": "6405468467113"}, language=Language.get("en-AU")))
+
+    assert [url for _method, url, _kwargs in session.calls].count(player_url) == 1
+    assert session.calls[0] == ("GET", player_url, {})
 
 
 def test_get_tracks_rejects_non_https_provider_urls() -> None:

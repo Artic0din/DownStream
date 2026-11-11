@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Generator
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import click
 from langcodes import Language
@@ -47,6 +48,7 @@ class NINE(Service):
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
         self._license_urls: dict[str, str] = {}
+        self._policy_key: str | None = None
         super().__init__(ctx)
 
     @staticmethod
@@ -164,7 +166,12 @@ class NINE(Service):
                 )
 
     def get_titles(self) -> Titles_T:
-        episode_match = self.TITLE_RE.fullmatch(self.title)
+        # Episode URLs match on scheme/host/path only: a browser-copied player
+        # URL carries ?autoplay=1 or a #fragment, and neither changes which
+        # episode the path names. Show URLs keep matching the full string: a
+        # query there (?tab=clips) selects different page content.
+        parsed = urlsplit(self.title)
+        episode_match = self.TITLE_RE.fullmatch(urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")))
         show_match = self.SHOW_RE.fullmatch(self.title)
         if not episode_match and not show_match:
             raise ValueError("Expected a 9Now show URL or a full 9Now episode URL")
@@ -269,13 +276,18 @@ class NINE(Service):
 
     def get_tracks(self, title: Title_T) -> Tracks:
         account_id, player_id, endpoints = self._brightcove_config()
-        player_template = self._text(endpoints.get("player_config"), "player configuration endpoint")
-        player_url = player_template.format(account_id=account_id, player_id=player_id)
-        player_response = self.session.get(player_url)
-        player_response.raise_for_status()
-        player_config = self._mapping(player_response.json(), "player configuration")
-        video_cloud = self._mapping(player_config.get("video_cloud"), "player video cloud configuration")
-        policy_key = self._text(video_cloud.get("policy_key"), "player policy key")
+        policy_key = self._policy_key
+        if policy_key is None:
+            # The policy key is account/player-scoped, not per video: fetch it
+            # once and reuse it for every episode in the run.
+            player_template = self._text(endpoints.get("player_config"), "player configuration endpoint")
+            player_url = player_template.format(account_id=account_id, player_id=player_id)
+            player_response = self.session.get(player_url)
+            player_response.raise_for_status()
+            player_config = self._mapping(player_response.json(), "player configuration")
+            video_cloud = self._mapping(player_config.get("video_cloud"), "player video cloud configuration")
+            policy_key = self._text(video_cloud.get("policy_key"), "player policy key")
+            self._policy_key = policy_key
 
         title_data = self._mapping(title.data, "title data")
         video_id = self._text(title_data.get("brightcove_id"), "Brightcove video ID")
