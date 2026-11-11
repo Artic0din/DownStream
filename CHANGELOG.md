@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Restored clean Ruff validation after the STAN session tests added typed helpers and recovery fixtures.
 - Netflix's HD-manifest fallback now keys on the stable `playapi-535` error code instead of CUP's "maximum video height exceeded" prose, so a reworded message can no longer turn the SD fallback back into a fatal run for accounts or device classes capped below 1080p (refs [#142](https://github.com/Artic0din/Molt/issues/142)).
 - HBO Max movie listings no longer crash when a trailer or bonus video carries an empty edit relation: JSON:API sends `"edit": {"data": null}` for those, which is now read as "no playable edit" and skipped instead of raising ([#162](https://github.com/Artic0din/Molt/issues/162)).
 - ABC iview accepts the season page a browser shows (`https://iview.abc.net.au/show/<slug>/series/N`) as a show URL, and 10 accepts `www.10.com.au` title URLs (which 301-redirect to the apex host) instead of rejecting both before any request ([#163](https://github.com/Artic0din/Molt/issues/163)).

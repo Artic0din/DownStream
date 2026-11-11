@@ -25,7 +25,7 @@ from unshackle.core.tracks import Tracks, Video
 
 import STAN as stan_module
 from STAN import STAN, _jwt_expiry, _weak_token_provider
-from STAN.pairing import DevicePairing, SessionDeniedError, renew_paired_token
+from STAN.pairing import DevicePairing, JsonObject, SessionDeniedError, renew_paired_token
 from STAN.session import (
     CLEANUP_TIMEOUT_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
@@ -3019,7 +3019,6 @@ def test_recovery_survives_a_persistently_failing_filesystem(
     paired_token = encoded_session(int(time.time()) + 3600)
     renewed_token = encoded_session(int(time.time()) + 7200)
     second_renewed = encoded_session(int(time.time()) + 10800)
-    session_file = tmp_path / "stan-session.json"
     instance = paired_service(
         tmp_path,
         [
@@ -3041,8 +3040,6 @@ def test_recovery_survives_a_persistently_failing_filesystem(
     monkeypatch.setattr(instance, "_store_session_state", failing_store)
     instance.authenticate(None, None)
     instance._playback_token_expiry = time.time() - 1
-
-    import os as os_module
 
     def failing_open(*args: object, **kwargs: object) -> int:
         raise OSError("still full")
