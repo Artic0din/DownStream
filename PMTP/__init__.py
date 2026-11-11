@@ -389,20 +389,37 @@ class PMTP(Service):
 
             episodes = data.get("itemList", [])
 
-            return Series([
-                Episode(
-                    id_=ep.get("contentId") or ep.get("content_id"),
-                    service=self.__class__,
-                    title=ep.get("seriesTitle") or ep.get("series_title"),
-                    season=ep.get("seasonNum") or ep.get("season_number") or 0,
-                    number=ep["episodeNum"] if ep.get("fullEpisode") else ep.get("positionNum"),
-                    name=ep.get("label"),
-                    description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
-                    year = ep.get("_airDateISO", "")[:4] if ep.get("_airDateISO") else "",
-                    language="en",
-                    data=ep
-                ) for ep in episodes if ep.get("contentId") or ep.get("content_id")
-            ])
+            return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
+
+    def _build_episode(self, ep: dict) -> Optional[Episode]:
+        """Build an Episode from a metadata item, or None when the item is too
+        incomplete to construct one (no content ID, or no usable episode/clip
+        number). One bad item must not kill the whole listing."""
+        content_id = ep.get("contentId") or ep.get("content_id")
+        # Clips are numbered by their rail position; everything else keeps its
+        # episode number, including flag-less items that _is_full_episode lets
+        # into the series listing. positionNum is the fallback for odd items.
+        if self._is_clip(ep):
+            number = ep.get("positionNum")
+        else:
+            episode_num = ep.get("episodeNum")
+            number = episode_num if episode_num is not None else ep.get("positionNum")
+        if not content_id or number is None:
+            return None
+        air_year = (ep.get("_airDateISO") or "")[:4]
+        year = int(air_year) if len(air_year) == 4 and air_year.isdigit() else None
+        return Episode(
+            id_=content_id,
+            service=self.__class__,
+            title=ep.get("seriesTitle") or ep.get("series_title"),
+            season=ep.get("seasonNum") or ep.get("season_number") or 0,
+            number=number,
+            name=ep.get("label"),
+            description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
+            year=year,
+            language="en",
+            data=ep,
+        )
 
     def _get_movie(self, content_id: str):
 
@@ -432,6 +449,8 @@ class PMTP(Service):
 
             data = metadata["movie"]["movieContent"]
 
+            air_year = (data.get("_airDateISO") or "")[:4]
+            year = int(air_year) if len(air_year) == 4 and air_year.isdigit() else None
 
             return Movies([
                 Movie(
@@ -439,7 +458,7 @@ class PMTP(Service):
                     service=self.__class__,
                     name=metadata["movie"].get("title") or data.get("title"),
                     description=data.get("shortDescription", "") if data.get("shortDescription") else "",
-                    year = data.get("_airDateISO", "")[:4] if data.get("_airDateISO") else "",
+                    year=year,
                     language="en",
                     data=data
                 )
@@ -533,20 +552,7 @@ class PMTP(Service):
         # Sort by season and episode
         episodes.sort(key=lambda x: (x.get("seasonNum") or 0, x.get("episodeNum") or 0))
 
-        return Series([
-                Episode(
-                    id_=ep.get("contentId") or ep.get("content_id"),
-                    service=self.__class__,
-                    title=ep.get("seriesTitle") or ep.get("series_title"),
-                    season=ep.get("seasonNum") or ep.get("season_number") or 0,
-                    number=ep["episodeNum"] if ep.get("fullEpisode") else ep.get("positionNum"),
-                    name=ep.get("label"),
-                    description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
-                    year = ep.get("_airDateISO", "")[:4] if ep.get("_airDateISO") else "",
-                    language="en",
-                    data=ep
-                ) for ep in episodes if ep.get("contentId") or ep.get("content_id")
-            ])
+        return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
 
     def _fetch_menu(self, show_id: str) -> Optional[dict]:
         """P0: Fetch show menu from independent endpoint."""

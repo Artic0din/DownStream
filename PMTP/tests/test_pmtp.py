@@ -327,6 +327,125 @@ class TestRegionSelection:
         assert track_request.ranges == [Video.Range.SDR]
 
 
+class TestEpisodeConstruction:
+    """#159: incomplete metadata must not kill a whole listing."""
+
+    def make_video_service(self, payload: dict) -> PMTP:
+        service = make_service()
+        service.endpoints = {"single_video": "https://example.test/video/{content_id}"}
+        service.client = FakeClient(FakeResponse(payload))
+        return service
+
+    def full_episode(self, **overrides: object) -> dict:
+        item = {
+            "contentId": "cid-1",
+            "seriesTitle": "Show",
+            "seasonNum": 1,
+            "episodeNum": 2,
+            "fullEpisode": True,
+            "label": "Episode 2",
+        }
+        item.update(overrides)
+        return item
+
+    def test_full_episode_without_air_date_builds_with_none_year(self) -> None:
+        service = self.make_video_service({"success": True, "itemList": [self.full_episode()]})
+        titles = service._single_video("abc")
+        assert len(titles) == 1
+        assert titles[0].year is None
+        assert titles[0].number == 2
+
+    def test_full_episode_keeps_air_date_year(self) -> None:
+        service = self.make_video_service(
+            {"success": True, "itemList": [self.full_episode(**{"_airDateISO": "2023-04-05"})]}
+        )
+        titles = service._single_video("abc")
+        assert titles[0].year == 2023
+
+    def test_short_air_date_prefix_yields_none_year(self) -> None:
+        service = self.make_video_service({"success": True, "itemList": [self.full_episode(**{"_airDateISO": "202"})]})
+        titles = service._single_video("abc")
+        assert titles[0].year is None
+
+    def test_garbage_air_date_yields_none_year(self) -> None:
+        service = self.make_video_service({"success": True, "itemList": [self.full_episode(**{"_airDateISO": "N/A"})]})
+        titles = service._single_video("abc")
+        assert titles[0].year is None
+
+    def test_clip_without_position_num_is_skipped(self) -> None:
+        clip = {"contentId": "cid-2", "seriesTitle": "Show", "fullEpisode": False}
+        service = self.make_video_service({"success": True, "itemList": [clip, self.full_episode()]})
+        titles = service._single_video("abc")
+        assert [t.id for t in titles] == ["cid-1"]
+
+    def test_flagless_episode_keeps_its_episode_num(self) -> None:
+        # Kody review on PR #202: items with seasonNum+episodeNum but no
+        # fullEpisode flag pass _is_full_episode into the series listing, so
+        # _build_episode must not discard them for lack of a positionNum.
+        flagless = self.full_episode(contentId="cid-4", episodeNum=5)
+        del flagless["fullEpisode"]
+        service = self.make_video_service({"success": True, "itemList": [flagless]})
+        titles = service._single_video("abc")
+        assert len(titles) == 1
+        assert titles[0].number == 5
+
+    def test_zero_episode_num_is_kept(self) -> None:
+        # Sol review on PR #202: episodeNum 0 is a valid number for the core
+        # Episode constructor and the pre-change code kept it; an `or`
+        # fallback would drop the item when positionNum is absent.
+        zero = self.full_episode(contentId="cid-7", episodeNum=0)
+        service = self.make_video_service({"success": True, "itemList": [zero]})
+        titles = service._single_video("abc")
+        assert len(titles) == 1
+        assert titles[0].number == 0
+
+    def test_zero_episode_num_wins_over_position_num(self) -> None:
+        zero = self.full_episode(contentId="cid-8", episodeNum=0, positionNum=3)
+        service = self.make_video_service({"success": True, "itemList": [zero]})
+        titles = service._single_video("abc")
+        assert titles[0].number == 0
+
+    def test_flagless_item_falls_back_to_position_num(self) -> None:
+        flagless = {"contentId": "cid-5", "seriesTitle": "Show", "positionNum": 7}
+        service = self.make_video_service({"success": True, "itemList": [flagless]})
+        titles = service._single_video("abc")
+        assert len(titles) == 1
+        assert titles[0].number == 7
+
+    def test_clip_flagged_item_keeps_position_num(self) -> None:
+        # fullEpisode=False marks a clip; even with season/episode numbers
+        # present, the clip rail position remains the number.
+        clip = self.full_episode(contentId="cid-6", positionNum=3, **{"fullEpisode": False})
+        service = self.make_video_service({"success": True, "itemList": [clip]})
+        titles = service._single_video("abc")
+        assert len(titles) == 1
+        assert titles[0].number == 3
+
+    def test_full_episode_without_episode_num_is_skipped(self) -> None:
+        broken = self.full_episode(contentId="cid-3")
+        del broken["episodeNum"]
+        service = self.make_video_service({"success": True, "itemList": [broken, self.full_episode()]})
+        titles = service._single_video("abc")
+        assert [t.id for t in titles] == ["cid-1"]
+
+    def test_item_without_content_id_is_skipped(self) -> None:
+        broken = self.full_episode()
+        del broken["contentId"]
+        service = self.make_video_service({"success": True, "itemList": [broken, self.full_episode()]})
+        titles = service._single_video("abc")
+        assert [t.id for t in titles] == ["cid-1"]
+
+    def test_movie_without_air_date_builds_with_none_year(self) -> None:
+        service = make_service()
+        service.endpoints = {"movie": "https://example.test/movie/{title_id}"}
+        service.client = FakeClient(
+            FakeResponse({"success": True, "movie": {"title": "Film", "movieContent": {"contentId": "mid-1"}}})
+        )
+        titles = service._get_movie("film")
+        assert len(titles) == 1
+        assert titles[0].year is None
+
+
 class TestGetTitlesDispatch:
     def make_titles_service(self) -> PMTP:
         service = make_service()
