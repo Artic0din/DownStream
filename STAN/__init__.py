@@ -967,6 +967,7 @@ class STAN(Service):
                 license_url,
                 data=challenge,
                 headers={"dt-custom-data": custom_data},
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
             if "json" not in response.headers.get("Content-Type", "").lower():

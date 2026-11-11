@@ -1961,3 +1961,21 @@ def test_persistence_recovers_after_a_peer_instance_renews_the_same_session(tmp_
     # A renewal that outlives the peer's rotation persists again.
     renew_to(own_second_rotation)
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == own_second_rotation
+
+
+def test_the_licence_request_carries_a_timeout() -> None:
+    # #170: every other Stan call has one; a licence host that hangs would
+    # stall an unattended batch forever without it.
+    response = StubResponse({"license": base64.b64encode(b"signed").decode()})
+    instance = service("7777", [response])
+    title = Movie(
+        "7777",
+        STAN,
+        "Example",
+        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test", "customData": "x"}}},
+    )
+    track = Video(url="https://stream.example.test/video", language="en")
+
+    instance.get_widevine_license(challenge=b"challenge", title=title, track=track)
+
+    assert instance.session.calls[0][2]["timeout"] == REQUEST_TIMEOUT_SECONDS
