@@ -130,7 +130,7 @@ class PMTP(Service):
             self.client.proxies.update({"http": proxy_value, "https": proxy_value})
 
         self.region = None
-        self.app_secret = '3c99000d0faa8dd6'  # default to US app secret
+        self.app_secret = None  # set from config by _apply_region, never hardcoded
         region_override = self._map_region_override(region)
         if region_override:
             # An explicit override must be backed by its own region section;
@@ -151,12 +151,16 @@ class PMTP(Service):
                 if self.country not in self.GEOFENCE:
                     self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
 
-                self._apply_region({"US": "US", "FR": "FR"}.get(self.country, "INTL"))
+                detected_region = {"US": "US", "FR": "FR"}.get(self.country, "INTL")
 
             except Exception as e:
                 self.log.debug(f" + Region detection failed: {e}")
                 self.log.warning(" + Could not detect region, using US as default.")
-                self.region = "US"
+                detected_region = "US"
+
+            # Applied outside the detection handler so a configuration error
+            # (non-string secret) is not swallowed into the US fallback.
+            self._apply_region(detected_region)
 
 
         self.session.headers.update({
@@ -205,10 +209,11 @@ class PMTP(Service):
     def _apply_region(self, region: str) -> None:
         """Select a region's app secret and user agent (US vs the INTL/FR platform)."""
         self.region = region
-        if region == "US":
-            self.app_secret = self.config.get("app_secret_us")
-        else:
-            self.app_secret = self.config.get("app_secret_int")
+        secret_key = "app_secret_us" if region == "US" else "app_secret_int"
+        self.app_secret = self.config.get(secret_key)
+        if not isinstance(self.app_secret, str):
+            self._fail(f" - {secret_key} must be a string in the configuration file")
+        if region != "US":
             self.client.headers["User-Agent"] = self.config.get("user_agent_int")
 
     def _fail(self, message: str):

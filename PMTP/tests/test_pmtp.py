@@ -911,3 +911,81 @@ class TestAuthenticateCredentialGuard:
         methods = [call[0] for call in service.client.calls]
         assert methods == ["POST", "GET"]
         assert service.client.calls[0][1] == "https://example.test/login"
+
+
+class TestAppSecretConfig:
+    """#184: the app secret always comes from config, never a hardcoded default."""
+
+    SENTINEL = "eeeeeeeeeeeeeeee"  # 16 chars, deliberately not the checked-in value
+
+    @staticmethod
+    def service_config() -> dict:
+        return yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
+
+    @staticmethod
+    def make_ctx(config_map: dict) -> click.Context:
+        parent = click.Context(click.Command("dl"))
+        parent.params = {"no_proxy": True}
+        return click.Context(click.Command("PMTP"), parent=parent, obj=SimpleNamespace(config=config_map, cdm=None))
+
+    def test_detection_failure_fallback_reads_secret_from_config(self) -> None:
+        config_map = self.service_config()
+        config_map["app_secret_us"] = self.SENTINEL
+
+        def boom(self: requests.Session, method: str, url: str, **kwargs: object) -> None:
+            raise ConnectionError("no network")
+
+        with patch.object(requests.Session, "request", boom):
+            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
+        assert service.region == "US"
+        assert service.app_secret == self.SENTINEL
+
+    def test_detected_region_reads_secret_from_config(self) -> None:
+        config_map = self.service_config()
+        config_map["app_secret_us"] = self.SENTINEL
+
+        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(json=lambda: {"region": "US"})
+
+        with patch.object(requests.Session, "request", probe):
+            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
+        assert service.app_secret == self.SENTINEL
+        # The token pipeline consumes the config secret end to end.
+        assert decrypt_at_token(service._generate_at_token()).endswith(f"|{self.SENTINEL}")
+
+    def test_numeric_app_secret_in_fallback_fails_with_clear_message(self) -> None:
+        # Kody review on PR #208: a YAML-numeric secret reached len() inside
+        # _generate_at_token, raising TypeError instead of a config error.
+        config_map = self.service_config()
+        config_map["app_secret_us"] = 1234567890123456
+
+        def boom(self: requests.Session, method: str, url: str, **kwargs: object) -> None:
+            raise ConnectionError("no network")
+
+        with patch.object(requests.Session, "request", boom):
+            with pytest.raises(EnvironmentError, match="app_secret_us"):
+                PMTP(self.make_ctx(config_map), title="landman", region=None)
+
+    def test_numeric_app_secret_in_detected_region_fails_with_clear_message(self) -> None:
+        config_map = self.service_config()
+        config_map["app_secret_us"] = 1234567890123456
+
+        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(json=lambda: {"region": "US"})
+
+        with patch.object(requests.Session, "request", probe):
+            with pytest.raises(EnvironmentError, match="app_secret_us"):
+                PMTP(self.make_ctx(config_map), title="landman", region=None)
+
+    def test_numeric_int_secret_on_detected_region_does_not_fall_back_to_us(self) -> None:
+        # Sol review R3 on PR #208: the validation _fail raised inside the
+        # detection try, so the broad except swallowed it into a US fallback.
+        config_map = self.service_config()
+        config_map["app_secret_int"] = 1234567890123456
+
+        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(json=lambda: {"region": "FR"})
+
+        with patch.object(requests.Session, "request", probe):
+            with pytest.raises(EnvironmentError, match="app_secret_int"):
+                PMTP(self.make_ctx(config_map), title="landman", region=None)
