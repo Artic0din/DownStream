@@ -19,7 +19,7 @@ from requests import HTTPError
 import BINGE as binge_module
 import BINGE.lease as lease_module
 from BINGE import BINGE
-from BINGE.lease import PlaybackLease
+from BINGE.lease import PlaybackLease, RefreshDeferred
 from langcodes import Language
 from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
@@ -919,6 +919,211 @@ def test_playback_lease_keeps_beating_when_refresh_persistence_fails(caplog: pyt
     assert "token refresh failed" in caplog.text
 
 
+def test_playback_lease_skips_the_beat_when_the_refresh_is_deferred() -> None:
+    # When another run holds the session file, the provider raises
+    # RefreshDeferred; the lease must not PUT with that beat's bearer (it may
+    # already be invalidated by the peer's rotation) and instead retries the
+    # refresh within the beat, beating once the provider answers (#215).
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    transport.headers["Authorization"] = "Bearer current-token"
+    waits = deque([False, False, True])
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(wait=lambda _interval: waits.popleft(), is_set=lambda: False)
+    lease.session = transport
+
+    providers = deque(
+        [
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: "current-token",
+        ]
+    )
+    lease._token_provider = lambda: providers.popleft()()
+
+    lease._run()
+
+    # One PUT only: the deferral was retried away inside the beat, no stale
+    # bearer was sent, and the release followed.
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [
+        ("PUT", refresh_url),
+        ("DELETE", release_url),
+    ]
+    assert transport.headers["Authorization"] == "Bearer current-token"
+
+
+def test_playback_lease_retries_a_deferred_refresh_within_the_beat() -> None:
+    # Kody review on #219: a deferred refresh used to skip to the next full
+    # interval, so a lock released promptly afterwards saw the next PUT two
+    # intervals late and could expire. The beat retries the refresh on a
+    # short, stop-interruptible schedule instead.
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    transport.headers["Authorization"] = "Bearer stale-token"
+    waits = deque([False, False, False, True])
+    wait_args: list[float] = []
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(
+        wait=lambda interval: (wait_args.append(interval), waits.popleft())[1],
+        is_set=lambda: False,
+    )
+    lease.session = transport
+    providers = deque(
+        [
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: "fresh-token",
+        ]
+    )
+    lease._token_provider = lambda: providers.popleft()()
+
+    lease._run()
+
+    # The two retries ran on the short schedule inside the same beat — not
+    # after another full interval — backing off after the first, and the
+    # PUT then carried the fresh bearer before the lease released on the
+    # next interval.
+    assert wait_args == [30, 1.0, 2.0, 30]
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [
+        ("PUT", refresh_url),
+        ("DELETE", release_url),
+    ]
+    assert transport.headers["Authorization"] == "Bearer fresh-token"
+
+
+def test_playback_lease_stays_deferred_through_a_transient_refresh_error() -> None:
+    # Kody review on #219: after a deferral the bearer is specifically
+    # untrusted (the peer may be rotating it right now), so a transient
+    # refresh error must keep the beat deferred rather than exit the retry
+    # loop "successfully" and PUT the stale bearer into a 401.
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    transport.headers["Authorization"] = "Bearer stale-token"
+    waits = deque([False, False, False, True])
+    wait_args: list[float] = []
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(
+        wait=lambda interval: (wait_args.append(interval), waits.popleft())[1],
+        is_set=lambda: False,
+    )
+    lease.session = transport
+
+    def flaky_refresh() -> str:
+        raise HTTPError("refresh request failed")
+
+    providers = deque(
+        [
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            flaky_refresh,
+            lambda: "fresh-token",
+        ]
+    )
+    lease._token_provider = lambda: providers.popleft()()
+
+    lease._run()
+
+    # The transient error kept the beat deferred (a second, backed-off
+    # wait), and the only PUT carried the post-deferral token, never the
+    # stale one.
+    assert wait_args == [30, 1.0, 2.0, 30]
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [
+        ("PUT", refresh_url),
+        ("DELETE", release_url),
+    ]
+    assert transport.headers["Authorization"] == "Bearer fresh-token"
+
+
+def test_playback_lease_backs_off_a_persistently_deferred_retry() -> None:
+    # Kody review on #219: a persistent deferral or refresh failure must
+    # not poll the provider and log every second — thirty times the
+    # heartbeat cadence. The retry backs off exponentially, capped at half
+    # the interval so the PUT still lands well inside the lease cutoff.
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    transport.headers["Authorization"] = "Bearer stale-token"
+    waits = deque([False, False, False, False, False, False, False, True])
+    wait_args: list[float] = []
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(
+        wait=lambda interval: (wait_args.append(interval), waits.popleft())[1],
+        is_set=lambda: False,
+    )
+    lease.session = transport
+    providers = deque(
+        [
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file")),
+            lambda: "fresh-token",
+        ]
+    )
+    lease._token_provider = lambda: providers.popleft()()
+
+    lease._run()
+
+    # The retry doubled from the one-second base up to the fifteen-second
+    # cap (interval / 2), then stayed there — not a flat one-second poll.
+    assert wait_args == [30, 1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 30]
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [
+        ("PUT", refresh_url),
+        ("DELETE", release_url),
+    ]
+    assert transport.headers["Authorization"] == "Bearer fresh-token"
+
+
+def test_playback_lease_stops_a_deferred_retry_promptly_on_close() -> None:
+    # A close() landing while a deferred refresh is retried must interrupt
+    # the short wait and release the lock without another PUT.
+    transport = FakeSession()
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    waits = deque([False, True])
+    wait_args: list[float] = []
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(
+        wait=lambda interval: (wait_args.append(interval), waits.popleft())[1],
+        is_set=lambda: True,
+    )
+    lease.session = transport
+    lease._token_provider = lambda: (_ for _ in ()).throw(RefreshDeferred("another run holds the session file"))
+
+    lease._run()
+
+    # The retry wait was the short schedule, and its interruption ended the
+    # beat without a PUT: the only call is the release.
+    assert wait_args == [30, 1.0]
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [("DELETE", release_url)]
+
+
 def test_close_join_deadline_covers_a_slow_refresh_beat(monkeypatch: pytest.MonkeyPatch) -> None:
     # A beat can hold the thread for a capped token refresh (30s request
     # timeout in BINGE._send) plus the heartbeat PUT (10s), and the release
@@ -1261,9 +1466,11 @@ def test_refresh_renews_an_adopted_token_that_is_already_expiring(tmp_path: Path
     assert json.loads(session_file.read_text())["token"] == refreshed_token
 
 
-def test_session_token_skips_the_refresh_promptly_while_another_run_holds_the_lock(tmp_path: Path) -> None:
+def test_session_token_defers_the_refresh_promptly_while_another_run_holds_the_lock(tmp_path: Path) -> None:
     # Review follow-up: the heartbeat asks for a token on every beat, and close() joins it for a
-    # bounded time; it must not sit out another run's lock wait plus a refresh request.
+    # bounded time; it must not sit out another run's lock wait plus a refresh request. The
+    # deferral raises RefreshDeferred so the lease skips that beat instead of spending it on a
+    # bearer the holder's rotation may already have invalidated (#215).
     session = FakeSession()
     service = make_service("movie-id", session)
     session_file = make_session_file(tmp_path, service)
@@ -1277,7 +1484,8 @@ def test_session_token_skips_the_refresh_promptly_while_another_run_holds_the_lo
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
         started = time.monotonic()
-        assert service._session_token() == "session-token"
+        with pytest.raises(RefreshDeferred):
+            service._session_token()
         assert time.monotonic() - started < 5
     finally:
         holder.kill()

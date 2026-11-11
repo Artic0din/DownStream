@@ -41,7 +41,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, renew_paired_token
-from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
+from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred, StreamLease
 
 
 JsonObject = dict[str, object]
@@ -662,7 +662,7 @@ class STAN(Service):
             self._profile_id = profile_id
         return user_id, profile_id
 
-    def _playback_session(self) -> str:
+    def _playback_session(self, lock_wait: float = 1.0) -> str:
         """Return a freshly minted app-session token for playback.
 
         The cookie token authorizes catalogue reads, but playback requires the
@@ -672,11 +672,18 @@ class STAN(Service):
         The exchange is deferred until the first stream so catalogue
         operations survive a login-service outage, and the exchanged token is
         refreshed once its JWT expiry (or a conservative fallback TTL) passes.
+
+        Heartbeat callers keep the default short lock wait: a contended
+        renewal raises RenewalDeferred so the lease cleanup join stays
+        within budget and no untrusted credential reaches /update.
+        Foreground allocation passes the full session-lock wait — transient
+        contention must wait out the peer rather than abort the title
+        (Codex review on #219).
         """
         if self._playback_token and self._playback_token_expiry > time.time() + 60:
             return self._playback_token
         if self._paired:
-            return self._renew_playback_session()
+            return self._renew_playback_session(lock_wait=lock_wait)
         cookie = self._cookie_token
         user_id, profile_id = self._playback_profile()
         exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
@@ -791,66 +798,152 @@ class STAN(Service):
             self.close()
             raise
 
-    def _renew_playback_session(self) -> str:
+    def _renew_playback_session(self, lock_wait: float = 1.0) -> str:
         """Renew the paired TV session's playback token through the login service."""
-        token = self._playback_token or self._cookie_token
-        # Capture the full in-memory identity the renewal is made for and
-        # build the request from that snapshot alone: a re-authentication
-        # swapping any of it while the renewal is in flight must not have the
-        # result grafted onto the new session.
-        client_id = self._playback_device_id()
-        profile_id = self._paired_profile_id
-        device_id = self._paired_device_id
-        renewed = renew_paired_token(
-            self.session,
-            self._endpoint("login", "v1"),
-            {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id},
-            token,
-            profile_id,
-        )
-        expiry = _jwt_expiry(renewed)
-        if expiry is not None and expiry <= time.time() + 60:
-            raise ValueError("Stan session renewal returned an already expired token")
+        # Snapshot the token and the session generation together under the
+        # token lock: read separately, a re-authentication — even one
+        # keeping the same paired identity, like a cookie refresh — can
+        # land between the reads, pairing a stale token with the fresh
+        # generation; the adoption below and the renewal guard would then
+        # accept the pre-re-auth credential and let it overwrite or rotate
+        # past the freshly installed session (Kody review on #219). The
+        # renewal path needs no generation check beyond the snapshot: its
+        # token comparison catches the same swap.
         with self._token_lock:
-            identity_intact = (
-                token == self._playback_token or token == self._cookie_token
-            ) and self._paired and self._device_id == client_id
-            identity_intact = identity_intact and self._paired_profile_id == profile_id
-            identity_intact = identity_intact and self._paired_device_id == device_id
-            if not identity_intact:
-                # Re-pairing or re-authentication switched sessions or the
-                # in-memory identity mid-renewal; the stale result must not
-                # overwrite the new session's token or be persisted for it.
-                raise ValueError("Stan session changed during renewal")
-            self._playback_token = renewed
-            self._session_value = renewed
-            self._cookie_token = renewed
-            self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
-
-        def memory_still_holds_the_renewal() -> bool:
-            # Re-validate under the token lock inside the file lock: a
-            # re-authentication between the token install and this write (a
-            # restore of the same stored session, for example) leaves memory
-            # holding its own token, and the renewal is not this session's
-            # to persist.
+            token = self._playback_token or self._cookie_token
+            generation = self._session_generation
+        # Take the session-file lock before rotating: when another run holds
+        # it, defer the renewal to the next call rather than rotating memory
+        # while the disk keeps the pre-rotation token, whose server-side
+        # invalidation the next adoption then re-reads (#215). The renewal's
+        # single request plus the store stay inside the lease cleanup budget,
+        # and the lock is re-entrant, so the guarded store below re-acquires
+        # it without blocking.
+        path = self._session_state_path()
+        lock = _session_file_lock(path) if path is not None else None
+        if lock is not None and not lock.acquire(timeout=lock_wait):
+            # The lock holder may be rotating the session right now, and
+            # there is no guarantee the previous token stays valid after a
+            # rotation — an unexpired JWT is not proof the credential is
+            # still accepted. Defer without using it: the lease skips the
+            # beat (heartbeat) or fails fast with a retryable error
+            # (foreground) instead of sending an invalid credential to
+            # /streams or /update (Kody review on #219).
+            raise RenewalDeferred(
+                "Stan session renewal deferred; another session operation holds the session file"
+            )
+        try:
+            stored = self._read_session_state()
+            stored_token = stored.get("jwToken") if stored else None
+            persisted_token = (self._persisted_state or {}).get("jwToken")
+            if (
+                isinstance(stored_token, str)
+                and stored_token
+                and stored_token != persisted_token
+                and stored is not None
+                and stored.get("profileId") == self._paired_profile_id
+                and stored.get("clientId") == self._device_id
+                and stored.get("deviceID") == self._paired_device_id
+            ):
+                # The file moved past the last state this instance persisted
+                # or adopted: a peer rotated the shared session while this
+                # call waited (or during an earlier deferral), and renewing
+                # with the pre-rotation token would be rejected. Adopt the
+                # peer's stored session when it is still fresh; this installs
+                # a token, not an identity, so the generation is untouched
+                # and in-flight allocations keep their leases. When the file
+                # still matches the baseline there was no peer write — any
+                # divergence is this instance's own unwritten rotation, and
+                # memory stays authoritative for the renewal below.
+                stored_expiry = _jwt_expiry(stored_token)
+                if stored_expiry is None or stored_expiry > time.time() + 60:
+                    with self._token_lock:
+                        identity_intact = (
+                            self._session_generation == generation
+                            and self._paired
+                            and self._paired_profile_id == stored.get("profileId")
+                            and self._device_id == stored.get("clientId")
+                            and self._paired_device_id == stored.get("deviceID")
+                        )
+                        if identity_intact:
+                            self._playback_token = stored_token
+                            self._session_value = stored_token
+                            self._cookie_token = stored_token
+                            self._playback_token_expiry = (
+                                stored_expiry if stored_expiry is not None else time.time() + 30 * 60
+                            )
+                            self._persisted_state = dict(stored)
+                            return stored_token
+                    # A re-authentication between the identity comparisons
+                    # and the install switched sessions: the peer's
+                    # old-identity token must not overwrite the new
+                    # session's credentials, and falling through to the
+                    # renewal would rotate the pre-change token under the
+                    # new identity — the guard would discard the result
+                    # while the server invalidates the peer's persisted
+                    # credential. Abort with the same retryable error the
+                    # renewal guard raises (Kody review on #219).
+                    raise ValueError("Stan session changed during renewal")
+            # Capture the full in-memory identity the renewal is made for and
+            # build the request from that snapshot alone: a re-authentication
+            # swapping any of it while the renewal is in flight must not have
+            # the result grafted onto the new session.
+            client_id = self._playback_device_id()
+            profile_id = self._paired_profile_id
+            device_id = self._paired_device_id
+            renewed = renew_paired_token(
+                self.session,
+                self._endpoint("login", "v1"),
+                {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id},
+                token,
+                profile_id,
+            )
+            expiry = _jwt_expiry(renewed)
+            if expiry is not None and expiry <= time.time() + 60:
+                raise ValueError("Stan session renewal returned an already expired token")
             with self._token_lock:
-                return (
-                    self._playback_token == renewed
-                    and self._paired
-                    and self._device_id == client_id
-                    and self._paired_profile_id == profile_id
-                    and self._paired_device_id == device_id
-                )
+                identity_intact = (
+                    token == self._playback_token or token == self._cookie_token
+                ) and self._paired and self._device_id == client_id
+                identity_intact = identity_intact and self._paired_profile_id == profile_id
+                identity_intact = identity_intact and self._paired_device_id == device_id
+                if not identity_intact:
+                    # Re-pairing or re-authentication switched sessions or the
+                    # in-memory identity mid-renewal; the stale result must not
+                    # overwrite the new session's token or be persisted for it.
+                    raise ValueError("Stan session changed during renewal")
+                self._playback_token = renewed
+                self._session_value = renewed
+                self._cookie_token = renewed
+                self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
 
-        self._store_session_state_locked(
-            {
-                "jwToken": renewed,
-                "profileId": profile_id,
-                "clientId": client_id,
-                "deviceID": device_id,
-            },
-            memory_guard=memory_still_holds_the_renewal,
-        )
+            def memory_still_holds_the_renewal() -> bool:
+                # Re-validate under the token lock inside the file lock: a
+                # re-authentication between the token install and this write (a
+                # restore of the same stored session, for example) leaves memory
+                # holding its own token, and the renewal is not this session's
+                # to persist.
+                with self._token_lock:
+                    return (
+                        self._playback_token == renewed
+                        and self._paired
+                        and self._device_id == client_id
+                        and self._paired_profile_id == profile_id
+                        and self._paired_device_id == device_id
+                    )
+
+            self._store_session_state_locked(
+                {
+                    "jwToken": renewed,
+                    "profileId": profile_id,
+                    "clientId": client_id,
+                    "deviceID": device_id,
+                },
+                memory_guard=memory_still_holds_the_renewal,
+            )
+        finally:
+            if lock is not None:
+                lock.release()
         return renewed
 
     def _session_replacement_allowed(self) -> bool:
@@ -1068,7 +1161,9 @@ class STAN(Service):
         for _ in range(3):
             with self._token_lock:
                 before = (self._session_generation, self._paired, self._cookie_device_id or self._device_id)
-            playback_token = self._playback_session()
+            # Foreground allocation waits out a contended session lock rather
+            # than aborting the title on the heartbeat's short deferral.
+            playback_token = self._playback_session(lock_wait=_SESSION_FILE_LOCK_WAIT_SECONDS)
             # Capture the playback identity after the mint and require it to
             # be unchanged across the mint, so a re-authentication landing
             # mid-allocation cannot mix one session's token with the other's

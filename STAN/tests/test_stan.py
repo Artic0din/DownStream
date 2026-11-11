@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import logging
 import subprocess
@@ -24,8 +25,14 @@ from unshackle.core.tracks import Tracks, Video
 
 import STAN as stan_module
 from STAN import STAN, _jwt_expiry, _weak_token_provider
-from STAN.pairing import DevicePairing, renew_paired_token
-from STAN.session import CLEANUP_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS, QueryTokenFilter, StreamLease
+from STAN.pairing import DevicePairing, SessionDeniedError, renew_paired_token
+from STAN.session import (
+    CLEANUP_TIMEOUT_SECONDS,
+    REQUEST_TIMEOUT_SECONDS,
+    QueryTokenFilter,
+    RenewalDeferred,
+    StreamLease,
+)
 
 
 class StubResponse:
@@ -1151,6 +1158,320 @@ def test_stream_lease_keeps_the_last_token_when_a_refresh_fails() -> None:
     assert transport.tokens == ["token-beat-two", "token-beat-two", "token-beat-two", "token-beat-five"]
 
 
+def test_stream_lease_retries_a_deferred_renewal_within_the_beat() -> None:
+    # Kody review on #219: skipping a deferred beat outright waits a full
+    # heartbeat interval; a peer holding the session file through an
+    # interactive pairing could suppress every update until the stream lock
+    # expires. The beat retries the provider on a short schedule instead,
+    # without ever sending the untrusted token.
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+    outcomes: list[str | ValueError | None] = [
+        RenewalDeferred("deferred"),
+        RenewalDeferred("deferred"),
+        "token-beat-three",
+    ]
+
+    def provider() -> str | None:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, ValueError):
+            raise outcome
+        return outcome
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = provider
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.02
+
+    lease._heartbeat_once()  # two deferrals, then the renewal lands
+
+    assert transport.tokens == ["token-beat-three"]
+
+
+def test_stream_lease_stays_deferred_through_a_transient_renewal_error() -> None:
+    # Codex review on #219: after a deferral the cached credential is
+    # specifically untrusted (a peer may be rotating the session), so a
+    # transient renewal error must keep the beat deferred — clearing the
+    # deferral spends the pre-rotation credential on /update, and repeated
+    # deferral/error pairs could burn all three heartbeat failures and
+    # release an active stream.
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+    outcomes: list[str | ValueError | None] = [
+        RenewalDeferred("deferred"),
+        ValueError("exchange down"),
+        "token-beat-three",
+    ]
+
+    def provider() -> str | None:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, ValueError):
+            raise outcome
+        return outcome
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = provider
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.02
+
+    lease._heartbeat_once()  # deferral, transient error, then the renewal lands
+
+    # The only update carried the post-deferral token — never the untrusted
+    # pre-rotation credential.
+    assert transport.tokens == ["token-beat-three"]
+
+
+def test_a_permanently_failing_renewal_ends_the_lease_after_a_deferral() -> None:
+    # Kody review on #219: a permanent renewal rejection (the login
+    # service's 401/403, surfaced as SessionDeniedError) must not trap the
+    # lease in the deferred retry forever — the stream would expire while
+    # the failure counter never advances and the transport is never
+    # released. Three denials end the lease; the untrusted credential is
+    # never sent.
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+    outcomes: list[str | Exception | None] = [
+        RenewalDeferred("deferred"),
+        SessionDeniedError("renewal denied"),
+        SessionDeniedError("renewal denied"),
+        SessionDeniedError("renewal denied"),
+        SessionDeniedError("renewal denied"),  # a fourth retry must never happen
+    ]
+
+    def provider() -> str | None:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = provider
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.02
+
+    assert lease._heartbeat_once() is None
+
+    # Three renewal errors ended the lease: the stop event is set so _run
+    # exits and releases the transport, no update spent the untrusted
+    # credential, and the provider saw no fourth retry.
+    assert lease._stopped.is_set()
+    assert transport.tokens == []
+    assert len(outcomes) == 1
+
+
+def test_transient_renewal_errors_do_not_stop_the_lease_after_a_deferral() -> None:
+    # Kody review on #219: only a permanent auth denial (the login
+    # service's 401/403) may stop the lease — transient request errors and
+    # 5xx responses must keep the deferred retry cycling within the
+    # stream's remaining lifetime, or a login-service blip releases an
+    # active stream while the account is fine.
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+    outcomes: list[str | Exception | None] = [
+        RenewalDeferred("deferred"),
+        requests.ConnectionError("login service unreachable"),
+        ValueError("Stan session renewal failed; check account access"),  # a 5xx
+        requests.ConnectionError("login service unreachable"),
+        "token-recovered",
+    ]
+
+    def provider() -> str | None:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = provider
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.02
+
+    lease._heartbeat_once()
+
+    # Three transient errors neither stopped the lease nor sent the
+    # untrusted credential: the retry recovered the renewed token and the
+    # update carried it.
+    assert not lease._stopped.is_set()
+    assert transport.tokens == ["token-recovered"]
+
+
+def test_stream_lease_stops_a_deferred_retry_promptly_on_close() -> None:
+    # A persistently deferring peer must not trap the heartbeat: the retry
+    # loop waits on the stop event so close() interrupts it, and no update
+    # is sent with the untrusted token.
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    transport = LeaseTransport()
+
+    def provider() -> str | None:
+        raise RenewalDeferred("deferred")
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = provider
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.02
+
+    threading.Timer(0.1, lease._stopped.set).start()
+    assert lease._heartbeat_once() is None
+    assert transport.tokens == []
+
+
+def test_a_deferred_retry_releases_the_service_reference() -> None:
+    # Kody review on #219: waiting out the retry inside the except suite
+    # keeps the RenewalDeferred traceback — and the service frames in it —
+    # alive, defeating the weak provider reference: the service's
+    # finalizers would never run while a peer holds the file lock. The
+    # retry must run with the exception cleared.
+    class LeaseTransport:
+        def __init__(self) -> None:
+            self.tokens: list[str] = []
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.tokens.append(kwargs["params"]["jwToken"])
+            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
+
+    class Owner:
+        def provider(self) -> str:
+            raise RenewalDeferred("deferred")
+
+    transport = LeaseTransport()
+    owner = Owner()
+    reference = weakref.ref(owner)
+    finalized = threading.Event()
+    weakref.finalize(owner, finalized.set)
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
+    lease._token_provider = _weak_token_provider(owner.provider)
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.02
+
+    thread = threading.Thread(target=lease._heartbeat_once, daemon=True)
+    thread.start()
+    time.sleep(0.1)  # let the first deferral land inside the retry loop
+    del owner
+    for _ in range(100):
+        gc.collect()
+        if finalized.is_set():
+            break
+        time.sleep(0.02)
+    try:
+        # The owner is collectable despite the in-flight retry; the dead
+        # provider then ends the beat with the last token.
+        assert finalized.is_set()
+        assert reference() is None
+        thread.join(5)
+        assert not thread.is_alive()
+        assert transport.tokens == ["token-beat-one"]
+    finally:
+        lease._stopped.set()
+        thread.join(5)
+
+
+def test_deferred_beats_preserve_the_heartbeat_failure_count() -> None:
+    # Kody review on #219: a deferred beat must not reset the failure
+    # counter — alternating failed updates and deferrals would otherwise
+    # keep a failed lease running indefinitely instead of releasing it
+    # after three failures.
+    class FailingTransport:
+        def __init__(self) -> None:
+            self.puts = 0
+
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            self.puts += 1
+            raise requests.ConnectionError("concurrency service down")
+
+    transport = FailingTransport()
+    beats = 0
+
+    def provider() -> str | None:
+        # Alternating failures and deferrals, forever: a counter that
+        # resets on deferral never reaches the give-up threshold.
+        nonlocal beats
+        beats += 1
+        if beats % 2 == 0:
+            raise RenewalDeferred("deferred")
+        return f"token-{beats}"
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token-zero"}
+    lease._token_provider = provider
+    lease._transport = transport
+    lease._headers = {}
+    lease._stopped = threading.Event()
+    lease._interval = 0.01
+    lease._release = lambda: None  # type: ignore[method-assign]
+
+    thread = threading.Thread(target=lease._run, daemon=True)
+    thread.start()
+    thread.join(5)
+    try:
+        # Three PUT failures with deferrals in between still give up.
+        assert not thread.is_alive()
+        assert transport.puts == 3
+    finally:
+        lease._stopped.set()
+        thread.join(5)
+
+
 def test_stream_lease_cleanup_budget_covers_exchange_update_and_unlock() -> None:
     assert CLEANUP_TIMEOUT_SECONDS >= REQUEST_TIMEOUT_SECONDS * 3
 
@@ -1429,8 +1750,11 @@ def test_pairing_rejects_a_failed_activation_poll() -> None:
 
 
 def test_paired_renewal_rejects_a_denied_session() -> None:
+    # The denial must be the distinct SessionDeniedError (a ValueError) so
+    # the stream lease can tell a permanent 401/403 apart from transient
+    # renewal failures (Kody review on #219).
     session = StubSession([StubResponse({"errors": []}, status_code=403)])
-    with pytest.raises(ValueError, match="re-pair"):
+    with pytest.raises(SessionDeniedError, match="re-pair"):
         renew_paired_token(session, "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"}, "token", "profile")
 
 
@@ -1544,7 +1868,7 @@ def test_stream_request_follows_the_post_mint_identity_snapshot(monkeypatch: Any
     instance._paired = True
     mints: list[str] = []
 
-    def minting_then_reauthenticated() -> str:
+    def minting_then_reauthenticated(**_: object) -> str:
         mints.append("mint")
         if len(mints) == 1:
             with instance._token_lock:
@@ -1603,7 +1927,7 @@ def test_a_persistent_identity_change_fails_the_allocation_loudly(monkeypatch: A
     instance = service("7777", [StubResponse(program)])
     instance._paired = True
 
-    def always_reauthenticating() -> str:
+    def always_reauthenticating(**_: object) -> str:
         with instance._token_lock:
             instance._paired = False
             instance._cookie_device_id = ""
@@ -1875,7 +2199,7 @@ def test_persistence_recovers_after_a_transient_write_failure(monkeypatch: Any, 
     assert stored["jwToken"] == second_renewed
 
 
-def test_the_heartbeat_store_skips_promptly_when_the_file_lock_is_held(tmp_path: Path) -> None:
+def test_the_heartbeat_renewal_defers_promptly_when_the_file_lock_is_held(tmp_path: Path) -> None:
     renewed = encoded_session(int(time.time()) + 3600)
     original_token = encoded_session(int(time.time()) + 1800)
     session_file = tmp_path / "stan-session.json"
@@ -1886,12 +2210,10 @@ def test_the_heartbeat_store_skips_promptly_when_the_file_lock_is_held(tmp_path:
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
     lock = stan_module._session_file_lock(session_file)
     # Contention is cross-thread in production (an authentication thread
-    # holds the lock while a heartbeat thread stores), so hold it in a
+    # holds the lock while a heartbeat thread renews), so hold it in a
     # background thread: the re-entrant lock permits same-thread re-entry.
-    import threading as threading_module
-
-    release = threading_module.Event()
-    holder_started = threading_module.Event()
+    release = threading.Event()
+    holder_started = threading.Event()
 
     def hold_until_released() -> None:
         holder_started.set()
@@ -1901,17 +2223,23 @@ def test_the_heartbeat_store_skips_promptly_when_the_file_lock_is_held(tmp_path:
         finally:
             lock.release()
 
-    holding = threading_module.Thread(target=hold_until_released, daemon=True)
+    holding = threading.Thread(target=hold_until_released, daemon=True)
     holding.start()
     holder_started.wait(5)
     time.sleep(0.2)
     started = time.monotonic()
     try:
         # Authentication (pairing or adoption) may hold the file lock for a
-        # long time; a heartbeat store must skip promptly so the lease
-        # cleanup join never reaches its timeout.
-        assert instance._playback_session() == renewed
+        # long time; a heartbeat renewal must defer promptly so the lease
+        # cleanup join never reaches its timeout. Deferral raises rather
+        # than returning the current token: the holder may be rotating the
+        # session, and nothing guarantees the pre-rotation token stays valid
+        # (Kody review on #219). The queued renewal is never consumed, and
+        # memory and the file stay on the original token.
+        with pytest.raises(RenewalDeferred):
+            instance._playback_session()
         assert time.monotonic() - started < 30
+        assert instance._playback_token == original_token
         assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == original_token
     finally:
         release.set()
@@ -1922,6 +2250,258 @@ def test_the_heartbeat_store_skips_promptly_when_the_file_lock_is_held(tmp_path:
     instance.session.responses = iter([StubResponse({"jwToken": encoded_session(int(time.time()) + 7200)})])
     instance._playback_session()
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] != original_token
+
+
+def test_the_heartbeat_renewal_raises_when_the_deferred_token_has_expired(tmp_path: Path) -> None:
+    # Kody review on #219: returning an expired token would send a
+    # known-invalid credential to /streams and /update; the deferral must
+    # raise so the lease skips the beat and foreground playback fails fast
+    # with a retryable error instead of a server rejection.
+    original_token = encoded_session(int(time.time()) + 1800)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, original_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    expired = encoded_session(int(time.time()) - 60)
+    instance._playback_token = expired
+    instance._cookie_token = expired
+    instance._playback_token_expiry = time.time() - 1
+    lock = stan_module._session_file_lock(session_file)
+    # Hold the lock from a background thread: the re-entrant lock permits
+    # same-thread re-entry, which would not defer at all.
+    release = threading.Event()
+    holder_started = threading.Event()
+
+    def hold_until_released() -> None:
+        holder_started.set()
+        lock.acquire()
+        try:
+            release.wait(10)
+        finally:
+            lock.release()
+
+    holding = threading.Thread(target=hold_until_released, daemon=True)
+    holding.start()
+    holder_started.wait(5)
+    time.sleep(0.2)
+    try:
+        with pytest.raises(RenewalDeferred):
+            instance._playback_session()
+    finally:
+        release.set()
+        holding.join(10)
+
+
+def test_foreground_renewal_waits_past_the_heartbeat_lock_wait(tmp_path: Path) -> None:
+    # Codex review on #219: the heartbeat's short deferral must not abort
+    # foreground playback on transient contention — allocation waits out the
+    # lock instead of failing (or beating on a dead token).
+    original_token = encoded_session(int(time.time()) + 1800)
+    renewed = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, original_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+    instance.session.responses = iter([StubResponse({"jwToken": renewed})])
+    lock = stan_module._session_file_lock(session_file)
+    holder_started = threading.Event()
+
+    def hold_briefly() -> None:
+        holder_started.set()
+        lock.acquire()
+        try:
+            time.sleep(2)
+        finally:
+            lock.release()
+
+    holding = threading.Thread(target=hold_briefly, daemon=True)
+    holding.start()
+    holder_started.wait(5)
+    time.sleep(0.2)
+    try:
+        # The default heartbeat wait defers by raising — the live token is
+        # not trusted either, since the holder may be rotating the session
+        # (Kody review on #219); the renewal response stays queued.
+        with pytest.raises(RenewalDeferred):
+            instance._playback_session()
+        instance._playback_token_expiry = time.time() - 1
+        # The foreground wait outlasts the holder and renews.
+        assert instance._playback_session(lock_wait=10) == renewed
+    finally:
+        holding.join(10)
+
+
+def test_the_renewal_adopts_the_peers_stored_rotation(tmp_path: Path) -> None:
+    # Kody review on #219: a peer that rotated the shared session while this
+    # call waited (or during an earlier deferral) leaves memory renewing a
+    # token the rotation invalidated. Under the lock, the renewal adopts the
+    # peer's fresh stored session instead of renewing the dead token.
+    original_token = encoded_session(int(time.time()) + 120)
+    peer_token = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, original_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+    # The peer rotates the stored session before the renewal runs; no renewal
+    # response is queued, so any renewal request fails the test.
+    write_paired_state(session_file, peer_token)
+
+    token = instance._playback_session()
+
+    assert token == peer_token
+    assert instance._playback_token == peer_token
+    assert instance._cookie_token == peer_token
+    # The file keeps the peer's session: adoption performs no store-back.
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == peer_token
+
+
+def test_the_adoption_revalidates_the_identity_under_the_token_lock(tmp_path: Path, monkeypatch: Any) -> None:
+    # Kody review on #219: a re-authentication landing between the stored
+    # identity comparisons and the token install lets the peer's old paired
+    # token overwrite the new session's credentials. The adoption must
+    # revalidate the paired identity under _token_lock before installing.
+    original_token = encoded_session(int(time.time()) + 120)
+    peer_token = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, original_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+    write_paired_state(session_file, peer_token)
+    # No renewal response is queued: on the identity mismatch the adoption
+    # must abort before any renewal request — renewing the pre-change token
+    # under the new identity would rotate the peer's credential and discard
+    # the result (Kody review on #219) — so a request attempt fails here.
+    instance.session.responses = iter([])
+
+    real_jwt_expiry = stan_module._jwt_expiry
+    reauthenticated = False
+
+    def reauthenticating_expiry(token: str) -> float | None:
+        nonlocal reauthenticated
+        if not reauthenticated:
+            reauthenticated = True
+            # A re-authentication lands mid-adoption: the in-memory identity
+            # moves to a new session before the token install.
+            with instance._token_lock:
+                instance._paired_profile_id = "new-profile"
+                instance._cookie_token = "new-cookie-token"
+                instance._playback_token = "new-cookie-token"
+                instance._session_generation += 1
+        return real_jwt_expiry(token)
+
+    monkeypatch.setattr(stan_module, "_jwt_expiry", reauthenticating_expiry)
+
+    with pytest.raises(ValueError, match="session changed during renewal"):
+        instance._playback_session()
+
+    # The peer's old-identity token never overwrites the new session.
+    assert instance._playback_token == "new-cookie-token"
+
+
+def test_the_adoption_revalidates_the_generation_under_the_token_lock(tmp_path: Path, monkeypatch: Any) -> None:
+    # Kody review on #219: a re-authentication with the SAME paired identity
+    # (a cookie refresh) passes the identity recheck but still installs new
+    # credentials and bumps the session generation; the adoption must not
+    # overwrite those fresh credentials with the peer's stored token.
+    original_token = encoded_session(int(time.time()) + 120)
+    peer_token = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, original_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+    write_paired_state(session_file, peer_token)
+    # No renewal response is queued: the adoption must abort before any
+    # renewal request, so a request attempt fails the test.
+    instance.session.responses = iter([])
+
+    real_jwt_expiry = stan_module._jwt_expiry
+    reauthenticated = False
+
+    def reauthenticating_expiry(token: str) -> float | None:
+        nonlocal reauthenticated
+        if not reauthenticated:
+            reauthenticated = True
+            # A same-identity re-authentication lands mid-adoption: fresh
+            # credentials and a generation bump, identity fields unchanged.
+            with instance._token_lock:
+                instance._cookie_token = "refreshed-token"
+                instance._playback_token = "refreshed-token"
+                instance._session_generation += 1
+        return real_jwt_expiry(token)
+
+    monkeypatch.setattr(stan_module, "_jwt_expiry", reauthenticating_expiry)
+
+    with pytest.raises(ValueError, match="session changed during renewal"):
+        instance._playback_session()
+
+    # The peer's token never overwrites the refreshed credentials.
+    assert instance._playback_token == "refreshed-token"
+
+
+def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp_path: Path, monkeypatch: Any) -> None:
+    # Kody review on #219: the renewal's entry snapshot read the token and
+    # the generation without _token_lock, so a same-identity
+    # re-authentication landing between the reads paired a stale token with
+    # the fresh generation — the adoption and renewal guards then accepted
+    # the pre-re-auth credential. The snapshot must hold the lock.
+    original_token = encoded_session(int(time.time()) + 120)
+    refreshed_token = encoded_session(int(time.time()) + 3600)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, original_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+
+    requested: list[str] = []
+
+    def capturing_renew(session: Any, url: str, device: Any, token: str, profile_id: str) -> str:
+        requested.append(token)
+        return renewed_token
+
+    monkeypatch.setattr(stan_module, "renew_paired_token", capturing_renew)
+
+    state_read = threading.Event()
+    original_read = instance._read_session_state
+
+    def observing_read():
+        state_read.set()
+        return original_read()
+
+    instance._read_session_state = observing_read  # type: ignore[method-assign]
+
+    outcome: list[object] = []
+
+    def renew() -> None:
+        try:
+            outcome.append(instance._renew_playback_session())
+        except Exception as exc:  # the assertion below decides
+            outcome.append(exc)
+
+    instance._token_lock.acquire()
+    worker = threading.Thread(target=renew)
+    worker.start()
+    try:
+        # While the token lock is held the renewal must not reach the
+        # session-state read: its snapshot must hold the lock first.
+        assert not state_read.wait(timeout=2)
+        # A same-identity re-authentication completes before the snapshot:
+        # fresh credentials and a generation bump under the lock.
+        instance._playback_token = refreshed_token
+        instance._cookie_token = refreshed_token
+        instance._session_generation += 1
+    finally:
+        instance._token_lock.release()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert outcome == [renewed_token]
+    # The renewal is made for the post-re-authentication session.
+    assert requested == [refreshed_token]
 
 
 def test_the_identity_transition_is_marked_before_releasing_leases(tmp_path: Path) -> None:

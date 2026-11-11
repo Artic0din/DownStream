@@ -37,7 +37,7 @@ from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, s
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
-from .lease import PlaybackLease
+from .lease import PlaybackLease, RefreshDeferred
 
 
 JsonObject = dict[str, object]
@@ -356,12 +356,14 @@ class BINGE(Service):
         with self._token_lock:
             self._refresh_session_locked()
 
-    def _refresh_session_locked(self, lock_wait: float = -1) -> None:
+    def _refresh_session_locked(self, lock_wait: float = -1) -> bool:
         """Body of _refresh_session; the caller must hold _token_lock.
 
         With a lock_wait, skip the refresh when another run holds the session
         file that long: the heartbeat must fit lease cleanup's join budget,
-        and the next call adopts whatever that run stores.
+        and the next call adopts whatever that run stores. Returns False only
+        for that deferral, so the caller can skip the work that needed the
+        refresh instead of proceeding on the stale token.
         """
         session_path = self._session_path()
         # Overlapping runs share the session file: serialize the read, refresh,
@@ -369,7 +371,7 @@ class BINGE(Service):
         lock = _session_file_lock(session_path)
         if not lock.acquire(timeout=lock_wait):
             logging.getLogger("BINGE").warning("Binge session refresh deferred; another run holds the session file")
-            return
+            return False
         try:
             state = self._read_session_state(session_path)
             stored_token = state.get("token")
@@ -384,7 +386,7 @@ class BINGE(Service):
                 self.device_id = stored_device
                 self._stored_token = stored_token
                 if self._token_expiry is None or self._token_expiry > time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
-                    return
+                    return True
                 # The adopted token is itself expiring: refresh with it.
             refreshed = self._decode(
                 self._send(
@@ -399,6 +401,7 @@ class BINGE(Service):
             state["token"] = self.access_token
             self._write_session_state(session_path, state)
             self._stored_token = self.access_token
+            return True
         finally:
             lock.release()
 
@@ -459,6 +462,12 @@ class BINGE(Service):
         token with no readable expiry is used as-is: the refresh-and-retry in
         _request_json covers the service's own requests, while a rejected
         heartbeat exits and the next title re-authenticates.
+
+        When another run holds the session file past the heartbeat's short
+        lock wait, the refresh is deferred and RefreshDeferred is raised: the
+        lease skips that beat instead of spending it on a bearer the peer's
+        rotation may already have invalidated, and retries on its next
+        interruptible interval (#215).
         """
         if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
             # Recheck under the lock: a thread that waited here while the
@@ -467,7 +476,7 @@ class BINGE(Service):
             with self._token_lock:
                 if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
                     try:
-                        self._refresh_session_locked(lock_wait=_HEARTBEAT_LOCK_WAIT_SECONDS)
+                        refreshed = self._refresh_session_locked(lock_wait=_HEARTBEAT_LOCK_WAIT_SECONDS)
                     except OSError:
                         # The refresh minted and rotated the token but could not
                         # persist it. The in-memory token is now the only usable
@@ -476,6 +485,11 @@ class BINGE(Service):
                         logging.getLogger("BINGE").warning(
                             "Binge session file write failed; the refreshed token is held in memory only"
                         )
+                    else:
+                        if not refreshed:
+                            raise RefreshDeferred(
+                                "Binge session refresh deferred; another run holds the session file"
+                            )
         return self.access_token
 
     @staticmethod

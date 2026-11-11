@@ -20,6 +20,14 @@ ACTIVATION_APPROVAL_URL = "https://stan.com.au/activate"
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
 
 
+class SessionDeniedError(ValueError):
+    """The login service denied the paired session (401/403): a permanent
+    auth failure that retrying cannot fix — the account must re-pair. A
+    distinct type so heartbeat leases can tell it apart from transient
+    renewal failures (network errors, 5xx), which are worth retrying
+    (Kody review on #219)."""
+
+
 def _object(value: object, name: str) -> JsonObject:
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         raise ValueError(f"Stan returned invalid {name}")
@@ -124,7 +132,7 @@ def renew_paired_token(
     fields["profileId"] = profile_id
     response = _form_post(session, url, fields)
     if response.status_code in {401, 403}:
-        raise ValueError("Stan paired session was denied; re-pair the account")
+        raise SessionDeniedError("Stan paired session was denied; re-pair the account")
     if response.status_code >= 400:
         raise ValueError("Stan session renewal failed; check account access")
     try:
