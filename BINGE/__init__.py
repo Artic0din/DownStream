@@ -9,9 +9,11 @@ import os
 import re
 import stat
 import tempfile
+import threading
+import time
 import uuid
 import weakref
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
@@ -26,7 +28,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
-from unshackle.core.session import MaxRetriesError, RnetSession, session
+from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
@@ -34,6 +36,23 @@ from .lease import PlaybackLease
 
 
 JsonObject = dict[str, object]
+
+
+def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
+    """Return a token provider that reaches its owner through a weak reference.
+
+    A playback lease outlives normal attribute ownership (its heartbeat thread
+    and atexit hook retain the lease), so a strong reference back to the
+    service would prevent the service's finalizers from ever running. The
+    provider returns None once the owner is gone.
+    """
+    weak_method = weakref.WeakMethod(method)
+
+    def provider() -> str | None:
+        resolved = weak_method()
+        return resolved() if resolved is not None else None
+
+    return provider
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -80,6 +99,8 @@ class BINGE(Service):
         self.access_token = ""
         self.dazn_id = ""
         self.device_id = ""
+        self._token_expiry: float | None = None
+        self._token_lock = threading.Lock()
         self._playback_lease: PlaybackLease | None = None
         self._playback_finalizer: weakref.finalize | None = None
         super().__init__(ctx)
@@ -111,7 +132,7 @@ class BINGE(Service):
             headers["X-DAZNID"] = dazn_id
         return headers
 
-    def _request_json(
+    def _send(
         self,
         method: str,
         endpoint: str,
@@ -119,7 +140,7 @@ class BINGE(Service):
         params: dict[str, str] | None = None,
         payload: JsonObject | None = None,
         authorized: bool = False,
-    ) -> JsonObject:
+    ) -> requests.Response | RnetResponse:
         headers = (
             self._authorized_headers(self.access_token, self.device_id, self.dazn_id)
             if authorized
@@ -131,9 +152,12 @@ class BINGE(Service):
         if payload is not None:
             request_args["json"] = payload
         try:
-            response = self.session.request(method, endpoint, **request_args)
+            return self.session.request(method, endpoint, **request_args)
         except (requests.RequestException, MaxRetriesError):
             raise ValueError("Binge request failed or returned invalid JSON") from None
+
+    @staticmethod
+    def _decode(response: requests.Response | RnetResponse) -> JsonObject:
         if response.status_code in (401, 403):
             raise ValueError("Binge session expired or access was denied")
         if response.status_code >= 400:
@@ -144,62 +168,168 @@ class BINGE(Service):
             raise ValueError("Binge request failed or returned invalid JSON") from None
         return require_object(data, "response")
 
+    def _request_json(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: JsonObject | None = None,
+        authorized: bool = False,
+    ) -> JsonObject:
+        response = self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
+        if authorized and response.status_code == 401:
+            # The token minted at authenticate can expire mid-batch: refresh
+            # the session once and retry before giving up on the title.
+            try:
+                self._refresh_session()
+            except ValueError:
+                pass
+            except OSError:
+                # The refresh minted the token but could not persist it:
+                # retry with the usable in-memory token instead of failing
+                # the title, and surface the persistence failure.
+                logging.getLogger("BINGE").warning(
+                    "Binge session file write failed; the refreshed token is held in memory only"
+                )
+                response = self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
+            else:
+                response = self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
+        return self._decode(response)
+
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
+        session_path = self._session_path()
+        try:
+            state = self._read_session_state(session_path)
+            self.access_token = require_string(state.get("token"), "session token")
+            self.device_id = require_string(state.get("device_id"), "session device")
+        except (TypeError, ValueError):
+            raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
+        try:
+            self._refresh_session()
+        except OSError as error:
+            # #169: the refreshed token is already in memory; a failed write
+            # must not kill the run with only the old token on disk.
+            logging.getLogger("BINGE").warning(
+                "Binge session could not be stored; the next login may require re-importing the browser session: %s",
+                error,
+            )
+
+    def _session_path(self) -> Path:
         configured_path = self.config.get("session_file")
         if not isinstance(configured_path, str) or not configured_path:
             raise ValueError("Binge requires a private session_file in the user configuration")
-        session_path = Path(configured_path).expanduser()
+        return Path(configured_path).expanduser()
+
+    @staticmethod
+    def _read_session_state(session_path: Path) -> JsonObject:
         try:
             file_stat = session_path.stat()
             if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
                 raise ValueError("unsafe permissions")
-            state = require_object(json.loads(session_path.read_text(encoding="utf-8")), "session file")
-            self.access_token = require_string(state.get("token"), "session token")
-            self.device_id = require_string(state.get("device_id"), "session device")
+            return require_object(json.loads(session_path.read_text(encoding="utf-8")), "session file")
         except (OSError, TypeError, ValueError):
             raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
 
-        refreshed = self._request_json(
-            "POST",
-            self._endpoint("refresh"),
-            payload={"DeviceId": self.device_id},
-            authorized=True,
+    def _refresh_session(self) -> None:
+        """Mint a new access token and persist it to the session file atomically.
+
+        Runs at authenticate, and again when an authorized call answers 401 or
+        the token reaches its expiry margin, so a long batch is not tied to one
+        token's lifetime. The rewrite preserves the session file's other fields
+        and its private permissions.
+        """
+        with self._token_lock:
+            self._refresh_session_locked()
+
+    def _refresh_session_locked(self) -> None:
+        """Body of _refresh_session; the caller must hold _token_lock."""
+        session_path = self._session_path()
+        state = self._read_session_state(session_path)
+        refreshed = self._decode(
+            self._send(
+                "POST",
+                self._endpoint("refresh"),
+                payload={"DeviceId": self.device_id},
+                authorized=True,
+            )
         )
         auth = require_object(refreshed.get("AuthToken"), "renewed session")
-        self.access_token = require_string(auth.get("Token"), "renewed session token")
+        token = require_string(auth.get("Token"), "renewed session token")
         try:
-            payload = self.access_token.split(".")[1]
+            payload = token.split(".")[1]
             claims = require_object(
                 json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))),
                 "renewed session token",
             )
-            self.dazn_id = require_string(claims.get("user"), "renewed session user")
+            dazn_id = require_string(claims.get("user"), "renewed session user")
         except (IndexError, UnicodeError, ValueError):
             raise ValueError("Binge returned an invalid renewed session token") from None
+        expiry = claims.get("exp")
+        # Assign only after the token is fully validated: a malformed
+        # minted token must not replace the still-usable previous one.
+        self.access_token = token
+        self.dazn_id = dazn_id
+        self._token_expiry = (
+            float(expiry) if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) else None
+        )
         state["token"] = self.access_token
 
-        # The refreshed token is already in memory; a failed write must not
-        # kill the run with only the old (possibly invalidated) token on disk.
-        # Warn and continue — the next successful login stores again (#169).
-        try:
-            file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
-            ownership_taken = False
+        # The minted token is already live in memory, so a transient
+        # filesystem error must not leave it unpersisted for later runs.
+        # Retry the atomic write, then let OSError propagate: the lease
+        # heartbeat treats it as a refresh failure and keeps its token.
+        for attempt in range(3):
+            temporary_path = ""
+            file_descriptor = -1
             try:
+                file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
                 os.fchmod(file_descriptor, 0o600)
                 with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
-                    ownership_taken = True
+                    file_descriptor = -1  # fdopen owns the descriptor now
                     json.dump(state, temporary_file)
                 os.replace(temporary_path, session_path)
-            finally:
-                if not ownership_taken:
+            except OSError:
+                if file_descriptor >= 0:
+                    # mkstemp succeeded but fdopen did not take ownership:
+                    # close the descriptor instead of leaking it per retry.
                     os.close(file_descriptor)
-                if os.path.exists(temporary_path):
+                if attempt == 2:
+                    raise
+                time.sleep(0.1)
+            else:
+                break
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
                     os.unlink(temporary_path)
-        except OSError as error:
-            logging.getLogger("BINGE").warning(
-                "Binge session could not be stored; the next login may require re-importing the browser session: %s", error
-            )
+
+    def _session_token(self) -> str:
+        """Return the current access token, refreshing once it reaches its expiry margin.
+
+        The playback lease asks for a token on every heartbeat, so a token
+        minted at authenticate is renewed before it expires mid-download. A
+        token with no readable expiry is used as-is: the refresh-and-retry in
+        _request_json covers the service's own requests, while a rejected
+        heartbeat exits and the next title re-authenticates.
+        """
+        if self._token_expiry is not None and self._token_expiry <= time.time() + 60:
+            # Recheck under the lock: a thread that waited here while the
+            # 401-retry path refreshed must not rotate that fresh token out
+            # from under the retry's next read.
+            with self._token_lock:
+                if self._token_expiry is not None and self._token_expiry <= time.time() + 60:
+                    try:
+                        self._refresh_session_locked()
+                    except OSError:
+                        # The refresh minted and rotated the token but could not
+                        # persist it. The in-memory token is now the only usable
+                        # bearer (rotation invalidated the previous one server-side);
+                        # the next refresh retries the write.
+                        logging.getLogger("BINGE").warning(
+                            "Binge session file write failed; the refreshed token is held in memory only"
+                        )
+        return self.access_token
 
     @staticmethod
     def _tiles(response: JsonObject) -> list[JsonObject]:
@@ -229,7 +359,9 @@ class BINGE(Service):
         match = cls.URL_ID_RE.search(parsed.path)
         if parsed.scheme != "https" or parsed.hostname not in ("binge.com.au", "www.binge.com.au") or not match:
             raise ValueError("Expected a Binge title URL or asset ID")
-        return match.group("id"), "/watch" in parsed.path
+        # Only a literal /watch/ segment marks the episode player route: a show
+        # slug starting with "watch" (e.g. /watchmen) must not match.
+        return match.group("id"), "watch" in parsed.path.split("/")
 
     def _parse_title(self) -> tuple[str, bool]:
         return self._parse_title_value(self.title)
@@ -414,8 +546,16 @@ class BINGE(Service):
         title_data["playback"] = playback
         lock = response.get("PlaybackLock")
         if lock is not None:
+            # Heartbeats outlive the authenticate-time token, so the lease asks
+            # the provider for the current token on every beat. Seed with the
+            # token that allocated the lock: refreshing again here could fail
+            # and strand the brand-new lock.
             lease = PlaybackLease(
-                self._endpoint("concurrency"), self.access_token, require_object(lock, "playback lock"), self.session
+                self._endpoint("concurrency"),
+                _weak_token_provider(self._session_token),
+                require_object(lock, "playback lock"),
+                self.session,
+                initial_token=self.access_token,
             )
             self._playback_lease = lease
             self._playback_finalizer = weakref.finalize(self, lease.request_close)
@@ -510,6 +650,9 @@ class BINGE(Service):
         if self._playback_finalizer is not None and self._playback_finalizer.alive:
             self._playback_finalizer.detach()
         self._playback_finalizer = None
-        if self._playback_lease is not None:
-            self._playback_lease.close()
-        self._playback_lease = None
+        # Clear the lease before joining it: when the join times out and
+        # raises, every later close() would otherwise join the same hung lease
+        # and stall again.
+        lease, self._playback_lease = self._playback_lease, None
+        if lease is not None:
+            lease.close()

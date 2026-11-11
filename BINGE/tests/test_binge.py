@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import threading
+import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY
@@ -101,9 +105,19 @@ def make_service(title: str, session: FakeSession) -> BINGE:
     service.access_token = "session-token"
     service.dazn_id = "user-id"
     service.device_id = "device-id"
+    service._token_expiry = None
+    service._token_lock = threading.Lock()
     service._playback_lease = None
     service._playback_finalizer = None
     return service
+
+
+def make_session_file(tmp_path: Path, service: BINGE, token: str = "session-token") -> Path:
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": token, "device_id": "device-id", "profile": "adult"}))
+    session_file.chmod(0o600)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    return session_file
 
 
 def fake_jwt(**claims: object) -> str:
@@ -196,6 +210,162 @@ def test_authenticate_refreshes_the_private_session_file(
     ]
 
 
+def test_refresh_session_retries_the_atomic_write_on_transient_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The minted token is already live in memory when the write runs, so a
+    # transient filesystem error must not leave it unpersisted for later runs.
+    refreshed_token = fake_jwt(user="user-id")
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("show-id", session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    real_replace = binge_module.os.replace
+    attempts = 0
+
+    def flaky_replace(source: object, target: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient write failure")
+        real_replace(source, target)
+
+    monkeypatch.setattr(binge_module.os, "replace", flaky_replace)
+
+    service._refresh_session()
+
+    assert attempts == 2
+    assert json.loads(session_file.read_text())["token"] == refreshed_token
+
+
+def test_session_token_returns_the_minted_token_when_persistence_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Rotation invalidates the previous bearer server-side, so when a refresh
+    # mints but cannot persist, the lease must switch to the minted in-memory
+    # token — beating with the previous bearer would 401 and release the lock.
+    refreshed_token = fake_jwt(user="user-id", exp=time.time() + 7200)
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("show-id", session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    service._token_expiry = time.time() + 30  # inside the refresh margin
+
+    def fail_replace(_source: object, _target: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(binge_module.os, "replace", fail_replace)
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        assert service._session_token() == refreshed_token
+    assert "session file write failed" in caplog.text
+
+
+def test_refresh_session_closes_the_descriptor_when_fchmod_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A failed fchmod must close the mkstemp descriptor before the retry;
+    # otherwise each attempt leaks one even when a later attempt succeeds.
+    # (The fdopen path closes its descriptor in C, invisible to the os.close
+    # spy, so exactly one explicit close proves the failed attempt cleaned up.)
+    refreshed_token = fake_jwt(user="user-id")
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("show-id", session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    real_fchmod = binge_module.os.fchmod
+    real_close = binge_module.os.close
+    closed: list[int] = []
+    fchmod_calls = 0
+
+    def flaky_fchmod(fd: int, mode: int) -> None:
+        nonlocal fchmod_calls
+        fchmod_calls += 1
+        if fchmod_calls == 1:
+            raise OSError("permission change failed")
+        real_fchmod(fd, mode)
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(binge_module.os, "fchmod", flaky_fchmod)
+    monkeypatch.setattr(binge_module.os, "close", spy_close)
+
+    service._refresh_session()
+
+    assert len(closed) == 1
+    assert json.loads(session_file.read_text())["token"] == refreshed_token
+
+
+def test_refresh_session_keeps_the_previous_token_when_the_minted_one_is_malformed(tmp_path: Path) -> None:
+    # A 200 refresh response carrying an unparseable token must leave every
+    # session field untouched: retaining the malformed token would make the
+    # next authorized call (and the refresh retry itself) send garbage.
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id"}))
+    session_file.chmod(0o600)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": "not-a-jwt"}}))
+    service = make_service("show-id", session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    service.access_token = "old-token"
+    service.dazn_id = "user-id"
+    service._token_expiry = 123.0
+
+    with pytest.raises(ValueError, match="invalid renewed session token"):
+        service._refresh_session()
+
+    assert service.access_token == "old-token"
+    assert service.dazn_id == "user-id"
+    assert service._token_expiry == 123.0
+
+
+def test_session_token_skips_the_refresh_when_the_lock_waiter_already_refreshed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A heartbeat that decided to refresh and then waited on the lock must
+    # re-check under the lock: a 401 retry may already have minted a token,
+    # and rotating it again would kill the bearer that retry is about to use.
+    service = make_service("show-id", FakeSession())
+    service.access_token = "token-a"
+    service._token_expiry = time.time() + 30  # stale when the beat checks it
+
+    real_lock = service._token_lock
+
+    class FlipLock:
+        def __enter__(self) -> None:
+            real_lock.__enter__()
+            # While this thread waited, the 401 path refreshed the session.
+            service.access_token = "token-b"
+            service._token_expiry = time.time() + 3600
+
+        def __exit__(self, *_args: object) -> None:
+            real_lock.__exit__()
+
+    service._token_lock = FlipLock()
+    refreshes: list[str] = []
+    monkeypatch.setattr(service, "_refresh_session", lambda: refreshes.append("refreshed"))
+
+    assert service._session_token() == "token-b"
+    assert refreshes == []
+
+
 def test_request_json_reports_access_denial_before_parsing_html() -> None:
     session = FakeSession()
     session.add("GET", PLAYBACK_URL, FakeResponse(ValueError("not JSON"), status_code=403))
@@ -216,6 +386,141 @@ def test_request_json_normalizes_rnet_transport_failure(monkeypatch: pytest.Monk
 
     with pytest.raises(ValueError, match="Binge request failed"):
         service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+
+def test_request_json_refreshes_an_expired_session_once_and_retries(tmp_path: Path) -> None:
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    session.add(
+        "GET",
+        PLAYBACK_URL,
+        FakeResponse({}, status_code=401),
+        FakeResponse({"ok": True}),
+    )
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("movie-id", session)
+    session_file = make_session_file(tmp_path, service)
+
+    result = service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    assert result == {"ok": True}
+    get_calls = [call for call in session.calls if call[0] == "GET"]
+    assert [call[2]["headers"]["Authorization"] for call in get_calls] == [
+        "Bearer session-token",
+        f"Bearer {refreshed_token}",
+    ]
+    refresh_calls = [call for call in session.calls if call[0] == "POST"]
+    assert len(refresh_calls) == 1
+    assert service.access_token == refreshed_token
+    # The refreshed JWT's exp claim drives the proactive-refresh margin.
+    assert service._token_expiry == 4_000_000_000
+    # The persisted session keeps its extra fields and private permissions.
+    assert json.loads(session_file.read_text()) == {
+        "token": refreshed_token,
+        "device_id": "device-id",
+        "profile": "adult",
+    }
+    assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_request_json_retries_with_the_minted_token_when_persistence_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A 401 retry whose refresh mints but cannot persist must still retry
+    # with the usable in-memory token — rotation killed the old bearer
+    # server-side, so aborting would lose the title to a disk problem the
+    # request itself can outlive.
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    session.add(
+        "GET",
+        PLAYBACK_URL,
+        FakeResponse({}, status_code=401),
+        FakeResponse({"ok": True}),
+    )
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("movie-id", session)
+    make_session_file(tmp_path, service)
+
+    def fail_replace(_source: object, _target: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(binge_module.os, "replace", fail_replace)
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        result = service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    assert result == {"ok": True}
+    get_calls = [call for call in session.calls if call[0] == "GET"]
+    assert [call[2]["headers"]["Authorization"] for call in get_calls] == [
+        "Bearer session-token",
+        f"Bearer {refreshed_token}",
+    ]
+    assert "session file write failed" in caplog.text
+
+
+def test_request_json_raises_denial_when_the_retry_is_also_unauthorized(tmp_path: Path) -> None:
+    refreshed_token = fake_jwt(user="user-id")
+    session = FakeSession()
+    session.add(
+        "GET",
+        PLAYBACK_URL,
+        FakeResponse({}, status_code=401),
+        FakeResponse({}, status_code=401),
+    )
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("movie-id", session)
+    make_session_file(tmp_path, service)
+
+    with pytest.raises(ValueError, match="session expired or access was denied"):
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    assert [call[0] for call in session.calls] == ["GET", "POST", "GET"]
+    # A JWT without an exp claim disables the proactive-refresh margin.
+    assert service._token_expiry is None
+
+
+def test_request_json_reports_denial_when_the_refresh_is_rejected(tmp_path: Path) -> None:
+    session = FakeSession()
+    session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=401))
+    session.add("POST", REFRESH_URL, FakeResponse({}, status_code=401))
+    service = make_service("movie-id", session)
+    make_session_file(tmp_path, service)
+
+    with pytest.raises(ValueError, match="session expired or access was denied"):
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    assert [call[0] for call in session.calls] == ["GET", "POST"]
+
+
+def test_session_token_refreshes_only_inside_the_expiry_margin(tmp_path: Path) -> None:
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("movie-id", session)
+    make_session_file(tmp_path, service)
+
+    service._token_expiry = time.time() + 30
+    assert service._session_token() == refreshed_token
+    assert [call[1] for call in session.calls] == [REFRESH_URL]
+
+    service._token_expiry = 4_000_000_000
+    assert service._session_token() == refreshed_token
+    assert len(session.calls) == 1
+
+
+def test_weak_token_provider_does_not_retain_the_service() -> None:
+    from BINGE import _weak_token_provider
+
+    service = make_service("movie-id", FakeSession())
+    provider = _weak_token_provider(service._session_token)
+
+    assert provider() == "session-token"
+
+    del service
+    assert provider() is None
 
 
 def test_get_titles_maps_all_show_seasons_and_episodes() -> None:
@@ -248,6 +553,20 @@ def test_get_titles_maps_all_show_seasons_and_episodes() -> None:
     assert titles[0].language is None
     assert titles[1].id == "episode-2"
     assert [call[2]["params"]["id"] for call in session.calls] == ["Hero", "Seasons", "Episodes", "Episodes"]
+
+
+def test_watch_path_segment_not_slug_decides_episode_routing() -> None:
+    # A show whose slug starts with "watch" (Watchmen is on Binge) is still a
+    # show page: only a literal /watch/ path segment routes to the episode
+    # Event API.
+    assert BINGE._parse_title_value("https://www.binge.com.au/en-AU/show-detail/watchmen/ArticleId:show-id") == (
+        "show-id",
+        False,
+    )
+    assert BINGE._parse_title_value("https://www.binge.com.au/en-AU/watch/see-no-evil/ArticleId:episode-id") == (
+        "episode-id",
+        True,
+    )
 
 
 def test_get_titles_rejects_non_binge_urls_without_requesting() -> None:
@@ -302,8 +621,20 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     leases: list[FakePlaybackLease] = []
 
     class FakePlaybackLease:
-        def __init__(self, endpoint: str, token: str, lock: object, source: object) -> None:
-            self.args = (endpoint, token, lock, source)
+        def __init__(
+            self,
+            endpoint: str,
+            token_provider: Callable[[], str | None],
+            lock: object,
+            source: object,
+            *,
+            initial_token: str,
+        ) -> None:
+            self.endpoint = endpoint
+            self.token_provider = token_provider
+            self.lock = lock
+            self.source = source
+            self.initial_token = initial_token
             self.closed = False
             leases.append(self)
 
@@ -336,12 +667,12 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     assert dash.url == "https://media.example.test/manifest.mpd?existing=yes&cdn-token=signed-value"
     assert fallback_languages == [Language.get("en")]
     assert title.data["playback"]["LaUrl"] == "https://license.drm.indazn.com/widevine"
-    assert leases[0].args == (
-        CONCURRENCY_URL,
-        "session-token",
-        {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
-        session,
-    )
+    assert leases[0].endpoint == CONCURRENCY_URL
+    assert leases[0].lock == {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30}
+    assert leases[0].source is session
+    assert leases[0].initial_token == "session-token"
+    # The provider hands the lease the service's current access token.
+    assert leases[0].token_provider() == "session-token"
     service.close()
     assert leases[0].closed is True
 
@@ -496,8 +827,9 @@ def test_playback_lease_refreshes_then_releases_the_lock() -> None:
     lease.endpoint = CONCURRENCY_URL
     lease.identifier = "lock-id"
     lease.interval = 30
-    lease.stopped = SimpleNamespace(wait=lambda _interval: waits.popleft())
+    lease.stopped = SimpleNamespace(wait=lambda _interval: waits.popleft(), is_set=lambda: False)
     lease.session = transport
+    lease._token_provider = lambda: None
 
     lease._run()
 
@@ -505,6 +837,117 @@ def test_playback_lease_refreshes_then_releases_the_lock() -> None:
         ("PUT", refresh_url),
         ("DELETE", release_url),
     ]
+
+
+def test_playback_lease_heartbeats_use_the_refreshed_access_token() -> None:
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    transport.headers["Authorization"] = "Bearer stale-token"
+    waits = deque([False, True])
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(wait=lambda _interval: waits.popleft(), is_set=lambda: False)
+    lease.session = transport
+    lease._token_provider = lambda: "fresh-token"
+
+    sent: list[object] = []
+    original_request = transport.request
+
+    def spy(method: str, url: str, **kwargs: object) -> FakeResponse:
+        sent.append(transport.headers.get("Authorization"))
+        return original_request(method, url, **kwargs)
+
+    transport.request = spy
+
+    lease._run()
+
+    # The heartbeat refreshed its bearer before the PUT, and the release
+    # inherits the refreshed header.
+    assert sent == ["Bearer fresh-token", "Bearer fresh-token"]
+
+
+def test_playback_lease_keeps_beating_when_refresh_persistence_fails(caplog: pytest.LogCaptureFixture) -> None:
+    # _refresh_session writes the session file inside the heartbeat, so a
+    # filesystem failure (full disk, read-only directory) surfaces there as
+    # OSError. It must be treated like any other refresh failure: keep the
+    # last token and retry on the next beat, never kill the heartbeat thread.
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    transport.headers["Authorization"] = "Bearer stale-token"
+    waits = deque([False, True])
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(wait=lambda _interval: waits.popleft(), is_set=lambda: False)
+    lease.session = transport
+
+    def fail_write() -> str:
+        raise OSError("session file write failed")
+
+    lease._token_provider = fail_write
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        lease._run()
+
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [
+        ("PUT", refresh_url),
+        ("DELETE", release_url),
+    ]
+    assert transport.headers["Authorization"] == "Bearer stale-token"
+    # A persistent outage must surface during the run, not fail silently.
+    assert "token refresh failed" in caplog.text
+
+
+def test_close_join_deadline_covers_a_slow_refresh_beat(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A beat can hold the thread for a capped token refresh (30s request
+    # timeout in BINGE._send) plus the heartbeat PUT (10s), and the release
+    # DELETE (10s) follows the loop. close() must wait out that worst case
+    # or it fails the next title whenever a slow refresh is mid-flight.
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.stopped = threading.Event()
+    lease.thread = threading.Thread(target=lambda: None)
+    joins: list[float | None] = []
+    monkeypatch.setattr(lease.thread, "join", lambda timeout=None: joins.append(timeout))
+
+    lease.close()
+
+    assert joins[0] is not None and joins[0] >= 30 + 10 + 10
+
+
+def test_playback_lease_skips_the_put_when_close_lands_mid_refresh() -> None:
+    # close() during a slow token refresh must not fire one more heartbeat
+    # PUT for a lock that is about to be released.
+    transport = FakeSession()
+    refresh_url = f"{CONCURRENCY_URL}/refresh/lock-id"
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("PUT", refresh_url, FakeResponse())
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    stopped = threading.Event()
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(wait=lambda _interval: stopped.is_set(), is_set=stopped.is_set)
+    lease.session = transport
+
+    def close_during_refresh() -> str:
+        stopped.set()  # request_close() lands while the refresh is in flight
+        return "fresh-token"
+
+    lease._token_provider = close_during_refresh
+
+    lease._run()
+
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [("DELETE", release_url)]
 
 
 def test_playback_lease_accepts_fingerprinted_source_without_trust_env(
@@ -517,14 +960,40 @@ def test_playback_lease_accepts_fingerprinted_source_without_trust_env(
 
     lease = PlaybackLease(
         CONCURRENCY_URL,
-        "session-token",
+        lambda: None,
         {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
         source,
+        initial_token="session-token",
     )
 
     assert lease.session.proxies == {"https": "https://proxy.example.test:443"}
     assert lease.session.trust_env is False
+    assert lease.session.headers["Authorization"] == "Bearer session-token"
     lease.session.close()
+
+
+def test_close_clears_the_lease_even_when_lease_cleanup_raises() -> None:
+    # A lease whose join times out must not poison the rest of a batch: the
+    # first close() still reports the failure, but later close() calls (every
+    # following get_tracks) must not join the same hung lease again.
+    service = make_service("movie-id", FakeSession())
+
+    class HungLease:
+        closes = 0
+
+        def close(self) -> None:
+            self.closes += 1
+            raise ValueError("Binge playback lease cleanup did not finish")
+
+    lease = HungLease()
+    service._playback_lease = lease
+
+    with pytest.raises(ValueError, match="cleanup did not finish"):
+        service.close()
+    assert service._playback_lease is None
+
+    service.close()
+    assert lease.closes == 1
 
 
 def test_get_chapters_returns_an_empty_collection() -> None:

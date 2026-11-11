@@ -6,6 +6,7 @@ import atexit
 import logging
 import threading
 import uuid
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 import requests
@@ -16,9 +17,11 @@ class PlaybackLease:
     def __init__(
         self,
         endpoint: str,
-        access_token: str,
+        token_provider: Callable[[], str | None],
         lock: dict[str, object],
         source: requests.Session | RnetSession,
+        *,
+        initial_token: str,
     ) -> None:
         parsed = urlsplit(endpoint)
         identifier = lock.get("LockId")
@@ -33,13 +36,18 @@ class PlaybackLease:
         self.endpoint = endpoint.rstrip("/")
         self.identifier = identifier
         self.interval = interval
+        # Heartbeats outlive the token minted at authenticate, so the lease
+        # asks the provider for the current access token on every beat. The
+        # provider may be a weak reference (returning None once its owner is
+        # gone); the lease must not keep the service alive by itself.
+        self._token_provider = token_provider
         self.stopped = threading.Event()
         self.session = requests.Session()
         self.session.proxies.update(source.proxies)
         self.session.trust_env = isinstance(source, requests.Session) and source.trust_env
         self.session.headers.update(
             {
-                "Authorization": f"Bearer {access_token}",
+                "Authorization": f"Bearer {initial_token}",
                 "X-BRAND": "BINGE",
                 "x-correlation-id": str(uuid.uuid4()),
             }
@@ -48,12 +56,32 @@ class PlaybackLease:
         atexit.register(self.close)
         self.thread.start()
 
+    def _beat_token(self) -> None:
+        try:
+            token = self._token_provider()
+        except (requests.RequestException, ValueError, OSError) as error:
+            # OSError: the refresh persists the session file, so a full disk
+            # or read-only directory surfaces here and must not kill the beat.
+            # Log it: a persistent outage must surface during the run.
+            logging.getLogger("BINGE").warning("Binge token refresh failed; heartbeat keeps its last bearer: %s", error)
+            token = None
+        # A failed refresh (or a provider whose owner is gone) must not stop
+        # the beat: the last token can remain valid for a while longer, so
+        # keep using it and retry the refresh on the next beat.
+        if token:
+            self.session.headers["Authorization"] = f"Bearer {token}"
+
     def _run(self) -> None:
         try:
             failures = 0
             while not self.stopped.wait(self.interval):
                 status_code = 0
                 try:
+                    self._beat_token()
+                    if self.stopped.is_set():
+                        # close() landed during the refresh: skip the
+                        # heartbeat PUT and release the lock straight away.
+                        continue
                     response = self.session.put(
                         f"{self.endpoint}/refresh/{self.identifier}",
                         timeout=10,
@@ -74,7 +102,10 @@ class PlaybackLease:
 
     def close(self) -> None:
         self.request_close()
-        self.thread.join(timeout=25)
+        # A beat can hold the thread for a capped token refresh (30s) plus the
+        # heartbeat PUT (10s) before the release DELETE (10s); the deadline
+        # must cover that worst case or a slow refresh fails the next title.
+        self.thread.join(timeout=60)
         if self.thread.is_alive():
             raise ValueError("Binge playback lease cleanup did not finish")
 

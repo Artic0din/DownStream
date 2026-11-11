@@ -89,6 +89,7 @@ Create or refresh it with the supported import flow:
 
 The importer validates the pair against the provider, then writes the private file with mode `0600`; pass `--force` to replace an existing file.
 Tokens rotate, so capture shortly before importing, and re-import if the file ever becomes invalid.
+Only re-import between runs: a running batch keeps its in-memory session, and its next token refresh would overwrite the newly imported file.
 Then point the private configuration at the file:
 
 ```yaml
