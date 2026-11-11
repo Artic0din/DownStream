@@ -839,6 +839,10 @@ class STAN(Service):
         else:
             raise ValueError("Stan playback identity kept changing during the stream request")
         concurrency_url = self._endpoint("concurrency", "v1")
+        # The TV contract requires the concurrency service's common-access-token
+        # response header on every heartbeat and unlock; the web capture shows
+        # the web player sends neither, so only the TV path captures it.
+        stream_headers: dict[str, str] = {}
         if paired:
             # Paired sessions speak the Android TV profile: the official TV
             # app sends the stream allocation as a form-encoded POST with its
@@ -849,6 +853,7 @@ class STAN(Service):
                 "POST",
                 f"{concurrency_url}/streams",
                 headers={"Content-Type": FORM_CONTENT_TYPE},
+                capture_headers=stream_headers,
                 data={
                     "jwToken": playback_token,
                     "programId": str(title.id),
@@ -914,6 +919,8 @@ class STAN(Service):
             require_object(payload.get("concurrency"), "stream session"),
             self.session,
             initial_token=playback_token,
+            app_name=TV_DEVICE["appName"] if paired else None,
+            common_access_token=stream_headers.get("common-access-token") if paired else None,
         )
         cleanup = weakref.finalize(self, lease.request_close)
         # Registration is atomic with close()'s registry snapshot under the
@@ -1100,6 +1107,7 @@ class STAN(Service):
         params: Mapping[str, str] | None = None,
         data: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
+        capture_headers: dict[str, str] | None = None,
     ) -> JsonObject:
         provider_url = self._provider_url(url, "provider URL")
         try:
@@ -1107,6 +1115,12 @@ class STAN(Service):
                 method, provider_url, params=params, data=data, headers=dict(headers) if headers else None,
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
+            if capture_headers is not None:
+                # Normalize names to lower case so the caller's lookup does
+                # not depend on the transport's header casing.
+                capture_headers.update(
+                    {str(name).lower(): value for name, value in response.headers.items()}
+                )
             payload = response.json()
         except (requests.RequestException, ValueError, json.JSONDecodeError):
             raise ValueError("Stan network request failed or returned invalid JSON") from None

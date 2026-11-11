@@ -34,11 +34,14 @@ class StubResponse:
         status_code: int = 200,
         content: bytes | None = None,
         content_type: str = "application/json",
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.payload = payload
         self.status_code = status_code
         self.content = content if content is not None else json.dumps(payload).encode()
         self.headers = {"Content-Type": content_type}
+        if headers:
+            self.headers.update(headers)
 
     def json(self) -> object:
         return self.payload
@@ -1001,6 +1004,7 @@ def test_stream_lease_updates_sequence_then_releases() -> None:
     lease._params = {"_sequenceToken": "1", "jwToken": "stale-token"}
     lease._token_provider = lambda: "fresh-token"
     lease._transport = transport
+    lease._headers = {}
 
     assert lease._heartbeat_once() == 200
     lease._release()
@@ -1027,6 +1031,7 @@ def test_stream_lease_heartbeats_use_the_refreshed_playback_token() -> None:
     lease._params = {"_sequenceToken": "1", "jwToken": "token-first-beat"}
     lease._token_provider = lambda: next(tokens)
     lease._transport = transport
+    lease._headers = {}
 
     lease._heartbeat_once()
     lease._heartbeat_once()
@@ -1134,6 +1139,7 @@ def test_stream_lease_keeps_the_last_token_when_a_refresh_fails() -> None:
     lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
     lease._token_provider = provider
     lease._transport = transport
+    lease._headers = {}
 
     lease._heartbeat_once()
     lease._heartbeat_once()  # refresh raises: beat with the last token
@@ -1979,3 +1985,143 @@ def test_the_licence_request_carries_a_timeout() -> None:
     instance.get_widevine_license(challenge=b"challenge", title=title, track=track)
 
     assert instance.session.calls[0][2]["timeout"] == REQUEST_TIMEOUT_SECONDS
+
+
+def test_the_tv_lease_carries_the_app_name_and_common_access_token(monkeypatch: Any) -> None:
+    # #173: the Android TV contract requires the appName query param and the
+    # concurrency service's common-access-token response header (captured at
+    # /streams time) on every heartbeat and unlock.
+    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        lambda: "token",
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
+        requests.Session(),
+        initial_token="allocating-token",
+        app_name="Stan-AndroidTV",
+        common_access_token="cat-token",
+    )
+    lease.request_close()
+
+    assert lease._params["appName"] == "Stan-AndroidTV"
+    assert lease._headers == {"common-access-token": "cat-token"}
+
+
+def test_the_lease_without_a_tv_profile_sends_no_app_name_or_header(monkeypatch: Any) -> None:
+    # The web capture shows the web player sends neither; keep it unchanged.
+    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        lambda: "token",
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
+        requests.Session(),
+        initial_token="allocating-token",
+    )
+    lease.request_close()
+
+    assert "appName" not in lease._params
+    assert lease._headers == {}
+
+
+def test_the_tv_stream_lease_receives_the_captured_common_access_token(monkeypatch: Any) -> None:
+    program = {
+        "id": "7777",
+        "title": "Example",
+        "programType": "movie",
+        "audioTracks": [{"type": "main", "language": {"iso": "en"}}],
+    }
+    playback = {
+        "concurrency": {"lockID": "lock", "lockSequenceToken": 1, "updateInterval": 30},
+        "media": {"videoUrl": "https://stream.stan.video/example/manifest.mpd", "format": "dash"},
+    }
+    instance = service(
+        "7777",
+        [
+            StubResponse(program),
+            StubResponse(playback, headers={"common-access-token": "captured-cat"}),
+        ],
+    )
+    instance._paired = True
+    instance._device_id = "paired-client"
+    instance.track_request.codecs = [Video.Codec.AVC]
+    title = Movie("7777", STAN, "Example", data={})
+    lease_kwargs: list[dict[str, object]] = []
+
+    class DummyLease:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            lease_kwargs.append(dict(kwargs))
+
+        def close(self) -> None:
+            return None
+
+        def request_close(self) -> None:
+            return None
+
+    class DummyManifest:
+        manifest = Element("MPD")
+
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr(stan_module, "StreamLease", DummyLease)
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: DummyManifest())
+
+    instance.get_tracks(title)
+
+    (kwargs,) = lease_kwargs
+    assert kwargs["app_name"] == "Stan-AndroidTV"
+    assert kwargs["common_access_token"] == "captured-cat"
+
+
+def test_the_common_access_token_lookup_survives_mixed_case_header_names(monkeypatch: Any) -> None:
+    # A non-requests transport can spell the header "Common-Access-Token";
+    # the capture normalizes names so the lookup does not depend on the
+    # transport's casing.
+    program = {
+        "id": "7777",
+        "title": "Example",
+        "programType": "movie",
+        "audioTracks": [{"type": "main", "language": {"iso": "en"}}],
+    }
+    playback = {
+        "concurrency": {"lockID": "lock", "lockSequenceToken": 1, "updateInterval": 30},
+        "media": {"videoUrl": "https://stream.stan.video/example/manifest.mpd", "format": "dash"},
+    }
+    instance = service(
+        "7777",
+        [
+            StubResponse(program),
+            StubResponse(playback, headers={"Common-Access-Token": "mixed-case-cat"}),
+        ],
+    )
+    instance._paired = True
+    instance._device_id = "paired-client"
+    instance.track_request.codecs = [Video.Codec.AVC]
+    title = Movie("7777", STAN, "Example", data={})
+    lease_kwargs: list[dict[str, object]] = []
+
+    class DummyLease:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            lease_kwargs.append(dict(kwargs))
+
+        def close(self) -> None:
+            return None
+
+        def request_close(self) -> None:
+            return None
+
+    class DummyManifest:
+        manifest = Element("MPD")
+
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr(stan_module, "StreamLease", DummyLease)
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: DummyManifest())
+
+    instance.get_tracks(title)
+
+    (kwargs,) = lease_kwargs
+    assert kwargs["common_access_token"] == "mixed-case-cat"

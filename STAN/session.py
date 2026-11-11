@@ -45,6 +45,8 @@ class StreamLease:
         source: requests.Session,
         *,
         initial_token: str,
+        app_name: str | None = None,
+        common_access_token: str | None = None,
     ) -> None:
         lock_id = metadata.get("lockID")
         sequence = metadata.get("lockSequenceToken")
@@ -73,6 +75,14 @@ class StreamLease:
             # here could fail and strand the provider's brand-new lock.
             "jwToken": initial_token,
         }
+        if app_name is not None:
+            # The Android TV contract requires the app name on every
+            # heartbeat and unlock; the web capture sends none.
+            self._params["appName"] = app_name
+        # The TV contract requires the concurrency service's
+        # common-access-token response header (captured at /streams time) on
+        # every heartbeat and unlock; the web capture sends none.
+        self._headers = {"common-access-token": common_access_token} if common_access_token else {}
         self._interval = max(1.0, float(interval))
         self._stopped = threading.Event()
         self._transport = requests.Session()
@@ -111,6 +121,7 @@ class StreamLease:
         response = self._transport.put(
             f"{self._base_url}/update",
             params=self._params,
+            headers=self._headers,
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         status_code = response.status_code
@@ -139,6 +150,7 @@ class StreamLease:
             response = self._transport.delete(
                 f"{self._base_url}/unlock",
                 params=self._params,
+                headers=self._headers,
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
