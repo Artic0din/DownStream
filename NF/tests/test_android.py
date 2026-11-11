@@ -461,6 +461,39 @@ def test_cup_stripped_hd_manifest_falls_back_to_the_sd_ladder() -> None:
     assert len(service._android.msl.calls) == 2
 
 
+def test_cup_stripped_hd_manifest_is_matched_by_the_error_code() -> None:
+    # The fallback must key on the stable machine code: Netflix can reword
+    # the CUP prose, and a message-sniffing guard would then re-raise the
+    # exact fatal run this fallback exists to prevent (#142).
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    cup_error = ValueError(
+        "Netflix MSL request failed: {'code': 'FAIL', 'detail': 'manifest/playapi-535: "
+        "All video streams were removed by CUP'}"
+    )
+    service = make_android_service(sd, cup_error)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged is sd
+    assert len(service._android.msl.calls) == 2
+
+
+def test_a_longer_playapi_code_does_not_trigger_the_hd_fallback() -> None:
+    # Kody review on #221: a substring guard for playapi-535 would also
+    # swallow a different code such as playapi-5350, silently returning the
+    # lower-quality SD manifest for an unrelated HD failure.
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    other_error = ValueError(
+        "Netflix MSL request failed: {'code': 'FAIL', 'detail': 'manifest/playapi-5350: Some future CUP code'}"
+    )
+    service = make_android_service(sd, other_error)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    with pytest.raises(ValueError, match="playapi-5350"):
+        service._request_manifest_android(title)
+
+
 def test_unrelated_hd_manifest_failures_still_raise() -> None:
     sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
     other_error = ValueError(

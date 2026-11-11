@@ -699,7 +699,11 @@ class NF(Service):
                 "HD manifest",
             )
         except ValueError as error:
-            if "maximum video height exceeded" not in str(error):
+            # Match the stable playapi code, not the CUP prose: a reworded
+            # message must not turn the fallback back into a fatal run (#142).
+            # The digit boundary keeps a longer code (playapi-5350) fatal
+            # instead of silently downgrading it to the SD ladder.
+            if not re.search(r"playapi-535(?!\d)", str(error)):
                 raise
             # The account's playback setting or the device class caps this title below the
             # HD ladder, so Netflix strips every stream from the HD-only request (playapi-535).
