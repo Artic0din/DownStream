@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import re
 import secrets
 import time
@@ -306,6 +307,18 @@ class NF(Service):
                 password=credential.password,
             )
             cached.set(self._android.cache_data(), expiration=self._android.expires)
+            # The cached session holds live MSL keys and the master token; core's
+            # Cacher writes 0644, so tighten it to the repo's 0600 secret-file rule.
+            # Never leave the secrets behind at the weaker mode: a later run would
+            # restore them without noticing.
+            try:
+                os.chmod(cached.path, 0o600)
+            except OSError:
+                # Clear the unpersisted session as well, so a retry on this
+                # instance bootstraps and writes the cache again.
+                self._android = None
+                cached.path.unlink(missing_ok=True)
+                raise
         self._user_auth = self._android.user_auth
 
     def _create_manifest_challenge(self) -> str:
@@ -385,6 +398,8 @@ class NF(Service):
                         description=optional_string(episode.get("synopsis")),
                     )
                 )
+        if not episodes:
+            raise ValueError("Netflix returned no series episodes")
         return Series(episodes)
 
     def search(self) -> Generator[SearchResult, None, None]:

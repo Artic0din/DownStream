@@ -11,8 +11,11 @@ import gzip
 import hmac
 import json
 import logging
+import os
+import tempfile
 import time
 from hashlib import sha256
+from pathlib import Path
 from typing import NamedTuple
 from unittest.mock import patch
 from uuid import UUID
@@ -232,9 +235,15 @@ class FakeCacheEntry:
         self.data = data
         self.expired = data is None
         self.stored: object = None
+        self.path: Path | None = None
 
     def set(self, data: object, expiration: object = None) -> None:
         self.stored = data
+        # The service tightens the written file to 0600, so the fake needs a real file.
+        descriptor, path = tempfile.mkstemp()
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(json.dumps(data))
+        self.path = Path(path)
 
 
 class FakeCache:

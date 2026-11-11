@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
+import stat
+import tempfile
 from collections import defaultdict, deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +13,8 @@ import pytest
 import requests
 from requests import HTTPError, RequestException
 
+from unshackle.core.cacher import Cacher
+from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -75,6 +81,7 @@ class FakeCacheEntry:
         self.data = data or {}
         self.expired = expired
         self.saved: tuple[object, object] | None = None
+        self.path: Path | None = None
 
     def __bool__(self) -> bool:
         return bool(self.data)
@@ -82,6 +89,11 @@ class FakeCacheEntry:
     def set(self, data: object, expiration: object = None) -> object:
         self.data = data
         self.saved = (data, expiration)
+        # The service tightens the written file to 0600, so the fake needs a real file.
+        descriptor, path = tempfile.mkstemp()
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(json.dumps(data))
+        self.path = Path(path)
         return data
 
 
@@ -361,6 +373,52 @@ def test_constructor_applies_public_request_headers(
     TEN(SimpleNamespace(), "https://10.com.au/example-show")
 
     assert session.headers == {"User-Agent": "unit-test-agent"}
+
+
+def test_authenticate_writes_the_token_cache_with_owner_only_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Cached access/refresh tokens are live session secrets, so the cache file
+    # must be 0600 like every other service's secret file.
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    session = FakeSession()
+    session.add(
+        "POST",
+        AUTH_URL,
+        FakeResponse({"jwt": {"accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": 3600}}),
+    )
+    service = make_service(session=session)
+    service.cache = Cacher("TEN")
+    credential = Credential("person@example.invalid", "unit-test-password")
+
+    service.authenticate(credential=credential)
+
+    cache_file = tmp_path / "TEN" / f"tokens_{credential.sha1}.json"
+    assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
+
+
+def test_authenticate_removes_the_token_cache_when_the_permission_tighten_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A failed chmod must not leave live tokens behind at the weaker 0644
+    # mode for a later run to pick up.
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    session = FakeSession()
+    session.add(
+        "POST",
+        AUTH_URL,
+        FakeResponse({"jwt": {"accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": 3600}}),
+    )
+    service = make_service(session=session)
+    service.cache = Cacher("TEN")
+    monkeypatch.setattr(os, "chmod", lambda *_: (_ for _ in ()).throw(OSError("chmod denied")))
+    credential = Credential("person@example.invalid", "unit-test-password")
+
+    with pytest.raises(OSError, match="chmod denied"):
+        service.authenticate(credential=credential)
+
+    cache_file = tmp_path / "TEN" / f"tokens_{credential.sha1}.json"
+    assert not cache_file.exists()
 
 
 def test_authenticate_uses_account_keyed_cached_tokens() -> None:

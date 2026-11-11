@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from collections.abc import Generator
 from datetime import datetime, timezone
@@ -70,12 +71,25 @@ class TEN(Service):
                 tokens = {**cache.data, **refreshed}
             except (RequestException, PermissionError):
                 tokens = self._login(credential)
-            cache.set(tokens, expiration=tokens.get("expiresIn"))
+            self._cache_tokens(cache, tokens)
         else:
             tokens = self._login(credential)
-            cache.set(tokens, expiration=tokens.get("expiresIn"))
+            self._cache_tokens(cache, tokens)
 
         self.access_token = self._access_token(tokens)
+
+    @staticmethod
+    def _cache_tokens(cache: Any, tokens: dict[str, Any]) -> None:
+        cache.set(tokens, expiration=tokens.get("expiresIn"))
+        # The cached access/refresh tokens are live session secrets; core's
+        # Cacher writes 0644, so tighten it to the repo's 0600 secret-file rule.
+        # Never leave the secrets behind at the weaker mode: a later run would
+        # restore them without noticing.
+        try:
+            os.chmod(cache.path, 0o600)
+        except OSError:
+            cache.path.unlink(missing_ok=True)
+            raise
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)

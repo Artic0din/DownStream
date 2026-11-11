@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import os
+import stat
 from collections.abc import Callable
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -15,6 +17,10 @@ from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
 from NF import NF, _audio_codec, _subtitle_codec, _video_codec
+from NF.android import AndroidSession
+from unshackle.core.cacher import Cacher
+from unshackle.core.config import config as unshackle_config
+from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
@@ -297,6 +303,87 @@ def test_get_titles_maps_series_episodes() -> None:
     assert titles[0].id == 80123456
     assert titles[0].season == 1
     assert titles[0].number == 2
+
+
+@pytest.mark.parametrize(
+    "seasons",
+    [
+        [],
+        [{"seq": 1, "year": 2025, "episodes": []}],
+    ],
+    ids=["no-seasons", "empty-season"],
+)
+def test_get_titles_rejects_a_series_with_no_episodes(seasons: list[object]) -> None:
+    # An empty catalogue answer must fail loudly, not surface later as a
+    # generic "no titles returned" selection error.
+    service = make_service(
+        FakeResponse(
+            {
+                "video": {
+                    "id": 80057281,
+                    "type": "show",
+                    "title": "The Show",
+                    "seasons": seasons,
+                }
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="no series episodes"):
+        service.get_titles()
+
+
+def test_android_session_cache_is_written_with_owner_only_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The cached Android session holds live MSL keys and the master token, so
+    # it must land on disk with the same 0600 rule the other services enforce.
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service()
+    service.cache = Cacher("NF")
+    service.cdm.device_type = "PIXEL_ANDROID"
+    android_session = SimpleNamespace(
+        cache_data=lambda: {"keys": {"master_token": "secret"}},
+        expires=3600,
+        user_auth={"scheme": "USER_ID_TOKEN"},
+    )
+    # Patch the shared class, not the "NF.AndroidSession" binding: unshackle's
+    # service loader re-imports the package by path, so the binding the service
+    # code uses is not the one a dotted-string patch would find.
+    monkeypatch.setattr(AndroidSession, "bootstrap", lambda **_: android_session)
+    credential = Credential("person@example.invalid", "unit-test-password")
+
+    service._authenticate_android(credential)
+
+    cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}.json"
+    assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
+
+
+def test_android_session_cache_is_removed_when_the_permission_tighten_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A failed chmod must not leave live MSL keys behind at the weaker 0644
+    # mode for a later run to pick up.
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service()
+    service.cache = Cacher("NF")
+    service.cdm.device_type = "PIXEL_ANDROID"
+    android_session = SimpleNamespace(
+        cache_data=lambda: {"keys": {"master_token": "secret"}},
+        expires=3600,
+        user_auth={"scheme": "USER_ID_TOKEN"},
+    )
+    monkeypatch.setattr(AndroidSession, "bootstrap", lambda **_: android_session)
+    monkeypatch.setattr(os, "chmod", lambda *_: (_ for _ in ()).throw(OSError("chmod denied")))
+    credential = Credential("person@example.invalid", "unit-test-password")
+
+    with pytest.raises(OSError, match="chmod denied"):
+        service._authenticate_android(credential)
+
+    cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}.json"
+    assert not cache_file.exists()
+    # A retry must bootstrap and persist again, not reuse the unpersisted session.
+    assert service._android is None
 
 
 def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pytest.MonkeyPatch) -> None:
