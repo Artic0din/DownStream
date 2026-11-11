@@ -274,8 +274,11 @@ class PMTP(Service):
            Then it will keep using it as long as CBS_COM cookie is valid.
         """
 
-        if self.region != "US" and not credential:
-             self.log.warning("INTL/FR regions usually require credentials.")
+        if not credential:
+            self._fail(
+                " - Paramount+ requires a configured credential (user/password); none was provided. "
+                "Add one under credentials in your unshackle configuration."
+            )
 
         cache_key = f"cookies_{credential.sha1}"
 
