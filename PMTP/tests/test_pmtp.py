@@ -11,10 +11,14 @@ from __future__ import annotations
 import base64
 import re
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import click
 import pytest
+import requests
+import yaml
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -488,3 +492,100 @@ class TestGetTitlesDispatch:
         service = self.make_titles_service()
         service.title = "not a url"
         assert service.get_titles() is None
+
+
+class TestRegionOverride:
+    """#165: -r/--region must survive __init__ instead of being discarded."""
+
+    @staticmethod
+    def service_config() -> dict:
+        return yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
+
+    @staticmethod
+    def make_ctx(config_map: dict) -> click.Context:
+        parent = click.Context(click.Command("dl"))
+        parent.params = {"no_proxy": True}
+        ctx = click.Context(click.Command("PMTP"), parent=parent, obj=SimpleNamespace(config=config_map, cdm=None))
+        return ctx
+
+    @staticmethod
+    def make_probe(payload: dict | None = None) -> tuple[list, object]:
+        """A requests.Session.request stand-in that records every call.
+
+        Override paths must make no HTTP calls at all."""
+        calls: list[tuple[str, str]] = []
+
+        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            calls.append((method, url))
+            return SimpleNamespace(json=lambda: payload or {})
+
+        return calls, probe
+
+    def test_region_override_us_survives_init(self) -> None:
+        config_map = self.service_config()
+        calls, probe = self.make_probe()
+        with patch.object(requests.Session, "request", probe):
+            service = PMTP(self.make_ctx(config_map), title="landman", region="us")
+        assert service.region == "US"
+        assert service.app_secret == config_map["app_secret_us"]
+        assert service.client.headers["User-Agent"] == config_map["user_agent"]
+        assert calls == []
+
+    def test_region_override_fr_uses_intl_secret_and_agent(self) -> None:
+        config_map = self.service_config()
+        calls, probe = self.make_probe()
+        with patch.object(requests.Session, "request", probe):
+            service = PMTP(self.make_ctx(config_map), title="landman", region="fr")
+        assert service.region == "FR"
+        assert service.app_secret == config_map["app_secret_int"]
+        assert service.client.headers["User-Agent"] == config_map["user_agent_int"]
+        assert calls == []
+
+    def test_region_override_intl(self) -> None:
+        config_map = self.service_config()
+        calls, probe = self.make_probe()
+        with patch.object(requests.Session, "request", probe):
+            service = PMTP(self.make_ctx(config_map), title="landman", region="INTL")
+        assert service.region == "INTL"
+        assert service.app_secret == config_map["app_secret_int"]
+        assert calls == []
+
+    def test_invalid_region_fails_loudly(self) -> None:
+        with (
+            patch.object(requests.Session, "request", self.make_probe()[1]),
+            pytest.raises(EnvironmentError, match="uk"),
+        ):
+            PMTP(self.make_ctx(self.service_config()), title="landman", region="uk")
+
+    def test_empty_region_fails_loudly(self) -> None:
+        # Kody review on PR #203: an explicitly supplied empty override must
+        # not silently fall back to IP auto-detection.
+        calls, probe = self.make_probe()
+        with (
+            patch.object(requests.Session, "request", probe),
+            pytest.raises(EnvironmentError, match="Unknown region"),
+        ):
+            PMTP(self.make_ctx(self.service_config()), title="landman", region="")
+        assert calls == []
+
+    def test_override_without_matching_region_config_fails(self) -> None:
+        # Kody review on PR #203: --region us with only an INTL section must
+        # not send US-signed requests to INTL endpoints.
+        config_map = self.service_config()
+        config_map["regions"] = {"INTL": config_map["regions"]["INTL"]}
+        calls, probe = self.make_probe()
+        with (
+            patch.object(requests.Session, "request", probe),
+            pytest.raises(EnvironmentError, match="No configuration found for region US"),
+        ):
+            PMTP(self.make_ctx(config_map), title="landman", region="us")
+        assert calls == []
+
+    def test_auto_detect_still_applies_without_override(self) -> None:
+        config_map = self.service_config()
+        calls, probe = self.make_probe({"region": "AU"})
+        with patch.object(requests.Session, "request", probe):
+            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
+        assert service.region == "INTL"
+        assert service.app_secret == config_map["app_secret_int"]
+        assert len(calls) == 1

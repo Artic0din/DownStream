@@ -121,33 +121,34 @@ class PMTP(Service):
         if proxy_value:
             self.client.proxies.update({"http": proxy_value, "https": proxy_value})
 
-        self.region= None
+        self.region = None
         self.app_secret = '3c99000d0faa8dd6'  # default to US app secret
-        try:
-            self.log.info("Auto-detecting region...")
-            ip_info = self.client.get("https://www.intl.paramountplus.com/apps/user/ip.json").json()
-            self.country = ip_info.get("region", "US").upper()
-            self.log.info(f" + Detected region: {self.country}")
+        region_override = self._map_region_override(region)
+        if region_override:
+            # An explicit override must be backed by its own region section;
+            # otherwise the endpoint fallback below would pair this region's
+            # secret and user agent with another region's endpoints.
+            if region_override not in self.config.get("regions", {}):
+                self._fail(f" - No configuration found for region {region_override}")
+            self.country = None
+            self.log.info(f" + Region override: {region_override}")
+            self._apply_region(region_override)
+        else:
+            try:
+                self.log.info("Auto-detecting region...")
+                ip_info = self.client.get("https://www.intl.paramountplus.com/apps/user/ip.json").json()
+                self.country = ip_info.get("region", "US").upper()
+                self.log.info(f" + Detected region: {self.country}")
 
-            if self.country not in self.GEOFENCE:
-                self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
+                if self.country not in self.GEOFENCE:
+                    self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
 
-            if self.country == "US":
+                self._apply_region({"US": "US", "FR": "FR"}.get(self.country, "INTL"))
+
+            except Exception as e:
+                self.log.debug(f" + Region detection failed: {e}")
+                self.log.warning(" + Could not detect region, using US as default.")
                 self.region = "US"
-                self.app_secret= self.config.get("app_secret_us")
-            elif self.country == "FR":
-                self.region = "FR"
-                self.app_secret= self.config.get("app_secret_int")
-                self.client.headers["User-Agent"] = self.config.get("user_agent_int")
-            else:
-                self.region = "INTL"
-                self.app_secret= self.config.get("app_secret_int")
-                self.client.headers["User-Agent"] = self.config.get("user_agent_int")
-
-        except Exception as e:
-            self.log.debug(f" + Region detection failed: {e}")
-            self.log.warning(" + Could not detect region, using US as default.")
-            self.region = "US"
 
 
         self.session.headers.update({
@@ -181,6 +182,26 @@ class PMTP(Service):
         # P0: irdeto session cache (content_id → response dict)
         self._session_cache: dict = {}
 
+
+    _REGION_OVERRIDES = {"us": "US", "intl": "INTL", "fr": "FR"}
+
+    def _map_region_override(self, value: Optional[str]) -> Optional[str]:
+        """Map a -r/--region value to a region key, or None to auto-detect."""
+        if value is None:
+            return None
+        mapped = self._REGION_OVERRIDES.get(value.strip().lower())
+        if not mapped:
+            self._fail(f" - Unknown region '{value}'. Use us, intl or fr.")
+        return mapped
+
+    def _apply_region(self, region: str) -> None:
+        """Select a region's app secret and user agent (US vs the INTL/FR platform)."""
+        self.region = region
+        if region == "US":
+            self.app_secret = self.config.get("app_secret_us")
+        else:
+            self.app_secret = self.config.get("app_secret_int")
+            self.client.headers["User-Agent"] = self.config.get("user_agent_int")
 
     def _fail(self, message: str):
         self.log.error(message)
