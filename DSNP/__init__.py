@@ -163,7 +163,7 @@ class DSNP(Service):
             self.title_id = self.parse_title(title)
         except ValueError:
             parsed = urlsplit(title)
-            if parsed.netloc or parsed.scheme in ("http", "https"):
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
                 raise
             # Serve's search route passes the user's free-text query; keep it for search() and
             # let get_titles keep failing closed on it via _resolve_title_url. Colon titles like
@@ -686,7 +686,8 @@ class DSNP(Service):
     def _resolve_title_url(self, url: str) -> str:
         parsed = urlsplit(url)
         path = self.TITLE_PATH_RE.fullmatch(parsed.path)
-        if path is None:
+        # Free text kept for search can carry a title path without a Disney+ host; never resolve it.
+        if path is None or not self._is_disney_url(parsed):
             raise ValueError(f"Disney+ URL did not resolve to a title: {url}")
         if path.group("encoded_id"):
             return self._redirect_entity(url)

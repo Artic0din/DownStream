@@ -560,6 +560,28 @@ def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPa
     assert service.title_id == "Alien: Romulus"
 
 
+def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    # urlsplit reads the "HTTP:" prefix as a scheme; only a real http(s):// URL should reject.
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = DSNP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "HTTP: The Story of the Web")
+
+    assert service.title_id == "HTTP: The Story of the Web"
+
+
+@pytest.mark.parametrize("title", ["http:/series/the-artful-dodger", "alien:/movies/alien-romulus"])
+def test_get_titles_fails_closed_on_hostless_title_paths(title: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Review follow-up: free text kept for search can carry a Disney+ title path without a host;
+    # get_titles must reject it rather than resolve the path through title search.
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = DSNP(SimpleNamespace(obj=SimpleNamespace(cdm=None)), title)
+    service.config = CONFIG
+    service.session = FakeSession({})
+
+    with pytest.raises(ValueError, match="did not resolve"):
+        service.get_titles()
+    assert service.session.calls == []
+
+
 def test_search_skips_items_with_multiple_entities() -> None:
     # Review follow-up: when one item's actions name different entities, no entity id is a safe
     # pick for the displayed title — fail closed and drop the item instead of linking the wrong one.

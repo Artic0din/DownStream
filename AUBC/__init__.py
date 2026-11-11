@@ -72,7 +72,7 @@ class AUBC(Service):
             self.title_type, self.title_id = self.parse_title_url(title)
         except ValueError:
             parsed = urlsplit(title)
-            if parsed.netloc or parsed.scheme in ("http", "https"):
+            if parsed.netloc or title.lower().startswith(("http://", "https://")):
                 raise
             # Serve's search route passes the user's free-text query; keep it for search() and
             # let get_titles keep failing closed on it. Colon titles like "Bluey: The Sign"

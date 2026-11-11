@@ -249,6 +249,14 @@ def test_constructor_keeps_a_colon_title_for_search(monkeypatch: pytest.MonkeyPa
     assert (service.title_type, service.title_id) == ("query", "Bluey: The Sign")
 
 
+def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    # urlsplit reads the "HTTP:" prefix as a scheme; only a real http(s):// URL should reject.
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = AUBC(SimpleNamespace(obj=SimpleNamespace(cdm=None)), "HTTP: The Story of the Web")
+
+    assert (service.title_type, service.title_id) == ("query", "HTTP: The Story of the Web")
+
+
 def test_constructor_still_rejects_non_iview_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
     with pytest.raises(ValueError, match="Expected an ABC iview"):
