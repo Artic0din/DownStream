@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+try:
+    import fcntl
+except ImportError:  # Windows has no flock; session-file locking stays in-process there.
+    fcntl = None
+
 import click
 import requests
 from langcodes import Language
@@ -36,6 +41,106 @@ from .lease import PlaybackLease
 
 
 JsonObject = dict[str, object]
+
+# Seconds before a token's expiry at which it is refreshed.
+_TOKEN_EXPIRY_MARGIN_SECONDS = 60
+# Seconds the heartbeat's token refresh waits for another run's session-file
+# lock; it must fit, with the refresh request, inside lease cleanup's join.
+_HEARTBEAT_LOCK_WAIT_SECONDS = 1.0
+
+# Seconds a session operation waits for another run's session-file lock before
+# failing, so a hung run never deadlocks another.
+_SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
+
+
+class _SessionFileBusyError(ValueError):
+    """Another run held the session file for the whole lock wait."""
+
+
+class _SessionFileLock:
+    """Serialize one session file's restore, refresh, and store across threads and processes.
+
+    Threads share a re-entrant lock; processes share an flock on "<file>.session-lock",
+    which the kernel drops when its holder exits, so a crashed run leaves no stale lock.
+    Without fcntl (Windows), or when the lock file cannot be opened, only threads are
+    serialized.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._lock_path = path.with_name(path.name + ".session-lock")
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._descriptor: int | None = None
+
+    def acquire(self, timeout: float = -1) -> bool:
+        """Take the lock; with a timeout, return False if it stays held that long.
+
+        Without a timeout, raise _SessionFileBusyError once another run has held the lock
+        for the full wait: continuing unlocked would race that run again.
+        """
+        if not self._thread_lock.acquire(timeout=timeout):
+            return False
+        if self._depth == 0 and not self._lock_file(_SESSION_FILE_LOCK_WAIT_SECONDS if timeout < 0 else timeout):
+            self._thread_lock.release()
+            if timeout >= 0:
+                return False
+            raise _SessionFileBusyError(f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes")
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._descriptor is not None:
+            os.close(self._descriptor)  # closing the descriptor drops the flock
+            self._descriptor = None
+        self._thread_lock.release()
+
+    def __enter__(self) -> _SessionFileLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.release()
+
+    def _lock_file(self, wait: float) -> bool:
+        """Hold the cross-process lock; False only when another process held it for `wait` seconds."""
+        if fcntl is None:
+            return True
+        try:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as error:
+            logging.getLogger("BINGE").warning("Session file lock unavailable, locking in-process only: %s", error)
+            return True
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(descriptor)
+                    return False
+                time.sleep(0.05)
+            except OSError:
+                # A filesystem without flock support (some network mounts) degrades to threads only.
+                os.close(descriptor)
+                logging.getLogger("BINGE").warning("Session file lock unsupported here, locking in-process only")
+                return True
+            else:
+                self._descriptor = descriptor
+                return True
+
+
+_session_file_locks: dict[str, _SessionFileLock] = {}
+_session_file_locks_guard = threading.Lock()
+
+
+def _session_file_lock(path: Path) -> _SessionFileLock:
+    """Per-session-file lock serializing refreshes and stores across runs."""
+    # Resolve so relative and absolute spellings of one file share a lock.
+    key = str(path.resolve())
+    with _session_file_locks_guard:
+        return _session_file_locks.setdefault(key, _SessionFileLock(Path(key)))
 
 
 def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
@@ -101,6 +206,9 @@ class BINGE(Service):
         self.device_id = ""
         self._token_expiry: float | None = None
         self._token_lock = threading.Lock()
+        # The token this run last read from or wrote to the session file; a
+        # different stored token means another run rotated the session.
+        self._stored_token = ""
         self._playback_lease: PlaybackLease | None = None
         self._playback_finalizer: weakref.finalize | None = None
         super().__init__(ctx)
@@ -183,6 +291,10 @@ class BINGE(Service):
             # the session once and retry before giving up on the title.
             try:
                 self._refresh_session()
+            except _SessionFileBusyError:
+                # Lock contention is not an expired session; say so instead
+                # of sending the user to re-import a valid one.
+                raise
             except ValueError:
                 pass
             except OSError:
@@ -204,6 +316,7 @@ class BINGE(Service):
             state = self._read_session_state(session_path)
             self.access_token = require_string(state.get("token"), "session token")
             self.device_id = require_string(state.get("device_id"), "session device")
+            self._stored_token = self.access_token
         except (TypeError, ValueError):
             raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
         try:
@@ -243,20 +356,53 @@ class BINGE(Service):
         with self._token_lock:
             self._refresh_session_locked()
 
-    def _refresh_session_locked(self) -> None:
-        """Body of _refresh_session; the caller must hold _token_lock."""
+    def _refresh_session_locked(self, lock_wait: float = -1) -> None:
+        """Body of _refresh_session; the caller must hold _token_lock.
+
+        With a lock_wait, skip the refresh when another run holds the session
+        file that long: the heartbeat must fit lease cleanup's join budget,
+        and the next call adopts whatever that run stores.
+        """
         session_path = self._session_path()
-        state = self._read_session_state(session_path)
-        refreshed = self._decode(
-            self._send(
-                "POST",
-                self._endpoint("refresh"),
-                payload={"DeviceId": self.device_id},
-                authorized=True,
+        # Overlapping runs share the session file: serialize the read, refresh,
+        # and write across processes so two runs never rotate the same token.
+        lock = _session_file_lock(session_path)
+        if not lock.acquire(timeout=lock_wait):
+            logging.getLogger("BINGE").warning("Binge session refresh deferred; another run holds the session file")
+            return
+        try:
+            state = self._read_session_state(session_path)
+            stored_token = state.get("token")
+            if self._stored_token and isinstance(stored_token, str) and stored_token != self._stored_token:
+                # Another run rotated the session since this one last read or
+                # wrote the file; its token is current, and refreshing would
+                # send the bearer that rotation invalidated.
+                # A forced re-import may replace the device too; the token
+                # must travel with the device it was minted for.
+                stored_device = require_string(state.get("device_id"), "session device")
+                self._install_token(stored_token)
+                self.device_id = stored_device
+                self._stored_token = stored_token
+                if self._token_expiry is None or self._token_expiry > time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
+                    return
+                # The adopted token is itself expiring: refresh with it.
+            refreshed = self._decode(
+                self._send(
+                    "POST",
+                    self._endpoint("refresh"),
+                    payload={"DeviceId": self.device_id},
+                    authorized=True,
+                )
             )
-        )
-        auth = require_object(refreshed.get("AuthToken"), "renewed session")
-        token = require_string(auth.get("Token"), "renewed session token")
+            auth = require_object(refreshed.get("AuthToken"), "renewed session")
+            self._install_token(require_string(auth.get("Token"), "renewed session token"))
+            state["token"] = self.access_token
+            self._write_session_state(session_path, state)
+            self._stored_token = self.access_token
+        finally:
+            lock.release()
+
+    def _install_token(self, token: str) -> None:
         try:
             payload = token.split(".")[1]
             claims = require_object(
@@ -274,8 +420,9 @@ class BINGE(Service):
         self._token_expiry = (
             float(expiry) if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) else None
         )
-        state["token"] = self.access_token
 
+    @staticmethod
+    def _write_session_state(session_path: Path, state: JsonObject) -> None:
         # The minted token is already live in memory, so a transient
         # filesystem error must not leave it unpersisted for later runs.
         # Retry the atomic write, then let OSError propagate: the lease
@@ -313,14 +460,14 @@ class BINGE(Service):
         _request_json covers the service's own requests, while a rejected
         heartbeat exits and the next title re-authenticates.
         """
-        if self._token_expiry is not None and self._token_expiry <= time.time() + 60:
+        if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
             # Recheck under the lock: a thread that waited here while the
             # 401-retry path refreshed must not rotate that fresh token out
             # from under the retry's next read.
             with self._token_lock:
-                if self._token_expiry is not None and self._token_expiry <= time.time() + 60:
+                if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
                     try:
-                        self._refresh_session_locked()
+                        self._refresh_session_locked(lock_wait=_HEARTBEAT_LOCK_WAIT_SECONDS)
                     except OSError:
                         # The refresh minted and rotated the token but could not
                         # persist it. The in-memory token is now the only usable

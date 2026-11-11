@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -2960,3 +2962,61 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(
 
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == peer_rotation
+
+
+HOLD_SESSION_FILE_LOCK = """
+import sys, time
+from pathlib import Path
+from STAN import _session_file_lock
+_session_file_lock(Path(sys.argv[1])).acquire()
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
+    # #174: overlapping CLI runs share one session file, so a thread lock alone cannot serialise
+    # their refreshes. A second process holds the lock; this process must wait for it.
+    session_file = tmp_path / "stan-session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = stan_module._session_file_lock(session_file)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        assert lock.acquire(timeout=0.2) is False
+    finally:
+        holder.kill()
+        holder.wait()
+    # The kernel drops the killed holder's lock: a crashed run leaves no stale lock behind.
+    assert lock.acquire(timeout=5) is True
+    lock.release()
+
+
+def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review follow-up: proceeding unlocked while another run is still signing in would race it
+    # again; a blocking wait that runs out must stop with a clear error instead.
+    monkeypatch.setattr(stan_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
+    session_file = tmp_path / "stan-session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = stan_module._session_file_lock(session_file)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        with pytest.raises(ValueError, match="Another run is using"):
+            lock.acquire()
+    finally:
+        holder.kill()
+        holder.wait()
+    # The failed wait released the in-process lock too.
+    assert lock.acquire(timeout=5) is True
+    lock.release()

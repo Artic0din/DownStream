@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -107,6 +109,7 @@ def make_service(title: str, session: FakeSession) -> BINGE:
     service.device_id = "device-id"
     service._token_expiry = None
     service._token_lock = threading.Lock()
+    service._stored_token = ""
     service._playback_lease = None
     service._playback_finalizer = None
     return service
@@ -290,8 +293,15 @@ def test_refresh_session_closes_the_descriptor_when_fchmod_fails(
 
     real_fchmod = binge_module.os.fchmod
     real_close = binge_module.os.close
+    real_mkstemp = binge_module.tempfile.mkstemp
     closed: list[int] = []
+    temporary_descriptors: list[int] = []
     fchmod_calls = 0
+
+    def spy_mkstemp(**kwargs: object) -> tuple[int, str]:
+        descriptor, name = real_mkstemp(**kwargs)
+        temporary_descriptors.append(descriptor)
+        return descriptor, name
 
     def flaky_fchmod(fd: int, mode: int) -> None:
         nonlocal fchmod_calls
@@ -306,10 +316,12 @@ def test_refresh_session_closes_the_descriptor_when_fchmod_fails(
 
     monkeypatch.setattr(binge_module.os, "fchmod", flaky_fchmod)
     monkeypatch.setattr(binge_module.os, "close", spy_close)
+    monkeypatch.setattr(binge_module.tempfile, "mkstemp", spy_mkstemp)
 
     service._refresh_session()
 
-    assert len(closed) == 1
+    # The session-file lock closes its own descriptor too; count only the temporaries.
+    assert [fd for fd in closed if fd in temporary_descriptors] == temporary_descriptors[:1]
     assert json.loads(session_file.read_text())["token"] == refreshed_token
 
 
@@ -1179,3 +1191,160 @@ def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
     for fd in captured_fds:
         with pytest.raises(OSError):
             os_module.fstat(fd)
+
+
+HOLD_SESSION_FILE_LOCK = """
+import sys, time
+from pathlib import Path
+from BINGE import _session_file_lock
+_session_file_lock(Path(sys.argv[1])).acquire()
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
+    # #174: overlapping CLI runs share one session file, so a thread lock alone cannot serialise
+    # their refreshes. A second process holds the lock; this process must wait for it.
+    session_file = tmp_path / "session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = binge_module._session_file_lock(session_file)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        assert lock.acquire(timeout=0.2) is False
+    finally:
+        holder.kill()
+        holder.wait()
+    # The kernel drops the killed holder's lock: a crashed run leaves no stale lock behind.
+    assert lock.acquire(timeout=5) is True
+    lock.release()
+
+
+def test_refresh_reuses_a_token_another_run_already_stored(tmp_path: Path) -> None:
+    # #174: an overlapping run rotated the shared session while this one held the old token.
+    # Refreshing again would send the rotated-out bearer; adopt the stored token instead.
+    other_run_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    service = make_service("movie-id", session)
+    session_file = make_session_file(tmp_path, service)
+    service._stored_token = "session-token"
+    session_file.write_text(json.dumps({"token": other_run_token, "device_id": "device-id", "profile": "adult"}))
+
+    service._refresh_session()
+
+    assert session.calls == []
+    assert service.access_token == other_run_token
+    assert service._token_expiry == 4_000_000_000
+
+
+def test_refresh_renews_an_adopted_token_that_is_already_expiring(tmp_path: Path) -> None:
+    # Review follow-up: the other run's stored token can itself be inside the expiry margin;
+    # adopting it as-is would hand the heartbeat an expired bearer. Refresh with it instead.
+    other_run_token = fake_jwt(user="user-id", exp=int(time.time()) + 10)
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("movie-id", session)
+    session_file = make_session_file(tmp_path, service)
+    service._stored_token = "session-token"
+    session_file.write_text(json.dumps({"token": other_run_token, "device_id": "device-id", "profile": "adult"}))
+
+    service._refresh_session()
+
+    assert [call[2]["headers"]["Authorization"] for call in session.calls] == [f"Bearer {other_run_token}"]
+    assert service.access_token == refreshed_token
+    assert json.loads(session_file.read_text())["token"] == refreshed_token
+
+
+def test_session_token_skips_the_refresh_promptly_while_another_run_holds_the_lock(tmp_path: Path) -> None:
+    # Review follow-up: the heartbeat asks for a token on every beat, and close() joins it for a
+    # bounded time; it must not sit out another run's lock wait plus a refresh request.
+    session = FakeSession()
+    service = make_service("movie-id", session)
+    session_file = make_session_file(tmp_path, service)
+    service._token_expiry = time.time() + 30
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        started = time.monotonic()
+        assert service._session_token() == "session-token"
+        assert time.monotonic() - started < 5
+    finally:
+        holder.kill()
+        holder.wait()
+    assert session.calls == []
+
+
+def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review follow-up: proceeding unlocked while another run is still signing in would race it
+    # again; a blocking wait that runs out must stop with a clear error instead.
+    monkeypatch.setattr(binge_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
+    session_file = tmp_path / "session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = binge_module._session_file_lock(session_file)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        with pytest.raises(ValueError, match="Another run is using"):
+            lock.acquire()
+    finally:
+        holder.kill()
+        holder.wait()
+    # The failed wait released the in-process lock too.
+    assert lock.acquire(timeout=5) is True
+    lock.release()
+
+
+def test_refresh_adopts_the_stored_device_with_another_runs_token(tmp_path: Path) -> None:
+    # Review follow-up: a forced re-import can replace the token and its device together; the
+    # adopted bearer must travel with the device it was minted for.
+    other_run_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    service = make_service("movie-id", FakeSession())
+    session_file = make_session_file(tmp_path, service)
+    service._stored_token = "session-token"
+    session_file.write_text(json.dumps({"token": other_run_token, "device_id": "new-device", "profile": "adult"}))
+
+    service._refresh_session()
+
+    assert (service.access_token, service.device_id) == (other_run_token, "new-device")
+
+
+def test_request_json_reports_lock_contention_instead_of_an_expired_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review follow-up: a 401 retry that cannot take the session lock must say so, not report an
+    # expired session and send the user to re-import a valid one.
+    monkeypatch.setattr(binge_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
+    session = FakeSession()
+    session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=401))
+    service = make_service("movie-id", session)
+    session_file = make_session_file(tmp_path, service)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        with pytest.raises(ValueError, match="Another run is using"):
+            service._request_json("GET", PLAYBACK_URL, authorized=True)
+    finally:
+        holder.kill()
+        holder.wait()

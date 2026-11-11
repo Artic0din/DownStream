@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Generator
 from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
 from urllib.parse import SplitResult, quote, urlsplit
+
+try:
+    import fcntl
+except ImportError:  # Windows has no flock; session-file locking stays in-process there.
+    fcntl = None
 
 import click
 import requests
@@ -33,16 +40,99 @@ from unshackle.core.tracks import Chapter, Chapters, Tracks
 
 JsonObject = dict[str, object]
 
-_SESSION_FILE_LOCKS: dict[str, threading.Lock] = {}
+# Seconds a session operation waits for another run's session-file lock before
+# failing, so a hung run never deadlocks another.
+_SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
+
+
+class _SessionFileBusyError(ValueError):
+    """Another run held the session file for the whole lock wait."""
+
+
+class _SessionFileLock:
+    """Serialize one session file's restore, refresh, and store across threads and processes.
+
+    Threads share a re-entrant lock; processes share an flock on "<file>.session-lock",
+    which the kernel drops when its holder exits, so a crashed run leaves no stale lock.
+    Without fcntl (Windows), or when the lock file cannot be opened, only threads are
+    serialized.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._lock_path = path.with_name(path.name + ".session-lock")
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._descriptor: int | None = None
+
+    def acquire(self, timeout: float = -1) -> bool:
+        """Take the lock; with a timeout, return False if it stays held that long.
+
+        Without a timeout, raise _SessionFileBusyError once another run has held the lock
+        for the full wait: continuing unlocked would race that run again.
+        """
+        if not self._thread_lock.acquire(timeout=timeout):
+            return False
+        if self._depth == 0 and not self._lock_file(_SESSION_FILE_LOCK_WAIT_SECONDS if timeout < 0 else timeout):
+            self._thread_lock.release()
+            if timeout >= 0:
+                return False
+            raise _SessionFileBusyError(f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes")
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._descriptor is not None:
+            os.close(self._descriptor)  # closing the descriptor drops the flock
+            self._descriptor = None
+        self._thread_lock.release()
+
+    def __enter__(self) -> _SessionFileLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.release()
+
+    def _lock_file(self, wait: float) -> bool:
+        """Hold the cross-process lock; False only when another process held it for `wait` seconds."""
+        if fcntl is None:
+            return True
+        try:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as error:
+            logging.getLogger("DSNP").warning("Session file lock unavailable, locking in-process only: %s", error)
+            return True
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(descriptor)
+                    return False
+                time.sleep(0.05)
+            except OSError:
+                # A filesystem without flock support (some network mounts) degrades to threads only.
+                os.close(descriptor)
+                logging.getLogger("DSNP").warning("Session file lock unsupported here, locking in-process only")
+                return True
+            else:
+                self._descriptor = descriptor
+                return True
+
+
+_SESSION_FILE_LOCKS: dict[str, _SessionFileLock] = {}
 _SESSION_FILE_LOCKS_GUARD = threading.Lock()
 
 
-def _session_file_lock(path: Path) -> threading.Lock:
-    """Per-session-file lock serializing restores, logins, and stores in-process."""
+def _session_file_lock(path: Path) -> _SessionFileLock:
+    """Per-session-file lock serializing restores, logins, and stores across runs."""
     # Resolve so relative and absolute spellings of one file share a lock.
     key = str(path.resolve())
     with _SESSION_FILE_LOCKS_GUARD:
-        return _SESSION_FILE_LOCKS.setdefault(key, threading.Lock())
+        return _SESSION_FILE_LOCKS.setdefault(key, _SessionFileLock(Path(key)))
 
 
 def require_object(value: object, label: str) -> JsonObject:

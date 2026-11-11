@@ -4,6 +4,8 @@ import base64
 import json
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +16,7 @@ import pytest
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
+import DSNP as dsnp_module
 from DSNP import DSNP, _session_file_lock
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
@@ -1729,3 +1732,61 @@ def test_playback_rejects_an_insecure_manifest_url() -> None:
 
     with pytest.raises(ValueError, match="manifest URL"):
         service.get_tracks(title)
+
+
+HOLD_SESSION_FILE_LOCK = """
+import sys, time
+from pathlib import Path
+from DSNP import _session_file_lock
+_session_file_lock(Path(sys.argv[1])).acquire()
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
+    # #174: overlapping CLI runs share one session file, so a thread lock alone cannot serialise
+    # their refreshes. A second process holds the lock; this process must wait for it.
+    session_file = tmp_path / "dsnp-session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = dsnp_module._session_file_lock(session_file)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        assert lock.acquire(timeout=0.2) is False
+    finally:
+        holder.kill()
+        holder.wait()
+    # The kernel drops the killed holder's lock: a crashed run leaves no stale lock behind.
+    assert lock.acquire(timeout=5) is True
+    lock.release()
+
+
+def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review follow-up: proceeding unlocked while another run is still signing in would race it
+    # again; a blocking wait that runs out must stop with a clear error instead.
+    monkeypatch.setattr(dsnp_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
+    session_file = tmp_path / "dsnp-session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = dsnp_module._session_file_lock(session_file)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        with pytest.raises(ValueError, match="Another run is using"):
+            lock.acquire()
+    finally:
+        holder.kill()
+        holder.wait()
+    # The failed wait released the in-process lock too.
+    assert lock.acquire(timeout=5) is True
+    lock.release()
