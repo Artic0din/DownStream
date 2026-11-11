@@ -589,3 +589,70 @@ class TestRegionOverride:
         assert service.region == "INTL"
         assert service.app_secret == config_map["app_secret_int"]
         assert len(calls) == 1
+
+
+class TestGetTracksUrlGuard:
+    """#166: missing or unsupported streamingUrl must fail clearly, not crash."""
+
+    def make_tracks_service(self) -> PMTP:
+        service = make_service()
+        service.session = None
+        return service
+
+    def make_title(self, data: dict) -> SimpleNamespace:
+        return SimpleNamespace(name="Episode", data=data, language="en")
+
+    def test_missing_streaming_url_fails_with_clear_message(self) -> None:
+        service = self.make_tracks_service()
+        with pytest.raises(EnvironmentError, match="streamingUrl"):
+            service.get_tracks(self.make_title({}))
+
+    def test_blank_streaming_url_fails_with_clear_message(self) -> None:
+        service = self.make_tracks_service()
+        with pytest.raises(EnvironmentError, match="streamingUrl"):
+            service.get_tracks(self.make_title({"streamingUrl": "  "}))
+
+    def test_non_string_streaming_url_fails_with_clear_message(self) -> None:
+        service = self.make_tracks_service()
+        with pytest.raises(EnvironmentError, match="streamingUrl"):
+            service.get_tracks(self.make_title({"streamingUrl": None}))
+
+    def test_unsupported_manifest_type_fails_with_clear_message(self) -> None:
+        service = self.make_tracks_service()
+        with pytest.raises(EnvironmentError, match="DASH or HLS"):
+            service.get_tracks(self.make_title({"streamingUrl": "https://vod.example.com/x/manifest.ism"}))
+
+    def test_unsupported_manifest_error_omits_signed_url(self) -> None:
+        # Kody review on PR #204: a signed manifest URL carries credentials in
+        # its query string; the raised error must not copy them. (The URL
+        # remains available in the INFO log for debugging.)
+        service = self.make_tracks_service()
+        signed_url = "https://vod.example.com/x/manifest.ism?sig=secret-token&expires=999"
+        with pytest.raises(EnvironmentError) as exc_info:
+            service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        message = str(exc_info.value)
+        assert "DASH or HLS" in message
+        assert "secret-token" not in message
+        assert "manifest.ism" not in message
+
+    def fake_tracks(self) -> SimpleNamespace:
+        # HDR10PLUS_PROBE_AVAILABLE is False under the pinned unshackle, so
+        # get_tracks walks video.data["dash"] on every returned video.
+        return SimpleNamespace(videos=[SimpleNamespace(data={"dash": {}})], audios=[])
+
+    def test_dash_url_still_builds_tracks(self) -> None:
+        service = self.make_tracks_service()
+        tracks = self.fake_tracks()
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.return_value.to_tracks.return_value = tracks
+            result = service.get_tracks(self.make_title({"streamingUrl": "https://vod.example.com/x/stream.mpd"}))
+        assert result is tracks
+        assert mock_dash.from_url.call_args.kwargs["url"].endswith("stream.mpd")
+
+    def test_hls_url_still_builds_tracks(self) -> None:
+        service = self.make_tracks_service()
+        tracks = self.fake_tracks()
+        with patch("PMTP.HLS") as mock_hls:
+            mock_hls.from_url.return_value.to_tracks.return_value = tracks
+            result = service.get_tracks(self.make_title({"streamingUrl": "https://vod.example.com/x/master.m3u8"}))
+        assert result is tracks

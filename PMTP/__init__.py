@@ -915,20 +915,24 @@ class PMTP(Service):
 
         # ── Primary: streamingUrl from episode/movie metadata ──
         raw_url = title.data.get("streamingUrl")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            self._fail(" - Title metadata has no usable streamingUrl; cannot fetch tracks.")
 
         raw_url = self._replace_asset_type(raw_url)
 
         self.log.info(f" Manifest URL: {raw_url}")
 
         if raw_url.endswith('.mpd') or 'mpd' in raw_url.lower():
-            if raw_url:
-                dash_manifest = DASH.from_url(url=raw_url, session=self.session)
-                tracks = dash_manifest.to_tracks(language=title.language)
+            dash_manifest = DASH.from_url(url=raw_url, session=self.session)
+            tracks = dash_manifest.to_tracks(language=title.language)
         #i am not sure if pmtp supports hls but i will add it just in case
         elif raw_url.endswith('.m3u8') or 'm3u8' in raw_url.lower():
-            if raw_url:
-                hls_manifest = HLS.from_url(url=raw_url, session=self.session)
-                tracks = hls_manifest.to_tracks(language=title.language)
+            hls_manifest = HLS.from_url(url=raw_url, session=self.session)
+            tracks = hls_manifest.to_tracks(language=title.language)
+        else:
+            # No URL in the error: signed manifests carry credentials in the
+            # query string. The full URL is INFO-logged above for debugging.
+            self._fail(" - Unsupported manifest type (not DASH or HLS).")
 
         if not tracks.videos and not tracks.audios:
             self._fail(" - No tracks could be obtained for this title.")
