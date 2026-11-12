@@ -128,8 +128,17 @@ HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the curr
 
 ### HAYU
 
-HAYU uses browser cookies on the web-player DASH Widevine path.
-The cookie export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
+HAYU prefers Hayu's TV pairing flow and stores the approved device outside this repository.
+Configure its private owner-only session file before the first run:
+
+```yaml
+services:
+  HAYU:
+    session_file: /home/user/.config/unshackle/hayu-session.json
+```
+
+The first authenticated run displays a six-character code to enter at <https://www.hayu.com/pair>.
+Browser cookies remain a fallback; an export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
 Search works without signing in.
 
 ### SEVEN

@@ -8,6 +8,9 @@ endpoints:
   # the login token.
   jwt: https://idp.hayu.com/accounts.getJWT
   authorize: https://api.hayu.com/user/authorize?portabilityEcho=true&platform=web
+  pair_register: https://api.hayu.com/device/{device_id}?platform=androidtv
+  pair_poll: https://api.hayu.com/device/pairing?platform=androidtv&did={did}
+  pair_authorize: https://api.hayu.com/device/auth?platform=androidtv
 
 gigya:
   # Production Gigya (SAP CDC) site key used by idp.hayu.com; the EU1 datacenter hosts the accounts.

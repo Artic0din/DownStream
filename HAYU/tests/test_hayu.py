@@ -1,10 +1,14 @@
 import base64
+import hashlib
 import json
+import uuid
 from http.cookiejar import CookieJar
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from Cryptodome.Cipher import AES
+from Cryptodome.Util.Padding import unpad
 from requests import HTTPError
 from requests.cookies import RequestsCookieJar, create_cookie
 from unshackle.core.search_result import SearchResult
@@ -12,6 +16,7 @@ from unshackle.core.services import load_service
 from unshackle.core.titles import Series
 
 from HAYU import HAYU
+from HAYU.pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
 
 API_KEY = "4_testapikey"
@@ -19,14 +24,19 @@ GLT_COOKIE = f"glt_{API_KEY}"
 
 
 class FakeResponse:
-    def __init__(self, payload: object) -> None:
+    def __init__(self, payload: object, status_code: int = 200) -> None:
         self.payload = payload
+        self.status_code = status_code
 
     def raise_for_status(self) -> None:
         return None
 
     def json(self) -> object:
         return self.payload
+
+    @property
+    def text(self) -> str:
+        return json.dumps(self.payload)
 
     @property
     def content(self) -> bytes:
@@ -43,6 +53,14 @@ class FailingResponse(FakeResponse):
         raise HTTPError(self.message)
 
 
+class PairingDeniedResponse(FakeResponse):
+    def __init__(self) -> None:
+        super().__init__({"errorCode": "5003_0000_0003"}, status_code=400)
+
+    def raise_for_status(self) -> None:
+        raise HTTPError("400 invalid pairing secret", response=self)
+
+
 class FakeSession:
     def __init__(self, responses: dict[tuple[str, str], object]) -> None:
         self.responses = dict(responses)
@@ -54,6 +72,8 @@ class FakeSession:
         payload = self.responses.pop((method, url), None)
         if payload is None:
             raise AssertionError(f"Unexpected {method} {url}")
+        if isinstance(payload, FakeResponse):
+            return payload
         return FakeResponse(payload)
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
@@ -180,6 +200,7 @@ def make_service(
     service._jwt_exp = 0
     service._mpx_token = None
     service._mpx_exp = 0.0
+    service._paired_state_denied = False
     service.session = FakeSession(responses or {})
     service.config = {
         "endpoints": {
@@ -189,6 +210,9 @@ def make_service(
             "search": "https://api.example/content/search?q={query}&portabilityEcho=true&platform=web",
             "jwt": "https://idp.example/accounts.getJWT",
             "authorize": "https://api.example/user/authorize?portabilityEcho=true&platform=web",
+            "pair_register": "https://api.example/device/{device_id}?platform=androidtv",
+            "pair_poll": "https://api.example/device/pairing?platform=androidtv&did={did}",
+            "pair_authorize": "https://api.example/device/auth?platform=androidtv",
         },
         "gigya": {
             "site_id": API_KEY,
@@ -206,9 +230,7 @@ def make_service(
     return service
 
 
-def make_authenticated_service(
-    responses: dict[tuple[str, str], object] | None = None, **kwargs: object
-) -> HAYU:
+def make_authenticated_service(responses: dict[tuple[str, str], object] | None = None, **kwargs: object) -> HAYU:
     service = make_service(responses, **kwargs)
     service._glt = "glt-token"
     service._mpx_token = "mpx-token"
@@ -228,7 +250,7 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
 
     assert service_class.__name__ == "HAYU"
     assert service_class.cli.name == "HAYU"
-    assert service_class.AUTH_METHODS == ("cookies",)
+    assert service_class.AUTH_METHODS == ("cookies", "pairing")
 
 
 @pytest.mark.parametrize(
@@ -263,11 +285,12 @@ def test_parse_title_rejects_untrusted_or_unsupported_urls(url: str) -> None:
         HAYU.parse_title(url)
 
 
-def test_authenticate_rejects_cookie_jar_without_gigya_login_token() -> None:
+def test_authenticate_requires_session_file_before_pairing_without_browser_cookies() -> None:
     service = make_service()
 
-    with pytest.raises(ValueError, match=GLT_COOKIE):
+    with pytest.raises(ValueError, match="session_file"):
         service.authenticate(cookies=RequestsCookieJar())
+
 
 def test_authenticate_rejects_cookie_jar_without_the_idp_session_cookie() -> None:
     service = make_service()
@@ -277,6 +300,211 @@ def test_authenticate_rejects_cookie_jar_without_the_idp_session_cookie() -> Non
 
     with pytest.raises(ValueError, match="gmid"):
         service.authenticate(cookies=jar)
+
+
+def test_authenticate_pairs_without_browser_cookies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    device_id = "11111111-2222-3333-4444-555555555555"
+    session_file = tmp_path / "hayu-session.json"
+    service = make_service(
+        {
+            ("POST", f"https://api.example/device/{device_id}?platform=androidtv"): {
+                "did": "paired-device",
+                "pin": "ABC123",
+                "pinExpiry": 4_102_444_800_000,
+            },
+            ("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): {
+                "did": "paired-device",
+                "pin": "ABC123",
+                "key": 1.2345678901234567e308,
+                "keyToString": "1234567890123456700",
+            },
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    notices: list[str] = []
+
+    def approve(message: str, check: object, **_kwargs: object) -> object:
+        notices.append(message)
+        assert callable(check)
+        return check()
+
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(device_id))
+    monkeypatch.setattr(service, "wait_for_approval", approve)
+
+    service.authenticate()
+
+    assert notices == ["Open https://www.hayu.com/pair, sign in, and enter code ABC123"]
+    assert service._mpx_token == "paired-playback-token"
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "did": "paired-device",
+        "key": "1.2345678901234567e+308",
+    }
+    assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_authenticate_reuses_a_stored_pairing(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "restored-playback-token",
+                "expire": 4_102_444_800,
+            },
+        }
+    )
+    service.config["session_file"] = str(session_file)
+
+    service.authenticate()
+
+    assert service._mpx_token == "restored-playback-token"
+    assert [call[:2] for call in service.session.calls] == [
+        ("POST", "https://api.example/device/auth?platform=androidtv")
+    ]
+
+
+def test_authenticate_uses_cookies_after_a_stored_pairing_is_rejected(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): PairingDeniedResponse(),
+            ("POST", "https://idp.example/accounts.getJWT"): {
+                "id_token": jwt(),
+                "statusCode": 200,
+            },
+            ("POST", "https://api.example/user/authorize?portabilityEcho=true&platform=web"): {
+                "token": "cookie-playback-token",
+                "duration": 3600,
+            },
+        }
+    )
+    service.config["session_file"] = str(session_file)
+
+    service.authenticate(cookies=glt_cookie_jar("glt-token"))
+
+    assert service._mpx_token == "cookie-playback-token"
+
+
+def test_mpx_token_renews_from_a_stored_pairing(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "renewed-playback-token",
+                "expire": 4_102_444_800,
+            },
+        }
+    )
+    service.config["session_file"] = str(session_file)
+
+    assert service.mpx_token() == "renewed-playback-token"
+
+
+def test_mpx_token_falls_back_to_browser_cookies_when_a_restored_pairing_is_revoked(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    pair_authorize_url = "https://api.example/device/auth?platform=androidtv"
+    jwt_url = "https://idp.example/accounts.getJWT"
+    cookie_authorize_url = "https://api.example/user/authorize?portabilityEcho=true&platform=web"
+    service = make_service(
+        {
+            ("POST", pair_authorize_url): {
+                "token": "restored-playback-token",
+                "expire": 4_102_444_800,
+            },
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+    service._mpx_token = None
+    service._mpx_exp = 0
+    service.session.responses.update(
+        {
+            ("POST", pair_authorize_url): PairingDeniedResponse(),
+            ("POST", jwt_url): {"id_token": jwt(), "statusCode": 200},
+            ("POST", cookie_authorize_url): {
+                "token": "cookie-playback-token",
+                "duration": 3600,
+            },
+        }
+    )
+
+    assert service.mpx_token() == "cookie-playback-token"
+    assert service._paired_state_denied
+
+
+def test_paired_authorization_matches_the_android_tv_crypto() -> None:
+    session = FakeSession(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "playback-token",
+                "expire": 4_102_444_800,
+            }
+        }
+    )
+    state = {"did": "paired-device", "key": "pairing-key"}
+
+    assert authorize_paired_device(
+        session,
+        "https://api.example/device/auth?platform=androidtv",
+        state,
+        now=1_700_000_000,
+        iv=b"I" * 16,
+    ) == ("playback-token", 4_102_444_800)
+
+    request = session.calls[0][2]["json"]
+    assert isinstance(request, dict)
+    assert request["did"] == "paired-device"
+    assert request["cipherMode"] == "cryptojs"
+    encoded_iv, encoded_ciphertext = str(request["secret"]).split("|", 1)
+    assert bytes.fromhex(encoded_iv) == b"I" * 16
+    encryption_key = hashlib.pbkdf2_hmac("sha256", b"pairing-key", b"hayu.2.0", 1000, dklen=32)
+    plaintext = AES.new(encryption_key, AES.MODE_CBC, b"I" * 16).decrypt(base64.b64decode(encoded_ciphertext))
+    assert unpad(plaintext, AES.block_size) == b"paired-device|1700000000000"
+
+
+def test_pairing_poll_treats_hayus_not_ready_response_as_pending() -> None:
+    pairing = DevicePairing(
+        FakeSession(
+            {
+                ("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): FakeResponse(
+                    {"did": "paired-device", "key": 0.0, "keyToString": ""}, status_code=404
+                )
+            }
+        ),
+        "https://api.example/device/register",
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+    pairing.did = "paired-device"
+
+    assert pairing.poll() is None
+
+
+def test_paired_authorization_identifies_a_removed_device() -> None:
+    session = FakeSession(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): PairingDeniedResponse(),
+        }
+    )
+
+    with pytest.raises(PairingDeniedError, match="rejected the stored device pairing"):
+        authorize_paired_device(
+            session,
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+            now=1_700_000_000,
+            iv=b"I" * 16,
+        )
 
 
 def test_authenticate_exchanges_gigya_jwt_for_an_mpx_token() -> None:
@@ -420,7 +648,10 @@ def test_get_titles_season_url_uses_the_episode_show_title() -> None:
                 season_item("30034472284", 0, "Trailer", subtype="fftus", is_trailer=True),
                 season_item("30034472282", 1, "It's Not Easy Being Green"),
             ),
-            ("GET", "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web"): episode_payload(),
+            (
+                "GET",
+                "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web",
+            ): episode_payload(),
         },
         title="https://www.hayu.com/show/season/60663336200",
         content_type="season",
@@ -605,9 +836,7 @@ def test_get_widevine_license_posts_the_challenge_and_returns_raw_bytes() -> Non
     track = type(
         "FakeTrack",
         (),
-        {
-            "data": {"hayu_release_pid": "pQrStUvWxYz1"}
-        },
+        {"data": {"hayu_release_pid": "pQrStUvWxYz1"}},
     )()
 
     license_message = service.get_widevine_license(challenge=b"challenge-bytes", title=None, track=track)
@@ -623,9 +852,7 @@ def test_get_widevine_license_uses_a_current_mpx_token() -> None:
     track = type(
         "FakeTrack",
         (),
-        {
-            "data": {"hayu_release_pid": "pQrStUvWxYz1"}
-        },
+        {"data": {"hayu_release_pid": "pQrStUvWxYz1"}},
     )()
 
     with patch.object(service, "mpx_token", return_value="fresh-token") as mpx_token:
@@ -658,7 +885,10 @@ def test_get_widevine_license_sanitizes_token_bearing_request_failures() -> None
 def test_search_maps_show_results_anonymously() -> None:
     service = make_service(
         {
-            ("GET", "https://api.example/content/search?q=below%20deck&portabilityEcho=true&platform=web"): search_payload(),
+            (
+                "GET",
+                "https://api.example/content/search?q=below%20deck&portabilityEcho=true&platform=web",
+            ): search_payload(),
         },
         title="below deck",
         content_type="query",

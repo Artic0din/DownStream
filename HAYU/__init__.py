@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import tempfile
 import time
+import uuid
 from collections.abc import Generator
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
@@ -23,8 +27,15 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
+from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
+
 
 JsonObject = dict[str, object]
+
+
+def _restrict_file_permissions(descriptor: int) -> None:
+    # Hayu pairing sessions run in POSIX environments; Windows ACL support is out of scope.
+    os.fchmod(descriptor, 0o600)
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -66,14 +77,12 @@ class HAYU(Service):
 
     Hayu is NBCUniversal's reality-TV SVOD on the Accedo One CMS, thePlatform
     MPX playback, and Gigya (SAP CDC) authentication. It is not sold in the US,
-    so US IPs are refused. Authentication is cookies-only: the web login sits
-    behind a CAPTCHA, so the browser's Gigya login-token cookie is exchanged
-    for a JWT (posting to idp.hayu.com with the browser's idp session cookies,
-    which must be in the exported cookie jar) and then for an MPX playback
-    token.
+    so US IPs are refused. Authentication prefers a stored Android TV pairing,
+    falls back to an exported browser session, and creates a pairing code when
+    neither is available.
     """
 
-    AUTH_METHODS = ("cookies",)
+    AUTH_METHODS = ("cookies", "pairing")
     GEOBLOCK = ("US",)
     ANONYMOUS_SEARCH = True
     HOSTS = ("hayu.com", "www.hayu.com")
@@ -100,6 +109,7 @@ class HAYU(Service):
         self._jwt_exp: int = 0
         self._mpx_token: str | None = None
         self._mpx_exp: float = 0.0
+        self._paired_state_denied = False
         super().__init__(ctx)
 
     @classmethod
@@ -134,29 +144,112 @@ class HAYU(Service):
         cookie_name = f"glt_{self.gigya_config('site_id')}"
         source = cookies or self.session.cookies
         glt = next((cookie.value for cookie in source if cookie.name == cookie_name), None)
-        if not glt:
-            raise ValueError(f"Hayu cookies must include the {cookie_name} Gigya login-token cookie")
-        if not next(
+        gmid = next(
             (
                 cookie.value
                 for cookie in source
                 if cookie.name == "gmid" and cookie.domain.lstrip(".") == "idp.hayu.com"
             ),
             None,
-        ):
+        )
+        if glt and gmid:
+            if glt != self._glt:
+                # A new login token means a new account: drop every token the old one minted.
+                self._jwt = None
+                self._jwt_exp = 0
+                self._mpx_token = None
+                self._mpx_exp = 0.0
+            self._glt = glt
+        paired = self._read_paired_state()
+        if paired is not None:
+            try:
+                self._authenticate_paired(paired)
+                return
+            except PairingDeniedError:
+                self._paired_state_denied = True
+        if not glt:
+            self._pair_interactively()
+            return
+        if not gmid:
             raise ValueError("Hayu cookies must include the idp.hayu.com gmid session cookie")
-        if glt != self._glt:
-            # A new login token means a new account: drop every token the old one minted.
-            self._jwt = None
-            self._jwt_exp = 0
-            self._mpx_token = None
-            self._mpx_exp = 0.0
-        self._glt = glt
         self._mpx_token = self.mpx_token()
+
+    def _session_path(self) -> Path | None:
+        value = self.config.get("session_file")
+        return Path(value).expanduser() if isinstance(value, str) and value else None
+
+    def _read_paired_state(self) -> JsonObject | None:
+        path = self._session_path()
+        if path is None or not path.exists():
+            return None
+        if path.stat().st_mode & 0o077:
+            raise ValueError(f"Hayu session file must be owner-only: {path}")
+        return require_object(json.loads(path.read_text(encoding="utf-8")), "paired session file")
+
+    def _store_paired_state(self, state: JsonObject) -> None:
+        path = self._session_path()
+        if path is None:
+            raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            _restrict_file_permissions(descriptor)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+                json.dump(state, temporary)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, path)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _authenticate_paired(self, state: JsonObject) -> str:
+        token, expires_at = authorize_paired_device(self.session, self.endpoint("pair_authorize"), state)
+        guard = require_int(
+            require_object(self.config.get("mpx"), "MPX configuration").get("token_guard_seconds"),
+            "MPX token guard",
+        )
+        self._mpx_token = token
+        self._mpx_exp = expires_at - guard
+        self._paired_state_denied = False
+        return token
+
+    def _pair_interactively(self) -> None:
+        if self._session_path() is None:
+            raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
+        device_id = str(uuid.uuid4())
+        pairing = DevicePairing(
+            self.session,
+            self.endpoint("pair_register", device_id=device_id),
+            self.endpoint("pair_poll", did="{did}"),
+        )
+        pairing.start()
+        state = self.wait_for_approval(
+            f"Open https://www.hayu.com/pair, sign in, and enter code {pairing.pin}",
+            pairing.poll,
+            timeout=600,
+            interval=5,
+        )
+        self._authenticate_paired(state)
+        self._store_paired_state(state)
 
     def mpx_token(self) -> str:
         if self._mpx_token and time.time() < self._mpx_exp:
             return self._mpx_token
+        if not self._paired_state_denied:
+            paired = self._read_paired_state()
+            if paired is not None:
+                try:
+                    return self._authenticate_paired(paired)
+                except PairingDeniedError:
+                    self._paired_state_denied = True
         if not self._glt:
             raise ValueError("Hayu is not authenticated: no Gigya login token")
         response = self.session.post(
@@ -276,8 +369,7 @@ class HAYU(Service):
         response.raise_for_status()
         payload = self.api_payload(response.json(), "season")
         return [
-            require_object(item, "season episode")
-            for item in require_list(payload.get("items"), "season episodes")
+            require_object(item, "season episode") for item in require_list(payload.get("items"), "season episodes")
         ]
 
     def episode(self, episode_id: str) -> JsonObject:
