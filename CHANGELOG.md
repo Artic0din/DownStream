@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Reported 7plus TV pairing alongside browser cookies in service authentication metadata.
 - Prevented parallel Netflix jobs from corrupting shared title caches, and made Netflix replace an unreadable title cache with fresh metadata.
 
 ### Added

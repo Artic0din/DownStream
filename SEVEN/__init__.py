@@ -109,7 +109,7 @@ class SEVEN(Service):
     """Fetch 7plus title metadata and DASH or HLS tracks."""
 
     GEOFENCE = ("AU",)
-    AUTH_METHODS = ("cookies",)
+    AUTH_METHODS = ("cookies", "pairing")
     ANONYMOUS_SEARCH = True
     EPISODE_TITLE = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.+)$")
     GENERIC_EPISODE_TITLE = re.compile(r"^Episode\s+(?P<number>\d+)\s*-\s*.+$")

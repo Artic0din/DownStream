@@ -218,6 +218,10 @@ def make_service(
     return service
 
 
+def test_auth_methods_advertise_cookies_and_tv_pairing() -> None:
+    assert SEVEN.AUTH_METHODS == ("cookies", "pairing")
+
+
 def test_authenticate_refreshes_and_rotates_a_saved_tv_pairing(tmp_path: Path) -> None:
     session_file = tmp_path / "seven-session.json"
     session_file.write_text(
