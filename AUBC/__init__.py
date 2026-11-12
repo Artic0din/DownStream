@@ -4,24 +4,38 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import os
 import re
+import stat
+import tempfile
 import time
 from collections.abc import Generator
+from contextlib import contextmanager
 from html import unescape
+from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import uuid
+
+import fcntl
 
 import click
 from langcodes import Language
 
 from unshackle.core.manifests import HLS
+from unshackle.core.credential import Credential
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
+from AUBC.pairing import DevicePairing, LinkedAccount
+
 
 JsonObject = dict[str, object]
+SESSION_LOCK_TIMEOUT = 60.0
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -56,7 +70,7 @@ def require_positive_int(value: object, name: str) -> int:
 class AUBC(Service):
     """Fetch ABC iview metadata, HLS tracks, and captions."""
 
-    AUTH_METHODS = ()
+    AUTH_METHODS = ("pairing",)
     ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     SIGNING_KEY = b"android.content.res.Resources"
@@ -84,6 +98,109 @@ class AUBC(Service):
             # parse with a scheme-shaped prefix and are still free text.
             self.title_type, self.title_id = "query", title
         super().__init__(ctx)
+
+    def authenticate(
+        self,
+        cookies: CookieJar | None = None,
+        credential: Credential | None = None,
+    ) -> None:
+        super().authenticate(cookies, credential)
+        session_path = self._session_path()
+        with self._session_file_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            device_id = require_string(state.get("device_id"), "session device ID") if state else str(uuid.uuid4())
+            pairing = self._device_pairing(device_id)
+            if state is not None:
+                linked_account = pairing.poll()
+                if linked_account is not None:
+                    saved_uid = require_string(state.get("uid"), "session account ID")
+                    if linked_account.uid != saved_uid:
+                        raise ValueError("ABC iview linked account does not match the saved session")
+                    return
+            linked_account = self._pair_interactively(pairing)
+            self._write_session_state(
+                session_path,
+                {"device_id": device_id, "uid": linked_account.uid},
+            )
+
+    def _pair_interactively(self, pairing: DevicePairing) -> LinkedAccount:
+        pairing.start()
+        return self.wait_for_approval(
+            f"Open {pairing.approval_url}, sign in, and enter ABC iview code {pairing.code}",
+            pairing.poll,
+            timeout=pairing.expires_in,
+            interval=5,
+        )
+
+    def _device_pairing(self, device_id: str) -> DevicePairing:
+        return DevicePairing(
+            self.session,
+            profile_url=require_string(self.config.get("profile_url"), "profile URL"),
+            api_key=require_string(self.config.get("profile_api_key"), "profile API key"),
+            device_id=device_id,
+        )
+
+    def _session_path(self) -> Path:
+        configured_path = self.config.get("session_file")
+        if not isinstance(configured_path, str) or not configured_path:
+            raise ValueError("Configure services.AUBC.session_file before pairing ABC iview")
+        return Path(configured_path).expanduser()
+
+    @staticmethod
+    @contextmanager
+    def _session_file_lock(path: Path) -> Generator[None, None, None]:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = path.with_name(f"{path.name}.lock")
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            deadline = time.monotonic() + SESSION_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Timed out waiting for the ABC iview session lock") from None
+                    time.sleep(0.05)
+            yield
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _read_session_state(path: Path) -> JsonObject:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as session_file:
+                file_stat = os.fstat(session_file.fileno())
+                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
+                    raise ValueError
+                return require_object(json.load(session_file), "session file")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("ABC iview session_file must be valid JSON in a private 0600 file") from None
+
+    @staticmethod
+    def _write_session_state(path: Path, state: JsonObject) -> None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
+                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
+                session_file.write("\n")
+                session_file.flush()
+                os.fsync(session_file.fileno())
+            os.replace(temporary_name, path)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+            raise
 
     @staticmethod
     def parse_title_url(title: str) -> tuple[str, str]:

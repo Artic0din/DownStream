@@ -74,6 +74,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `TEN` | 10 Play | ✗ | ✗ | ✗ | ✓ |
 
 - BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
+- AUBC authenticates by linking an ABC Account to a private device session.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
@@ -140,6 +141,23 @@ services:
 The first authenticated run displays a six-character code to enter at <https://www.hayu.com/pair>.
 Browser cookies remain a fallback; an export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
 Search works without signing in.
+
+### AUBC
+
+AUBC uses ABC iview's active four-letter TV-link flow.
+Keep its TV API key and owner-only session file in private user configuration:
+
+```yaml
+services:
+  AUBC:
+    profile_api_key: <private runtime value>
+    session_file: /home/user/.config/unshackle/aubc-session.json
+```
+
+The first authenticated run displays a code to enter at <https://abc.net.au/linktv>.
+AUBC stores only the linked device and account identifiers with mode `0600`, checks the link before each run, and starts a new pairing after the account remotely unlinks the device.
+ABC currently disables its newer OIDC device-linking flow for the production Android TV app, so this active flow has no renewable OAuth token.
+Search continues to work without signing in.
 
 ### SEVEN
 

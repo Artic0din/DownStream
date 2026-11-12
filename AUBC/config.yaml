@@ -6,3 +6,5 @@ endpoints:
   search: https://api.iview.abc.net.au/v2/search
 
 device: android-tablet
+
+profile_url: https://mylogin-api.abc.net.au/latest/

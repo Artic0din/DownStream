@@ -275,6 +275,7 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
 
     assert service_class.__name__ == "AUBC"
     assert service_class.cli.name == "AUBC"
+    assert service_class.AUTH_METHODS == ("pairing",)
 
 
 def test_title_url_parser_accepts_canonical_show_and_video_urls() -> None:
