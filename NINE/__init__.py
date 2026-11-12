@@ -2,21 +2,38 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
+import stat
+import tempfile
+import time
 from collections.abc import Generator
+from contextlib import contextmanager
+from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import click
+import requests
 from langcodes import Language
 
 from unshackle.core.constants import AnyTrack
+from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
+
+from .pairing import DevicePairing, PairedSession, RefreshDeniedError
+
+
+JsonObject = dict[str, object]
+SESSION_LOCK_TIMEOUT = 15 * 60
+ACCESS_TOKEN_GUARD = 60
 
 
 class NINE(Service):
@@ -28,7 +45,7 @@ class NINE(Service):
     """
 
     ALIASES = ("9NOW",)
-    AUTH_METHODS = ()
+    AUTH_METHODS = ("pairing",)
     ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     TITLE_RE = re.compile(
@@ -49,7 +66,164 @@ class NINE(Service):
         self.title = title
         self._license_urls: dict[str, str] = {}
         self._policy_key: str | None = None
+        self._access_token: str | None = None
         super().__init__(ctx)
+
+    def authenticate(
+        self,
+        cookies: CookieJar | None = None,
+        credential: Credential | None = None,
+    ) -> None:
+        super().authenticate(cookies, credential)
+        session_path = self._session_path()
+        with self._session_file_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            if state is not None and self._install_saved_session(state):
+                return
+            self._renew_session(session_path, state)
+
+    def _renew_session(self, session_path: Path, state: JsonObject | None) -> None:
+        pairing_session = requests.Session()
+        try:
+            pairing = self._device_pairing(pairing_session)
+            if state is not None:
+                try:
+                    paired_session = pairing.refresh(self._text(state.get("refresh_token"), "saved refresh token"))
+                except RefreshDeniedError:
+                    paired_session = self._pair_interactively(pairing)
+            else:
+                paired_session = self._pair_interactively(pairing)
+        finally:
+            pairing_session.close()
+        self._install_paired_session(paired_session)
+        self._write_session_state(
+            session_path,
+            {
+                "access_token": paired_session.access_token,
+                "expires_at": int(time.time()) + paired_session.expires_in,
+                "refresh_token": paired_session.refresh_token,
+            },
+        )
+
+    def _pair_interactively(self, pairing: DevicePairing) -> PairedSession:
+        pairing.start()
+        return self.wait_for_approval(
+            f"Open {pairing.approval_url}, sign in, and enter 9Now code {pairing.code}",
+            pairing.poll,
+            timeout=pairing.expires_in,
+            interval=pairing.interval,
+        )
+
+    def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
+        pairing_session.proxies.update(self.session.proxies)
+        pairing_session.trust_env = bool(getattr(self.session, "trust_env", False))
+        return DevicePairing(
+            pairing_session,
+            login_url=self._text(self.config.get("login_url"), "login URL"),
+            client_id=self._text(self.config.get("client_id"), "client ID"),
+            approval_url=self._text(self.config.get("approval_url"), "approval URL"),
+        )
+
+    def _install_saved_session(self, state: JsonObject) -> bool:
+        expires_at = state.get("expires_at")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            raise ValueError("9Now session expiry is missing or invalid")
+        if expires_at <= time.time() + ACCESS_TOKEN_GUARD:
+            return False
+        self._access_token = self._text(state.get("access_token"), "saved access token")
+        return True
+
+    def _install_paired_session(self, paired_session: PairedSession) -> None:
+        self._access_token = paired_session.access_token
+
+    def _provider_get(self, url: str, **kwargs: object) -> requests.Response:
+        access_token = getattr(self, "_access_token", None)
+        if access_token:
+            if urlsplit(url).hostname not in {"www.9now.com.au", "tv-api.9now.com.au"}:
+                raise ValueError("Refusing to send 9Now authentication to an untrusted host")
+            supplied_headers = kwargs.pop("headers", {})
+            if not isinstance(supplied_headers, dict):
+                raise TypeError("9Now request headers must be a dictionary")
+            kwargs["headers"] = {**supplied_headers, "Authorization": f"Bearer {access_token}"}
+        response = self.session.get(url, **kwargs)
+        if response.status_code != 401 or not access_token:
+            return response
+
+        session_path = self._session_path()
+        with self._session_file_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            another_run_refreshed = (
+                state is not None and state.get("access_token") != access_token and self._install_saved_session(state)
+            )
+            if not another_run_refreshed:
+                self._renew_session(session_path, state)
+        headers = kwargs["headers"]
+        if not isinstance(headers, dict):
+            raise TypeError("9Now request headers must be a dictionary")
+        kwargs["headers"] = {**headers, "Authorization": f"Bearer {self._access_token}"}
+        return self.session.get(url, **kwargs)
+
+    def _session_path(self) -> Path:
+        configured_path = self.config.get("session_file")
+        if not isinstance(configured_path, str) or not configured_path:
+            raise ValueError("Configure services.NINE.session_file before pairing 9Now")
+        return Path(configured_path).expanduser()
+
+    @staticmethod
+    @contextmanager
+    def _session_file_lock(path: Path) -> Generator[None, None, None]:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = path.with_name(f"{path.name}.lock")
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            deadline = time.monotonic() + SESSION_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Timed out waiting for the 9Now session lock") from None
+                    time.sleep(0.05)
+            yield
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _read_session_state(path: Path) -> JsonObject:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as session_file:
+                file_stat = os.fstat(session_file.fileno())
+                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
+                    raise ValueError
+                return NINE._mapping(json.load(session_file), "session file")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("9Now session_file must be valid JSON in a private 0600 file") from None
+
+    @staticmethod
+    def _write_session_state(path: Path, state: JsonObject) -> None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
+                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
+                session_file.write("\n")
+                session_file.flush()
+                os.fsync(session_file.fileno())
+            os.replace(temporary_name, path)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+            raise
 
     @staticmethod
     def _mapping(value: object, label: str) -> dict[str, Any]:
@@ -130,7 +304,7 @@ class NINE(Service):
         # query returns curated browse rails instead, which must not be mistaken for results.
         endpoints = self._mapping(self.config.get("endpoints"), "endpoint configuration")
         search_url = self._text(endpoints.get("search"), "search endpoint")
-        response = self.session.get(search_url, params={"q": self.title})
+        response = self._provider_get(search_url, params={"q": self.title})
         response.raise_for_status()
         payload = self._mapping(response.json(), "search response")
         seen: set[str] = set()
@@ -182,14 +356,14 @@ class NINE(Service):
 
         page_template = self._text(endpoints.get("page"), "page endpoint")
         page_url = page_template.format(path=episode_match.group("path"))
-        response = self.session.get(page_url)
+        response = self._provider_get(page_url)
         response.raise_for_status()
         return Series(self._season_episodes(self._extract_payload(response.text)))
 
     def _show_episodes(self, show: str, endpoints: dict[str, Any]) -> list[Episode]:
         show_template = self._text(endpoints.get("show"), "show endpoint")
         season_template = self._text(endpoints.get("season_episodes"), "season episodes endpoint")
-        response = self.session.get(show_template.format(show=show))
+        response = self._provider_get(show_template.format(show=show))
         if response.status_code == 404:
             raise ValueError(f"9Now show not found: {show}")
         response.raise_for_status()
@@ -206,7 +380,7 @@ class NINE(Service):
             season_slug = self._text(season.get("slug"), "season slug")
             # shortcut: reads one page of 500 episodes per season (the API cap; largest seen is 68),
             # paginate with `skip` if a season ever exceeds it.
-            season_response = self.session.get(season_template.format(show=show, season=season_slug))
+            season_response = self._provider_get(season_template.format(show=show, season=season_slug))
             season_response.raise_for_status()
             titles += self._season_episodes(self._mapping(season_response.json(), "season episodes"))
 

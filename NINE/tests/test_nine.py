@@ -17,6 +17,9 @@ from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 
 CONFIG = {
+    "login_url": "https://login.nine.com.au",
+    "client_id": "9nowdevice",
+    "approval_url": "https://www.9now.com.au/activate",
     "brightcove": {
         "account_id": "4460760524001",
         "player_id": "default",

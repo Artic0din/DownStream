@@ -237,6 +237,17 @@ Pass `-c/--clips` to download clips instead of full episodes.
 
 ### NINE
 
+NINE uses 9Now's six-digit TV activation flow and stores the approved session in a private file outside this repository.
+
+```yaml
+services:
+  NINE:
+    session_file: /home/user/.config/unshackle/nine-session.json
+```
+
+On the first run, open the displayed activation URL, sign in, and enter the displayed code.
+NINE renews the saved session automatically and starts a new pairing when 9Now revokes it.
+
 NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
 
 ## Development
