@@ -134,8 +134,10 @@ Search works without signing in.
 
 ### SEVEN
 
-SEVEN requires signed-in browser cookies for `7plus.com.au` and `login.7plus.com.au`.
-The export must include the Gigya `gmid` and `glt_...` login-token cookies; SEVEN exchanges them for the short-lived playback JWT automatically.
+SEVEN can sign in with 7plus TV pairing when `services.SEVEN.api_key` and an owner-only `services.SEVEN.session_file` are configured.
+Open the displayed `7plus.com.au/connect` URL, enter the six-character code, and the reusable device refresh token is saved outside the repository with mode `0600`.
+The TV API key is private runtime configuration and must not be committed.
+Signed-in browser cookies for `7plus.com.au` and `login.7plus.com.au` remain a fallback; the export must include the `glt_...` login-token cookie.
 
 ### BINGE
 

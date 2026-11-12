@@ -5,14 +5,31 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import re
+import subprocess
+import tempfile
+import threading
 import time
+import uuid
 from collections.abc import Generator
-from http.cookiejar import CookieJar
+from contextlib import contextmanager
+from http.cookiejar import Cookie, CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import click
+
+try:
+    import fcntl
+except ImportError:  # Windows has no flock; the thread lock still prevents in-process races.
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # Unix uses fcntl instead.
+    msvcrt = None
 
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
@@ -22,15 +39,42 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
+from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
+
 
 JsonObject = dict[str, object]
 JWT_REFRESH_MARGIN_SECONDS = 30
 GIGYA_COOKIE_DOMAIN = "7plus.com.au"
+PAIRING_LOCK_WAIT_SECONDS = 60.0
+IS_WINDOWS = os.name == "nt"
+_PAIRING_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_PAIRING_THREAD_LOCKS_GUARD = threading.Lock()
 
 
 def _is_7plus_cookie_domain(domain: str) -> bool:
     normalized_domain = domain.lstrip(".")
     return normalized_domain == GIGYA_COOKIE_DOMAIN or normalized_domain.endswith(f".{GIGYA_COOKIE_DOMAIN}")
+
+
+def _restrict_file_permissions(path: Path, descriptor: int) -> None:
+    if IS_WINDOWS:
+        identity = subprocess.run(
+            ["whoami"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+        if not identity:
+            raise OSError("Windows did not return the current user identity")
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{identity}:(F)"],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+    else:
+        os.fchmod(descriptor, 0o600)
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -88,11 +132,36 @@ class SEVEN(Service):
         self._auth_api_key: str | None = None
         self._auth_token: str | None = None
         self._auth_token_expires_at = 0
+        self._paired_state: JsonObject | None = None
         super().__init__(ctx)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
-        login_cookie = next(
+        self._paired_state = None
+        login_cookie = self._login_cookie()
+        with self._pairing_lock():
+            paired_state = self._read_paired_state()
+            if paired_state is not None:
+                try:
+                    self._authenticate_paired(paired_state)
+                    return
+                except PairingDeniedError:
+                    pass
+            if login_cookie is None and self.config.get("api_key") and self._session_path() is not None:
+                self._pair_interactively()
+                return
+        if login_cookie is None:
+            raise ValueError("7plus requires signed-in cookies")
+
+        self._auth_api_key = login_cookie.name.removeprefix("glt_")
+        self._refresh_auth_token()
+
+    def _session_path(self) -> Path | None:
+        value = self.config.get("session_file")
+        return Path(value).expanduser() if isinstance(value, str) and value else None
+
+    def _login_cookie(self) -> Cookie | None:
+        return next(
             (
                 cookie
                 for cookie in self.session.cookies
@@ -100,11 +169,134 @@ class SEVEN(Service):
             ),
             None,
         )
-        if login_cookie is None:
-            raise ValueError("7plus requires signed-in cookies")
 
-        self._auth_api_key = login_cookie.name.removeprefix("glt_")
-        self._refresh_auth_token()
+    @staticmethod
+    def _pairing_thread_lock(path: Path) -> threading.Lock:
+        key = str(path.resolve())
+        with _PAIRING_THREAD_LOCKS_GUARD:
+            return _PAIRING_THREAD_LOCKS.setdefault(key, threading.Lock())
+
+    @contextmanager
+    def _pairing_lock(self) -> Generator[None, None, None]:
+        path = self._session_path()
+        if path is None:
+            yield
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(f".{path.name}.lock")
+        thread_lock = self._pairing_thread_lock(path)
+        if not thread_lock.acquire(timeout=PAIRING_LOCK_WAIT_SECONDS):
+            raise TimeoutError(f"Another 7plus process is using {path.name}; retry when it finishes")
+        descriptor: int | None = None
+        try:
+            if fcntl is not None:
+                descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                _restrict_file_permissions(lock_path, descriptor)
+            elif msvcrt is not None:
+                descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+                _restrict_file_permissions(lock_path, descriptor)
+                if os.fstat(descriptor).st_size == 0:
+                    os.write(descriptor, b"\0")
+            if descriptor is not None:
+                deadline = time.monotonic() + PAIRING_LOCK_WAIT_SECONDS
+                while True:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        else:
+                            os.lseek(descriptor, 0, os.SEEK_SET)
+                            assert msvcrt is not None
+                            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Another 7plus process is using {path.name}; retry when it finishes")
+                        time.sleep(0.05)
+                    except OSError:
+                        if msvcrt is None:
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Another 7plus process is using {path.name}; retry when it finishes")
+                        time.sleep(0.05)
+            yield
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            thread_lock.release()
+
+    def _read_paired_state(self) -> JsonObject | None:
+        path = self._session_path()
+        if path is None or not path.exists():
+            return None
+        if IS_WINDOWS:
+            descriptor = os.open(path, os.O_RDONLY)
+            try:
+                _restrict_file_permissions(path, descriptor)
+            finally:
+                os.close(descriptor)
+        elif path.stat().st_mode & 0o077:
+            raise ValueError(f"7plus session file must be owner-only: {path}")
+        return require_object(json.loads(path.read_text(encoding="utf-8")), "paired session file")
+
+    def _store_paired_state(self, state: JsonObject) -> None:
+        path = self._session_path()
+        if path is None:
+            raise ValueError("Configure services.SEVEN.session_file before pairing 7plus")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            _restrict_file_permissions(Path(temporary_name), descriptor)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+                descriptor = -1
+                json.dump(state, temporary)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, path)
+        except BaseException:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _pairing_config(self) -> tuple[str, JsonObject]:
+        api_key = require_string(self.config.get("api_key"), "TV API key configuration")
+        return api_key, require_object(self.config.get("endpoints"), "endpoint configuration")
+
+    def _authenticate_paired(self, state: JsonObject) -> None:
+        api_key, endpoints = self._pairing_config()
+        token, expires_at, rotated_state = refresh_paired_device(
+            self.session,
+            require_string(endpoints.get("token"), "TV token endpoint"),
+            api_key,
+            state,
+        )
+        self._auth_token = token
+        self._auth_token_expires_at = expires_at
+        self._paired_state = rotated_state
+        self._store_paired_state(rotated_state)
+
+    def _pair_interactively(self) -> None:
+        api_key, endpoints = self._pairing_config()
+        pairing = DevicePairing.start(
+            self.session,
+            require_string(endpoints.get("device_authorize"), "TV authorization endpoint"),
+            api_key,
+            str(uuid.uuid4()),
+        )
+        click.echo(f"Open {pairing.verification_uri} and enter code {pairing.user_code}")
+        deadline = time.monotonic() + pairing.expires_in
+        token_endpoint = require_string(endpoints.get("token"), "TV token endpoint")
+        while time.monotonic() < deadline:
+            result = pairing.poll(self.session, token_endpoint, api_key)
+            if result is not None:
+                self._auth_token, self._auth_token_expires_at, self._paired_state = result
+                self._store_paired_state(self._paired_state)
+                return
+            time.sleep(pairing.interval)
+        raise TimeoutError("7plus TV pairing expired before it was approved")
 
     def _refresh_auth_token(self) -> None:
         if not self._auth_api_key:
@@ -155,7 +347,22 @@ class SEVEN(Service):
 
     def _playback_headers(self) -> dict[str, str]:
         if time.time() >= self._auth_token_expires_at - JWT_REFRESH_MARGIN_SECONDS:
-            self._refresh_auth_token()
+            if self._paired_state is not None:
+                with self._pairing_lock():
+                    paired_state = self._read_paired_state()
+                    if paired_state is None:
+                        raise ValueError("7plus saved TV pairing is missing")
+                    try:
+                        self._authenticate_paired(paired_state)
+                    except PairingDeniedError:
+                        self._paired_state = None
+                        login_cookie = self._login_cookie()
+                        if login_cookie is None:
+                            raise
+                        self._auth_api_key = login_cookie.name.removeprefix("glt_")
+                        self._refresh_auth_token()
+            else:
+                self._refresh_auth_token()
         if not self._auth_token:
             raise RuntimeError("7plus authentication is unavailable")
         return {"Authorization": f"Bearer {self._auth_token}"}

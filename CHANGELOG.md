@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added 7plus TV device pairing with owner-only saved sessions, automatic refresh-token rotation, and the existing browser-cookie login as a fallback.
 - Added the Hayu service with anonymous title search, show/season/episode catalogue listing, cookie-based Gigya authentication, and DASH Widevine playback up to 1080p. Live search returned eight results for "below deck", and a 1080p episode completed, multiplexed, and decoded successfully. Fixes [#225](https://github.com/Artic0din/Molt/issues/225).
 - Added Apple TV+ `/episode/` share-URL acceptance: the title parser now takes the `tv.apple.com/<cc>/episode/<slug>/<umc.cmc…>` links Apple's share sheet produces (with or without the `?showId=` query), and `get_titles` resolves an episode ID through the new `uts/v3/episodes/{id}` endpoint into a one-item `Series` carrying the episode's own season, number, name, language, year, and description. The endpoint's live anonymous payload shape was confirmed against the AU storefront (Slow Horses S01E01: complete metadata, clean 404s for show, movie, and bogus IDs), and show and movie flows are unchanged. Fixes [#183](https://github.com/Artic0din/Molt/issues/183).
 

@@ -1,0 +1,139 @@
+"""7plus Android TV device pairing."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Protocol, cast
+
+
+JsonObject = dict[str, object]
+PLATFORM_ID = "androidtv"
+REGISTRATION_SOURCE = "7plus"
+REQUEST_TIMEOUT_SECONDS = 30
+
+
+class Response(Protocol):
+    status_code: int
+
+    def json(self) -> object: ...
+
+    def raise_for_status(self) -> None: ...
+
+
+class Session(Protocol):
+    def post(self, url: str, **kwargs: object) -> Response: ...
+
+
+class PairingDeniedError(ValueError):
+    """7plus rejected a stored or pending device pairing."""
+
+
+def _object(value: object, name: str) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ValueError(f"7plus returned invalid {name}")
+    return cast(JsonObject, value)
+
+
+def _string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"7plus returned invalid {name}")
+    return value
+
+
+def _positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"7plus returned invalid {name}")
+    return value
+
+
+def _headers(api_key: str) -> dict[str, str]:
+    return {"x-swm-apikey": api_key}
+
+
+def _token_result(payload: object, device_id: str) -> tuple[str, float, JsonObject]:
+    token = _object(payload, "TV token")
+    expires_at = time.time() + _positive_int(token.get("expires_in"), "TV token expiry")
+    state: JsonObject = {
+        "device_id": device_id,
+        "refresh_token": _string(token.get("refresh_token"), "TV refresh token"),
+    }
+    return _string(token.get("access_token"), "TV access token"), expires_at, state
+
+
+@dataclass(frozen=True)
+class DevicePairing:
+    device_id: str
+    device_code: str
+    user_code: str
+    verification_uri: str
+    expires_in: int
+    interval: int
+
+    @classmethod
+    def start(cls, session: Session, url: str, api_key: str, device_id: str) -> DevicePairing:
+        response = session.post(
+            url,
+            headers=_headers(api_key),
+            data={
+                "platformId": PLATFORM_ID,
+                "regSource": REGISTRATION_SOURCE,
+                "deviceId": device_id,
+                "locationVerificationRequired": "false",
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        payload = _object(response.json(), "TV pairing response")
+        return cls(
+            device_id=device_id,
+            device_code=_string(payload.get("device_code"), "TV device code"),
+            user_code=_string(payload.get("user_code"), "TV user code"),
+            verification_uri=_string(payload.get("verification_uri"), "TV verification URL"),
+            expires_in=_positive_int(payload.get("expires_in"), "TV pairing expiry"),
+            interval=_positive_int(payload.get("interval"), "TV polling interval"),
+        )
+
+    def poll(self, session: Session, url: str, api_key: str) -> tuple[str, float, JsonObject] | None:
+        response = session.post(
+            url,
+            headers=_headers(api_key),
+            data={
+                "platformId": PLATFORM_ID,
+                "regSource": REGISTRATION_SOURCE,
+                "deviceCode": self.device_code,
+                "deviceId": self.device_id,
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if response.status_code == 400:
+            error = _object(response.json(), "TV pairing status")
+            if error.get("error") == "authorization_pending":
+                return None
+            raise PairingDeniedError("7plus rejected the TV pairing")
+        response.raise_for_status()
+        return _token_result(response.json(), self.device_id)
+
+
+def refresh_paired_device(
+    session: Session,
+    url: str,
+    api_key: str,
+    state: JsonObject,
+) -> tuple[str, float, JsonObject]:
+    device_id = _string(state.get("device_id"), "paired device id")
+    response = session.post(
+        url,
+        headers=_headers(api_key),
+        data={
+            "platformId": PLATFORM_ID,
+            "regSource": REGISTRATION_SOURCE,
+            "refreshToken": _string(state.get("refresh_token"), "paired refresh token"),
+            "deviceId": device_id,
+        },
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    if response.status_code in {400, 401}:
+        raise PairingDeniedError("7plus rejected the stored TV pairing")
+    response.raise_for_status()
+    return _token_result(response.json(), device_id)

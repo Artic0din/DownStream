@@ -1,8 +1,10 @@
 endpoints:
   auth: https://login.7plus.com.au/accounts.getJWT
   content: https://component-cdn.swm.digital/content/{path}
+  device_authorize: https://auth2.swm.digital/account/device/authorize
   playback: https://videoservice.swm.digital/playback
   search: https://searchapi.swm.digital/3.0/api/Search
+  token: https://auth2.swm.digital/connect/token?api-version=1.1
 
 market_id: "4"
 

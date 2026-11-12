@@ -1,25 +1,30 @@
 import base64
 import json
+from subprocess import CompletedProcess
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import click
 import pytest
+from requests import HTTPError
 from requests.cookies import RequestsCookieJar
 from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Tracks
 
+import SEVEN as seven_module
 from SEVEN import SEVEN
 
 
 class FakeResponse:
-    def __init__(self, payload: object) -> None:
+    def __init__(self, payload: object, status_code: int = 200) -> None:
         self.payload = payload
+        self.status_code = status_code
 
     def raise_for_status(self) -> None:
-        return None
+        if self.status_code >= 400:
+            raise HTTPError(f"HTTP {self.status_code}")
 
     def json(self) -> object:
         return self.payload
@@ -39,11 +44,13 @@ class FakeSession:
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
-        return FakeResponse(self.payloads.pop(0))
+        response = self.payloads.pop(0)
+        return response if isinstance(response, FakeResponse) else FakeResponse(response)
 
     def post(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
-        return FakeResponse(self.payloads.pop(0))
+        response = self.payloads.pop(0)
+        return response if isinstance(response, FakeResponse) else FakeResponse(response)
 
 
 def content_payload(player_id: str = "MTYS05-006", show_type: str = "Series") -> dict[str, object]:
@@ -189,8 +196,10 @@ def make_service(
         "endpoints": {
             "auth": "https://login.example/accounts.getJWT",
             "content": "https://content.example/{path}",
+            "device_authorize": "https://auth.example/account/device/authorize",
             "playback": "https://playback.example",
             "search": "https://search.example/3.0/api/Search",
+            "token": "https://auth.example/connect/token?api-version=1.1",
         },
         "market_id": "4",
         "search": {
@@ -207,6 +216,284 @@ def make_service(
         },
     }
     return service
+
+
+def test_authenticate_refreshes_and_rotates_a_saved_tv_pairing(tmp_path: Path) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service({"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"})
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+
+    service.authenticate(cookies=RequestsCookieJar())
+
+    assert service.session.calls == [
+        (
+            "https://auth.example/connect/token?api-version=1.1",
+            {
+                "headers": {"x-swm-apikey": "tv-client-key"},
+                "data": {
+                    "platformId": "androidtv",
+                    "regSource": "7plus",
+                    "refreshToken": "saved-refresh",
+                    "deviceId": "saved-device",
+                },
+                "timeout": 30,
+            },
+        )
+    ]
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "device_id": "saved-device",
+        "refresh_token": "rotated-refresh",
+    }
+    assert session_file.stat().st_mode & 0o777 == 0o600
+    assert service._auth_token == "paired-access"
+
+
+def test_paired_refresh_reloads_the_latest_saved_token(tmp_path: Path) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "initial-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "first-access", "expires_in": 3600, "refresh_token": "first-refresh"},
+        {"access_token": "second-access", "expires_in": 3600, "refresh_token": "second-refresh"},
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    service.authenticate(cookies=RequestsCookieJar())
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "latest-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service._auth_token_expires_at = 0
+
+    assert service._playback_headers() == {"Authorization": "Bearer second-access"}
+
+    assert service.session.calls[-1][1]["data"] == {
+        "platformId": "androidtv",
+        "regSource": "7plus",
+        "refreshToken": "latest-refresh",
+        "deviceId": "saved-device",
+    }
+
+
+def test_pairing_lock_works_without_fcntl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeMsvcrt:
+        LK_NBLCK = 1
+
+        def __init__(self) -> None:
+            self.locked = False
+
+        def locking(self, _descriptor: int, _mode: int, _length: int) -> None:
+            self.locked = True
+
+    fake_msvcrt = FakeMsvcrt()
+    service = make_service()
+    service.config["session_file"] = str(tmp_path / "seven-session.json")
+    monkeypatch.setattr("SEVEN.fcntl", None)
+    monkeypatch.setattr("SEVEN.msvcrt", fake_msvcrt)
+
+    with service._pairing_lock():
+        pass
+
+    assert fake_msvcrt.locked
+
+
+def test_session_permissions_apply_a_windows_owner_only_acl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "seven-session.json"
+    path.touch()
+    calls: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
+        calls.append(command)
+        stdout = "desktop\\viewer\n" if command == ["whoami"] else ""
+        return CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(seven_module, "IS_WINDOWS", True)
+    monkeypatch.setattr(seven_module.subprocess, "run", run)
+    monkeypatch.setattr(
+        seven_module.os,
+        "fchmod",
+        lambda _descriptor, _mode: pytest.fail("Windows must not call os.fchmod"),
+        raising=False,
+    )
+
+    seven_module._restrict_file_permissions(path, 123)
+
+    assert calls == [
+        ["whoami"],
+        ["icacls", str(path), "/inheritance:r", "/grant:r", "desktop\\viewer:(F)"],
+    ]
+
+
+def test_reading_a_windows_session_reapplies_the_owner_only_acl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    service = make_service()
+    service.config["session_file"] = str(session_file)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
+        commands.append(command)
+        return CompletedProcess(command, 0, stdout="desktop\\viewer\n" if command == ["whoami"] else "")
+
+    monkeypatch.setattr(seven_module, "IS_WINDOWS", True)
+    monkeypatch.setattr(seven_module.subprocess, "run", run)
+
+    assert service._read_paired_state() == {"device_id": "saved-device", "refresh_token": "saved-refresh"}
+    assert commands[-1] == ["icacls", str(session_file), "/inheritance:r", "/grant:r", "desktop\\viewer:(F)"]
+
+
+def test_pairing_lock_times_out_instead_of_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service()
+    session_file = tmp_path / "seven-session.json"
+    service.config["session_file"] = str(session_file)
+    lock = service._pairing_thread_lock(session_file)
+    lock.acquire()
+    monkeypatch.setattr("SEVEN.PAIRING_LOCK_WAIT_SECONDS", 0)
+    try:
+        with pytest.raises(TimeoutError, match="Another 7plus process"):
+            with service._pairing_lock():
+                pass
+    finally:
+        lock.release()
+
+
+def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    service = make_service(
+        {
+            "device_code": "device-code",
+            "user_code": "ABC123",
+            "expires_in": 600,
+            "interval": 10,
+            "verification_uri": "https://7plus.com.au/connect",
+        },
+        FakeResponse(
+            {"error": "authorization_pending", "description": "Waiting for the viewer"},
+            status_code=400,
+        ),
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "paired-refresh"},
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    monkeypatch.setattr("SEVEN.time.sleep", lambda _seconds: None)
+
+    service.authenticate(cookies=RequestsCookieJar())
+
+    output = capsys.readouterr().out
+    assert "ABC123" in output
+    assert "https://7plus.com.au/connect" in output
+    device_id = json.loads(session_file.read_text(encoding="utf-8"))["device_id"]
+    assert service.session.calls == [
+        (
+            "https://auth.example/account/device/authorize",
+            {
+                "headers": {"x-swm-apikey": "tv-client-key"},
+                "data": {
+                    "platformId": "androidtv",
+                    "regSource": "7plus",
+                    "deviceId": device_id,
+                    "locationVerificationRequired": "false",
+                },
+                "timeout": 30,
+            },
+        ),
+        (
+            "https://auth.example/connect/token?api-version=1.1",
+            {
+                "headers": {"x-swm-apikey": "tv-client-key"},
+                "data": {
+                    "platformId": "androidtv",
+                    "regSource": "7plus",
+                    "deviceCode": "device-code",
+                    "deviceId": device_id,
+                },
+                "timeout": 30,
+            },
+        ),
+        (
+            "https://auth.example/connect/token?api-version=1.1",
+            {
+                "headers": {"x-swm-apikey": "tv-client-key"},
+                "data": {
+                    "platformId": "androidtv",
+                    "regSource": "7plus",
+                    "deviceCode": "device-code",
+                    "deviceId": device_id,
+                },
+                "timeout": 30,
+            },
+        ),
+    ]
+    assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "paired-refresh"
+    assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_authenticate_falls_back_to_cookies_when_saved_pairing_is_rejected(tmp_path: Path) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "revoked-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        FakeResponse({"error": "invalid_grant"}, status_code=401), {"errorCode": 0, "id_token": jwt()}
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+
+    service.authenticate(cookies=cookies)
+
+    assert [url for url, _kwargs in service.session.calls] == [
+        "https://auth.example/connect/token?api-version=1.1",
+        "https://login.example/accounts.getJWT",
+    ]
+    assert service._paired_state is None
+
+
+def test_playback_refresh_falls_back_to_cookies_when_pairing_is_revoked(tmp_path: Path) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        FakeResponse({"error": "invalid_grant"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    service._auth_token_expires_at = 0
+
+    assert service._playback_headers() == {"Authorization": f"Bearer {jwt()}"}
+
+    assert service._paired_state is None
+    assert [url for url, _kwargs in service.session.calls] == [
+        "https://auth.example/connect/token?api-version=1.1",
+        "https://auth.example/connect/token?api-version=1.1",
+        "https://login.example/accounts.getJWT",
+    ]
 
 
 def test_authenticate_exchanges_gigya_login_cookie_for_a_jwt() -> None:
