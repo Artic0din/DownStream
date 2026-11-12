@@ -20,6 +20,7 @@ import BINGE as binge_module
 import BINGE.lease as lease_module
 from BINGE import BINGE
 from BINGE.lease import PlaybackLease, RefreshDeferred
+from BINGE.pairing import OAuthRenewalDeniedError, OAuthTokens
 from langcodes import Language
 from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
@@ -37,8 +38,17 @@ PLAYBACK_URL = "https://api.playback.indazn.com/v5/Playback"
 REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
 CONCURRENCY_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"
 SEARCH_URL = "https://search-binge.discovery.indazn.com/v1/search"
+AUTH_DEVICE_CODE_URL = "https://auth.streamotion.com.au/oauth/device/code"
+AUTH_TOKEN_URL = "https://auth.streamotion.com.au/oauth/token"
 
 CONFIG: dict[str, object] = {
+    "auth": {
+        "device_code_url": AUTH_DEVICE_CODE_URL,
+        "token_url": AUTH_TOKEN_URL,
+        "client_id": "public-client-id",
+        "audience": "streamotion.com.au",
+        "scope": "openid offline_access drm:low",
+    },
     "client": {
         "app_version": "0.150.3",
         "player_id": "@dazn/peng-html5-core/web/web",
@@ -76,6 +86,7 @@ class FakeSession:
         self.calls: list[tuple[str, str, dict[str, object]]] = []
         self.responses: dict[tuple[str, str], deque[FakeResponse]] = {}
         self.headers: dict[str, str] = {}
+        self.proxies: dict[str, str] = {}
         self.closed = False
 
     def add(self, method: str, url: str, *responses: FakeResponse) -> None:
@@ -146,7 +157,7 @@ def test_unshackle_discovers_binge_service() -> None:
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "BINGE"
     assert BINGE.cli.name == "BINGE"
-    assert BINGE.AUTH_METHODS == ()
+    assert BINGE.AUTH_METHODS == ("pairing",)
     assert BINGE.GEOFENCE == ("AU",)
 
 
@@ -163,7 +174,239 @@ def test_public_config_contains_no_private_session_material() -> None:
     assert 'app_version: "0.150.3"' in public_config
     assert "session_file" not in public_config
     assert "device_id" not in public_config
-    assert "token" not in public_config
+    assert "\n  token:" not in public_config
+
+
+def test_authenticate_pairs_when_the_private_session_file_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired_token = "bootstrap-access-token"
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_100)
+    session = FakeSession()
+    service = make_service("asset", session)
+    session_file = tmp_path / "binge-session.json"
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    class PairingSession:
+        def __init__(self) -> None:
+            self.closed = False
+            self.proxies: dict[str, str] = {}
+
+        def close(self) -> None:
+            self.closed = True
+
+    pairing_session = PairingSession()
+    monkeypatch.setattr(binge_module.requests, "Session", lambda: pairing_session)
+    pairing_sessions: list[object] = []
+
+    class FakePairing:
+        code = "ABCD-EFGH"
+        approval_url = "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
+        expires_in = 900
+        interval = 5
+
+        def __init__(self, session_arg: object, **_kwargs: object) -> None:
+            pairing_sessions.append(session_arg)
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> OAuthTokens:
+            return OAuthTokens(paired_token, "paired-refresh-token")
+
+        def renew(self, refresh_token: str) -> OAuthTokens:
+            assert refresh_token == "paired-refresh-token"
+            return OAuthTokens(refreshed_token, refresh_token)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
+    prompts: list[str] = []
+    service.wait_for_approval = lambda prompt, poll, **_kwargs: prompts.append(prompt) or poll()
+
+    service.authenticate()
+
+    assert prompts == [
+        "Open https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH to approve Binge code ABCD-EFGH"
+    ]
+    assert pairing_sessions == [pairing_session]
+    assert pairing_session.closed
+    assert service.access_token == refreshed_token
+    assert json.loads(session_file.read_text()) == {
+        "token": refreshed_token,
+        "oauth_refresh_token": "paired-refresh-token",
+        "device_id": ANY,
+    }
+    assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_100)
+    session = FakeSession()
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse(status_code=401),
+    )
+    service = make_service("asset", session)
+    session_file = make_session_file(tmp_path, service)
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    class FakePairing:
+        code = "ABCD-EFGH"
+        approval_url = "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
+        expires_in = 900
+        interval = 5
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> OAuthTokens:
+            return OAuthTokens(paired_token, "paired-refresh-token")
+
+        def renew(self, refresh_token: str) -> OAuthTokens:
+            assert refresh_token == "paired-refresh-token"
+            return OAuthTokens(refreshed_token, refresh_token)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
+    service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
+
+    service.authenticate()
+
+    assert service.access_token == refreshed_token
+    stored_session = json.loads(session_file.read_text())
+    assert stored_session["token"] == refreshed_token
+    assert stored_session["oauth_refresh_token"] == "paired-refresh-token"
+
+
+def test_authenticate_renews_an_oauth_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_000)
+    renewed_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_100)
+    session_file = tmp_path / "session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "token": initial_token,
+                "oauth_refresh_token": "saved-refresh-token",
+                "device_id": "device-id",
+            }
+        )
+    )
+    session_file.chmod(0o600)
+    service = make_service("show-id", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        service,
+        "_renew_oauth_session",
+        lambda refresh_token: OAuthTokens(renewed_token, refresh_token),
+    )
+
+    service.authenticate()
+
+    stored_session = json.loads(session_file.read_text())
+    assert service.access_token == renewed_token
+    assert service.dazn_id == "auth0|user-id"
+    assert stored_session["token"] == renewed_token
+    assert stored_session["oauth_refresh_token"] == "saved-refresh-token"
+
+
+def test_oauth_refresh_keeps_a_rotated_credential_after_a_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_000)
+    first_renewed_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_100)
+    second_renewed_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_200)
+    session_file = tmp_path / "session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "token": initial_token,
+                "oauth_refresh_token": "saved-refresh-token",
+                "device_id": "device-id",
+            }
+        )
+    )
+    session_file.chmod(0o600)
+    service = make_service("show-id", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    service._stored_token = initial_token
+    service._oauth_refresh_token = "saved-refresh-token"
+    refresh_credentials: list[str] = []
+
+    def renew(refresh_token: str) -> OAuthTokens:
+        refresh_credentials.append(refresh_token)
+        if len(refresh_credentials) == 1:
+            return OAuthTokens(first_renewed_token, "rotated-refresh-token")
+        return OAuthTokens(second_renewed_token, "rotated-refresh-token")
+
+    monkeypatch.setattr(service, "_renew_oauth_session", renew)
+    real_write = service._write_session_state
+    write_attempts = 0
+
+    def fail_once(path: Path, state: dict[str, object]) -> None:
+        nonlocal write_attempts
+        write_attempts += 1
+        if write_attempts == 1:
+            raise OSError("disk full")
+        real_write(path, state)
+
+    monkeypatch.setattr(service, "_write_session_state", fail_once)
+
+    with pytest.raises(OSError, match="disk full"):
+        service._refresh_session()
+    service._refresh_session()
+
+    assert refresh_credentials == ["saved-refresh-token", "rotated-refresh-token"]
+    stored_session = json.loads(session_file.read_text())
+    assert stored_session["token"] == second_renewed_token
+    assert stored_session["oauth_refresh_token"] == "rotated-refresh-token"
+
+
+def test_oauth_renewal_denial_becomes_a_repairable_session_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = make_service("show-id", FakeSession())
+
+    class PairingSession:
+        closed = False
+        proxies: dict[str, str] = {}
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakePairing:
+        def renew(self, _refresh_token: str) -> OAuthTokens:
+            raise OAuthRenewalDeniedError("denied")
+
+        def close(self) -> None:
+            pass
+
+    pairing_session = PairingSession()
+    monkeypatch.setattr(binge_module.requests, "Session", lambda: pairing_session)
+    monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
+
+    with pytest.raises(binge_module._SessionDeniedError):
+        service._renew_oauth_session("revoked-refresh-token")
+
+    assert pairing_session.closed
 
 
 def test_authenticate_refreshes_the_private_session_file(
@@ -244,6 +487,167 @@ def test_refresh_session_retries_the_atomic_write_on_transient_errors(
 
     assert attempts == 2
     assert json.loads(session_file.read_text())["token"] == refreshed_token
+
+
+def test_pairing_adopts_a_session_installed_while_approval_is_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired_token = fake_jwt(sub="paired-user", exp=4_000_000_100)
+    installed_token = fake_jwt(sub="installed-user", exp=4_000_000_200)
+    session_file = tmp_path / "binge-session.json"
+    service = make_service("asset", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    class FakePairing:
+        code = "ABCD-EFGH"
+        approval_url = "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
+        expires_in = 900
+        interval = 5
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> OAuthTokens:
+            return OAuthTokens(paired_token, "paired-refresh-token")
+
+        def renew(self, refresh_token: str) -> OAuthTokens:
+            return OAuthTokens(paired_token, refresh_token)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
+
+    def approve(_prompt: str, poll: Callable[[], OAuthTokens], **_kwargs: object) -> OAuthTokens:
+        session_file.write_text(
+            json.dumps(
+                {
+                    "token": installed_token,
+                    "oauth_refresh_token": "installed-refresh-token",
+                    "device_id": "installed-device",
+                }
+            ),
+            encoding="utf-8",
+        )
+        session_file.chmod(0o600)
+        return poll()
+
+    service.wait_for_approval = approve
+
+    service._pair_interactively(session_file)
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "token": installed_token,
+        "oauth_refresh_token": "installed-refresh-token",
+        "device_id": "installed-device",
+    }
+    assert service.access_token == installed_token
+    assert service._oauth_refresh_token == "installed-refresh-token"
+    assert service.device_id == "installed-device"
+
+
+@pytest.mark.parametrize(
+    "renewal_error",
+    [ValueError("temporary Auth0 failure"), binge_module.requests.ConnectionError("connection failed")],
+    ids=["provider-error", "transport-error"],
+)
+def test_authenticate_keeps_a_valid_oauth_token_when_renewal_is_temporarily_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    renewal_error: Exception,
+) -> None:
+    saved_token = fake_jwt(sub="saved-user", exp=time.time() + 3_600)
+    session_file = tmp_path / "binge-session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "token": saved_token,
+                "oauth_refresh_token": "saved-refresh-token",
+                "device_id": "saved-device",
+            }
+        ),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service("asset", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        service,
+        "_renew_oauth_session",
+        lambda _refresh_token: (_ for _ in ()).throw(renewal_error),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        service.authenticate()
+
+    assert service.access_token == saved_token
+    assert service.dazn_id == "saved-user"
+    assert "temporarily unavailable" in caplog.text
+    assert "could not be stored" not in caplog.text
+
+
+def test_device_pairing_uses_the_configured_service_proxy() -> None:
+    service = make_service("asset", FakeSession())
+    service.session.proxies["https"] = "https://proxy.example.test:443"
+    service.session.trust_env = False
+    auth_session = binge_module.requests.Session()
+    try:
+        service._device_pairing(auth_session)
+        assert auth_session.proxies["https"] == "https://proxy.example.test:443"
+        assert not auth_session.trust_env
+    finally:
+        auth_session.close()
+
+
+def test_authenticate_reraises_a_session_file_lock_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    saved_token = fake_jwt(sub="saved-user", exp=time.time() + 3_600)
+    session_file = tmp_path / "binge-session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "token": saved_token,
+                "oauth_refresh_token": "saved-refresh-token",
+                "device_id": "saved-device",
+            }
+        ),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service("asset", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        service,
+        "_refresh_session",
+        lambda: (_ for _ in ()).throw(binge_module._SessionFileBusyError("session file busy")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        with pytest.raises(binge_module._SessionFileBusyError, match="session file busy"):
+            service.authenticate()
+
+    assert "temporarily unavailable" not in caplog.text
+
+
+def test_device_pairing_accepts_fingerprinted_transport_without_trust_env() -> None:
+    service = make_service("asset", FakeSession())
+    service.session = core_session("Chrome131")
+    service.session.proxies.update({"https": "https://proxy.example.test:443"})
+    auth_session = binge_module.requests.Session()
+    try:
+        service._device_pairing(auth_session)
+        assert auth_session.proxies["https"] == "https://proxy.example.test:443"
+        assert not auth_session.trust_env
+    finally:
+        auth_session.close()
+        service.session.close()
 
 
 def test_session_token_returns_the_minted_token_when_persistence_fails(

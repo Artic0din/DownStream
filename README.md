@@ -151,31 +151,21 @@ Signed-in browser cookies for `7plus.com.au` and `login.7plus.com.au` remain a f
 ### BINGE
 
 BINGE requires a private `services.BINGE.session_file` with mode `0600`, stored outside this repository.
-Create or refresh it with the import flow:
+Point the private configuration at the file:
 
-1. Sign in at <https://binge.com.au> in a desktop browser.
-2. Open the developer tools network panel, filter for `indazn`, and pick any API request.
-3. Copy the request's `Authorization` header value and its `x-dazn-device` header value.
-4. From the repository root, run the importer and paste both values at the hidden prompts:
+```yaml
+services:
+  BINGE:
+    session_file: /home/user/.config/unshackle/binge-session.json
+```
 
-   ```bash
-   uv run python -m BINGE.bootstrap --output ~/.config/unshackle/binge-session.json
-   ```
-
-5. Point the private configuration at the file:
-
-   ```yaml
-   services:
-     BINGE:
-       session_file: /home/user/.config/unshackle/binge-session.json
-   ```
-
-The importer validates the pair against the provider, then writes the file with mode `0600`.
-Pass `--force` to replace an existing file.
+On the first BINGE run, open the printed Hubbl approval URL and confirm its TV code.
+BINGE stores the approved OAuth session with mode `0600` and renews it automatically.
+If the provider denies a stored session, BINGE starts a fresh pairing flow.
+Existing session files created by `BINGE.bootstrap` remain supported.
 
 > [!WARNING]
-> Tokens rotate, so capture them shortly before importing, and re-import if the file becomes invalid.
-> Only re-import between runs: a running batch keeps its in-memory session, and its next token refresh would overwrite the newly imported file.
+Keep the session file private because it contains renewable account access.
 
 ### DSNP
 

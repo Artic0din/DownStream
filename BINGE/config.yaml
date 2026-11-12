@@ -3,6 +3,13 @@ client:
   player_id: "@dazn/peng-html5-core/web/web"
   user_agent: "Dalvik/2.1.0 (Linux; U; Android 12; SHIELD Android TV Build/SR1A.211012.001)"
 
+auth:
+  device_code_url: "https://auth.streamotion.com.au/oauth/device/code"
+  token_url: "https://auth.streamotion.com.au/oauth/token"
+  client_id: "QQdtPlVtx1h9BkO09BDM2OrFi5vTPCty" # gitleaks:allow - public Android TV OAuth client ID
+  audience: "streamotion.com.au"
+  scope: "openid offline_access drm:low"
+
 endpoints:
   rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"
   search: "https://search-binge.discovery.indazn.com/v1/search"

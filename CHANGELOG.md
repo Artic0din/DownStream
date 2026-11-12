@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Binge TV device pairing: when the configured private session file is missing or denied, BINGE now prints a Hubbl approval URL and code, stores the approved OAuth session with mode `0600`, and renews it through Auth0 without browser-token capture. Live browser approval and two consecutive OAuth renewals completed successfully.
 - Added Hayu TV-code authentication: a first run displays Hayu's six-character pairing code, stores the approved device pairing in an owner-only private session file, and reuses it without browser cookies. Cookie authentication remains available as a fallback. Refs [#229](https://github.com/Artic0din/Molt/issues/229).
 - Added 7plus TV device pairing with owner-only saved sessions, automatic refresh-token rotation, and the existing browser-cookie login as a fallback.
 - Added the Hayu service with anonymous title search, show/season/episode catalogue listing, cookie-based Gigya authentication, and DASH Widevine playback up to 1080p. Live search returned eight results for "below deck", and a 1080p episode completed, multiplexed, and decoded successfully. Fixes [#225](https://github.com/Artic0din/Molt/issues/225).
