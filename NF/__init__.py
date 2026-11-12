@@ -6,10 +6,13 @@ import base64
 import os
 import re
 import secrets
+import threading
 import time
+from contextlib import contextmanager
 from collections.abc import Generator
 from http.cookiejar import CookieJar
 from itertools import chain
+from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -17,13 +20,21 @@ import click
 from langcodes import Language
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
+import yaml
+
+try:
+    import fcntl
+except ImportError:  # Windows has no flock; the thread lock still prevents in-process races.
+    fcntl = None
 
 from unshackle.core.cdm.detect import is_widevine_cdm
+from unshackle.core.config import config as unshackle_config
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.drm import Widevine
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
+from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 
@@ -48,6 +59,31 @@ SEARCH_ARTWORK_PARAMS: JsonObject = {
     "dimension": {"width": 342, "height": 192},
     "features": {"enableLockBadgeChecks": True, "fallbackStrategy": "STILL"},
 }
+_TITLE_CACHE_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_TITLE_CACHE_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _title_cache_thread_lock(cache_path: Path) -> threading.Lock:
+    key = str(cache_path.resolve())
+    with _TITLE_CACHE_THREAD_LOCKS_GUARD:
+        return _TITLE_CACHE_THREAD_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _title_cache_lock(cache_path: Path) -> Generator[None, None, None]:
+    """Serialize core's non-atomic title-cache reads and writes for NF."""
+    with _title_cache_thread_lock(cache_path):
+        descriptor: int | None = None
+        try:
+            if fcntl is not None:
+                lock_path = cache_path.with_name(cache_path.name + ".lock")
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
 
 def _search_variables(term: str, session_id: str) -> JsonObject:
@@ -254,6 +290,25 @@ class NF(Service):
         self._user_auth: JsonObject = {}
         self._msl: MslClient | None = None
         self._android: AndroidSession | None = None
+
+    def get_titles_cached(self, title_id: str | None = None) -> Titles_T:
+        no_cache = bool(self.ctx and self.ctx.parent and self.ctx.parent.params.get("no_cache", False))
+        if not unshackle_config.title_cache_enabled or no_cache:
+            return super().get_titles_cached(title_id)
+        cache_title_id = str(title_id or self.title)
+        cache_key = self.title_cache.generate_cache_key(
+            cache_title_id,
+            self.current_region,
+            get_account_hash(self.credential),
+        )
+        cache_path = (self.cache_dir / cache_key).with_suffix(".json")
+        with _title_cache_lock(cache_path):
+            try:
+                self.title_cache.cacher.get(cache_key, version=1)
+            except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError):
+                self.log.warning("Discarding unreadable Netflix title cache")
+                cache_path.unlink(missing_ok=True)
+            return super().get_titles_cached(title_id)
 
     @classmethod
     def parse_title(cls, value: str) -> str:

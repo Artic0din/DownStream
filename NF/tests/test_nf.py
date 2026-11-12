@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import stat
+import threading
+import time
 from collections.abc import Callable
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -23,6 +26,7 @@ from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
+from unshackle.core.title_cacher import TitleCacher
 from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
@@ -331,6 +335,147 @@ def test_get_titles_rejects_a_series_with_no_episodes(seasons: list[object]) -> 
 
     with pytest.raises(ValueError, match="no series episodes"):
         service.get_titles()
+
+
+@pytest.mark.parametrize("unreadable_payload", ['{"data": {}}}', "null"])
+def test_get_titles_cached_replaces_an_unreadable_nf_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unreadable_payload: str
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service(
+        FakeResponse(
+            {
+                "video": {
+                    "id": 80057281,
+                    "type": "movie",
+                    "title": "The Movie",
+                    "year": 2025,
+                }
+            }
+        )
+    )
+    service.ctx = SimpleNamespace(parent=SimpleNamespace(params={}))
+    service.credential = None
+    service.current_region = "au"
+    service.title_cache = TitleCacher("NF")
+    service.cache_dir = tmp_path / "NF"
+    service.log = logging.getLogger("NF")
+    cache_key = service.title_cache.generate_cache_key(service.title, service.current_region)
+    cache_file = service.cache_dir / f"{cache_key}.json"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text(unreadable_payload, encoding="utf8")
+
+    titles = service.get_titles_cached()
+
+    assert titles[0].name == "The Movie"
+    assert service.title_cache.cacher.get(cache_key).data[0].name == "The Movie"
+
+
+def test_get_titles_cached_serializes_same_nf_cache_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    active = 0
+    maximum_active = 0
+    counter_lock = threading.Lock()
+    start = threading.Barrier(3)
+
+    def get_titles_cached(_service: Service, _title_id: str | None = None) -> Movies:
+        nonlocal active, maximum_active
+        with counter_lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        time.sleep(0.05)
+        with counter_lock:
+            active -= 1
+        return Movies([])
+
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    monkeypatch.setattr(Service, "get_titles_cached", get_titles_cached)
+    services = [make_service(), make_service()]
+    for service in services:
+        service.ctx = SimpleNamespace(parent=SimpleNamespace(params={}))
+        service.credential = None
+        service.current_region = "au"
+        service.title_cache = TitleCacher("NF")
+        service.cache_dir = tmp_path / "NF"
+        service.log = logging.getLogger("NF")
+
+    def run(service: NF) -> None:
+        start.wait()
+        service.get_titles_cached()
+
+    threads = [threading.Thread(target=run, args=(service,)) for service in services]
+    for thread in threads:
+        thread.start()
+    start.wait()
+    for thread in threads:
+        thread.join()
+
+    assert maximum_active == 1
+
+
+def test_get_titles_cached_does_not_serialize_different_nf_cache_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    active = 0
+    maximum_active = 0
+    counter_lock = threading.Lock()
+    start = threading.Barrier(3)
+    both_entered = threading.Barrier(2)
+
+    def get_titles_cached(_service: Service, _title_id: str | None = None) -> Movies:
+        nonlocal active, maximum_active
+        with counter_lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        try:
+            both_entered.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            pass
+        with counter_lock:
+            active -= 1
+        return Movies([])
+
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    monkeypatch.setattr(Service, "get_titles_cached", get_titles_cached)
+    services = [make_service(), make_service()]
+    services[1].title = "80105699"
+    for service in services:
+        service.ctx = SimpleNamespace(parent=SimpleNamespace(params={}))
+        service.credential = None
+        service.current_region = "au"
+        service.title_cache = TitleCacher("NF")
+        service.cache_dir = tmp_path / "NF"
+        service.log = logging.getLogger("NF")
+
+    def run(service: NF) -> None:
+        start.wait()
+        service.get_titles_cached()
+
+    threads = [threading.Thread(target=run, args=(service,)) for service in services]
+    for thread in threads:
+        thread.start()
+    start.wait()
+    for thread in threads:
+        thread.join()
+
+    assert maximum_active == 2
+
+
+def test_get_titles_cached_no_cache_does_not_touch_the_cache_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    service = make_service()
+    service.ctx = SimpleNamespace(parent=SimpleNamespace(params={"no_cache": True}))
+    service.credential = None
+    service.current_region = "au"
+    service.title_cache = TitleCacher("NF")
+    service.cache_dir = tmp_path / "missing" / "NF"
+    monkeypatch.setattr(Service, "get_titles_cached", lambda *_: Movies([]))
+
+    service.get_titles_cached()
+
+    assert not service.cache_dir.exists()
 
 
 def test_android_session_cache_is_written_with_owner_only_permissions(

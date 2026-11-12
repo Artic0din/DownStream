@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Prevented parallel Netflix jobs from corrupting shared title caches, and made Netflix replace an unreadable title cache with fresh metadata.
+
 ### Added
 
 - Added the Hayu service with anonymous title search, show/season/episode catalogue listing, cookie-based Gigya authentication, and DASH Widevine playback up to 1080p. Live search returned eight results for "below deck", and a 1080p episode completed, multiplexed, and decoded successfully. Fixes [#225](https://github.com/Artic0din/Molt/issues/225).
