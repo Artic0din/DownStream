@@ -141,7 +141,7 @@ def test_unshackle_discovers_dsnp_service() -> None:
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "DSNP"
     assert DSNP.cli.name == "DSNP"
-    assert DSNP.AUTH_METHODS == ("credentials",)
+    assert service_class.AUTH_METHODS == ("pairing",)
 
 
 def test_parse_title_accepts_id_and_disney_url() -> None:
