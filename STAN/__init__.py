@@ -227,7 +227,7 @@ class STAN(Service):
     """
 
     ALIASES = ("stan",)
-    AUTH_METHODS = ("cookies",)
+    AUTH_METHODS = ("cookies", "pairing")
     GEOFENCE = ("AU",)
     TITLE_RE = re.compile(
         r"(?:https://(?:app|play)\.stan\.com\.au/programs/)?(?P<id>\d+)(?:/play)?/?(?:\?.*)?",

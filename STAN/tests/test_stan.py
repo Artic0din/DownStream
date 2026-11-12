@@ -159,7 +159,7 @@ def test_service_discovery_loads_tag_named_class() -> None:
 
     assert discovered.__name__ == "STAN"
     assert discovered.cli.name == "STAN"
-    assert discovered.AUTH_METHODS == ("cookies",)
+    assert discovered.AUTH_METHODS == ("cookies", "pairing")
     assert discovered.GEOFENCE == ("AU",)
 
 
