@@ -294,15 +294,7 @@ class DSNP(Service):
     ) -> None:
         super().authenticate(cookies, credential)
         client_id, client_key = self._web_client()
-        device, region = self._graphql_response(
-            self._endpoint("register"),
-            "registerDevice",
-            self.REGISTER_DEVICE_QUERY,
-            {"input": self._device_input()},
-            client_key,
-        )
         self._set_bamsdk_headers(client_id)
-        self._device_authorization = f"Bearer {self._access_token(device)}"
 
         # An explicitly supplied credential identifies the intended account; a
         # stored session is reused only when it is labelled for that account.
@@ -316,7 +308,16 @@ class DSNP(Service):
             restored_session = authenticated is not None
             fresh_credential_login = False
             if authenticated is None:
+                device, region = self._graphql_response(
+                    self._endpoint("register"),
+                    "registerDevice",
+                    self.REGISTER_DEVICE_QUERY,
+                    {"input": self._device_input()},
+                    client_key,
+                )
+                self._device_authorization = f"Bearer {self._access_token(device)}"
                 if credential:
+                    logging.getLogger("DSNP").info("DSNP authentication path: credential_fallback")
                     account, operation = self._credential_login(credential, self._access_token(device))
                     profile_id = self._default_profile(account, operation)
                     authenticated = self._graphql(
@@ -328,7 +329,10 @@ class DSNP(Service):
                     )
                     fresh_credential_login = True
                 else:
+                    logging.getLogger("DSNP").info("DSNP authentication path: pairing_fallback")
                     authenticated = self._device_login(device, region, client_key)
+            else:
+                logging.getLogger("DSNP").info("DSNP authentication path: saved_refresh")
 
             self._authorization = f"Bearer {self._access_token(authenticated)}"
             self._store_session(
@@ -371,8 +375,12 @@ class DSNP(Service):
                 {"input": {"refreshToken": refresh_token}},
                 client_key,
             )
-        except (ValueError, requests.RequestException):
-            return None
+        except requests.RequestException as error:
+            raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
+        except ValueError as error:
+            if str(error).strip().casefold() == "invalid refresh token":
+                return None
+            raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
 
     def _store_session(
         self,
@@ -783,11 +791,12 @@ class DSNP(Service):
             return self._redirect_entity(url)
 
         slug = path.group("slug")
-        encoded_ids = self._legacy_search(path.group("kind").lower(), slug)
+        kind = path.group("kind").lower()
+        encoded_ids = self._legacy_search(kind, slug) if self._device_authorization else set()
         if len(encoded_ids) == 1:
             page = f"{parsed.path.rstrip('/')}/{encoded_ids.pop()}"
             return self._redirect_entity(parsed._replace(path=page, query="", fragment="").geturl())
-        entity_ids = set() if encoded_ids else self._explore_search(slug)
+        entity_ids = set() if encoded_ids else self._explore_search(slug, kind)
         # A near-match could download the wrong show, so anything but one exact title is an error.
         if len(entity_ids) != 1:
             raise ValueError(f"Disney+ search did not find one title for {slug!r}; use its entity browse URL")
@@ -837,7 +846,7 @@ class DSNP(Service):
                 encoded_ids.add(require_string(encoded_id, "search hit ID"))
         return encoded_ids
 
-    def _explore_search(self, slug: str) -> set[str]:
+    def _explore_search(self, slug: str, kind: str) -> set[str]:
         # Signed-in Explore search (shape confirmed against a live capture under #140): results
         # arrive as data.page.containers[].items[] with visuals.title and entity actions. Explore
         # refuses device tokens, so without a signed-in session the refusal reads as no match.
@@ -859,8 +868,27 @@ class DSNP(Service):
                 visuals = result.get("visuals")
                 title = optional_string(visuals.get("title")) if isinstance(visuals, dict) else None
                 if wanted and title and self._title_slug(title) == wanted:
-                    entity_ids.update(self._result_entity_ids(result))
+                    entity_ids.update(
+                        entity_id
+                        for entity_id in self._result_entity_ids(result)
+                        if self._entity_matches_kind(entity_id, kind)
+                    )
         return entity_ids
+
+    def _entity_matches_kind(self, entity_id: str, kind: str) -> bool:
+        response = self.session.get(
+            self._endpoint("page", id=entity_id),
+            params={"disableSmartFocus": "true", "limit": 999, "limitEnhanced": 0},
+            headers=self._auth_headers(),
+        )
+        response.raise_for_status()
+        data = require_object(require_object(response.json(), "page response").get("data"), "page data")
+        page = require_object(data.get("page"), "page")
+        containers = [
+            require_object(value, "page container") for value in require_list(page.get("containers"), "page containers")
+        ]
+        is_series = any(container.get("type") == "episodes" for container in containers)
+        return is_series == (kind == "series")
 
     @classmethod
     def _result_entity_ids(cls, result: JsonObject) -> set[str]:

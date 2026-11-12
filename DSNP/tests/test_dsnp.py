@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -202,6 +203,21 @@ def movie_page() -> FakeResponse:
     )
 
 
+def series_page(title: str = "Shared Title") -> FakeResponse:
+    return FakeResponse(
+        payload={
+            "data": {
+                "page": {
+                    "containers": [
+                        {"type": "details", "visuals": {"title": title}},
+                        {"type": "episodes", "seasons": []},
+                    ]
+                }
+            }
+        }
+    )
+
+
 def search_result(title: str, entity_id: str) -> dict[str, Any]:
     return {
         "visuals": {"title": title},
@@ -324,6 +340,45 @@ def test_bare_series_slug_resolves_through_the_exact_legacy_title_and_redirect()
     assert [call[1] for call in session.calls] == [legacy_url, page]
 
 
+def test_bare_slug_uses_signed_in_search_without_a_device_token() -> None:
+    entity_id = "0123456789abcdef0123456789abcdef"
+    url = "https://www.disneyplus.com/en-au/series/the-mandalorian"
+    service = service_with(FakeSession({}), url)
+    service._device_authorization = ""
+
+    with (
+        patch.object(
+            service,
+            "_legacy_search",
+            side_effect=lambda *_args: pytest.fail("legacy search needs a device token"),
+        ) as legacy,
+        patch.object(service, "_explore_search", return_value={entity_id}),
+    ):
+        assert service._resolve_title_url(url) == entity_id
+
+    legacy.assert_not_called()
+
+
+def test_signed_in_search_keeps_only_the_requested_title_kind() -> None:
+    movie_id = "e6d2f6f5-1111-4111-8111-111111111111"
+    series_id = "cabb865a-8f10-4e11-8c35-d07d2aae6082"
+    url = "https://www.disneyplus.com/en-au/series/shared-title"
+    session = FakeSession(
+        {
+            ("GET", EXPLORE_SEARCH_URL): search_response(
+                search_result("Shared Title", movie_id),
+                search_result("Shared Title", series_id),
+            ),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{movie_id}"): movie_page(),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{series_id}"): series_page(),
+        }
+    )
+    service = service_with(session, url)
+    service._device_authorization = ""
+
+    assert service._resolve_title_url(url) == series_id
+
+
 def test_bare_movie_slug_takes_the_movie_family_id_and_skips_short_forms() -> None:
     entity_id = "5f055dc5-cc07-43f2-839e-bf073b16a823"
     url = "https://www.disneyplus.com/movies/soul"
@@ -358,10 +413,10 @@ def test_title_absent_from_legacy_search_falls_back_to_explore_exact_title() -> 
                 {"visuals": {"title": "9-1-1: Nashville"}, "actions": []},
                 search_result("9-1-1: Nashville", entity_id),
             ),
-            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"): movie_page(),
-            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/movie-avail"): (
-                player_experience("en")
-            ),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"): [
+                series_page("9-1-1: Nashville"),
+                series_page("9-1-1: Nashville"),
+            ],
         }
     )
     service = service_with(session, url)
@@ -615,6 +670,9 @@ def test_bare_slug_matches_titles_with_punctuation_and_a_trailing_slash() -> Non
         {
             ("GET", "https://legacy.example.bamgrid.com/search/query/Marvels%20Agent%20Carter"): legacy_response(),
             ("GET", EXPLORE_SEARCH_URL): search_response(search_result("Marvel\u2019s Agent Carter", entity_id)),
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{entity_id}"): series_page(
+                "Marvel\u2019s Agent Carter"
+            ),
         }
     )
 
@@ -658,6 +716,14 @@ def test_bare_slug_fails_closed_without_one_exact_explore_title(explore: FakeRes
         {
             ("GET", "https://legacy.example.bamgrid.com/search/query/9%201%201%20nashville"): legacy_response(),
             ("GET", EXPLORE_SEARCH_URL): explore,
+            (
+                "GET",
+                "https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-cabb865a-8f10-4e11-8c35-d07d2aae6082",
+            ): series_page("9-1-1: Nashville"),
+            (
+                "GET",
+                "https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-1a5a4925-15ae-41f5-b4d5-c1318df30732",
+            ): series_page("9-1-1 Nashville"),
         }
     )
 
@@ -893,7 +959,6 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
         {
             ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
             ("POST", register): [
-                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
                 FakeResponse(
                     payload={
                         "data": {"refreshToken": {"activeSession": {"sessionId": "session-1"}}},
@@ -911,11 +976,97 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
     service.authenticate()
 
     assert service._authorization == "Bearer restored-session"
-    assert [call[0:2] for call in session.calls] == [("GET", home), ("POST", register), ("POST", register)]
-    assert session.calls[2][2]["json"]["operationName"] == "refreshToken"
-    assert session.calls[2][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
+    assert [call[0:2] for call in session.calls] == [("GET", home), ("POST", register)]
+    assert session.calls[1][2]["json"]["operationName"] == "refreshToken"
+    assert session.calls[1][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
     assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "rotated-refresh"}
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
+
+
+def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog: pytest.LogCaptureFixture) -> None:
+    service = service_with(FakeSession({}))
+    restored = {"restored": True}
+    events: list[str] = []
+
+    with (
+        caplog.at_level(logging.INFO, logger="DSNP"),
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_restore_session", side_effect=lambda *_args, **_kwargs: events.append("restore") or restored),
+        patch.object(
+            service,
+            "_graphql_response",
+            side_effect=lambda *_args, **_kwargs: events.append("register") or ({}, "AU"),
+        ),
+        patch.object(service, "_access_token", return_value="restored-access"),
+        patch.object(service, "_store_session"),
+    ):
+        service.authenticate()
+
+    assert events == ["restore"]
+    assert service._authorization == "Bearer restored-access"
+    assert "DSNP authentication path: saved_refresh" in caplog.messages
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [requests.Timeout("refresh timed out"), ValueError("unexpected refresh response")],
+)
+def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
+    tmp_path: Path,
+    failure: Exception,
+) -> None:
+    session_file = session_file_config(tmp_path / "dsnp-session.json", {"refresh_token": "saved-refresh"})
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    register = MagicMock(return_value=({}, "AU"))
+
+    with (
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_graphql", side_effect=failure),
+        patch.object(service, "_graphql_response", register),
+        pytest.raises(ValueError, match="could not refresh saved session"),
+    ):
+        service.authenticate()
+
+    register.assert_not_called()
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "saved-refresh"}
+
+
+def test_authenticate_registers_only_after_saved_refresh_is_rejected(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session_file = session_file_config(tmp_path / "dsnp-session.json", {"refresh_token": "saved-refresh"})
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    events: list[str] = []
+    paired = {"paired": True}
+
+    def refresh(*_args: object, **_kwargs: object) -> dict[str, object]:
+        events.append("refresh")
+        raise ValueError("invalid refresh token")
+
+    with (
+        caplog.at_level(logging.INFO, logger="DSNP"),
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_graphql", side_effect=refresh),
+        patch.object(
+            service,
+            "_graphql_response",
+            side_effect=lambda *_args, **_kwargs: events.append("register") or ({"device": True}, "AU"),
+        ),
+        patch.object(service, "_device_login", return_value=paired),
+        patch.object(service, "_access_token", return_value="paired-access"),
+        patch.object(service, "_store_session"),
+    ):
+        service.authenticate()
+
+    assert events == ["refresh", "register"]
+    assert service._authorization == "Bearer paired-access"
+    assert "DSNP authentication path: pairing_fallback" in caplog.messages
 
 
 def refreshed_session(access: str = "restored-session", refresh: str = "rotated-refresh") -> FakeResponse:
@@ -975,7 +1126,6 @@ def test_authenticate_with_credentials_reuses_a_session_labelled_for_the_same_ac
         {
             ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
             ("POST", register): [
-                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
                 refreshed_session(),
             ],
         }
@@ -987,8 +1137,8 @@ def test_authenticate_with_credentials_reuses_a_session_labelled_for_the_same_ac
 
     assert service._authorization == "Bearer restored-session"
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
-    assert operations == ["registerDevice", "refreshToken"]
-    assert session.calls[2][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
+    assert operations == ["refreshToken"]
+    assert session.calls[1][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
     # The label is rewritten with the credential's canonical casing.
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "rotated-refresh",
@@ -1038,7 +1188,6 @@ def test_authenticate_restore_preserves_the_account_label_without_credentials(tm
         {
             ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
             ("POST", register): [
-                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
                 refreshed_session(),
             ],
         }
@@ -1186,8 +1335,8 @@ def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_la
         {
             ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
             ("POST", register): [
-                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
                 FakeResponse(payload={"errors": [{"message": "invalid refresh token"}]}),
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
             ],
         }
     )

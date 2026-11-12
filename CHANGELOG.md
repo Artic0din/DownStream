@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Restored Disney+ saved sessions before device registration and stopped transient refresh failures from triggering login fallback.
 - Reported Stan TV pairing alongside browser cookies in service authentication metadata.
 - Made Hayu episode URLs list every season of their parent show instead of only the linked episode's season.
 - Reported 7plus TV pairing alongside browser cookies in service authentication metadata.
