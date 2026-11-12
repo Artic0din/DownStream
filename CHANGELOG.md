@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed 7plus downloads being capped at 504p while signed-in website playback reached 720p: SEVEN now exchanges the exported Gigya login cookie for the short-lived playback JWT, refreshes it before expiry, and sends it only to the 7plus playback API. Live verification on The Rookie S08E18 returned 180p, 504p, and 720p DASH tracks without placing the account bearer on the shared HTTP session.
 - Restored clean Ruff validation after the STAN session tests added typed helpers and recovery fixtures.
 - Netflix's HD-manifest fallback now keys on the stable `playapi-535` error code instead of CUP's "maximum video height exceeded" prose, so a reworded message can no longer turn the SD fallback back into a fatal run for accounts or device classes capped below 1080p (refs [#142](https://github.com/Artic0din/Molt/issues/142)).
 - HBO Max movie listings no longer crash when a trailer or bonus video carries an empty edit relation: JSON:API sends `"edit": {"data": null}` for those, which is now read as "no playable edit" and skipped instead of raising ([#162](https://github.com/Artic0din/Molt/issues/162)).

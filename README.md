@@ -69,7 +69,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `NINE` | 9Now | ✓ | ✓ | ✗ | ✗ |
 | `PMTP` | Paramount+ | ✓ | ✓ | ✗ | ✓ |
 | `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✓ |
-| `SEVEN` | 7plus | ✓ | ✗ | ✗ | ✗ |
+| `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✗ |
 | `STAN` | Stan | ✓ | ✗ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✗ | ✓ |
 
@@ -98,7 +98,7 @@ Highest tier the adapter path offers.
 | [`NINE`](https://github.com/Artic0din/Molt/issues/192) | 9Now | ✓ | ✓ | — | ✗ |
 | [`PMTP`](https://github.com/Artic0din/Molt/issues/193) | Paramount+ | ✓ | ✓ | ✓ | ✓ |
 | [`SBS`](https://github.com/Artic0din/Molt/issues/194) | SBS On Demand | ✓ | ✓ | ✓ | ✗ |
-| [`SEVEN`](https://github.com/Artic0din/Molt/issues/195) | 7plus | ✓ | — | — | — |
+| [`SEVEN`](https://github.com/Artic0din/Molt/issues/195) | 7plus | ✓ | ✓ | — | — |
 | [`STAN`](https://github.com/Artic0din/Molt/issues/196) | Stan | — | — | — | — |
 | [`TEN`](https://github.com/Artic0din/Molt/issues/197) | 10 Play | ✓ | — | — | ✗ |
 
@@ -131,6 +131,11 @@ HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the curr
 HAYU uses browser cookies on the web-player DASH Widevine path.
 The cookie export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
 Search works without signing in.
+
+### SEVEN
+
+SEVEN requires signed-in browser cookies for `7plus.com.au` and `login.7plus.com.au`.
+The export must include the Gigya `gmid` and `glt_...` login-token cookies; SEVEN exchanges them for the short-lived playback JWT automatically.
 
 ### BINGE
 

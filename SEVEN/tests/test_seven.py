@@ -1,8 +1,11 @@
+import base64
+import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import click
 import pytest
+from requests.cookies import RequestsCookieJar
 from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
@@ -31,6 +34,8 @@ class FakeSession:
     def __init__(self, *payloads: object) -> None:
         self.payloads = list(payloads)
         self.calls: list[tuple[str, dict[str, object]]] = []
+        self.cookies = RequestsCookieJar()
+        self.headers: dict[str, str] = {}
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
@@ -89,6 +94,11 @@ def playback_payload(reference_id: str = "MTYS05-006", *, include_dash: bool = T
             "sources": sources,
         }
     }
+
+
+def jwt(expires_at: int = 2_000_000_000) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": expires_at}).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
 
 
 def search_payload() -> list[dict[str, object]]:
@@ -171,9 +181,13 @@ def make_service(
     service.title_path = title_path
     service.episode_id = episode_id
     service._widevine_license_url = None
+    service._auth_api_key = "public-api-key"
+    service._auth_token = jwt()
+    service._auth_token_expires_at = 2_000_000_000
     service.session = FakeSession(*payloads)
     service.config = {
         "endpoints": {
+            "auth": "https://login.example/accounts.getJWT",
             "content": "https://content.example/{path}",
             "playback": "https://playback.example",
             "search": "https://search.example/3.0/api/Search",
@@ -195,11 +209,96 @@ def make_service(
     return service
 
 
+def test_authenticate_exchanges_gigya_login_cookie_for_a_jwt() -> None:
+    service = make_service({"errorCode": 0, "id_token": jwt()})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_other-api-key", "wrong-login-token", domain=".login.other.example")
+    cookies.set(
+        "glt_public-api-key",
+        "login%2Ftoken%3D%3D%7CUUID%3Dcafef00d",
+        domain=".login.7plus.com.au",
+    )
+
+    service.authenticate(cookies=cookies)
+
+    assert service.session.calls == [
+        (
+            "https://login.example/accounts.getJWT",
+            {
+                "data": {
+                    "apiKey": "public-api-key",
+                    "login_token": "login/token==",
+                    "format": "json",
+                }
+            },
+        )
+    ]
+    assert service.session.headers == {}
+
+
+def test_authenticate_requires_a_gigya_login_cookie() -> None:
+    service = make_service()
+
+    with pytest.raises(ValueError, match="requires signed-in cookies"):
+        service.authenticate(cookies=RequestsCookieJar())
+
+    assert service.session.calls == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"errorCode": 403005}, "authentication failed"),
+        ({"errorCode": 0, "id_token": "invalid"}, "invalid authentication token"),
+    ],
+)
+def test_authenticate_rejects_invalid_gigya_responses(payload: object, message: str) -> None:
+    service = make_service(payload)
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
+
+    with pytest.raises(ValueError, match=message):
+        service.authenticate(cookies=cookies)
+
+
+def test_get_tracks_refreshes_a_jwt_near_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1_900_000_000
+    initial_token = jwt(now + 5)
+    refreshed_token = jwt(now + 300)
+    service = make_service(
+        {"errorCode": 0, "id_token": initial_token},
+        content_payload(),
+        {"errorCode": 0, "id_token": refreshed_token},
+        playback_payload(),
+    )
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "wrong-login-token", domain=".login.other.example")
+    cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
+    monkeypatch.setattr("SEVEN.time.time", lambda: now)
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+
+    service.get_tracks(title)
+
+    auth_calls = [call for call in service.session.calls if call[0] == "https://login.example/accounts.getJWT"]
+    assert len(auth_calls) == 2
+    assert auth_calls[1][1]["data"]["login_token"] == "login-token"
+    playback_call = service.session.calls[-1]
+    assert playback_call[1]["headers"] == {"Authorization": f"Bearer {refreshed_token}"}
+
+
 def test_unshackle_loader_finds_tag_named_service() -> None:
     service_class = load_service(Path(__file__).parents[1] / "__init__.py")
 
     assert service_class.__name__ == "SEVEN"
     assert service_class.cli.name == "SEVEN"
+    assert service_class.ANONYMOUS_SEARCH is True
 
 
 def test_title_url_parser_requires_a_7plus_episode_url() -> None:
@@ -404,6 +503,7 @@ def test_get_tracks_validates_playback_and_prefers_dash(monkeypatch: pytest.Monk
     manifest_query = parse_qs(urlsplit(str(parsed["url"])).query, keep_blank_values=True)
     assert manifest_query == {"ticket": ["opaque"]}
     assert parsed["session"] is service.session
+    assert service.session.headers == {}
     assert str(parsed["language"]) == "en"
 
     playback_call = service.session.calls[1]
@@ -417,6 +517,7 @@ def test_get_tracks_validates_playback_and_prefers_dash(monkeypatch: pytest.Monk
         "deliveryId": "csai",
         "videoType": "vod",
     }
+    assert playback_call[1]["headers"] == {"Authorization": f"Bearer {jwt()}"}
 
 
 def test_get_tracks_falls_back_to_hls_and_disables_the_ad_rule(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import re
+import time
 from collections.abc import Generator
+from http.cookiejar import CookieJar
 from typing import cast
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import click
 
 from unshackle.core.constants import AnyTrack
+from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH, HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
@@ -18,6 +24,13 @@ from unshackle.core.tracks import Chapters, Tracks
 
 
 JsonObject = dict[str, object]
+JWT_REFRESH_MARGIN_SECONDS = 30
+GIGYA_COOKIE_DOMAIN = "7plus.com.au"
+
+
+def _is_7plus_cookie_domain(domain: str) -> bool:
+    normalized_domain = domain.lstrip(".")
+    return normalized_domain == GIGYA_COOKIE_DOMAIN or normalized_domain.endswith(f".{GIGYA_COOKIE_DOMAIN}")
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -52,6 +65,8 @@ class SEVEN(Service):
     """Fetch 7plus title metadata and DASH or HLS tracks."""
 
     GEOFENCE = ("AU",)
+    AUTH_METHODS = ("cookies",)
+    ANONYMOUS_SEARCH = True
     EPISODE_TITLE = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.+)$")
     GENERIC_EPISODE_TITLE = re.compile(r"^Episode\s+(?P<number>\d+)\s*-\s*.+$")
 
@@ -70,7 +85,80 @@ class SEVEN(Service):
         else:
             self.title_path, self.episode_id = "", None
         self._widevine_license_url: str | None = None
+        self._auth_api_key: str | None = None
+        self._auth_token: str | None = None
+        self._auth_token_expires_at = 0
         super().__init__(ctx)
+
+    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        super().authenticate(cookies, credential)
+        login_cookie = next(
+            (
+                cookie
+                for cookie in self.session.cookies
+                if _is_7plus_cookie_domain(cookie.domain) and cookie.name.startswith("glt_") and cookie.value
+            ),
+            None,
+        )
+        if login_cookie is None:
+            raise ValueError("7plus requires signed-in cookies")
+
+        self._auth_api_key = login_cookie.name.removeprefix("glt_")
+        self._refresh_auth_token()
+
+    def _refresh_auth_token(self) -> None:
+        if not self._auth_api_key:
+            raise RuntimeError("7plus authentication is unavailable")
+        login_cookie = next(
+            (
+                cookie
+                for cookie in self.session.cookies
+                if _is_7plus_cookie_domain(cookie.domain)
+                and cookie.name == f"glt_{self._auth_api_key}"
+                and cookie.value
+            ),
+            None,
+        )
+        if login_cookie is None:
+            raise ValueError("7plus requires signed-in cookies")
+
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        response = self.session.post(
+            require_string(endpoints.get("auth"), "authentication endpoint"),
+            data={
+                "apiKey": self._auth_api_key,
+                "login_token": unquote(login_cookie.value).split("|", 1)[0],
+                "format": "json",
+            },
+        )
+        response.raise_for_status()
+        payload = require_object(response.json(), "authentication response")
+        if require_int(payload.get("errorCode"), "authentication error code") != 0:
+            raise ValueError("7plus authentication failed")
+        self._auth_token = require_string(payload.get("id_token"), "authentication token")
+        self._auth_token_expires_at = self._token_expiration(self._auth_token)
+
+    @staticmethod
+    def _token_expiration(token: str) -> int:
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise ValueError("7plus returned invalid authentication token")
+        try:
+            encoded_payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload = require_object(
+                json.loads(base64.urlsafe_b64decode(encoded_payload)),
+                "authentication token",
+            )
+            return require_int(payload.get("exp"), "authentication token expiry")
+        except (binascii.Error, json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ValueError("7plus returned invalid authentication token") from error
+
+    def _playback_headers(self) -> dict[str, str]:
+        if time.time() >= self._auth_token_expires_at - JWT_REFRESH_MARGIN_SECONDS:
+            self._refresh_auth_token()
+        if not self._auth_token:
+            raise RuntimeError("7plus authentication is unavailable")
+        return {"Authorization": f"Bearer {self._auth_token}"}
 
     @staticmethod
     def parse_title_url(title: str) -> tuple[str, str | None]:
@@ -191,7 +279,11 @@ class SEVEN(Service):
     def get_tracks(self, title: Title_T) -> Tracks:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         playback_endpoint = require_string(endpoints.get("playback"), "playback endpoint")
-        response = self.session.get(playback_endpoint, params=self.playback_params(title))
+        response = self.session.get(
+            playback_endpoint,
+            params=self.playback_params(title),
+            headers=self._playback_headers(),
+        )
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
         media = require_object(playback.get("media"), "playback media")
@@ -327,7 +419,10 @@ class SEVEN(Service):
             if raw_items is not None:
                 pending.extend(
                     reversed(
-                        [require_object(raw_item, "content item") for raw_item in require_list(raw_items, "content items")]
+                        [
+                            require_object(raw_item, "content item")
+                            for raw_item in require_list(raw_items, "content items")
+                        ]
                     )
                 )
         raise ValueError(f"7plus returned no {component_type} component")
