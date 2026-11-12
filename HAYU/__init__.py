@@ -252,10 +252,8 @@ class HAYU(Service):
             show_title = self.episode_show_title(identifier(first_episode.get("id"), "episode ID"))
         else:
             episode = self.episode(self.content_id)
-            show_title = require_string(
-                require_object(episode.get("show"), "episode show").get("title"), "episode show title"
-            )
-            items = self.season_items(identifier(episode.get("seasonId"), "episode season ID"))
+            show = require_object(episode.get("show"), "episode show")
+            show_title, items = self.show_titles(identifier(show.get("id"), "episode show ID"))
         return Series(
             [self.episode_title(item, show_title) for item in items if self.is_episode(item)]
         )

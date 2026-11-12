@@ -386,14 +386,20 @@ def test_get_titles_maps_a_show_to_every_season_episode() -> None:
     assert titles[2].season == 2
 
 
-def test_get_titles_episode_url_lists_the_whole_season() -> None:
+def test_get_titles_episode_url_lists_the_whole_show() -> None:
     service = make_service(
         {
             ("GET", "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web"): episode_payload(),
+            ("GET", "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web"): show_payload(),
             ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
                 season_item("30034472282", 0, "All Hands on Deck"),
                 season_item("30034472283", 1, "It's Not Easy Being Green"),
             ),
+            ("GET", "https://api.example/content/season/29542952260?portabilityEcho=true&platform=web"): {
+                "type": "season",
+                "seasonId": "29542952260",
+                "items": [{**season_item("30034472290", 1, "New Season"), "tvSeasonNumber": 2}],
+            },
         },
         title="https://www.hayu.com/show/episode/30034472282",
         content_type="episode",
@@ -403,7 +409,7 @@ def test_get_titles_episode_url_lists_the_whole_season() -> None:
     titles = service.get_titles()
 
     assert isinstance(titles, Series)
-    assert [episode.number for episode in titles] == [0, 1]
+    assert [(episode.season, episode.number) for episode in titles] == [(1, 0), (1, 1), (2, 1)]
     assert all(episode.title == "Below Deck" for episode in titles)
 
 
