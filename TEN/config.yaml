@@ -2,6 +2,10 @@ headers:
   User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36
 
 endpoints:
-  auth: https://10.com.au/api/user/auth
+  pair: https://10.com.au/api/device/code
+  pair_status: https://10.com.au/api/device/status
   refresh: https://10.com.au/api/token/refresh
   videos: https://10.com.au/api/v1/videos
+
+pairing:
+  app_version: "7.7.3"

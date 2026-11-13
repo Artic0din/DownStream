@@ -1,12 +1,17 @@
 from __future__ import annotations
 
-import base64
+import fcntl
 import json
 import os
 import re
+import stat
+import tempfile
+import time
+import uuid
 from collections.abc import Generator
-from datetime import datetime, timezone
+from contextlib import contextmanager
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,16 +25,20 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
+from .pairing import DevicePairing, auth_header
+
 ORIGINAL_LANGUAGE = "en"
 AD_HOST = "redirector.googlevideo.com"
 SHOW_CATALOGUE_URL = "https://10.com.au/api/shows"
 SEARCH_URL = "https://10.com.au/search"
 REQUEST_TIMEOUT = 30
+PAIRING_REQUEST_TIMEOUT = 10
+TOKEN_EXPIRY_MARGIN = 60
 
 
 class TEN(Service):
     GEOFENCE = ("au",)
-    AUTH_METHODS = ("credentials",)
+    AUTH_METHODS = ("pairing",)
 
     TITLE_RE = re.compile(
         r"^https://(?:www\.)?10\.com\.au/[a-z0-9-]+"
@@ -45,6 +54,8 @@ class TEN(Service):
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
+        self.access_token: str | None = None
+        self._access_token_expires_at = 0
         super().__init__(ctx)
         headers = self.config.get("headers")
         if not isinstance(headers, dict) or not all(
@@ -59,37 +70,213 @@ class TEN(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        if not credential:
-            raise ValueError("TEN requires credentials")
+        self._ensure_fresh_access_token()
 
-        cache = self.cache.get(f"tokens_{credential.sha1}")
-        if cache and not cache.expired:
-            tokens = cache.data
-        elif cache and cache.expired:
-            try:
-                refreshed = self._refresh_tokens(cache.data)
-                tokens = {**cache.data, **refreshed}
-            except (RequestException, PermissionError):
-                tokens = self._login(credential)
-            self._cache_tokens(cache, tokens)
-        else:
-            tokens = self._login(credential)
-            self._cache_tokens(cache, tokens)
+    def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
+        now = time.time()
+        if (
+            not force
+            and self.access_token is not None
+            and self._access_token_expires_at > now + TOKEN_EXPIRY_MARGIN
+        ):
+            return
 
-        self.access_token = self._access_token(tokens)
+        session_path = self._session_path()
+        with self._session_file_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            if state is not None:
+                access_token, expires_at = self._session_identity(state)
+                another_job_refreshed = (
+                    force
+                    and self.access_token is not None
+                    and access_token != self.access_token
+                )
+                if (
+                    (not force or another_job_refreshed)
+                    and expires_at > time.time() + TOKEN_EXPIRY_MARGIN
+                ):
+                    self._install_session(state)
+                    return
+                try:
+                    refreshed = self._refresh_session(state)
+                except RequestException:
+                    if not force and expires_at > time.time():
+                        self._install_session(state)
+                        return
+                    raise
+                if refreshed is not None:
+                    self._write_session_state(session_path, refreshed)
+                    self._install_session(refreshed)
+                    return
+
+            paired = self._pair_interactively()
+            paired_state = self._normalize_session(paired)
+            self._write_session_state(session_path, paired_state)
+            self._install_session(paired_state)
+
+    def _pair_interactively(self) -> dict[str, object]:
+        pairing_config = self.config.get("pairing")
+        if not isinstance(pairing_config, dict):
+            raise ValueError("TEN pairing settings must be configured")
+        app_version = pairing_config.get("app_version")
+        if not isinstance(app_version, str) or not app_version:
+            raise ValueError("TEN pairing app version must be configured")
+        endpoints = self.config["endpoints"]
+        pairing = DevicePairing(
+            self.session,
+            generate_url=endpoints["pair"],
+            status_url=endpoints["pair_status"],
+            device_identifier=str(uuid.uuid4()),
+            app_version=app_version,
+        )
+        pairing.start()
+        return self.wait_for_approval(
+            f"Open {pairing.approval_url}, sign in, and enter 10 code {pairing.code}",
+            pairing.poll,
+            timeout=pairing.expires_in,
+            interval=pairing.interval,
+        )
+
+    def _refresh_session(self, state: dict[str, object]) -> dict[str, object] | None:
+        access_token, _ = self._session_identity(state)
+        refresh_token = state.get("refreshToken")
+        if not isinstance(refresh_token, str) or not refresh_token:
+            return None
+        try:
+            response = self.session.post(
+                self.config["endpoints"]["refresh"],
+                headers={"X-Network-Ten-Auth": auth_header()},
+                json={
+                    "accessToken": access_token,
+                    "refreshToken": refresh_token,
+                },
+                timeout=PAIRING_REQUEST_TIMEOUT,
+            )
+        except RequestException:
+            raise
+        if response.status_code in {400, 401, 403}:
+            return None
+        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+            raise RequestException(
+                f"TEN session refresh temporarily failed with HTTP {response.status_code}"
+            )
+        if response.status_code != 200:
+            raise ValueError(f"TEN session refresh failed with HTTP {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ValueError("TEN returned invalid session refresh") from None
+        if not isinstance(payload, dict):
+            raise ValueError("TEN returned invalid session refresh")
+        new_access_token = payload.get("accessToken")
+        expires_in = payload.get("expiresIn")
+        if (
+            not isinstance(new_access_token, str)
+            or not new_access_token
+            or isinstance(expires_in, bool)
+            or not isinstance(expires_in, int)
+            or expires_in < 1
+        ):
+            raise ValueError("TEN returned invalid session refresh")
+        return self._normalize_session({**state, **payload})
 
     @staticmethod
-    def _cache_tokens(cache: Any, tokens: dict[str, Any]) -> None:
-        cache.set(tokens, expiration=tokens.get("expiresIn"))
-        # The cached access/refresh tokens are live session secrets; core's
-        # Cacher writes 0644, so tighten it to the repo's 0600 secret-file rule.
-        # Never leave the secrets behind at the weaker mode: a later run would
-        # restore them without noticing.
+    def _session_identity(state: dict[str, object]) -> tuple[str, int]:
+        access_token = state.get("accessToken")
+        refresh_token = state.get("refreshToken")
+        expires_at = state.get("expiresAt")
+        if (
+            not isinstance(access_token, str)
+            or not access_token
+            or not isinstance(refresh_token, str)
+            or not refresh_token
+            or isinstance(expires_at, bool)
+            or not isinstance(expires_at, int)
+        ):
+            raise ValueError("TEN saved session is invalid")
+        return access_token, expires_at
+
+    @staticmethod
+    def _normalize_session(state: object) -> dict[str, object]:
+        if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
+            raise ValueError("TEN returned invalid renewable session")
+        normalized = dict(state)
+        access_token = normalized.get("accessToken")
+        refresh_token = normalized.get("refreshToken")
+        expires_in = normalized.get("expiresIn")
+        if not isinstance(access_token, str) or not access_token:
+            raise ValueError("TEN returned invalid access token")
+        if not isinstance(refresh_token, str) or not refresh_token:
+            raise ValueError("TEN returned invalid refresh token")
+        if isinstance(expires_in, bool) or not isinstance(expires_in, int) or expires_in < 1:
+            raise ValueError("TEN returned invalid access token expiry")
+        normalized["expiresAt"] = int(time.time()) + expires_in
+        return normalized
+
+    def _install_session(self, state: dict[str, object]) -> None:
+        self.access_token, self._access_token_expires_at = self._session_identity(state)
+
+    def _session_path(self) -> Path:
+        value = self.config.get("session_file")
+        if not isinstance(value, str) or not value:
+            raise ValueError("Configure services.TEN.session_file before pairing 10")
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("TEN session_file must be an absolute path")
+        repository_root = Path(__file__).resolve().parents[1]
         try:
-            os.chmod(cache.path, 0o600)
-        except OSError:
-            cache.path.unlink(missing_ok=True)
-            raise
+            path.resolve(strict=False).relative_to(repository_root)
+        except ValueError:
+            return path
+        raise ValueError("TEN session_file must be outside the service repository")
+
+    @contextmanager
+    def _session_file_lock(self, session_path: Path) -> Generator[None, None, None]:
+        session_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = session_path.with_name(f"{session_path.name}.lock")
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(descriptor, "r+", encoding="utf-8") as lock_file:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
+    @staticmethod
+    def _read_session_state(session_path: Path) -> dict[str, object]:
+        file_stat = session_path.lstat()
+        if session_path.is_symlink() or not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("TEN session file must be a regular file")
+        if stat.S_IMODE(file_stat.st_mode) != 0o600:
+            raise PermissionError("TEN session file permissions must be 0600")
+        try:
+            state = json.loads(session_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise ValueError("TEN saved session is invalid") from None
+        if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
+            raise ValueError("TEN saved session is invalid")
+        return state
+
+    @staticmethod
+    def _write_session_state(session_path: Path, state: dict[str, object]) -> None:
+        session_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=session_path.parent,
+                prefix=f".{session_path.name}.",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                os.chmod(temporary_path, 0o600)
+                json.dump(state, temporary)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, session_path)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)
@@ -191,9 +378,8 @@ class TEN(Service):
             raise ValueError("TEN title did not provide a playback URL")
         playback_url = self._provider_url(playback_url, "playback")
 
-        response = self.session.get(
+        response = self._authenticated_get(
             playback_url,
-            headers={"Authorization": f"Bearer {self.access_token}"},
             params={"device": "Tv", "platform": "vidaa", "appVersion": "v1"},
         )
         if not response.ok:
@@ -239,41 +425,6 @@ class TEN(Service):
 
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
-
-    def _refresh_tokens(self, cached: object) -> dict[str, Any]:
-        if not isinstance(cached, dict):
-            raise PermissionError("TEN cached authentication data is invalid")
-        access_token = cached.get("accessToken")
-        refresh_token = cached.get("refreshToken")
-        if not isinstance(access_token, str) or not isinstance(refresh_token, str):
-            raise PermissionError("TEN cached authentication data cannot be refreshed")
-
-        tokens = self._request(
-            "POST",
-            self.config["endpoints"]["refresh"],
-            json={"accessToken": access_token, "refreshToken": refresh_token},
-        )
-        self._access_token(tokens)
-        return tokens
-
-    def _login(self, credential: Credential) -> dict[str, Any]:
-        login = self._request(
-            "POST",
-            self.config["endpoints"]["auth"],
-            headers={"X-Network-Ten-Auth": self._auth_header()},
-            json={"email": credential.username, "password": credential.password},
-        )
-        if not isinstance(login, dict) or not isinstance(login.get("jwt"), dict):
-            raise PermissionError("TEN login did not return authentication data")
-        tokens = login["jwt"]
-        self._access_token(tokens)
-        return tokens
-
-    @staticmethod
-    def _access_token(tokens: object) -> str:
-        if not isinstance(tokens, dict) or not isinstance(tokens.get("accessToken"), str):
-            raise PermissionError("TEN authentication did not return an access token")
-        return tokens["accessToken"]
 
     def _page_data(self, url: str) -> dict[str, Any]:
         response = self.session.get(url, timeout=REQUEST_TIMEOUT)
@@ -440,11 +591,6 @@ class TEN(Service):
     def _is_ad_segment(segment: Any) -> bool:
         return AD_HOST in (getattr(segment, "uri", None) or "")
 
-    @staticmethod
-    def _auth_header() -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-        return base64.b64encode(timestamp.encode()).decode("ascii")
-
     def _request(
         self,
         method: str,
@@ -454,15 +600,15 @@ class TEN(Service):
         **kwargs: Any,
     ) -> Any:
         method = method.upper()
-        request_headers: dict[str, str] = {}
         if include_credentials and method == "GET":
-            url = self._provider_url(url, "provider request")
-            access_token = getattr(self, "access_token", None)
-            if isinstance(access_token, str) and access_token:
-                request_headers["Authorization"] = f"Bearer {access_token}"
-        request_headers.update(kwargs.pop("headers", {}))
-
-        response = self.session.request(method, url, headers=request_headers, **kwargs)
+            response = self._authenticated_get(url, **kwargs)
+        else:
+            response = self.session.request(
+                method,
+                url,
+                headers=kwargs.pop("headers", {}),
+                **kwargs,
+            )
         if response.status_code not in (200, 201):
             raise HTTPError(
                 f"TEN request failed with HTTP {response.status_code}",
@@ -472,3 +618,18 @@ class TEN(Service):
             return response.json()
         except ValueError:
             return response.text.strip().lower() == "true"
+
+    def _authenticated_get(self, url: str, **kwargs: Any) -> Any:
+        url = self._provider_url(url, "provider request")
+        request_headers = dict(kwargs.pop("headers", {}))
+        if self.access_token:
+            request_headers["Authorization"] = f"Bearer {self.access_token}"
+        response = self.session.request("GET", url, headers=request_headers, **kwargs)
+        if response.status_code in (401, 403):
+            self._ensure_fresh_access_token(force=True)
+            retry_headers = {
+                **request_headers,
+                "Authorization": f"Bearer {self.access_token}",
+            }
+            response = self.session.request("GET", url, headers=retry_headers, **kwargs)
+        return response

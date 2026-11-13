@@ -71,7 +71,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✗ |
 | `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✗ |
 | `STAN` | Stan | ✓ | ✗ | ✓ | ✗ |
-| `TEN` | 10 Play | ✗ | ✗ | ✗ | ✓ |
+| `TEN` | 10 Play | ✗ | ✗ | ✗ | ✗ |
 
 - BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
 - AUBC authenticates by linking an ABC Account to a private device session.
@@ -79,6 +79,7 @@ When developing locally, use the absolute path to your checkout instead.
 - PMTP accepts exported Paramount+ cookies, or an Android TV pairing stored in a private session file.
 - SBS authenticates with Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
+- TEN authenticates with TV pairing stored in a private session file.
 - AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
 - ATVP, AUBC, BINGE, HAYU, and NINE search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
@@ -276,6 +277,19 @@ On the first run, open the displayed activation URL, sign in, and enter the disp
 NINE renews the saved session automatically and starts a new pairing when 9Now revokes it.
 
 NINE accepts a show URL, which lists every available season for `--wanted` selection, or a full episode URL, which lists that season.
+
+### TEN
+
+TEN uses 10 Play's TV activation flow and stores the approved renewable session in a private file outside this repository.
+
+```yaml
+services:
+  TEN:
+    session_file: /home/user/.config/unshackle/ten-session.json
+```
+
+On the first run, open the displayed activation URL, sign in, and enter the five-character code.
+TEN renews the saved session automatically and starts a new pairing when 10 Play revokes it.
 
 ## Development
 

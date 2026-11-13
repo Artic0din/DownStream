@@ -1,21 +1,15 @@
 from __future__ import annotations
 
 import json
-import os
 import stat
-import tempfile
 from collections import defaultdict, deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import requests
 from requests import HTTPError, RequestException
 
-from unshackle.core.cacher import Cacher
-from unshackle.core.config import config as unshackle_config
-from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.tracks import Tracks, Video
@@ -26,6 +20,8 @@ from TEN import TEN
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 AUTH_URL = "https://10.com.au/api/user/auth"
 REFRESH_URL = "https://10.com.au/api/token/refresh"
+PAIR_URL = "https://10.com.au/api/device/code"
+PAIR_STATUS_URL = "https://10.com.au/api/device/status"
 SHOWS_URL = "https://10.com.au/api/shows"
 VIDEOS_URL = "https://10.com.au/api/v1/videos"
 SEARCH_URL = "https://10.com.au/search"
@@ -75,52 +71,32 @@ class FakeSession:
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         return self.request("GET", url, **kwargs)
 
-
-class FakeCacheEntry:
-    def __init__(self, data: object = None, *, expired: bool = False) -> None:
-        self.data = data or {}
-        self.expired = expired
-        self.saved: tuple[object, object] | None = None
-        self.path: Path | None = None
-
-    def __bool__(self) -> bool:
-        return bool(self.data)
-
-    def set(self, data: object, expiration: object = None) -> object:
-        self.data = data
-        self.saved = (data, expiration)
-        # The service tightens the written file to 0600, so the fake needs a real file.
-        descriptor, path = tempfile.mkstemp()
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            file.write(json.dumps(data))
-        self.path = Path(path)
-        return data
-
-
-class FakeCache:
-    def __init__(self, entry: FakeCacheEntry) -> None:
-        self.entry = entry
-        self.keys: list[str] = []
-
-    def get(self, key: str) -> FakeCacheEntry:
-        self.keys.append(key)
-        return self.entry
+    def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        return self.request("POST", url, **kwargs)
 
 
 def make_service(
     *,
     title: str = "https://10.com.au/example-show",
     session: FakeSession | None = None,
-    cache: FakeCacheEntry | None = None,
+    session_file: Path | None = None,
 ) -> TEN:
     service = TEN.__new__(TEN)
     service.title = title
+    service.access_token = None
+    service._access_token_expires_at = 0
     service.config = {
-        "endpoints": {"auth": AUTH_URL, "refresh": REFRESH_URL, "videos": VIDEOS_URL},
+        "endpoints": {
+            "pair": PAIR_URL,
+            "pair_status": PAIR_STATUS_URL,
+            "refresh": REFRESH_URL,
+            "videos": VIDEOS_URL,
+        },
         "headers": {"User-Agent": "unit-test-agent"},
+        "pairing": {"app_version": "7.7.3"},
+        "session_file": str(session_file) if session_file else None,
     }
     service.session = session or FakeSession()
-    service.cache = FakeCache(cache if cache is not None else FakeCacheEntry())
     return service
 
 
@@ -346,15 +322,16 @@ def test_ten_is_discovered_with_the_v6_service_contract() -> None:
     service = load_service(REPOSITORY_ROOT / "TEN/__init__.py")
     assert service.__name__ == "TEN"
     assert service.cli.name == "TEN"
-    assert service.AUTH_METHODS == ("credentials",)
+    assert service.AUTH_METHODS == ("pairing",)
     assert service.GEOFENCE == ("au",)
 
 
-def test_public_config_uses_current_site_endpoints_without_private_signing() -> None:
+def test_public_config_uses_current_tv_pairing_endpoints_without_private_signing() -> None:
     public_config = (REPOSITORY_ROOT / "TEN/config.yaml").read_text()
     assert "api_key" not in public_config
     assert "/api/v1/config" not in public_config
-    assert AUTH_URL in public_config
+    assert PAIR_URL in public_config
+    assert PAIR_STATUS_URL in public_config
     assert REFRESH_URL in public_config
     assert VIDEOS_URL in public_config
 
@@ -375,231 +352,208 @@ def test_constructor_applies_public_request_headers(
     assert session.headers == {"User-Agent": "unit-test-agent"}
 
 
-def test_authenticate_writes_the_token_cache_with_owner_only_permissions(
+def write_session(path: Path, state: dict[str, object]) -> None:
+    path.write_text(json.dumps(state))
+    path.chmod(0o600)
+
+
+def test_authenticate_reuses_a_fresh_private_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Cached access/refresh tokens are live session secrets, so the cache file
-    # must be 0600 like every other service's secret file.
-    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
-    session = FakeSession()
-    session.add(
-        "POST",
-        AUTH_URL,
-        FakeResponse({"jwt": {"accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": 3600}}),
-    )
-    service = make_service(session=session)
-    service.cache = Cacher("TEN")
-    credential = Credential("person@example.invalid", "unit-test-password")
-
-    service.authenticate(credential=credential)
-
-    cache_file = tmp_path / "TEN" / f"tokens_{credential.sha1}.json"
-    assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
-
-
-def test_authenticate_removes_the_token_cache_when_the_permission_tighten_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # A failed chmod must not leave live tokens behind at the weaker 0644
-    # mode for a later run to pick up.
-    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
-    session = FakeSession()
-    session.add(
-        "POST",
-        AUTH_URL,
-        FakeResponse({"jwt": {"accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": 3600}}),
-    )
-    service = make_service(session=session)
-    service.cache = Cacher("TEN")
-    monkeypatch.setattr(os, "chmod", lambda *_: (_ for _ in ()).throw(OSError("chmod denied")))
-    credential = Credential("person@example.invalid", "unit-test-password")
-
-    with pytest.raises(OSError, match="chmod denied"):
-        service.authenticate(credential=credential)
-
-    cache_file = tmp_path / "TEN" / f"tokens_{credential.sha1}.json"
-    assert not cache_file.exists()
-
-
-def test_authenticate_uses_account_keyed_cached_tokens() -> None:
-    session = FakeSession()
-    entry = FakeCacheEntry({"accessToken": "cached-access"})
-    service = make_service(session=session, cache=entry)
-    credential = Credential("person@example.invalid", "unit-test-password")
-
-    service.authenticate(credential=credential)
-
-    assert service.cache.keys == [f"tokens_{credential.sha1}"]
-    assert service.access_token == "cached-access"
-    assert "Authorization" not in session.headers
-    assert session.calls == []
-
-
-def test_authenticate_refreshes_expired_tokens() -> None:
-    session = FakeSession()
-    session.add(
-        "POST",
-        REFRESH_URL,
-        FakeResponse({"accessToken": "refreshed-access", "expiresIn": 3600}),
-    )
-    session.add(
-        "POST",
-        REFRESH_URL,
-        FakeResponse({"accessToken": "refreshed-again", "expiresIn": 3600}),
-    )
-    entry = FakeCacheEntry(
-        {"accessToken": "test-access", "refreshToken": "test-refresh"},
-        expired=True,
-    )
-    original_refresh = entry.data.copy()
-    service = make_service(session=session, cache=entry)
-
-    service.authenticate(credential=Credential("person@example.invalid", "unit-test-password"))
-
-    refresh_call = session.calls[0]
-    assert refresh_call[:2] == ("POST", REFRESH_URL)
-    assert refresh_call[2]["json"] == {
-        "accessToken": "test-access",
-        "refreshToken": "test-refresh",
-    }
-    assert entry.saved == (
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
         {
-            **original_refresh,
-            "accessToken": "refreshed-access",
-            "expiresIn": 3600,
+            "accessToken": "cached-access",
+            "refreshToken": "cached-refresh",
+            "expiresAt": 2_000,
         },
-        3600,
     )
-    assert service.access_token == "refreshed-access"
-    assert "Authorization" not in session.headers
+    service = make_service(session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
 
-    entry.expired = True
-    service.authenticate(credential=Credential("user@example.com", "password"))
+    service.authenticate()
 
-    second_refresh = session.calls[1]
-    assert second_refresh[:2] == ("POST", REFRESH_URL)
-    assert second_refresh[2]["json"] == {
-        "accessToken": "refreshed-access",
-        "refreshToken": original_refresh["refreshToken"],
-    }
-    assert service.access_token == "refreshed-again"
+    assert service.access_token == "cached-access"
+    assert service.session.calls == []
 
 
-def test_authenticate_logs_in_when_expired_token_refresh_is_unauthorized(
-    monkeypatch: pytest.MonkeyPatch,
+def test_authenticate_refreshes_and_persists_a_near_expiry_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {
+            "accessToken": "old-access",
+            "refreshToken": "old-refresh",
+            "expiresAt": 1_030,
+        },
+    )
     session = FakeSession()
     session.add(
         "POST",
         REFRESH_URL,
-        FakeResponse(status_code=401, text="expired refresh token"),
+        FakeResponse({"accessToken": "new-access", "expiresIn": 3_600}),
     )
-    login_tokens = {
-        "accessToken": "new-access",
-        "refreshToken": "new-refresh",
-        "expiresIn": 3600,
-    }
-    session.add("POST", AUTH_URL, FakeResponse({"jwt": login_tokens.copy()}))
-    entry = FakeCacheEntry(
-        {"accessToken": "expired-access", "refreshToken": "expired-refresh"},
-        expired=True,
-    )
-    service = make_service(session=session, cache=entry)
-    monkeypatch.setattr(service, "_auth_header", lambda: "auth-header")
+    service = make_service(session=session, session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
 
-    service.authenticate(credential=Credential("user@example.com", "password"))
+    service.authenticate()
 
-    assert [call[:2] for call in session.calls] == [
-        ("POST", REFRESH_URL),
-        ("POST", AUTH_URL),
+    assert session.calls == [
+        (
+            "POST",
+            REFRESH_URL,
+            {
+                "headers": {"X-Network-Ten-Auth": "signed-at-request-time"},
+                "json": {
+                    "accessToken": "old-access",
+                    "refreshToken": "old-refresh",
+                },
+                "timeout": 10,
+            },
+        )
     ]
-    assert entry.saved == (login_tokens, 3600)
-    assert service.access_token == "new-access"
-
-
-@pytest.mark.parametrize(
-    ("cached", "refresh_response", "expected_calls"),
-    [
-        pytest.param(
-            {"accessToken": "expired-access", "refreshToken": "expired-refresh"},
-            requests.ConnectionError("refresh endpoint unreachable"),
-            [("POST", REFRESH_URL), ("POST", AUTH_URL)],
-            id="network-failure",
-        ),
-        pytest.param("not-a-dictionary", None, [("POST", AUTH_URL)], id="string-cache"),
-    ],
-)
-def test_authenticate_logs_in_when_expired_token_cannot_be_refreshed(
-    monkeypatch: pytest.MonkeyPatch,
-    cached: object,
-    refresh_response: Exception | None,
-    expected_calls: list[tuple[str, str]],
-) -> None:
-    session = FakeSession()
-    if refresh_response:
-        session.add("POST", REFRESH_URL, refresh_response)
-    login_tokens = {
+    assert json.loads(session_path.read_text()) == {
         "accessToken": "new-access",
-        "refreshToken": "new-refresh",
-        "expiresIn": 3600,
+        "refreshToken": "old-refresh",
+        "expiresIn": 3_600,
+        "expiresAt": 4_600,
     }
-    session.add("POST", AUTH_URL, FakeResponse({"jwt": login_tokens.copy()}))
-    entry = FakeCacheEntry(cached, expired=True)
-    service = make_service(session=session, cache=entry)
-    monkeypatch.setattr(service, "_auth_header", lambda: "auth-header")
-
-    service.authenticate(credential=Credential("user@example.com", "password"))
-
-    assert [call[:2] for call in session.calls] == expected_calls
-    assert entry.saved == (login_tokens, 3600)
+    assert stat.S_IMODE(session_path.stat().st_mode) == 0o600
     assert service.access_token == "new-access"
 
 
-def test_authenticate_surfaces_login_failure_after_failed_refresh(
-    monkeypatch: pytest.MonkeyPatch,
+def test_authenticate_rejects_a_refresh_response_without_a_new_access_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    session_path = tmp_path / "TEN.json"
+    saved = {
+        "accessToken": "old-access",
+        "refreshToken": "refresh",
+        "expiresIn": 3_600,
+        "expiresAt": 1_030,
+    }
+    write_session(session_path, saved)
     session = FakeSession()
-    session.add("POST", REFRESH_URL, requests.ConnectionError("refresh endpoint unreachable"))
-    session.add("POST", AUTH_URL, FakeResponse(status_code=401, text="bad credentials"))
-    entry = FakeCacheEntry(
-        {"accessToken": "expired-access", "refreshToken": "expired-refresh"},
-        expired=True,
+    session.add("POST", REFRESH_URL, FakeResponse({}))
+    service = make_service(session=session, session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+
+    with pytest.raises(ValueError, match="invalid session refresh"):
+        service.authenticate()
+
+    assert json.loads(session_path.read_text()) == saved
+
+
+def test_authenticate_pairs_when_saved_refresh_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {
+            "accessToken": "revoked-access",
+            "refreshToken": "revoked-refresh",
+            "expiresAt": 900,
+        },
     )
-    service = make_service(session=session, cache=entry)
-    monkeypatch.setattr(service, "_auth_header", lambda: "auth-header")
-
-    with pytest.raises(HTTPError):
-        service.authenticate(credential=Credential("user@example.com", "password"))
-
-    assert entry.saved is None
-
-
-def test_authenticate_uses_the_current_web_login_without_device_activation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     session = FakeSession()
-    login_tokens = {
-        "accessToken": "login-access",
-        "refreshToken": "login-refresh",
-        "expiresIn": 3600,
+    session.add("POST", REFRESH_URL, FakeResponse(status_code=401))
+    service = make_service(session=session, session_file=session_path)
+    paired = {
+        "accessToken": "paired-access",
+        "refreshToken": "paired-refresh",
+        "expiresIn": 3_600,
     }
-    session.add("POST", AUTH_URL, FakeResponse({"jwt": login_tokens.copy()}))
-    entry = FakeCacheEntry()
-    service = make_service(session=session, cache=entry)
-    monkeypatch.setattr(service, "_auth_header", lambda: "current-timestamp")
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+    monkeypatch.setattr(service, "_pair_interactively", lambda: paired)
 
-    service.authenticate(credential=Credential("person@example.invalid", "unit-test-password"))
+    service.authenticate()
 
-    assert [call[:2] for call in session.calls] == [("POST", AUTH_URL)]
-    login = session.calls[0][2]
-    assert login["headers"] == {"X-Network-Ten-Auth": "current-timestamp"}
-    assert login["json"] == {
-        "email": "person@example.invalid",
-        "password": "unit-test-password",
+    assert json.loads(session_path.read_text()) == {
+        **paired,
+        "expiresAt": 4_600,
     }
-    assert entry.saved == (login_tokens, 3600)
-    assert service.access_token == "login-access"
-    assert "Authorization" not in session.headers
+    assert service.access_token == "paired-access"
+
+
+def test_authenticate_rejects_a_saved_session_without_a_refresh_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(session_path, {"accessToken": "access", "expiresAt": 2_000})
+    service = make_service(session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+
+    with pytest.raises(ValueError, match="saved session is invalid"):
+        service.authenticate()
+
+    assert service.session.calls == []
+
+
+def test_authenticate_rejects_a_session_file_with_broad_permissions(
+    tmp_path: Path,
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 2_000},
+    )
+    session_path.chmod(0o644)
+    service = make_service(session_file=session_path)
+
+    with pytest.raises(PermissionError, match="permissions must be 0600"):
+        service.authenticate()
+
+    assert service.session.calls == []
+
+
+def test_authenticate_keeps_an_unexpired_session_during_a_refresh_outage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 1_030},
+    )
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, RequestException("temporary outage"))
+    service = make_service(session=session, session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+
+    service.authenticate()
+
+    assert service.access_token == "access"
+    assert [call[:2] for call in session.calls] == [("POST", REFRESH_URL)]
+
+
+def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 900},
+    )
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, RequestException("temporary outage"))
+    service = make_service(session=session, session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+    monkeypatch.setattr(
+        service,
+        "_pair_interactively",
+        lambda: pytest.fail("an outage must not start pairing"),
+    )
+
+    with pytest.raises(RequestException, match="temporary outage"):
+        service.authenticate()
 
 
 def test_request_error_reports_status_without_response_body() -> None:
@@ -630,6 +584,86 @@ def test_authenticated_get_adds_only_bearer_auth_without_mutating_the_session() 
     headers = session.calls[0][2]["headers"]
     assert headers == {"Authorization": "Bearer unit-test-access"}
     assert session.headers == {}
+
+
+def test_authenticated_get_repairs_a_rejected_session_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {
+            "accessToken": "rejected-access",
+            "refreshToken": "saved-refresh",
+            "expiresIn": 3_600,
+            "expiresAt": 2_000,
+        },
+    )
+    url = "https://10.com.au/api/catalogue"
+    session = FakeSession()
+    session.add("GET", url, FakeResponse(status_code=401))
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse({"accessToken": "repaired-access", "expiresIn": 3_600}),
+    )
+    session.add("GET", url, FakeResponse({"ok": True}))
+    service = make_service(session=session, session_file=session_path)
+    service.access_token = "rejected-access"
+    service._access_token_expires_at = 2_000
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+
+    assert service._request("GET", url) == {"ok": True}
+
+    assert [call[:2] for call in session.calls] == [
+        ("GET", url),
+        ("POST", REFRESH_URL),
+        ("GET", url),
+    ]
+    assert session.calls[0][2]["headers"] == {
+        "Authorization": "Bearer rejected-access"
+    }
+    assert session.calls[2][2]["headers"] == {
+        "Authorization": "Bearer repaired-access"
+    }
+
+
+def test_authenticated_get_stops_after_one_repair(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {
+            "accessToken": "rejected-access",
+            "refreshToken": "refresh",
+            "expiresAt": 2_000,
+        },
+    )
+    url = "https://10.com.au/api/catalogue"
+    session = FakeSession()
+    session.add("GET", url, FakeResponse(status_code=401))
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse({"accessToken": "repaired-access", "expiresIn": 3_600}),
+    )
+    session.add("GET", url, FakeResponse(status_code=403))
+    service = make_service(session=session, session_file=session_path)
+    service.access_token = "rejected-access"
+    service._access_token_expires_at = 2_000
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+
+    with pytest.raises(HTTPError, match="HTTP 403"):
+        service._request("GET", url)
+
+    assert [call[:2] for call in session.calls] == [
+        ("GET", url),
+        ("POST", REFRESH_URL),
+        ("GET", url),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -936,6 +970,62 @@ def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     assert video.data["audio_language"] == "en"
     assert video.OnSegmentFilter(SimpleNamespace(uri="https://redirector.googlevideo.com/ad.ts"))
     assert not video.OnSegmentFilter(SimpleNamespace(uri="https://cdn.example.invalid/content.ts"))
+
+
+def test_tracks_repairs_a_rejected_playback_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {
+            "accessToken": "rejected-access",
+            "refreshToken": "refresh",
+            "expiresAt": 2_000,
+        },
+    )
+    playback_url = "https://10.com.au/api/playback"
+    stream_url = "https://dai.google.com/ondemand/v1/hls/content/source/vid/video/stream"
+    session = FakeSession()
+    session.add("GET", playback_url, FakeResponse(status_code=401))
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse({"accessToken": "repaired-access", "expiresIn": 3_600}),
+    )
+    session.add(
+        "GET",
+        playback_url,
+        FakeResponse({"dai": {"contentSourceId": "source", "videoId": "video"}}),
+    )
+    session.add("POST", stream_url, FakeResponse({"stream_manifest": "https://cdn.test/master.m3u8"}))
+    expected_tracks = Tracks()
+
+    class FakeHLS:
+        @classmethod
+        def from_url(cls, _url: str, _session: FakeSession) -> FakeHLS:
+            return cls()
+
+        def to_tracks(self, language: str) -> Tracks:
+            assert language == "en"
+            return expected_tracks
+
+    monkeypatch.setattr(ten_module, "HLS", FakeHLS)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+    service = make_service(session=session, session_file=session_path)
+    service.access_token = "rejected-access"
+    service._access_token_expires_at = 2_000
+
+    assert service.get_tracks(SimpleNamespace(data={"playbackApiEndpoint": playback_url})) is expected_tracks
+    assert [call[:2] for call in session.calls] == [
+        ("GET", playback_url),
+        ("POST", REFRESH_URL),
+        ("GET", playback_url),
+        ("POST", stream_url),
+    ]
+    assert session.calls[0][2]["headers"] == {"Authorization": "Bearer rejected-access"}
+    assert session.calls[2][2]["headers"] == {"Authorization": "Bearer repaired-access"}
 
 
 def test_tracks_reject_off_host_playback_url() -> None:

@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added 10 Play TV pairing with owner-only renewable-session persistence, automatic token renewal, and automatic re-pairing after revocation.
 - Added SBS On Demand TV pairing with owner-only refresh-cookie persistence, automatic token renewal, and automatic re-pairing after revocation; title search now authenticates before querying the public index.
 - Added Paramount+ Android TV pairing with owner-only cookie persistence and exported Paramount+ cookies as a fallback; title search now requires authentication like playback.
 - Added 9Now TV device pairing with owner-only saved sessions, automatic access-token renewal, and automatic re-pairing after the saved device session is revoked.
