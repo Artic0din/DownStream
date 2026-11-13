@@ -1,4 +1,5 @@
 import json
+import fcntl
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from requests.cookies import RequestsCookieJar
 
 from SBS import SBS
 from SBS.pairing import DevicePairing, PairedSession
+from session_files import exclusive_session_lock
 
 
 class FakeResponse:
@@ -227,24 +229,31 @@ def test_authenticate_reuses_an_unexpired_private_session(
 
 def test_session_lock_waits_for_the_active_pairing_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     session_file = tmp_path / "sbs-session.json"
-    service = service_with_session(session_file)
     started = Event()
+    attempted = Event()
     acquired = Event()
     errors: list[BaseException] = []
-    monkeypatch.setattr("SBS.time.monotonic", lambda: float("inf"))
 
     def wait_for_lock() -> None:
         started.set()
         try:
-            with service._session_file_lock(session_file):
+            with exclusive_session_lock(session_file):
                 acquired.set()
         except BaseException as error:
             errors.append(error)
 
-    with service._session_file_lock(session_file):
+    with exclusive_session_lock(session_file):
+        real_flock = fcntl.flock
+
+        def record_attempt(descriptor: int, operation: int) -> None:
+            attempted.set()
+            real_flock(descriptor, operation)
+
+        monkeypatch.setattr("session_files.fcntl.flock", record_attempt)
         waiter = Thread(target=wait_for_lock)
         waiter.start()
         assert started.wait(timeout=1)
+        assert attempted.wait(timeout=1)
         waiter.join(timeout=0.1)
         assert waiter.is_alive()
 

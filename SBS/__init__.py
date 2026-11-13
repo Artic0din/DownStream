@@ -6,19 +6,18 @@ import json
 import os
 import re
 import stat
-import tempfile
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
 from http.cookiejar import Cookie
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
-import fcntl
 import click
 import requests
+
+from session_files import exclusive_session_lock, write_private_json
 
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
@@ -124,7 +123,7 @@ class SBS(Service):
         ):
             return
         session_path = self._session_path()
-        with self._session_file_lock(session_path):
+        with exclusive_session_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
                 self._install_cookies(require_list(state.get("cookies"), "session cookies"))
@@ -145,12 +144,12 @@ class SBS(Service):
                     raise
                 if refreshed is not None:
                     self._install_paired_session(refreshed)
-                    self._write_session_state(session_path, self._paired_state(refreshed))
+                    write_private_json(session_path, self._paired_state(refreshed))
                     return
             self._install_cookies([])
             paired = self._pair_interactively()
             self._install_paired_session(paired)
-            self._write_session_state(session_path, self._paired_state(paired))
+            write_private_json(session_path, self._paired_state(paired))
 
     def _pair_interactively(self) -> PairedSession:
         pairing = DevicePairing(
@@ -219,18 +218,6 @@ class SBS(Service):
         return path
 
     @staticmethod
-    @contextmanager
-    def _session_file_lock(path: Path) -> Generator[None, None, None]:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(path.with_name(f"{path.name}.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(descriptor, 0o600)
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(descriptor)
-
-    @staticmethod
     def _read_session_state(path: Path) -> JsonObject:
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -241,29 +228,6 @@ class SBS(Service):
                 return require_object(json.load(session_file), "session file")
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             raise ValueError("SBS session_file must be valid JSON in a private 0600 file") from None
-
-    @staticmethod
-    def _write_session_state(path: Path, state: JsonObject) -> None:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
-                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
-                session_file.write("\n")
-                session_file.flush()
-                os.fsync(session_file.fileno())
-            os.replace(temporary_name, path)
-        except BaseException:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-            raise
 
     def _install_paired_session(self, paired: PairedSession) -> None:
         self._install_cookies(cast(list[object], paired.cookies))

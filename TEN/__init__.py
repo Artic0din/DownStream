@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import fcntl
 import json
-import os
 import re
 import stat
-import tempfile
 import time
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
@@ -17,6 +13,8 @@ from urllib.parse import urlsplit
 
 import click
 from requests import HTTPError, RequestException
+
+from session_files import exclusive_session_lock, write_private_json
 
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
@@ -82,7 +80,7 @@ class TEN(Service):
             return
 
         session_path = self._session_path()
-        with self._session_file_lock(session_path):
+        with exclusive_session_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
                 access_token, expires_at = self._session_identity(state)
@@ -105,13 +103,13 @@ class TEN(Service):
                         return
                     raise
                 if refreshed is not None:
-                    self._write_session_state(session_path, refreshed)
+                    write_private_json(session_path, refreshed)
                     self._install_session(refreshed)
                     return
 
             paired = self._pair_interactively()
             paired_state = self._normalize_session(paired)
-            self._write_session_state(session_path, paired_state)
+            write_private_json(session_path, paired_state)
             self._install_session(paired_state)
 
     def _pair_interactively(self) -> dict[str, object]:
@@ -230,16 +228,6 @@ class TEN(Service):
             return path
         raise ValueError("TEN session_file must be outside the service repository")
 
-    @contextmanager
-    def _session_file_lock(self, session_path: Path) -> Generator[None, None, None]:
-        session_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = session_path.with_name(f"{session_path.name}.lock")
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        with os.fdopen(descriptor, "r+", encoding="utf-8") as lock_file:
-            os.chmod(lock_path, 0o600)
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-            yield
-
     @staticmethod
     def _read_session_state(session_path: Path) -> dict[str, object]:
         file_stat = session_path.lstat()
@@ -254,29 +242,6 @@ class TEN(Service):
         if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
             raise ValueError("TEN saved session is invalid")
         return state
-
-    @staticmethod
-    def _write_session_state(session_path: Path, state: dict[str, object]) -> None:
-        session_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                dir=session_path.parent,
-                prefix=f".{session_path.name}.",
-                delete=False,
-            ) as temporary:
-                temporary_path = Path(temporary.name)
-                os.chmod(temporary_path, 0o600)
-                json.dump(state, temporary)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            os.replace(temporary_path, session_path)
-            temporary_path = None
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)

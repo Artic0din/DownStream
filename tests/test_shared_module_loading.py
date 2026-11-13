@@ -16,7 +16,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVICE_TAG = "SEVEN"
-SHARED_MODULE = "scratch_shared_validation"
+SHARED_MODULE = "session_files"
 
 # Runs inside the clean interpreter: configure the services directory the way conftest.py does,
 # then call the production entry point on the service's file path.
@@ -47,7 +47,7 @@ LOADER_SCRIPT = textwrap.dedent(
     """
 )
 
-SHARED_SOURCE = "def require_object(value, name):\n    return value\n"
+SHARED_SOURCE = (REPO_ROOT / f"{SHARED_MODULE}.py").read_text(encoding="utf-8")
 
 
 def scratch_services_dir(tmp_path: Path, *, shared_module: str | None) -> Path:
