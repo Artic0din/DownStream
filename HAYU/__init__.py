@@ -25,7 +25,7 @@ from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks import Audio, Chapters, Tracks
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
@@ -419,6 +419,9 @@ class HAYU(Service):
         manifest_url, release_pid = self.parse_smil(response.content)
         tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
         for track in tracks:
+            if isinstance(track, Audio) and str(track.language) == "unk" and title.language:
+                track.language = title.language
+                track.is_original_lang = True
             track.data["hayu_release_pid"] = release_pid
         return tracks
 

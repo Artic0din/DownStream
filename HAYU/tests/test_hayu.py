@@ -9,11 +9,13 @@ from unittest.mock import patch
 import pytest
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import unpad
+from langcodes import Language
 from requests import HTTPError
 from requests.cookies import RequestsCookieJar, create_cookie
 from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Series
+from unshackle.core.tracks import Audio, Tracks
 
 from HAYU import HAYU
 from HAYU.pairing import DevicePairing, PairingDeniedError, authorize_paired_device
@@ -720,6 +722,50 @@ def test_get_tracks_resolves_the_smil_and_stamps_the_release_pid() -> None:
 
     from_url.assert_called_once_with(url="https://manifest.example/below-deck/manifest.mpd", session=service.session)
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
+
+
+def test_get_tracks_uses_the_title_language_for_unknown_audio() -> None:
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = type(
+        "FakeManifest",
+        (),
+        {
+            "to_tracks": lambda self, language: Tracks(
+                Audio(
+                    id_="audio-1",
+                    url="https://manifest.example/audio.mp4",
+                    language="unk",
+                    codec=Audio.Codec.AAC,
+                    channels=2.0,
+                )
+            )
+        },
+    )()
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": Language.get("en"),
+        },
+    )()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert tracks.audio[0].language == Language.get("en")
+    assert tracks.audio[0].is_original_lang is True
 
 
 @pytest.mark.parametrize(
