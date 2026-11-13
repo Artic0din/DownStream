@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Pinned tests to the reviewed Unshackle fork commit `f147c23b667c8a61c3aeb579ca1c22b00560641e` that provides transient device approvals and redacted authentication lifecycle observations.
 - Applied the configured Ruff formatting baseline across the 17 files reported by the repository check.
 
 ### Fixed

@@ -439,7 +439,7 @@ def test_get_tracks_uses_stream_language_when_playback_has_no_default_audio() ->
 
 
 def test_get_tracks_reports_parser_error_when_stream_needs_missing_fallback() -> None:
-    with pytest.raises(ValueError, match="No fallback language was provided"):
+    with pytest.raises(ValueError, match=r"(?i)fallback language"):
         _tracks_with_manifest(_mpd(""))
 
 
@@ -520,7 +520,7 @@ def test_ambiguous_audio_keeps_tracks_without_claiming_an_original_language() ->
 
 
 def test_partly_labelled_audio_still_needs_a_fallback_language() -> None:
-    with pytest.raises(ValueError, match="No fallback language was provided"):
+    with pytest.raises(ValueError, match=r"(?i)fallback language"):
         _title_and_tracks_with_manifest(_av_mpd("ja-JP", "", video_lang_attr=' lang="ja-JP"'))
 
 

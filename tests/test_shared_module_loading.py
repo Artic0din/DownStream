@@ -108,11 +108,11 @@ def test_missing_shared_module_fails_to_load(tmp_path: Path) -> None:
     assert f"No module named '{SHARED_MODULE}'" in result["error"]
 
 
-def test_shared_package_with_init_is_discovered_as_a_service(tmp_path: Path) -> None:
-    """Constraint: a shared package with `__init__.py` is discovered as a service tag and records a load error."""
+def test_shared_package_with_init_is_not_discovered_as_a_service(tmp_path: Path) -> None:
+    """A shared package remains importable without being treated as a service."""
     services_dir = scratch_services_dir(tmp_path, shared_module=SHARED_MODULE)
 
     result = run_loader(tmp_path, services_dir)
 
     assert result["loaded"] == SERVICE_TAG
-    assert any(error.startswith(f"{SHARED_MODULE}: no class named") for error in result["load_errors"])
+    assert result["load_errors"] == []

@@ -149,9 +149,20 @@ def test_run_pairing_wires_the_attributes_wait_for_approval_needs(
 
     monkeypatch.setattr(DSNPService, "authenticate", fake_authenticate)
 
-    bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
+    from unshackle.core.console import set_approval_handler
+
+    approvals = []
+    set_approval_handler(approvals.append)
+    try:
+        bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
+    finally:
+        set_approval_handler(None)
 
     assert seen == {"log_name": "DSNP", "approval": "paired"}
+    assert len(approvals) == 2
+    assert approvals[0] is not None
+    assert approvals[0].message == "approve"
+    assert approvals[1] is None
 
 
 def test_bootstrap_makes_the_pairing_log_visible(tmp_path: Path) -> None:
