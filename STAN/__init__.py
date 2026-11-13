@@ -40,7 +40,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
-from .pairing import FORM_CONTENT_TYPE, DevicePairing, renew_paired_token
+from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, renew_paired_token
 from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred, StreamLease
 
 
@@ -382,7 +382,11 @@ class STAN(Service):
         """Fetch the flat service configuration and its endpoint groups."""
         config = require_object(self.config, "service configuration")
         endpoints = require_object(config.get("endpoints"), "endpoint configuration")
-        self._endpoints = self._request_json("GET", require_string(endpoints.get("config"), "configuration URL"))
+        self._endpoints = self._request_json(
+            "GET",
+            require_string(endpoints.get("config"), "configuration URL"),
+            _retry_paired_denial=False,
+        )
 
     def _session_state_path(self) -> Path | None:
         configured = self.config.get("session_file")
@@ -472,7 +476,7 @@ class STAN(Service):
                     token,
                     profile_id,
                 )
-            except (ValueError, requests.RequestException):
+            except SessionDeniedError:
                 # A renewal the login service refuses is a dead session, not a
                 # reason to stop: fall back to cookies or a fresh pairing.
                 return False
@@ -527,6 +531,12 @@ class STAN(Service):
             }
         )
         with self._token_lock:
+            identity_changed = (
+                not self._paired
+                or client_id != self._device_id
+                or profile_id != self._paired_profile_id
+                or device_id != self._paired_device_id
+            )
             self._paired = True
             self._paired_profile_id = profile_id
             self._paired_device_id = device_id
@@ -540,7 +550,8 @@ class STAN(Service):
             self._profile_id = profile_id
             self._playback_token = token
             self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
-            self._session_generation += 1
+            if identity_changed:
+                self._session_generation += 1
         self._load_endpoints()
 
     def _pair_interactively(self) -> None:
@@ -798,7 +809,7 @@ class STAN(Service):
             self.close()
             raise
 
-    def _renew_playback_session(self, lock_wait: float = 1.0) -> str:
+    def _renew_playback_session(self, lock_wait: float = 1.0, *, replace_rejected: bool = False) -> str:
         """Renew the paired TV session's playback token through the login service."""
         # Snapshot the token and the session generation together under the
         # token lock: read separately, a re-authentication — even one
@@ -940,11 +951,59 @@ class STAN(Service):
                     "deviceID": device_id,
                 },
                 memory_guard=memory_still_holds_the_renewal,
+                replace_rejected=replace_rejected,
             )
         finally:
             if lock is not None:
                 lock.release()
         return renewed
+
+    def _repair_rejected_paired_session(self, rejected_token: str) -> None:
+        """Force renewal after Stan rejects an otherwise unexpired paired session."""
+        path = self._session_state_path()
+        lock = _session_file_lock(path) if path is not None else None
+        if lock is not None and not lock.acquire(timeout=REQUEST_TIMEOUT_SECONDS):
+            raise RenewalDeferred("Stan session repair deferred; another session operation holds the session file")
+        try:
+            with self._token_lock:
+                if self._session_value != rejected_token:
+                    return
+            repair_generation = self._session_generation
+            stored = self._read_session_state()
+            stored_token = stored.get("jwToken") if stored is not None else None
+            persisted_token = (
+                self._persisted_state.get("jwToken") if self._persisted_state is not None else None
+            )
+            if (
+                isinstance(stored_token, str)
+                and stored_token
+                and stored_token != rejected_token
+                and stored_token != persisted_token
+            ):
+                previous_persisted_state = self._persisted_state
+                self._persisted_state = dict(stored)
+                try:
+                    adopted = self._adopt_or_renew_paired_session(stored)
+                except Exception:
+                    self._persisted_state = previous_persisted_state
+                    raise
+                if adopted:
+                    return
+                with self._token_lock:
+                    if self._session_generation != repair_generation:
+                        return
+                self._pair_interactively()
+                return
+            try:
+                self._renew_playback_session(lock_wait=REQUEST_TIMEOUT_SECONDS, replace_rejected=True)
+            except SessionDeniedError:
+                with self._token_lock:
+                    if self._session_generation != repair_generation:
+                        return
+                self._pair_interactively()
+        finally:
+            if lock is not None:
+                lock.release()
 
     def _session_replacement_allowed(self) -> bool:
         """Report whether a fresh pairing may replace the current file.
@@ -1047,7 +1106,12 @@ class STAN(Service):
                     return
                 new_expiry = _jwt_expiry(state.get("jwToken"))
                 current_expiry = _jwt_expiry(current.get("jwToken"))
-                if new_expiry is not None and current_expiry is not None and current_expiry > new_expiry:
+                if (
+                    not replace_rejected
+                    and new_expiry is not None
+                    and current_expiry is not None
+                    and current_expiry > new_expiry
+                ):
                     # The stored rotation outlives this renewal; keep it so a
                     # restart in that window cannot lose a still-valid
                     # credential and force a re-pair.
@@ -1201,6 +1265,7 @@ class STAN(Service):
                 f"{concurrency_url}/streams",
                 headers={"Content-Type": FORM_CONTENT_TYPE},
                 capture_headers=stream_headers,
+                _retry_paired_denial=False,
                 data={
                     "jwToken": playback_token,
                     "programId": str(title.id),
@@ -1455,11 +1520,28 @@ class STAN(Service):
         data: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
         capture_headers: dict[str, str] | None = None,
+        _retry_paired_denial: bool = True,
     ) -> JsonObject:
         provider_url = self._provider_url(url, "provider URL")
+        request_params = dict(params) if params is not None else {}
+        with self._token_lock:
+            rejected_token = (
+                self._session_value
+                if self._paired
+                and _retry_paired_denial
+                and "jwToken" not in request_params
+                and (data is None or "jwToken" not in data)
+                else ""
+            )
+        if rejected_token:
+            request_params["jwToken"] = rejected_token
         try:
             response = self.session.request(
-                method, provider_url, params=params, data=data, headers=dict(headers) if headers else None,
+                method,
+                provider_url,
+                params=request_params or None,
+                data=data,
+                headers=dict(headers) if headers else None,
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             if capture_headers is not None:
@@ -1468,11 +1550,29 @@ class STAN(Service):
                 capture_headers.update(
                     {str(name).lower(): value for name, value in response.headers.items()}
                 )
-            payload = response.json()
-        except (requests.RequestException, ValueError, json.JSONDecodeError):
+        except requests.RequestException:
             raise ValueError("Stan network request failed or returned invalid JSON") from None
+        if response.status_code in {401, 403} and rejected_token:
+            self._repair_rejected_paired_session(rejected_token)
+            retry_params = dict(params) if params is not None else {}
+            if "jwToken" not in retry_params and (data is None or "jwToken" not in data):
+                with self._token_lock:
+                    retry_params["jwToken"] = self._session_value
+            return self._request_json(
+                method,
+                provider_url,
+                params=retry_params,
+                data=data,
+                headers=headers,
+                capture_headers=capture_headers,
+                _retry_paired_denial=False,
+            )
         if response.status_code in {401, 403}:
             raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            raise ValueError("Stan network request failed or returned invalid JSON") from None
         if response.status_code >= 400:
             raise ValueError("Stan rejected the request; check account access and title availability")
         parsed = require_object(payload, "provider response")

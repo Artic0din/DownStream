@@ -60,6 +60,11 @@ class StubResponse:
             raise requests.HTTPError(response=self)
 
 
+class NonJsonStubResponse(StubResponse):
+    def json(self) -> object:
+        raise json.JSONDecodeError("not JSON", "", 0)
+
+
 class StubSession:
     def __init__(self, responses: list[StubResponse]) -> None:
         self.responses = iter(responses)
@@ -1573,6 +1578,334 @@ def test_expired_paired_session_renews_through_the_login_service(tmp_path: Path)
     assert renew_call[2]["data"]["appName"] == "Stan-AndroidTV"
 
 
+def test_provider_denial_for_unexpired_paired_session_renews_and_retries(tmp_path: Path) -> None:
+    rejected = encoded_session(int(time.time()) + 10_000_000)
+    renewed = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    program = {"id": "6306086", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            NonJsonStubResponse(None, status_code=401, content=b""),
+            StubResponse({"jwToken": renewed}),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(None, None)
+
+    result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert result == program
+    assert [call[1] for call in instance.session.calls[1:]] == [
+        "https://api.stan.com.au/cat/v12/programs/6306086.json",
+        "https://api.stan.com.au/login/v1/sessions/app",
+        "https://api.stan.com.au/cat/v12/programs/6306086.json",
+    ]
+    catalogue_calls = [
+        call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")
+    ]
+    assert [call[2]["params"]["jwToken"] for call in catalogue_calls] == [rejected, renewed]
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == renewed
+
+
+def test_provider_denial_does_not_adopt_the_stale_persistence_baseline(tmp_path: Path) -> None:
+    stored = encoded_session(int(time.time()) + 7200)
+    rejected = encoded_session(int(time.time()) + 3600)
+    renewed = encoded_session(int(time.time()) + 10_800)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, stored)
+    program = {"id": "6306086", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=401),
+            StubResponse({"jwToken": renewed}),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(None, None)
+    instance._session_value = rejected
+    instance._cookie_token = rejected
+    instance._playback_token = rejected
+
+    result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert result == program
+    renewal_call = instance.session.calls[2]
+    assert renewal_call[2]["data"]["jwToken"] == rejected
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == renewed
+
+
+def test_provider_denial_retries_a_concurrent_in_memory_rotation_without_renewing(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rejected = encoded_session(int(time.time()) + 3600)
+    rotated = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    program = {"id": "6306086", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(login_endpoints()), StubResponse({"errors": []}, status_code=401), StubResponse(program)],
+    )
+    instance.authenticate(None, None)
+    original_request = instance.session.request
+    catalogue_calls = 0
+
+    def rotate_while_catalogue_request_is_in_flight(method: str, url: str, **kwargs: Any) -> StubResponse:
+        nonlocal catalogue_calls
+        response = original_request(method, url, **kwargs)
+        if url.endswith("/programs/6306086.json") and catalogue_calls == 0:
+            catalogue_calls += 1
+            with instance._token_lock:
+                instance._session_value = rotated
+                instance._cookie_token = rotated
+                instance._playback_token = rotated
+        return response
+
+    monkeypatch.setattr(instance.session, "request", rotate_while_catalogue_request_is_in_flight)
+
+    result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert result == program
+    requests_to_program = [
+        call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")
+    ]
+    assert [call[2]["params"]["jwToken"] for call in requests_to_program] == [rejected, rotated]
+    assert not any(call[1].endswith("/sessions/app") for call in instance.session.calls)
+
+
+def test_provider_denial_propagates_a_transient_peer_rotation_failure(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rejected = encoded_session(int(time.time()) + 3600)
+    peer_token = encoded_session(int(time.time()) + 30)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=401),
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=503),
+        ],
+    )
+    instance.authenticate(None, None)
+    write_paired_state(session_file, peer_token)
+    pairing_calls = 0
+
+    def fake_pair() -> None:
+        nonlocal pairing_calls
+        pairing_calls += 1
+
+    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+
+    with pytest.raises(ValueError, match="renewal failed"):
+        instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert pairing_calls == 0
+    renewal_calls = [call for call in instance.session.calls if call[1].endswith("/sessions/app")]
+    assert len(renewal_calls) == 1
+    assert renewal_calls[0][2]["data"]["jwToken"] == peer_token
+
+
+def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rejected = encoded_session(int(time.time()) + 10_000_000)
+    replacement = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    program = {"id": "6306086", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=403),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
+            StubResponse(login_endpoints()),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(None, None)
+    pairing_calls = 0
+
+    def fake_pair() -> None:
+        nonlocal pairing_calls
+        pairing_calls += 1
+        state = {
+            "jwToken": replacement,
+            "profileId": "paired-profile",
+            "clientId": "paired-client",
+            "deviceID": "paired-device",
+        }
+        instance._adopt_paired_session(state)
+        instance._store_session_state_best_effort(state, replace_rejected=True)
+
+    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+
+    result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert result == program
+    assert pairing_calls == 1
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == replacement
+
+
+def test_provider_denial_does_not_pair_during_a_transient_renewal_failure(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rejected = encoded_session(int(time.time()) + 10_000_000)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=401),
+            StubResponse({"errors": []}, status_code=503),
+        ],
+    )
+    instance.authenticate(None, None)
+    pairing_calls = 0
+
+    def fake_pair() -> None:
+        nonlocal pairing_calls
+        pairing_calls += 1
+
+    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+
+    with pytest.raises(ValueError, match="renewal failed"):
+        instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert pairing_calls == 0
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == rejected
+
+
+def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rejected = encoded_session(int(time.time()) + 3600)
+    replacement = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    program = {"id": "6306086", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=401),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(None, None)
+
+    def reauthenticate_then_deny(*args: Any, **kwargs: Any) -> str:
+        with instance._token_lock:
+            instance._session_value = replacement
+            instance._cookie_token = replacement
+            instance._paired = False
+            instance._session_generation += 1
+        raise SessionDeniedError("renewal denied")
+
+    pairing_calls = 0
+
+    def fake_pair() -> None:
+        nonlocal pairing_calls
+        pairing_calls += 1
+
+    monkeypatch.setattr(instance, "_renew_playback_session", reauthenticate_then_deny)
+    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+
+    result = instance._request_json(
+        "GET", "https://api.stan.com.au/cat/v12/programs/6306086.json"
+    )
+
+    assert result == program
+    assert pairing_calls == 0
+    assert instance._session_value == replacement
+    assert instance._paired is False
+
+
+def test_provider_denial_keeps_paired_identity_when_repair_pairing_fails(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rejected = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=401),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
+        ],
+    )
+    instance.authenticate(None, None)
+    original_identity = (
+        instance._paired_profile_id,
+        instance._paired_device_id,
+        instance._device_id,
+    )
+    monkeypatch.setattr(
+        instance,
+        "_pair_interactively",
+        lambda: (_ for _ in ()).throw(ValueError("pairing failed")),
+    )
+
+    with pytest.raises(ValueError, match="pairing failed"):
+        instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert instance._paired is True
+    assert instance._session_value == rejected
+    assert (instance._paired_profile_id, instance._paired_device_id, instance._device_id) == original_identity
+
+
+def test_provider_denial_retries_only_once_after_repair(tmp_path: Path) -> None:
+    rejected = encoded_session(int(time.time()) + 10_000_000)
+    renewed = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, rejected)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": []}, status_code=401),
+            StubResponse({"jwToken": renewed}),
+            StubResponse({"errors": []}, status_code=403),
+        ],
+    )
+    instance.authenticate(None, None)
+
+    with pytest.raises(ValueError, match="expired or access was denied"):
+        instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
+
+    assert sum(call[1].endswith("/sessions/app") for call in instance.session.calls) == 1
+
+
+def test_endpoint_configuration_denial_does_not_reenter_session_repair(monkeypatch: Any) -> None:
+    instance = service(
+        "6306086",
+        [StubResponse({"errors": []}, status_code=401), StubResponse({"errors": []}, status_code=401)],
+    )
+    instance._paired = True
+    repair_calls: list[str] = []
+    monkeypatch.setattr(
+        instance,
+        "_repair_rejected_paired_session",
+        lambda rejected_token: repair_calls.append(rejected_token),
+    )
+
+    with pytest.raises(ValueError, match="session expired or access was denied"):
+        instance._load_endpoints()
+
+    assert repair_calls == []
+    assert len(instance.session.calls) == 1
+
+
 def test_dead_paired_session_falls_back_to_cookies(tmp_path: Path) -> None:
     expired = encoded_session(int(time.time()) - 10)
     exchanged = encoded_session(int(time.time()) + 3600)
@@ -1710,6 +2043,36 @@ def test_paired_tracks_request_the_android_tv_stream_body(monkeypatch: Any, tmp_
     assert data["jwToken"] == "synthetic-playback-token"
     # The form body must override the session-level JSON content type.
     assert stream_call[2]["headers"] == {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+
+
+def test_paired_stream_denial_does_not_replay_its_rejected_form_body(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    program = {
+        "id": "6306086",
+        "title": "Example",
+        "programType": "movie",
+        "audioTracks": [{"language": "en", "channelSet": {"type": "stereo"}}],
+    }
+    instance = service("6306086", [StubResponse(program), StubResponse({"errors": []}, status_code=401)])
+    instance._paired = True
+    instance._paired_profile_id = "paired-profile"
+    instance._paired_device_id = "paired-device"
+    instance._device_id = "paired-client"
+    instance.track_request.codecs = [Video.Codec.AVC]
+    title = Movie("6306086", STAN, "Example", data={})
+    repair_calls: list[str] = []
+    monkeypatch.setattr(
+        instance,
+        "_repair_rejected_paired_session",
+        lambda rejected_token: repair_calls.append(rejected_token),
+    )
+
+    with pytest.raises(ValueError, match="session expired or access was denied"):
+        instance.get_tracks(title)
+
+    assert repair_calls == []
+    assert len(instance.session.calls) == 2
 
 
 def test_paired_playback_session_renews_near_expiry_and_persists(tmp_path: Path) -> None:
@@ -2502,6 +2865,24 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
     assert outcome == [renewed_token]
     # The renewal is made for the post-re-authentication session.
     assert requested == [refreshed_token]
+
+
+def test_same_identity_peer_rotation_preserves_the_stream_generation(tmp_path: Path) -> None:
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(login_endpoints()), StubResponse(login_endpoints())],
+    )
+    instance.authenticate(None, None)
+    peer_state = instance._read_session_state()
+    assert peer_state is not None
+    peer_state["jwToken"] = encoded_session(int(time.time()) + 7200)
+    before = instance._session_generation
+
+    instance._adopt_paired_session(peer_state)
+
+    assert instance._session_generation == before
 
 
 def test_the_identity_transition_is_marked_before_releasing_leases(tmp_path: Path) -> None:
