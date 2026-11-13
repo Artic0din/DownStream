@@ -976,7 +976,12 @@ def test_search_without_items_yields_nothing() -> None:
                     "data": {
                         "id": "results-collection",
                         "type": "collection",
-                        "meta": {"itemsCurrentPage": 1, "itemsPageSize": 25, "itemsTotalPages": 0, "itemsTotalResults": 0},
+                        "meta": {
+                            "itemsCurrentPage": 1,
+                            "itemsPageSize": 25,
+                            "itemsTotalPages": 0,
+                            "itemsTotalResults": 0,
+                        },
                     },
                     "included": [],
                 }

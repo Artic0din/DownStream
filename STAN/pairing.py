@@ -74,7 +74,9 @@ class DevicePairing:
 
     def start(self) -> None:
         """Mint the guest session and its activation code."""
-        guest = _object(_form_post(self._session, f"{self._login_url}/sessions/guest", self._device).json(), "guest session")
+        guest = _object(
+            _form_post(self._session, f"{self._login_url}/sessions/guest", self._device).json(), "guest session"
+        )
         guest_token = _string(guest.get("jwToken"), "guest session token")
         activation = _object(
             _form_post(

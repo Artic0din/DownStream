@@ -248,9 +248,7 @@ def test_search_falls_back_after_direct_transport_failure_and_normalizes_query()
 
     results = list(service.search())
 
-    assert [(result.title, result.url) for result in results] == [
-        ("NCIS: Sydney", "https://10.com.au/ncis-sydney")
-    ]
+    assert [(result.title, result.url) for result in results] == [("NCIS: Sydney", "https://10.com.au/ncis-sydney")]
     assert session.calls[-1] == (
         "GET",
         SEARCH_URL,
@@ -292,9 +290,7 @@ def test_search_parser_allows_assignment_delimiter_inside_json_string() -> None:
 
     results = list(service.search())
 
-    assert [(result.title, result.description) for result in results] == [
-        ("NCIS", "Text containing }; safely")
-    ]
+    assert [(result.title, result.description) for result in results] == [("NCIS", "Text containing }; safely")]
 
 
 @pytest.mark.parametrize(
@@ -357,9 +353,7 @@ def write_session(path: Path, state: dict[str, object]) -> None:
     path.chmod(0o600)
 
 
-def test_authenticate_reuses_a_fresh_private_session(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_authenticate_reuses_a_fresh_private_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
         session_path,
@@ -471,9 +465,7 @@ def test_authenticate_rejects_a_refresh_response_without_a_new_access_token(
     assert json.loads(session_path.read_text()) == saved
 
 
-def test_authenticate_pairs_when_saved_refresh_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_authenticate_pairs_when_saved_refresh_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
         session_path,
@@ -608,9 +600,7 @@ def test_authenticated_get_adds_only_bearer_auth_without_mutating_the_session() 
     assert session.headers == {}
 
 
-def test_authenticated_get_repairs_a_rejected_session_once(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_authenticated_get_repairs_a_rejected_session_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
         session_path,
@@ -643,17 +633,11 @@ def test_authenticated_get_repairs_a_rejected_session_once(
         ("POST", REFRESH_URL),
         ("GET", url),
     ]
-    assert session.calls[0][2]["headers"] == {
-        "Authorization": "Bearer rejected-access"
-    }
-    assert session.calls[2][2]["headers"] == {
-        "Authorization": "Bearer repaired-access"
-    }
+    assert session.calls[0][2]["headers"] == {"Authorization": "Bearer rejected-access"}
+    assert session.calls[2][2]["headers"] == {"Authorization": "Bearer repaired-access"}
 
 
-def test_authenticated_get_stops_after_one_repair(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_authenticated_get_stops_after_one_repair(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
         session_path,
@@ -994,9 +978,7 @@ def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     assert not video.OnSegmentFilter(SimpleNamespace(uri="https://cdn.example.invalid/content.ts"))
 
 
-def test_tracks_repairs_a_rejected_playback_session(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_tracks_repairs_a_rejected_playback_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
         session_path,

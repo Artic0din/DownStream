@@ -347,9 +347,7 @@ class HAYU(Service):
             episode = self.episode(self.content_id)
             show = require_object(episode.get("show"), "episode show")
             show_title, items = self.show_titles(identifier(show.get("id"), "episode show ID"))
-        return Series(
-            [self.episode_title(item, show_title) for item in items if self.is_episode(item)]
-        )
+        return Series([self.episode_title(item, show_title) for item in items if self.is_episode(item)])
 
     def show_titles(self, show_id: str) -> tuple[str, list[JsonObject]]:
         response = self.session.get(self.endpoint("show", show_id=show_id))

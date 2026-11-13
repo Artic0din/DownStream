@@ -619,7 +619,10 @@ def test_get_titles_maps_a_show_to_every_season_episode() -> None:
 def test_get_titles_episode_url_lists_the_whole_show() -> None:
     service = make_service(
         {
-            ("GET", "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web"): episode_payload(),
+            (
+                "GET",
+                "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web",
+            ): episode_payload(),
             ("GET", "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web"): show_payload(),
             ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
                 season_item("30034472282", 0, "All Hands on Deck"),

@@ -1797,6 +1797,7 @@ def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
     assert service.access_token == refreshed_token
     assert captured_fds, "mkstemp must have run"
     import os as os_module
+
     for fd in captured_fds:
         with pytest.raises(OSError):
             os_module.fstat(fd)

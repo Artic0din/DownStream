@@ -89,7 +89,9 @@ class _SessionFileLock:
             self._thread_lock.release()
             if timeout >= 0:
                 return False
-            raise _SessionFileBusyError(f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes")
+            raise _SessionFileBusyError(
+                f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes"
+            )
         self._depth += 1
         return True
 
@@ -618,9 +620,7 @@ class BINGE(Service):
                         )
                     else:
                         if not refreshed:
-                            raise RefreshDeferred(
-                                "Binge session refresh deferred; another run holds the session file"
-                            )
+                            raise RefreshDeferred("Binge session refresh deferred; another run holds the session file")
         return self.access_token
 
     @staticmethod

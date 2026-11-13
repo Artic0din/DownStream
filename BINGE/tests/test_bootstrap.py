@@ -141,9 +141,7 @@ def test_write_session_file_refuses_to_clobber_a_late_destination(
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "racer"}
 
 
-def test_write_session_file_installs_without_hardlink_support(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_write_session_file_installs_without_hardlink_support(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "session.json"
 
     def no_hardlinks(src: str, dst: str, **kwargs: object) -> None:
@@ -157,9 +155,7 @@ def test_write_session_file_installs_without_hardlink_support(
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
-def test_write_session_file_fallback_still_refuses_to_clobber(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_write_session_file_fallback_still_refuses_to_clobber(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "session.json"
     target.write_text('{"token": "existing"}', encoding="utf-8")
 
@@ -174,9 +170,7 @@ def test_write_session_file_fallback_still_refuses_to_clobber(
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "existing"}
 
 
-def test_write_session_file_ignores_a_parent_swapped_mid_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_write_session_file_ignores_a_parent_swapped_mid_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     decoy = tmp_path / "decoy"
@@ -250,14 +244,10 @@ def test_write_session_file_keeps_private_mode_under_a_restrictive_umask(
     previous_umask = os.umask(0o777)
     try:
         fallback_target = tmp_path / "fallback.json"
-        bootstrap._write_session_file(
-            fallback_target, token="new-token", device_id="device", profile=None, force=False
-        )
+        bootstrap._write_session_file(fallback_target, token="new-token", device_id="device", profile=None, force=False)
         linked_target = tmp_path / "linked.json"
         monkeypatch.undo()
-        bootstrap._write_session_file(
-            linked_target, token="new-token", device_id="device", profile=None, force=False
-        )
+        bootstrap._write_session_file(linked_target, token="new-token", device_id="device", profile=None, force=False)
     finally:
         os.umask(previous_umask)
 

@@ -76,7 +76,9 @@ class _SessionFileLock:
             self._thread_lock.release()
             if timeout >= 0:
                 return False
-            raise _SessionFileBusyError(f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes")
+            raise _SessionFileBusyError(
+                f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes"
+            )
         self._depth += 1
         return True
 

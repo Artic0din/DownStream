@@ -1603,9 +1603,7 @@ def test_provider_denial_for_unexpired_paired_session_renews_and_retries(tmp_pat
         "https://api.stan.com.au/login/v1/sessions/app",
         "https://api.stan.com.au/cat/v12/programs/6306086.json",
     ]
-    catalogue_calls = [
-        call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")
-    ]
+    catalogue_calls = [call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")]
     assert [call[2]["params"]["jwToken"] for call in catalogue_calls] == [rejected, renewed]
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == renewed
 
@@ -1671,16 +1669,12 @@ def test_provider_denial_retries_a_concurrent_in_memory_rotation_without_renewin
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert result == program
-    requests_to_program = [
-        call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")
-    ]
+    requests_to_program = [call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")]
     assert [call[2]["params"]["jwToken"] for call in requests_to_program] == [rejected, rotated]
     assert not any(call[1].endswith("/sessions/app") for call in instance.session.calls)
 
 
-def test_provider_denial_propagates_a_transient_peer_rotation_failure(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_provider_denial_propagates_a_transient_peer_rotation_failure(tmp_path: Path, monkeypatch: Any) -> None:
     rejected = encoded_session(int(time.time()) + 3600)
     peer_token = encoded_session(int(time.time()) + 30)
     session_file = tmp_path / "stan-session.json"
@@ -1713,9 +1707,7 @@ def test_provider_denial_propagates_a_transient_peer_rotation_failure(
     assert renewal_calls[0][2]["data"]["jwToken"] == peer_token
 
 
-def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(tmp_path: Path, monkeypatch: Any) -> None:
     rejected = encoded_session(int(time.time()) + 10_000_000)
     replacement = encoded_session(int(time.time()) + 3600)
     session_file = tmp_path / "stan-session.json"
@@ -1755,9 +1747,7 @@ def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == replacement
 
 
-def test_provider_denial_does_not_pair_during_a_transient_renewal_failure(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_provider_denial_does_not_pair_during_a_transient_renewal_failure(tmp_path: Path, monkeypatch: Any) -> None:
     rejected = encoded_session(int(time.time()) + 10_000_000)
     session_file = tmp_path / "stan-session.json"
     write_paired_state(session_file, rejected)
@@ -1820,9 +1810,7 @@ def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
     monkeypatch.setattr(instance, "_renew_playback_session", reauthenticate_then_deny)
     monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
 
-    result = instance._request_json(
-        "GET", "https://api.stan.com.au/cat/v12/programs/6306086.json"
-    )
+    result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert result == program
     assert pairing_calls == 0
@@ -1830,9 +1818,7 @@ def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
     assert instance._paired is False
 
 
-def test_provider_denial_keeps_paired_identity_when_repair_pairing_fails(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_provider_denial_keeps_paired_identity_when_repair_pairing_fails(tmp_path: Path, monkeypatch: Any) -> None:
     rejected = encoded_session(int(time.time()) + 3600)
     session_file = tmp_path / "stan-session.json"
     write_paired_state(session_file, rejected)
@@ -1977,7 +1963,11 @@ def test_pairing_bootstraps_without_any_stored_credentials(tmp_path: Path) -> No
     assert stored["profileId"] == "approved-profile"
     assert session_file.stat().st_mode & 0o777 == 0o600
     # The guest session and activation code mirror the TV client's mint.
-    guest_call, activation_call, renew_call = instance.session.calls[1], instance.session.calls[2], instance.session.calls[4]
+    guest_call, activation_call, renew_call = (
+        instance.session.calls[1],
+        instance.session.calls[2],
+        instance.session.calls[4],
+    )
     assert guest_call[1].endswith("/sessions/guest")
     assert guest_call[2]["data"]["appName"] == "Stan-AndroidTV"
     assert guest_call[2]["data"]["clientId"] == stored["clientId"]
@@ -2045,9 +2035,7 @@ def test_paired_tracks_request_the_android_tv_stream_body(monkeypatch: Any, tmp_
     assert stream_call[2]["headers"] == {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
 
 
-def test_paired_stream_denial_does_not_replay_its_rejected_form_body(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_paired_stream_denial_does_not_replay_its_rejected_form_body(monkeypatch: Any, tmp_path: Path) -> None:
     program = {
         "id": "6306086",
         "title": "Example",
@@ -2118,7 +2106,9 @@ def test_paired_renewal_rejects_a_denied_session() -> None:
     # renewal failures (Kody review on #219).
     session = StubSession([StubResponse({"errors": []}, status_code=403)])
     with pytest.raises(SessionDeniedError, match="re-pair"):
-        renew_paired_token(session, "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"}, "token", "profile")
+        renew_paired_token(
+            session, "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"}, "token", "profile"
+        )
 
 
 def test_pairing_poll_treats_transient_denials_as_pending() -> None:
@@ -2149,7 +2139,9 @@ def test_stored_session_with_an_invalid_profile_falls_back_to_cookies(tmp_path: 
     # A state file without a usable profile cannot be adopted, and the
     # rejection must not abort authentication.
     session_file.write_text(
-        json.dumps({"jwToken": encoded_session(int(time.time()) + 3600), "profileId": 7, "clientId": "c", "deviceID": "d"}),
+        json.dumps(
+            {"jwToken": encoded_session(int(time.time()) + 3600), "profileId": 7, "clientId": "c", "deviceID": "d"}
+        ),
         encoding="utf-8",
     )
     instance = paired_service(
@@ -2245,7 +2237,7 @@ def test_stream_request_follows_the_post_mint_identity_snapshot(monkeypatch: Any
     instance._playback_session = minting_then_reauthenticated  # type: ignore[method-assign]
     # The lease's weak provider cannot wrap a plain function; this test
     # exercises the identity snapshot, not weak-reference mechanics.
-    monkeypatch.setattr(stan_module, "_weak_token_provider", lambda method: (lambda: method()))
+    monkeypatch.setattr(stan_module, "_weak_token_provider", lambda method: lambda: method())
 
     class DummyLease:
         def __init__(self, *args: object, **kwargs: object) -> None:
@@ -3108,6 +3100,8 @@ def test_the_common_access_token_lookup_survives_mixed_case_header_names(monkeyp
 
     (kwargs,) = lease_kwargs
     assert kwargs["common_access_token"] == "mixed-case-cat"
+
+
 def test_a_failed_pairing_store_does_not_strand_the_adopted_token(monkeypatch: Any, tmp_path: Path) -> None:
     # #169: the bootstrap is already spent when the store runs, so a disk
     # error must not strand the only durable token — adopt first, warn.
@@ -3239,9 +3233,7 @@ def test_a_failed_endpoint_load_during_restore_still_persists_the_renewed_token(
     assert stored["jwToken"] == renewed
 
 
-def test_renewal_persistence_recovers_after_a_failed_initial_store(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_renewal_persistence_recovers_after_a_failed_initial_store(monkeypatch: Any, tmp_path: Path) -> None:
     # A failed initial store leaves no baseline, and the guarded renewal
     # store must not then refuse forever: a missing session file can be
     # created, an existing unverifiable one is not overwritten.
@@ -3304,9 +3296,7 @@ def test_a_missing_session_file_after_a_baseline_skips_persistence_without_crash
     assert instance._playback_session() == renewed
 
 
-def test_recovery_never_overwrites_an_unverifiable_existing_file(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_recovery_never_overwrites_an_unverifiable_existing_file(monkeypatch: Any, tmp_path: Path) -> None:
     # A file the reader rejects (unsafe permissions here) may belong to
     # another pairing; without a baseline, recovery must not replace it.
     paired_token = encoded_session(int(time.time()) + 3600)
@@ -3339,7 +3329,9 @@ def test_recovery_never_overwrites_an_unverifiable_existing_file(
     monkeypatch.setattr(stan_module.tempfile, "mkstemp", mkstemp_failing_once_then_recovering)
     instance.authenticate(None, None)
     # An unverifiable file (unsafe permissions) appears at the path.
-    session_file.write_text(json.dumps({"jwToken": "other-pairing", "profileId": "p", "clientId": "c", "deviceID": "d"}))
+    session_file.write_text(
+        json.dumps({"jwToken": "other-pairing", "profileId": "p", "clientId": "c", "deviceID": "d"})
+    )
     session_file.chmod(0o644)
 
     instance._playback_token_expiry = time.time() - 1
@@ -3392,9 +3384,7 @@ def test_recovery_honours_the_in_memory_identity_guard(monkeypatch: Any, tmp_pat
     assert not session_file.exists()
 
 
-def test_recovery_survives_a_persistently_failing_filesystem(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_recovery_survives_a_persistently_failing_filesystem(monkeypatch: Any, tmp_path: Path) -> None:
     # The in-memory token is already renewed; a filesystem that is still
     # full during recovery must warn and continue, never abort playback.
     paired_token = encoded_session(int(time.time()) + 3600)
@@ -3431,9 +3421,7 @@ def test_recovery_survives_a_persistently_failing_filesystem(
     assert instance._playback_session() == second_renewed
 
 
-def test_a_crashed_recovery_write_leaves_no_truncated_file(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_crashed_recovery_write_leaves_no_truncated_file(monkeypatch: Any, tmp_path: Path) -> None:
     # A write that dies mid-serialization must not leave a partial file at
     # the final path: an existing path would block every later recovery.
     paired_token = encoded_session(int(time.time()) + 3600)
@@ -3476,9 +3464,9 @@ def test_a_crashed_recovery_write_leaves_no_truncated_file(
     # No truncated file may remain at the final path: the temporary is
     # unlinked and the final path is only ever linked from a complete write.
     assert not session_file.exists()
-def test_a_renewal_does_not_clobber_a_newer_pairing_written_mid_flight(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+
+
+def test_a_renewal_does_not_clobber_a_newer_pairing_written_mid_flight(monkeypatch: Any, tmp_path: Path) -> None:
     # Another process can land a different pairing between our read and our
     # write; a renewal during the expired-restore may not overwrite it.
     stored = encoded_session(int(time.time()) - 10)
@@ -3510,9 +3498,7 @@ def test_a_renewal_does_not_clobber_a_newer_pairing_written_mid_flight(
     assert json.loads(session_file.read_text(encoding="utf-8"))["clientId"] == "foreign-client"
 
 
-def test_a_failed_session_store_does_not_leak_the_descriptor(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_failed_session_store_does_not_leak_the_descriptor(monkeypatch: Any, tmp_path: Path) -> None:
     # A failed fchmod in the raw store must close the mkstemp descriptor;
     # repeated failures must not exhaust file descriptors.
     stored = encoded_session(int(time.time()) - 10)
@@ -3544,6 +3530,7 @@ def test_a_failed_session_store_does_not_leak_the_descriptor(
     instance.authenticate(None, None)
 
     import os as os_module
+
     assert captured_fds, "mkstemp must have run"
     for fd in captured_fds:
         with pytest.raises(OSError):
@@ -3577,15 +3564,14 @@ def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
     monkeypatch.setattr(stan_module.tempfile, "mkstemp", failing_mkstemp)
 
     import logging as logging_module
+
     with caplog.at_level(logging_module.WARNING, logger="STAN"):
         instance.authenticate(None, None)
 
     assert "re-pair" in caplog.text or "re-pairs" in caplog.text
 
 
-def test_a_fresh_pairing_replaces_a_rejected_session_file(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_fresh_pairing_replaces_a_rejected_session_file(monkeypatch: Any, tmp_path: Path) -> None:
     # A malformed or insecure session file is why the pairing ran at all;
     # the fresh pairing must replace it instead of being blocked forever.
     paired_token = encoded_session(int(time.time()) + 3600)
@@ -3613,9 +3599,7 @@ def test_a_fresh_pairing_replaces_a_rejected_session_file(
     assert session_file.stat().st_mode & 0o777 == 0o600
 
 
-def test_a_fresh_pairing_does_not_clobber_a_valid_file_appearing_mid_flight(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_fresh_pairing_does_not_clobber_a_valid_file_appearing_mid_flight(monkeypatch: Any, tmp_path: Path) -> None:
     # The rejected file may be replaced by a concurrent process's VALID
     # pairing before our write lands; that file wins.
     paired_token = encoded_session(int(time.time()) + 3600)
@@ -3652,9 +3636,7 @@ def test_a_fresh_pairing_does_not_clobber_a_valid_file_appearing_mid_flight(
     assert foreign["jwToken"] == encoded_session(int(time.time()) + 10800) or foreign["jwToken"] != renewed_token
 
 
-def test_the_first_pairing_persists_without_hard_link_support(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_the_first_pairing_persists_without_hard_link_support(monkeypatch: Any, tmp_path: Path) -> None:
     # FAT-style filesystems reject hard links even when creation and rename
     # work; the first pairing must still persist through the fallback.
     paired_token = encoded_session(int(time.time()) + 3600)
@@ -3685,9 +3667,7 @@ def test_the_first_pairing_persists_without_hard_link_support(
     assert stored["jwToken"] == renewed_token
 
 
-def test_a_foreign_pairing_that_wins_the_link_is_never_overwritten_later(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_foreign_pairing_that_wins_the_link_is_never_overwritten_later(monkeypatch: Any, tmp_path: Path) -> None:
     # Another process publishes a foreign pairing between our read and our
     # link; it must survive not just the collision but every later renewal
     # of this instance's session.
@@ -3737,9 +3717,7 @@ def test_a_foreign_pairing_that_wins_the_link_is_never_overwritten_later(
     assert stored["jwToken"] == foreign_token
 
 
-def test_recovery_skips_persistence_without_hard_link_support(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_recovery_skips_persistence_without_hard_link_support(monkeypatch: Any, tmp_path: Path) -> None:
     # Baseline-free recovery is best-effort: on a filesystem that rejects
     # hard links it must skip rather than replace an unverified target —
     # os.replace is not no-clobber, and the in-process lock cannot see
@@ -3826,9 +3804,7 @@ def test_a_repair_pairing_persists_over_a_rejected_file_with_a_retained_baseline
     assert stored["profileId"] == "approved-profile"
 
 
-def test_a_pairing_after_a_refused_renewal_replaces_the_dead_session_file(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_pairing_after_a_refused_renewal_replaces_the_dead_session_file(monkeypatch: Any, tmp_path: Path) -> None:
     # The stored session is structurally valid but the login service refuses
     # its renewal: authenticate pairs afresh, and that pairing must replace
     # the dead token on disk instead of being blocked by its readability.
@@ -3860,9 +3836,7 @@ def test_a_pairing_after_a_refused_renewal_replaces_the_dead_session_file(
     assert stored["jwToken"] == renewed_token
 
 
-def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(monkeypatch: Any, tmp_path: Path) -> None:
     # A peer may install a renewed rotation of the refused session in the
     # gap between the store's entry check and the link: the re-verify must
     # refuse to replace it with the fresh pairing.
@@ -3892,8 +3866,14 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(
 
     def link_installs_peer_rotation_first(source: object, destination: object) -> None:
         session_file.write_text(
-            json.dumps({"jwToken": peer_rotation, "profileId": "paired-profile",
-                        "clientId": "paired-client", "deviceID": "paired-device"}),
+            json.dumps(
+                {
+                    "jwToken": peer_rotation,
+                    "profileId": "paired-profile",
+                    "clientId": "paired-client",
+                    "deviceID": "paired-device",
+                }
+            ),
             encoding="utf-8",
         )
         session_file.chmod(0o600)

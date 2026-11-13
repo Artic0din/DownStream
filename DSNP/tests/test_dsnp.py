@@ -992,7 +992,9 @@ def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog:
         caplog.at_level(logging.INFO, logger="DSNP"),
         patch.object(service, "_web_client", return_value=("client-id", "client-key")),
         patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_restore_session", side_effect=lambda *_args, **_kwargs: events.append("restore") or restored),
+        patch.object(
+            service, "_restore_session", side_effect=lambda *_args, **_kwargs: events.append("restore") or restored
+        ),
         patch.object(
             service,
             "_graphql_response",

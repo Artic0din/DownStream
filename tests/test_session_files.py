@@ -55,9 +55,7 @@ def test_write_private_json_keeps_saved_state_when_parent_is_not_readable(tmp_pa
         session_directory.chmod(0o700)
 
 
-def test_write_private_json_does_not_close_transferred_descriptor_on_directory_sync_failure(
-    tmp_path, monkeypatch
-):
+def test_write_private_json_does_not_close_transferred_descriptor_on_directory_sync_failure(tmp_path, monkeypatch):
     session_path = tmp_path / "provider.json"
     real_open = os.open
     real_close = os.close

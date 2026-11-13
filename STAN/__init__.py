@@ -103,7 +103,9 @@ class _SessionFileLock:
             self._thread_lock.release()
             if timeout >= 0:
                 return False
-            raise _SessionFileBusyError(f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes")
+            raise _SessionFileBusyError(
+                f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes"
+            )
         self._depth += 1
         return True
 
@@ -438,9 +440,7 @@ class STAN(Service):
             if os.path.exists(temporary_path):
                 os.unlink(temporary_path)
 
-    def _store_session_state_best_effort(
-        self, state: JsonObject, *, replace_rejected: bool = False
-    ) -> None:
+    def _store_session_state_best_effort(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
         """Persist a freshly adopted session without ever stranding its token.
 
         The token is already installed in memory when this runs, so the
@@ -651,9 +651,15 @@ class STAN(Service):
             raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
         if response.status_code >= 400:
             raise ValueError("Stan profile request failed; check account access")
-        parsed_profiles = [require_object(raw_profile, "profile") for raw_profile in require_list(payload, "profile list")]
+        parsed_profiles = [
+            require_object(raw_profile, "profile") for raw_profile in require_list(payload, "profile list")
+        ]
         selected: JsonObject | None = next(
-            (profile for profile in parsed_profiles if self._cookie_profile_id and profile.get("id") == self._cookie_profile_id),
+            (
+                profile
+                for profile in parsed_profiles
+                if self._cookie_profile_id and profile.get("id") == self._cookie_profile_id
+            ),
             None,
         )
         if selected is None:
@@ -840,9 +846,7 @@ class STAN(Service):
             # beat (heartbeat) or fails fast with a retryable error
             # (foreground) instead of sending an invalid credential to
             # /streams or /update (Kody review on #219).
-            raise RenewalDeferred(
-                "Stan session renewal deferred; another session operation holds the session file"
-            )
+            raise RenewalDeferred("Stan session renewal deferred; another session operation holds the session file")
         try:
             stored = self._read_session_state()
             stored_token = stored.get("jwToken") if stored else None
@@ -914,8 +918,10 @@ class STAN(Service):
                 raise ValueError("Stan session renewal returned an already expired token")
             with self._token_lock:
                 identity_intact = (
-                    token == self._playback_token or token == self._cookie_token
-                ) and self._paired and self._device_id == client_id
+                    (token == self._playback_token or token == self._cookie_token)
+                    and self._paired
+                    and self._device_id == client_id
+                )
                 identity_intact = identity_intact and self._paired_profile_id == profile_id
                 identity_intact = identity_intact and self._paired_device_id == device_id
                 if not identity_intact:
@@ -971,9 +977,7 @@ class STAN(Service):
             repair_generation = self._session_generation
             stored = self._read_session_state()
             stored_token = stored.get("jwToken") if stored is not None else None
-            persisted_token = (
-                self._persisted_state.get("jwToken") if self._persisted_state is not None else None
-            )
+            persisted_token = self._persisted_state.get("jwToken") if self._persisted_state is not None else None
             if (
                 isinstance(stored_token, str)
                 and stored_token
@@ -1025,10 +1029,7 @@ class STAN(Service):
             # The file rotated since the refusal: another process renewed,
             # and its live token is never replaced.
             return False
-        return all(
-            stored_now.get(key) == baseline.get(key)
-            for key in ("profileId", "clientId", "deviceID")
-        )
+        return all(stored_now.get(key) == baseline.get(key) for key in ("profileId", "clientId", "deviceID"))
 
     def _store_session_state_locked(
         self,
@@ -1091,10 +1092,7 @@ class STAN(Service):
                     # The file vanished or became unreadable: skip, never
                     # abort the renewal that is about to play.
                     return
-                if any(
-                    current.get(key) != persisted.get(key)
-                    for key in ("profileId", "clientId", "deviceID")
-                ):
+                if any(current.get(key) != persisted.get(key) for key in ("profileId", "clientId", "deviceID")):
                     # Another pairing superseded the file; never overwrite it.
                     return
                 if current.get("jwToken") != persisted.get("jwToken"):
@@ -1173,7 +1171,8 @@ class STAN(Service):
                     return
                 except OSError as error:
                     logging.getLogger("STAN").warning(
-                        "Stan paired session could not be stored; the next run restores the previous state or re-pairs: %s", error
+                        "Stan paired session could not be stored; the next run restores the previous state or re-pairs: %s",
+                        error,
                     )
                     return
                 if not published and not path.exists():
@@ -1188,10 +1187,7 @@ class STAN(Service):
                     stored_now = self._read_session_state()
                     if stored_now is None:
                         return
-                    if all(
-                        stored_now.get(key) == state.get(key)
-                        for key in ("profileId", "clientId", "deviceID")
-                    ):
+                    if all(stored_now.get(key) == state.get(key) for key in ("profileId", "clientId", "deviceID")):
                         self._persisted_state = dict(stored_now)
                     return
                 self._persisted_state = dict(state)
@@ -1547,9 +1543,7 @@ class STAN(Service):
             if capture_headers is not None:
                 # Normalize names to lower case so the caller's lookup does
                 # not depend on the transport's header casing.
-                capture_headers.update(
-                    {str(name).lower(): value for name, value in response.headers.items()}
-                )
+                capture_headers.update({str(name).lower(): value for name, value in response.headers.items()})
         except requests.RequestException:
             raise ValueError("Stan network request failed or returned invalid JSON") from None
         if response.status_code in {401, 403} and rejected_token:

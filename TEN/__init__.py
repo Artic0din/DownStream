@@ -72,11 +72,7 @@ class TEN(Service):
 
     def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
         now = time.time()
-        if (
-            not force
-            and self.access_token is not None
-            and self._access_token_expires_at > now + TOKEN_EXPIRY_MARGIN
-        ):
+        if not force and self.access_token is not None and self._access_token_expires_at > now + TOKEN_EXPIRY_MARGIN:
             return
 
         session_path = self._session_path()
@@ -84,15 +80,8 @@ class TEN(Service):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
                 access_token, expires_at = self._session_identity(state)
-                another_job_refreshed = (
-                    force
-                    and self.access_token is not None
-                    and access_token != self.access_token
-                )
-                if (
-                    (not force or another_job_refreshed)
-                    and expires_at > time.time() + TOKEN_EXPIRY_MARGIN
-                ):
+                another_job_refreshed = force and self.access_token is not None and access_token != self.access_token
+                if (not force or another_job_refreshed) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
                     self._install_session(state)
                     return
                 try:
@@ -155,9 +144,7 @@ class TEN(Service):
         if response.status_code in {400, 401, 403}:
             return None
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
-            raise RequestException(
-                f"TEN session refresh temporarily failed with HTTP {response.status_code}"
-            )
+            raise RequestException(f"TEN session refresh temporarily failed with HTTP {response.status_code}")
         if response.status_code != 200:
             raise ValueError(f"TEN session refresh failed with HTTP {response.status_code}")
         try:
@@ -268,9 +255,7 @@ class TEN(Service):
     def _has_catalogue_metadata(page_data: dict[str, Any]) -> bool:
         video = page_data.get("video")
         return bool(page_data.get("seasonList")) or (
-            isinstance(video, dict)
-            and isinstance(video.get("showUrlCode"), str)
-            and bool(video["showUrlCode"])
+            isinstance(video, dict) and isinstance(video.get("showUrlCode"), str) and bool(video["showUrlCode"])
         )
 
     def search(self) -> Generator[SearchResult, None, None]:

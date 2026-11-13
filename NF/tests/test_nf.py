@@ -371,9 +371,7 @@ def test_get_titles_cached_replaces_an_unreadable_nf_cache(
     assert service.title_cache.cacher.get(cache_key).data[0].name == "The Movie"
 
 
-def test_get_titles_cached_serializes_same_nf_cache_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_get_titles_cached_serializes_same_nf_cache_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     active = 0
     maximum_active = 0
     counter_lock = threading.Lock()

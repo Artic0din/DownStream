@@ -111,16 +111,12 @@ def _write_session_file(path: Path, *, token: str, device_id: str, profile: str 
     # descriptor: swapping path.parent for a symlink after validation cannot
     # redirect the token into another directory (such as the repository).
     # O_PATH needs only search permission, so use it where the platform has it.
-    directory_fd = os.open(
-        path.parent, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
-    )
+    directory_fd = os.open(path.parent, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0))
     # A fixed-length temporary name stays under the 255-byte component limit no
     # matter how long the destination basename is.
     temporary_name = f".session-{uuid.uuid4().hex}.tmp"
     try:
-        file_descriptor = os.open(
-            temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd
-        )
+        file_descriptor = os.open(temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
         installed = False
         try:
             os.fchmod(file_descriptor, 0o600)
