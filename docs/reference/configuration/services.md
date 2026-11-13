@@ -206,7 +206,7 @@ list.
     `dashboard.key` on a server that started without one, or any command-line flag needs a
     restart, and the log says so. A reload that removes `dashboard.key` closes the dashboard: its
     routes answer `404` and an open `/api/dashboard/events` connection ends. A new
-    `global_speed_limit` applies to jobs that start after the reload; running jobs keep their share. Windows has no `SIGHUP`: restart the server there.
+    `global_speed_limit` applies to jobs that start after the reload; running jobs keep their share.
 
 `server_cdm` decides whether the server runs the CDM licensing for that API key. Set it to
 `true` to enable every service, or to a list of service tags to enable only those. It is `false`
