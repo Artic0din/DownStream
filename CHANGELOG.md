@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Paramount+ Android TV pairing with owner-only cookie persistence and exported Paramount+ cookies as a fallback; title search now requires authentication like playback.
 - Added 9Now TV device pairing with owner-only saved sessions, automatic access-token renewal, and automatic re-pairing after the saved device session is revoked.
 - Added ABC iview TV pairing with private linked-device persistence, per-run revocation checks, and automatic re-pairing after remote unlink.
 - Added Binge TV device pairing: when the configured private session file is missing or denied, BINGE now prints a Hubbl approval URL and code, stores the approved OAuth session with mode `0600`, and renews it through Auth0 without browser-token capture. Live browser approval and two consecutive OAuth renewals completed successfully.

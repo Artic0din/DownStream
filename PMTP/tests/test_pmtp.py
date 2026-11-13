@@ -1010,49 +1010,6 @@ class TestConfigFallback:
         assert [i["contentId"] for i in items] == ["b1", "b2"]
 
 
-class TestAuthenticateCredentialGuard:
-    """#176: authenticate() with no credential must fail clearly, not AttributeError."""
-
-    def make_auth_service(self, *responses: FakeResponse) -> PMTP:
-        service = make_service()
-        service.region = "US"
-        service.endpoints = {
-            "login": "https://example.test/login",
-            "login_status": "https://example.test/status",
-        }
-        service.cache = SimpleNamespace(get=lambda key: SimpleNamespace(data=None, set=lambda *args, **kwargs: None))
-        service.client = FakeClient(*responses)
-        service.client.cookies = {}
-        return service
-
-    def test_missing_credential_fails_with_clear_message(self) -> None:
-        service = self.make_auth_service()
-        with pytest.raises(EnvironmentError, match="credential"):
-            service.authenticate(cookies=None, credential=None)
-
-    def test_missing_credential_does_not_touch_cache_or_network(self) -> None:
-        service = self.make_auth_service()
-        cache_keys: list[str] = []
-        service.cache = SimpleNamespace(
-            get=lambda key: cache_keys.append(key) or SimpleNamespace(data=None, set=lambda *args, **kwargs: None)
-        )
-        with pytest.raises(EnvironmentError):
-            service.authenticate(cookies=None, credential=None)
-        assert cache_keys == []
-        assert service.client.calls == []
-
-    def test_credential_path_logs_in_and_checks_status(self) -> None:
-        service = self.make_auth_service(
-            FakeResponse({"success": True}),
-            FakeResponse({"isLoggedIn": True, "maskedEmail": "u@example.com"}),
-        )
-        credential = SimpleNamespace(sha1="abc123", username="u", password="p")
-        service.authenticate(cookies=None, credential=credential)
-        methods = [call[0] for call in service.client.calls]
-        assert methods == ["POST", "GET"]
-        assert service.client.calls[0][1] == "https://example.test/login"
-
-
 class TestAppSecretConfig:
     """#184: the app secret always comes from config, never a hardcoded default."""
 

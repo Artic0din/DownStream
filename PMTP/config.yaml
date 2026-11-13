@@ -24,6 +24,10 @@ device:
   platform: PPINTL_AndroidApp
   app_version: "17.2.0"
 
+pairing:
+  approval_url: https://www.paramountplus.com/activate/androidtv/
+  device_name: SHIELD Android TV
+
 # Streaming settings
 streaming:
   rows: 30

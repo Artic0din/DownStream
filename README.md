@@ -67,7 +67,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✗ |
 | `NF` | Netflix | ✓ | ✗ | ✓ | ✓ |
 | `NINE` | 9Now | ✓ | ✓ | ✗ | ✗ |
-| `PMTP` | Paramount+ | ✓ | ✓ | ✗ | ✓ |
+| `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✗ |
 | `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✓ |
 | `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✗ |
 | `STAN` | Stan | ✓ | ✗ | ✓ | ✗ |
@@ -76,9 +76,10 @@ When developing locally, use the absolute path to your checkout instead.
 - BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
 - AUBC authenticates by linking an ABC Account to a private device session.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
+- PMTP accepts exported Paramount+ cookies, or an Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
-- ATVP, AUBC, BINGE, HAYU, NINE, PMTP, and SBS search without signing in. NF search needs cookies, even when playback uses the credentials login.
+- ATVP, AUBC, BINGE, HAYU, NINE, and SBS search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
 
 ### Availability
@@ -231,7 +232,16 @@ Later runs restore and renew it without another code.
 
 ### PMTP
 
-PMTP logs in with a stored user and password.
+PMTP accepts exported Paramount+ cookies, or stores an approved Android TV pairing in a private file outside this repository:
+
+```yaml
+services:
+  PMTP:
+    session_file: /home/user/.config/unshackle/pmtp-session.json
+```
+
+On the first run without cookies, open <https://www.paramountplus.com/activate/androidtv/>, sign in, and enter the displayed five-character code.
+Later runs reuse the saved `CBS_COM` session; if Paramount rejects it, PMTP starts a new pairing.
 The region is detected from your IP address; override it with `-r/--region` (`us`, `intl`, or `fr`).
 Pass `-c/--clips` to download clips instead of full episodes.
 

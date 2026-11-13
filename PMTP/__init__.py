@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import base64
+import fcntl
+import json
 import os
-import random
 import re
 import time
 import traceback
 import uuid
+from collections.abc import Generator as GeneratorABC
+from contextlib import contextmanager
+from http.cookiejar import CookieJar
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Generator, Optional, Union
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -18,12 +23,13 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.constants import AnyTrack
-from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH, HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks, Video
+
+from .pairing import DevicePairing, PairedSession, is_paramount_domain
 
 # Newer unshackle releases probe HDR10+ properly themselves; older ones need
 # the manual representation-string check in get_tracks.
@@ -42,7 +48,7 @@ class PMTP(Service):
     """
     Service code for Paramount+ streaming service (https://paramountplus.com).
 
-    Authorization: Credentials (Android Login)
+    Authorization: Android TV pairing or exported Paramount+ cookies
     Security Levels:
     - WV L1 2160p DDP5.1 Atmos, L3: up to 1080p DDP5.1 Atmos
     - PR SL3000/SL2000: up to 4K DDP5.1 Atmos
@@ -52,8 +58,9 @@ class PMTP(Service):
     Use the url from web page for Movies, Tv Show, Single Episode and Sports Playback.
    """
     ALIASES = ("pmtp", "paramountplus", "paramount+")
+    AUTH_METHODS = ("cookies", "pairing")
     GEOFENCE = ("US", "GB", "AU", "AT", "FR", "DE", "IT", "IE", "CH", "CA", "MX", "AR", "BO", "BR", "CL", "CO", "CR", "DO", "EC", "SV", "GT", "HN", "NI", "PA", "PY", "PE", "UY", "VE", "SE", "FI", "DK", "NO")
-    ANONYMOUS_SEARCH = True
+    ANONYMOUS_SEARCH = False
 
 #    TITLE_RE = r"https?://(?:www\.)?paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
     TITLE_RE = r"https?://(?:[a-z0-9-]+\.)*paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?:video/)?(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
@@ -272,80 +279,183 @@ class PMTP(Service):
         return params
 
 
-    def authenticate(self, cookies=None, credential=None):
-        """Authenticate with Paramount+.
-           We will use cookies from android login.
-           Credentials are required to get cookies first.
-           Then it will keep using it as long as CBS_COM cookie is valid.
-        """
+    def authenticate(
+        self,
+        cookies: CookieJar | None = None,
+        credential: object | None = None,
+    ) -> None:
+        del credential
+        if cookies is not None and self._install_cookie_fallback(cookies):
+            return
+        session_path = self._session_path()
+        with self._session_file_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            if state is not None and self._install_cookie_state(state.get("cookies")):
+                return
+            paired = self._pair_interactively()
+            if not self._install_cookie_state(paired.cookies):
+                raise ValueError("Paramount+ paired session was not accepted")
+            self._write_session_state(session_path, {"cookies": paired.cookies})
 
-        if not credential:
-            self._fail(
-                " - Paramount+ requires a configured credential (user/password); none was provided. "
-                "Add one under credentials in your unshackle configuration."
+    def _pair_interactively(self) -> PairedSession:
+        pairing_session = requests.Session()
+        pairing_session.headers["User-Agent"] = self.config["user_agent_tv"]
+        pairing_session.proxies.update(getattr(self.session, "proxies", {}))
+        pairing_session.trust_env = bool(getattr(self.session, "trust_env", False))
+        try:
+            pairing = self._device_pairing(pairing_session)
+            pairing.start()
+            return self.wait_for_approval(
+                f"Open {pairing.approval_url}, sign in, and enter Paramount+ code {pairing.code}",
+                pairing.poll,
+                timeout=pairing.expires_in,
+                interval=pairing.interval,
             )
+        finally:
+            pairing_session.close()
 
-        cache_key = f"cookies_{credential.sha1}"
+    def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
+        pairing_config = self.config.get("pairing")
+        if not isinstance(pairing_config, dict):
+            raise ValueError("Paramount+ pairing configuration is missing")
+        base_url = self.region_config.get("base_url")
+        approval_url = pairing_config.get("approval_url")
+        device_name = pairing_config.get("device_name")
+        if not all(isinstance(value, str) and value for value in (base_url, approval_url, device_name)):
+            raise ValueError("Paramount+ pairing configuration is invalid")
+        return DevicePairing(
+            pairing_session,
+            base_url=base_url,
+            approval_url=approval_url,
+            device_name=device_name,
+            at_token=self._generate_at_token,
+            device_id=str(uuid.uuid4()),
+        )
 
-        cached_cookies = self.cache.get(cache_key).data
+    def _install_cookie_fallback(self, cookies: CookieJar) -> bool:
+        selected = [
+            cookie
+            for cookie in cookies
+            if is_paramount_domain(cookie.domain)
+        ]
+        if not any(cookie.name == "CBS_COM" for cookie in selected):
+            return False
+        self.client.cookies.clear()
+        manifest_cookies = self.session.cookies
+        for cookie in list(getattr(manifest_cookies, "jar", manifest_cookies)):
+            if is_paramount_domain(cookie.domain):
+                manifest_cookies.clear(cookie.domain, cookie.path, cookie.name)
+        selected_jar = requests.cookies.RequestsCookieJar()
+        for cookie in selected:
+            self.client.cookies.set_cookie(cookie)
+            selected_jar.set_cookie(cookie)
+        manifest_cookies.update(selected_jar)
+        return self._check_login_status()
 
-        if cached_cookies and "CBS_COM" in cached_cookies:
-            self.log.info(" + Using cached cookies for Paramount+")
-            self.client.cookies.update(cached_cookies)
-            if not self._check_login_status():
-                self.client.cookies.update(self._pmtp_login(credential))
-        else:
-            self.client.cookies.update(self._pmtp_login(credential))
-            self._check_login_status()
-
-
-
-    def _pmtp_login(self, credential: Credential):
-            """Perform login to Paramount+ and return cookies."""
-            random_deviceID = uuid.uuid4().hex[:16]
-
-            self.log.info(" + Logging in...")
-
-            params = self._get_params()
-            data = {
-                "j_username": credential.username,
-                "j_password": credential.password,
-                'deviceId': random_deviceID,
-                "j_rememberMe": "true",
-            }
-
-            random_CBS_DeviceID = "".join(str(random.randint(0, 9)) for _ in range(38))
-
-            response = self.client.post(
-                self.endpoints["login"],
-                params=params,
-                data=data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                cookies={"CBS_DEVICEID": random_CBS_DeviceID}
+    def _install_cookie_state(self, value: object) -> bool:
+        if not isinstance(value, list):
+            return False
+        jar = requests.cookies.RequestsCookieJar()
+        for item in value:
+            if not isinstance(item, dict):
+                raise ValueError("Paramount+ saved cookie is invalid")
+            name = item.get("name")
+            cookie_value = item.get("value")
+            domain = item.get("domain")
+            path = item.get("path")
+            expires = item.get("expires")
+            secure = item.get("secure")
+            domain_specified = item.get("domain_specified", True)
+            if (
+                not isinstance(name, str)
+                or not name
+                or not isinstance(cookie_value, str)
+                or not isinstance(domain, str)
+                or not domain
+                or not isinstance(path, str)
+                or not path
+                or (expires is not None and (not isinstance(expires, int) or isinstance(expires, bool)))
+                or not isinstance(secure, bool)
+                or not isinstance(domain_specified, bool)
+                or not is_paramount_domain(domain)
+            ):
+                raise ValueError("Paramount+ saved cookie is invalid")
+            cookie = requests.cookies.create_cookie(
+                name=name,
+                value=cookie_value,
+                domain=domain,
+                path=path,
+                expires=expires,
+                secure=secure,
             )
+            cookie.domain_specified = domain_specified
+            jar.set_cookie(cookie)
+        return self._install_cookie_fallback(jar)
 
-            if response.status_code != 200:
-                self.log.error(f" - Login error: {response.status_code}")
-                if response.text:
-                    try:
-                        error_json = response.json()
-                        self.log.error(f" - Error: {error_json.get('errorCode', 'Unknown')} - {error_json.get('message', '')}")
-                    except Exception:
-                        self.log.error(f" - Response: {response.text[:200]}")
-                        self._fail(" - Login failed. Check your credentials.")
+    def _session_path(self) -> Path:
+        value = self.config.get("session_file")
+        if not isinstance(value, str) or not value:
+            raise ValueError("Configure services.PMTP.session_file before pairing Paramount+")
+        path = Path(value).expanduser().resolve(strict=False)
+        repository_root = Path(__file__).resolve().parent.parent
+        if path == repository_root or repository_root in path.parents:
+            raise ValueError("Paramount+ session_file must be outside the service repository")
+        return path
 
-            data = response.json()
+    @staticmethod
+    @contextmanager
+    def _session_file_lock(path: Path) -> GeneratorABC[None, None, None]:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = path.with_suffix(f"{path.suffix}.lock")
+        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            deadline = time.monotonic() + 35 * 60
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for the Paramount+ session lock")
+                    time.sleep(0.1)
+            yield
+        finally:
+            os.close(descriptor)
 
-            if not data.get("success"):
-                self.log.error(f" - Login rejected: {data.get('message', data.get('errorMessage', 'Unknown'))}")
-                self._fail(" - Login failed. Check your credentials.")
+    @staticmethod
+    def _read_session_state(path: Path) -> dict[str, object]:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as session_file:
+                if os.fstat(session_file.fileno()).st_mode & 0o077:
+                    raise ValueError("Paramount+ session_file must use 0600 permissions")
+                value = json.load(session_file)
+        except (OSError, json.JSONDecodeError):
+            raise ValueError("Paramount+ session_file must be valid JSON in a private 0600 file") from None
+        if not isinstance(value, dict):
+            raise ValueError("Paramount+ session_file must contain a JSON object")
+        return value
 
-            self.log.info(" + Login successful")
-
-            cache_key = f"cookies_{credential.sha1}"
-            self.cache.get(cache_key).set(dict(self.client.cookies))
-
-            return dict(self.client.cookies)
+    @staticmethod
+    def _write_session_state(path: Path, state: dict[str, object]) -> None:
+        temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        descriptor = os.open(
+            temporary_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
+                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
+                session_file.write("\n")
+                session_file.flush()
+                os.fsync(session_file.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def _check_login_status(self) -> bool:
         status_url = self.endpoints.get("login_status")
@@ -357,15 +467,19 @@ class PMTP(Service):
                 params=self._get_params({"locale": "en-us"}),
                 headers=headers,
             )
-
-            if response.status_code != 200:
-                self.log.debug(f"Login status check returned HTTP {response.status_code}")
-                return False
-
-            data = response.json()
-        except Exception as e:
-            self.log.debug(f"Failed to check login status: {e}")
+        except requests.RequestException:
+            raise ValueError("Paramount+ login status request failed") from None
+        if response.status_code in {401, 403}:
+            self.log.debug(f"Login status check returned HTTP {response.status_code}")
             return False
+        if response.status_code != 200:
+            raise ValueError(f"Paramount+ login status failed with HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except (TypeError, ValueError):
+            raise ValueError("Paramount+ returned an invalid login status response") from None
+        if not isinstance(data, dict):
+            raise ValueError("Paramount+ returned an invalid login status response")
 
         if not (data.get("isLoggedIn") or data.get("success")):
             self.log.debug("Session invalid or user not logged in.")
