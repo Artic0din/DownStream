@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Preserved Hayu audio language as unknown when neither the catalogue nor manifest identifies it, instead of labelling it English and original.
 - Secured Hayu and Binge private-session reads against symlinks and serialized each complete first-run pairing transaction so competing processes reuse one saved device session.
 - Repaired remotely revoked Stan TV sessions on the first rejected catalogue request, then retried that request once with the renewed or newly paired session.
 - Accepted 10 Play's whole-number JSON expiry during TV pairing and session renewal.

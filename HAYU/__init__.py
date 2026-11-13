@@ -15,7 +15,6 @@ from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
 import click
-from langcodes import Language
 from requests import RequestException
 
 from unshackle.core.credential import Credential
@@ -387,7 +386,6 @@ class HAYU(Service):
             season=require_int(item.get("tvSeasonNumber"), "episode season number"),
             number=require_int(item.get("tvSeasonEpisodeNumber"), "episode number"),
             name=item.get("episodeTitle") if isinstance(item.get("episodeTitle"), str) else None,
-            language=Language.get("en"),
             data={"media_url": require_string(item.get("mediaUrl"), "episode media URL")},
         )
 
@@ -410,9 +408,12 @@ class HAYU(Service):
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
         manifest_url, release_pid = self.parse_smil(response.content)
-        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        # The parser needs a fallback for unlabelled video; "unk" preserves the absence of evidence.
+        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language or "unk")
         for track in tracks:
-            if isinstance(track, Audio) and str(track.language) == "unk" and title.language:
+            if title.language is None:
+                track.is_original_lang = False
+            elif isinstance(track, Audio) and str(track.language) == "unk":
                 track.language = title.language
                 track.is_original_lang = True
             track.data["hayu_release_pid"] = release_pid
