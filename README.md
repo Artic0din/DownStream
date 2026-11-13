@@ -68,7 +68,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `NF` | Netflix | ✓ | ✗ | ✓ | ✓ |
 | `NINE` | 9Now | ✓ | ✓ | ✗ | ✗ |
 | `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✗ |
-| `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✓ |
+| `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✗ |
 | `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✗ |
 | `STAN` | Stan | ✓ | ✗ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✗ | ✓ |
@@ -77,9 +77,10 @@ When developing locally, use the absolute path to your checkout instead.
 - AUBC authenticates by linking an ABC Account to a private device session.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
 - PMTP accepts exported Paramount+ cookies, or an Android TV pairing stored in a private session file.
+- SBS authenticates with Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
-- ATVP, AUBC, BINGE, HAYU, NINE, and SBS search without signing in. NF search needs cookies, even when playback uses the credentials login.
+- ATVP, AUBC, BINGE, HAYU, and NINE search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
 
 ### Availability
@@ -159,6 +160,22 @@ The first authenticated run displays a code to enter at <https://abc.net.au/link
 AUBC stores only the linked device and account identifiers with mode `0600`, checks the link before each run, and starts a new pairing after the account remotely unlinks the device.
 ABC currently disables its newer OIDC device-linking flow for the production Android TV app, so this active flow has no renewable OAuth token.
 Search continues to work without signing in.
+
+### SBS
+
+SBS uses the current Android TV link flow and stores the renewable session outside this repository.
+Keep the TV API key and owner-only session file in private user configuration:
+
+```yaml
+services:
+  SBS:
+    auth_api_key: your-sbs-tv-api-key
+    session_file: /home/user/.config/unshackle/sbs-session.json
+```
+
+The first authenticated run displays a five-letter code to enter at <https://sbs.com.au/connect>.
+SBS stores the refresh cookie and short-lived tokens with mode `0600`, renews them automatically, and starts a new pairing after revocation.
+Search authenticates first even though the catalogue index itself is public.
 
 ### SEVEN
 

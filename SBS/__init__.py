@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import stat
+import tempfile
+import time
 from collections.abc import Generator
+from contextlib import contextmanager
+from http.cookiejar import Cookie
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+import fcntl
 import click
+import requests
 
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
@@ -17,8 +27,16 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
+from .pairing import AUTH_HOST, REFRESH_COOKIE, CookieState, DevicePairing, PairedSession
+
 
 JsonObject = dict[str, object]
+TOKEN_EXPIRY_MARGIN = 60
+DEVICE_NAME = "Unshackle"
+
+
+class TransientSessionError(ValueError):
+    """The saved session could not be refreshed because SBS is temporarily unavailable."""
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -48,8 +66,8 @@ def require_int(value: object, name: str) -> int:
 class SBS(Service):
     """Fetch SBS On Demand metadata and direct HLS tracks."""
 
-    AUTH_METHODS = ("credentials",)
-    ANONYMOUS_SEARCH = True
+    AUTH_METHODS = ("pairing",)
+    ANONYMOUS_SEARCH = False
     GEOFENCE = ("AU",)
     WATCH_PATH = re.compile(r"^/ondemand/watch/(?P<id>\d+)/?$")
     SERIES_PATH = re.compile(r"^/ondemand/tv-series/(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)/?$")
@@ -74,6 +92,7 @@ class SBS(Service):
             self.title_kind, self.title_id = "query", title
         self._streams: dict[str, JsonObject] = {}
         self.access_token: str | None = None
+        self._access_token_expires_at = 0
         super().__init__(ctx)
 
     @classmethod
@@ -88,18 +107,228 @@ class SBS(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
-        if credential is None:
-            raise click.ClickException("SBS credentials are required")
+        self._ensure_fresh_access_token()
 
+    def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
+        if (
+            not force
+            and self.access_token is not None
+            and self._access_token_expires_at > time.time() + TOKEN_EXPIRY_MARGIN
+        ):
+            return
+        session_path = self._session_path()
+        with self._session_file_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            if state is not None:
+                self._install_cookies(require_list(state.get("cookies"), "session cookies"))
+                access_token = require_string(state.get("access_token"), "session access token")
+                expires_at = require_int(state.get("expires_at"), "session access token expiry")
+                another_job_refreshed = force and self.access_token is not None and access_token != self.access_token
+                if (not force or another_job_refreshed) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
+                    self.access_token = access_token
+                    self._access_token_expires_at = expires_at
+                    return
+                try:
+                    refreshed = self._refresh_paired_session()
+                except TransientSessionError:
+                    if not force and expires_at > time.time():
+                        self.access_token = access_token
+                        self._access_token_expires_at = expires_at
+                        return
+                    raise
+                if refreshed is not None:
+                    self._install_paired_session(refreshed)
+                    self._write_session_state(session_path, self._paired_state(refreshed))
+                    return
+            paired = self._pair_interactively()
+            self._install_paired_session(paired)
+            self._write_session_state(session_path, self._paired_state(paired))
+
+    def _pair_interactively(self) -> PairedSession:
+        pairing = DevicePairing(
+            self.session,
+            base_url=self._auth_base_url(),
+            api_key=require_string(self.config.get("auth_api_key"), "TV API key"),
+            device_name=DEVICE_NAME,
+        )
+        pairing.start()
+        return self.wait_for_approval(
+            f"Open {pairing.approval_url}, sign in, and enter SBS code {pairing.code}",
+            pairing.poll,
+            timeout=pairing.expires_in,
+            interval=pairing.interval,
+        )
+
+    def _refresh_paired_session(self) -> PairedSession | None:
+        headers = {
+            "accept-language": "en",
+            "Content-Type": "application/json",
+            "x-api-key": require_string(self.config.get("auth_api_key"), "TV API key"),
+        }
+        try:
+            response = self.session.post(
+                f"{self._auth_base_url()}refresh",
+                headers=headers,
+                json={"deviceName": DEVICE_NAME, "refreshTokenInBody": False},
+                timeout=10,
+            )
+        except requests.RequestException:
+            raise TransientSessionError("SBS session refresh request failed") from None
+        if response.status_code in {400, 401, 403}:
+            return None
+        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+            raise TransientSessionError(f"SBS session refresh temporarily failed with HTTP {response.status_code}")
+        if response.status_code != 200:
+            raise ValueError(f"SBS session refresh failed with HTTP {response.status_code}")
+        payload = require_object(response.json(), "session refresh")
+        expires_in = require_int(payload.get("expiresIn"), "access token expiry")
+        if expires_in < 1:
+            raise ValueError("SBS returned invalid access token expiry")
+        return PairedSession(
+            access_token=require_string(payload.get("accessToken"), "access token"),
+            id_token=require_string(payload.get("idToken"), "ID token"),
+            expires_in=expires_in,
+            cookies=self._refresh_cookie_states(),
+        )
+
+    def _auth_base_url(self) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         auth_url = self._https_url(endpoints.get("auth"), "authentication")
-        response = self.session.post(
-            auth_url,
-            json={"email": credential.username, "password": credential.password},
-        )
-        response.raise_for_status()
-        payload = require_object(response.json(), "authentication response")
-        self.access_token = require_string(payload.get("accessToken"), "access token")
+        parsed = urlsplit(auth_url)
+        if parsed.hostname != AUTH_HOST or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("SBS authentication URL is invalid")
+        return f"https://{AUTH_HOST}/"
+
+    def _session_path(self) -> Path:
+        configured_path = self.config.get("session_file")
+        if not isinstance(configured_path, str) or not configured_path:
+            raise ValueError("Configure services.SBS.session_file before pairing SBS")
+        path = Path(configured_path).expanduser()
+        repository = Path(__file__).resolve().parent.parent
+        if path.resolve().is_relative_to(repository):
+            raise ValueError("SBS session_file must be outside this repository")
+        return path
+
+    @staticmethod
+    @contextmanager
+    def _session_file_lock(path: Path) -> Generator[None, None, None]:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(path.with_name(f"{path.name}.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _read_session_state(path: Path) -> JsonObject:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as session_file:
+                file_stat = os.fstat(session_file.fileno())
+                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
+                    raise ValueError
+                return require_object(json.load(session_file), "session file")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("SBS session_file must be valid JSON in a private 0600 file") from None
+
+    @staticmethod
+    def _write_session_state(path: Path, state: JsonObject) -> None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
+                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
+                session_file.write("\n")
+                session_file.flush()
+                os.fsync(session_file.fileno())
+            os.replace(temporary_name, path)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _install_paired_session(self, paired: PairedSession) -> None:
+        self._install_cookies(cast(list[object], paired.cookies))
+        self.access_token = paired.access_token
+        self._access_token_expires_at = int(time.time()) + paired.expires_in
+
+    def _paired_state(self, paired: PairedSession) -> JsonObject:
+        return {
+            "access_token": paired.access_token,
+            "cookies": paired.cookies,
+            "expires_at": self._access_token_expires_at,
+            "id_token": paired.id_token,
+        }
+
+    def _refresh_cookie_states(self) -> list[CookieState]:
+        cookies = [
+            {
+                "domain": cookie.domain,
+                "domain_specified": cookie.domain_specified,
+                "expires": cookie.expires,
+                "name": cookie.name,
+                "path": cookie.path,
+                "secure": cookie.secure,
+                "value": cookie.value,
+            }
+            for cookie in self.session.cookies
+            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() == AUTH_HOST
+        ]
+        if len(cookies) != 1:
+            raise ValueError("SBS refresh did not return one host-scoped refresh cookie")
+        return cookies
+
+    def _install_cookies(self, values: list[object]) -> None:
+        for cookie in tuple(self.session.cookies):
+            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() == AUTH_HOST:
+                self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+        for raw_cookie in values:
+            cookie = require_object(raw_cookie, "session cookie")
+            domain = require_string(cookie.get("domain"), "session cookie domain")
+            if domain.lstrip(".").lower() != AUTH_HOST:
+                raise ValueError("SBS session cookie has an invalid domain")
+            name = require_string(cookie.get("name"), "session cookie name")
+            if name != REFRESH_COOKIE:
+                raise ValueError("SBS session contains an unexpected cookie")
+            path = require_string(cookie.get("path"), "session cookie path")
+            value = require_string(cookie.get("value"), "session cookie value")
+            secure = cookie.get("secure")
+            domain_specified = cookie.get("domain_specified")
+            expires = cookie.get("expires")
+            if not isinstance(secure, bool) or not isinstance(domain_specified, bool):
+                raise ValueError("SBS session cookie flags are invalid")
+            if expires is not None and (isinstance(expires, bool) or not isinstance(expires, int)):
+                raise ValueError("SBS session cookie expiry is invalid")
+            self.session.cookies.set_cookie(
+                Cookie(
+                    version=0,
+                    name=name,
+                    value=value,
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=domain_specified,
+                    domain_initial_dot=domain.startswith("."),
+                    path=path,
+                    path_specified=True,
+                    secure=secure,
+                    expires=expires,
+                    discard=expires is None,
+                    comment=None,
+                    comment_url=None,
+                    rest={"HttpOnly": None},
+                    rfc2109=False,
+                )
+            )
 
     def search(self) -> Generator[SearchResult, None, None]:
         # Unshacklarr's "Find it on SBS" button: the SBS On Demand web app's own content-search
@@ -276,16 +505,20 @@ class SBS(Service):
 
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         playback_url = self._https_url(endpoints.get("playback"), "playback").format(id=mpx_media_id)
-        response = self.session.post(
-            playback_url,
-            headers={"Accept-Language": "en", "Authorization": f"Bearer {self.access_token}"},
-            json={
-                "deviceClass": "web",
-                "advertising": {"headerBidding": True, "sbsTargetingOptOut": True},
-                "streamOptions": {"audio": "demuxed"},
-                "streamProviders": ["AES_HLS"],
-            },
-        )
+        for force_refresh in (False, True):
+            self._ensure_fresh_access_token(force=force_refresh)
+            response = self.session.post(
+                playback_url,
+                headers={"Accept-Language": "en", "Authorization": f"Bearer {self.access_token}"},
+                json={
+                    "deviceClass": "web",
+                    "advertising": {"headerBidding": True, "sbsTargetingOptOut": True},
+                    "streamOptions": {"audio": "demuxed"},
+                    "streamProviders": ["AES_HLS"],
+                },
+            )
+            if response.status_code not in {401, 403}:
+                break
         response.raise_for_status()
         stream = require_object(response.json(), "playback response")
         self._streams[mpx_media_id] = stream

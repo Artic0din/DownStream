@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 import requests
 from requests.adapters import HTTPAdapter
-from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Series
@@ -15,11 +14,13 @@ from SBS import SBS
 
 
 class FakeResponse:
-    def __init__(self, payload: object) -> None:
+    def __init__(self, payload: object, status_code: int = 200) -> None:
         self.payload = payload
+        self.status_code = status_code
 
     def raise_for_status(self) -> None:
-        return None
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
 
     def json(self) -> object:
         return self.payload
@@ -33,7 +34,8 @@ class FakeSession:
 
     def post(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
-        return FakeResponse(self.payloads.pop(0))
+        payload = self.payloads.pop(0)
+        return payload if isinstance(payload, FakeResponse) else FakeResponse(payload)
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
@@ -141,7 +143,8 @@ def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "
         "search_api_key": "test-api-key",
     }
     service._streams = {}
-    service.access_token = None
+    service._access_token_expires_at = 2**63
+    service.access_token = "access-token"
     return service
 
 
@@ -333,7 +336,7 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
 
     assert service_class.__name__ == "SBS"
     assert service_class.cli.name == "SBS"
-    assert service_class.AUTH_METHODS == ("credentials",)
+    assert service_class.AUTH_METHODS == ("pairing",)
 
 
 def test_title_url_parser_accepts_watch_and_series_urls() -> None:
@@ -353,28 +356,11 @@ def test_title_url_parser_accepts_watch_and_series_urls() -> None:
         SBS.parse_title_url("https://www.sbs.com.au/ondemand/tv-series/")
 
 
-def test_authenticate_exchanges_credentials_for_a_bearer_token() -> None:
-    service = make_service({"accessToken": "access-token"})
-
-    service.authenticate(credential=Credential("viewer@example.test", "example-password"))
-
-    assert service.session.calls == [
-        (
-            "https://auth.example.test/login",
-            {"json": {"email": "viewer@example.test", "password": "example-password"}},
-        )
-    ]
-    assert "Authorization" not in service.session.headers
-    assert service.access_token == "access-token"
-
-
-def test_bearer_reaches_only_the_playback_api() -> None:
+def test_bearer_reaches_only_the_playback_api(monkeypatch: pytest.MonkeyPatch) -> None:
     manifest_url = "https://media.example.test/master.m3u8?signature=opaque"
     playback_url = "https://playback.example.test/stream/2496193091620"
-    auth_url = "https://auth.example.test/login"
     adapter = RecordingAdapter(
         {
-            auth_url: b'{"accessToken": "access-token"}',
             playback_url: json.dumps(stream_payload()).encode(),
             manifest_url: (
                 b"#EXTM3U\n"
@@ -387,14 +373,40 @@ def test_bearer_reaches_only_the_playback_api() -> None:
     service.session = requests.Session()
     service.session.mount("https://", adapter)
 
-    service.authenticate(credential=Credential("viewer@example.test", "password"))
+    service.access_token = "access-token"
+    refresh_checks: list[bool] = []
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_access_token",
+        lambda *, force=False: refresh_checks.append(force),
+        raising=False,
+    )
     tracks = service.get_tracks(SimpleNamespace(id="2496193091620", language="en"))
 
     assert len(tracks.videos) == 1
+    assert refresh_checks == [False]
     assert "Authorization" not in adapter.sent[manifest_url]
-    assert "Authorization" not in adapter.sent[auth_url]
     assert adapter.sent[playback_url]["Authorization"] == "Bearer access-token"
     assert "Authorization" not in service.session.headers
+
+
+def test_playback_authentication_failure_forces_one_session_repair(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(FakeResponse({}, 401), stream_payload())
+    refresh_checks: list[bool] = []
+
+    def ensure_fresh_access_token(*, force: bool = False) -> None:
+        refresh_checks.append(force)
+        if force:
+            service.access_token = "renewed-access"
+
+    monkeypatch.setattr(service, "_ensure_fresh_access_token", ensure_fresh_access_token)
+
+    stream = service._request_stream("2496193091620")
+
+    assert stream == stream_payload()
+    assert refresh_checks == [False, True]
+    assert service.session.calls[0][1]["headers"]["Authorization"] == "Bearer access-token"
+    assert service.session.calls[1][1]["headers"]["Authorization"] == "Bearer renewed-access"
 
 
 def test_get_titles_maps_current_episode_metadata() -> None:
@@ -434,17 +446,16 @@ def test_get_titles_maps_every_episode_across_series_seasons() -> None:
 
 def test_series_catalogue_omits_the_playback_bearer() -> None:
     service = make_service(
-        {"accessToken": "access-token"},
         series_payload(),
         title_kind="series",
         title_id="code-of-silence-auslan",
     )
-    service.authenticate(credential=Credential("viewer@example.test", "password"))
+    service.access_token = "access-token"
 
     service.get_titles()
 
     assert "Authorization" not in service.session.headers
-    assert service.session.calls[1][1] == {"headers": {"Accept-Language": "en"}}
+    assert service.session.calls[0][1] == {"headers": {"Accept-Language": "en"}}
 
 
 def test_get_titles_rejects_malformed_series_catalogues() -> None:
