@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
+import os
 import re
+import stat
+import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import date, datetime, timezone
 from http.cookiejar import CookieJar
+from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
 import click
 from langcodes import Language
+from requests import Response
+
+from session_files import exclusive_session_lock, write_private_json
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -24,8 +32,11 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
 
+from .pairing import DevicePairing, REQUEST_TIMEOUT
+
 
 JsonObject = dict[str, object]
+TOKEN_EXPIRY_MARGIN = 60
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -79,7 +90,7 @@ class HMAX(Service):
     """Fetch HBO Max metadata, DASH tracks, chapters, and DRM licences."""
 
     ALIASES = ("MAX", "HBOMAX")
-    AUTH_METHODS = ("cookies",)
+    AUTH_METHODS = ("cookies", "pairing")
     CONTENT_TYPES = ("show", "movie", "standalone")
     HOSTS = ("hbomax.com", "www.hbomax.com", "play.hbomax.com", "max.com", "www.max.com", "play.max.com")
 
@@ -105,6 +116,9 @@ class HMAX(Service):
         self.drm_system = "playready" if is_playready_cdm(cdm) else "widevine"
         self.playready_security_level = playready_max_security_level(cdm)
         self._api_headers: dict[str, str] = {}
+        self._paired = False
+        self._paired_token: str | None = None
+        self._paired_expires_at = 0
         super().__init__(ctx)
 
     @classmethod
@@ -133,12 +147,63 @@ class HMAX(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
+        if self.config.get("session_file"):
+            self._ensure_fresh_paired_session()
+            return
+
         source = cookies or self.session.cookies
         session_token = next((cookie.value for cookie in source if cookie.name == "st"), None)
         if not session_token:
             raise ValueError("HBO Max cookies must include the st cookie")
         session_value = next((cookie.value for cookie in source if cookie.name == "session"), None)
-        self.device_id = self._session_device_id(session_value) or self.device_id
+        device_id = self._session_device_id(session_value) or self.device_id
+        if not self._install_authentication(session_token, device_id):
+            raise ValueError("HBO Max rejected the browser session")
+
+    def _install_authentication(
+        self,
+        token: str,
+        device_id: str,
+        *,
+        expires_at: int = 0,
+        paired: bool = False,
+    ) -> bool:
+        api_headers = self._authentication_headers(token, device_id)
+        response = self.session.post(
+            self.endpoint("bootstrap"),
+            headers=api_headers.copy(),
+            timeout=REQUEST_TIMEOUT,
+        )
+        if getattr(response, "status_code", 200) == 403 or self._authentication_rejected(response):
+            return False
+        response.raise_for_status()
+        api_headers["x-wbd-session-state"] = require_string(
+            response.headers.get("x-wbd-session-state"), "bootstrap session state"
+        )
+        self.device_id = device_id
+        self._api_headers = api_headers
+        self._paired = paired
+        self._paired_token = token if paired else None
+        self._paired_expires_at = expires_at if paired else 0
+        return True
+
+    @staticmethod
+    def _authentication_rejected(response: Response) -> bool:
+        if getattr(response, "status_code", 200) == 401:
+            return True
+        if getattr(response, "status_code", 200) not in {400, 403}:
+            return False
+        try:
+            payload = response.json()
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(payload, dict) or not isinstance(payload.get("errors"), list):
+            return False
+        return any(isinstance(error, dict) and error.get("code") == "invalid.token" for error in payload["errors"])
+
+    def _authentication_headers(self, token: str, device_id: str) -> dict[str, str]:
+        if not token or not device_id:
+            raise ValueError("HBO Max returned an invalid authentication session")
 
         headers = require_object(self.config.get("headers"), "header configuration")
         if not all(isinstance(key, str) and isinstance(value, str) for key, value in headers.items()):
@@ -148,9 +213,9 @@ class HMAX(Service):
         if not all(isinstance(key, str) and isinstance(value, str) for key, value in device_headers.items()):
             raise ValueError("HBO Max returned invalid device header configuration")
 
-        self._api_headers = dict(cast(dict[str, str], headers))
-        self._api_headers.update(
-            {key: value.format(device_id=self.device_id) for key, value in cast(dict[str, str], device_headers).items()}
+        api_headers = dict(cast(dict[str, str], headers))
+        api_headers.update(
+            {key: value.format(device_id=device_id) for key, value in cast(dict[str, str], device_headers).items()}
         )
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ace = "|".join(
@@ -161,20 +226,16 @@ class HMAX(Service):
                 str(self.config.get("ace_flags", "")),
             )
         )
-        self._api_headers.update(
+        api_headers.update(
             {
-                "Authorization": f"Bearer {session_token}",
+                "Authorization": f"Bearer {token}",
                 "traceparent": f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01",
-                "tracestate": f"wbd=session:{self.device_id}",
+                "tracestate": f"wbd=session:{device_id}",
                 "x-wbd-ace": base64.b64encode(ace.encode()).decode(),
                 "x-wbd-time-zone": require_string(self.config.get("time_zone"), "time zone"),
             }
         )
-        response = self.session.post(self.endpoint("bootstrap"), headers=self._api_headers.copy())
-        response.raise_for_status()
-        self._api_headers["x-wbd-session-state"] = require_string(
-            response.headers.get("x-wbd-session-state"), "bootstrap session state"
-        )
+        return api_headers
 
     @staticmethod
     def _session_device_id(value: str | None) -> str | None:
@@ -189,15 +250,150 @@ class HMAX(Service):
         device_id = payload.get("uuid") or payload.get("deviceId") or payload.get("id")
         return device_id if isinstance(device_id, str) and device_id else None
 
+    def _ensure_fresh_paired_session(
+        self,
+        *,
+        force: bool = False,
+        rejected_token: str | None = None,
+    ) -> None:
+        now = time.time()
+        if self._paired_token and self._paired_expires_at > now + TOKEN_EXPIRY_MARGIN:
+            if not force or self._paired_token != rejected_token:
+                return
+
+        session_path = self._session_path()
+        with exclusive_session_lock(session_path):
+            state = self._read_session_state(session_path) if session_path.exists() else None
+            if state is not None:
+                token, device_id, expires_at = self._session_identity(state)
+                another_job_repaired = force and rejected_token is not None and token != rejected_token
+                if (not force or another_job_repaired) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
+                    if self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
+                        return
+
+            paired = self._paired_state(self._pair_interactively())
+            token, device_id, expires_at = self._session_identity(paired)
+            if not self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
+                raise ValueError("HBO Max rejected the newly paired session")
+            write_private_json(session_path, paired)
+
+    def _pair_interactively(self) -> JsonObject:
+        config = require_object(self.config.get("pairing"), "pairing configuration")
+        raw_headers = require_object(config.get("headers"), "pairing header configuration")
+        if not all(isinstance(key, str) and isinstance(value, str) for key, value in raw_headers.items()):
+            raise ValueError("HBO Max returned invalid pairing header configuration")
+        headers = {
+            key: value.format(device_id=self.device_id) for key, value in cast(dict[str, str], raw_headers).items()
+        }
+        pairing = DevicePairing(
+            self.session,
+            base_url=require_string(config.get("base_url"), "pairing API URL"),
+            realm=require_string(config.get("realm"), "pairing realm"),
+            headers=headers,
+        )
+        pairing.start()
+        return self.wait_for_approval(
+            f"Open {pairing.approval_url}, sign in, and enter HBO Max code {pairing.code}",
+            pairing.poll,
+            timeout=pairing.expires_in,
+            interval=pairing.interval,
+        )
+
+    def _paired_state(self, payload: JsonObject) -> JsonObject:
+        data = require_object(payload.get("data"), "paired session data")
+        attributes = require_object(data.get("attributes"), "paired session attributes")
+        token = require_string(attributes.get("token"), "paired session token")
+        return {"device_id": self.device_id, "expires_at": self._token_expiry(token), "token": token}
+
+    @staticmethod
+    def _token_expiry(token: str) -> int:
+        try:
+            payload = token.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            claims = require_object(json.loads(base64.urlsafe_b64decode(payload)), "paired session token")
+            expires_at = claims.get("exp")
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+                raise ValueError
+            if isinstance(expires_at, float):
+                if not expires_at.is_integer():
+                    raise ValueError
+                expires_at = int(expires_at)
+            if expires_at < 1:
+                raise ValueError
+            return expires_at
+        except (IndexError, TypeError, ValueError, binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
+            raise ValueError("HBO Max returned an invalid paired session token") from None
+
+    @classmethod
+    def _session_identity(cls, state: JsonObject) -> tuple[str, str, int]:
+        token = require_string(state.get("token"), "saved paired session token")
+        device_id = require_string(state.get("device_id"), "saved paired device ID")
+        expires_at = require_integer(state.get("expires_at"), "saved paired session expiry")
+        if expires_at != cls._token_expiry(token):
+            raise ValueError("HBO Max saved paired session expiry does not match its token")
+        return token, device_id, expires_at
+
+    def _session_path(self) -> Path:
+        configured_path = self.config.get("session_file")
+        if not isinstance(configured_path, str) or not configured_path:
+            raise ValueError("Configure services.HMAX.session_file before pairing HBO Max")
+        path = Path(configured_path).expanduser()
+        if not path.is_absolute():
+            raise ValueError("HMAX session_file must be an absolute path")
+        repository = Path(__file__).resolve().parent.parent
+        if path.resolve().is_relative_to(repository):
+            raise ValueError("HMAX session_file must be outside this repository")
+        return path
+
+    @staticmethod
+    def _read_session_state(path: Path) -> JsonObject:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as session_file:
+                file_stat = os.fstat(session_file.fileno())
+                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
+                    raise ValueError
+                return require_object(json.load(session_file), "saved paired session")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("HMAX session_file must be valid JSON in a private 0600 file") from None
+
+    def _authenticated_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_factory: Callable[[], object] | None = None,
+        **kwargs: object,
+    ) -> Response:
+        paired = getattr(self, "_paired", False)
+        if paired:
+            self._ensure_fresh_paired_session()
+        rejected_token = getattr(self, "_paired_token", None)
+        extra_headers = kwargs.pop("headers", {})
+        if not isinstance(extra_headers, dict):
+            raise TypeError("HBO Max request headers must be a dictionary")
+        headers = {**self._api_headers, **extra_headers}
+        if json_factory is not None:
+            kwargs["json"] = json_factory()
+        request = getattr(self.session, method.lower())
+        response = request(url, headers=headers, **kwargs)
+        if not paired or not self._authentication_rejected(response):
+            return response
+        self._ensure_fresh_paired_session(force=True, rejected_token=rejected_token)
+        headers = {**self._api_headers, **extra_headers}
+        if json_factory is not None:
+            kwargs["json"] = json_factory()
+        return request(url, headers=headers, **kwargs)
+
     def search(self) -> Generator[SearchResult, None, None]:
         # Unshacklarr's "Find it on HBO Max" button: the app's own search-results collection.
         # The /search route's warm-start page names the results rail ("search-page-rail-results");
         # filling it with pf[query] returns one page of 25 results — the endpoint silently
         # ignores every page/offset parameter (verified live 2026-11-10), so a single page it is.
         collection_id = self._search_collection_id()
-        response = self.session.get(
+        response = self._authenticated_request(
+            "GET",
             self.endpoint("search", collection_id=collection_id),
-            headers=self._api_headers,
             params={"pf[query]": self.title},
         )
         response.raise_for_status()
@@ -220,7 +416,7 @@ class HMAX(Service):
             yield result
 
     def _search_collection_id(self) -> str:
-        response = self.session.get(self.endpoint("search_page"), headers=self._api_headers)
+        response = self._authenticated_request("GET", self.endpoint("search_page"))
         response.raise_for_status()
         payload = require_object(response.json(), "search page response")
         for raw_item in require_list(payload.get("included", []), "search page included"):
@@ -305,9 +501,9 @@ class HMAX(Service):
             raise ValueError(
                 f"HBO Max titles must be a show or movie URL or type/ID, not a search query: {self.content_id!r}"
             )
-        response = self.session.get(
+        response = self._authenticated_request(
+            "GET",
             self.endpoint("content", content_type=self.content_type, content_id=self.content_id),
-            headers=self._api_headers,
         )
         response.raise_for_status()
         payload = require_object(response.json(), "content response")
@@ -412,14 +608,14 @@ class HMAX(Service):
                 parameter = require_string(option.get("parameter"), "season parameter")
                 if not re.fullmatch(r"pf\[seasonNumber\]=\d+", parameter):
                     raise ValueError("HBO Max returned invalid season parameter")
-                response = self.session.get(
+                response = self._authenticated_request(
+                    "GET",
                     self.endpoint(
                         "collection",
                         collection_id=collection_id,
                         content_id=self.content_id,
                         parameter=parameter,
                     ),
-                    headers=self._api_headers,
                 )
                 response.raise_for_status()
                 payload = require_object(response.json(), "season response")
@@ -498,10 +694,10 @@ class HMAX(Service):
     def get_tracks(self, title: Title_T) -> Tracks:
         title_data = require_object(title.data, "title data")
         edit_id = require_string(title_data.get("edit_id"), "edit ID")
-        response = self.session.post(
+        response = self._authenticated_request(
+            "POST",
             self.endpoint("playback"),
-            json=self._playback_body(edit_id),
-            headers=self._api_headers,
+            json_factory=lambda: self._playback_body(edit_id),
         )
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
@@ -639,8 +835,12 @@ class HMAX(Service):
     def _license(self, challenge: bytes, track: AnyTrack, content_type: str) -> bytes:
         track_data = require_object(track.data, "track data")
         license_url = self.https_url(track_data.get("hmax_license_url"), "licence")
-        headers = {**self._api_headers, "Content-Type": content_type}
-        response = self.session.post(license_url, data=challenge, headers=headers)
+        response = self._authenticated_request(
+            "POST",
+            license_url,
+            data=challenge,
+            headers={"Content-Type": content_type},
+        )
         response.raise_for_status()
         return response.content
 

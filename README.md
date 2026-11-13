@@ -76,6 +76,7 @@ When developing locally, use the absolute path to your checkout instead.
 - BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
 - AUBC authenticates by linking an ABC Account to a private device session.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
+- HMAX accepts exported HBO Max cookies, or a paired TV session stored in a private session file.
 - PMTP accepts exported Paramount+ cookies, or an Android TV pairing stored in a private session file.
 - SBS authenticates with Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
@@ -140,6 +141,20 @@ Registered-device UHD and HDR flows are outside the current implementation.
 NF uses browser cookies and the Widevine H.264 SDR web-player path, which caps playback at 540p.
 HD and FHD require the credentials login on an Android Widevine CDM.
 HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
+
+### HMAX
+
+HMAX can use HBO Max's TV-code flow and store the approved bearer outside this repository:
+
+```yaml
+services:
+  HMAX:
+    session_file: /home/user/.config/unshackle/hmax-session.json
+```
+
+The first authenticated run displays a six-digit code to enter at <https://www.hbomax.com/signin>.
+HMAX stores the paired TV bearer with mode `0600`, reuses it until expiry, and starts a new pairing after expiry or remote rejection.
+Browser cookies remain supported when `session_file` is not configured.
 
 ### HAYU
 

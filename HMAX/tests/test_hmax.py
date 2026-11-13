@@ -174,7 +174,7 @@ def test_unshackle_discovers_hmax_service() -> None:
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "HMAX"
     assert HMAX.cli.name == "HMAX"
-    assert HMAX.AUTH_METHODS == ("cookies",)
+    assert HMAX.AUTH_METHODS == ("cookies", "pairing")
 
 
 def test_checked_in_accept_header_has_no_literal_quotes() -> None:
