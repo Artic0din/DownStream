@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY
 
 import pytest
+import session_files
 from requests import HTTPError
 
 import BINGE as binge_module
@@ -456,6 +457,29 @@ def test_authenticate_refreshes_the_private_session_file(
     ]
 
 
+def test_authenticate_does_not_treat_lock_failure_as_a_persistence_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id"}))
+    session_file.chmod(0o600)
+    service = make_service("show-id", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+    real_open = session_files.os.open
+
+    def fail_lock_open(path: str | bytes | Path, flags: int, mode: int = 0o777) -> int:
+        if str(path).endswith(".session-lock"):
+            raise OSError("lock storage unavailable")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(session_files.os, "open", fail_lock_open)
+
+    with pytest.raises(session_files.SessionFileLockError, match="private session lock"):
+        service.authenticate()
+
+
 def test_refresh_session_retries_the_atomic_write_on_transient_errors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -471,7 +495,7 @@ def test_refresh_session_retries_the_atomic_write_on_transient_errors(
     service = make_service("show-id", session)
     service.config = {**CONFIG, "session_file": str(session_file)}
 
-    real_replace = binge_module.os.replace
+    real_replace = session_files.os.replace
     attempts = 0
 
     def flaky_replace(source: object, target: object) -> None:
@@ -481,7 +505,7 @@ def test_refresh_session_retries_the_atomic_write_on_transient_errors(
             raise OSError("transient write failure")
         real_replace(source, target)
 
-    monkeypatch.setattr(binge_module.os, "replace", flaky_replace)
+    monkeypatch.setattr(session_files.os, "replace", flaky_replace)
 
     service._refresh_session()
 
@@ -545,6 +569,51 @@ def test_pairing_adopts_a_session_installed_while_approval_is_pending(
     assert service.access_token == installed_token
     assert service._oauth_refresh_token == "installed-refresh-token"
     assert service.device_id == "installed-device"
+
+
+def test_session_state_read_rejects_a_symlink_without_reading_its_target(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps({"token": "saved", "device_id": "device"}), encoding="utf-8")
+    target.chmod(0o600)
+    session_file = tmp_path / "session.json"
+    session_file.symlink_to(target)
+
+    with pytest.raises(ValueError, match="private 0600 file"):
+        BINGE._read_session_state(session_file)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {"token": "saved", "device_id": "device"}
+
+
+def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_token = fake_jwt(sub="saved-user", exp=4_000_000_200)
+    session_file = tmp_path / "session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "token": saved_token,
+                "oauth_refresh_token": "saved-refresh-token",
+                "device_id": "saved-device",
+            }
+        ),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service("asset", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(
+        service,
+        "_device_pairing",
+        lambda _session: pytest.fail("a competing run already saved the session"),
+    )
+
+    service._pair_interactively(session_file)
+
+    assert service.access_token == saved_token
+    assert service._oauth_refresh_token == "saved-refresh-token"
+    assert service.device_id == "saved-device"
 
 
 @pytest.mark.parametrize(
@@ -671,7 +740,7 @@ def test_session_token_returns_the_minted_token_when_persistence_fails(
     def fail_replace(_source: object, _target: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(binge_module.os, "replace", fail_replace)
+    monkeypatch.setattr(session_files.os, "replace", fail_replace)
 
     with caplog.at_level(logging.WARNING, logger="BINGE"):
         assert service._session_token() == refreshed_token
@@ -695,14 +764,16 @@ def test_refresh_session_closes_the_descriptor_when_fchmod_fails(
     service = make_service("show-id", session)
     service.config = {**CONFIG, "session_file": str(session_file)}
 
-    real_fchmod = binge_module.os.fchmod
-    real_close = binge_module.os.close
-    real_mkstemp = binge_module.tempfile.mkstemp
+    real_fchmod = session_files.os.fchmod
+    real_close = session_files.os.close
+    real_mkstemp = session_files.tempfile.mkstemp
     closed: list[int] = []
     temporary_descriptors: list[int] = []
     fchmod_calls = 0
 
     def spy_mkstemp(**kwargs: object) -> tuple[int, str]:
+        if temporary_descriptors:
+            assert temporary_descriptors[0] in closed
         descriptor, name = real_mkstemp(**kwargs)
         temporary_descriptors.append(descriptor)
         return descriptor, name
@@ -718,14 +789,13 @@ def test_refresh_session_closes_the_descriptor_when_fchmod_fails(
         closed.append(fd)
         real_close(fd)
 
-    monkeypatch.setattr(binge_module.os, "fchmod", flaky_fchmod)
-    monkeypatch.setattr(binge_module.os, "close", spy_close)
-    monkeypatch.setattr(binge_module.tempfile, "mkstemp", spy_mkstemp)
+    monkeypatch.setattr(session_files.os, "fchmod", flaky_fchmod)
+    monkeypatch.setattr(session_files.os, "close", spy_close)
+    monkeypatch.setattr(session_files.tempfile, "mkstemp", spy_mkstemp)
 
     service._refresh_session()
 
-    # The session-file lock closes its own descriptor too; count only the temporaries.
-    assert [fd for fd in closed if fd in temporary_descriptors] == temporary_descriptors[:1]
+    assert len(temporary_descriptors) == 2
     assert json.loads(session_file.read_text())["token"] == refreshed_token
 
 
@@ -780,6 +850,22 @@ def test_session_token_skips_the_refresh_when_the_lock_waiter_already_refreshed(
 
     assert service._session_token() == "token-b"
     assert refreshes == []
+
+
+def test_session_token_defers_heartbeat_when_session_lock_storage_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = make_service("show-id", FakeSession())
+    service.access_token = "current-token"
+    service._token_expiry = time.time() - 1
+
+    def fail_lock(*_args: object, **_kwargs: object) -> bool:
+        raise session_files.SessionFileLockError("private session lock failed")
+
+    monkeypatch.setattr(service, "_refresh_session_locked", fail_lock)
+
+    with pytest.raises(RefreshDeferred, match="session file lock failed"):
+        service._session_token()
 
 
 def test_request_json_reports_access_denial_before_parsing_html() -> None:
@@ -863,7 +949,7 @@ def test_request_json_retries_with_the_minted_token_when_persistence_fails(
     def fail_replace(_source: object, _target: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(binge_module.os, "replace", fail_replace)
+    monkeypatch.setattr(session_files.os, "replace", fail_replace)
 
     with caplog.at_level(logging.WARNING, logger="BINGE"):
         result = service._request_json("GET", PLAYBACK_URL, authorized=True)
@@ -1751,7 +1837,7 @@ def test_a_failed_session_store_does_not_kill_the_refreshed_run(
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(binge_module.tempfile, "mkstemp", failing_mkstemp)
+    monkeypatch.setattr(session_files.tempfile, "mkstemp", failing_mkstemp)
 
     service.authenticate()
 
@@ -1779,7 +1865,7 @@ def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
     monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
 
     captured_fds: list[int] = []
-    real_mkstemp = binge_module.tempfile.mkstemp
+    real_mkstemp = session_files.tempfile.mkstemp
 
     def capturing_mkstemp(*args: object, **kwargs: object) -> tuple[int, object]:
         fd, path = real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
@@ -1789,8 +1875,8 @@ def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
     def failing_fchmod(*_args: object, **_kwargs: object) -> None:
         raise OSError("fchmod denied")
 
-    monkeypatch.setattr(binge_module.tempfile, "mkstemp", capturing_mkstemp)
-    monkeypatch.setattr(binge_module.os, "fchmod", failing_fchmod)
+    monkeypatch.setattr(session_files.tempfile, "mkstemp", capturing_mkstemp)
+    monkeypatch.setattr(session_files.os, "fchmod", failing_fchmod)
 
     service.authenticate()
 
@@ -1811,6 +1897,36 @@ _session_file_lock(Path(sys.argv[1])).acquire()
 print("held", flush=True)
 time.sleep(60)
 """
+
+HOLD_LEGACY_SESSION_FILE_LOCK = """
+import fcntl, os, sys, time
+from pathlib import Path
+lock_path = Path(f"{sys.argv[1]}.session-lock")
+descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(descriptor, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def test_session_file_lock_coordinates_with_the_previous_binge_lock_name(tmp_path: Path) -> None:
+    session_file = tmp_path / "session.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_LEGACY_SESSION_FILE_LOCK, str(session_file)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lock = binge_module._session_file_lock(session_file)
+    acquired = False
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        acquired = lock.acquire(timeout=0.2)
+        assert acquired is False
+    finally:
+        if acquired:
+            lock.release()
+        holder.kill()
+        holder.wait()
 
 
 def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
@@ -1911,15 +2027,20 @@ def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
         stdout=subprocess.PIPE,
         text=True,
     )
-    lock = binge_module._session_file_lock(session_file)
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
         with pytest.raises(ValueError, match="Another run is using"):
-            lock.acquire()
+            with session_files.exclusive_session_lock(
+                session_file,
+                timeout=0.2,
+                lock_suffix=binge_module._SESSION_FILE_LOCK_SUFFIX,
+            ):
+                pass
     finally:
         holder.kill()
         holder.wait()
     # The failed wait released the in-process lock too.
+    lock = binge_module._session_file_lock(session_file)
     assert lock.acquire(timeout=5) is True
     lock.release()
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import HAYU as hayu_module
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import unpad
 from langcodes import Language
@@ -368,6 +369,47 @@ def test_authenticate_reuses_a_stored_pairing(tmp_path: Path) -> None:
     assert [call[:2] for call in service.session.calls] == [
         ("POST", "https://api.example/device/auth?platform=androidtv")
     ]
+
+
+def test_paired_state_read_rejects_a_symlink_without_reading_its_target(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    target.chmod(0o600)
+    session_file = tmp_path / "hayu-session.json"
+    session_file.symlink_to(target)
+    service = make_service()
+    service.config["session_file"] = str(session_file)
+
+    with pytest.raises(ValueError, match="regular owner-only file"):
+        service._read_paired_state()
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "did": "paired-device",
+        "key": "pairing-key",
+    }
+
+
+def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = {"did": "paired-device", "key": "pairing-key"}
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps(state), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service()
+    service.config["session_file"] = str(session_file)
+    restored = []
+    monkeypatch.setattr(service, "_authenticate_paired", lambda saved: restored.append(saved) or "playback-token")
+    monkeypatch.setattr(
+        hayu_module,
+        "DevicePairing",
+        lambda *_args, **_kwargs: pytest.fail("a competing run already saved the session"),
+    )
+
+    service._pair_interactively()
+
+    assert restored == [state]
 
 
 def test_authenticate_uses_cookies_after_a_stored_pairing_is_rejected(tmp_path: Path) -> None:

@@ -5,10 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
 import re
-import stat
-import tempfile
 import threading
 import time
 import uuid
@@ -18,11 +15,6 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-try:
-    import fcntl
-except ImportError:  # Windows has no flock; session-file locking stays in-process there.
-    fcntl = None
 
 import click
 import requests
@@ -36,6 +28,16 @@ from unshackle.core.service import Service
 from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
+
+from session_files import (
+    SessionFileBusyError as _SessionFileBusyError,
+    SessionFileLockError as _SessionFileLockError,
+    SessionFileLock as _SessionFileLock,
+    exclusive_session_lock,
+    read_private_json,
+    session_file_lock,
+    write_private_json,
+)
 
 from .lease import PlaybackLease, RefreshDeferred
 from .pairing import DevicePairing, OAuthRenewalDeniedError, OAuthTokens
@@ -52,102 +54,17 @@ _HEARTBEAT_LOCK_WAIT_SECONDS = 1.0
 # Seconds a session operation waits for another run's session-file lock before
 # failing, so a hung run never deadlocks another.
 _SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
-
-
-class _SessionFileBusyError(ValueError):
-    """Another run held the session file for the whole lock wait."""
+_PAIRING_TRANSACTION_TIMEOUT_SECONDS = 960.0
+_SESSION_FILE_LOCK_SUFFIX = ".session-lock"
 
 
 class _SessionDeniedError(ValueError):
     """The provider rejected a session that must be paired again."""
 
 
-class _SessionFileLock:
-    """Serialize one session file's restore, refresh, and store across threads and processes.
-
-    Threads share a re-entrant lock; processes share an flock on "<file>.session-lock",
-    which the kernel drops when its holder exits, so a crashed run leaves no stale lock.
-    Without fcntl (Windows), or when the lock file cannot be opened, only threads are
-    serialized.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._lock_path = path.with_name(path.name + ".session-lock")
-        self._thread_lock = threading.RLock()
-        self._depth = 0
-        self._descriptor: int | None = None
-
-    def acquire(self, timeout: float = -1) -> bool:
-        """Take the lock; with a timeout, return False if it stays held that long.
-
-        Without a timeout, raise _SessionFileBusyError once another run has held the lock
-        for the full wait: continuing unlocked would race that run again.
-        """
-        if not self._thread_lock.acquire(timeout=timeout):
-            return False
-        if self._depth == 0 and not self._lock_file(_SESSION_FILE_LOCK_WAIT_SECONDS if timeout < 0 else timeout):
-            self._thread_lock.release()
-            if timeout >= 0:
-                return False
-            raise _SessionFileBusyError(
-                f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes"
-            )
-        self._depth += 1
-        return True
-
-    def release(self) -> None:
-        self._depth -= 1
-        if self._depth == 0 and self._descriptor is not None:
-            os.close(self._descriptor)  # closing the descriptor drops the flock
-            self._descriptor = None
-        self._thread_lock.release()
-
-    def __enter__(self) -> _SessionFileLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, *_exc_info: object) -> None:
-        self.release()
-
-    def _lock_file(self, wait: float) -> bool:
-        """Hold the cross-process lock; False only when another process held it for `wait` seconds."""
-        if fcntl is None:
-            return True
-        try:
-            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError as error:
-            logging.getLogger("BINGE").warning("Session file lock unavailable, locking in-process only: %s", error)
-            return True
-        deadline = time.monotonic() + wait
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(descriptor)
-                    return False
-                time.sleep(0.05)
-            except OSError:
-                # A filesystem without flock support (some network mounts) degrades to threads only.
-                os.close(descriptor)
-                logging.getLogger("BINGE").warning("Session file lock unsupported here, locking in-process only")
-                return True
-            else:
-                self._descriptor = descriptor
-                return True
-
-
-_session_file_locks: dict[str, _SessionFileLock] = {}
-_session_file_locks_guard = threading.Lock()
-
-
 def _session_file_lock(path: Path) -> _SessionFileLock:
-    """Per-session-file lock serializing refreshes and stores across runs."""
-    # Resolve so relative and absolute spellings of one file share a lock.
-    key = str(path.resolve())
-    with _session_file_locks_guard:
-        return _session_file_locks.setdefault(key, _SessionFileLock(Path(key)))
+    """Keep coordinating with BINGE versions that use the legacy lock name."""
+    return session_file_lock(path, _SESSION_FILE_LOCK_SUFFIX)
 
 
 def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
@@ -303,6 +220,8 @@ class BINGE(Service):
                 # Lock contention is not an expired session; say so instead
                 # of sending the user to re-import a valid one.
                 raise
+            except _SessionFileLockError:
+                raise
             except ValueError:
                 pass
             except OSError:
@@ -347,6 +266,8 @@ class BINGE(Service):
             self._pair_interactively(session_path, self._stored_token)
         except _SessionFileBusyError:
             raise
+        except _SessionFileLockError:
+            raise
         except (ValueError, requests.RequestException):
             if (
                 self._oauth_refresh_token is None
@@ -367,41 +288,35 @@ class BINGE(Service):
 
     def _pair_interactively(self, session_path: Path, replaced_token: str | None = None) -> None:
         """Bootstrap a renewable session with Binge's TV approval flow."""
-        pairing_session = requests.Session()
-        try:
-            pairing = self._device_pairing(pairing_session)
+        with exclusive_session_lock(
+            session_path,
+            timeout=_PAIRING_TRANSACTION_TIMEOUT_SECONDS,
+            check_active=self._check_session_wait_active,
+            lock_suffix=_SESSION_FILE_LOCK_SUFFIX,
+        ):
+            if self._adopt_saved_pairing(session_path, replaced_token):
+                return
+            pairing_session = requests.Session()
             try:
-                pairing.start()
-                paired_tokens = self.wait_for_approval(
-                    f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
-                    pairing.poll,
-                    timeout=pairing.expires_in,
-                    interval=pairing.interval,
-                )
-                renewed_tokens = pairing.renew(paired_tokens.refresh_token)
-            finally:
-                pairing.close()
-        finally:
-            pairing_session.close()
-        self.device_id = str(uuid.uuid4())
-        self._install_token(renewed_tokens.access_token)
-        self._oauth_refresh_token = renewed_tokens.refresh_token
-        session_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _session_file_lock(session_path):
-            if session_path.exists():
-                state = self._read_session_state(session_path)
-                stored_token = require_string(state.get("token"), "session token")
-                if replaced_token is None or stored_token != replaced_token:
-                    self._install_token(stored_token)
-                    self.device_id = require_string(state.get("device_id"), "session device")
-                    stored_oauth_refresh_token = state.get("oauth_refresh_token")
-                    self._oauth_refresh_token = (
-                        require_string(stored_oauth_refresh_token, "OAuth refresh token")
-                        if stored_oauth_refresh_token is not None
-                        else None
+                pairing = self._device_pairing(pairing_session)
+                try:
+                    pairing.start()
+                    paired_tokens = self.wait_for_approval(
+                        f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
+                        pairing.poll,
+                        timeout=pairing.expires_in,
+                        interval=pairing.interval,
                     )
-                    self._stored_token = stored_token
-                    return
+                    renewed_tokens = pairing.renew(paired_tokens.refresh_token)
+                finally:
+                    pairing.close()
+            finally:
+                pairing_session.close()
+            self.device_id = str(uuid.uuid4())
+            self._install_token(renewed_tokens.access_token)
+            self._oauth_refresh_token = renewed_tokens.refresh_token
+            if self._adopt_saved_pairing(session_path, replaced_token):
+                return
             self._write_session_state(
                 session_path,
                 {
@@ -411,6 +326,29 @@ class BINGE(Service):
                 },
             )
             self._stored_token = self.access_token
+
+    def _adopt_saved_pairing(self, session_path: Path, replaced_token: str | None) -> bool:
+        state = read_private_json(session_path)
+        if state is None:
+            return False
+        stored_token = require_string(state.get("token"), "session token")
+        if replaced_token is not None and stored_token == replaced_token:
+            return False
+        self._install_token(stored_token)
+        self.device_id = require_string(state.get("device_id"), "session device")
+        stored_oauth_refresh_token = state.get("oauth_refresh_token")
+        self._oauth_refresh_token = (
+            require_string(stored_oauth_refresh_token, "OAuth refresh token")
+            if stored_oauth_refresh_token is not None
+            else None
+        )
+        self._stored_token = stored_token
+        return True
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
 
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
         pairing_session.proxies.update(self.session.proxies)
@@ -439,10 +377,10 @@ class BINGE(Service):
     @staticmethod
     def _read_session_state(session_path: Path) -> JsonObject:
         try:
-            file_stat = session_path.stat()
-            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
-                raise ValueError("unsafe permissions")
-            return require_object(json.loads(session_path.read_text(encoding="utf-8")), "session file")
+            state = read_private_json(session_path)
+            if state is None:
+                raise ValueError("missing session")
+            return require_object(state, "session file")
         except (OSError, TypeError, ValueError):
             raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
 
@@ -496,7 +434,10 @@ class BINGE(Service):
         # Overlapping runs share the session file: serialize the read, refresh,
         # and write across processes so two runs never rotate the same token.
         lock = _session_file_lock(session_path)
-        if not lock.acquire(timeout=lock_wait):
+        wait = _SESSION_FILE_LOCK_WAIT_SECONDS if lock_wait < 0 else lock_wait
+        if not lock.acquire(timeout=wait, check_active=self._check_session_wait_active):
+            if lock_wait < 0:
+                raise _SessionFileBusyError(f"Another run is using {session_path.name}; retry when it finishes")
             logging.getLogger("BINGE").warning("Binge session refresh deferred; another run holds the session file")
             return False
         try:
@@ -564,28 +505,14 @@ class BINGE(Service):
         # Retry the atomic write, then let OSError propagate: the lease
         # heartbeat treats it as a refresh failure and keeps its token.
         for attempt in range(3):
-            temporary_path = ""
-            file_descriptor = -1
             try:
-                file_descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
-                os.fchmod(file_descriptor, 0o600)
-                with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
-                    file_descriptor = -1  # fdopen owns the descriptor now
-                    json.dump(state, temporary_file)
-                os.replace(temporary_path, session_path)
+                write_private_json(session_path, state)
             except OSError:
-                if file_descriptor >= 0:
-                    # mkstemp succeeded but fdopen did not take ownership:
-                    # close the descriptor instead of leaking it per retry.
-                    os.close(file_descriptor)
                 if attempt == 2:
                     raise
                 time.sleep(0.1)
             else:
                 break
-            finally:
-                if temporary_path and os.path.exists(temporary_path):
-                    os.unlink(temporary_path)
 
     def _session_token(self) -> str:
         """Return the current access token, refreshing once it reaches its expiry margin.
@@ -610,6 +537,8 @@ class BINGE(Service):
                 if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
                     try:
                         refreshed = self._refresh_session_locked(lock_wait=_HEARTBEAT_LOCK_WAIT_SECONDS)
+                    except _SessionFileLockError as error:
+                        raise RefreshDeferred("Binge session refresh deferred; session file lock failed") from error
                     except OSError:
                         # The refresh minted and rotated the token but could not
                         # persist it. The in-memory token is now the only usable

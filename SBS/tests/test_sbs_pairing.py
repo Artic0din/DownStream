@@ -1,5 +1,4 @@
 import json
-import fcntl
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -227,10 +226,9 @@ def test_authenticate_reuses_an_unexpired_private_session(
     assert service.session.calls == []
 
 
-def test_session_lock_waits_for_the_active_pairing_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_session_lock_waits_for_the_active_pairing_owner(tmp_path: Path) -> None:
     session_file = tmp_path / "sbs-session.json"
     started = Event()
-    attempted = Event()
     acquired = Event()
     errors: list[BaseException] = []
 
@@ -243,18 +241,10 @@ def test_session_lock_waits_for_the_active_pairing_owner(tmp_path: Path, monkeyp
             errors.append(error)
 
     with exclusive_session_lock(session_file):
-        real_flock = fcntl.flock
-
-        def record_attempt(descriptor: int, operation: int) -> None:
-            attempted.set()
-            real_flock(descriptor, operation)
-
-        monkeypatch.setattr("session_files.fcntl.flock", record_attempt)
         waiter = Thread(target=wait_for_lock)
         waiter.start()
         assert started.wait(timeout=1)
-        assert attempted.wait(timeout=1)
-        waiter.join(timeout=0.1)
+        assert not acquired.wait(timeout=0.1)
         assert waiter.is_alive()
 
     waiter.join(timeout=1)

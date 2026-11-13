@@ -3,11 +3,19 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from session_files import exclusive_session_lock, write_private_json
+from session_files import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
+    exclusive_session_lock,
+    read_private_json,
+    session_file_lock,
+    write_private_json,
+)
 
 
 def test_write_private_json_replaces_file_with_private_atomic_state(tmp_path, monkeypatch):
@@ -41,6 +49,86 @@ def test_exclusive_session_lock_does_not_follow_existing_symlink(tmp_path):
             pass
 
     assert target.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_session_file_lock_resolves_symlinked_parent_before_collapsing_dotdot(tmp_path):
+    private_directory = tmp_path / "private" / "sub"
+    private_directory.mkdir(parents=True)
+    linked_directory = tmp_path / "linked"
+    linked_directory.symlink_to(private_directory, target_is_directory=True)
+
+    linked_path = linked_directory / ".." / "provider.json"
+    resolved_path = private_directory.parent / "provider.json"
+
+    assert session_file_lock(linked_path) is session_file_lock(resolved_path)
+
+
+def test_read_private_json_uses_the_opened_regular_file(tmp_path):
+    session_path = tmp_path / "provider.json"
+    session_path.write_text('{"saved":true}\n', encoding="utf-8")
+    session_path.chmod(0o600)
+
+    assert read_private_json(session_path) == {"saved": True}
+
+
+@pytest.mark.parametrize("unsafe_type", ["symlink", "directory"])
+def test_read_private_json_rejects_unsafe_file_types_without_touching_the_target(tmp_path, unsafe_type):
+    session_path = tmp_path / "provider.json"
+    target = tmp_path / "target"
+    target.write_text('{"saved":true}\n', encoding="utf-8")
+    target.chmod(0o600)
+    if unsafe_type == "symlink":
+        session_path.symlink_to(target)
+    else:
+        session_path.mkdir()
+
+    with pytest.raises(ValueError, match="regular owner-only file"):
+        read_private_json(session_path)
+
+    assert target.read_text(encoding="utf-8") == '{"saved":true}\n'
+
+
+HOLD_SESSION_LOCK = """
+import sys, time
+from pathlib import Path
+from session_files import exclusive_session_lock
+with exclusive_session_lock(Path(sys.argv[1])):
+    print("held", flush=True)
+    time.sleep(60)
+"""
+
+
+def test_exclusive_session_lock_is_cancellable_and_recovers_after_process_exit(tmp_path):
+    session_path = tmp_path / "provider.json"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_SESSION_LOCK, str(session_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    checks = 0
+
+    def check_active() -> None:
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            raise RuntimeError("cancelled")
+
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        with pytest.raises(RuntimeError, match="cancelled"):
+            with exclusive_session_lock(session_path, timeout=5, check_active=check_active):
+                pass
+    finally:
+        holder.kill()
+        holder.wait()
+
+    with exclusive_session_lock(session_path, timeout=1):
+        pass
+
+
+def test_default_session_lock_wait_covers_existing_pairing_windows():
+    assert SESSION_LOCK_TIMEOUT_SECONDS > 1_800
 
 
 def test_write_private_json_keeps_saved_state_when_parent_is_not_readable(tmp_path):

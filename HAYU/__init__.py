@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import re
-import tempfile
 import time
 import uuid
 from collections.abc import Generator
@@ -27,15 +25,13 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks
 
+from session_files import exclusive_session_lock, read_private_json, write_private_json
+
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
 
 JsonObject = dict[str, object]
-
-
-def _restrict_file_permissions(descriptor: int) -> None:
-    # Hayu pairing sessions run in POSIX environments; Windows ACL support is out of scope.
-    os.fchmod(descriptor, 0o600)
+_PAIRING_TRANSACTION_TIMEOUT_SECONDS = 660.0
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -180,35 +176,16 @@ class HAYU(Service):
 
     def _read_paired_state(self) -> JsonObject | None:
         path = self._session_path()
-        if path is None or not path.exists():
+        if path is None:
             return None
-        if path.stat().st_mode & 0o077:
-            raise ValueError(f"Hayu session file must be owner-only: {path}")
-        return require_object(json.loads(path.read_text(encoding="utf-8")), "paired session file")
+        state = read_private_json(path)
+        return require_object(state, "paired session file") if state is not None else None
 
     def _store_paired_state(self, state: JsonObject) -> None:
         path = self._session_path()
         if path is None:
             raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        try:
-            _restrict_file_permissions(descriptor)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
-                json.dump(state, temporary)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            os.replace(temporary_name, path)
-        except BaseException:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-            raise
+        write_private_json(path, state)
 
     def _authenticate_paired(self, state: JsonObject) -> str:
         token, expires_at = authorize_paired_device(self.session, self.endpoint("pair_authorize"), state)
@@ -222,23 +199,41 @@ class HAYU(Service):
         return token
 
     def _pair_interactively(self) -> None:
-        if self._session_path() is None:
+        session_path = self._session_path()
+        if session_path is None:
             raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
-        device_id = str(uuid.uuid4())
-        pairing = DevicePairing(
-            self.session,
-            self.endpoint("pair_register", device_id=device_id),
-            self.endpoint("pair_poll", did="{did}"),
-        )
-        pairing.start()
-        state = self.wait_for_approval(
-            f"Open https://www.hayu.com/pair, sign in, and enter code {pairing.pin}",
-            pairing.poll,
-            timeout=600,
-            interval=5,
-        )
-        self._authenticate_paired(state)
-        self._store_paired_state(state)
+        with exclusive_session_lock(
+            session_path,
+            timeout=_PAIRING_TRANSACTION_TIMEOUT_SECONDS,
+            check_active=self._check_session_wait_active,
+        ):
+            saved_state = self._read_paired_state()
+            if saved_state is not None:
+                try:
+                    self._authenticate_paired(saved_state)
+                    return
+                except PairingDeniedError:
+                    self._paired_state_denied = True
+            device_id = str(uuid.uuid4())
+            pairing = DevicePairing(
+                self.session,
+                self.endpoint("pair_register", device_id=device_id),
+                self.endpoint("pair_poll", did="{did}"),
+            )
+            pairing.start()
+            state = self.wait_for_approval(
+                f"Open https://www.hayu.com/pair, sign in, and enter code {pairing.pin}",
+                pairing.poll,
+                timeout=600,
+                interval=5,
+            )
+            self._authenticate_paired(state)
+            self._store_paired_state(state)
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
 
     def mpx_token(self) -> str:
         if self._mpx_token and time.time() < self._mpx_exp:
