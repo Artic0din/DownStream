@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Accepted SBS On Demand's domain-scoped refresh cookie during TV pairing and renewal.
 - Reported Disney+ device pairing in service authentication metadata.
 - Restored Disney+ saved sessions before device registration and stopped transient refresh failures from triggering login fallback.
 - Reported Stan TV pairing alongside browser cookies in service authentication metadata.

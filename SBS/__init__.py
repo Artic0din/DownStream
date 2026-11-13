@@ -27,7 +27,14 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
-from .pairing import AUTH_HOST, REFRESH_COOKIE, CookieState, DevicePairing, PairedSession
+from .pairing import (
+    AUTH_HOST,
+    REFRESH_COOKIE,
+    REFRESH_COOKIE_DOMAINS,
+    CookieState,
+    DevicePairing,
+    PairedSession,
+)
 
 
 JsonObject = dict[str, object]
@@ -140,6 +147,7 @@ class SBS(Service):
                     self._install_paired_session(refreshed)
                     self._write_session_state(session_path, self._paired_state(refreshed))
                     return
+            self._install_cookies([])
             paired = self._pair_interactively()
             self._install_paired_session(paired)
             self._write_session_state(session_path, self._paired_state(paired))
@@ -160,6 +168,7 @@ class SBS(Service):
         )
 
     def _refresh_paired_session(self) -> PairedSession | None:
+        previous_cookies = self._refresh_cookie_states()
         headers = {
             "accept-language": "en",
             "Content-Type": "application/json",
@@ -188,7 +197,7 @@ class SBS(Service):
             access_token=require_string(payload.get("accessToken"), "access token"),
             id_token=require_string(payload.get("idToken"), "ID token"),
             expires_in=expires_in,
-            cookies=self._refresh_cookie_states(),
+            cookies=self._refresh_cookie_states(previous_cookies),
         )
 
     def _auth_base_url(self) -> str:
@@ -269,7 +278,7 @@ class SBS(Service):
             "id_token": paired.id_token,
         }
 
-    def _refresh_cookie_states(self) -> list[CookieState]:
+    def _refresh_cookie_states(self, previous: list[CookieState] | None = None) -> list[CookieState]:
         cookies = [
             {
                 "domain": cookie.domain,
@@ -281,20 +290,23 @@ class SBS(Service):
                 "value": cookie.value,
             }
             for cookie in self.session.cookies
-            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() == AUTH_HOST
+            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS
         ]
-        if len(cookies) != 1:
-            raise ValueError("SBS refresh did not return one host-scoped refresh cookie")
-        return cookies
+        if len(cookies) == 1:
+            return cookies
+        rotated = [cookie for cookie in cookies if previous is not None and cookie not in previous]
+        if len(rotated) == 1:
+            return rotated
+        raise ValueError("SBS refresh did not return one domain-scoped refresh cookie")
 
     def _install_cookies(self, values: list[object]) -> None:
         for cookie in tuple(self.session.cookies):
-            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() == AUTH_HOST:
+            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS:
                 self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
         for raw_cookie in values:
             cookie = require_object(raw_cookie, "session cookie")
             domain = require_string(cookie.get("domain"), "session cookie domain")
-            if domain.lstrip(".").lower() != AUTH_HOST:
+            if domain.lstrip(".").lower() not in REFRESH_COOKIE_DOMAINS:
                 raise ValueError("SBS session cookie has an invalid domain")
             name = require_string(cookie.get("name"), "session cookie name")
             if name != REFRESH_COOKIE:

@@ -15,6 +15,7 @@ PAIRING_PATH = "device/link"
 POLLING_PATH = "device/poll"
 REFRESH_COOKIE = "auth.refresh-token"
 AUTH_HOST = "auth.sbs.com.au"
+REFRESH_COOKIE_DOMAINS = frozenset({AUTH_HOST, "sbs.com.au"})
 APPROVAL_HOSTS = {"sbs.com.au", "www.sbs.com.au", "myaccount.sbs.com.au"}
 PENDING_STATUSES = {400, 401, 403, 404, 409, 428}
 
@@ -73,10 +74,10 @@ def _refresh_cookies(session: requests.Session) -> list[CookieState]:
             "value": cookie.value,
         }
         for cookie in session.cookies
-        if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() == AUTH_HOST
+        if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS
     ]
     if len(cookies) != 1:
-        raise ValueError("SBS approved pairing without one host-scoped refresh cookie")
+        raise ValueError("SBS approved pairing without one domain-scoped refresh cookie")
     return cookies
 
 

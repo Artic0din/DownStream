@@ -11,10 +11,18 @@ from SBS.pairing import DevicePairing, PairedSession
 
 
 class FakeResponse:
-    def __init__(self, status_code: int, payload: object, *, refresh_cookie: str | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        payload: object,
+        *,
+        refresh_cookie: str | None = None,
+        refresh_cookie_domain: str = ".sbs.com.au",
+    ) -> None:
         self.status_code = status_code
         self._payload = payload
         self.refresh_cookie = refresh_cookie
+        self.refresh_cookie_domain = refresh_cookie_domain
 
     def json(self) -> object:
         return self._payload
@@ -35,7 +43,7 @@ class FakeSession:
             self.cookies.set(
                 "auth.refresh-token",
                 response.refresh_cookie,
-                domain="auth.sbs.com.au",
+                domain=response.refresh_cookie_domain,
                 path="/",
                 secure=True,
             )
@@ -64,14 +72,20 @@ def service_with_session(session_file: Path, *responses: FakeResponse) -> SBS:
     return service
 
 
-def write_session(path: Path, *, expires_at: int, access_token: str = "saved-access") -> None:
+def write_session(
+    path: Path,
+    *,
+    expires_at: int,
+    access_token: str = "saved-access",
+    refresh_cookie_domain: str = ".sbs.com.au",
+) -> None:
     path.write_text(
         json.dumps(
             {
                 "access_token": access_token,
                 "cookies": [
                     {
-                        "domain": "auth.sbs.com.au",
+                        "domain": refresh_cookie_domain,
                         "domain_specified": True,
                         "expires": None,
                         "name": "auth.refresh-token",
@@ -147,8 +161,16 @@ def test_device_pairing_treats_an_unapproved_code_as_pending() -> None:
     assert pairing.poll() is None
 
 
-def test_device_pairing_adopts_tokens_and_the_host_refresh_cookie() -> None:
-    session = FakeSession(FakeResponse(200, paired_payload(), refresh_cookie="paired-refresh"))
+@pytest.mark.parametrize("refresh_cookie_domain", ["auth.sbs.com.au", ".sbs.com.au"])
+def test_device_pairing_adopts_tokens_and_the_domain_refresh_cookie(refresh_cookie_domain: str) -> None:
+    session = FakeSession(
+        FakeResponse(
+            200,
+            paired_payload(),
+            refresh_cookie="paired-refresh",
+            refresh_cookie_domain=refresh_cookie_domain,
+        )
+    )
     pairing = DevicePairing(
         session,
         base_url="https://auth.sbs.com.au/",
@@ -165,7 +187,7 @@ def test_device_pairing_adopts_tokens_and_the_host_refresh_cookie() -> None:
         expires_in=3600,
         cookies=[
             {
-                "domain": "auth.sbs.com.au",
+                "domain": refresh_cookie_domain,
                 "domain_specified": True,
                 "expires": None,
                 "name": "auth.refresh-token",
@@ -182,9 +204,18 @@ def test_sbs_declares_pairing_and_requires_authentication() -> None:
     assert SBS.ANONYMOUS_SEARCH is False
 
 
-def test_authenticate_reuses_an_unexpired_private_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("refresh_cookie_domain", ["auth.sbs.com.au", ".sbs.com.au"])
+def test_authenticate_reuses_an_unexpired_private_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refresh_cookie_domain: str,
+) -> None:
     session_file = tmp_path / "sbs-session.json"
-    write_session(session_file, expires_at=2_000_000_000)
+    write_session(
+        session_file,
+        expires_at=2_000_000_000,
+        refresh_cookie_domain=refresh_cookie_domain,
+    )
     service = service_with_session(session_file)
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
 
@@ -230,7 +261,12 @@ def test_authenticate_refreshes_and_persists_an_expired_session(
     write_session(session_file, expires_at=1)
     service = service_with_session(
         session_file,
-        FakeResponse(200, paired_payload(), refresh_cookie="rotated-refresh"),
+        FakeResponse(
+            200,
+            paired_payload(),
+            refresh_cookie="rotated-refresh",
+            refresh_cookie_domain="auth.sbs.com.au",
+        ),
     )
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
 
@@ -241,6 +277,9 @@ def test_authenticate_refreshes_and_persists_an_expired_session(
     assert state["access_token"] == "paired-access"
     assert state["expires_at"] == 1_900_003_600
     assert state["cookies"][0]["value"] == "rotated-refresh"
+    assert [(cookie.domain, cookie.value) for cookie in service.session.cookies] == [
+        ("auth.sbs.com.au", "rotated-refresh")
+    ]
     assert service.session.calls[0][1] == "https://auth.sbs.com.au/refresh"
     assert service.session.calls[0][2]["json"] == {
         "deviceName": "Unshackle",
@@ -293,6 +332,13 @@ def test_refresh_rejects_a_non_positive_expiry(tmp_path: Path) -> None:
         tmp_path / "sbs-session.json",
         FakeResponse(200, payload, refresh_cookie="rotated-refresh"),
     )
+    service.session.cookies.set(
+        "auth.refresh-token",
+        "saved-refresh",
+        domain=".sbs.com.au",
+        path="/",
+        secure=True,
+    )
 
     with pytest.raises(ValueError, match="invalid access token expiry"):
         service._refresh_paired_session()
@@ -304,30 +350,38 @@ def test_authenticate_repairs_a_revoked_session_with_pairing(
 ) -> None:
     session_file = tmp_path / "sbs-session.json"
     write_session(session_file, expires_at=1)
-    service = service_with_session(session_file, FakeResponse(400, {"message": "Invalid refresh token"}))
-    monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
-    paired = PairedSession(
-        access_token="replacement-access",
-        id_token="replacement-id",
-        expires_in=1800,
-        cookies=[
+    service = service_with_session(
+        session_file,
+        FakeResponse(400, {"message": "Invalid refresh token"}),
+        FakeResponse(
+            200,
             {
-                "domain": "auth.sbs.com.au",
-                "domain_specified": True,
-                "expires": None,
-                "name": "auth.refresh-token",
-                "path": "/",
-                "secure": True,
-                "value": "replacement-refresh",
-            }
-        ],
+                "deviceCode": "device-code",
+                "expiresIn": 1800,
+                "interval": 5,
+                "qrCodeURI": "https://myaccount.sbs.com.au/connect?code=ABCDE",
+                "userCode": "ABCDE",
+                "verifyURI": "sbs.com.au/connect",
+            },
+        ),
+        FakeResponse(
+            200,
+            paired_payload(),
+            refresh_cookie="replacement-refresh",
+            refresh_cookie_domain="auth.sbs.com.au",
+        ),
     )
-    monkeypatch.setattr(service, "_pair_interactively", lambda: paired)
+    monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+    monkeypatch.setattr(
+        service,
+        "wait_for_approval",
+        lambda message, check, timeout, interval: check(),
+    )
 
     service.authenticate()
 
     state = json.loads(session_file.read_text())
-    assert service.access_token == "replacement-access"
+    assert service.access_token == "paired-access"
     assert state["cookies"][0]["value"] == "replacement-refresh"
 
 
