@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Amazon Prime Video TV pairing with owner-only renewable-session persistence, automatic bearer renewal, automatic re-pairing after revocation, and browser cookies as the existing fallback.
 - Added shared POSIX locking and atomic owner-only JSON persistence for paired-service sessions.
 - Added 10 Play TV pairing with owner-only renewable-session persistence, automatic token renewal, and automatic re-pairing after revocation.
 - Added SBS On Demand TV pairing with owner-only refresh-cookie persistence, automatic token renewal, and automatic re-pairing after revocation; title search now authenticates before querying the public index.

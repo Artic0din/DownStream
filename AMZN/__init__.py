@@ -5,19 +5,28 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
+import stat
 import string
+import time
+import uuid
 from collections.abc import Generator
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import cast
 from urllib.parse import urljoin, urlsplit
 
 import click
 from langcodes import Language
 from langcodes.tag_parser import LanguageTagError
+from requests import RequestException, Response
+from requests.cookies import create_cookie
+
+from session_files import exclusive_session_lock, write_private_json
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -28,8 +37,12 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
+from .pairing import API_BASE, DevicePairing
+
 
 JsonObject = dict[str, object]
+TOKEN_EXPIRY_MARGIN = 60
+PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 
 
 class SearchCardParser(HTMLParser):
@@ -92,12 +105,12 @@ class AMZN(Service):
     """Amazon Prime Video (https://www.primevideo.com).
 
     Accepts a Prime Video title ID or a full Amazon/Prime Video detail URL.
-    Authentication uses browser cookies. This web-player integration supports
-    DASH SDR playback; registered-device UHD and HDR flows are not included.
+    Authentication uses Android TV pairing or browser cookies. This web-player
+    integration supports DASH SDR playback; UHD and HDR flows are not included.
     """
 
     ALIASES = ("Amazon", "PrimeVideo")
-    AUTH_METHODS = ("cookies",)
+    AUTH_METHODS = ("cookies", "pairing")
     ID_RE = re.compile(r"(?:[A-Z0-9]{10,32}|amzn1\.dv\.gti\.[a-z0-9-]{8,})", re.IGNORECASE)
     SEASON_SUFFIX_RE = re.compile(r"[\s:\-–—]+(?:Season|Series)\s+\d+\s*$", re.IGNORECASE)
 
@@ -121,6 +134,7 @@ class AMZN(Service):
         self.marketplace_id = ""
         self.device_id = ""
         self.drm_type = "Widevine"
+        self._paired_refresh_token: str | None = None
         super().__init__(ctx)
         headers = require_object(self.config.get("headers"), "header configuration")
         self.session.headers.update({name: require_string(value, f"{name} header") for name, value in headers.items()})
@@ -196,13 +210,20 @@ class AMZN(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        if not cookies:
-            raise EnvironmentError("Amazon Prime Video requires browser cookies")
-        self.session.cookies.update(cookies)
+        if cookies:
+            self.session.cookies.update(cookies)
+        if self.config.get("session_file"):
+            self._ensure_fresh_paired_session()
+        elif not cookies:
+            raise EnvironmentError("Amazon Prime Video requires browser cookies or services.AMZN.session_file")
 
         configured_endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         home_url = self._https_url(configured_endpoints.get("home"), "home")
-        home = self.session.get(home_url)
+        home = (
+            self._request_authenticated_home(home_url)
+            if self.config.get("session_file")
+            else self.session.get(home_url)
+        )
         home.raise_for_status()
         stack_matches = set(re.findall(r"\batv-ps(?:-(na|eu|fe))?\.primevideo\.com\b", home.text))
         if len(stack_matches) != 1:
@@ -240,6 +261,232 @@ class AMZN(Service):
         self.marketplace_id = require_string(request_context.get("marketplaceID"), "marketplace ID")
         user_agent = self.session.headers.get("User-Agent", "")
         self.device_id = hashlib.sha224(f"CustomerID{user_agent}".encode()).hexdigest()
+
+    def _ensure_fresh_paired_session(self) -> None:
+        session_path = self._session_path()
+        with exclusive_session_lock(session_path):
+            state = self._read_paired_session(session_path) if session_path.exists() else None
+            if state is not None:
+                _, expires_at = self._paired_identity(state)
+                cookies_are_fresh = self._paired_cookies_are_fresh(state)
+                if expires_at > time.time() + TOKEN_EXPIRY_MARGIN and cookies_are_fresh:
+                    self._install_paired_session(state)
+                    return
+                if cookies_are_fresh:
+                    try:
+                        refreshed = self._refresh_paired_session(state)
+                    except RequestException:
+                        self._install_paired_session(state)
+                        return
+                    if refreshed is not None and self._paired_cookies_are_fresh(refreshed):
+                        write_private_json(session_path, refreshed)
+                        self._install_paired_session(refreshed)
+                        return
+
+            paired = self._normalize_paired_session(self._pair_interactively())
+            write_private_json(session_path, paired)
+            self._install_paired_session(paired)
+
+    def _request_authenticated_home(self, home_url: str) -> Response:
+        response = self.session.get(home_url)
+        if response.status_code not in {401, 403} and (
+            response.status_code != 200 or PAIRED_HOME_MARKER in response.text
+        ):
+            response.raise_for_status()
+            return response
+
+        self._repair_rejected_paired_session(self._paired_refresh_token)
+        response = self.session.get(home_url)
+        response.raise_for_status()
+        if PAIRED_HOME_MARKER not in response.text:
+            raise EnvironmentError("Amazon rejected the paired web session after re-pairing")
+        return response
+
+    def _repair_rejected_paired_session(self, rejected_refresh_token: str | None) -> None:
+        session_path = self._session_path()
+        with exclusive_session_lock(session_path):
+            state = self._read_paired_session(session_path) if session_path.exists() else None
+            if state is not None:
+                _, expires_at = self._paired_identity(state)
+                refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
+                if (
+                    refresh_token != rejected_refresh_token
+                    and expires_at > time.time() + TOKEN_EXPIRY_MARGIN
+                    and self._paired_cookies_are_fresh(state)
+                ):
+                    self._install_paired_session(state)
+                    return
+
+            paired = self._normalize_paired_session(self._pair_interactively())
+            write_private_json(session_path, paired)
+            self._install_paired_session(paired)
+
+    def _pair_interactively(self) -> JsonObject:
+        pairing_config = require_object(self.config.get("pairing"), "pairing configuration")
+        configured_device = require_object(pairing_config.get("device"), "pairing device")
+        device = dict(configured_device)
+        device["device_serial"] = uuid.uuid4().hex
+        device["device_name"] = f"Unshackle {uuid.uuid4().hex[:8]}"
+        pairing = DevicePairing(self.session, device=device)
+        pairing.start()
+        return self.wait_for_approval(
+            f"Open {pairing.approval_url} and enter Amazon code {pairing.code}",
+            pairing.poll,
+            timeout=pairing.expires_in,
+            interval=pairing.interval,
+        )
+
+    def _refresh_paired_session(self, state: JsonObject) -> JsonObject | None:
+        self._paired_identity(state)
+        refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
+        pairing_config = require_object(self.config.get("pairing"), "pairing configuration")
+        device = require_object(pairing_config.get("device"), "pairing device")
+        try:
+            response = self.session.post(
+                f"{API_BASE}/auth/token",
+                headers={
+                    "Accept-Language": "en-US",
+                    "Content-Type": "application/json",
+                    "User-Agent": require_string(device.get("user_agent"), "pairing user agent"),
+                },
+                json={
+                    "app_name": require_string(device.get("app_name"), "pairing app name"),
+                    "app_version": require_string(device.get("app_version"), "pairing app version"),
+                    "source_token": refresh_token,
+                    "source_token_type": "refresh_token",
+                    "requested_token_type": "access_token",
+                },
+                timeout=30,
+            )
+        except RequestException:
+            raise
+        if response.status_code in {400, 401, 403}:
+            return None
+        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+            raise RequestException(f"Amazon session refresh temporarily failed with HTTP {response.status_code}")
+        if response.status_code != 200:
+            raise ValueError(f"Amazon session refresh failed with HTTP {response.status_code}")
+        try:
+            payload = require_object(response.json(), "session refresh")
+            access_token = require_string(payload.get("access_token"), "renewed access token")
+            expires_in = self._positive_int(payload.get("expires_in"), "renewed access token expiry")
+        except (TypeError, ValueError):
+            raise ValueError("Amazon returned invalid session refresh") from None
+        return {
+            **state,
+            "accessToken": access_token,
+            "expiresAt": int(time.time()) + expires_in,
+        }
+
+    @staticmethod
+    def _normalize_paired_session(value: object) -> JsonObject:
+        session = require_object(value, "paired session")
+        tokens = require_object(session.get("tokens"), "paired tokens")
+        bearer = require_object(tokens.get("bearer"), "paired bearer")
+        access_token = require_string(bearer.get("access_token"), "paired access token")
+        refresh_token = require_string(bearer.get("refresh_token"), "paired refresh token")
+        expires_in = AMZN._positive_int(bearer.get("expires_in"), "paired access token expiry")
+        extensions = require_object(session.get("extensions"), "paired extensions")
+        device = require_object(extensions.get("device_info"), "paired device")
+        raw_cookies = require_list(tokens.get("website_cookies"), "paired website cookies")
+        cookies: list[JsonObject] = []
+        for raw_cookie in raw_cookies:
+            cookie = require_object(raw_cookie, "paired website cookie")
+            name = require_string(cookie.get("Name"), "paired cookie name")
+            domain = require_string(cookie.get("Domain"), "paired cookie domain")
+            if domain.lstrip(".").lower() != "amazon.com":
+                raise ValueError("Amazon returned a website cookie for an unexpected domain")
+            expires = parsedate_to_datetime(require_string(cookie.get("Expires"), "paired cookie expiry"))
+            cookies.append(
+                {
+                    "domain": ".primevideo.com",
+                    "expires": int(expires.timestamp()),
+                    "name": f"{name}-av" if name.endswith("-main") else name,
+                    "path": require_string(cookie.get("Path"), "paired cookie path"),
+                    "secure": str(cookie.get("Secure", "")).lower() == "true",
+                    "value": require_string(cookie.get("Value"), "paired cookie value"),
+                }
+            )
+        if not cookies:
+            raise ValueError("Amazon paired without website cookies")
+        return {
+            "accessToken": access_token,
+            "refreshToken": refresh_token,
+            "expiresAt": int(time.time()) + expires_in,
+            "deviceType": require_string(device.get("device_type"), "paired device type"),
+            "deviceSerialNumber": require_string(device.get("device_serial_number"), "paired device serial number"),
+            "cookies": cookies,
+        }
+
+    @staticmethod
+    def _positive_int(value: object, label: str) -> int:
+        if isinstance(value, str) and value.isdecimal():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"Amazon returned invalid {label}")
+        return value
+
+    @staticmethod
+    def _paired_identity(state: JsonObject) -> tuple[str, int]:
+        access_token = require_string(state.get("accessToken"), "saved access token")
+        expires_at = state.get("expiresAt")
+        if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+            raise ValueError("Amazon saved session is invalid")
+        require_string(state.get("refreshToken"), "saved refresh token")
+        return access_token, expires_at
+
+    @staticmethod
+    def _paired_cookies_are_fresh(state: JsonObject) -> bool:
+        cookies = require_list(state.get("cookies"), "saved website cookies")
+        cutoff = time.time() + TOKEN_EXPIRY_MARGIN
+        return bool(cookies) and all(
+            isinstance(cookie, dict) and isinstance(cookie.get("expires"), int) and cookie["expires"] > cutoff
+            for cookie in cookies
+        )
+
+    def _install_paired_session(self, state: JsonObject) -> None:
+        self._paired_identity(state)
+        self._paired_refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
+        cookies = require_list(state.get("cookies"), "saved website cookies")
+        for existing in list(self.session.cookies):
+            if existing.domain.lstrip(".").lower() == "primevideo.com":
+                self.session.cookies.clear(existing.domain, existing.path, existing.name)
+        for raw_cookie in cookies:
+            cookie = require_object(raw_cookie, "saved website cookie")
+            self.session.cookies.set_cookie(
+                create_cookie(
+                    name=require_string(cookie.get("name"), "saved cookie name"),
+                    value=require_string(cookie.get("value"), "saved cookie value"),
+                    domain=require_string(cookie.get("domain"), "saved cookie domain"),
+                    path=require_string(cookie.get("path"), "saved cookie path"),
+                    secure=bool(cookie.get("secure")),
+                    expires=self._positive_int(cookie.get("expires"), "saved cookie expiry"),
+                )
+            )
+
+    def _session_path(self) -> Path:
+        value = self.config.get("session_file")
+        if not isinstance(value, str) or not value:
+            raise ValueError("Configure services.AMZN.session_file before pairing Amazon")
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("AMZN session_file must be an absolute path")
+        repository_root = Path(__file__).resolve().parents[1]
+        if path.resolve(strict=False).is_relative_to(repository_root):
+            raise ValueError("AMZN session_file must be outside the service repository")
+        return path
+
+    @staticmethod
+    def _read_paired_session(path: Path) -> JsonObject:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8") as session_file:
+                file_stat = os.fstat(session_file.fileno())
+                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
+                    raise ValueError
+                return require_object(json.load(session_file), "session file")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            raise ValueError("AMZN session_file must be valid JSON in a private 0600 file") from None
 
     @staticmethod
     def _https_url(value: object, label: str) -> str:

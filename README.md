@@ -119,7 +119,18 @@ Other services use the authentication shown in the [table above](#authentication
 
 ### AMZN
 
-AMZN uses browser cookies and the web-player DASH SDR path.
+AMZN prefers Amazon's TV pairing flow and stores the approved renewable session outside this repository.
+Configure its private owner-only session file before the first run:
+
+```yaml
+services:
+  AMZN:
+    session_file: /home/user/.config/unshackle/amazon-session.json
+```
+
+The first run prints Amazon's approval URL and five-character code.
+Browser cookies remain supported when `session_file` is not configured.
+Both authentication methods use the web-player DASH SDR path.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 A title with several audio languages and no usable default needs an explicit language.
 Registered-device UHD and HDR flows are outside the current implementation.

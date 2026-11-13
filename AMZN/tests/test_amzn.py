@@ -124,7 +124,7 @@ def test_unshackle_loader_finds_amzn_service() -> None:
 
     assert service_class.__name__ == "AMZN"
     assert service_class.cli.name == "AMZN"
-    assert service_class.AUTH_METHODS == ("cookies",)
+    assert service_class.AUTH_METHODS == ("cookies", "pairing")
 
 
 def test_init_applies_configured_browser_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:

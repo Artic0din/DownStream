@@ -3,6 +3,22 @@ headers:
 
 device_type: AOAGZA014O5RE
 
+pairing:
+  device:
+    manufacturer: WV
+    device_chipset: MediaTek
+    domain: Device
+    app_name: AIV
+    os_name: Android
+    app_version: "3.19.5"
+    device_model: WV_ELPTK514KT22_541264
+    os_version: "9"
+    device_type: A2SNKIF736WF4T
+    software_version: "248"
+    firmware: Android 9
+    firmware_version: 9.0 | Android | TV | armeabi-v7a | CE CDM 14.0.0
+    user_agent: Dalvik/2.1.0 (Linux; U; Android 9; WV_ELPTK514KT22_541264 Build/PPR1.180610.011)
+
 stacks:
   na: atv-ps.primevideo.com
   eu: atv-ps-eu.primevideo.com
