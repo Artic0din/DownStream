@@ -378,6 +378,28 @@ def test_authenticate_reuses_a_fresh_private_session(
     assert service.session.calls == []
 
 
+def test_normalize_session_accepts_integral_json_number_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+
+    normalized = TEN._normalize_session(
+        {
+            "accessToken": "access",
+            "refreshToken": "refresh",
+            "expiresIn": 3_600.0,
+        }
+    )
+
+    assert normalized == {
+        "accessToken": "access",
+        "refreshToken": "refresh",
+        "expiresIn": 3_600,
+        "expiresAt": 4_600,
+    }
+    assert isinstance(normalized["expiresIn"], int)
+
+
 def test_authenticate_refreshes_and_persists_a_near_expiry_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

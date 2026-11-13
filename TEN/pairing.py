@@ -49,6 +49,8 @@ def _string(value: object, name: str) -> str:
 
 
 def _positive_int(value: object, name: str) -> int:
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"TEN returned invalid {name}")
     return value
@@ -125,7 +127,7 @@ class DevicePairing:
             tokens = _object(payload.get("jwt"), "renewable session")
             _string(tokens.get("accessToken"), "access token")
             _string(tokens.get("refreshToken"), "refresh token")
-            _positive_int(tokens.get("expiresIn"), "access token expiry")
+            tokens["expiresIn"] = _positive_int(tokens.get("expiresIn"), "access token expiry")
         except ValueError:
             raise ValueError("TEN returned invalid renewable session") from None
         return tokens

@@ -25,7 +25,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
-from .pairing import DevicePairing, auth_header
+from .pairing import DevicePairing, _positive_int, auth_header
 
 ORIGINAL_LANGUAGE = "en"
 AD_HOST = "redirector.googlevideo.com"
@@ -169,15 +169,13 @@ class TEN(Service):
         if not isinstance(payload, dict):
             raise ValueError("TEN returned invalid session refresh")
         new_access_token = payload.get("accessToken")
-        expires_in = payload.get("expiresIn")
-        if (
-            not isinstance(new_access_token, str)
-            or not new_access_token
-            or isinstance(expires_in, bool)
-            or not isinstance(expires_in, int)
-            or expires_in < 1
-        ):
+        try:
+            expires_in = _positive_int(payload.get("expiresIn"), "session refresh")
+        except ValueError:
+            raise ValueError("TEN returned invalid session refresh") from None
+        if not isinstance(new_access_token, str) or not new_access_token:
             raise ValueError("TEN returned invalid session refresh")
+        payload["expiresIn"] = expires_in
         return self._normalize_session({**state, **payload})
 
     @staticmethod
@@ -203,13 +201,15 @@ class TEN(Service):
         normalized = dict(state)
         access_token = normalized.get("accessToken")
         refresh_token = normalized.get("refreshToken")
-        expires_in = normalized.get("expiresIn")
+        try:
+            expires_in = _positive_int(normalized.get("expiresIn"), "access token expiry")
+        except ValueError:
+            raise ValueError("TEN returned invalid access token expiry") from None
         if not isinstance(access_token, str) or not access_token:
             raise ValueError("TEN returned invalid access token")
         if not isinstance(refresh_token, str) or not refresh_token:
             raise ValueError("TEN returned invalid refresh token")
-        if isinstance(expires_in, bool) or not isinstance(expires_in, int) or expires_in < 1:
-            raise ValueError("TEN returned invalid access token expiry")
+        normalized["expiresIn"] = expires_in
         normalized["expiresAt"] = int(time.time()) + expires_in
         return normalized
 

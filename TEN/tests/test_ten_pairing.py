@@ -79,7 +79,7 @@ def test_pairing_poll_waits_until_ten_returns_an_account(monkeypatch: pytest.Mon
         "jwt": {
             "accessToken": "access-value",
             "refreshToken": "refresh-value",
-            "expiresIn": 3_600,
+            "expiresIn": 3_600.0,
         },
     }
     session = FakeSession(
@@ -101,7 +101,10 @@ def test_pairing_poll_waits_until_ten_returns_an_account(monkeypatch: pytest.Mon
     pairing.start()
 
     assert pairing.poll() is None
-    assert pairing.poll() == approved["jwt"]
+    tokens = pairing.poll()
+    assert tokens == approved["jwt"]
+    assert tokens["expiresIn"] == 3_600
+    assert isinstance(tokens["expiresIn"], int)
     assert session.calls[1:] == [
         (
             STATUS_URL,

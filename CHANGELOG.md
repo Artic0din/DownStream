@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Accepted 10 Play's whole-number JSON expiry during TV pairing and session renewal.
 - Accepted SBS On Demand's domain-scoped refresh cookie during TV pairing and renewal.
 - Reported Disney+ device pairing in service authentication metadata.
 - Restored Disney+ saved sessions before device registration and stopped transient refresh failures from triggering login fallback.
