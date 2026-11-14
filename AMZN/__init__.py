@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import re
@@ -41,6 +42,9 @@ from .pairing import API_BASE, DevicePairing
 JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
 PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
+SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
+COOKIE_EXPIRY_MARGIN_SECONDS = 60
+AUTH_COOKIE_PREFIXES = ("at-", "sess-at-")
 
 
 class SearchCardParser(HTMLParser):
@@ -109,6 +113,20 @@ class AMZN(Service):
 
     ALIASES = ("Amazon", "PrimeVideo")
     AUTH_METHODS = ("cookies", "pairing")
+    COOKIE_DOMAINS = (
+        "primevideo.com",
+        "amazon.com",
+        "amazon.com.au",
+        "amazon.co.uk",
+        "amazon.de",
+        "amazon.fr",
+        "amazon.es",
+        "amazon.it",
+        "amazon.co.jp",
+        "amazon.com.br",
+        "amazon.com.mx",
+        "amazon.com.tr",
+    )
     ID_RE = re.compile(r"(?:[A-Z0-9]{10,32}|amzn1\.dv\.gti\.[a-z0-9-]{8,})", re.IGNORECASE)
     SEASON_SUFFIX_RE = re.compile(r"[\s:\-–—]+(?:Season|Series)\s+\d+\s*$", re.IGNORECASE)
 
@@ -133,6 +151,9 @@ class AMZN(Service):
         self.device_id = ""
         self.drm_type = "Widevine"
         self._paired_refresh_token: str | None = None
+        self._paired_authentication = False
+        self._account_configuration_stale = False
+        self._fallback_cookies = CookieJar()
         super().__init__(ctx)
         headers = require_object(self.config.get("headers"), "header configuration")
         self.session.headers.update({name: require_string(value, f"{name} header") for name, value in headers.items()})
@@ -146,21 +167,8 @@ class AMZN(Service):
         parsed = urlsplit(value)
         hostname = (parsed.hostname or "").lower()
         valid_host = hostname == "primevideo.com" or hostname.endswith(".primevideo.com")
-        amazon_domains = (
-            "amazon.com",
-            "amazon.com.au",
-            "amazon.co.uk",
-            "amazon.de",
-            "amazon.fr",
-            "amazon.es",
-            "amazon.it",
-            "amazon.co.jp",
-            "amazon.com.br",
-            "amazon.com.mx",
-            "amazon.com.tr",
-        )
         valid_host = valid_host or any(
-            hostname == domain or hostname.endswith(f".{domain}") for domain in amazon_domains
+            hostname == domain or hostname.endswith(f".{domain}") for domain in cls.COOKIE_DOMAINS
         )
         match = re.search(r"/(?:detail|dp)/(?P<id>[^/?#]+)", parsed.path, re.IGNORECASE)
         if parsed.scheme != "https" or not valid_host or not match or not cls.ID_RE.fullmatch(match.group("id")):
@@ -208,20 +216,18 @@ class AMZN(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        if cookies:
-            self.session.cookies.update(cookies)
+        self._retain_cookie_fallback(cookies)
         if self.config.get("session_file"):
             self._ensure_fresh_paired_session()
-        elif not cookies:
+        elif not self._install_cookie_fallback():
             raise EnvironmentError("Amazon Prime Video requires browser cookies or services.AMZN.session_file")
 
+        self._configure_account()
+
+    def _configure_account(self) -> None:
         configured_endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         home_url = self._https_url(configured_endpoints.get("home"), "home")
-        home = (
-            self._request_authenticated_home(home_url)
-            if self.config.get("session_file")
-            else self.session.get(home_url)
-        )
+        home = self._request_authenticated_home(home_url)
         home.raise_for_status()
         stack_matches = set(re.findall(r"\batv-ps(?:-(na|eu|fe))?\.primevideo\.com\b", home.text))
         if len(stack_matches) != 1:
@@ -251,7 +257,13 @@ class AMZN(Service):
         device_type = require_string(self.config.get("device_type"), "browser device type")
         configuration_path = require_string(configured_endpoints.get("configuration"), "configuration endpoint")
         configuration_url = self._https_url(f"https://{playback_host}{configuration_path}", "configuration")
-        response = self.session.get(configuration_url, params={"deviceTypeID": device_type, "deviceID": "Web"})
+        paired_before_configuration = self._paired_authentication
+        response = self._authenticated_request(
+            "GET", configuration_url, params={"deviceTypeID": device_type, "deviceID": "Web"}
+        )
+        if paired_before_configuration and not self._paired_authentication and response.status_code in (200, 403):
+            self._configure_account()
+            return
         response.raise_for_status()
         request_context = require_object(
             require_object(response.json(), "configuration").get("requestContext"), "request context"
@@ -259,6 +271,7 @@ class AMZN(Service):
         self.marketplace_id = require_string(request_context.get("marketplaceID"), "marketplace ID")
         user_agent = self.session.headers.get("User-Agent", "")
         self.device_id = hashlib.sha224(f"CustomerID{user_agent}".encode()).hexdigest()
+        self._account_configuration_stale = False
 
     def _ensure_fresh_paired_session(self) -> None:
         session_path = self._session_path()
@@ -287,10 +300,21 @@ class AMZN(Service):
 
     def _request_authenticated_home(self, home_url: str) -> Response:
         response = self.session.get(home_url)
-        if response.status_code not in {401, 403} and (
-            response.status_code != 200 or PAIRED_HOME_MARKER in response.text
-        ):
+        rejected = self._authentication_rejected(response) or (
+            response.status_code == 200 and SIGNED_OUT_HOME_MARKER in response.text
+        )
+        if not rejected:
             response.raise_for_status()
+            return response
+
+        if not self._paired_authentication:
+            raise EnvironmentError("Amazon rejected browser cookies")
+
+        if self._install_cookie_fallback():
+            response = self.session.get(home_url)
+            response.raise_for_status()
+            if PAIRED_HOME_MARKER not in response.text:
+                raise EnvironmentError("Amazon rejected browser cookies after paired-session fallback")
             return response
 
         self._repair_rejected_paired_session(self._paired_refresh_token)
@@ -298,6 +322,68 @@ class AMZN(Service):
         response.raise_for_status()
         if PAIRED_HOME_MARKER not in response.text:
             raise EnvironmentError("Amazon rejected the paired web session after re-pairing")
+        return response
+
+    @classmethod
+    def _provider_cookie_domain(cls, domain: str) -> bool:
+        normalized = domain.lstrip(".").lower()
+        return any(normalized == allowed or normalized.endswith(f".{allowed}") for allowed in cls.COOKIE_DOMAINS)
+
+    def _retain_cookie_fallback(self, cookies: CookieJar | None) -> None:
+        retained = CookieJar()
+        if cookies is not None:
+            for cookie in cookies:
+                if self._provider_cookie_domain(cookie.domain) and not cookie.is_expired():
+                    retained.set_cookie(copy.deepcopy(cookie))
+        self._fallback_cookies = retained
+
+    def _clear_provider_cookies(self) -> None:
+        for cookie in list(self.session.cookies):
+            if self._provider_cookie_domain(cookie.domain):
+                self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+
+    def _install_cookie_fallback(self) -> bool:
+        expires_after = time.time() + COOKIE_EXPIRY_MARGIN_SECONDS
+        retained = [cookie for cookie in self._fallback_cookies if not cookie.is_expired(expires_after)]
+        if not any(cookie.name.startswith(AUTH_COOKIE_PREFIXES) for cookie in retained):
+            return False
+        self._clear_provider_cookies()
+        for cookie in retained:
+            self.session.cookies.set_cookie(copy.deepcopy(cookie))
+        self._paired_authentication = False
+        self._account_configuration_stale = True
+        return True
+
+    @classmethod
+    def _authentication_rejected(cls, response: Response) -> bool:
+        if response.status_code == 401:
+            return True
+        if response.status_code != 200:
+            return False
+        final_url = getattr(response, "url", "") or ""
+        history = getattr(response, "history", None) or []
+        urls = [final_url, *(str(getattr(item, "url", "") or "") for item in history)]
+        parsed = [urlsplit(url) for url in urls if url]
+        return any(
+            cls._provider_cookie_domain(item.hostname or "")
+            and (item.path.lower() == "/ap/signin" or item.path.lower().startswith("/ap/signin/"))
+            for item in parsed
+        )
+
+    def _authenticated_request(self, method: str, url: str, **kwargs: object) -> Response:
+        if method == "GET":
+            request = self.session.get
+        elif method == "POST":
+            request = self.session.post
+        else:
+            raise ValueError(f"Unsupported Amazon request method: {method}")
+        response = request(url, **kwargs)
+        if (
+            getattr(self, "_paired_authentication", False)
+            and self._authentication_rejected(response)
+            and self._install_cookie_fallback()
+        ):
+            return request(url, **kwargs)
         return response
 
     def _repair_rejected_paired_session(self, rejected_refresh_token: str | None) -> None:
@@ -446,9 +532,7 @@ class AMZN(Service):
         self._paired_identity(state)
         self._paired_refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
         cookies = require_list(state.get("cookies"), "saved website cookies")
-        for existing in list(self.session.cookies):
-            if existing.domain.lstrip(".").lower() == "primevideo.com":
-                self.session.cookies.clear(existing.domain, existing.path, existing.name)
+        self._clear_provider_cookies()
         for raw_cookie in cookies:
             cookie = require_object(raw_cookie, "saved website cookie")
             self.session.cookies.set_cookie(
@@ -461,6 +545,7 @@ class AMZN(Service):
                     expires=self._positive_int(cookie.get("expires"), "saved cookie expiry"),
                 )
             )
+        self._paired_authentication = True
 
     def _session_path(self) -> Path:
         value = self.config.get("session_file")
@@ -493,7 +578,8 @@ class AMZN(Service):
         return url
 
     def _details(self, title_id: str, sections: tuple[str, ...]) -> JsonObject:
-        response = self.session.get(
+        response = self._authenticated_request(
+            "GET",
             self.endpoints["details"],
             params=[("titleID", title_id), ("isElcano", "1"), *(("sections", section) for section in sections)],
             headers={"Accept": "application/json"},
@@ -514,7 +600,7 @@ class AMZN(Service):
         # server-renders the first grid of result cards as HTML (further pages only exist
         # as client-side RPC pagination), so the cards are the contract: data-card-title,
         # data-card-entity-type, and the /detail/<title ID> anchor.
-        response = self.session.get(self.endpoints["search"], params={"phrase": self.title})
+        response = self._authenticated_request("GET", self.endpoints["search"], params={"phrase": self.title})
         response.raise_for_status()
         parser = SearchCardParser()
         parser.feed(response.text)
@@ -525,9 +611,11 @@ class AMZN(Service):
             # query string can carry the searched phrase ("the signing" contains signin).
             final_url = getattr(response, "url", "") or ""
             history = getattr(response, "history", None) or []
-            urls = [final_url, *(str(getattr(r, "url", "") or "") for r in history)]
+            urls = [final_url, *(str(getattr(item, "url", "") or "") for item in history)]
             paths = [urlsplit(url).path.lower() for url in urls if url]
-            if any("signin" in path or path.startswith("/ap/") or "captcha" in path for path in paths):
+            if self._authentication_rejected(response) or any(
+                "signin" in path or path.startswith("/ap/") or "captcha" in path for path in paths
+            ):
                 raise ValueError(
                     "Amazon returned the sign-in/challenge flow instead of the search page — "
                     "refresh the Prime Video cookies"
@@ -670,7 +758,8 @@ class AMZN(Service):
         return Series(episodes)
 
     def _episode_page(self, title_id: str, page_token: str) -> JsonObject:
-        response = self.session.get(
+        response = self._authenticated_request(
+            "GET",
             self.endpoints["widgets"],
             params={
                 "titleID": title_id,
@@ -685,7 +774,8 @@ class AMZN(Service):
 
     def _playback_envelope(self, title: Title_T) -> str:
         request_id = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(20))
-        response = self.session.get(
+        response = self._authenticated_request(
+            "GET",
             self.endpoints["metadata"],
             params={
                 "metadataToEnrich": json.dumps(
@@ -785,24 +875,46 @@ class AMZN(Service):
             "vodXrayMetadataRequest": {"xrayDeviceClass": "normal", "xrayPlaybackMode": "playback"},
         }
 
-    def get_tracks(self, title: Title_T) -> Tracks:
+    def _request_playback(self, title: Title_T) -> tuple[Response, str]:
+        if getattr(self, "_account_configuration_stale", False):
+            self._configure_account()
+
+        def request(envelope: str) -> Response:
+            device_type = require_string(self.config.get("device_type"), "browser device type")
+            params = {
+                "deviceID": self.device_id,
+                "deviceTypeID": device_type,
+                "gascEnabled": "true",
+                "marketplaceID": self.marketplace_id,
+                "uxLocale": "en_EN",
+                "firmware": 1,
+                "titleId": title.id,
+                "nerid": "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24)),
+            }
+            return self.session.post(
+                self.endpoints["playback"],
+                params=params,
+                data=json.dumps(self._playback_body(title, envelope)),
+            )
+
+        paired_before_envelope = getattr(self, "_paired_authentication", False)
         envelope = self._playback_envelope(title)
-        device_type = require_string(self.config.get("device_type"), "browser device type")
-        params = {
-            "deviceID": self.device_id,
-            "deviceTypeID": device_type,
-            "gascEnabled": "true",
-            "marketplaceID": self.marketplace_id,
-            "uxLocale": "en_EN",
-            "firmware": 1,
-            "titleId": title.id,
-            "nerid": "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24)),
-        }
-        response = self.session.post(
-            self.endpoints["playback"],
-            params=params,
-            data=json.dumps(self._playback_body(title, envelope)),
-        )
+        if paired_before_envelope and not self._paired_authentication:
+            self._configure_account()
+            envelope = self._playback_envelope(title)
+        response = request(envelope)
+        if (
+            getattr(self, "_paired_authentication", False)
+            and self._authentication_rejected(response)
+            and self._install_cookie_fallback()
+        ):
+            self._configure_account()
+            envelope = self._playback_envelope(title)
+            response = request(envelope)
+        return response, envelope
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        response, envelope = self._request_playback(title)
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
         if playback.get("globalError"):

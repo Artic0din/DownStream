@@ -832,6 +832,17 @@ def test_search_raises_when_the_login_flow_answers() -> None:
         list(service.search())
 
 
+@pytest.mark.parametrize("path", ("/ap/cvf", "/captcha"))
+def test_search_raises_when_an_account_challenge_answers(path: str) -> None:
+    challenge = FakeResponse(
+        None, text="<html><body>Verify account</body></html>", url=f"https://www.primevideo.com{path}"
+    )
+    service = search_service(challenge)
+
+    with pytest.raises(ValueError, match="sign-in"):
+        list(service.search())
+
+
 def test_search_keeps_relative_links_with_urls_in_their_query() -> None:
     service = search_service(
         FakeResponse(

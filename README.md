@@ -131,7 +131,8 @@ services:
 ```
 
 The first run displays Amazon's approval URL and five-character code through the transient approval prompt.
-Browser cookies remain supported when `session_file` is not configured.
+Browser cookies provide direct authentication when `session_file` is not configured.
+With `session_file` configured, pairing stays first and current provider cookies provide one fallback after confirmed paired-session rejection.
 Both authentication methods use the web-player DASH SDR path.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 A title with several audio languages and no usable default needs an explicit language.
