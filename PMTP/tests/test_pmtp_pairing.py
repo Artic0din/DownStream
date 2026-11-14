@@ -394,6 +394,19 @@ def test_saved_session_rejects_group_readable_files(tmp_path: Path) -> None:
         PMTP._read_session_state(path)
 
 
+def test_saved_session_rejects_a_file_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "pmtp-session.json"
+    path.write_text('{"cookies": []}\n')
+    path.chmod(0o600)
+    monkeypatch.setattr("session_files.os.geteuid", lambda: path.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="private 0600 file"):
+        PMTP._read_session_state(path)
+
+
 def test_session_file_must_be_outside_the_service_repository() -> None:
     service = object.__new__(PMTP)
     service.config = {"session_file": str(Path(__file__).parents[2] / "private-session.json")}

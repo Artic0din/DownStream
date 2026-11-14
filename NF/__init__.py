@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import secrets
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 from collections.abc import Generator
+from datetime import datetime
 from http.cookiejar import CookieJar
 from itertools import chain
 from pathlib import Path
@@ -17,6 +20,7 @@ from typing import cast
 from urllib.parse import urlsplit
 
 import click
+import jsonpickle
 from langcodes import Language
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
@@ -28,6 +32,7 @@ except ImportError:  # Windows has no flock; the thread lock still prevents in-p
     fcntl = None
 
 from unshackle.core.cdm.detect import is_widevine_cdm
+from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
@@ -37,6 +42,7 @@ from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
+from session_files import exclusive_session_lock, read_private_json, write_private_json
 
 from .android import AndroidSession
 from .msl import MslClient
@@ -45,6 +51,15 @@ from .msl import MslClient
 JsonObject = dict[str, object]
 Number = int | float
 MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
+
+
+def _android_cache_checksum(payload: JsonObject, *, canonical: bool) -> int:
+    if canonical:
+        encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    else:
+        encoded = jsonpickle.dumps(payload, keys=False)
+    return zlib.crc32(encoded.encode("utf8"))
+
 
 # The website's search page runs the pre-persisted GraphQL document SearchPageQueryResults
 # against the shakti gateway. The gateway only accepts registered query IDs, and the ID
@@ -357,31 +372,109 @@ class NF(Service):
         device_type = str(getattr(self.cdm, "device_type", ""))
         if not device_type.endswith("ANDROID"):
             raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
-        cached = self.cache.get(f"android_session_{credential.sha1}")
-        if cached and not cached.expired and cached.data:
-            self._android = AndroidSession.from_cache(self.session, cached.data)
-        if self._android is None:
-            self._android = AndroidSession.bootstrap(
-                session=self.session,
-                cdm=self.cdm,
-                config=self.config,
-                username=credential.username,
-                password=credential.password,
-            )
-            cached.set(self._android.cache_data(), expiration=self._android.expires)
-            # The cached session holds live MSL keys and the master token; core's
-            # Cacher writes 0644, so tighten it to the repo's 0600 secret-file rule.
-            # Never leave the secrets behind at the weaker mode: a later run would
-            # restore them without noticing.
-            try:
-                os.chmod(cached.path, 0o600)
-            except OSError:
-                # Clear the unpersisted session as well, so a retry on this
-                # instance bootstraps and writes the cache again.
-                self._android = None
-                cached.path.unlink(missing_ok=True)
-                raise
+        cache_key = f"android_session_{credential.sha1}"
+        if isinstance(self.cache, Cacher):
+            cached = Cacher(self.cache.service_tag, cache_key)
+            with exclusive_session_lock(cached.path, check_active=self._check_session_wait_active):
+                created = self._restore_or_bootstrap_android(credential, self._read_android_cache(cached))
+                if created:
+                    try:
+                        self._write_android_cache(cached, self._android.cache_data(), self._android.expires)
+                    except BaseException:
+                        self._android = None
+                        raise
+        else:
+            cached = self.cache.get(cache_key)
+            cached_data = cached.data if cached and not cached.expired and cached.data else None
+            created = self._restore_or_bootstrap_android(credential, cached_data)
+            if created:
+                cached.set(self._android.cache_data(), expiration=self._android.expires)
         self._user_auth = self._android.user_auth
+
+    def _restore_or_bootstrap_android(self, credential: Credential, cached_data: object | None) -> bool:
+        if cached_data is not None:
+            self._android = AndroidSession.from_cache(self.session, cached_data)
+        if self._android is not None:
+            return False
+        self._android = AndroidSession.bootstrap(
+            session=self.session,
+            cdm=self.cdm,
+            config=self.config,
+            username=credential.username,
+            password=credential.password,
+        )
+        return True
+
+    @staticmethod
+    def _read_android_cache(cached: Cacher) -> object | None:
+        try:
+            state = read_private_json(cached.path)
+        except ValueError:
+            raise ValueError(
+                f"Netflix Android session cache must be a regular owner-only file: {cached.path}"
+            ) from None
+        if state is None:
+            return None
+        version = state.get("version")
+        expires_at = state.get("expires_at")
+        checksum = state.get("crc32")
+        expiration_value = state.get("expiration")
+        if (
+            version != cached.version
+            or isinstance(expires_at, bool)
+            or not isinstance(expires_at, (int, float))
+            or isinstance(checksum, bool)
+            or not isinstance(checksum, int)
+            or (expiration_value is not None and not isinstance(expiration_value, dict))
+        ):
+            raise ValueError("Netflix Android session cache is invalid")
+        payload = {
+            "data": state.get("data"),
+            "expiration": expiration_value,
+            "expires_at": expires_at,
+            "version": version,
+        }
+        calculated = _android_cache_checksum(payload, canonical=True)
+        if calculated != checksum:
+            try:
+                reduce_value = expiration_value["__reduce__"]
+                constructor, arguments = reduce_value
+                if (
+                    expiration_value.get("py/object") != "datetime.datetime"
+                    or constructor != {"py/type": "datetime.datetime"}
+                    or not isinstance(arguments, list)
+                    or len(arguments) != 1
+                    or not isinstance(arguments[0], str)
+                ):
+                    raise ValueError
+                legacy_expiration = datetime(base64.b64decode(arguments[0], validate=True))
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Netflix Android session cache checksum mismatch") from None
+            legacy_payload = {**payload, "expiration": legacy_expiration}
+            if _android_cache_checksum(legacy_payload, canonical=False) != checksum:
+                raise ValueError("Netflix Android session cache checksum mismatch")
+        if expires_at <= time.time():
+            return None
+        return payload["data"] or None
+
+    @staticmethod
+    def _write_android_cache(cached: Cacher, data: object, expiration: object) -> None:
+        expires = cached.resolve_datetime(expiration)
+        payload: JsonObject = {
+            "data": data,
+            "expiration": None,
+            "expires_at": expires.timestamp(),
+            "version": cached.version,
+        }
+        payload["crc32"] = _android_cache_checksum(payload, canonical=True)
+        write_private_json(cached.path, payload)
+        cached.data = data
+        cached.expiration = expires
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
 
     def _create_manifest_challenge(self) -> str:
         pssh = PSSH.new(system_id=Cdm.uuid, init_data=MANIFEST_PSSH_DATA)

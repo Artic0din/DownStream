@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import click
 from requests import HTTPError, RequestException
 
-from session_files import exclusive_session_lock, write_private_json
+from session_files import exclusive_session_lock, read_private_json, write_private_json
 
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
@@ -77,7 +77,7 @@ class TEN(Service):
 
         session_path = self._session_path()
         with exclusive_session_lock(session_path):
-            state = self._read_session_state(session_path) if session_path.exists() else None
+            state = self._read_session_state(session_path)
             if state is not None:
                 access_token, expires_at = self._session_identity(state)
                 another_job_refreshed = force and self.access_token is not None and access_token != self.access_token
@@ -216,19 +216,19 @@ class TEN(Service):
         raise ValueError("TEN session_file must be outside the service repository")
 
     @staticmethod
-    def _read_session_state(session_path: Path) -> dict[str, object]:
-        file_stat = session_path.lstat()
-        if session_path.is_symlink() or not stat.S_ISREG(file_stat.st_mode):
-            raise ValueError("TEN session file must be a regular file")
-        if stat.S_IMODE(file_stat.st_mode) != 0o600:
-            raise PermissionError("TEN session file permissions must be 0600")
+    def _read_session_state(session_path: Path) -> dict[str, object] | None:
         try:
-            state = json.loads(session_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            return read_private_json(session_path)
+        except ValueError:
+            try:
+                file_stat = session_path.lstat()
+            except OSError:
+                raise ValueError("TEN saved session is invalid") from None
+            if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != 0o600:
+                raise PermissionError("TEN session file permissions must be 0600") from None
+            raise ValueError("TEN session file must be a regular owner-only file") from None
+        except OSError:
             raise ValueError("TEN saved session is invalid") from None
-        if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
-            raise ValueError("TEN saved session is invalid")
-        return state
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)

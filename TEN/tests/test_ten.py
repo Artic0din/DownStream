@@ -527,6 +527,21 @@ def test_authenticate_rejects_a_session_file_with_broad_permissions(
     assert service.session.calls == []
 
 
+def test_authenticate_rejects_a_session_owned_by_another_user(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 2_000},
+    )
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_path.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="owner-only"):
+        TEN._read_session_state(session_path)
+
+
 def test_authenticate_keeps_an_unexpired_session_during_a_refresh_outage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -17,12 +17,14 @@ this repository, and the refresh token inside it is never printed.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
+
+from session_files import exclusive_session_lock, read_private_json, write_private_json
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,19 +67,24 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
     if target.is_symlink():
         raise SystemExit("Refusing to write through a symbolic link")
 
-    # The destination's parent may not exist on a first run; the lock file and
-    # the temporary pairing target both live there.
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Serialize the existence check, pairing, and replacement per output path so
-    # concurrent bootstraps (including separate processes) cannot interleave.
-    lock_path = target.with_name(target.name + ".lock")
     try:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise SystemExit(f"Another bootstrap holds {lock_path}; if a previous run was interrupted, delete it")
-    os.close(lock_fd)
+        lock = exclusive_session_lock(target, timeout=0, lock_suffix=".session-lock")
+        with lock:
+            _run_bootstrap(target, args.force, runner)
+    except ValueError as error:
+        if "Another run is using" in str(error):
+            raise SystemExit(f"Another bootstrap holds {target}; retry when it finishes") from None
+        raise
+
+    print(f"Disney+ session stored at {target} (mode 0600).")
+    print("Point services.DSNP.session_file at this path in your private unshackle configuration.")
+    return 0
+
+
+def _run_bootstrap(target: Path, force: bool, runner) -> None:
+    """Pair and atomically publish one session while the shared path lock is held."""
     try:
-        if target.exists() and not args.force:
+        if target.exists() and not force:
             raise SystemExit("The session file already exists; pass --force to replace it")
 
         # Pair against a private temporary sibling: a forced bootstrap must not
@@ -92,25 +99,30 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
             runner({"session_file": str(temporary)})
             if not temporary.exists():
                 raise SystemExit("Pairing finished without storing a session; no file was written")
+            try:
+                temporary_stat = temporary.lstat()
+                if not stat.S_ISREG(temporary_stat.st_mode) or temporary.is_symlink():
+                    raise OSError
+                os.chmod(temporary, 0o600, follow_symlinks=False)
+            except OSError:
+                raise SystemExit("Pairing finished without storing a valid session; keeping the existing one") from None
             if not _valid_session(temporary):
                 raise SystemExit("Pairing finished without storing a valid session; keeping the existing one")
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, target)
+            state = read_private_json(temporary)
+            if state is None:
+                raise SystemExit("Pairing finished without storing a valid session; keeping the existing one")
+            write_private_json(target, state)
         finally:
             if temporary.exists():
                 temporary.unlink()
-    finally:
-        lock_path.unlink(missing_ok=True)
-
-    print(f"Disney+ session stored at {target} (mode 0600).")
-    print("Point services.DSNP.session_file at this path in your private unshackle configuration.")
-    return 0
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
 
 
 def _valid_session(path: Path) -> bool:
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        state = read_private_json(path)
+    except (OSError, ValueError):
         return False
     return isinstance(state, dict) and isinstance(state.get("refresh_token"), str) and bool(state["refresh_token"])
 

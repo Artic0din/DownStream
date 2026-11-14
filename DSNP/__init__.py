@@ -2,25 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import re
-import stat
-import tempfile
-import threading
-import time
 from collections.abc import Generator
 from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
 from urllib.parse import SplitResult, quote, urlsplit
-
-try:
-    import fcntl
-except ImportError:  # Windows has no flock; session-file locking stays in-process there.
-    fcntl = None
 
 import click
 import requests
@@ -36,6 +25,13 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
+from session_files import (
+    SessionFileLock,
+    exclusive_session_lock,
+    read_private_json,
+    session_file_lock,
+    write_private_json,
+)
 
 
 JsonObject = dict[str, object]
@@ -45,96 +41,9 @@ JsonObject = dict[str, object]
 _SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
 
 
-class _SessionFileBusyError(ValueError):
-    """Another run held the session file for the whole lock wait."""
-
-
-class _SessionFileLock:
-    """Serialize one session file's restore, refresh, and store across threads and processes.
-
-    Threads share a re-entrant lock; processes share an flock on "<file>.session-lock",
-    which the kernel drops when its holder exits, so a crashed run leaves no stale lock.
-    Without fcntl (Windows), or when the lock file cannot be opened, only threads are
-    serialized.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._lock_path = path.with_name(path.name + ".session-lock")
-        self._thread_lock = threading.RLock()
-        self._depth = 0
-        self._descriptor: int | None = None
-
-    def acquire(self, timeout: float = -1) -> bool:
-        """Take the lock; with a timeout, return False if it stays held that long.
-
-        Without a timeout, raise _SessionFileBusyError once another run has held the lock
-        for the full wait: continuing unlocked would race that run again.
-        """
-        if not self._thread_lock.acquire(timeout=timeout):
-            return False
-        if self._depth == 0 and not self._lock_file(_SESSION_FILE_LOCK_WAIT_SECONDS if timeout < 0 else timeout):
-            self._thread_lock.release()
-            if timeout >= 0:
-                return False
-            raise _SessionFileBusyError(
-                f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes"
-            )
-        self._depth += 1
-        return True
-
-    def release(self) -> None:
-        self._depth -= 1
-        if self._depth == 0 and self._descriptor is not None:
-            os.close(self._descriptor)  # closing the descriptor drops the flock
-            self._descriptor = None
-        self._thread_lock.release()
-
-    def __enter__(self) -> _SessionFileLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, *_exc_info: object) -> None:
-        self.release()
-
-    def _lock_file(self, wait: float) -> bool:
-        """Hold the cross-process lock; False only when another process held it for `wait` seconds."""
-        if fcntl is None:
-            return True
-        try:
-            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError as error:
-            logging.getLogger("DSNP").warning("Session file lock unavailable, locking in-process only: %s", error)
-            return True
-        deadline = time.monotonic() + wait
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(descriptor)
-                    return False
-                time.sleep(0.05)
-            except OSError:
-                # A filesystem without flock support (some network mounts) degrades to threads only.
-                os.close(descriptor)
-                logging.getLogger("DSNP").warning("Session file lock unsupported here, locking in-process only")
-                return True
-            else:
-                self._descriptor = descriptor
-                return True
-
-
-_SESSION_FILE_LOCKS: dict[str, _SessionFileLock] = {}
-_SESSION_FILE_LOCKS_GUARD = threading.Lock()
-
-
-def _session_file_lock(path: Path) -> _SessionFileLock:
+def _session_file_lock(path: Path) -> SessionFileLock:
     """Per-session-file lock serializing restores, logins, and stores across runs."""
-    # Resolve so relative and absolute spellings of one file share a lock.
-    key = str(path.resolve())
-    with _SESSION_FILE_LOCKS_GUARD:
-        return _SESSION_FILE_LOCKS.setdefault(key, _SessionFileLock(Path(key)))
+    return session_file_lock(path, lock_suffix=".session-lock")
 
 
 def require_object(value: object, label: str) -> JsonObject:
@@ -303,7 +212,16 @@ class DSNP(Service):
         # stored session is reused only when it is labelled for that account.
         account_label = credential.username if credential else None
         session_path = self._session_path()
-        lock = _session_file_lock(session_path) if session_path is not None else nullcontext()
+        lock = (
+            exclusive_session_lock(
+                session_path,
+                timeout=_SESSION_FILE_LOCK_WAIT_SECONDS,
+                check_active=self._check_session_wait_active,
+                lock_suffix=".session-lock",
+            )
+            if session_path is not None
+            else nullcontext()
+        )
         # Serialize the restore/login/store sequence per session file so a
         # concurrent refresh of another account cannot overwrite this login.
         with lock:
@@ -345,6 +263,11 @@ class DSNP(Service):
                 evict_on_failure=fresh_credential_login,
             )
 
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
+
     def _session_path(self) -> Path | None:
         configured = self.config.get("session_file")
         if not isinstance(configured, str) or not configured:
@@ -356,10 +279,10 @@ class DSNP(Service):
         if path is None:
             return None
         try:
-            file_stat = path.stat()
-            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
-                raise ValueError("unsafe permissions")
-            state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
+            stored = read_private_json(path)
+            if stored is None:
+                return None
+            state = require_object(stored, "stored session")
             refresh_token = require_string(state.get("refresh_token"), "stored session")
             stored_account = state.get("account")
             if stored_account is not None and not isinstance(stored_account, str):
@@ -411,21 +334,15 @@ class DSNP(Service):
         state: JsonObject = {"refresh_token": refresh_token}
         if account is not None:
             state["account"] = account
-        path.parent.mkdir(parents=True, exist_ok=True)
-        file_descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
-        try:
-            os.fchmod(file_descriptor, 0o600)
-            with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
-                json.dump(state, temporary_file)
-            os.replace(temporary_path, path)
-        finally:
-            if os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+        write_private_json(path, state)
 
     @staticmethod
     def _stored_account(path: Path) -> str | None:
         try:
-            state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
+            stored = read_private_json(path)
+            if stored is None:
+                return None
+            state = require_object(stored, "stored session")
         except (OSError, TypeError, ValueError):
             return None
         account = state.get("account")

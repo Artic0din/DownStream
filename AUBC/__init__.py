@@ -4,11 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
-import os
 import re
-import stat
-import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -18,8 +14,6 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
-
-import fcntl
 
 import click
 from langcodes import Language
@@ -32,6 +26,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
+from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
 
 
 JsonObject = dict[str, object]
@@ -107,7 +102,7 @@ class AUBC(Service):
         super().authenticate(cookies, credential)
         session_path = self._session_path()
         with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path) if session_path.exists() else None
+            state = self._read_session_state(session_path)
             device_id = require_string(state.get("device_id"), "session device ID") if state else str(uuid.uuid4())
             pairing = self._device_pairing(device_id)
             if state is not None:
@@ -146,61 +141,34 @@ class AUBC(Service):
             raise ValueError("Configure services.AUBC.session_file before pairing ABC iview")
         return Path(configured_path).expanduser()
 
-    @staticmethod
     @contextmanager
-    def _session_file_lock(path: Path) -> Generator[None, None, None]:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_path = path.with_name(f"{path.name}.lock")
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
         try:
-            os.fchmod(descriptor, 0o600)
-            deadline = time.monotonic() + SESSION_LOCK_TIMEOUT
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise ValueError("Timed out waiting for the ABC iview session lock") from None
-                    time.sleep(0.05)
-            yield
-        finally:
-            os.close(descriptor)
+            with exclusive_session_lock(
+                path,
+                timeout=SESSION_LOCK_TIMEOUT,
+                check_active=self._check_session_wait_active,
+            ):
+                yield
+        except SessionFileBusyError:
+            raise ValueError("Timed out waiting for the ABC iview session lock") from None
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
 
     @staticmethod
-    def _read_session_state(path: Path) -> JsonObject:
+    def _read_session_state(path: Path) -> JsonObject | None:
         try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, encoding="utf-8") as session_file:
-                file_stat = os.fstat(session_file.fileno())
-                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
-                    raise ValueError
-                return require_object(json.load(session_file), "session file")
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            state = read_private_json(path)
+            return require_object(state, "session file") if state is not None else None
+        except (OSError, TypeError, ValueError):
             raise ValueError("ABC iview session_file must be valid JSON in a private 0600 file") from None
 
     @staticmethod
     def _write_session_state(path: Path, state: JsonObject) -> None:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
-                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
-                session_file.write("\n")
-                session_file.flush()
-                os.fsync(session_file.fileno())
-            os.replace(temporary_name, path)
-        except BaseException:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-            raise
+        write_private_json(path, state)
 
     @staticmethod
     def parse_title_url(title: str) -> tuple[str, str]:

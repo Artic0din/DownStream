@@ -411,6 +411,19 @@ def test_saved_session_must_be_owner_only(tmp_path: Path) -> None:
         HMAX._read_session_state(session_file)
 
 
+def test_saved_session_rejects_a_file_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text("{}")
+    session_file.chmod(0o600)
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="private 0600"):
+        HMAX._read_session_state(session_file)
+
+
 def test_session_file_must_be_outside_the_repository() -> None:
     service = service_with(Path(__file__).resolve().parent / "hmax.json", FakeSession([]))
 

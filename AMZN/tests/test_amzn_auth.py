@@ -146,6 +146,19 @@ def test_saved_pairing_must_be_owner_only(tmp_path: Path) -> None:
         service._ensure_fresh_paired_session()
 
 
+def test_saved_pairing_rejects_a_session_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "amazon.json"
+    session_file.write_text(json.dumps(AMZN._normalize_paired_session(paired_payload())))
+    session_file.chmod(0o600)
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="private 0600"):
+        AMZN._read_paired_session(session_file)
+
+
 def test_refresh_preserves_refresh_token_and_website_cookies(tmp_path: Path) -> None:
     session_file = tmp_path / "amazon.json"
     service = make_service(session_file)

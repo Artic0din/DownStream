@@ -983,6 +983,21 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
 
 
+def test_restore_ignores_a_session_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
+
+    with patch.object(service, "_graphql", side_effect=lambda *_args, **_kwargs: pytest.fail("refresh attempted")):
+        assert service._restore_session("client-key") is None
+
+
 def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog: pytest.LogCaptureFixture) -> None:
     service = service_with(FakeSession({}))
     restored = {"restored": True}
@@ -1934,7 +1949,12 @@ def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
         with pytest.raises(ValueError, match="Another run is using"):
-            lock.acquire()
+            with dsnp_module.exclusive_session_lock(
+                session_file,
+                timeout=dsnp_module._SESSION_FILE_LOCK_WAIT_SECONDS,
+                lock_suffix=".session-lock",
+            ):
+                pass
     finally:
         holder.kill()
         holder.wait()

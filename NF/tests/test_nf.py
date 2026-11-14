@@ -502,11 +502,84 @@ def test_android_session_cache_is_written_with_owner_only_permissions(
     assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
 
 
-def test_android_session_cache_is_removed_when_the_permission_tighten_fails(
+def test_android_session_private_cache_round_trips_realistic_key_order(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    cached = Cacher("NF", "android_session_round_trip")
+    master_token = {"tokendata": "e30="}
+    data = {
+        "esn": "NFANDROID1",
+        "keys": {
+            "encryption": "ZW5jcnlwdGlvbg==",
+            "signing": "c2lnbmluZw==",
+            "master_token": master_token,
+        },
+        "user_auth": {
+            "scheme": "USER_ID_TOKEN",
+            "authdata": {"mastertoken": master_token},
+        },
+        "message_id": 1,
+    }
+
+    NF._write_android_cache(cached, data, 3600)
+
+    assert NF._read_android_cache(cached) == data
+
+
+def test_android_session_restores_a_legacy_cache_written_in_another_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    cached = Cacher("NF", "android_session_legacy_timezone")
+    original_timezone = os.environ.get("TZ")
+
+    try:
+        os.environ["TZ"] = "Australia/Melbourne"
+        time.tzset()
+        cached.set({"legacy": True}, expiration=3600)
+        cached.path.chmod(0o600)
+
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        assert NF._read_android_cache(cached) == {"legacy": True}
+    finally:
+        if original_timezone is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original_timezone
+        time.tzset()
+
+
+def test_android_session_restores_a_valid_legacy_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service()
+    service.cache = Cacher("NF")
+    service.cdm.device_type = "PIXEL_ANDROID"
+    credential = Credential("person@example.invalid", "unit-test-password")
+    cache_entry = service.cache.get(f"android_session_{credential.sha1}")
+    cache_entry.set({"legacy": True}, expiration=3600)
+    cache_entry.path.chmod(0o600)
+    restored = SimpleNamespace(user_auth={"scheme": "USER_ID_TOKEN"})
+    monkeypatch.setattr(AndroidSession, "from_cache", lambda *_args: restored)
+    monkeypatch.setattr(AndroidSession, "bootstrap", lambda **_kwargs: pytest.fail("cache was not restored"))
+
+    service._authenticate_android(credential)
+
+    assert service._android is restored
+
+
+def test_android_session_is_cleared_when_the_private_cache_write_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # A failed chmod must not leave live MSL keys behind at the weaker 0644
-    # mode for a later run to pick up.
+    # A failed private write must not leave an in-memory session that a retry
+    # could mistake for durable state.
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     service = make_service()
     service.cache = Cacher("NF")
@@ -517,16 +590,40 @@ def test_android_session_cache_is_removed_when_the_permission_tighten_fails(
         user_auth={"scheme": "USER_ID_TOKEN"},
     )
     monkeypatch.setattr(AndroidSession, "bootstrap", lambda **_: android_session)
-    monkeypatch.setattr(os, "chmod", lambda *_: (_ for _ in ()).throw(OSError("chmod denied")))
+    monkeypatch.setattr(
+        NF,
+        "_write_android_cache",
+        staticmethod(lambda *_: (_ for _ in ()).throw(OSError("write denied"))),
+    )
     credential = Credential("person@example.invalid", "unit-test-password")
 
-    with pytest.raises(OSError, match="chmod denied"):
+    with pytest.raises(OSError, match="write denied"):
         service._authenticate_android(credential)
 
     cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}.json"
     assert not cache_file.exists()
     # A retry must bootstrap and persist again, not reuse the unpersisted session.
     assert service._android is None
+
+
+def test_android_session_cache_rejects_a_symlink(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service()
+    service.cache = Cacher("NF")
+    service.cdm.device_type = "PIXEL_ANDROID"
+    credential = Credential("person@example.invalid", "unit-test-password")
+    cache_entry = service.cache.get(f"android_session_{credential.sha1}")
+    cache_entry.set({"placeholder": True}, expiration=3600)
+    target = tmp_path / "target.json"
+    cache_entry.path.replace(target)
+    cache_entry.path.symlink_to(target)
+    monkeypatch.setattr(AndroidSession, "from_cache", lambda *_args: pytest.fail("symlink was followed"))
+
+    with pytest.raises(ValueError, match="regular owner-only"):
+        service._authenticate_android(credential)
 
 
 def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pytest.MonkeyPatch) -> None:

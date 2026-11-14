@@ -1549,6 +1549,16 @@ def test_paired_session_state_file_rejects_group_permissions(tmp_path: Path) -> 
     assert instance._read_session_state() is None
 
 
+def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    write_paired_state(target, encoded_session(int(time.time()) + 3600))
+    session_file = tmp_path / "stan-session.json"
+    session_file.symlink_to(target)
+    instance = paired_service(tmp_path, [])
+
+    assert instance._read_session_state() is None
+
+
 def test_expired_paired_session_renews_through_the_login_service(tmp_path: Path) -> None:
     expired = encoded_session(int(time.time()) - 10)
     renewed = encoded_session(int(time.time()) + 3600)
@@ -3384,9 +3394,12 @@ def test_recovery_honours_the_in_memory_identity_guard(monkeypatch: Any, tmp_pat
     assert not session_file.exists()
 
 
-def test_recovery_survives_a_persistently_failing_filesystem(monkeypatch: Any, tmp_path: Path) -> None:
-    # The in-memory token is already renewed; a filesystem that is still
-    # full during recovery must warn and continue, never abort playback.
+def test_recovery_defers_when_session_coordination_storage_is_unavailable(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    # Rotating again without the process lock can invalidate the session a
+    # concurrent run is using, so a failed lock open must defer the renewal.
     paired_token = encoded_session(int(time.time()) + 3600)
     renewed_token = encoded_session(int(time.time()) + 7200)
     second_renewed = encoded_session(int(time.time()) + 10800)
@@ -3417,8 +3430,8 @@ def test_recovery_survives_a_persistently_failing_filesystem(monkeypatch: Any, t
 
     monkeypatch.setattr(stan_module.os, "open", failing_open)
 
-    # Before the fix this raised OSError out of the recovery branch.
-    assert instance._playback_session() == second_renewed
+    with pytest.raises(RenewalDeferred, match="coordination is unavailable"):
+        instance._playback_session()
 
 
 def test_a_crashed_recovery_write_leaves_no_truncated_file(monkeypatch: Any, tmp_path: Path) -> None:
@@ -3951,7 +3964,12 @@ def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
         with pytest.raises(ValueError, match="Another run is using"):
-            lock.acquire()
+            with stan_module.exclusive_session_lock(
+                session_file,
+                timeout=stan_module._SESSION_FILE_LOCK_WAIT_SECONDS,
+                lock_suffix=".session-lock",
+            ):
+                pass
     finally:
         holder.kill()
         holder.wait()

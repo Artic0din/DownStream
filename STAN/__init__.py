@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import stat
 import tempfile
 import threading
 import time
@@ -20,11 +19,6 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
-
-try:
-    import fcntl
-except ImportError:  # Windows has no flock; session-file locking stays in-process there.
-    fcntl = None
 
 import click
 import requests
@@ -39,6 +33,14 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
+from session_files import (
+    SessionFileLock,
+    SessionFileLockError,
+    exclusive_session_lock,
+    read_private_json,
+    session_file_lock,
+    write_private_json,
+)
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, renew_paired_token
 from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred, StreamLease
@@ -72,96 +74,9 @@ TV_DEVICE = {
 _SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
 
 
-class _SessionFileBusyError(ValueError):
-    """Another run held the session file for the whole lock wait."""
-
-
-class _SessionFileLock:
-    """Serialize one session file's restore, refresh, and store across threads and processes.
-
-    Threads share a re-entrant lock; processes share an flock on "<file>.session-lock",
-    which the kernel drops when its holder exits, so a crashed run leaves no stale lock.
-    Without fcntl (Windows), or when the lock file cannot be opened, only threads are
-    serialized.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._lock_path = path.with_name(path.name + ".session-lock")
-        self._thread_lock = threading.RLock()
-        self._depth = 0
-        self._descriptor: int | None = None
-
-    def acquire(self, timeout: float = -1) -> bool:
-        """Take the lock; with a timeout, return False if it stays held that long.
-
-        Without a timeout, raise _SessionFileBusyError once another run has held the lock
-        for the full wait: continuing unlocked would race that run again.
-        """
-        if not self._thread_lock.acquire(timeout=timeout):
-            return False
-        if self._depth == 0 and not self._lock_file(_SESSION_FILE_LOCK_WAIT_SECONDS if timeout < 0 else timeout):
-            self._thread_lock.release()
-            if timeout >= 0:
-                return False
-            raise _SessionFileBusyError(
-                f"Another run is using {self._lock_path.name[: -len('.session-lock')]}; retry when it finishes"
-            )
-        self._depth += 1
-        return True
-
-    def release(self) -> None:
-        self._depth -= 1
-        if self._depth == 0 and self._descriptor is not None:
-            os.close(self._descriptor)  # closing the descriptor drops the flock
-            self._descriptor = None
-        self._thread_lock.release()
-
-    def __enter__(self) -> _SessionFileLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, *_exc_info: object) -> None:
-        self.release()
-
-    def _lock_file(self, wait: float) -> bool:
-        """Hold the cross-process lock; False only when another process held it for `wait` seconds."""
-        if fcntl is None:
-            return True
-        try:
-            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError as error:
-            logging.getLogger("STAN").warning("Session file lock unavailable, locking in-process only: %s", error)
-            return True
-        deadline = time.monotonic() + wait
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(descriptor)
-                    return False
-                time.sleep(0.05)
-            except OSError:
-                # A filesystem without flock support (some network mounts) degrades to threads only.
-                os.close(descriptor)
-                logging.getLogger("STAN").warning("Session file lock unsupported here, locking in-process only")
-                return True
-            else:
-                self._descriptor = descriptor
-                return True
-
-
-# Per-session-file locks serializing restores, pairings, and stores across runs.
-# Re-entrant: the adopt paths run inside authenticate's lock and persist
-# through the guarded store, which re-acquires the same lock.
-_session_file_locks: dict[str, _SessionFileLock] = {}
-_session_file_locks_guard = threading.Lock()
-
-
-def _session_file_lock(path: Path) -> _SessionFileLock:
-    with _session_file_locks_guard:
-        return _session_file_locks.setdefault(str(path), _SessionFileLock(path))
+def _session_file_lock(path: Path) -> SessionFileLock:
+    """Return the shared lock using Stan's established lock-file suffix."""
+    return session_file_lock(path, lock_suffix=".session-lock")
 
 
 def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
@@ -276,7 +191,16 @@ class STAN(Service):
         # exports and carries its own playback device. It is adopted first so
         # an expiring STAN.txt can never strand the account.
         session_path = self._session_state_path()
-        lock = _session_file_lock(session_path) if session_path is not None else nullcontext()
+        lock = (
+            exclusive_session_lock(
+                session_path,
+                timeout=_SESSION_FILE_LOCK_WAIT_SECONDS,
+                check_active=self._check_session_wait_active,
+                lock_suffix=".session-lock",
+            )
+            if session_path is not None
+            else nullcontext()
+        )
         # Serialize the restore/renew/pair sequence per session file so a
         # concurrent run cannot overwrite this session with another pairing.
         with lock:
@@ -396,16 +320,21 @@ class STAN(Service):
             return None
         return Path(configured).expanduser()
 
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
+
     def _read_session_state(self) -> JsonObject | None:
         """Return the stored paired session, or None when absent or unsafe."""
         path = self._session_state_path()
         if path is None:
             return None
         try:
-            file_stat = path.stat()
-            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_mode & 0o077:
+            stored = read_private_json(path)
+            if stored is None:
                 return None
-            state = require_object(json.loads(path.read_text(encoding="utf-8")), "stored session")
+            state = require_object(stored, "stored session")
             require_string(state.get("jwToken"), "stored session token")
             require_string(state.get("clientId"), "stored client id")
             require_string(state.get("deviceID"), "stored device id")
@@ -423,22 +352,7 @@ class STAN(Service):
         path = self._session_state_path()
         if path is None:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
-        ownership_taken = False
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
-                ownership_taken = True
-                json.dump(state, temporary_file)
-            os.replace(temporary_path, path)
-        finally:
-            if not ownership_taken:
-                # fdopen never took ownership: close the descriptor or
-                # repeated failures exhaust them.
-                os.close(descriptor)
-            if os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+        write_private_json(path, state)
 
     def _store_session_state_best_effort(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
         """Persist a freshly adopted session without ever stranding its token.
@@ -838,7 +752,11 @@ class STAN(Service):
         # it without blocking.
         path = self._session_state_path()
         lock = _session_file_lock(path) if path is not None else None
-        if lock is not None and not lock.acquire(timeout=lock_wait):
+        try:
+            acquired = lock is None or lock.acquire(timeout=lock_wait)
+        except SessionFileLockError as error:
+            raise RenewalDeferred("Stan session renewal deferred; session coordination is unavailable") from error
+        if not acquired:
             # The lock holder may be rotating the session right now, and
             # there is no guarantee the previous token stays valid after a
             # rotation — an unexpired JWT is not proof the credential is
@@ -968,7 +886,11 @@ class STAN(Service):
         """Force renewal after Stan rejects an otherwise unexpired paired session."""
         path = self._session_state_path()
         lock = _session_file_lock(path) if path is not None else None
-        if lock is not None and not lock.acquire(timeout=REQUEST_TIMEOUT_SECONDS):
+        try:
+            acquired = lock is None or lock.acquire(timeout=REQUEST_TIMEOUT_SECONDS)
+        except SessionFileLockError as error:
+            raise RenewalDeferred("Stan session repair deferred; session coordination is unavailable") from error
+        if not acquired:
             raise RenewalDeferred("Stan session repair deferred; another session operation holds the session file")
         try:
             with self._token_lock:
@@ -1061,7 +983,12 @@ class STAN(Service):
         # budget that close() joins with. Persistence is best-effort — under
         # contention with an active pairing the store skips and the next
         # renewal persists.
-        if not lock.acquire(timeout=1.0):
+        try:
+            acquired = lock.acquire(timeout=1.0)
+        except SessionFileLockError as error:
+            logging.getLogger("STAN").warning("Stan paired session store skipped; session lock unavailable: %s", error)
+            return
+        if not acquired:
             logging.getLogger("STAN").warning(
                 "Stan paired session store skipped; another session operation holds the session file"
             )

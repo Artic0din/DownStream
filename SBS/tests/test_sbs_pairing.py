@@ -421,3 +421,15 @@ def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="private 0600 file"):
         service.authenticate()
+
+
+def test_authenticate_rejects_a_session_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "sbs-session.json"
+    write_session(session_file, expires_at=2_000_000_000)
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="private 0600 file"):
+        SBS._read_session_state(session_file)

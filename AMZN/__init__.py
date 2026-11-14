@@ -5,10 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import re
 import secrets
-import stat
 import string
 import time
 import uuid
@@ -26,7 +24,7 @@ from langcodes.tag_parser import LanguageTagError
 from requests import RequestException, Response
 from requests.cookies import create_cookie
 
-from session_files import exclusive_session_lock, write_private_json
+from session_files import exclusive_session_lock, read_private_json, write_private_json
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -479,13 +477,11 @@ class AMZN(Service):
     @staticmethod
     def _read_paired_session(path: Path) -> JsonObject:
         try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, encoding="utf-8") as session_file:
-                file_stat = os.fstat(session_file.fileno())
-                if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
-                    raise ValueError
-                return require_object(json.load(session_file), "session file")
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            state = read_private_json(path)
+            if state is None:
+                raise ValueError
+            return require_object(state, "session file")
+        except (OSError, TypeError, ValueError):
             raise ValueError("AMZN session_file must be valid JSON in a private 0600 file") from None
 
     @staticmethod

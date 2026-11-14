@@ -1,6 +1,6 @@
 import base64
 import json
-from subprocess import CompletedProcess
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,8 +13,8 @@ from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Tracks
 
-import SEVEN as seven_module
 from SEVEN import SEVEN
+from session_files import session_file_lock
 
 
 class FakeResponse:
@@ -287,56 +287,7 @@ def test_paired_refresh_reloads_the_latest_saved_token(tmp_path: Path) -> None:
     }
 
 
-def test_pairing_lock_works_without_fcntl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class FakeMsvcrt:
-        LK_NBLCK = 1
-
-        def __init__(self) -> None:
-            self.locked = False
-
-        def locking(self, _descriptor: int, _mode: int, _length: int) -> None:
-            self.locked = True
-
-    fake_msvcrt = FakeMsvcrt()
-    service = make_service()
-    service.config["session_file"] = str(tmp_path / "seven-session.json")
-    monkeypatch.setattr("SEVEN.fcntl", None)
-    monkeypatch.setattr("SEVEN.msvcrt", fake_msvcrt)
-
-    with service._pairing_lock():
-        pass
-
-    assert fake_msvcrt.locked
-
-
-def test_session_permissions_apply_a_windows_owner_only_acl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "seven-session.json"
-    path.touch()
-    calls: list[list[str]] = []
-
-    def run(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
-        calls.append(command)
-        stdout = "desktop\\viewer\n" if command == ["whoami"] else ""
-        return CompletedProcess(command, 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr(seven_module, "IS_WINDOWS", True)
-    monkeypatch.setattr(seven_module.subprocess, "run", run)
-    monkeypatch.setattr(
-        seven_module.os,
-        "fchmod",
-        lambda _descriptor, _mode: pytest.fail("Windows must not call os.fchmod"),
-        raising=False,
-    )
-
-    seven_module._restrict_file_permissions(path, 123)
-
-    assert calls == [
-        ["whoami"],
-        ["icacls", str(path), "/inheritance:r", "/grant:r", "desktop\\viewer:(F)"],
-    ]
-
-
-def test_reading_a_windows_session_reapplies_the_owner_only_acl(
+def test_reading_a_session_rejects_a_file_owned_by_another_user(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -345,34 +296,40 @@ def test_reading_a_windows_session_reapplies_the_owner_only_acl(
         json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
         encoding="utf-8",
     )
+    session_file.chmod(0o600)
     service = make_service()
     service.config["session_file"] = str(session_file)
-    commands: list[list[str]] = []
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
 
-    def run(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
-        commands.append(command)
-        return CompletedProcess(command, 0, stdout="desktop\\viewer\n" if command == ["whoami"] else "")
-
-    monkeypatch.setattr(seven_module, "IS_WINDOWS", True)
-    monkeypatch.setattr(seven_module.subprocess, "run", run)
-
-    assert service._read_paired_state() == {"device_id": "saved-device", "refresh_token": "saved-refresh"}
-    assert commands[-1] == ["icacls", str(session_file), "/inheritance:r", "/grant:r", "desktop\\viewer:(F)"]
+    with pytest.raises(ValueError, match="owner-only"):
+        service._read_paired_state()
 
 
 def test_pairing_lock_times_out_instead_of_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = make_service()
     session_file = tmp_path / "seven-session.json"
     service.config["session_file"] = str(session_file)
-    lock = service._pairing_thread_lock(session_file)
-    lock.acquire()
+    lock = session_file_lock(session_file)
+    started = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        lock.acquire()
+        started.set()
+        release.wait()
+        lock.release()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert started.wait(5)
     monkeypatch.setattr("SEVEN.PAIRING_LOCK_WAIT_SECONDS", 0)
     try:
         with pytest.raises(TimeoutError, match="Another 7plus process"):
             with service._pairing_lock():
                 pass
     finally:
-        lock.release()
+        release.set()
+        holder.join()
 
 
 def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(

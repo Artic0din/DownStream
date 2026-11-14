@@ -6,6 +6,7 @@ import json
 import logging
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from DSNP import bootstrap  # noqa: E402
+from session_files import session_file_lock  # noqa: E402
 
 
 def test_bootstrap_pairs_to_a_temporary_path_then_replaces_the_output(tmp_path: Path) -> None:
@@ -119,7 +121,10 @@ def test_bootstrap_force_keeps_the_existing_session_when_pairing_fails(tmp_path:
         bootstrap.main(["--output", str(target), "--force"], runner=runner)
 
     assert target.read_text(encoding="utf-8") == '{"refresh_token": "existing"}'
-    assert [path.name for path in tmp_path.iterdir()] == ["dsnp-session.json"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "dsnp-session.json",
+        "dsnp-session.json.session-lock",
+    ]
 
 
 def test_bootstrap_force_keeps_the_existing_session_when_pairing_stores_nothing(tmp_path: Path) -> None:
@@ -202,15 +207,31 @@ def test_bootstrap_refuses_an_invalid_stored_session(tmp_path: Path) -> None:
 
 def test_bootstrap_refuses_to_run_while_another_bootstrap_holds_the_lock(tmp_path: Path) -> None:
     target = tmp_path / "dsnp-session.json"
-    (tmp_path / "dsnp-session.json.lock").write_text("", encoding="utf-8")
     called = False
+    started = threading.Event()
+    release = threading.Event()
+    lock = session_file_lock(target, lock_suffix=".session-lock")
+
+    def hold_lock() -> None:
+        lock.acquire()
+        started.set()
+        release.wait()
+        lock.release()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert started.wait(5)
 
     def runner(config: dict) -> None:
         nonlocal called
         called = True
 
-    with pytest.raises(SystemExit, match="Another bootstrap"):
-        bootstrap.main(["--output", str(target), "--force"], runner=runner)
+    try:
+        with pytest.raises(SystemExit, match="Another bootstrap"):
+            bootstrap.main(["--output", str(target), "--force"], runner=runner)
+    finally:
+        release.set()
+        holder.join()
 
     assert not called
 

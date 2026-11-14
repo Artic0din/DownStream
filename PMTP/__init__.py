@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
-import json
 import os
 import re
 import time
@@ -28,6 +26,8 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks, Video
+
+from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
 
@@ -318,7 +318,7 @@ class PMTP(Service):
             return
         session_path = self._session_path()
         with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path) if session_path.exists() else None
+            state = self._read_session_state(session_path)
             if state is not None and self._install_cookie_state(state.get("cookies")):
                 return
             paired = self._pair_interactively()
@@ -427,60 +427,38 @@ class PMTP(Service):
             raise ValueError("Paramount+ session_file must be outside the service repository")
         return path
 
-    @staticmethod
     @contextmanager
-    def _session_file_lock(path: Path) -> GeneratorABC[None, None, None]:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_path = path.with_suffix(f"{path.suffix}.lock")
-        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    def _session_file_lock(self, path: Path) -> GeneratorABC[None, None, None]:
         try:
-            deadline = time.monotonic() + 35 * 60
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for the Paramount+ session lock")
-                    time.sleep(0.1)
-            yield
-        finally:
-            os.close(descriptor)
+            with exclusive_session_lock(
+                path,
+                timeout=35 * 60,
+                check_active=self._check_session_wait_active,
+            ):
+                yield
+        except SessionFileBusyError:
+            raise TimeoutError("Timed out waiting for the Paramount+ session lock") from None
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            bridge.ensure_active()
 
     @staticmethod
-    def _read_session_state(path: Path) -> dict[str, object]:
+    def _read_session_state(path: Path) -> dict[str, object] | None:
         try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, encoding="utf-8") as session_file:
-                if os.fstat(session_file.fileno()).st_mode & 0o077:
-                    raise ValueError("Paramount+ session_file must use 0600 permissions")
-                value = json.load(session_file)
-        except (OSError, json.JSONDecodeError):
+            value = read_private_json(path)
+        except (OSError, ValueError):
             raise ValueError("Paramount+ session_file must be valid JSON in a private 0600 file") from None
+        if value is None:
+            return None
         if not isinstance(value, dict):
             raise ValueError("Paramount+ session_file must contain a JSON object")
         return value
 
     @staticmethod
     def _write_session_state(path: Path, state: dict[str, object]) -> None:
-        temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        descriptor = os.open(
-            temporary_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as session_file:
-                json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
-                session_file.write("\n")
-                session_file.flush()
-                os.fsync(session_file.fileno())
-            os.replace(temporary_path, path)
-        finally:
-            try:
-                temporary_path.unlink()
-            except FileNotFoundError:
-                pass
+        write_private_json(path, state)
 
     def _check_login_status(self) -> bool:
         status_url = self.endpoints.get("login_status")

@@ -310,3 +310,18 @@ def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="private 0600 file"):
         service.authenticate()
+
+
+def test_authenticate_rejects_a_session_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "nine-session.json"
+    session_file.write_text(
+        json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="private 0600 file"):
+        NINE._read_session_state(session_file)

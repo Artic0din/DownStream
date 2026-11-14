@@ -5,6 +5,7 @@ import pytest
 
 from AUBC import AUBC
 from AUBC.pairing import DevicePairing, LinkedAccount
+from session_files import SessionFileBusyError
 
 
 class FakeResponse:
@@ -116,16 +117,22 @@ def test_session_lock_times_out_instead_of_waiting_forever(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monotonic_values = iter((0.0, 61.0))
+    class BusyLock:
+        def __enter__(self) -> None:
+            raise SessionFileBusyError("busy")
 
-    def lock_unavailable(*_args: object) -> None:
-        raise BlockingIOError
+        def __exit__(self, *_exc_info: object) -> None:
+            return None
 
-    monkeypatch.setattr("AUBC.time.monotonic", lambda: next(monotonic_values))
-    monkeypatch.setattr("AUBC.fcntl.flock", lock_unavailable)
+    monkeypatch.setitem(
+        AUBC._session_file_lock.__wrapped__.__globals__,
+        "exclusive_session_lock",
+        lambda *_args, **_kwargs: BusyLock(),
+    )
+    service = object.__new__(AUBC)
 
     with pytest.raises(ValueError, match="Timed out waiting for the ABC iview session lock"):
-        with AUBC._session_file_lock(tmp_path / "session.json"):
+        with service._session_file_lock(tmp_path / "session.json"):
             pass
 
 
@@ -162,6 +169,19 @@ def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="private 0600 file"):
         service.authenticate()
+
+
+def test_authenticate_rejects_a_session_owned_by_another_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "aubc-session.json"
+    session_file.write_text('{"device_id":"device-id","uid":"account-id"}\n')
+    session_file.chmod(0o600)
+    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
+
+    with pytest.raises(ValueError, match="private 0600 file"):
+        AUBC._read_session_state(session_file)
 
 
 def test_authenticate_repairs_a_remotely_unlinked_device(
