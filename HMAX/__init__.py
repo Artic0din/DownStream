@@ -149,14 +149,19 @@ class HMAX(Service):
             self._ensure_fresh_paired_session()
             return
 
+        if not self._authenticate_cookies(cookies):
+            raise ValueError("HBO Max cookies must include the st cookie")
+
+    def _authenticate_cookies(self, cookies: CookieJar | None = None) -> bool:
         source = cookies or self.session.cookies
         session_token = next((cookie.value for cookie in source if cookie.name == "st"), None)
         if not session_token:
-            raise ValueError("HBO Max cookies must include the st cookie")
+            return False
         session_value = next((cookie.value for cookie in source if cookie.name == "session"), None)
         device_id = self._session_device_id(session_value) or self.device_id
         if not self._install_authentication(session_token, device_id):
             raise ValueError("HBO Max rejected the browser session")
+        return True
 
     def _install_authentication(
         self,
@@ -172,7 +177,7 @@ class HMAX(Service):
             headers=api_headers.copy(),
             timeout=REQUEST_TIMEOUT,
         )
-        if getattr(response, "status_code", 200) == 403 or self._authentication_rejected(response):
+        if self._authentication_rejected(response):
             return False
         response.raise_for_status()
         api_headers["x-wbd-session-state"] = require_string(
@@ -268,10 +273,17 @@ class HMAX(Service):
                 if (not force or another_job_repaired) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
                     if self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
                         return
+                    if self._authenticate_cookies():
+                        return
+
+            if force and self._authenticate_cookies():
+                return
 
             paired = self._paired_state(self._pair_interactively())
             token, device_id, expires_at = self._session_identity(paired)
             if not self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
+                if self._authenticate_cookies():
+                    return
                 raise ValueError("HBO Max rejected the newly paired session")
             write_private_json(session_path, paired)
 
@@ -364,6 +376,7 @@ class HMAX(Service):
         paired = getattr(self, "_paired", False)
         if paired:
             self._ensure_fresh_paired_session()
+            paired = self._paired
         rejected_token = getattr(self, "_paired_token", None)
         extra_headers = kwargs.pop("headers", {})
         if not isinstance(extra_headers, dict):
