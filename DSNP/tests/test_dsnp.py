@@ -141,7 +141,7 @@ def test_unshackle_discovers_dsnp_service() -> None:
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "DSNP"
     assert DSNP.cli.name == "DSNP"
-    assert service_class.AUTH_METHODS == ("pairing",)
+    assert service_class.AUTH_METHODS == ("pairing", "credentials")
 
 
 def test_parse_title_accepts_id_and_disney_url() -> None:
@@ -1033,22 +1033,83 @@ def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
     tmp_path: Path,
     failure: Exception,
 ) -> None:
-    session_file = session_file_config(tmp_path / "dsnp-session.json", {"refresh_token": "saved-refresh"})
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "saved-refresh", "account": "viewer@example.test"},
+    )
     service = service_with(FakeSession({}))
     service.config = {**CONFIG, "session_file": str(session_file)}
     register = MagicMock(return_value=({}, "AU"))
+    credential_login = MagicMock()
 
     with (
         patch.object(service, "_web_client", return_value=("client-id", "client-key")),
         patch.object(service, "_set_bamsdk_headers"),
         patch.object(service, "_graphql", side_effect=failure),
         patch.object(service, "_graphql_response", register),
+        patch.object(service, "_credential_login", credential_login),
         pytest.raises(ValueError, match="could not refresh saved session"),
     ):
-        service.authenticate()
+        service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
     register.assert_not_called()
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "saved-refresh"}
+    credential_login.assert_not_called()
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "saved-refresh",
+        "account": "viewer@example.test",
+    }
+
+
+def test_authenticate_falls_back_once_after_saved_pairing_is_rejected(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "saved-refresh", "account": "viewer@example.test"},
+    )
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    events: list[str] = []
+
+    def graphql(
+        _url: str,
+        operation: str,
+        _query: str,
+        _variables: dict[str, object],
+        _bearer: str,
+    ) -> dict[str, object]:
+        events.append(operation)
+        if operation == "refreshToken":
+            raise ValueError("invalid refresh token")
+        return {"authenticated": True}
+
+    with (
+        caplog.at_level(logging.INFO, logger="DSNP"),
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_graphql", side_effect=graphql),
+        patch.object(
+            service,
+            "_graphql_response",
+            side_effect=lambda *_args, **_kwargs: events.append("registerDevice") or ({"device": True}, "AU"),
+        ),
+        patch.object(
+            service,
+            "_credential_login",
+            side_effect=lambda *_args, **_kwargs: events.append("credentialLogin") or ({"account": True}, "login"),
+        ) as credential_login,
+        patch.object(service, "_default_profile", return_value="profile-1"),
+        patch.object(service, "_access_token", return_value="access"),
+        patch.object(service, "_device_login") as device_login,
+        patch.object(service, "_store_session"),
+    ):
+        service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    assert events == ["refreshToken", "registerDevice", "credentialLogin", "switchProfile"]
+    credential_login.assert_called_once()
+    device_login.assert_not_called()
+    assert "DSNP authentication path: credential_fallback" in caplog.messages
 
 
 def test_authenticate_registers_only_after_saved_refresh_is_rejected(

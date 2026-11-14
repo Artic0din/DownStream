@@ -111,8 +111,8 @@ class DSNP(Service):
     """
 
     ALIASES = ("DisneyPlus", "Disney+")
-    # Core setup metadata exposes cookie and pairing flows; password fallback remains internal.
-    AUTH_METHODS = ("pairing",)
+    # Core setup reports both stages of the saved-pairing-to-credential fallback.
+    AUTH_METHODS = ("pairing", "credentials")
     ID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     ID_RE = re.compile(ID_PATTERN, re.IGNORECASE)
     ENTITY_RE = re.compile(rf"entity-(?P<id>{ID_PATTERN})", re.IGNORECASE)
