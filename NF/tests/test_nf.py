@@ -535,17 +535,22 @@ def test_android_session_restores_a_legacy_cache_written_in_another_timezone(
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     cached = Cacher("NF", "android_session_legacy_timezone")
     original_timezone = os.environ.get("TZ")
+    master_token = {"tokendata": "e30="}
+    data = {
+        "keys": {"master_token": master_token},
+        "user_auth": {"authdata": {"mastertoken": master_token}},
+    }
 
     try:
         os.environ["TZ"] = "Australia/Melbourne"
         time.tzset()
-        cached.set({"legacy": True}, expiration=3600)
+        cached.set(data, expiration=3600)
         cached.path.chmod(0o600)
 
         os.environ["TZ"] = "UTC"
         time.tzset()
 
-        assert NF._read_android_cache(cached) == {"legacy": True}
+        assert NF._read_android_cache(cached) == data
     finally:
         if original_timezone is None:
             os.environ.pop("TZ", None)

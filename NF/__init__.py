@@ -12,7 +12,6 @@ import time
 import zlib
 from contextlib import contextmanager
 from collections.abc import Generator
-from datetime import datetime
 from http.cookiejar import CookieJar
 from itertools import chain
 from pathlib import Path
@@ -20,7 +19,6 @@ from typing import cast
 from urllib.parse import urlsplit
 
 import click
-import jsonpickle
 from langcodes import Language
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
@@ -53,11 +51,8 @@ Number = int | float
 MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
 
 
-def _android_cache_checksum(payload: JsonObject, *, canonical: bool) -> int:
-    if canonical:
-        encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
-    else:
-        encoded = jsonpickle.dumps(payload, keys=False)
+def _android_cache_checksum(payload: JsonObject) -> int:
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return zlib.crc32(encoded.encode("utf8"))
 
 
@@ -434,25 +429,35 @@ class NF(Service):
             "expires_at": expires_at,
             "version": version,
         }
-        calculated = _android_cache_checksum(payload, canonical=True)
-        if calculated != checksum:
-            try:
-                reduce_value = expiration_value["__reduce__"]
-                constructor, arguments = reduce_value
-                if (
-                    expiration_value.get("py/object") != "datetime.datetime"
-                    or constructor != {"py/type": "datetime.datetime"}
-                    or not isinstance(arguments, list)
-                    or len(arguments) != 1
-                    or not isinstance(arguments[0], str)
-                ):
-                    raise ValueError
-                legacy_expiration = datetime(base64.b64decode(arguments[0], validate=True))
-            except (KeyError, TypeError, ValueError):
-                raise ValueError("Netflix Android session cache checksum mismatch") from None
-            legacy_payload = {**payload, "expiration": legacy_expiration}
-            if _android_cache_checksum(legacy_payload, canonical=False) != checksum:
+        legacy = _android_cache_checksum(payload) != checksum
+        if legacy:
+            # Legacy Cacher checksummed jsonpickle's spaced JSON, including its reference markers.
+            if zlib.crc32(json.dumps(payload).encode("utf8")) != checksum:
                 raise ValueError("Netflix Android session cache checksum mismatch")
+            data = payload["data"]
+            if isinstance(data, dict):
+                keys = data.get("keys")
+                user_auth = data.get("user_auth")
+                authdata = user_auth.get("authdata") if isinstance(user_auth, dict) else None
+                reference = authdata.get("mastertoken") if isinstance(authdata, dict) else None
+                if isinstance(reference, dict) and "py/id" in reference:
+                    # cache_data aliases this one dictionary; restore only that known reference.
+                    master_token = keys.get("master_token") if isinstance(keys, dict) else None
+                    reference_id = reference.get("py/id")
+                    if (
+                        set(reference) != {"py/id"}
+                        or isinstance(reference_id, bool)
+                        or not isinstance(reference_id, int)
+                        or not isinstance(master_token, dict)
+                    ):
+                        raise ValueError("Netflix Android session cache is invalid")
+                    payload["data"] = {
+                        **data,
+                        "user_auth": {
+                            **user_auth,
+                            "authdata": {**authdata, "mastertoken": master_token},
+                        },
+                    }
         if expires_at <= time.time():
             return None
         return payload["data"] or None
@@ -466,7 +471,7 @@ class NF(Service):
             "expires_at": expires.timestamp(),
             "version": cached.version,
         }
-        payload["crc32"] = _android_cache_checksum(payload, canonical=True)
+        payload["crc32"] = _android_cache_checksum(payload)
         write_private_json(cached.path, payload)
         cached.data = data
         cached.expiration = expires
