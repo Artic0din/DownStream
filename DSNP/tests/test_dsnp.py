@@ -765,7 +765,9 @@ def test_slug_with_no_latin_letters_never_matches_an_untitled_or_foreign_result(
         service_with(session, url).get_titles()
 
 
-def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
+def test_authenticate_registers_logs_in_and_selects_default_profile(
+    authentication_observations: list[object],
+) -> None:
     home = "https://www.disneyplus.com"
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
     graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
@@ -807,6 +809,7 @@ def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
         }
     )
     service = service_with(session)
+    service.observe_authentication = authentication_observations.append
 
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
@@ -824,6 +827,7 @@ def test_authenticate_registers_logs_in_and_selects_default_profile() -> None:
     assert session.calls[2][2]["json"]["operationName"] == "Check"
     assert session.calls[3][2]["json"]["operationName"] == "login"
     assert session.calls[4][2]["json"]["operationName"] == "switchProfile"
+    assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
 
 
 def test_authenticate_uses_emailed_otp_when_disney_requires_it() -> None:
@@ -979,7 +983,10 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
     assert [call[0:2] for call in session.calls] == [("GET", home), ("POST", register)]
     assert session.calls[1][2]["json"]["operationName"] == "refreshToken"
     assert session.calls[1][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "rotated-refresh"}
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "rotated-refresh",
+        "method": "pairing",
+    }
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
 
 
@@ -1008,7 +1015,9 @@ def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog:
         patch.object(service, "_web_client", return_value=("client-id", "client-key")),
         patch.object(service, "_set_bamsdk_headers"),
         patch.object(
-            service, "_restore_session", side_effect=lambda *_args, **_kwargs: events.append("restore") or restored
+            service,
+            "_restore_session",
+            side_effect=lambda *_args, **_kwargs: events.append("restore") or (restored, "pairing"),
         ),
         patch.object(
             service,
@@ -1032,12 +1041,14 @@ def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog:
 def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
     tmp_path: Path,
     failure: Exception,
+    authentication_observations: list[object],
 ) -> None:
     session_file = session_file_config(
         tmp_path / "dsnp-session.json",
         {"refresh_token": "saved-refresh", "account": "viewer@example.test"},
     )
     service = service_with(FakeSession({}))
+    service.observe_authentication = authentication_observations.append
     service.config = {**CONFIG, "session_file": str(session_file)}
     register = MagicMock(return_value=({}, "AU"))
     credential_login = MagicMock()
@@ -1058,6 +1069,9 @@ def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
         "refresh_token": "saved-refresh",
         "account": "viewer@example.test",
     }
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 @pytest.mark.parametrize(
@@ -1072,12 +1086,14 @@ def test_authenticate_falls_back_once_after_saved_pairing_is_rejected(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     rejection: str,
+    authentication_observations: list[object],
 ) -> None:
     session_file = session_file_config(
         tmp_path / "dsnp-session.json",
         {"refresh_token": "saved-refresh", "account": "viewer@example.test"},
     )
     service = service_with(FakeSession({}))
+    service.observe_authentication = authentication_observations.append
     service.config = {**CONFIG, "session_file": str(session_file)}
     events: list[str] = []
 
@@ -1111,14 +1127,159 @@ def test_authenticate_falls_back_once_after_saved_pairing_is_rejected(
         patch.object(service, "_default_profile", return_value="profile-1"),
         patch.object(service, "_access_token", return_value="access"),
         patch.object(service, "_device_login") as device_login,
-        patch.object(service, "_store_session"),
+        patch.object(service, "_store_session") as store_session,
     ):
         service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
     assert events == ["refreshToken", "registerDevice", "credentialLogin", "switchProfile"]
     credential_login.assert_called_once()
     device_login.assert_not_called()
+    assert store_session.call_args.kwargs["method"] == "credentials"
     assert "DSNP authentication path: credential_fallback" in caplog.messages
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "renewing",
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+
+
+def test_authenticate_restores_credential_origin_observations(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {
+            "refresh_token": "saved-refresh",
+            "account": "viewer@example.test",
+            "method": "credentials",
+        },
+    )
+    service = service_with(FakeSession({}))
+    service.observe_authentication = authentication_observations.append
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    with (
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_graphql", return_value={"restored": True}),
+        patch.object(service, "_access_token", return_value="access"),
+        patch.object(service, "_refresh_token", return_value="next-refresh"),
+    ):
+        service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "renewing",
+        "authenticated",
+    ]
+    assert [item.method for item in authentication_observations[1:]] == [
+        "credentials",
+        "credentials",
+        "credentials",
+    ]
+    assert json.loads(session_file.read_text(encoding="utf-8"))["method"] == "credentials"
+
+
+def test_rejected_restored_credential_session_keeps_its_origin(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {
+            "refresh_token": "saved-refresh",
+            "account": "viewer@example.test",
+            "method": "credentials",
+        },
+    )
+    service = service_with(FakeSession({}))
+    service.observe_authentication = authentication_observations.append
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    with patch.object(service, "_graphql", side_effect=ValueError("invalid refresh token")):
+        assert service._restore_session("client-key", account="viewer@example.test") is None
+
+    assert [item.state.value for item in authentication_observations] == [
+        "session_present",
+        "renewing",
+        "session_rejected",
+    ]
+    assert [item.method for item in authentication_observations] == [
+        "credentials",
+        "credentials",
+        "credentials",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("credential", "transition", "authenticated_method"),
+    [
+        (Credential("viewer@example.test", "test-value"), "repairing", "credentials"),
+        (None, "fallback", "pairing"),
+    ],
+    ids=["credential-repair", "pairing-fallback"],
+)
+def test_authenticate_classifies_recovery_from_rejected_credential_session(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    credential: Credential | None,
+    transition: str,
+    authenticated_method: str,
+) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {
+            "refresh_token": "saved-refresh",
+            "account": "viewer@example.test",
+            "method": "credentials",
+        },
+    )
+    service = service_with(FakeSession({}))
+    service.observe_authentication = authentication_observations.append
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    def graphql(
+        _url: str,
+        operation: str,
+        _query: str,
+        _variables: dict[str, object],
+        _bearer: str,
+    ) -> dict[str, object]:
+        if operation == "refreshToken":
+            raise ValueError("invalid refresh token")
+        return {"authenticated": True}
+
+    with (
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_graphql", side_effect=graphql),
+        patch.object(service, "_graphql_response", return_value=({"device": True}, "AU")),
+        patch.object(service, "_credential_login", return_value=({"account": True}, "login")),
+        patch.object(service, "_default_profile", return_value="profile-1"),
+        patch.object(service, "_device_login", return_value={"paired": True}),
+        patch.object(service, "_access_token", return_value="access"),
+        patch.object(service, "_store_session"),
+    ):
+        service.authenticate(credential=credential)
+
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "renewing",
+        "session_rejected",
+        transition,
+        "authenticated",
+    ]
+    recovery = authentication_observations[-2]
+    assert recovery.method == "credentials"
+    assert recovery.next_method == ("pairing" if transition == "fallback" else None)
+    assert authentication_observations[-1].method == authenticated_method
 
 
 def test_authenticate_registers_only_after_saved_refresh_is_rejected(
@@ -1229,6 +1390,7 @@ def test_authenticate_with_credentials_reuses_a_session_labelled_for_the_same_ac
     # The label is rewritten with the credential's canonical casing.
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "rotated-refresh",
+        "method": "pairing",
         "account": "viewer@example.test",
     }
 
@@ -1260,6 +1422,7 @@ def test_authenticate_with_credentials_ignores_a_session_labelled_for_another_ac
     assert operations == ["registerDevice", "Check", "login", "switchProfile"]
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "fresh-refresh",
+        "method": "credentials",
         "account": "viewer@example.test",
     }
 
@@ -1287,6 +1450,7 @@ def test_authenticate_restore_preserves_the_account_label_without_credentials(tm
     assert service._authorization == "Bearer restored-session"
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "rotated-refresh",
+        "method": "pairing",
         "account": "viewer@example.test",
     }
 
@@ -1348,6 +1512,7 @@ def test_authenticate_with_credentials_ignores_a_stale_stored_session(tmp_path: 
     assert service._authorization == "Bearer profile-session"
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "fresh-refresh",
+        "method": "credentials",
         "account": "viewer@example.test",
     }
 
@@ -1403,6 +1568,7 @@ def test_authenticate_stores_the_session_after_login(tmp_path: Path) -> None:
 
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "profile-refresh",
+        "method": "credentials",
         "account": "viewer@example.test",
     }
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
@@ -1435,7 +1601,10 @@ def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_la
         service.authenticate()
 
     assert service._authorization == "Bearer paired-access"
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "paired-refresh"}
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "paired-refresh",
+        "method": "pairing",
+    }
 
 
 def test_session_file_lock_shares_one_lock_across_path_spellings(tmp_path: Path, monkeypatch) -> None:

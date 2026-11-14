@@ -28,6 +28,7 @@ from lxml.etree import _Element
 from pywidevine.pssh import PSSH
 
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
@@ -152,7 +153,7 @@ class STAN(Service):
     """
 
     ALIASES = ("stan",)
-    AUTH_METHODS = ("cookies", "pairing")
+    AUTH_METHODS = ("pairing", "cookies")
     GEOFENCE = ("AU",)
     TITLE_RE = re.compile(
         r"(?:https://(?:app|play)\.stan\.com\.au/programs/)?(?P<id>\d+)(?:/play)?/?(?:\?.*)?",
@@ -188,7 +189,7 @@ class STAN(Service):
         # The last state this instance persisted (or restored); future
         # persistence compares the file against it, not the in-memory token.
         self._persisted_state: JsonObject | None = None
-        self._token_lock = threading.Lock()
+        self._token_lock = threading.RLock()
         self._session_transitioning = False
         self._endpoints: JsonObject = {}
         self._stream_leases: list[StreamLease] = []
@@ -197,6 +198,9 @@ class STAN(Service):
         super().__init__(ctx)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         fallback = CookieJar()
         for cookie in cookies or []:
             domain = cookie.domain.lstrip(".").lower()
@@ -205,6 +209,10 @@ class STAN(Service):
             ):
                 fallback.set_cookie(copy(cookie))
         self._fallback_cookies = fallback or None
+        if self._fallback_cookies is not None:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
+            )
         # A stored paired session is the durable identity: it survives cookie
         # exports and carries its own playback device. It is adopted first so
         # an expiring STAN.txt can never strand the account.
@@ -224,18 +232,41 @@ class STAN(Service):
         with lock:
             state = self._read_session_state()
             if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
                 # The file's content is the persisted state this instance
                 # compares future persistence against.
                 self._persisted_state = dict(state)
             if state is not None and self._adopt_or_renew_paired_session(state):
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                )
                 return
             session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
             if not session_value:
                 # No paired session and no cookie export: bootstrap the account
                 # with the stan.com.au/activate code flow.
+                if state is not None:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
+                    )
                 self._pair_interactively()
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                )
                 return
         self._authenticate_cookies(cookies, self._cookie_session_value(cookies), credential)
+        if state is not None:
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
     @staticmethod
     def _cookie_session_value(cookies: CookieJar | None) -> str:
@@ -309,6 +340,7 @@ class STAN(Service):
             self._paired = False
             self._paired_profile_id = ""
             self._paired_device_id = ""
+            self._authentication_recovery_pending = None
             # A new cookie belongs to a new session: never serve the previous
             # account's cached playback token for it.
             self._playback_token = ""
@@ -332,6 +364,7 @@ class STAN(Service):
             pass
 
     def _fallback_to_cookies(self, rejected_token: str) -> bool:
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
         with self._token_lock:
             cookies = self._fallback_cookies
             if not self._paired or self._session_value != rejected_token or not cookies:
@@ -351,6 +384,15 @@ class STAN(Service):
                 "Stan authentication path: cookie_fallback after paired authentication rejection"
             )
             self._authenticate_cookies(cookies, session_value)
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
         finally:
             with self._token_lock:
                 self._session_transitioning = False
@@ -426,6 +468,9 @@ class STAN(Service):
         token = require_string(state.get("jwToken"), "stored session token")
         expiry = _jwt_expiry(token)
         if expiry is not None and expiry <= time.time() + 60:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
+            )
             # The stored token is inside its refresh margin: load the endpoint
             # groups and renew through the login service before adopting it.
             self._load_endpoints()
@@ -435,6 +480,7 @@ class STAN(Service):
             client_id = require_string(state.get("clientId"), "stored client id")
             device_id = require_string(state.get("deviceID"), "stored device id")
             try:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method="pairing"))
                 state["jwToken"] = renew_paired_token(
                     self.session,
                     self._endpoint("login", "v1"),
@@ -443,6 +489,9 @@ class STAN(Service):
                     profile_id,
                 )
             except SessionDeniedError:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
                 # A renewal the login service refuses is a dead session, not a
                 # reason to stop: fall back to cookies or a fresh pairing.
                 return False
@@ -777,18 +826,48 @@ class STAN(Service):
         title.data = self._program(str(title.id))
         try:
             try:
-                return self.get_tracks_for_variants(title, self._get_tracks_variant)
+                tracks = self.get_tracks_for_variants(title, self._get_tracks_variant)
+                if tracks:
+                    self._complete_authentication_recovery("tracks", method="pairing")
+                return tracks
             except _PairedStreamRejected as error:
                 self.close()
-                if not self._fallback_to_cookies(error.rejected_token):
+                repaired_pairing = not self._fallback_to_cookies(error.rejected_token)
+                if repaired_pairing:
                     self._repair_rejected_paired_session(error.rejected_token)
+                    with self._token_lock:
+                        self._authentication_recovery_pending = ("tracks", self._session_generation)
+                else:
+                    self._authentication_recovery_pending = None
                 try:
-                    return self.get_tracks_for_variants(title, self._get_tracks_variant)
+                    tracks = self.get_tracks_for_variants(title, self._get_tracks_variant)
                 except _PairedStreamRejected as retry_error:
                     raise ValueError(str(retry_error)) from None
+                if tracks:
+                    self._complete_authentication_recovery("tracks", method="pairing")
+                return tracks
         except Exception:
             self.close()
             raise
+
+    def _complete_authentication_recovery(
+        self,
+        kind: str,
+        *,
+        method: str,
+        generation: int | None = None,
+        session_value: str | None = None,
+    ) -> None:
+        with self._token_lock:
+            expected_generation = self._session_generation if generation is None else generation
+            if getattr(self, "_authentication_recovery_pending", None) != (kind, expected_generation):
+                return
+            if self._session_generation != expected_generation:
+                return
+            if session_value is not None and self._session_value != session_value:
+                return
+            self._authentication_recovery_pending = None
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
 
     def _renew_playback_session(self, lock_wait: float = 1.0, *, replace_rejected: bool = False) -> str:
         """Renew the paired TV session's playback token through the login service."""
@@ -983,8 +1062,10 @@ class STAN(Service):
                 with self._token_lock:
                     if self._session_generation != repair_generation:
                         return
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
                 self._pair_interactively()
                 return
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             try:
                 self._renew_playback_session(lock_wait=REQUEST_TIMEOUT_SECONDS, replace_rejected=True)
             except SessionDeniedError:
@@ -1524,8 +1605,11 @@ class STAN(Service):
                 and (data is None or "jwToken" not in data)
                 else ""
             )
+            authentication_method = "pairing" if self._paired else "cookies"
+            request_generation = self._session_generation
         if rejected_token:
             request_params["jwToken"] = rejected_token
+        request_token = request_params.get("jwToken") or (data is not None and data.get("jwToken"))
         try:
             response = self.session.request(
                 method,
@@ -1577,8 +1661,11 @@ class STAN(Service):
         if rejected_token and rejected:
             self._repair_rejected_paired_session(rejected_token)
             retry_params = dict(params) if params is not None else {}
-            if "jwToken" not in retry_params and (data is None or "jwToken" not in data):
-                with self._token_lock:
+            with self._token_lock:
+                pending = getattr(self, "_authentication_recovery_pending", None)
+                recovery_kind = "tracks" if pending and pending[0] == "tracks" else "request"
+                self._authentication_recovery_pending = (recovery_kind, self._session_generation)
+                if "jwToken" not in retry_params and (data is None or "jwToken" not in data):
                     retry_params["jwToken"] = self._session_value
             return self._request_json(
                 method,
@@ -1601,6 +1688,13 @@ class STAN(Service):
         errors = parsed.get("errors")
         if isinstance(errors, list) and errors:
             raise ValueError("Stan rejected the request; check account access and title availability")
+        if isinstance(request_token, str) and request_token:
+            self._complete_authentication_recovery(
+                "request",
+                method=authentication_method,
+                generation=request_generation,
+                session_value=request_token,
+            )
         return parsed
 
     @staticmethod

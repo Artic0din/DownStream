@@ -207,7 +207,11 @@ def test_authenticate_reuses_a_valid_private_session(tmp_path: Path, monkeypatch
     assert session.calls == []
 
 
-def test_authenticate_refreshes_an_expired_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authenticate_refreshes_an_expired_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "nine-session.json"
     session_file.write_text(
         json.dumps({"access_token": "old-access", "refresh_token": "saved-refresh", "expires_at": 1})
@@ -215,6 +219,7 @@ def test_authenticate_refreshes_an_expired_session(tmp_path: Path, monkeypatch: 
     session_file.chmod(0o600)
     session = FakeSession(FakeResponse(200, paired_payload()))
     service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
     monkeypatch.setattr("NINE.requests.Session", lambda: session)
     monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
 
@@ -229,6 +234,14 @@ def test_authenticate_refreshes_an_expired_session(tmp_path: Path, monkeypatch: 
         "refresh_token": "refresh-value",
     }
     assert session_file.stat().st_mode & 0o777 == 0o600
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_expired",
+        "renewing",
+        "authenticated",
+    ]
 
 
 def test_authenticate_pairs_when_a_saved_refresh_is_revoked(
@@ -279,6 +292,7 @@ def test_authentication_is_scoped_to_nine_owned_hosts(tmp_path: Path, monkeypatc
 def test_provider_request_refreshes_once_when_saved_access_is_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
 ) -> None:
     session_file = tmp_path / "nine-session.json"
     session_file.write_text(
@@ -288,9 +302,11 @@ def test_provider_request_refreshes_once_when_saved_access_is_rejected(
     provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(200, {}))
     pairing_session = FakeSession(FakeResponse(200, paired_payload()))
     service = service_with(session_file, provider_session)
+    service.observe_authentication = authentication_observations.append
     monkeypatch.setattr("NINE.requests.Session", lambda: pairing_session)
     monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
     service.authenticate()
+    authentication_observations.clear()
 
     response = service._provider_get("https://tv-api.9now.com.au/example")
 
@@ -298,6 +314,68 @@ def test_provider_request_refreshes_once_when_saved_access_is_rejected(
     assert provider_session.calls[0][2]["headers"] == {"Authorization": "Bearer saved-access"}
     assert provider_session.calls[1][2]["headers"] == {"Authorization": "Bearer access-value"}
     assert len(pairing_session.calls) == 1
+    assert [item.state.value for item in authentication_observations] == ["renewing", "authenticated"]
+    assert authentication_observations[-1].method == "pairing"
+
+
+def test_provider_request_keeps_recovery_pending_until_a_later_request_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    session_file = tmp_path / "nine-session.json"
+    session_file.write_text(
+        json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+    provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(500, {}), FakeResponse(200, {}))
+    pairing_session = FakeSession(FakeResponse(200, paired_payload()))
+    service = service_with(session_file, provider_session)
+    service.observe_authentication = authentication_observations.append
+    monkeypatch.setattr("NINE.requests.Session", lambda: pairing_session)
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+    service.authenticate()
+    authentication_observations.clear()
+
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 500
+    assert [item.state.value for item in authentication_observations] == ["renewing"]
+
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 200
+    assert [item.state.value for item in authentication_observations] == ["renewing", "authenticated"]
+    assert authentication_observations[-1].method == "pairing"
+
+
+def test_anonymous_search_does_not_complete_pending_pairing_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    session_file = tmp_path / "nine-session.json"
+    session_file.write_text(
+        json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+    provider_session = FakeSession(
+        FakeResponse(401, {}),
+        FakeResponse(500, {}),
+        FakeResponse(200, {}),
+        FakeResponse(200, {}),
+    )
+    pairing_session = FakeSession(FakeResponse(200, paired_payload()))
+    service = service_with(session_file, provider_session)
+    service.observe_authentication = authentication_observations.append
+    monkeypatch.setattr("NINE.requests.Session", lambda: pairing_session)
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+    service.authenticate()
+    authentication_observations.clear()
+
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 500
+    assert service._provider_get("https://tv-api.9now.com.au/v2/pages/search?device=web").status_code == 200
+    assert [item.state.value for item in authentication_observations] == ["renewing"]
+
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 200
+    assert [item.state.value for item in authentication_observations] == ["renewing", "authenticated"]
+    assert authentication_observations[-1].method == "pairing"
 
 
 def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:

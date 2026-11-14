@@ -209,11 +209,12 @@ def account_cookies() -> RequestsCookieJar:
     return cookies
 
 
-def test_authenticate_loads_current_web_configuration() -> None:
+def test_authenticate_loads_current_web_configuration(authentication_observations: list[object]) -> None:
     cookies = account_cookies()
     home_url = "https://tv.apple.com/au"
     session = FakeSession({("GET", home_url): FakeResponse(text=home_page())}, cookies)
     service = service_with(session)
+    service.observe_authentication = authentication_observations.append
 
     service.authenticate(cookies=cookies)
 
@@ -223,6 +224,39 @@ def test_authenticate_loads_current_web_configuration() -> None:
     assert "media-user-token" not in session.headers
     assert session.headers["Origin"] == "https://tv.apple.com"
     assert session.calls == [("GET", home_url, {})]
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == ["ready", "session_present"]
+
+
+def test_authenticate_does_not_report_unrelated_cookies_as_a_session(
+    authentication_observations: list[object],
+) -> None:
+    cookies = RequestsCookieJar()
+    cookies.set("unrelated", "value", domain=".apple.com")
+    service = service_with(FakeSession({}, cookies))
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(ValueError, match="cookies must include itua"):
+        service.authenticate(cookies=cookies)
+
+    assert [item.state.value for item in authentication_observations] == ["ready"]
+
+
+def test_authenticate_rejects_apple_cookie_names_from_foreign_domains(
+    authentication_observations: list[object],
+) -> None:
+    cookies = RequestsCookieJar()
+    cookies.set("itua", "AU", domain=".example.test")
+    cookies.set("media-user-token", "foreign", domain=".example.test")
+    service = service_with(FakeSession({}, cookies))
+    service._user_token = None
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(ValueError, match="cookies must include itua"):
+        service.authenticate(cookies=cookies)
+
+    assert service._user_token is None
+    assert [item.state.value for item in authentication_observations] == ["ready"]
 
 
 class RedirectAdapter(RecordingAdapter):
@@ -459,7 +493,7 @@ def test_get_titles_paginates_every_show_episode() -> None:
     assert get.call_args_list[2].kwargs["params"]["nextToken"] == "10:10"
 
 
-def test_get_titles_maps_a_movie() -> None:
+def test_get_titles_maps_a_movie(authentication_observations: list[object]) -> None:
     show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
     movie_url = "https://tv.apple.com/api/uts/v3/movies/umc.cmc.show"
     movie = {
@@ -477,6 +511,7 @@ def test_get_titles_maps_a_movie() -> None:
         }
     )
     service = service_with(session)
+    service.observe_authentication = authentication_observations.append
 
     titles = service.get_titles()
 
@@ -485,6 +520,18 @@ def test_get_titles_maps_a_movie() -> None:
     assert titles[0].name == "Example Movie"
     assert titles[0].language == Language.get("en-AU")
     assert all(call[2]["headers"] == API_HEADERS for call in session.calls)
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+
+
+def test_get_titles_reports_cookie_rejection(authentication_observations: list[object]) -> None:
+    show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    service = service_with(FakeSession({("GET", show_url): FakeResponse(status_code=401)}))
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(requests.HTTPError):
+        service.get_titles()
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
 
 
 def episode_payload() -> dict[str, Any]:

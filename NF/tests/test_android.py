@@ -302,8 +302,11 @@ def make_android_service(*msl_results: object) -> NF:
     return service
 
 
-def test_authenticate_with_credentials_bootstraps_android_session() -> None:
+def test_authenticate_with_credentials_bootstraps_android_session(
+    authentication_observations: list[object],
+) -> None:
     service = make_android_service()
+    service.observe_authentication = authentication_observations.append
     service._android = None
     credential = Credential("user@test.com", "secret")
     bootstrapped = AndroidSession(
@@ -322,9 +325,12 @@ def test_authenticate_with_credentials_bootstraps_android_session() -> None:
     assert bootstrap.call_args.kwargs["username"] == "user@test.com"
     assert bootstrap.call_args.kwargs["password"] == "secret"
     assert service.cache.entry.stored is not None
+    assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
 
 
-def test_authenticate_with_credentials_restores_valid_cache() -> None:
+def test_authenticate_with_credentials_restores_valid_cache(
+    authentication_observations: list[object],
+) -> None:
     cache_data = {
         "esn": "NFANDROID1-PRV-P-SAMSUSM-F711N-12063-CACHED",
         "keys": {
@@ -336,6 +342,7 @@ def test_authenticate_with_credentials_restores_valid_cache() -> None:
         "message_id": 7,
     }
     service = make_android_service()
+    service.observe_authentication = authentication_observations.append
     service._android = None
     service.cache = FakeCache(FakeCacheEntry(cache_data))
 
@@ -343,6 +350,11 @@ def test_authenticate_with_credentials_restores_valid_cache() -> None:
         service.authenticate(None, Credential("user@test.com", "secret"))
 
     bootstrap.assert_not_called()
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "authenticated",
+    ]
     assert service._android is not None
     assert service._android.esn.endswith("-CACHED")
     assert service._user_auth["scheme"] == "USER_ID_TOKEN"

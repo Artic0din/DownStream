@@ -16,6 +16,7 @@ from requests import HTTPError, RequestException
 
 from session_files import exclusive_session_lock, read_private_json, write_private_json
 
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
@@ -68,7 +69,11 @@ class TEN(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         self._ensure_fresh_access_token()
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
         now = time.time()
@@ -79,12 +84,24 @@ class TEN(Service):
         with exclusive_session_lock(session_path):
             state = self._read_session_state(session_path)
             if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
                 access_token, expires_at = self._session_identity(state)
                 another_job_refreshed = force and self.access_token is not None and access_token != self.access_token
                 if (not force or another_job_refreshed) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
                     self._install_session(state)
                     return
+                state_health = (
+                    AuthenticationState.SESSION_EXPIRED
+                    if expires_at <= time.time() + TOKEN_EXPIRY_MARGIN
+                    else AuthenticationState.SESSION_REJECTED
+                )
+                self.observe_authentication(AuthenticationObservation(state_health, method="pairing"))
                 try:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
+                    )
                     refreshed = self._refresh_session(state)
                 except RequestException:
                     if not force and expires_at > time.time():
@@ -95,7 +112,12 @@ class TEN(Service):
                     write_private_json(session_path, refreshed)
                     self._install_session(refreshed)
                     return
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
 
+            if state is not None:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             paired_state = self._normalize_session(paired)
             write_private_json(session_path, paired_state)
@@ -575,11 +597,28 @@ class TEN(Service):
         if self.access_token:
             request_headers["Authorization"] = f"Bearer {self.access_token}"
         response = self.session.request("GET", url, headers=request_headers, **kwargs)
-        if response.status_code in (401, 403):
+        if getattr(self, "_authentication_recovery_pending", False) and 200 <= response.status_code < 300:
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            self._authentication_recovery_pending = False
+        if response.status_code == 401:
+            authentication_rejected = True
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+            )
             self._ensure_fresh_access_token(force=True)
             retry_headers = {
                 **request_headers,
                 "Authorization": f"Bearer {self.access_token}",
             }
+            self._authentication_recovery_pending = True
             response = self.session.request("GET", url, headers=retry_headers, **kwargs)
+            if authentication_rejected and 200 <= response.status_code < 300:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                )
+                self._authentication_recovery_pending = False
+            elif authentication_rejected and response.status_code == 401:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
         return response

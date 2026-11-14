@@ -124,7 +124,7 @@ def test_unshackle_loader_finds_amzn_service() -> None:
 
     assert service_class.__name__ == "AMZN"
     assert service_class.cli.name == "AMZN"
-    assert service_class.AUTH_METHODS == ("cookies", "pairing")
+    assert service_class.AUTH_METHODS == ("pairing", "cookies")
 
 
 def test_init_applies_configured_browser_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,7 +262,9 @@ def test_get_tracks_rejects_preroll_when_account_lacks_entitlement() -> None:
         service.get_tracks(title)
 
 
-def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
+def test_get_tracks_fetches_dash_and_adds_provider_subtitles(
+    authentication_observations: list[object],
+) -> None:
     metadata = {
         "enrichments": {
             "amzn1.dv.gti.movie-1234": {
@@ -304,7 +306,10 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
         },
         "transitionTimecodes": {"result": {"events": [{"eventType": "END_CREDITS", "startTimeMs": 7_200_000}]}},
     }
-    service = make_service(FakeResponse(metadata), FakeResponse(playback))
+    playback_response = FakeResponse(playback)
+    service = make_service(FakeResponse(metadata), playback_response)
+    service.observe_authentication = authentication_observations.append
+    service._authentication_recovery_request = ("POST", "playback")
     title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
     manifest_tracks = Tracks(
         Subtitle(
@@ -325,6 +330,10 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles() -> None:
     with patch("AMZN.DASH.from_url", return_value=manifest) as from_url:
         tracks = service.get_tracks(title)
 
+    assert [(item.state.value, item.method) for item in authentication_observations] == [("authenticated", "cookies")]
+    assert service._authentication_recovery_request is None
+    service._complete_cookie_recovery(("POST", "playback"), playback_response)
+    assert len(authentication_observations) == 1
     from_url.assert_called_once_with(url="https://media.example.test/manifest.mpd", session=service.session)
     assert manifest_languages == [Language.get("ja-JP")]
     assert title.language == Language.get("ja-JP")

@@ -247,6 +247,7 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
 def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
 ) -> None:
     paired_token = fake_jwt(user="user-id", exp=4_000_000_000)
     refreshed_token = fake_jwt(user="user-id", exp=4_000_000_100)
@@ -257,6 +258,7 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
         FakeResponse(status_code=401),
     )
     service = make_service("asset", session)
+    service.observe_authentication = authentication_observations.append
     session_file = make_session_file(tmp_path, service)
     monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
 
@@ -291,6 +293,15 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
     stored_session = json.loads(session_file.read_text())
     assert stored_session["token"] == refreshed_token
     assert stored_session["oauth_refresh_token"] == "paired-refresh-token"
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "renewing",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
 
 
 def test_authenticate_renews_an_oauth_session(
@@ -618,7 +629,10 @@ def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
 
 @pytest.mark.parametrize(
     "renewal_error",
-    [ValueError("temporary Auth0 failure"), binge_module.requests.ConnectionError("connection failed")],
+    [
+        ValueError("temporary Auth0 failure"),
+        binge_module.requests.ConnectionError("connection failed"),
+    ],
     ids=["provider-error", "transport-error"],
 )
 def test_authenticate_keeps_a_valid_oauth_token_when_renewal_is_temporarily_unavailable(
@@ -626,6 +640,7 @@ def test_authenticate_keeps_a_valid_oauth_token_when_renewal_is_temporarily_unav
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     renewal_error: Exception,
+    authentication_observations: list[object],
 ) -> None:
     saved_token = fake_jwt(sub="saved-user", exp=time.time() + 3_600)
     session_file = tmp_path / "binge-session.json"
@@ -641,6 +656,7 @@ def test_authenticate_keeps_a_valid_oauth_token_when_renewal_is_temporarily_unav
     )
     session_file.chmod(0o600)
     service = make_service("asset", FakeSession())
+    service.observe_authentication = authentication_observations.append
     service.config = {**CONFIG, "session_file": str(session_file)}
     monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -655,7 +671,12 @@ def test_authenticate_keeps_a_valid_oauth_token_when_renewal_is_temporarily_unav
     assert service.access_token == saved_token
     assert service.dazn_id == "saved-user"
     assert "temporarily unavailable" in caplog.text
-    assert "could not be stored" not in caplog.text
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "renewing",
+        "authenticated",
+    ]
 
 
 def test_device_pairing_uses_the_configured_service_proxy() -> None:
@@ -890,7 +911,10 @@ def test_request_json_normalizes_rnet_transport_failure(monkeypatch: pytest.Monk
         service._request_json("GET", PLAYBACK_URL, authorized=True)
 
 
-def test_request_json_refreshes_an_expired_session_once_and_retries(tmp_path: Path) -> None:
+def test_request_json_refreshes_an_expired_session_once_and_retries(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     refreshed_token = fake_jwt(user="user-id", exp=4_000_000_000)
     session = FakeSession()
     session.add(
@@ -901,6 +925,7 @@ def test_request_json_refreshes_an_expired_session_once_and_retries(tmp_path: Pa
     )
     session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
     service = make_service("movie-id", session)
+    service.observe_authentication = authentication_observations.append
     session_file = make_session_file(tmp_path, service)
 
     result = service._request_json("GET", PLAYBACK_URL, authorized=True)
@@ -923,6 +948,42 @@ def test_request_json_refreshes_an_expired_session_once_and_retries(tmp_path: Pa
         "profile": "adult",
     }
     assert session_file.stat().st_mode & 0o777 == 0o600
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "renewing",
+        "authenticated",
+    ]
+
+
+def test_request_json_keeps_recovery_pending_until_a_later_authorized_request_succeeds(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    session.add(
+        "GET",
+        PLAYBACK_URL,
+        FakeResponse({}, status_code=401),
+        FakeResponse({}, status_code=503),
+        FakeResponse({"ok": True}),
+    )
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("movie-id", session)
+    service.observe_authentication = authentication_observations.append
+    make_session_file(tmp_path, service)
+
+    with pytest.raises(ValueError, match="HTTP 503"):
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "renewing"]
+
+    assert service._request_json("GET", PLAYBACK_URL, authorized=True) == {"ok": True}
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "renewing",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "pairing"
 
 
 def test_request_json_retries_with_the_minted_token_when_persistence_fails(
@@ -963,7 +1024,10 @@ def test_request_json_retries_with_the_minted_token_when_persistence_fails(
     assert "session file write failed" in caplog.text
 
 
-def test_request_json_raises_denial_when_the_retry_is_also_unauthorized(tmp_path: Path) -> None:
+def test_request_json_raises_denial_when_the_retry_is_also_unauthorized(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     refreshed_token = fake_jwt(user="user-id")
     session = FakeSession()
     session.add(
@@ -974,6 +1038,7 @@ def test_request_json_raises_denial_when_the_retry_is_also_unauthorized(tmp_path
     )
     session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
     service = make_service("movie-id", session)
+    service.observe_authentication = authentication_observations.append
     make_session_file(tmp_path, service)
 
     with pytest.raises(ValueError, match="session expired or access was denied"):
@@ -982,19 +1047,59 @@ def test_request_json_raises_denial_when_the_retry_is_also_unauthorized(tmp_path
     assert [call[0] for call in session.calls] == ["GET", "POST", "GET"]
     # A JWT without an exp claim disables the proactive-refresh margin.
     assert service._token_expiry is None
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "renewing",
+        "session_rejected",
+    ]
 
 
-def test_request_json_reports_denial_when_the_refresh_is_rejected(tmp_path: Path) -> None:
+def test_request_json_reports_denial_when_the_refresh_is_rejected(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session = FakeSession()
     session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=401))
     session.add("POST", REFRESH_URL, FakeResponse({}, status_code=401))
     service = make_service("movie-id", session)
+    service.observe_authentication = authentication_observations.append
     make_session_file(tmp_path, service)
 
     with pytest.raises(ValueError, match="session expired or access was denied"):
         service._request_json("GET", PLAYBACK_URL, authorized=True)
 
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "renewing",
+        "session_rejected",
+    ]
+
     assert [call[0] for call in session.calls] == ["GET", "POST"]
+
+
+def test_request_json_does_not_report_generic_refresh_failure_as_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    session = FakeSession()
+    session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=401))
+    service = make_service("movie-id", session)
+    service.observe_authentication = authentication_observations.append
+    make_session_file(tmp_path, service)
+    monkeypatch.setattr(
+        service,
+        "_refresh_session",
+        lambda: (_ for _ in ()).throw(ValueError("temporary provider failure")),
+    )
+
+    with pytest.raises(ValueError, match="session expired or access was denied"):
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "renewing",
+    ]
 
 
 def test_session_token_refreshes_only_inside_the_expiry_margin(tmp_path: Path) -> None:

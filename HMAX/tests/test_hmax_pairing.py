@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import call, patch
 
 import pytest
-from requests import HTTPError
+from requests import HTTPError, RequestException
 from requests.cookies import RequestsCookieJar
 
 from HMAX import HMAX
@@ -155,7 +155,10 @@ def test_device_pairing_uses_the_live_initiate_and_poll_contract() -> None:
     ]
 
 
-def test_authenticate_reuses_a_private_unexpired_paired_session(tmp_path: Path) -> None:
+def test_authenticate_reuses_a_private_unexpired_paired_session(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     token = jwt(int(time.time()) + 3600)
     session_file = tmp_path / "hmax.json"
     session_file.write_text(
@@ -164,6 +167,7 @@ def test_authenticate_reuses_a_private_unexpired_paired_session(tmp_path: Path) 
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
 
     with (
         patch.object(Service, "authenticate") as parent_authenticate,
@@ -176,6 +180,8 @@ def test_authenticate_reuses_a_private_unexpired_paired_session(tmp_path: Path) 
     assert service._paired is True
     assert service.device_id == "saved-device"
     assert session.calls[0][2]["headers"]["Authorization"] == f"Bearer {token}"
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == ["ready", "session_present", "authenticated"]
 
 
 def test_authenticate_tries_saved_pairing_before_retained_cookies(tmp_path: Path) -> None:
@@ -207,7 +213,10 @@ def test_authenticate_tries_saved_pairing_before_retained_cookies(tmp_path: Path
     assert session_file.read_text() == saved
 
 
-def test_authenticate_pairs_and_persists_when_saved_session_expired(tmp_path: Path) -> None:
+def test_authenticate_pairs_and_persists_when_saved_session_expired(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     expired = jwt(int(time.time()) - 60, "expired")
     renewed = jwt(int(time.time()) + 3600, "renewed")
     session_file = tmp_path / "hmax.json"
@@ -217,6 +226,7 @@ def test_authenticate_pairs_and_persists_when_saved_session_expired(tmp_path: Pa
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
 
     with (
         patch.object(Service, "authenticate"),
@@ -228,15 +238,63 @@ def test_authenticate_pairs_and_persists_when_saved_session_expired(tmp_path: Pa
     assert saved["token"] == renewed
     assert saved["device_id"] == "device-id"
     assert session_file.stat().st_mode & 0o777 == 0o600
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_expired",
+        "repairing",
+        "authenticated",
+    ]
 
 
-def test_new_pairing_rejection_uses_cookies_without_saving_rejected_state(tmp_path: Path) -> None:
+def test_request_reports_completion_after_proactive_paired_session_repair(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    expired = jwt(int(time.time()) - 60, "expired")
+    renewed = jwt(int(time.time()) + 3600, "renewed")
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text(
+        json.dumps({"device_id": "old-device", "expires_at": int(time.time()) - 60, "token": expired})
+    )
+    session_file.chmod(0o600)
+    session = FakeSession(
+        [
+            FakeResponse(headers={"x-wbd-session-state": "state"}),
+            FakeResponse(payload={"ok": True}),
+        ]
+    )
+    service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
+    service._paired = True
+    service._paired_token = expired
+    service._paired_expires_at = int(time.time()) - 60
+    service._api_headers = {"Authorization": f"Bearer {expired}"}
+
+    with patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)):
+        response = service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
+
+    assert response.status_code == 200
+    assert [item.state.value for item in authentication_observations] == [
+        "session_present",
+        "session_expired",
+        "repairing",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "pairing"
+
+
+def test_new_pairing_rejection_uses_cookies_without_saving_rejected_state(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "hmax.json"
     session = FakeSession(
         [FakeResponse(status_code=401), FakeResponse(headers={"x-wbd-session-state": "cookie-state"})]
     )
     session.cookies.set("st", "browser-session", domain=".hbomax.com")
     service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
 
     with patch.object(service, "_pair_interactively", return_value=paired_payload(jwt(int(time.time()) + 3600))):
         service._ensure_fresh_paired_session()
@@ -244,6 +302,11 @@ def test_new_pairing_rejection_uses_cookies_without_saving_rejected_state(tmp_pa
     assert service._paired is False
     assert service._api_headers["Authorization"] == "Bearer browser-session"
     assert not session_file.exists()
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
 
 
 def test_rejected_paired_request_repairs_once_and_uses_the_new_token(tmp_path: Path) -> None:
@@ -276,6 +339,107 @@ def test_rejected_paired_request_repairs_once_and_uses_the_new_token(tmp_path: P
     assert session.calls[1][2]["headers"]["Authorization"] == f"Bearer {new_token}"
     assert session.calls[0][2]["json"] == {"deviceId": "old-device"}
     assert session.calls[1][2]["json"] == {"deviceId": "new-device"}
+
+
+@pytest.mark.parametrize(("paired_after_repair", "method"), [(True, "pairing"), (False, "cookies")])
+def test_rejected_paired_request_keeps_recovery_pending_until_later_success(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    paired_after_repair: bool,
+    method: str,
+) -> None:
+    old_token = jwt(int(time.time()) + 3600, "old")
+    new_token = jwt(int(time.time()) + 3600, "new")
+    session = FakeSession(
+        [FakeResponse(status_code=401), FakeResponse(status_code=500), FakeResponse(payload={"ok": True})]
+    )
+    service = service_with(tmp_path / "hmax.json", session)
+    service.observe_authentication = authentication_observations.append
+    service._paired = True
+    service._paired_token = old_token
+    service._paired_expires_at = int(time.time()) + 3600
+    service._api_headers = {"Authorization": f"Bearer {old_token}"}
+
+    def repair(*, force: bool = False, **_: object) -> bool:
+        if force:
+            service._paired = paired_after_repair
+            service._paired_token = new_token if paired_after_repair else None
+            service._api_headers = (
+                {"Authorization": f"Bearer {new_token}"}
+                if paired_after_repair
+                else {"x-wbd-session-state": "cookie-state"}
+            )
+        return False
+
+    with patch.object(service, "_ensure_fresh_paired_session", side_effect=repair):
+        assert service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content").status_code == 500
+        assert "authenticated" not in [item.state.value for item in authentication_observations]
+
+        assert service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content").status_code == 200
+
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == method
+
+
+def test_rejected_paired_request_keeps_recovery_pending_after_transport_failure(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    old_token = jwt(int(time.time()) + 3600, "old")
+    new_token = jwt(int(time.time()) + 3600, "new")
+    service = service_with(tmp_path / "hmax.json", FakeSession([]))
+    service.observe_authentication = authentication_observations.append
+    service._paired = True
+    service._paired_token = old_token
+    service._paired_expires_at = int(time.time()) + 3600
+    service._api_headers = {"Authorization": f"Bearer {old_token}"}
+
+    def repair(*, force: bool = False, **_: object) -> bool:
+        if force:
+            service._paired_token = new_token
+            service._api_headers = {"Authorization": f"Bearer {new_token}"}
+        return False
+
+    responses = [FakeResponse(status_code=401), RequestException("provider unavailable"), FakeResponse(payload={})]
+    with (
+        patch.object(service, "_ensure_fresh_paired_session", side_effect=repair),
+        patch.object(service.session, "get", side_effect=responses),
+    ):
+        with pytest.raises(RequestException, match="provider unavailable"):
+            service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
+        assert "authenticated" not in [item.state.value for item in authentication_observations]
+
+        assert service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content").status_code == 200
+
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == "pairing"
+
+
+def test_proactive_cookie_transition_cannot_complete_stale_pairing_recovery(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    old_token = jwt(int(time.time()) + 3600, "old")
+    service = service_with(tmp_path / "hmax.json", FakeSession([FakeResponse(payload={})]))
+    service.observe_authentication = authentication_observations.append
+    service._paired = True
+    service._paired_token = old_token
+    service._paired_expires_at = int(time.time()) + 3600
+    service._api_headers = {"Authorization": f"Bearer {old_token}"}
+    service._authentication_recovery_method = "pairing"
+
+    def repair(*, force: bool = False, **_: object) -> bool:
+        assert force is False
+        service._paired = False
+        service._paired_token = None
+        service._api_headers = {"x-wbd-session-state": "cookie-state"}
+        return True
+
+    with patch.object(service, "_ensure_fresh_paired_session", side_effect=repair):
+        assert service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content").status_code == 200
+
+    authenticated = [item for item in authentication_observations if item.state.value == "authenticated"]
+    assert [item.method for item in authenticated] == ["cookies"]
 
 
 def test_rejected_request_adopts_a_fresh_session_saved_by_another_job(tmp_path: Path) -> None:
@@ -413,12 +577,17 @@ def test_rejected_paired_playback_retries_once_with_cookies(tmp_path: Path, stat
 
 
 @pytest.mark.parametrize("code", ["not.entitled", "region.blocked", "concurrency.limit", "drm.failure"])
-def test_unrelated_paired_failure_does_not_use_cookies(tmp_path: Path, code: str) -> None:
+def test_unrelated_paired_failure_does_not_use_cookies(
+    tmp_path: Path,
+    code: str,
+    authentication_observations: list[object],
+) -> None:
     token = jwt(int(time.time()) + 3600)
     rejected = FakeResponse(status_code=403, payload={"errors": [{"code": code}]})
     session = FakeSession([rejected])
     session.cookies.set("st", "browser-session", domain=".hbomax.com")
     service = service_with(tmp_path / "hmax.json", session)
+    service.observe_authentication = authentication_observations.append
     service._paired = True
     service._paired_token = token
     service._paired_expires_at = int(time.time()) + 3600
@@ -428,6 +597,9 @@ def test_unrelated_paired_failure_does_not_use_cookies(tmp_path: Path, code: str
 
     pair.assert_not_called()
     assert len(session.calls) == 1
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 def test_rejected_cookie_fallback_does_not_pair_or_retry_playback(tmp_path: Path) -> None:
@@ -444,6 +616,26 @@ def test_rejected_cookie_fallback_does_not_pair_or_retry_playback(tmp_path: Path
 
     pair.assert_not_called()
     assert len(session.calls) == 2
+
+
+def test_failed_cookie_fallback_does_not_report_authenticated(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    token = jwt(int(time.time()) + 3600)
+    session = FakeSession([FakeResponse(status_code=401), FakeResponse(status_code=500)])
+    session.cookies.set("st", "browser-session", domain=".hbomax.com")
+    service = service_with(tmp_path / "hmax.json", session)
+    service.observe_authentication = authentication_observations.append
+    service._paired = True
+    service._paired_token = token
+    service._paired_expires_at = int(time.time()) + 3600
+
+    with patch.object(service, "_pair_interactively") as pair, pytest.raises(HTTPError, match="HTTP 500"):
+        service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
+
+    pair.assert_not_called()
+    assert "authenticated" not in [item.state.value for item in authentication_observations]
 
 
 @pytest.mark.parametrize("status_code", [400, 403])
@@ -468,7 +660,10 @@ def test_provider_invalid_token_error_repairs_once(tmp_path: Path, status_code: 
     assert ensure.call_args_list == [call(), call(force=True, rejected_token=token)]
 
 
-def test_license_401_repairs_once_but_403_does_not_re_pair(tmp_path: Path) -> None:
+def test_license_401_repairs_once_but_403_does_not_re_pair(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     token = jwt(int(time.time()) + 3600)
     session = FakeSession(
         [
@@ -478,6 +673,7 @@ def test_license_401_repairs_once_but_403_does_not_re_pair(tmp_path: Path) -> No
         ]
     )
     service = service_with(tmp_path / "hmax.json", session)
+    service.observe_authentication = authentication_observations.append
     service._paired = True
     service._paired_token = token
     service._paired_expires_at = int(time.time()) + 3600
@@ -486,11 +682,15 @@ def test_license_401_repairs_once_but_403_does_not_re_pair(tmp_path: Path) -> No
 
     with patch.object(service, "_ensure_fresh_paired_session") as ensure:
         assert service._license(b"challenge", track, "application/octet-stream") == b"licence"
+        authentication_observations.clear()
         with pytest.raises(HTTPError, match="HTTP 403"):
             service._license(b"challenge", track, "application/octet-stream")
 
     assert ensure.call_args_list == [call(), call(force=True, rejected_token=token), call()]
     assert len(session.calls) == 3
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 @pytest.mark.parametrize(

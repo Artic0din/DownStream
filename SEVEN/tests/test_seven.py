@@ -221,7 +221,7 @@ def make_service(
 
 
 def test_auth_methods_advertise_cookies_and_tv_pairing() -> None:
-    assert SEVEN.AUTH_METHODS == ("cookies", "pairing")
+    assert SEVEN.AUTH_METHODS == ("pairing", "cookies")
 
 
 def test_authenticate_refreshes_and_rotates_a_saved_tv_pairing(tmp_path: Path) -> None:
@@ -447,7 +447,10 @@ def test_pairing_propagates_wait_failure_without_persisting_state(
     assert not session_file.exists()
 
 
-def test_authenticate_falls_back_to_cookies_when_saved_pairing_is_rejected(tmp_path: Path) -> None:
+def test_authenticate_falls_back_to_cookies_when_saved_pairing_is_rejected(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "seven-session.json"
     session_file.write_text(
         json.dumps({"device_id": "saved-device", "refresh_token": "revoked-refresh"}),
@@ -460,6 +463,7 @@ def test_authenticate_falls_back_to_cookies_when_saved_pairing_is_rejected(tmp_p
     service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
     cookies = RequestsCookieJar()
     cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.observe_authentication = authentication_observations.append
 
     service.authenticate(cookies=cookies)
 
@@ -468,9 +472,23 @@ def test_authenticate_falls_back_to_cookies_when_saved_pairing_is_rejected(tmp_p
         "https://login.example/accounts.getJWT",
     ]
     assert service._paired_state is None
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_present",
+        "renewing",
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
 
 
-def test_playback_refresh_falls_back_to_cookies_when_pairing_is_revoked(tmp_path: Path) -> None:
+def test_playback_refresh_falls_back_to_cookies_when_pairing_is_revoked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "seven-session.json"
     session_file.write_text(
         json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
@@ -481,21 +499,82 @@ def test_playback_refresh_falls_back_to_cookies_when_pairing_is_revoked(tmp_path
         {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
         FakeResponse({"error": "invalid_grant"}, status_code=401),
         {"errorCode": 0, "id_token": jwt()},
+        content_payload(),
+        playback_payload(),
     )
     service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
     cookies = RequestsCookieJar()
     cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.observe_authentication = authentication_observations.append
     service.authenticate(cookies=cookies)
     service._auth_token_expires_at = 0
+    authentication_observations.clear()
 
     assert service._playback_headers() == {"Authorization": f"Bearer {jwt()}"}
 
     assert service._paired_state is None
+    assert [item.state.value for item in authentication_observations] == [
+        "renewing",
+        "session_rejected",
+        "fallback",
+    ]
+    assert authentication_observations[-1].next_method == "cookies"
+    assert authentication_observations[-1].failure.value == "authentication_rejected"
     assert [url for url, _kwargs in service.session.calls] == [
         "https://auth.example/connect/token?api-version=1.1",
         "https://auth.example/connect/token?api-version=1.1",
         "https://login.example/accounts.getJWT",
     ]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(service.get_titles()[0])
+
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_successful_playback_completes_proactive_paired_renewal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        {"access_token": "renewed-access", "expires_in": 3600, "refresh_token": "new-refresh"},
+        FakeResponse({"error": "temporary"}, status_code=500),
+        playback_payload(),
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    service.observe_authentication = authentication_observations.append
+    service.authenticate(cookies=RequestsCookieJar())
+    title = service.get_titles()[0]
+    service._auth_token_expires_at = 0
+    authentication_observations.clear()
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    with pytest.raises(HTTPError, match="HTTP 500"):
+        service.get_tracks(title)
+    assert [item.state.value for item in authentication_observations] == ["renewing"]
+
+    service.get_tracks(title)
+
+    assert [item.state.value for item in authentication_observations] == ["renewing", "authenticated"]
+    assert authentication_observations[-1].method == "pairing"
 
 
 def test_get_tracks_retries_once_with_cookies_when_paired_playback_is_rejected(
@@ -599,6 +678,7 @@ def test_stale_playback_rejection_keeps_a_newer_in_memory_pairing(
 def test_stale_playback_rejection_adopts_a_newer_shared_pairing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
 ) -> None:
     session_file = tmp_path / "seven-session.json"
     session_file.write_text(
@@ -618,6 +698,7 @@ def test_stale_playback_rejection_adopts_a_newer_shared_pairing(
     cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
     service.authenticate(cookies=cookies)
     title = service.get_titles()[0]
+    service.observe_authentication = authentication_observations.append
     original_get = service.session.get
 
     def get_after_peer_saved_pairing(url: str, **kwargs: object) -> FakeResponse:
@@ -643,6 +724,11 @@ def test_stale_playback_rejection_adopts_a_newer_shared_pairing(
     assert playback_calls[1][1]["headers"] == {"Authorization": "Bearer newer-access"}
     assert service._paired_state == {"device_id": "newer-device", "refresh_token": "newest-refresh"}
     assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "renewing",
+        "authenticated",
+    ]
 
 
 def test_newer_shared_pairing_rejection_uses_cookies_once(
@@ -705,8 +791,11 @@ def test_newer_shared_pairing_rejection_uses_cookies_once(
     }
 
 
+@pytest.mark.parametrize("retry_status", [401, 500])
 def test_rejected_cookie_playback_is_not_retried_again(
     tmp_path: Path,
+    retry_status: int,
+    authentication_observations: list[object],
 ) -> None:
     session_file = tmp_path / "seven-session.json"
     session_file.write_text(
@@ -719,25 +808,29 @@ def test_rejected_cookie_playback_is_not_retried_again(
         content_payload(),
         FakeResponse({"error": "invalid_token"}, status_code=401),
         {"errorCode": 0, "id_token": jwt()},
-        FakeResponse({"error": "invalid_token"}, status_code=401),
+        FakeResponse({"error": "invalid_token"}, status_code=retry_status),
     )
     service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
     cookies = RequestsCookieJar()
     cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.observe_authentication = authentication_observations.append
     service.authenticate(cookies=cookies)
     title = service.get_titles()[0]
+    authentication_observations.clear()
 
-    with pytest.raises(HTTPError, match="HTTP 401"):
+    with pytest.raises(HTTPError, match=f"HTTP {retry_status}"):
         service.get_tracks(title)
 
     playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
     assert len(playback_calls) == 2
+    assert "authenticated" not in [item.state.value for item in authentication_observations]
 
 
 @pytest.mark.parametrize("status_code", [403, 429, 500])
 def test_unrelated_paired_playback_failure_does_not_use_cookies(
     tmp_path: Path,
     status_code: int,
+    authentication_observations: list[object],
 ) -> None:
     session_file = tmp_path / "seven-session.json"
     session_file.write_text(
@@ -753,8 +846,10 @@ def test_unrelated_paired_playback_failure_does_not_use_cookies(
     service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
     cookies = RequestsCookieJar()
     cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.observe_authentication = authentication_observations.append
     service.authenticate(cookies=cookies)
     title = service.get_titles()[0]
+    authentication_observations.clear()
 
     with pytest.raises(HTTPError, match=f"HTTP {status_code}"):
         service.get_tracks(title)
@@ -762,6 +857,9 @@ def test_unrelated_paired_playback_failure_does_not_use_cookies(
     playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
     assert len(playback_calls) == 1
     assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 def test_authenticate_exchanges_gigya_login_cookie_for_a_jwt() -> None:

@@ -95,7 +95,7 @@ def pairing(session: FakeSession) -> DevicePairing:
 
 
 def test_authentication_metadata_requires_pairing_or_paramount_cookies() -> None:
-    assert PMTP.AUTH_METHODS == ("cookies", "pairing")
+    assert PMTP.AUTH_METHODS == ("pairing", "cookies")
     assert PMTP.ANONYMOUS_SEARCH is False
 
 
@@ -167,12 +167,16 @@ def test_rejected_first_pairing_falls_back_to_browser_cookies(tmp_path: Path) ->
     assert not session_path.exists()
 
 
-def test_rejected_saved_pairing_falls_back_to_cookies_during_bootstrap(tmp_path: Path) -> None:
+def test_rejected_saved_pairing_falls_back_to_cookies_during_bootstrap(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     service, session_path = saved_pairing_service(
         tmp_path,
         FakeResponse({}, status_code=401),
         FakeResponse({"isLoggedIn": True}),
     )
+    service.observe_authentication = authentication_observations.append
 
     service.authenticate(browser_cookies("browser-cookie"))
 
@@ -182,9 +186,45 @@ def test_rejected_saved_pairing_falls_back_to_cookies_during_bootstrap(tmp_path:
         "https://www.paramountplus.com/status",
         "https://www.paramountplus.com/status",
     ]
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
 
 
-def test_rejected_saved_pairing_creates_at_most_one_device(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "state",
+    [
+        {},
+        {"cookies": []},
+        {"cookies": [{**cookie_state("not-provider-auth"), "name": "other"}]},
+    ],
+)
+def test_incomplete_saved_state_uses_retained_cookies_without_provider_rejection(
+    tmp_path: Path,
+    state: dict[str, object],
+    authentication_observations: list[object],
+) -> None:
+    service, session_path = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
+    PMTP._write_session_state(session_path, state)
+    service.observe_authentication = authentication_observations.append
+    service._pair_interactively = lambda: pytest.fail("retained cookies must avoid creating a device")
+
+    service.authenticate(browser_cookies("browser-cookie"))
+
+    assert [item.state.value for item in authentication_observations] == ["ready", "fallback", "authenticated"]
+    assert authentication_observations[1].failure.value == "application"
+    assert service.client.cookies.get("CBS_COM") == "browser-cookie"
+
+
+def test_rejected_saved_pairing_creates_at_most_one_device(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     service, _ = saved_pairing_service(
         tmp_path,
         FakeResponse({}, status_code=401),
@@ -199,12 +239,21 @@ def test_rejected_saved_pairing_creates_at_most_one_device(tmp_path: Path) -> No
         return SimpleNamespace(cookies=[cookie_state("new-paired-cookie")])
 
     service._pair_interactively = pair_once
+    service.observe_authentication = authentication_observations.append
     service.authenticate(browser_cookies("expired-browser-cookie"))
+    startup_observations = [item.state.value for item in authentication_observations]
 
     with pytest.raises(EnvironmentError, match="Failed to get irdeto session: 401"):
         service._get_irdeto_session("content-1")
 
     assert pairings == ["started"]
+    assert startup_observations == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
 
 
 def test_rejected_paired_catalogue_request_falls_back_and_retries_once(tmp_path: Path) -> None:
@@ -306,6 +355,104 @@ def test_cookie_fallback_is_bounded_when_the_retried_request_is_rejected(tmp_pat
     assert len(service.client.calls) == 4
 
 
+def test_failed_cookie_fallback_does_not_report_authenticated(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    service, _ = saved_pairing_service(
+        tmp_path,
+        FakeResponse({"isLoggedIn": True}),
+        FakeResponse({}, status_code=401),
+        FakeResponse({"isLoggedIn": True}),
+        FakeResponse({}, status_code=500),
+        FakeResponse({"success": True, "ls_session": "media-session"}),
+    )
+    service.observe_authentication = authentication_observations.append
+    service.authenticate(browser_cookies("browser-cookie"))
+    authentication_observations.clear()
+
+    with pytest.raises(EnvironmentError, match="Failed to get irdeto session: 500"):
+        service._get_irdeto_session("content-1")
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert service._get_irdeto_session("content-1") == "media-session"
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_cookie_fallback_transport_failure_completes_on_a_later_authenticated_operation(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    original_url = "https://www.paramountplus.com/media"
+    service, _ = saved_pairing_service(
+        tmp_path,
+        FakeResponse({"isLoggedIn": True}),
+        FakeResponse({}, status_code=401),
+        FakeResponse({"isLoggedIn": True}),
+        requests.ConnectionError("provider unavailable"),
+        FakeResponse({"ok": True}),
+        FakeResponse({"success": True}),
+    )
+    service.observe_authentication = authentication_observations.append
+    service.authenticate(browser_cookies("browser-cookie"))
+    authentication_observations.clear()
+
+    with pytest.raises(requests.ConnectionError, match="provider unavailable"):
+        service._authenticated_get(original_url, authenticated_operation=True)
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert service._authenticated_get("https://www.paramountplus.com/movies/unrelated").status_code == 200
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert (
+        service._authenticated_get(
+            "https://www.paramountplus.com/shows/different",
+            authenticated_operation=True,
+        ).status_code
+        == 200
+    )
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_cookie_fallback_irdeto_application_failure_remains_pending(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    service, _ = saved_pairing_service(
+        tmp_path,
+        FakeResponse({"isLoggedIn": True}),
+        FakeResponse({}, status_code=401),
+        FakeResponse({"isLoggedIn": True}),
+        FakeResponse({"success": False, "message": "temporarily unavailable"}),
+        FakeResponse({"success": True}),
+    )
+    service.observe_authentication = authentication_observations.append
+    service.authenticate(browser_cookies("browser-cookie"))
+    authentication_observations.clear()
+
+    with pytest.raises(EnvironmentError, match="irdeto session error: temporarily unavailable"):
+        service._get_irdeto_session("content-1")
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert (
+        service._authenticated_get(
+            "https://www.paramountplus.com/shows/different",
+            authenticated_operation=True,
+        ).status_code
+        == 200
+    )
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == "cookies"
+
+
 @pytest.mark.parametrize("status_code", [403, 409, 429, 500])
 def test_unclassified_catalogue_failures_do_not_trigger_cookie_fallback(tmp_path: Path, status_code: int) -> None:
     service, _ = saved_pairing_service(
@@ -322,19 +469,27 @@ def test_unclassified_catalogue_failures_do_not_trigger_cookie_fallback(tmp_path
     assert service.client.cookies.get("CBS_COM") == "paired-cookie"
 
 
-def test_network_failure_does_not_trigger_cookie_fallback(tmp_path: Path) -> None:
+def test_network_failure_does_not_trigger_cookie_fallback(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     service, _ = saved_pairing_service(
         tmp_path,
         FakeResponse({"isLoggedIn": True}),
         requests.ConnectionError("provider unavailable"),
     )
+    service.observe_authentication = authentication_observations.append
     service.authenticate(browser_cookies("browser-cookie"))
+    authentication_observations.clear()
 
     with pytest.raises(requests.ConnectionError, match="provider unavailable"):
         service._get_movie("movie-1")
 
     assert len(service.client.calls) == 2
     assert service.client.cookies.get("CBS_COM") == "paired-cookie"
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 def test_rejected_cookie_fallback_restores_the_paired_session(tmp_path: Path) -> None:

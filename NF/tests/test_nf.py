@@ -22,6 +22,7 @@ from requests.cookies import RequestsCookieJar
 from NF import NF, _audio_codec, _subtitle_codec, _video_codec
 from NF.android import AndroidSession
 from NF.msl import MslError
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationState
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
@@ -248,8 +249,11 @@ def test_authenticate_uses_cookie_auth_and_builds_device_challenge() -> None:
     handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service.esn)
 
 
-def test_authenticate_prefers_complete_cookies_before_credentials() -> None:
+def test_authenticate_prefers_complete_cookies_before_credentials(
+    authentication_observations: list[object],
+) -> None:
     service = make_service()
+    service.observe_authentication = authentication_observations.append
     cookies = RequestsCookieJar()
     cookies.set("NetflixId", "cookie-one", domain=".netflix.com")
     cookies.set("SecureNetflixId", "cookie-two", domain=".netflix.com")
@@ -263,17 +267,23 @@ def test_authenticate_prefers_complete_cookies_before_credentials() -> None:
 
     authenticate_android.assert_not_called()
     handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service.esn)
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == ["ready", "session_present", "authenticated"]
 
 
-def test_authenticate_uses_credentials_when_complete_cookies_are_absent() -> None:
+def test_authenticate_uses_credentials_when_complete_cookies_are_absent(
+    authentication_observations: list[object],
+) -> None:
     service = make_service()
+    service.observe_authentication = authentication_observations.append
     credential = Credential("username", "password")
 
-    with patch.object(service, "_authenticate_android") as authenticate_android:
+    with patch.object(service, "_authenticate_android", return_value=False) as authenticate_android:
         service.authenticate(RequestsCookieJar(), credential)
 
     authenticate_android.assert_called_once_with(credential)
     assert service._fallback_credential is None
+    assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
 
 
 def test_authenticate_requires_both_netflix_cookies() -> None:
@@ -287,6 +297,8 @@ def test_authenticate_requires_both_netflix_cookies() -> None:
 @pytest.mark.parametrize("response_code", [4, 7, 10])
 def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code: int) -> None:
     service = make_service()
+    observations = []
+    service.observe_authentication = observations.append  # type: ignore[method-assign]
     service._msl = FakeMsl(MslError("Browser session rejected", response_code=response_code))
     service._fallback_credential = Credential("username", "password")
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
@@ -302,6 +314,36 @@ def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code
     authenticate_android.assert_called_once()
     request_android.assert_called_once_with(title)
     assert service._fallback_credential is None
+    assert [
+        (observation.state, observation.method, observation.next_method, observation.failure)
+        for observation in observations
+    ] == [
+        (AuthenticationState.SESSION_REJECTED, "cookies", None, None),
+        (
+            AuthenticationState.FALLBACK,
+            "cookies",
+            "credentials",
+            AuthenticationFailure.AUTHENTICATION_REJECTED,
+        ),
+        (AuthenticationState.AUTHENTICATED, "credentials", None, None),
+    ]
+
+
+@pytest.mark.parametrize("response_code", [4, 7, 10])
+def test_manifest_reports_cookie_rejection_without_fallback_credentials(response_code: int) -> None:
+    service = make_service()
+    authentication_observations: list[object] = []
+    service.observe_authentication = authentication_observations.append
+    error = MslError("Browser session rejected", response_code=response_code)
+    service._msl = FakeMsl(error)
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    with pytest.raises(MslError) as caught:
+        service._request_manifest(title)
+
+    assert caught.value is error
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+    assert authentication_observations[0].method == "cookies"
 
 
 @pytest.mark.parametrize(
@@ -312,8 +354,12 @@ def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code
         OSError("Network unavailable"),
     ],
 )
-def test_manifest_does_not_fall_back_for_unrelated_failures(error: BaseException) -> None:
+def test_manifest_does_not_fall_back_for_unrelated_failures(
+    error: BaseException,
+    authentication_observations: list[object],
+) -> None:
     service = make_service()
+    service.observe_authentication = authentication_observations.append
     service._msl = FakeMsl(error)
     service._fallback_credential = Credential("username", "password")
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
@@ -324,6 +370,9 @@ def test_manifest_does_not_fall_back_for_unrelated_failures(error: BaseException
 
     assert caught.value is error
     authenticate_android.assert_not_called()
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 def test_manifest_cookie_fallback_retries_only_once() -> None:

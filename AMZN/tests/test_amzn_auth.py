@@ -260,8 +260,10 @@ def test_rejected_paired_home_fails_after_one_repair(tmp_path: Path) -> None:
 def test_authenticate_tries_saved_pairing_before_retained_cookies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
 ) -> None:
     service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
     service.config.update(
         {
             "device_type": "browser-device",
@@ -308,6 +310,8 @@ def test_authenticate_tries_saved_pairing_before_retained_cookies(
         "https://atv-ps-na.primevideo.com/configuration:cookie-value",
     ]
     assert next(iter(service._fallback_cookies)).value == "browser-cookie"
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
     assert service._paired_authentication is True
 
 
@@ -380,17 +384,21 @@ def test_cookie_fallback_rejects_authentication_cookie_near_expiry(tmp_path: Pat
         (200, "https://www.primevideo.com/ap/signin"),
     ],
 )
+@pytest.mark.parametrize("retry_status", [401, 500])
 def test_cookie_fallback_retries_the_failed_request_only_once(
     tmp_path: Path,
     status_code: int,
     rejected_url: str,
+    retry_status: int,
+    authentication_observations: list[object],
 ) -> None:
     service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
     rejected = http_response(status_code)
     rejected.url = rejected_url
-    responses = iter([rejected, http_response(401)])
+    responses = iter([rejected, http_response(retry_status)])
     calls: list[str] = []
 
     def post(url: str, **_kwargs: object) -> requests.Response:
@@ -401,9 +409,88 @@ def test_cookie_fallback_retries_the_failed_request_only_once(
 
     response = service._authenticated_request("POST", "https://www.primevideo.test/playback", data="{}")
 
-    assert response.status_code == 401
+    assert response.status_code == retry_status
     assert calls == ["https://www.primevideo.test/playback"] * 2
     assert service._paired_authentication is False
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+
+def test_cookie_fallback_keeps_recovery_pending_until_a_later_authenticated_success(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._paired_authentication = True
+    responses = iter([http_response(401), http_response(503), http_response(200)])
+    service.session.post = lambda *_args, **_kwargs: next(responses)  # type: ignore[method-assign]
+
+    assert service._authenticated_request("POST", "https://www.primevideo.test/playback").status_code == 503
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert service._authenticated_request("POST", "https://www.primevideo.test/playback").status_code == 200
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_cookie_fallback_transport_failure_completes_only_on_the_original_request(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._paired_authentication = True
+    post_responses: list[requests.Response | requests.RequestException] = [
+        http_response(401),
+        requests.ConnectionError("provider unavailable"),
+        http_response(200),
+    ]
+
+    def post(*_args: object, **_kwargs: object) -> requests.Response:
+        response = post_responses.pop(0)
+        if isinstance(response, requests.RequestException):
+            raise response
+        return response
+
+    service.session.post = post  # type: ignore[method-assign]
+    service.session.get = lambda *_args, **_kwargs: http_response(200)  # type: ignore[method-assign]
+
+    with pytest.raises(requests.ConnectionError, match="provider unavailable"):
+        service._authenticated_request("POST", "https://www.primevideo.test/playback")
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert service._authenticated_request("GET", "https://www.primevideo.test/catalogue").status_code == 200
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    assert service._authenticated_request("POST", "https://www.primevideo.test/playback").status_code == 200
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_cookie_fallback_sign_in_retry_is_not_authenticated(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._paired_authentication = True
+    rejected = http_response(401)
+    signed_out = http_response(200)
+    signed_out.url = "https://www.primevideo.com/ap/signin"
+    responses = iter([rejected, signed_out])
+    service.session.post = lambda *_args, **_kwargs: next(responses)  # type: ignore[method-assign]
+
+    response = service._authenticated_request("POST", "https://www.primevideo.test/playback", data="{}")
+
+    assert response is signed_out
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
 
 
 @pytest.mark.parametrize(
@@ -497,8 +584,12 @@ def test_paired_home_maintenance_page_does_not_use_cookie_fallback(tmp_path: Pat
     assert service._paired_authentication is True
 
 
-def test_unclassified_home_forbidden_does_not_use_cookie_fallback(tmp_path: Path) -> None:
+def test_unclassified_home_forbidden_does_not_use_cookie_fallback(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
     response = http_response(403)
@@ -509,6 +600,9 @@ def test_unclassified_home_forbidden_does_not_use_cookie_fallback(tmp_path: Path
         service._request_authenticated_home("https://www.primevideo.test/")
 
     assert service._paired_authentication is True
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 @pytest.mark.parametrize("status_code", (403, 500))
@@ -527,8 +621,12 @@ def test_signed_out_marker_on_home_failure_does_not_use_cookie_fallback(tmp_path
     assert installed_cookie(service, "at-main-av") == "paired-cookie"
 
 
-def test_network_failure_does_not_use_cookie_fallback(tmp_path: Path) -> None:
+def test_network_failure_does_not_use_cookie_fallback(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
     service.session.cookies.set("at-main-av", "paired-cookie", domain=".primevideo.com", path="/")
@@ -541,6 +639,9 @@ def test_network_failure_does_not_use_cookie_fallback(tmp_path: Path) -> None:
 
     assert installed_cookie(service, "at-main-av") == "paired-cookie"
     assert service._paired_authentication is True
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 def test_playback_rebuilds_account_context_after_paired_rejection(tmp_path: Path) -> None:
@@ -583,6 +684,145 @@ def test_playback_rebuilds_account_context_after_paired_rejection(tmp_path: Path
     ]
     assert configured == ["cookies"]
     assert service._paired_authentication is False
+
+
+@pytest.mark.parametrize(
+    "retry_failure",
+    [http_response(503), requests.ConnectionError("provider unavailable")],
+    ids=("http-503", "transport"),
+)
+def test_playback_cookie_fallback_stays_pending_until_payload_validation(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    retry_failure: requests.Response | requests.ConnectionError,
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._paired_authentication = True
+    playback_url = "https://atv-ps-na.primevideo.com/playback"
+    service.endpoints = {"playback": playback_url}
+    service.marketplace_id = "paired-marketplace"
+    service.device_id = "device"
+    service.config["device_type"] = "browser-device"
+    service._playback_envelope = lambda _title: "envelope"  # type: ignore[method-assign]
+    service._playback_body = lambda _title, envelope: {"envelope": envelope}  # type: ignore[method-assign]
+
+    def configure_account() -> None:
+        service._account_configuration_stale = False
+
+    service._configure_account = configure_account  # type: ignore[attr-defined,method-assign]
+    responses = iter([http_response(401), retry_failure, http_response(200), http_response(200)])
+
+    def post(*_args: object, **_kwargs: object) -> requests.Response:
+        response = next(responses)
+        if isinstance(response, requests.RequestException):
+            raise response
+        return response
+
+    service.session.post = post  # type: ignore[method-assign]
+    title = SimpleNamespace(id="title")
+
+    if isinstance(retry_failure, requests.RequestException):
+        with pytest.raises(requests.ConnectionError, match="provider unavailable"):
+            service._request_playback(title)  # type: ignore[arg-type]
+    else:
+        assert service._request_playback(title)[0].status_code == 503  # type: ignore[arg-type]
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+    assert authentication_observations[-1].next_method == "cookies"
+    assert authentication_observations[-1].failure.value == "authentication_rejected"
+    assert service._authentication_recovery_request == ("POST", "playback")
+
+    assert service._request_playback(title)[0].status_code == 200  # type: ignore[arg-type]
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+    assert service._authentication_recovery_request == ("POST", "playback")
+
+    assert service._request_playback(title)[0].status_code == 200  # type: ignore[arg-type]
+    assert all(item.state.value != "authenticated" for item in authentication_observations)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_error"),
+    [
+        ({"globalError": "account unavailable"}, "Amazon playback failed: account unavailable"),
+        (
+            {"errorsByResource": {"vodPlaybackUrls": {"errorCode": "PRS.Dependency.Denied"}}},
+            "Amazon playback failed:.*PRS.Dependency.Denied",
+        ),
+        (None, None),
+    ],
+    ids=("global-error", "resource-error", "invalid-json"),
+)
+def test_playback_errors_do_not_complete_cookie_recovery(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    payload: dict[str, object] | None,
+    expected_error: str | None,
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._paired_authentication = True
+    service.endpoints = {"playback": "https://atv-ps-na.primevideo.com/playback"}
+    service.marketplace_id = "paired-marketplace"
+    service.device_id = "device"
+    service.config["device_type"] = "browser-device"
+    service._playback_envelope = lambda _title: "envelope"  # type: ignore[method-assign]
+    service._playback_body = lambda _title, envelope: {"envelope": envelope}  # type: ignore[method-assign]
+
+    def configure_account() -> None:
+        service._account_configuration_stale = False
+
+    service._configure_account = configure_account  # type: ignore[attr-defined,method-assign]
+    retry = http_response(200, json.dumps(payload) if payload is not None else "not-json")
+    responses = iter([http_response(401), retry])
+    service.session.post = lambda *_args, **_kwargs: next(responses)  # type: ignore[method-assign]
+    title = SimpleNamespace(id="title", language=None, data={})
+
+    if expected_error is None:
+        with pytest.raises(ValueError):
+            service.get_tracks(title)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(RuntimeError, match=expected_error):
+            service.get_tracks(title)  # type: ignore[arg-type]
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+    assert service._authentication_recovery_request == ("POST", "playback")
+
+
+@pytest.mark.parametrize("failure", [http_response(403), requests.ConnectionError("network unavailable")])
+def test_playback_does_not_fallback_for_unrelated_failures(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    failure: requests.Response | requests.ConnectionError,
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._paired_authentication = True
+    service.endpoints = {"playback": "https://atv-ps-na.primevideo.com/playback"}
+    service.marketplace_id = "paired-marketplace"
+    service.device_id = "device"
+    service.config["device_type"] = "browser-device"
+    service._playback_envelope = lambda _title: "envelope"  # type: ignore[method-assign]
+    service._playback_body = lambda _title, envelope: {"envelope": envelope}  # type: ignore[method-assign]
+
+    def post(*_args: object, **_kwargs: object) -> requests.Response:
+        if isinstance(failure, requests.RequestException):
+            raise failure
+        return failure
+
+    service.session.post = post  # type: ignore[method-assign]
+    title = SimpleNamespace(id="title")
+
+    if isinstance(failure, requests.RequestException):
+        with pytest.raises(requests.ConnectionError, match="network unavailable"):
+            service._request_playback(title)  # type: ignore[arg-type]
+    else:
+        assert service._request_playback(title)[0].status_code == 403  # type: ignore[arg-type]
+
+    assert service._paired_authentication is True
+    assert authentication_observations == []
 
 
 def test_playback_rebuilds_context_when_metadata_switches_to_cookies(tmp_path: Path) -> None:
@@ -752,8 +992,12 @@ def test_configuration_restarts_only_for_expected_old_region_results(
     assert service._account_configuration_stale is False
 
 
-def test_licence_rejection_does_not_use_cookie_fallback(tmp_path: Path) -> None:
+def test_licence_rejection_does_not_use_cookie_fallback(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
     service.session.cookies.set("at-main-av", "paired-cookie", domain=".primevideo.com", path="/")
@@ -778,3 +1022,6 @@ def test_licence_rejection_does_not_use_cookie_fallback(tmp_path: Path) -> None:
     assert calls == ["https://www.primevideo.test/license"]
     assert installed_cookie(service, "at-main-av") == "paired-cookie"
     assert service._paired_authentication is True
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }

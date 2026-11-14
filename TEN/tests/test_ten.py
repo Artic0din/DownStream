@@ -395,7 +395,9 @@ def test_normalize_session_accepts_integral_json_number_expiry(
 
 
 def test_authenticate_refreshes_and_persists_a_near_expiry_session(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authentication_observations: list[object],
 ) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
@@ -413,6 +415,7 @@ def test_authenticate_refreshes_and_persists_a_near_expiry_session(
         FakeResponse({"accessToken": "new-access", "expiresIn": 3_600}),
     )
     service = make_service(session=session, session_file=session_path)
+    service.observe_authentication = authentication_observations.append
     monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
     monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
 
@@ -440,6 +443,14 @@ def test_authenticate_refreshes_and_persists_a_near_expiry_session(
     }
     assert stat.S_IMODE(session_path.stat().st_mode) == 0o600
     assert service.access_token == "new-access"
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_expired",
+        "renewing",
+        "authenticated",
+    ]
 
 
 def test_authenticate_rejects_a_refresh_response_without_a_new_access_token(
@@ -615,7 +626,11 @@ def test_authenticated_get_adds_only_bearer_auth_without_mutating_the_session() 
     assert session.headers == {}
 
 
-def test_authenticated_get_repairs_a_rejected_session_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_authenticated_get_repairs_a_rejected_session_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
         session_path,
@@ -636,6 +651,7 @@ def test_authenticated_get_repairs_a_rejected_session_once(monkeypatch: pytest.M
     )
     session.add("GET", url, FakeResponse({"ok": True}))
     service = make_service(session=session, session_file=session_path)
+    service.observe_authentication = authentication_observations.append
     service.access_token = "rejected-access"
     service._access_token_expires_at = 2_000
     monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
@@ -650,6 +666,86 @@ def test_authenticated_get_repairs_a_rejected_session_once(monkeypatch: pytest.M
     ]
     assert session.calls[0][2]["headers"] == {"Authorization": "Bearer rejected-access"}
     assert session.calls[2][2]["headers"] == {"Authorization": "Bearer repaired-access"}
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "session_present",
+        "session_rejected",
+        "renewing",
+        "authenticated",
+    ]
+
+
+def test_authenticated_get_keeps_recovery_pending_until_a_later_request_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {
+            "accessToken": "old-access",
+            "refreshToken": "old-refresh",
+            "expiresIn": 3_600,
+            "expiresAt": 2_000,
+        },
+    )
+    url = "https://10.com.au/api/catalogue"
+    session = FakeSession()
+    session.add("GET", url, FakeResponse(status_code=401))
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse({"accessToken": "new-access", "expiresIn": 3_600}),
+    )
+    session.add("GET", url, FakeResponse(status_code=503))
+    session.add("GET", url, FakeResponse({"ok": True}))
+    service = make_service(session=session, session_file=session_path)
+    service.observe_authentication = authentication_observations.append
+    service.access_token = "old-access"
+    service._access_token_expires_at = 2_000
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+
+    assert service._authenticated_get(url).status_code == 503
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "session_present",
+        "session_rejected",
+        "renewing",
+    ]
+
+    assert service._authenticated_get(url).status_code == 200
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "session_present",
+        "session_rejected",
+        "renewing",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "pairing"
+
+
+def test_authenticated_get_does_not_repair_an_entitlement_denial(
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    url = "https://10.com.au/api/catalogue"
+    session = FakeSession()
+    session.add("GET", url, FakeResponse(status_code=403))
+    service = make_service(session=session)
+    service.observe_authentication = authentication_observations.append
+    service.access_token = "access-token"
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_access_token",
+        lambda *, force=False: pytest.fail("entitlement denial must not renew authentication"),
+    )
+
+    with pytest.raises(HTTPError, match="HTTP 403"):
+        service._request("GET", url)
+
+    assert authentication_observations == []
 
 
 def test_authenticated_get_stops_after_one_repair(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 import click
 from requests import RequestException
 
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
@@ -82,7 +83,7 @@ class HAYU(Service):
     neither is available.
     """
 
-    AUTH_METHODS = ("cookies", "pairing")
+    AUTH_METHODS = ("pairing", "cookies")
     GEOBLOCK = ("US",)
     ANONYMOUS_SEARCH = True
     HOSTS = ("hayu.com", "www.hayu.com")
@@ -142,6 +143,9 @@ class HAYU(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         cookie_name = f"glt_{self.gigya_config('site_id')}"
         source = cookies or self.session.cookies
         glt = next((cookie.value for cookie in source if cookie.name == cookie_name), None)
@@ -154,6 +158,9 @@ class HAYU(Service):
             None,
         )
         if glt and gmid:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
+            )
             if glt != self._glt:
                 # A new login token means a new account: drop every token the old one minted.
                 self._jwt = None
@@ -164,17 +171,41 @@ class HAYU(Service):
             self._glt = glt
         paired = self._read_paired_state()
         if paired is not None:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+            )
             try:
                 self._authenticate_paired(paired)
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                )
                 return
             except PairingDeniedError:
                 self._paired_state_denied = True
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
         if not glt:
+            if paired is not None:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             self._pair_interactively()
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
             return
         if not gmid:
             raise ValueError("Hayu cookies must include the idp.hayu.com gmid session cookie")
+        if paired is not None:
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
+            self._authentication_recovery_method = "cookies"
         self._mpx_token = self.mpx_token()
+        if paired is None:
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
     def _session_path(self) -> Path | None:
         value = self.config.get("session_file")
@@ -244,7 +275,9 @@ class HAYU(Service):
 
     def mpx_token(self) -> str:
         if self._mpx_token and time.time() < self._mpx_exp:
+            self._complete_cookie_recovery()
             return self._mpx_token
+        paired_rejected = False
         if not self._paired_state_denied:
             paired = self._read_paired_state()
             if paired is not None:
@@ -252,8 +285,22 @@ class HAYU(Service):
                     return self._authenticate_paired(paired)
                 except PairingDeniedError:
                     self._paired_state_denied = True
+                    paired_rejected = True
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                    )
         if not self._glt:
             raise ValueError("Hayu is not authenticated: no Gigya login token")
+        if paired_rejected:
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
+            self._authentication_recovery_method = "cookies"
         response = self.session.post(
             self.endpoint("authorize"),
             headers={"Authorization": f"Bearer {self.gigya_jwt()}"},
@@ -269,7 +316,21 @@ class HAYU(Service):
         )
         self._mpx_exp = time.time() + duration - guard
         self._mpx_auth_method = "cookies"
+        self._complete_cookie_recovery()
         return self._mpx_token
+
+    def _complete_cookie_recovery(self) -> None:
+        if getattr(self, "_authentication_recovery_method", None) == "cookies" and self._mpx_auth_method == "cookies":
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            self._authentication_recovery_method = None
+
+    def _complete_cookie_playback_recovery(self) -> None:
+        if (
+            getattr(self, "_authentication_recovery_method", None) == "cookie_playback"
+            and self._mpx_auth_method == "cookies"
+        ):
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            self._authentication_recovery_method = None
 
     def gigya_jwt(self) -> str:
         if self._jwt and time.time() < self._jwt_exp:
@@ -415,9 +476,13 @@ class HAYU(Service):
         except _PlaybackAuthRejectedError:
             if self._mpx_auth_method != "pairing":
                 raise
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+            )
             manifest_url, release_pid = self._retry_playback_with_cookies(media_url)
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
+        self._complete_cookie_playback_recovery()
         # The parser needs a fallback for unlabelled video; "unk" preserves the absence of evidence.
         tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language or "unk")
         for track in tracks:
@@ -446,6 +511,15 @@ class HAYU(Service):
             raise ValueError(
                 "Hayu paired playback authentication was rejected and cookie fallback is unavailable"
             ) from None
+        self.observe_authentication(
+            AuthenticationObservation(
+                AuthenticationState.FALLBACK,
+                method="pairing",
+                next_method="cookies",
+                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+            )
+        )
+        self._authentication_recovery_method = "cookie_playback"
         try:
             token = self.mpx_token()
         except RequestException as error:

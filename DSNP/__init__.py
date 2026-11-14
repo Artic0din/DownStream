@@ -19,6 +19,7 @@ from requests import Response
 from .pairing import DevicePairing
 from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
@@ -205,6 +206,10 @@ class DSNP(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
+        self._rejected_session_method: str | None = None
         client_id, client_key = self._web_client()
         self._set_bamsdk_headers(client_id)
 
@@ -225,10 +230,10 @@ class DSNP(Service):
         # Serialize the restore/login/store sequence per session file so a
         # concurrent refresh of another account cannot overwrite this login.
         with lock:
-            authenticated = self._restore_session(client_key, account=account_label)
-            restored_session = authenticated is not None
+            restored = self._restore_session(client_key, account=account_label)
+            restored_session = restored is not None
             fresh_credential_login = False
-            if authenticated is None:
+            if restored is None:
                 device, region = self._graphql_response(
                     self._endpoint("register"),
                     "registerDevice",
@@ -238,6 +243,19 @@ class DSNP(Service):
                 )
                 self._device_authorization = f"Bearer {self._access_token(device)}"
                 if credential:
+                    if self._rejected_session_method == "pairing":
+                        self.observe_authentication(
+                            AuthenticationObservation(
+                                AuthenticationState.FALLBACK,
+                                method="pairing",
+                                next_method="credentials",
+                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                            )
+                        )
+                    elif self._rejected_session_method == "credentials":
+                        self.observe_authentication(
+                            AuthenticationObservation(AuthenticationState.REPAIRING, method="credentials")
+                        )
                     logging.getLogger("DSNP").info("DSNP authentication path: credential_fallback")
                     account, operation = self._credential_login(credential, self._access_token(device))
                     profile_id = self._default_profile(account, operation)
@@ -249,19 +267,37 @@ class DSNP(Service):
                         self._access_token(account),
                     )
                     fresh_credential_login = True
+                    method = "credentials"
                 else:
+                    if self._rejected_session_method == "pairing":
+                        self.observe_authentication(
+                            AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
+                        )
+                    elif self._rejected_session_method == "credentials":
+                        self.observe_authentication(
+                            AuthenticationObservation(
+                                AuthenticationState.FALLBACK,
+                                method="credentials",
+                                next_method="pairing",
+                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                            )
+                        )
                     logging.getLogger("DSNP").info("DSNP authentication path: pairing_fallback")
                     authenticated = self._device_login(device, region, client_key)
+                    method = "pairing"
             else:
                 logging.getLogger("DSNP").info("DSNP authentication path: saved_refresh")
+                authenticated, method = restored
 
             self._authorization = f"Bearer {self._access_token(authenticated)}"
             self._store_session(
                 authenticated,
+                method=method,
                 account=account_label,
                 keep_label=restored_session,
                 evict_on_failure=fresh_credential_login,
             )
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
@@ -274,7 +310,7 @@ class DSNP(Service):
             return None
         return Path(configured).expanduser()
 
-    def _restore_session(self, client_key: str, *, account: str | None = None) -> JsonObject | None:
+    def _restore_session(self, client_key: str, *, account: str | None = None) -> tuple[JsonObject, str] | None:
         path = self._session_path()
         if path is None:
             return None
@@ -283,6 +319,10 @@ class DSNP(Service):
             if stored is None:
                 return None
             state = require_object(stored, "stored session")
+            method = require_string(state.get("method", "pairing"), "stored authentication method")
+            if method not in self.AUTH_METHODS:
+                raise ValueError("invalid stored authentication method")
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method=method))
             refresh_token = require_string(state.get("refresh_token"), "stored session")
             stored_account = state.get("account")
             if stored_account is not None and not isinstance(stored_account, str):
@@ -294,13 +334,15 @@ class DSNP(Service):
             # labelling); refreshing it would sign the wrong account back in.
             return None
         try:
-            return self._graphql(
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method=method))
+            refreshed = self._graphql(
                 self._endpoint("register"),
                 "refreshToken",
                 self.REFRESH_TOKEN_QUERY,
                 {"input": {"refreshToken": refresh_token}},
                 client_key,
             )
+            return refreshed, method
         except requests.RequestException as error:
             raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
         except ValueError as error:
@@ -308,6 +350,10 @@ class DSNP(Service):
             if message == "invalid refresh token" or (
                 "encrypted jwt rejected:" in message and "decryption failed:" in message
             ):
+                self._rejected_session_method = method
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method=method)
+                )
                 return None
             raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
 
@@ -315,6 +361,7 @@ class DSNP(Service):
         self,
         payload: JsonObject,
         *,
+        method: str,
         account: str | None = None,
         keep_label: bool = False,
         evict_on_failure: bool = False,
@@ -334,7 +381,7 @@ class DSNP(Service):
             # Only a session that was actually restored keeps the file's account
             # label; a fresh pairing may be for any account and stores unlabelled.
             account = self._stored_account(path)
-        state: JsonObject = {"refresh_token": refresh_token}
+        state: JsonObject = {"refresh_token": refresh_token, "method": method}
         if account is not None:
             state["account"] = account
         write_private_json(path, state)

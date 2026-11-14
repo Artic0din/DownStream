@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added redacted authentication lifecycle observations for every service, including saved-session health, renewal, rejection, repair, and supported automatic fallbacks in real method priority.
 - Added HBO Max TV-code authentication with owner-only bearer persistence, automatic re-pairing after expiry or remote rejection, and browser cookies as the existing fallback.
 - Added Amazon Prime Video TV pairing with owner-only renewable-session persistence, automatic bearer renewal, automatic re-pairing after revocation, and browser cookies as the existing fallback.
 - Added shared POSIX locking and atomic owner-only JSON persistence for paired-service sessions.

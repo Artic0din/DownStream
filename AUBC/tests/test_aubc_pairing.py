@@ -187,6 +187,7 @@ def test_authenticate_rejects_a_session_owned_by_another_user(
 def test_authenticate_repairs_a_remotely_unlinked_device(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
 ) -> None:
     session_file = tmp_path / "aubc-session.json"
     session_file.write_text('{"device_id":"device-id","uid":"old-account"}\n')
@@ -199,6 +200,7 @@ def test_authenticate_repairs_a_remotely_unlinked_device(
     }
     service.session = FakeSession(FakeResponse(404, {"statusCode": 404, "error": "Not linked"}))
     service.ctx = SimpleNamespace()
+    service.observe_authentication = authentication_observations.append
     monkeypatch.setattr(
         service,
         "_pair_interactively",
@@ -209,3 +211,11 @@ def test_authenticate_repairs_a_remotely_unlinked_device(
 
     assert session_file.read_text() == '{"device_id":"device-id","uid":"new-account"}\n'
     assert session_file.stat().st_mode & 0o777 == 0o600
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]

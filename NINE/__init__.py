@@ -17,6 +17,7 @@ import requests
 from langcodes import Language
 
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
@@ -73,12 +74,26 @@ class NINE(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         session_path = self._session_path()
         with self._session_file_lock(session_path):
             state = self._read_session_state(session_path)
-            if state is not None and self._install_saved_session(state):
-                return
+            if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
+                if self._install_saved_session(state):
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                    )
+                    return
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
+                )
             self._renew_session(session_path, state)
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _renew_session(self, session_path: Path, state: JsonObject | None) -> None:
         pairing_session = requests.Session()
@@ -86,8 +101,17 @@ class NINE(Service):
             pairing = self._device_pairing(pairing_session)
             if state is not None:
                 try:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
+                    )
                     paired_session = pairing.refresh(self._text(state.get("refresh_token"), "saved refresh token"))
                 except RefreshDeniedError:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                    )
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
+                    )
                     paired_session = self._pair_interactively(pairing)
             else:
                 paired_session = self._pair_interactively(pairing)
@@ -136,8 +160,14 @@ class NINE(Service):
 
     def _provider_get(self, url: str, **kwargs: object) -> requests.Response:
         access_token = getattr(self, "_access_token", None)
+        parsed_url = urlsplit(url)
+        authenticated_request = (
+            bool(access_token)
+            and parsed_url.hostname == "tv-api.9now.com.au"
+            and parsed_url.path.rstrip("/") != "/v2/pages/search"
+        )
         if access_token:
-            if urlsplit(url).hostname not in {"www.9now.com.au", "tv-api.9now.com.au"}:
+            if parsed_url.hostname not in {"www.9now.com.au", "tv-api.9now.com.au"}:
                 raise ValueError("Refusing to send 9Now authentication to an untrusted host")
             supplied_headers = kwargs.pop("headers", {})
             if not isinstance(supplied_headers, dict):
@@ -145,6 +175,15 @@ class NINE(Service):
             kwargs["headers"] = {**supplied_headers, "Authorization": f"Bearer {access_token}"}
         response = self.session.get(url, **kwargs)
         if response.status_code != 401 or not access_token:
+            if (
+                authenticated_request
+                and getattr(self, "_authentication_recovery_pending", False)
+                and 200 <= response.status_code < 300
+            ):
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                )
+                self._authentication_recovery_pending = False
             return response
 
         session_path = self._session_path()
@@ -155,11 +194,16 @@ class NINE(Service):
             )
             if not another_run_refreshed:
                 self._renew_session(session_path, state)
+        self._authentication_recovery_pending = True
         headers = kwargs["headers"]
         if not isinstance(headers, dict):
             raise TypeError("9Now request headers must be a dictionary")
         kwargs["headers"] = {**headers, "Authorization": f"Bearer {self._access_token}"}
-        return self.session.get(url, **kwargs)
+        response = self.session.get(url, **kwargs)
+        if authenticated_request and 200 <= response.status_code < 300:
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            self._authentication_recovery_pending = False
+        return response
 
     def _session_path(self) -> Path:
         configured_path = self.config.get("session_file")

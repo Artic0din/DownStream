@@ -17,6 +17,7 @@ import m3u8
 from langcodes import Language
 
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
@@ -136,7 +137,11 @@ class ATVP(Service):
         return self.https_url(template.format(**values), name)
 
     def _cookie(self, name: str) -> str:
-        values = [cookie.value for cookie in self.session.cookies if cookie.name == name]
+        values = [
+            cookie.value
+            for cookie in self.session.cookies
+            if cookie.name == name and self.APPLE_HOST_RE.fullmatch(cookie.domain.lower().lstrip("."))
+        ]
         if not values:
             raise ValueError(f"Apple TV+ cookies must include {name}")
         return values[0]
@@ -217,8 +222,12 @@ class ATVP(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         country = self._cookie("itua").lower()
         self._user_token = self._cookie("media-user-token")
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self._guard_account_token()
         self._load_web_config(country)
 
@@ -318,12 +327,17 @@ class ATVP(Service):
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         if response.status_code == 404:
             return None
+        if response.status_code == 401:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
+            )
         response.raise_for_status()
         data = require_object(require_object(response.json(), f"{kind} response").get("data"), f"{kind} data")
         content = require_object(data.get("content"), f"{kind} content")
         returned_id = require_string(content.get("id"), f"{kind} identity")
         if returned_id != self.title_id:
             raise ValueError(f"Apple TV+ returned {returned_id} instead of {self.title_id}")
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
         return content
 
     @staticmethod
@@ -437,6 +451,10 @@ class ATVP(Service):
         title_id = str(title.id)
         url = self._endpoint("playables", api=self.api_base, id=title_id)
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
+        if response.status_code == 401:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
+            )
         response.raise_for_status()
         data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
         playables = [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
@@ -445,6 +463,7 @@ class ATVP(Service):
             raise ValueError(f"Apple TV+ returned no playable for {title_id}")
         if playable.get("isEntitledToPlay") is not True:
             raise RuntimeError("Apple TV+ account is not entitled to play this title")
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
         assets = require_object(playable.get("assets"), "playable assets")
         manifest_url = self.https_url(assets.get("hlsUrl"), "HLS manifest")

@@ -23,6 +23,7 @@ from session_files import exclusive_session_lock, read_private_json, write_priva
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
@@ -88,7 +89,7 @@ class HMAX(Service):
     """Fetch HBO Max metadata, DASH tracks, chapters, and DRM licences."""
 
     ALIASES = ("MAX", "HBOMAX")
-    AUTH_METHODS = ("cookies", "pairing")
+    AUTH_METHODS = ("pairing", "cookies")
     CONTENT_TYPES = ("show", "movie", "standalone")
     HOSTS = ("hbomax.com", "www.hbomax.com", "play.hbomax.com", "max.com", "www.max.com", "play.max.com")
 
@@ -145,12 +146,19 @@ class HMAX(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         if self.config.get("session_file"):
             self._ensure_fresh_paired_session()
+            method = "pairing" if self._paired else "cookies"
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
             return
 
         if not self._authenticate_cookies(cookies):
             raise ValueError("HBO Max cookies must include the st cookie")
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
     def _authenticate_cookies(self, cookies: CookieJar | None = None) -> bool:
         source = cookies or self.session.cookies
@@ -258,34 +266,78 @@ class HMAX(Service):
         *,
         force: bool = False,
         rejected_token: str | None = None,
-    ) -> None:
+    ) -> bool:
+        was_paired = self._paired
         now = time.time()
         if self._paired_token and self._paired_expires_at > now + TOKEN_EXPIRY_MARGIN:
             if not force or self._paired_token != rejected_token:
-                return
+                return False
 
         session_path = self._session_path()
         with exclusive_session_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
                 token, device_id, expires_at = self._session_identity(state)
                 another_job_repaired = force and rejected_token is not None and token != rejected_token
                 if (not force or another_job_repaired) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
                     if self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
-                        return
+                        return was_paired
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                    )
                     if self._authenticate_cookies():
-                        return
+                        self.observe_authentication(
+                            AuthenticationObservation(
+                                AuthenticationState.FALLBACK,
+                                method="pairing",
+                                next_method="cookies",
+                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                            )
+                        )
+                        return was_paired
+                elif expires_at <= time.time() + TOKEN_EXPIRY_MARGIN:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
+                    )
 
             if force and self._authenticate_cookies():
-                return
+                self.observe_authentication(
+                    AuthenticationObservation(
+                        AuthenticationState.FALLBACK,
+                        method="pairing",
+                        next_method="cookies",
+                        failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                    )
+                )
+                return False
 
+            if state is not None:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._paired_state(self._pair_interactively())
             token, device_id, expires_at = self._session_identity(paired)
             if not self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
                 if self._authenticate_cookies():
-                    return
+                    self.observe_authentication(
+                        AuthenticationObservation(
+                            AuthenticationState.FALLBACK,
+                            method="pairing",
+                            next_method="cookies",
+                            failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                        )
+                    )
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                    )
+                    return False
                 raise ValueError("HBO Max rejected the newly paired session")
             write_private_json(session_path, paired)
+            return was_paired
 
     def _pair_interactively(self) -> JsonObject:
         config = require_object(self.config.get("pairing"), "pairing configuration")
@@ -375,7 +427,15 @@ class HMAX(Service):
     ) -> Response:
         paired = getattr(self, "_paired", False)
         if paired:
-            self._ensure_fresh_paired_session()
+            repaired = self._ensure_fresh_paired_session()
+            authentication_method = "pairing" if self._paired else "cookies"
+            if getattr(self, "_authentication_recovery_method", None):
+                self._authentication_recovery_method = authentication_method
+            if repaired:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=authentication_method)
+                )
+                self._authentication_recovery_method = None
             paired = self._paired
         rejected_token = getattr(self, "_paired_token", None)
         extra_headers = kwargs.pop("headers", {})
@@ -387,12 +447,25 @@ class HMAX(Service):
         request = getattr(self.session, method.lower())
         response = request(url, headers=headers, **kwargs)
         if not paired or not self._authentication_rejected(response):
+            pending_method = getattr(self, "_authentication_recovery_method", None)
+            if pending_method and 200 <= response.status_code < 300:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=pending_method)
+                )
+                self._authentication_recovery_method = None
             return response
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
         self._ensure_fresh_paired_session(force=True, rejected_token=rejected_token)
         headers = {**self._api_headers, **extra_headers}
         if json_factory is not None:
             kwargs["json"] = json_factory()
-        return request(url, headers=headers, **kwargs)
+        method = "pairing" if self._paired else "cookies"
+        self._authentication_recovery_method = method
+        retried = request(url, headers=headers, **kwargs)
+        if 200 <= retried.status_code < 300:
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
+            self._authentication_recovery_method = None
+        return retried
 
     def search(self) -> Generator[SearchResult, None, None]:
         # Unshacklarr's "Find it on HBO Max" button: the app's own search-results collection.

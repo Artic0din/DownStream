@@ -29,6 +29,7 @@ from session_files import exclusive_session_lock, read_private_json, write_priva
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
@@ -112,7 +113,7 @@ class AMZN(Service):
     """
 
     ALIASES = ("Amazon", "PrimeVideo")
-    AUTH_METHODS = ("cookies", "pairing")
+    AUTH_METHODS = ("pairing", "cookies")
     COOKIE_DOMAINS = (
         "primevideo.com",
         "amazon.com",
@@ -216,6 +217,9 @@ class AMZN(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         self._retain_cookie_fallback(cookies)
         if self.config.get("session_file"):
             self._ensure_fresh_paired_session()
@@ -223,6 +227,8 @@ class AMZN(Service):
             raise EnvironmentError("Amazon Prime Video requires browser cookies or services.AMZN.session_file")
 
         self._configure_account()
+        method = "pairing" if self._paired_authentication else "cookies"
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
 
     def _configure_account(self) -> None:
         configured_endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
@@ -278,13 +284,22 @@ class AMZN(Service):
         with exclusive_session_lock(session_path):
             state = self._read_paired_session(session_path) if session_path.exists() else None
             if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
                 _, expires_at = self._paired_identity(state)
                 cookies_are_fresh = self._paired_cookies_are_fresh(state)
                 if expires_at > time.time() + TOKEN_EXPIRY_MARGIN and cookies_are_fresh:
                     self._install_paired_session(state)
                     return
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
+                )
                 if cookies_are_fresh:
                     try:
+                        self.observe_authentication(
+                            AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
+                        )
                         refreshed = self._refresh_paired_session(state)
                     except RequestException:
                         self._install_paired_session(state)
@@ -310,13 +325,24 @@ class AMZN(Service):
         if not self._paired_authentication:
             raise EnvironmentError("Amazon rejected browser cookies")
 
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
         if self._install_cookie_fallback():
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
             response = self.session.get(home_url)
             response.raise_for_status()
             if PAIRED_HOME_MARKER not in response.text:
                 raise EnvironmentError("Amazon rejected browser cookies after paired-session fallback")
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
             return response
 
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
         self._repair_rejected_paired_session(self._paired_refresh_token)
         response = self.session.get(home_url)
         response.raise_for_status()
@@ -370,6 +396,15 @@ class AMZN(Service):
             for item in parsed
         )
 
+    def _complete_cookie_recovery(self, request_key: tuple[str, str], response: Response) -> None:
+        if (
+            getattr(self, "_authentication_recovery_request", None) == request_key
+            and 200 <= response.status_code < 300
+            and not self._authentication_rejected(response)
+        ):
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            self._authentication_recovery_request = None
+
     def _authenticated_request(self, method: str, url: str, **kwargs: object) -> Response:
         if method == "GET":
             request = self.session.get
@@ -378,12 +413,29 @@ class AMZN(Service):
         else:
             raise ValueError(f"Unsupported Amazon request method: {method}")
         response = request(url, **kwargs)
-        if (
-            getattr(self, "_paired_authentication", False)
-            and self._authentication_rejected(response)
-            and self._install_cookie_fallback()
-        ):
-            return request(url, **kwargs)
+        self._complete_cookie_recovery((method, url), response)
+        if getattr(self, "_paired_authentication", False) and self._authentication_rejected(response):
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+            )
+            if not self._install_cookie_fallback():
+                return response
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
+            self._authentication_recovery_request = (method, url)
+            retried = request(url, **kwargs)
+            if 200 <= retried.status_code < 300 and not self._authentication_rejected(retried):
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                )
+                self._authentication_recovery_request = None
+            return retried
         return response
 
     def _repair_rejected_paired_session(self, rejected_refresh_token: str | None) -> None:
@@ -903,14 +955,23 @@ class AMZN(Service):
             self._configure_account()
             envelope = self._playback_envelope(title)
         response = request(envelope)
-        if (
-            getattr(self, "_paired_authentication", False)
-            and self._authentication_rejected(response)
-            and self._install_cookie_fallback()
-        ):
-            self._configure_account()
-            envelope = self._playback_envelope(title)
-            response = request(envelope)
+        if getattr(self, "_paired_authentication", False) and self._authentication_rejected(response):
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+            )
+            if self._install_cookie_fallback():
+                self.observe_authentication(
+                    AuthenticationObservation(
+                        AuthenticationState.FALLBACK,
+                        method="pairing",
+                        next_method="cookies",
+                        failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                    )
+                )
+                self._authentication_recovery_request = ("POST", "playback")
+                self._configure_account()
+                envelope = self._playback_envelope(title)
+                response = request(envelope)
         return response, envelope
 
     def get_tracks(self, title: Title_T) -> Tracks:
@@ -922,6 +983,7 @@ class AMZN(Service):
         errors = playback.get("errorsByResource")
         if errors:
             raise RuntimeError(f"Amazon playback failed: {errors}")
+        self._complete_cookie_recovery(("POST", "playback"), response)
         session_handoff_token = require_string(
             require_object(playback.get("sessionization"), "playback session").get("sessionHandoffToken"),
             "session handoff token",

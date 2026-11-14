@@ -19,6 +19,7 @@ import click
 from langcodes import Language
 
 from unshackle.core.manifests import HLS
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
@@ -100,9 +101,16 @@ class AUBC(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         session_path = self._session_path()
         with self._session_file_lock(session_path):
             state = self._read_session_state(session_path)
+            if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
             device_id = require_string(state.get("device_id"), "session device ID") if state else str(uuid.uuid4())
             pairing = self._device_pairing(device_id)
             if state is not None:
@@ -111,12 +119,20 @@ class AUBC(Service):
                     saved_uid = require_string(state.get("uid"), "session account ID")
                     if linked_account.uid != saved_uid:
                         raise ValueError("ABC iview linked account does not match the saved session")
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                    )
                     return
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             linked_account = self._pair_interactively(pairing)
             self._write_session_state(
                 session_path,
                 {"device_id": device_id, "uid": linked_account.uid},
             )
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self, pairing: DevicePairing) -> LinkedAccount:
         pairing.start()

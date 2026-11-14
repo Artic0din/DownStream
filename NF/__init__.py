@@ -33,6 +33,7 @@ from unshackle.core.cdm.detect import is_widevine_cdm
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.constants import AnyTrack
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.drm import Widevine
 from unshackle.core.search_result import SearchResult
@@ -344,6 +345,9 @@ class NF(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         if not is_widevine_cdm(self.cdm):
             raise ValueError("Netflix currently requires a Widevine CDM")
         self._fallback_credential = None
@@ -351,7 +355,14 @@ class NF(Service):
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
         if not (netflix_id and secure_netflix_id) and credential:
-            self._authenticate_android(credential)
+            restored = self._authenticate_android(credential)
+            if restored:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="credentials")
+                )
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
+            )
             return
         if not netflix_id or not secure_netflix_id:
             raise EnvironmentError(
@@ -366,8 +377,10 @@ class NF(Service):
             "scheme": "NETFLIXID",
             "authdata": {"netflixid": netflix_id, "securenetflixid": secure_netflix_id},
         }
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
-    def _authenticate_android(self, credential: Credential) -> None:
+    def _authenticate_android(self, credential: Credential) -> bool:
         device_type = str(getattr(self.cdm, "device_type", ""))
         if not device_type.endswith("ANDROID"):
             raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
@@ -389,6 +402,7 @@ class NF(Service):
             if created:
                 cached.set(self._android.cache_data(), expiration=self._android.expires)
         self._user_auth = self._android.user_auth
+        return not created
 
     def _restore_or_bootstrap_android(self, credential: Credential, cached_data: object | None) -> bool:
         if cached_data is not None:
@@ -769,11 +783,27 @@ class NF(Service):
             )
         except MslError as error:
             credential = self._fallback_credential
-            if credential is None or error.response_code not in USER_REAUTH_RESPONSE_CODES:
+            if error.response_code not in USER_REAUTH_RESPONSE_CODES:
                 raise
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
+            )
+            if credential is None:
+                raise
+            self.observe_authentication(
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
+                    method="cookies",
+                    next_method="credentials",
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
             self._fallback_credential = None
             self.log.warning("Netflix rejected browser-cookie authentication; retrying with account credentials")
             self._authenticate_android(credential)
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
+            )
             return self._request_manifest_android(title)
 
     def _request_manifest_android(self, title: Title_T) -> JsonObject:

@@ -13,6 +13,7 @@ from Cryptodome.Util.Padding import unpad
 from langcodes import Language
 from requests import HTTPError
 from requests.cookies import RequestsCookieJar, create_cookie
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationState
 from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Series
@@ -48,8 +49,8 @@ class FakeResponse:
 
 
 class FailingResponse(FakeResponse):
-    def __init__(self, message: str) -> None:
-        super().__init__({})
+    def __init__(self, message: str, *, status_code: int = 500) -> None:
+        super().__init__({}, status_code=status_code)
         self.message = message
 
     def raise_for_status(self) -> None:
@@ -255,7 +256,7 @@ def test_unshackle_loader_finds_tag_named_service() -> None:
 
     assert service_class.__name__ == "HAYU"
     assert service_class.cli.name == "HAYU"
-    assert service_class.AUTH_METHODS == ("cookies", "pairing")
+    assert service_class.AUTH_METHODS == ("pairing", "cookies")
 
 
 @pytest.mark.parametrize(
@@ -414,7 +415,10 @@ def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
     assert restored == [state]
 
 
-def test_authenticate_uses_cookies_after_a_stored_pairing_is_rejected(tmp_path: Path) -> None:
+def test_authenticate_uses_cookies_after_a_stored_pairing_is_rejected(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "hayu-session.json"
     session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
     session_file.chmod(0o600)
@@ -432,10 +436,20 @@ def test_authenticate_uses_cookies_after_a_stored_pairing_is_rejected(tmp_path: 
         }
     )
     service.config["session_file"] = str(session_file)
+    service.observe_authentication = authentication_observations.append
 
     service.authenticate(cookies=glt_cookie_jar("glt-token"))
 
     assert service._mpx_token == "cookie-playback-token"
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_present",
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
 
 
 def test_mpx_token_renews_from_a_stored_pairing(tmp_path: Path) -> None:
@@ -455,7 +469,10 @@ def test_mpx_token_renews_from_a_stored_pairing(tmp_path: Path) -> None:
     assert service.mpx_token() == "renewed-playback-token"
 
 
-def test_mpx_token_falls_back_to_browser_cookies_when_a_restored_pairing_is_revoked(tmp_path: Path) -> None:
+def test_mpx_token_falls_back_to_browser_cookies_when_a_restored_pairing_is_revoked(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "hayu-session.json"
     session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
     session_file.chmod(0o600)
@@ -472,6 +489,7 @@ def test_mpx_token_falls_back_to_browser_cookies_when_a_restored_pairing_is_revo
     )
     service.config["session_file"] = str(session_file)
     service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+    service.observe_authentication = authentication_observations.append
     service._mpx_token = None
     service._mpx_exp = 0
     service.session.responses.update(
@@ -487,6 +505,106 @@ def test_mpx_token_falls_back_to_browser_cookies_when_a_restored_pairing_is_revo
 
     assert service.mpx_token() == "cookie-playback-token"
     assert service._paired_state_denied
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+    assert [item.to_dict() for item in authentication_observations] == [
+        {"state": "session_rejected", "method": "pairing"},
+        {
+            "state": "fallback",
+            "method": "pairing",
+            "next_method": "cookies",
+            "failure": "authentication_rejected",
+        },
+        {"state": "authenticated", "method": "cookies"},
+    ]
+
+
+def test_cookie_fallback_completion_survives_a_failed_authorization_request(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    pair_authorize_url = "https://api.example/device/auth?platform=androidtv"
+    jwt_url = "https://idp.example/accounts.getJWT"
+    cookie_authorize_url = "https://api.example/user/authorize?portabilityEcho=true&platform=web"
+    service = make_service(
+        {
+            ("POST", pair_authorize_url): PairingDeniedResponse(),
+            ("POST", jwt_url): {"id_token": jwt(), "statusCode": 200},
+            ("POST", cookie_authorize_url): FailingResponse("provider unavailable", status_code=503),
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(HTTPError, match="provider unavailable"):
+        service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+
+    assert authentication_observations[-2].state.value == "session_rejected"
+    assert authentication_observations[-1].state.value == "fallback"
+    assert all(item.state.value != "authenticated" for item in authentication_observations)
+
+    service.session.responses[("POST", cookie_authorize_url)] = {
+        "token": "cookie-playback-token",
+        "duration": 3600,
+    }
+
+    assert service.mpx_token() == "cookie-playback-token"
+    assert authentication_observations[-1].state.value == "authenticated"
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_cookie_fallback_completion_uses_a_cached_cookie_token(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): PairingDeniedResponse(),
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    service._glt = "browser-login-token"
+    service._mpx_token = "cached-cookie-token"
+    service._mpx_exp = 4_102_444_800
+    service._mpx_auth_method = "cookies"
+    service.observe_authentication = authentication_observations.append
+
+    service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+
+    assert service._mpx_token == "cached-cookie-token"
+    assert service.mpx_token() == "cached-cookie-token"
+    assert [item.state.value for item in authentication_observations[-3:]] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "cookies"
+    assert sum(item.state.value == "authenticated" for item in authentication_observations) == 1
+    assert service._authentication_recovery_method is None
+
+
+def test_cached_paired_token_does_not_complete_pending_cookie_recovery(
+    authentication_observations: list[object],
+) -> None:
+    service = make_service()
+    service._mpx_token = "cached-paired-token"
+    service._mpx_exp = 4_102_444_800
+    service._mpx_auth_method = "pairing"
+    service._authentication_recovery_method = "cookies"
+    service.observe_authentication = authentication_observations.append
+
+    assert service.mpx_token() == "cached-paired-token"
+    assert authentication_observations == []
+    assert service._authentication_recovery_method == "cookies"
 
 
 def test_paired_authorization_matches_the_android_tv_crypto() -> None:
@@ -1042,7 +1160,10 @@ def test_get_tracks_retries_once_with_cookies_when_paired_playback_is_rejected(t
         content_id="30034472282",
     )
     service.config["session_file"] = str(session_file)
+    observations = []
+    service.observe_authentication = observations.append  # type: ignore[method-assign]
     service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+    observations.clear()
     title = type(
         "FakeTitle",
         (),
@@ -1060,9 +1181,102 @@ def test_get_tracks_retries_once_with_cookies_when_paired_playback_is_rejected(t
     assert service._paired_state_denied
     assert json.loads(session_file.read_text(encoding="utf-8")) == paired_state
     assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url, cookie_url]
+    assert [
+        (observation.state, observation.method, observation.next_method, observation.failure)
+        for observation in observations
+    ] == [
+        (AuthenticationState.SESSION_REJECTED, "pairing", None, None),
+        (
+            AuthenticationState.FALLBACK,
+            "pairing",
+            "cookies",
+            AuthenticationFailure.AUTHENTICATION_REJECTED,
+        ),
+        (AuthenticationState.AUTHENTICATED, "cookies", None, None),
+    ]
+    assert [observation.to_dict() for observation in observations] == [
+        {"state": "session_rejected", "method": "pairing"},
+        {
+            "state": "fallback",
+            "method": "pairing",
+            "next_method": "cookies",
+            "failure": "authentication_rejected",
+        },
+        {"state": "authenticated", "method": "cookies"},
+    ]
 
 
-def test_get_tracks_reports_when_paired_playback_is_rejected_without_cookies(tmp_path: Path) -> None:
+def test_playback_cookie_fallback_completion_survives_a_failed_authorization_request(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    paired_url = (
+        "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
+        "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+    )
+    cookie_url = paired_url.replace("paired-playback-token", "cookie-playback-token")
+    authorize_url = "https://api.example/user/authorize?portabilityEcho=true&platform=web"
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+            ("GET", paired_url): smil_error_payload("Invalid Token"),
+            ("POST", "https://idp.example/accounts.getJWT"): {
+                "id_token": jwt(),
+                "statusCode": 200,
+            },
+            ("POST", authorize_url): FailingResponse("provider unavailable", status_code=503),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    service.config["session_file"] = str(session_file)
+    service.observe_authentication = authentication_observations.append
+    service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+    authentication_observations.clear()
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+    manifest = type("FakeManifest", (), {"to_tracks": lambda self, language: []})()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        with pytest.raises(ValueError, match="Hayu playback request failed"):
+            service.get_tracks(title)
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    service.session.responses[("POST", authorize_url)] = {
+        "token": "cookie-playback-token",
+        "duration": 3600,
+    }
+    service.session.responses[("GET", cookie_url)] = smil_payload()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "cookies"
+
+
+def test_get_tracks_reports_when_paired_playback_is_rejected_without_cookies(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "hayu-session.json"
     paired_state = {"did": "paired-device", "key": "pairing-key"}
     session_file.write_text(json.dumps(paired_state), encoding="utf-8")
@@ -1082,6 +1296,7 @@ def test_get_tracks_reports_when_paired_playback_is_rejected_without_cookies(tmp
     )
     service.config["session_file"] = str(session_file)
     service.authenticate()
+    service.observe_authentication = authentication_observations.append
     title = type(
         "FakeTitle",
         (),
@@ -1098,9 +1313,13 @@ def test_get_tracks_reports_when_paired_playback_is_rejected_without_cookies(tmp
     assert service._paired_state_denied
     assert json.loads(session_file.read_text(encoding="utf-8")) == paired_state
     assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url]
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
 
 
-def test_get_tracks_reports_when_pairing_and_cookie_playback_are_rejected(tmp_path: Path) -> None:
+def test_cookie_playback_recovery_completes_only_after_later_playback_success(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "hayu-session.json"
     session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
     session_file.chmod(0o600)
@@ -1128,7 +1347,9 @@ def test_get_tracks_reports_when_pairing_and_cookie_playback_are_rejected(tmp_pa
         }
     )
     service.config["session_file"] = str(session_file)
+    service.observe_authentication = authentication_observations.append
     service.authenticate(cookies=glt_cookie_jar())
+    authentication_observations.clear()
     title = type(
         "FakeTitle",
         (),
@@ -1142,9 +1363,29 @@ def test_get_tracks_reports_when_pairing_and_cookie_playback_are_rejected(tmp_pa
         service.get_tracks(title)
 
     assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url, cookie_url]
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
+
+    service.session.responses[("GET", cookie_url)] = smil_payload()
+    manifest = type("FakeManifest", (), {"to_tracks": lambda self, language: []})()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+        service.session.responses[("GET", cookie_url)] = smil_payload()
+        service.get_tracks(title)
+
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "cookies"
+    assert service._authentication_recovery_method is None
 
 
-def test_get_tracks_does_not_fallback_for_unrelated_paired_playback_errors(tmp_path: Path) -> None:
+def test_get_tracks_does_not_fallback_for_unrelated_paired_playback_errors(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     session_file = tmp_path / "hayu-session.json"
     session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
     session_file.chmod(0o600)
@@ -1162,7 +1403,9 @@ def test_get_tracks_does_not_fallback_for_unrelated_paired_playback_errors(tmp_p
         }
     )
     service.config["session_file"] = str(session_file)
+    service.observe_authentication = authentication_observations.append
     service.authenticate(cookies=glt_cookie_jar())
+    authentication_observations.clear()
     title = type(
         "FakeTitle",
         (),
@@ -1178,9 +1421,12 @@ def test_get_tracks_does_not_fallback_for_unrelated_paired_playback_errors(tmp_p
     assert service._mpx_token == "paired-playback-token"
     assert not service._paired_state_denied
     assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url]
+    assert authentication_observations == []
 
 
-def test_cookie_fallback_does_not_reclassify_a_network_failure_as_auth_rejection() -> None:
+def test_cookie_fallback_does_not_reclassify_a_network_failure_as_auth_rejection(
+    authentication_observations: list[object],
+) -> None:
     paired_url = (
         "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
         "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
@@ -1188,6 +1434,7 @@ def test_cookie_fallback_does_not_reclassify_a_network_failure_as_auth_rejection
     service = make_service({("GET", paired_url): smil_error_payload()})
     service._glt = "browser-login-token"
     service._mpx_auth_method = "pairing"
+    service.observe_authentication = authentication_observations.append
     calls = 0
 
     def mpx_token() -> str:
@@ -1211,6 +1458,7 @@ def test_cookie_fallback_does_not_reclassify_a_network_failure_as_auth_rejection
         service.get_tracks(title)
 
     assert calls == 2
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
 
 
 def test_get_widevine_license_posts_the_challenge_and_returns_raw_bytes() -> None:

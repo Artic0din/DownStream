@@ -20,6 +20,7 @@ import requests
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.manifests import DASH, HLS
@@ -60,7 +61,7 @@ class PMTP(Service):
     """
 
     ALIASES = ("pmtp", "paramountplus", "paramount+")
-    AUTH_METHODS = ("cookies", "pairing")
+    AUTH_METHODS = ("pairing", "cookies")
     GEOFENCE = (
         "US",
         "GB",
@@ -277,6 +278,7 @@ class PMTP(Service):
     def search(self) -> Generator[SearchResult, None, None]:
         results = self._authenticated_get(
             url=self.endpoints["search"],
+            authenticated_operation=True,
             params=self._get_params(
                 {"term": self.title, "showCanVids": "false", "showBadges": "true", "termCount": "10", "locale": "en-us"}
             ),
@@ -315,27 +317,90 @@ class PMTP(Service):
         credential: object | None = None,
     ) -> None:
         del credential
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         self._fallback_cookies = self._paramount_cookies(cookies)
         self._fallback_attempted = False
         self._using_paired_session = False
         if self.config.get("session_file") is None and self._install_retained_cookie_fallback():
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
+            )
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
             return
         session_path = self._session_path()
         with self._session_file_lock(session_path):
             state = self._read_session_state(session_path)
             if state is not None:
-                if self._install_cookie_state(state.get("cookies")):
-                    self._using_paired_session = True
+                cookie_state = state.get("cookies")
+                saved_cookies = self._cookie_jar_from_state(cookie_state)
+                has_auth_cookie = saved_cookies is not None and any(
+                    cookie.name == "CBS_COM" and bool(cookie.value) for cookie in saved_cookies
+                )
+                if has_auth_cookie:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                    )
+                    if self._install_cookie_fallback(saved_cookies):
+                        self._using_paired_session = True
+                        self.observe_authentication(
+                            AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                        )
+                        return
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                    )
+                    if self._install_retained_cookie_fallback():
+                        self.observe_authentication(
+                            AuthenticationObservation(
+                                AuthenticationState.FALLBACK,
+                                method="pairing",
+                                next_method="cookies",
+                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                            )
+                        )
+                        self.observe_authentication(
+                            AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                        )
+                        return
+                elif self._install_retained_cookie_fallback():
+                    self.observe_authentication(
+                        AuthenticationObservation(
+                            AuthenticationState.FALLBACK,
+                            method="pairing",
+                            next_method="cookies",
+                            failure=AuthenticationFailure.APPLICATION,
+                        )
+                    )
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                    )
                     return
-                if self._install_retained_cookie_fallback():
-                    return
+            if state is not None:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             if not self._install_cookie_state(paired.cookies):
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
                 if self._install_retained_cookie_fallback():
+                    self.observe_authentication(
+                        AuthenticationObservation(
+                            AuthenticationState.FALLBACK,
+                            method="pairing",
+                            next_method="cookies",
+                            failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                        )
+                    )
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                    )
                     return
                 raise ValueError("Paramount+ paired session was not accepted")
             self._write_session_state(session_path, {"cookies": paired.cookies})
             self._using_paired_session = True
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self) -> PairedSession:
         pairing_session = requests.Session()
@@ -418,22 +483,60 @@ class PMTP(Service):
         self._using_paired_session = False
         return True
 
-    def _authenticated_get(self, url: str, **kwargs: object) -> requests.Response:
+    def _authenticated_get(
+        self,
+        url: str,
+        *,
+        authenticated_operation: bool = False,
+        **kwargs: object,
+    ) -> requests.Response:
         response = self.client.get(url, **kwargs)
+        if (
+            getattr(self, "_authentication_recovery_pending", False)
+            and authenticated_operation
+            and self._authenticated_operation_succeeded(response)
+        ):
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            self._authentication_recovery_pending = False
         if not getattr(self, "_using_paired_session", False) or not self._authentication_rejected(response):
             return response
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
         if not self._install_retained_cookie_fallback():
             return response
-        return self.client.get(url, **kwargs)
+        self.observe_authentication(
+            AuthenticationObservation(
+                AuthenticationState.FALLBACK,
+                method="pairing",
+                next_method="cookies",
+                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+            )
+        )
+        self._authentication_recovery_pending = True
+        retried = self.client.get(url, **kwargs)
+        if authenticated_operation and self._authenticated_operation_succeeded(retried):
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            self._authentication_recovery_pending = False
+        return retried
+
+    @staticmethod
+    def _authenticated_operation_succeeded(response: requests.Response) -> bool:
+        if not 200 <= response.status_code < 300:
+            return False
+        try:
+            payload = response.json()
+        except (TypeError, ValueError):
+            return True
+        return not (isinstance(payload, dict) and payload.get("success") is False)
 
     @staticmethod
     def _authentication_rejected(response: requests.Response) -> bool:
         # Paramount also uses 403 for entitlement and region failures.
         return response.status_code == 401
 
-    def _install_cookie_state(self, value: object) -> bool:
+    @staticmethod
+    def _cookie_jar_from_state(value: object) -> requests.cookies.RequestsCookieJar | None:
         if not isinstance(value, list):
-            return False
+            return None
         jar = requests.cookies.RequestsCookieJar()
         for item in value:
             if not isinstance(item, dict):
@@ -469,7 +572,11 @@ class PMTP(Service):
             )
             cookie.domain_specified = domain_specified
             jar.set_cookie(cookie)
-        return self._install_cookie_fallback(jar)
+        return jar
+
+    def _install_cookie_state(self, value: object) -> bool:
+        jar = self._cookie_jar_from_state(value)
+        return jar is not None and self._install_cookie_fallback(jar)
 
     def _session_path(self) -> Path:
         value = self.config.get("session_file")
@@ -579,6 +686,7 @@ class PMTP(Service):
 
         response = self._authenticated_get(
             video_cid_url,
+            authenticated_operation=True,
             params=self._get_params(
                 {
                     "locale": "en-us",
@@ -649,7 +757,7 @@ class PMTP(Service):
             }
         )
 
-        response = self._authenticated_get(url, params=params)
+        response = self._authenticated_get(url, authenticated_operation=True, params=params)
 
         if response.status_code == 404:
             self._fail(f" - Movie not found with ID: {content_id}")
@@ -686,7 +794,11 @@ class PMTP(Service):
 
         url = self.endpoints["shows"].format(title=content_id)
 
-        response = self._authenticated_get(url, params=self._get_params({"locale": "en-us"}))
+        response = self._authenticated_get(
+            url,
+            authenticated_operation=True,
+            params=self._get_params({"locale": "en-us"}),
+        )
 
         if response.status_code == 404:
             self._fail(f" - Show not found with ID: {content_id}")
@@ -776,7 +888,7 @@ class PMTP(Service):
         menu_url = self.endpoints["menu"].format(show_id=show_id)
 
         try:
-            resp = self._authenticated_get(menu_url, params=self._get_params())
+            resp = self._authenticated_get(menu_url, authenticated_operation=True, params=self._get_params())
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("showMenu"):
@@ -835,7 +947,11 @@ class PMTP(Service):
                 season_endpoint = f"/apps-api/v3.0/{device_type}/shows/{show_id}/video/season/availability.json"
                 season_url = urljoin(self.region_config["base_url"], season_endpoint)
 
-                season_resp = self._authenticated_get(season_url, params=self._get_params())
+                season_resp = self._authenticated_get(
+                    season_url,
+                    authenticated_operation=True,
+                    params=self._get_params(),
+                )
                 if season_resp.status_code == 200:
                     season_data = season_resp.json()
                     if season_data.get("success") and "video_available_season" in season_data:
@@ -910,7 +1026,9 @@ class PMTP(Service):
 
             try:
                 config_resp = self._authenticated_get(
-                    config_full_url, params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"})
+                    config_full_url,
+                    authenticated_operation=True,
+                    params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"}),
                 )
 
                 if config_resp.status_code != 200:
@@ -1054,7 +1172,7 @@ class PMTP(Service):
             )
 
             try:
-                resp = self._authenticated_get(full_url, params=params)
+                resp = self._authenticated_get(full_url, authenticated_operation=True, params=params)
                 if resp.status_code != 200:
                     if items:
                         self.log.error(
@@ -1155,7 +1273,9 @@ class PMTP(Service):
 
         try:
             resp = self._authenticated_get(
-                config_full_url, params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"})
+                config_full_url,
+                authenticated_operation=True,
+                params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"}),
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -1335,7 +1455,10 @@ class PMTP(Service):
         )
 
         response = self._authenticated_get(
-            irdeto_url, params=params, headers={"Cache-Control": "max-age=10", "Accept-Encoding": "gzip"}
+            irdeto_url,
+            authenticated_operation=True,
+            params=params,
+            headers={"Cache-Control": "max-age=10", "Accept-Encoding": "gzip"},
         )
 
         if response.status_code != 200:

@@ -174,7 +174,7 @@ def test_unshackle_discovers_hmax_service() -> None:
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "HMAX"
     assert HMAX.cli.name == "HMAX"
-    assert HMAX.AUTH_METHODS == ("cookies", "pairing")
+    assert HMAX.AUTH_METHODS == ("pairing", "cookies")
 
 
 def test_checked_in_accept_header_has_no_literal_quotes() -> None:
@@ -222,11 +222,16 @@ def test_authenticate_uses_st_cookie_and_bootstrap_state() -> None:
     assert service._api_headers["x-wbd-session-state"] == "current-state"
 
 
-def test_authenticate_rejects_cookie_jar_without_st() -> None:
+def test_authenticate_rejects_cookie_jar_without_st(
+    authentication_observations: list[object],
+) -> None:
     service = service_with("show/show-id", FakeSession({}))
+    service.observe_authentication = authentication_observations.append
 
     with patch.object(Service, "authenticate"), pytest.raises(ValueError, match="st cookie"):
         service.authenticate(RequestsCookieJar())
+
+    assert [item.state.value for item in authentication_observations] == ["ready"]
 
 
 def test_get_titles_maps_only_playable_show_episodes() -> None:

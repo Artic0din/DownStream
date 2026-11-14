@@ -16,6 +16,7 @@ import requests
 
 from session_files import exclusive_session_lock, read_private_json, write_private_json
 
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
@@ -110,19 +111,27 @@ class SBS(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
+        self.observe_authentication(
+            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        )
         self._ensure_fresh_access_token()
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
-    def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
+    def _ensure_fresh_access_token(self, *, force: bool = False) -> bool:
+        had_access_token = self.access_token is not None
         if (
             not force
             and self.access_token is not None
             and self._access_token_expires_at > time.time() + TOKEN_EXPIRY_MARGIN
         ):
-            return
+            return False
         session_path = self._session_path()
         with exclusive_session_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
+                )
                 self._install_cookies(require_list(state.get("cookies"), "session cookies"))
                 access_token = require_string(state.get("access_token"), "session access token")
                 expires_at = require_int(state.get("expires_at"), "session access token expiry")
@@ -130,23 +139,38 @@ class SBS(Service):
                 if (not force or another_job_refreshed) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
                     self.access_token = access_token
                     self._access_token_expires_at = expires_at
-                    return
+                    return had_access_token
+                state_health = (
+                    AuthenticationState.SESSION_EXPIRED
+                    if expires_at <= time.time() + TOKEN_EXPIRY_MARGIN
+                    else AuthenticationState.SESSION_REJECTED
+                )
+                self.observe_authentication(AuthenticationObservation(state_health, method="pairing"))
                 try:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
+                    )
                     refreshed = self._refresh_paired_session()
                 except TransientSessionError:
                     if not force and expires_at > time.time():
                         self.access_token = access_token
                         self._access_token_expires_at = expires_at
-                        return
+                        return had_access_token
                     raise
                 if refreshed is not None:
                     self._install_paired_session(refreshed)
                     write_private_json(session_path, self._paired_state(refreshed))
-                    return
+                    return had_access_token
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
             self._install_cookies([])
+            if state is not None:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             self._install_paired_session(paired)
             write_private_json(session_path, self._paired_state(paired))
+            return had_access_token
 
     def _pair_interactively(self) -> PairedSession:
         pairing = DevicePairing(
@@ -476,8 +500,12 @@ class SBS(Service):
 
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         playback_url = self._https_url(endpoints.get("playback"), "playback").format(id=mpx_media_id)
+        authentication_rejected = False
+        recovery_pending = getattr(self, "_authentication_recovery_pending", False)
         for force_refresh in (False, True):
-            self._ensure_fresh_access_token(force=force_refresh)
+            session_recovered = self._ensure_fresh_access_token(force=force_refresh)
+            recovery_pending = recovery_pending or session_recovered
+            self._authentication_recovery_pending = recovery_pending
             response = self.session.post(
                 playback_url,
                 headers={"Accept-Language": "en", "Authorization": f"Bearer {self.access_token}"},
@@ -488,7 +516,17 @@ class SBS(Service):
                     "streamProviders": ["AES_HLS"],
                 },
             )
-            if response.status_code not in {401, 403}:
+            if response.status_code == 401:
+                authentication_rejected = True
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
+            if response.status_code != 401:
+                if (authentication_rejected or recovery_pending) and 200 <= response.status_code < 300:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                    )
+                    self._authentication_recovery_pending = False
                 break
         response.raise_for_status()
         stream = require_object(response.json(), "playback response")

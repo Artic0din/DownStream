@@ -154,7 +154,7 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
         "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"},
         "accounts": {"v1": "https://api.stan.com.au/accounts/v1"},
     }
-    instance._token_lock = threading.Lock()
+    instance._token_lock = threading.RLock()
     instance._stream_leases = []
     instance._stream_cleanups = []
     instance._fallback_cookies = None
@@ -166,7 +166,7 @@ def test_service_discovery_loads_tag_named_class() -> None:
 
     assert discovered.__name__ == "STAN"
     assert discovered.cli.name == "STAN"
-    assert discovered.AUTH_METHODS == ("cookies", "pairing")
+    assert discovered.AUTH_METHODS == ("pairing", "cookies")
     assert discovered.GEOFENCE == ("AU",)
 
 
@@ -1561,7 +1561,10 @@ def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
     assert instance._read_session_state() is None
 
 
-def test_expired_paired_session_renews_through_the_login_service(tmp_path: Path) -> None:
+def test_expired_paired_session_renews_through_the_login_service(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
     expired = encoded_session(int(time.time()) - 10)
     renewed = encoded_session(int(time.time()) + 3600)
     session_file = tmp_path / "stan-session.json"
@@ -1574,6 +1577,7 @@ def test_expired_paired_session_renews_through_the_login_service(tmp_path: Path)
             StubResponse(login_endpoints()),
         ],
     )
+    instance.observe_authentication = authentication_observations.append
 
     instance.authenticate(None, None)
 
@@ -1588,6 +1592,14 @@ def test_expired_paired_session_renews_through_the_login_service(tmp_path: Path)
     assert renew_call[2]["data"]["jwToken"] == expired
     assert renew_call[2]["data"]["profileId"] == "paired-profile"
     assert renew_call[2]["data"]["appName"] == "Stan-AndroidTV"
+    assert authentication_observations[0].available_methods == instance.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_expired",
+        "renewing",
+        "authenticated",
+    ]
 
 
 def test_provider_denial_for_unexpired_paired_session_renews_and_retries(tmp_path: Path) -> None:
@@ -1650,7 +1662,9 @@ def test_provider_denial_does_not_adopt_the_stale_persistence_baseline(tmp_path:
 
 
 def test_provider_denial_retries_a_concurrent_in_memory_rotation_without_renewing(
-    tmp_path: Path, monkeypatch: Any
+    tmp_path: Path,
+    monkeypatch: Any,
+    authentication_observations: list[object],
 ) -> None:
     rejected = encoded_session(int(time.time()) + 3600)
     rotated = encoded_session(int(time.time()) + 7200)
@@ -1662,6 +1676,7 @@ def test_provider_denial_retries_a_concurrent_in_memory_rotation_without_renewin
         [StubResponse(login_endpoints()), StubResponse({"errors": []}, status_code=401), StubResponse(program)],
     )
     instance.authenticate(None, None)
+    instance.observe_authentication = authentication_observations.append
     original_request = instance.session.request
     catalogue_calls = 0
 
@@ -1684,6 +1699,201 @@ def test_provider_denial_retries_a_concurrent_in_memory_rotation_without_renewin
     requests_to_program = [call for call in instance.session.calls if call[1].endswith("/programs/6306086.json")]
     assert [call[2]["params"]["jwToken"] for call in requests_to_program] == [rejected, rotated]
     assert not any(call[1].endswith("/sessions/app") for call in instance.session.calls)
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "authenticated"]
+    assert authentication_observations[-1].method == "pairing"
+
+
+@pytest.mark.parametrize(
+    ("retry_failure", "failure_message"),
+    [
+        (StubResponse({"errors": []}, status_code=503), "Stan rejected the request"),
+        (requests.ConnectionError("catalogue unavailable"), "Stan network request failed"),
+    ],
+)
+def test_catalogue_repair_completes_after_a_later_authenticated_success(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+    retry_failure: StubResponse | requests.ConnectionError,
+    failure_message: str,
+) -> None:
+    rejected = encoded_session(int(time.time()) + 3600)
+    replacement = encoded_session(int(time.time()) + 7200)
+    program = {"id": "6306086", "title": "Example", "programType": "movie"}
+    instance = service("6306086", [])
+    instance._paired = True
+    instance._session_value = rejected
+    instance.observe_authentication = authentication_observations.append
+    outcomes = iter((StubResponse({"errors": []}, status_code=401), retry_failure, StubResponse(program)))
+
+    def request(method: str, url: str, **kwargs: Any) -> StubResponse:
+        instance.session.calls.append((method, url, kwargs))
+        outcome = next(outcomes)
+        if isinstance(outcome, requests.RequestException):
+            raise outcome
+        return outcome
+
+    repairs: list[str] = []
+
+    def repair(rejected_token: str) -> None:
+        repairs.append(rejected_token)
+        instance._session_value = replacement
+
+    monkeypatch.setattr(instance.session, "request", request)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+    url = "https://api.stan.com.au/cat/v12/programs/6306086.json"
+
+    with pytest.raises(ValueError, match=failure_message):
+        instance._request_json("GET", url)
+
+    assert repairs == [rejected]
+    assert all(item.state.value != "authenticated" for item in authentication_observations)
+
+    assert instance._request_json("GET", url) == program
+    assert [item.state.value for item in authentication_observations].count("authenticated") == 1
+    assert authentication_observations[-1].method == "pairing"
+    assert instance._authentication_recovery_pending is None
+
+
+def test_stale_in_flight_request_cannot_complete_newer_catalogue_recovery(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
+    rejected = encoded_session(int(time.time()) + 3600)
+    replacement = encoded_session(int(time.time()) + 7200)
+    old_started = threading.Event()
+    release_old = threading.Event()
+    instance = service("6306086", [])
+    instance._paired = True
+    instance._session_value = rejected
+    instance.observe_authentication = authentication_observations.append
+    old_calls = 0
+    replacement_calls = 0
+
+    def request(method: str, url: str, **kwargs: Any) -> StubResponse:
+        nonlocal old_calls, replacement_calls
+        instance.session.calls.append((method, url, kwargs))
+        request_token = kwargs["params"]["jwToken"]
+        if request_token == rejected:
+            old_calls += 1
+            if old_calls == 1:
+                old_started.set()
+                assert release_old.wait(timeout=2)
+                return StubResponse({"id": "old-response"})
+            return StubResponse({"errors": []}, status_code=401)
+        assert request_token == replacement
+        replacement_calls += 1
+        if replacement_calls == 1:
+            return StubResponse({"errors": []}, status_code=503)
+        return StubResponse({"id": "replacement-response"})
+
+    def repair(rejected_token: str) -> None:
+        assert rejected_token == rejected
+        with instance._token_lock:
+            instance._session_value = replacement
+            instance._session_generation += 1
+
+    monkeypatch.setattr(instance.session, "request", request)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+    url = "https://api.stan.com.au/cat/v12/programs/6306086.json"
+    old_results: list[dict[str, object]] = []
+
+    old_request = threading.Thread(target=lambda: old_results.append(instance._request_json("GET", url)))
+    old_request.start()
+    assert old_started.wait(timeout=2)
+
+    with pytest.raises(ValueError, match="Stan rejected the request"):
+        instance._request_json("GET", url)
+
+    assert all(item.state.value != "authenticated" for item in authentication_observations)
+    release_old.set()
+    old_request.join(timeout=2)
+    assert not old_request.is_alive()
+    assert old_results == [{"id": "old-response"}]
+    assert all(item.state.value != "authenticated" for item in authentication_observations)
+
+    assert instance._request_json("GET", url) == {"id": "replacement-response"}
+    assert [item.state.value for item in authentication_observations].count("authenticated") == 1
+    assert authentication_observations[-1].method == "pairing"
+    assert instance._authentication_recovery_pending is None
+
+
+def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
+    authentication_observations: list[object],
+) -> None:
+    current = encoded_session(int(time.time()) + 3600)
+    replacement = encoded_session(int(time.time()) + 7200)
+    instance = service("6306086", [])
+    instance._paired = True
+    instance._session_value = current
+    instance._authentication_recovery_pending = ("request", instance._session_generation)
+    completion_entered = threading.Event()
+    release_completion = threading.Event()
+    transition_started = threading.Event()
+    transition_finished = threading.Event()
+    reentrant_generations: list[int] = []
+
+    def observe(observation: object) -> None:
+        if observation.state.value == "authenticated" and observation.method == "pairing":
+            with instance._token_lock:
+                reentrant_generations.append(instance._session_generation)
+            completion_entered.set()
+            assert release_completion.wait(timeout=2)
+        authentication_observations.append(observation)
+
+    instance.observe_authentication = observe
+
+    completion = threading.Thread(
+        target=lambda: instance._complete_authentication_recovery(
+            "request",
+            method="pairing",
+            generation=instance._session_generation,
+            session_value=current,
+        )
+    )
+    completion.start()
+    assert completion_entered.wait(timeout=2)
+
+    def replace_session() -> None:
+        transition_started.set()
+        with instance._token_lock:
+            instance._session_value = replacement
+            instance._session_generation += 1
+            instance._authentication_recovery_pending = None
+            instance.observe_authentication(
+                stan_module.AuthenticationObservation(
+                    stan_module.AuthenticationState.SESSION_REJECTED, method="pairing"
+                )
+            )
+            instance.observe_authentication(
+                stan_module.AuthenticationObservation(
+                    stan_module.AuthenticationState.FALLBACK,
+                    method="pairing",
+                    next_method="cookies",
+                    failure=stan_module.AuthenticationFailure.AUTHENTICATION_REJECTED,
+                )
+            )
+            instance.observe_authentication(
+                stan_module.AuthenticationObservation(stan_module.AuthenticationState.AUTHENTICATED, method="cookies")
+            )
+        transition_finished.set()
+
+    transition = threading.Thread(target=replace_session)
+    transition.start()
+    assert transition_started.wait(timeout=2)
+    transition_finished.wait(timeout=0.1)
+    release_completion.set()
+    completion.join(timeout=2)
+    transition.join(timeout=2)
+
+    assert not completion.is_alive()
+    assert not transition.is_alive()
+    assert reentrant_generations == [0]
+    assert [(item.state.value, item.method) for item in authentication_observations] == [
+        ("authenticated", "pairing"),
+        ("session_rejected", "pairing"),
+        ("fallback", "pairing"),
+        ("authenticated", "cookies"),
+    ]
 
 
 def test_provider_denial_propagates_a_transient_peer_rotation_failure(tmp_path: Path, monkeypatch: Any) -> None:
@@ -1788,7 +1998,9 @@ def test_provider_denial_does_not_pair_during_a_transient_renewal_failure(tmp_pa
 
 
 def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
-    tmp_path: Path, monkeypatch: Any
+    tmp_path: Path,
+    monkeypatch: Any,
+    authentication_observations: list[object],
 ) -> None:
     rejected = encoded_session(int(time.time()) + 3600)
     replacement = encoded_session(int(time.time()) + 7200)
@@ -1804,6 +2016,7 @@ def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
         ],
     )
     instance.authenticate(None, None)
+    instance.observe_authentication = authentication_observations.append
 
     def reauthenticate_then_deny(*args: Any, **kwargs: Any) -> str:
         with instance._token_lock:
@@ -1827,6 +2040,12 @@ def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
     assert result == program
     assert pairing_calls == 0
     assert instance._session_value == replacement
+    assert [item.state.value for item in authentication_observations] == [
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
+    assert authentication_observations[-1].method == "cookies"
     assert instance._paired is False
 
 
@@ -1934,6 +2153,38 @@ def test_dead_paired_session_falls_back_to_cookies(tmp_path: Path) -> None:
     assert instance._paired_profile_id == ""
     assert instance._paired_device_id == ""
     assert instance._playback_token == exchanged
+
+
+def test_dead_paired_session_repairs_with_pairing_without_cookies(
+    tmp_path: Path,
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
+    expired = encoded_session(int(time.time()) - 10)
+    write_paired_state(tmp_path / "stan-session.json", expired)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
+        ],
+    )
+    instance.observe_authentication = authentication_observations.append
+    pairings: list[str] = []
+    monkeypatch.setattr(instance, "_pair_interactively", lambda: pairings.append("started"))
+
+    instance.authenticate(None, None)
+
+    assert pairings == ["started"]
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_expired",
+        "renewing",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
 
 
 def test_pairing_bootstraps_without_any_stored_credentials(tmp_path: Path) -> None:
@@ -2155,7 +2406,11 @@ def test_paired_stream_rejection_falls_back_to_cookies_once(
     instance.close()
 
 
-def test_paired_catalogue_rejection_retries_through_cookies(tmp_path: Path) -> None:
+def test_paired_catalogue_rejection_retries_through_cookies(
+    tmp_path: Path,
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
     paired = encoded_session(int(time.time()) + 7200)
     session_file = tmp_path / "stan-session.json"
     write_paired_state(session_file, paired)
@@ -2172,6 +2427,8 @@ def test_paired_catalogue_rejection_retries_through_cookies(tmp_path: Path) -> N
         ],
     )
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+    instance.observe_authentication = authentication_observations.append
+    instance._authentication_recovery_pending = ("tracks", instance._session_generation)
 
     assert instance._program("7777") == program
     catalogue_calls = [call for call in instance.session.calls if call[1].endswith("/programs/7777.json")]
@@ -2180,6 +2437,18 @@ def test_paired_catalogue_rejection_retries_through_cookies(tmp_path: Path) -> N
     assert catalogue_calls[1][2]["params"] is None
     assert instance._paired is False
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == paired
+    assert [item.method for item in authentication_observations if item.state.value == "authenticated"] == ["cookies"]
+    assert instance._authentication_recovery_pending is None
+
+    monkeypatch.setattr(instance, "_program", lambda _identifier: program)
+    monkeypatch.setattr(
+        instance,
+        "get_tracks_for_variants",
+        lambda _title, _callback: Tracks(Video(url="https://example.test/video.mpd", language="en")),
+    )
+
+    assert instance.get_tracks(Movie("7777", STAN, "Example", data={}))
+    assert [item.method for item in authentication_observations if item.state.value == "authenticated"] == ["cookies"]
 
 
 def test_successful_catalogue_authentication_rejection_retries_through_cookies(tmp_path: Path) -> None:
@@ -2232,8 +2501,13 @@ def test_cookie_fallback_restarts_every_requested_variant(monkeypatch: Any) -> N
     assert calls == [Video.Codec.AVC, Video.Codec.HEVC, Video.Codec.AVC, Video.Codec.HEVC]
 
 
-def test_paired_repair_releases_discarded_variant_leases_before_restart(monkeypatch: Any) -> None:
+def test_paired_repair_releases_discarded_variant_leases_before_restart(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
     instance = service("7777", [])
+    instance.log = logging.getLogger("STAN-test")
+    instance.observe_authentication = authentication_observations.append
     instance.track_request.codecs = [Video.Codec.AVC, Video.Codec.HEVC]
     instance.track_request.ranges = [Video.Range.SDR]
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
@@ -2252,7 +2526,7 @@ def test_paired_repair_releases_discarded_variant_leases_before_restart(monkeypa
             instance._stream_leases.append(DiscardedLease())
         if calls == 2:
             raise stan_module._PairedStreamRejected("rejected-paired-session")
-        return Tracks()
+        return Tracks(Video(url="https://stream.example.test/video", language="en"))
 
     def repair(_rejected: str) -> None:
         assert released == [True]
@@ -2264,9 +2538,171 @@ def test_paired_repair_releases_discarded_variant_leases_before_restart(monkeypa
 
     assert calls == 4
     assert released == [True]
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+    assert authentication_observations[0].method == "pairing"
 
 
-def test_pairing_only_non_authentication_403_does_not_repair(tmp_path: Path, monkeypatch: Any) -> None:
+def test_paired_repair_does_not_report_completion_when_best_available_retry_fails(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
+    instance = service("7777", [])
+    instance.log = logging.getLogger("STAN-test")
+    instance.observe_authentication = authentication_observations.append
+    instance.track_request.codecs = [Video.Codec.AVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    instance.track_request.best_available = True
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    calls = 0
+
+    def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise stan_module._PairedStreamRejected("rejected-paired-session")
+        raise ValueError("retry failed")
+
+    monkeypatch.setattr(instance, "_get_tracks_variant_once", fetch_once)
+
+    assert not instance.get_tracks(Movie("7777", STAN, "Example", data={}))
+
+    assert calls == 2
+    assert authentication_observations == []
+
+
+def test_stream_repair_waits_for_nonempty_tracks_after_an_authenticated_retry(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
+    instance = service("7777", [StubResponse({"id": "7777"})])
+    instance.log = logging.getLogger("STAN-test")
+    instance._paired = True
+    instance._session_value = encoded_session(int(time.time()) + 3600)
+    instance.observe_authentication = authentication_observations.append
+    instance.track_request.codecs = [Video.Codec.AVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    instance.track_request.best_available = True
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    calls = 0
+
+    def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise stan_module._PairedStreamRejected("paired session rejected")
+        if calls == 2:
+            assert instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/7777.json") == {"id": "7777"}
+            return Tracks()
+        return Tracks(Video(url="https://example.test/video.mpd", language="en"))
+
+    monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
+    title = Movie("7777", STAN, "Example", data={})
+
+    assert not instance.get_tracks(title)
+    assert authentication_observations == []
+    assert instance._authentication_recovery_pending == ("tracks", instance._session_generation)
+
+    assert instance.get_tracks(title)
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+    assert authentication_observations[0].method == "pairing"
+    assert instance._authentication_recovery_pending is None
+
+
+def test_paired_repair_completes_after_a_later_nonempty_track_collection(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
+    instance = service("7777", [])
+    instance.log = logging.getLogger("STAN-test")
+    instance.observe_authentication = authentication_observations.append
+    instance.track_request.codecs = [Video.Codec.AVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    instance.track_request.best_available = True
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    calls = 0
+
+    def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise stan_module._PairedStreamRejected("paired token rejected")
+        if calls == 2:
+            raise ValueError("retry failed")
+        return Tracks(Video(url="https://example.test/video.mpd", language="en"))
+
+    monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
+    title = Movie("7777", STAN, "Example", data={})
+
+    assert not instance.get_tracks(title)
+    assert authentication_observations == []
+
+    assert instance.get_tracks(title)
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+    assert authentication_observations[0].method == "pairing"
+
+    assert instance.get_tracks(title)
+    assert calls == 4
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+
+
+def test_cookie_fallback_replaces_pending_pairing_completion(
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
+    instance = service("7777", [])
+    instance.log = logging.getLogger("STAN-test")
+    instance.observe_authentication = authentication_observations.append
+    instance.track_request.codecs = [Video.Codec.AVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    instance.track_request.best_available = True
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    fallbacks = iter((False, True))
+
+    def fallback(_rejected: str) -> bool:
+        used_cookies = next(fallbacks)
+        if used_cookies:
+            instance.observe_authentication(
+                stan_module.AuthenticationObservation(
+                    stan_module.AuthenticationState.AUTHENTICATED,
+                    method="cookies",
+                )
+            )
+        return used_cookies
+
+    monkeypatch.setattr(instance, "_fallback_to_cookies", fallback)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    calls = 0
+
+    def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        nonlocal calls
+        calls += 1
+        if calls in {1, 3}:
+            raise stan_module._PairedStreamRejected("paired token rejected")
+        if calls == 2:
+            raise ValueError("retry failed")
+        return Tracks(Video(url="https://example.test/video.mpd", language="en"))
+
+    monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
+    title = Movie("7777", STAN, "Example", data={})
+
+    assert not instance.get_tracks(title)
+    assert instance.get_tracks(title)
+
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+    assert authentication_observations[0].method == "cookies"
+
+
+def test_pairing_only_non_authentication_403_does_not_repair(
+    tmp_path: Path,
+    monkeypatch: Any,
+    authentication_observations: list[object],
+) -> None:
     paired = encoded_session(int(time.time()) + 7200)
     write_paired_state(tmp_path / "stan-session.json", paired)
     instance = paired_service(
@@ -2277,6 +2713,7 @@ def test_pairing_only_non_authentication_403_does_not_repair(tmp_path: Path, mon
         ],
     )
     instance.authenticate(None, None)
+    instance.observe_authentication = authentication_observations.append
     monkeypatch.setattr(
         instance,
         "_repair_rejected_paired_session",
@@ -2288,6 +2725,9 @@ def test_pairing_only_non_authentication_403_does_not_repair(tmp_path: Path, mon
 
     assert instance._paired is True
     assert instance._session_value == paired
+    assert not {"session_rejected", "repairing", "fallback"} & {
+        item.state.value for item in authentication_observations
+    }
 
 
 def test_retained_fallback_cookies_are_provider_scoped_copies(tmp_path: Path) -> None:

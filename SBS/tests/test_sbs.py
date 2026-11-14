@@ -390,8 +390,12 @@ def test_bearer_reaches_only_the_playback_api(monkeypatch: pytest.MonkeyPatch) -
     assert "Authorization" not in service.session.headers
 
 
-def test_playback_authentication_failure_forces_one_session_repair(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_playback_authentication_failure_forces_one_session_repair(
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
     service = make_service(FakeResponse({}, 401), stream_payload())
+    service.observe_authentication = authentication_observations.append
     refresh_checks: list[bool] = []
 
     def ensure_fresh_access_token(*, force: bool = False) -> None:
@@ -407,6 +411,56 @@ def test_playback_authentication_failure_forces_one_session_repair(monkeypatch: 
     assert refresh_checks == [False, True]
     assert service.session.calls[0][1]["headers"]["Authorization"] == "Bearer access-token"
     assert service.session.calls[1][1]["headers"]["Authorization"] == "Bearer renewed-access"
+    assert [item.state.value for item in authentication_observations] == ["session_rejected", "authenticated"]
+
+
+def test_playback_reports_completion_after_proactive_session_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(stream_payload())
+    service.observe_authentication = authentication_observations.append
+    monkeypatch.setattr(service, "_ensure_fresh_access_token", lambda *, force=False: not force)
+
+    assert service._request_stream("2496193091620") == stream_payload()
+
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+    assert authentication_observations[0].method == "pairing"
+
+
+def test_playback_keeps_proactive_recovery_pending_until_a_later_request_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(FakeResponse({}, 500), stream_payload())
+    service.observe_authentication = authentication_observations.append
+    recovered = iter((True, False))
+    monkeypatch.setattr(service, "_ensure_fresh_access_token", lambda *, force=False: next(recovered))
+
+    with pytest.raises(requests.HTTPError, match="HTTP 500"):
+        service._request_stream("2496193091620")
+
+    assert service._request_stream("2496193091620") == stream_payload()
+    assert [item.state.value for item in authentication_observations] == ["authenticated"]
+    assert authentication_observations[0].method == "pairing"
+
+
+def test_playback_entitlement_denial_does_not_repair_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(FakeResponse({}, 403))
+    service.observe_authentication = authentication_observations.append
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_access_token",
+        lambda *, force=False: pytest.fail("entitlement denial must not renew authentication") if force else None,
+    )
+
+    with pytest.raises(requests.HTTPError, match="HTTP 403"):
+        service._request_stream("2496193091620")
+
+    assert authentication_observations == []
 
 
 def test_get_titles_maps_current_episode_metadata() -> None:

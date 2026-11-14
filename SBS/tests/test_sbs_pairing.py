@@ -301,7 +301,7 @@ def test_long_job_refreshes_a_saved_token_before_the_next_playback(
     service.authenticate()
     now[0] = 1_002
 
-    service._ensure_fresh_access_token()
+    assert service._ensure_fresh_access_token() is True
 
     assert service.access_token == "paired-access"
     assert json.loads(session_file.read_text())["expires_at"] == 4_602
@@ -346,6 +346,7 @@ def test_refresh_rejects_a_non_positive_expiry(tmp_path: Path) -> None:
 def test_authenticate_repairs_a_revoked_session_with_pairing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
 ) -> None:
     session_file = tmp_path / "sbs-session.json"
     write_session(session_file, expires_at=1)
@@ -371,6 +372,7 @@ def test_authenticate_repairs_a_revoked_session_with_pairing(
         ),
     )
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+    service.observe_authentication = authentication_observations.append
     monkeypatch.setattr(
         service,
         "wait_for_approval",
@@ -378,6 +380,16 @@ def test_authenticate_repairs_a_revoked_session_with_pairing(
     )
 
     service.authenticate()
+    assert authentication_observations[0].available_methods == service.AUTH_METHODS
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_expired",
+        "renewing",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
 
     state = json.loads(session_file.read_text())
     assert service.access_token == "paired-access"
