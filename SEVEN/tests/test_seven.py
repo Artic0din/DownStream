@@ -191,6 +191,8 @@ def make_service(
     service._auth_api_key = "public-api-key"
     service._auth_token = jwt()
     service._auth_token_expires_at = 2_000_000_000
+    service._paired_state = None
+    service._cookie_fallback = None
     service.session = FakeSession(*payloads)
     service.config = {
         "endpoints": {
@@ -494,6 +496,272 @@ def test_playback_refresh_falls_back_to_cookies_when_pairing_is_revoked(tmp_path
         "https://auth.example/connect/token?api-version=1.1",
         "https://login.example/accounts.getJWT",
     ]
+
+
+def test_get_tracks_retries_once_with_cookies_when_paired_playback_is_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+        playback_payload(),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("unrelated", "ignore-me", domain=".other.example")
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    source_cookie = next(cookie for cookie in cookies if cookie.name == "glt_public-api-key")
+
+    def fail_pairing() -> None:
+        raise AssertionError("cookie fallback must not create another device")
+
+    service._pair_interactively = fail_pairing  # type: ignore[method-assign]
+
+    service.authenticate(cookies=cookies)
+    paired_state = session_file.read_text(encoding="utf-8")
+    title = service.get_titles()[0]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 2
+    assert playback_calls[0][1]["params"] == playback_calls[1][1]["params"]
+    assert playback_calls[0][1]["headers"] != playback_calls[1][1]["headers"]
+    assert service._paired_state is None
+    assert session_file.read_text(encoding="utf-8") == paired_state
+    assert service._cookie_fallback is not source_cookie
+    assert service._cookie_fallback.name == "glt_public-api-key"
+    assert service._cookie_fallback.domain == ".login.7plus.com.au"
+
+
+def test_stale_playback_rejection_keeps_a_newer_in_memory_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        playback_payload(),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+    newer_state = {"device_id": "newer-device", "refresh_token": "newer-refresh"}
+    original_get = service.session.get
+
+    def get_with_concurrent_refresh(url: str, **kwargs: object) -> FakeResponse:
+        response = original_get(url, **kwargs)
+        if url == "https://playback.example" and response.status_code == 401:
+            service._paired_state = newer_state
+            service._auth_token = "newer-access"
+            service._auth_token_expires_at = 2_000_000_000
+        return response
+
+    service.session.get = get_with_concurrent_refresh  # type: ignore[method-assign]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 2
+    assert playback_calls[1][1]["headers"] == {"Authorization": "Bearer newer-access"}
+    assert service._paired_state is newer_state
+    assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
+
+
+def test_stale_playback_rejection_adopts_a_newer_shared_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"access_token": "newer-access", "expires_in": 3600, "refresh_token": "newest-refresh"},
+        playback_payload(),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+    original_get = service.session.get
+
+    def get_after_peer_saved_pairing(url: str, **kwargs: object) -> FakeResponse:
+        response = original_get(url, **kwargs)
+        if url == "https://playback.example" and response.status_code == 401:
+            session_file.write_text(
+                json.dumps({"device_id": "newer-device", "refresh_token": "newer-refresh"}),
+                encoding="utf-8",
+            )
+        return response
+
+    service.session.get = get_after_peer_saved_pairing  # type: ignore[method-assign]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 2
+    assert playback_calls[1][1]["headers"] == {"Authorization": "Bearer newer-access"}
+    assert service._paired_state == {"device_id": "newer-device", "refresh_token": "newest-refresh"}
+    assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
+
+
+def test_newer_shared_pairing_rejection_uses_cookies_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"access_token": "newer-access", "expires_in": 3600, "refresh_token": "newest-refresh"},
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+        playback_payload(),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+    original_get = service.session.get
+    rejected_playback_count = 0
+
+    def get_after_peer_saved_pairing(url: str, **kwargs: object) -> FakeResponse:
+        nonlocal rejected_playback_count
+        response = original_get(url, **kwargs)
+        if url == "https://playback.example" and response.status_code == 401:
+            rejected_playback_count += 1
+            if rejected_playback_count == 1:
+                session_file.write_text(
+                    json.dumps({"device_id": "newer-device", "refresh_token": "newer-refresh"}),
+                    encoding="utf-8",
+                )
+        return response
+
+    service.session.get = get_after_peer_saved_pairing  # type: ignore[method-assign]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 3
+    assert playback_calls[0][1]["headers"] == {"Authorization": "Bearer paired-access"}
+    assert playback_calls[1][1]["headers"] == {"Authorization": "Bearer newer-access"}
+    assert playback_calls[2][1]["headers"] == {"Authorization": f"Bearer {jwt()}"}
+    assert service._paired_state is None
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "device_id": "newer-device",
+        "refresh_token": "newest-refresh",
+    }
+
+
+def test_rejected_cookie_playback_is_not_retried_again(
+    tmp_path: Path,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+
+    with pytest.raises(HTTPError, match="HTTP 401"):
+        service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 2
+
+
+@pytest.mark.parametrize("status_code", [403, 429, 500])
+def test_unrelated_paired_playback_failure_does_not_use_cookies(
+    tmp_path: Path,
+    status_code: int,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "unrelated"}, status_code=status_code),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+
+    with pytest.raises(HTTPError, match=f"HTTP {status_code}"):
+        service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 1
+    assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
 
 
 def test_authenticate_exchanges_gigya_login_cookie_for_a_jwt() -> None:
@@ -871,3 +1139,151 @@ def test_get_tracks_validates_the_selected_series_episode_identity(monkeypatch: 
     monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
 
     service.get_tracks(title)
+
+
+def test_rejected_pairing_does_not_reuse_an_expired_fallback_cookie(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+        playback_payload(),
+    )
+    service.config.update({"api_key": "public-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    assert service._cookie_fallback is not None
+    service._cookie_fallback.expires = 1
+    title = service.get_titles()[0]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+
+    with pytest.raises(HTTPError, match="HTTP 401"):
+        service.get_tracks(title)
+
+    assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
+    assert service._paired_state is not None
+
+
+def test_cookie_fallback_replaces_stale_provider_login_cookies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+        playback_payload(),
+    )
+    service.config.update({"api_key": "public-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    cookies.set("unrelated", "keep-me", domain=".other.example")
+    service.authenticate(cookies=cookies)
+    for cookie in list(service.session.cookies):
+        if cookie.name.startswith("glt_") and cookie.domain.lstrip(".").endswith("7plus.com.au"):
+            service.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+    service.session.cookies.set("glt_public-api-key", "stale-token", domain=".7plus.com.au")
+    title = service.get_titles()[0]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    login_call = next(call for call in service.session.calls if call[0] == "https://login.example/accounts.getJWT")
+    assert isinstance(login_call[1]["data"], dict)
+    assert login_call[1]["data"]["login_token"] == "login-token"
+    provider_cookies = [
+        cookie
+        for cookie in service.session.cookies
+        if cookie.name.startswith("glt_") and cookie.domain.lstrip(".").endswith("7plus.com.au")
+    ]
+    assert [(cookie.domain, cookie.value) for cookie in provider_cookies] == [(".login.7plus.com.au", "login-token")]
+    assert service.session.cookies.get("unrelated", domain=".other.example") == "keep-me"
+
+
+def test_second_pairing_rejection_adopts_the_latest_shared_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    newest_pairing_response = {
+        "access_token": "newest-access",
+        "expires_in": 3600,
+        "refresh_token": "newest-rotated-refresh",
+        "errorCode": 0,
+        "id_token": jwt(),
+    }
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"access_token": "newer-access", "expires_in": 3600, "refresh_token": "newer-rotated-refresh"},
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        newest_pairing_response,
+        playback_payload(),
+    )
+    service.config.update({"api_key": "public-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+    original_get = service.session.get
+    rejected_playback_count = 0
+
+    def get_after_peer_saved_pairing(url: str, **kwargs: object) -> FakeResponse:
+        nonlocal rejected_playback_count
+        response = original_get(url, **kwargs)
+        if url == "https://playback.example" and response.status_code == 401:
+            rejected_playback_count += 1
+            state_name = "newer" if rejected_playback_count == 1 else "newest"
+            session_file.write_text(
+                json.dumps({"device_id": f"{state_name}-device", "refresh_token": f"{state_name}-refresh"}),
+                encoding="utf-8",
+            )
+        return response
+
+    service.session.get = get_after_peer_saved_pairing  # type: ignore[method-assign]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert len(playback_calls) == 3
+    assert playback_calls[0][1]["headers"] == {"Authorization": "Bearer paired-access"}
+    assert playback_calls[1][1]["headers"] == {"Authorization": "Bearer newer-access"}
+    assert playback_calls[2][1]["headers"] == {"Authorization": "Bearer newest-access"}
+    assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)

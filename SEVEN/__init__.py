@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import re
 import time
@@ -12,7 +13,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import click
@@ -30,6 +31,7 @@ from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 
 
 JsonObject = dict[str, object]
+RecoveryMethod = Literal["pairing", "cookies"]
 JWT_REFRESH_MARGIN_SECONDS = 30
 GIGYA_COOKIE_DOMAIN = "7plus.com.au"
 PAIRING_LOCK_WAIT_SECONDS = 60.0
@@ -96,12 +98,14 @@ class SEVEN(Service):
         self._auth_token: str | None = None
         self._auth_token_expires_at = 0
         self._paired_state: JsonObject | None = None
+        self._cookie_fallback: Cookie | None = None
         super().__init__(ctx)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
         self._paired_state = None
         login_cookie = self._login_cookie()
+        self._cookie_fallback = copy.copy(login_cookie) if login_cookie is not None else None
         with self._pairing_lock():
             paired_state = self._read_paired_state()
             if paired_state is not None:
@@ -128,10 +132,40 @@ class SEVEN(Service):
             (
                 cookie
                 for cookie in self.session.cookies
-                if _is_7plus_cookie_domain(cookie.domain) and cookie.name.startswith("glt_") and cookie.value
+                if _is_7plus_cookie_domain(cookie.domain)
+                and cookie.name.startswith("glt_")
+                and cookie.value
+                and not cookie.is_expired()
             ),
             None,
         )
+
+    def _activate_cookie_fallback(self) -> bool:
+        login_cookie = self._cookie_fallback
+        if login_cookie is None or login_cookie.is_expired():
+            return False
+        for cookie in list(self.session.cookies):
+            if _is_7plus_cookie_domain(cookie.domain) and cookie.name.startswith("glt_"):
+                self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+        self.session.cookies.set_cookie(copy.copy(login_cookie))
+        self._auth_api_key = login_cookie.name.removeprefix("glt_")
+        self._refresh_auth_token()
+        self._paired_state = None
+        return True
+
+    def _recover_rejected_pairing(self, rejected_state: JsonObject) -> RecoveryMethod | None:
+        with self._pairing_lock():
+            if self._paired_state is not rejected_state:
+                return "pairing" if self._paired_state is not None else "cookies"
+            saved_state = self._read_paired_state()
+            if saved_state is not None and saved_state != rejected_state:
+                try:
+                    self._authenticate_paired(saved_state)
+                except PairingDeniedError:
+                    pass
+                else:
+                    return "pairing"
+            return "cookies" if self._activate_cookie_fallback() else None
 
     @contextmanager
     def _pairing_lock(self) -> Generator[None, None, None]:
@@ -215,6 +249,7 @@ class SEVEN(Service):
                 if _is_7plus_cookie_domain(cookie.domain)
                 and cookie.name == f"glt_{self._auth_api_key}"
                 and cookie.value
+                and not cookie.is_expired()
             ),
             None,
         )
@@ -262,12 +297,8 @@ class SEVEN(Service):
                     try:
                         self._authenticate_paired(paired_state)
                     except PairingDeniedError:
-                        self._paired_state = None
-                        login_cookie = self._login_cookie()
-                        if login_cookie is None:
+                        if not self._activate_cookie_fallback():
                             raise
-                        self._auth_api_key = login_cookie.name.removeprefix("glt_")
-                        self._refresh_auth_token()
             else:
                 self._refresh_auth_token()
         if not self._auth_token:
@@ -393,11 +424,36 @@ class SEVEN(Service):
     def get_tracks(self, title: Title_T) -> Tracks:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         playback_endpoint = require_string(endpoints.get("playback"), "playback endpoint")
+        playback_params = self.playback_params(title)
+        playback_headers = self._playback_headers()
+        rejected_paired_state = self._paired_state
         response = self.session.get(
             playback_endpoint,
-            params=self.playback_params(title),
-            headers=self._playback_headers(),
+            params=playback_params,
+            headers=playback_headers,
         )
+        recovery_method = None
+        if rejected_paired_state is not None and response.status_code == 401:
+            recovery_method = self._recover_rejected_pairing(rejected_paired_state)
+        if recovery_method is not None:
+            playback_headers = self._playback_headers()
+            retried_paired_state = self._paired_state
+            response = self.session.get(
+                playback_endpoint,
+                params=playback_params,
+                headers=playback_headers,
+            )
+            if (
+                recovery_method == "pairing"
+                and retried_paired_state is not None
+                and response.status_code == 401
+                and self._recover_rejected_pairing(retried_paired_state) is not None
+            ):
+                response = self.session.get(
+                    playback_endpoint,
+                    params=playback_params,
+                    headers=self._playback_headers(),
+                )
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
         media = require_object(playback.get("media"), "playback media")
