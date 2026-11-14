@@ -79,11 +79,14 @@ When reporting live readiness, keep these boundaries separate:
 3. Track discovery.
 4. Licence acquisition.
 5. Complete download and resulting file.
-6. Playback spot-check when authorised.
+6. Decryption for protected media.
+7. Decode validation.
+8. Observed playback when authorised.
 
 Unshacklarr and Sonarr often store show or series pages.
 If the adapter rejects that URL shape, record it as a title-acceptance gap before treating the run as an auth, DRM, or account failure.
-Verification history and open follow-ups live in the knowledge tracker [issue #118](https://github.com/Artic0din/Molt/issues/118) and the migration epic [issue #1](https://github.com/Artic0din/Molt/issues/1), not in the README.
+Verification history and open follow-ups live in the service records [#185–#197](https://github.com/Artic0din/Molt/issues/185) and [#229](https://github.com/Artic0din/Molt/issues/229).
+The authentication campaign is tracked in [#258](https://github.com/Artic0din/Molt/issues/258), and current running-system acceptance is tracked separately in [#257](https://github.com/Artic0din/Molt/issues/257).
 
 ## Service provenance
 

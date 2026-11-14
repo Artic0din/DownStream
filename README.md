@@ -54,27 +54,27 @@ When developing locally, use the absolute path to your checkout instead.
 
 ### Authentication and CDM
 
-✓ = yes · ✗ = no · — = unknown
+✓ = yes · ✗ = no
 
-| Tag | Name | .wvd | .prd | Cookies | User/Pass |
-| --- | --- | --- | --- | --- | --- |
-| `AMZN` | Amazon Prime Video | ✓ | ✓ | ✓ | ✗ |
-| `ATVP` | Apple TV+ | ✗ | ✓ | ✓ | ✗ |
-| `AUBC` | ABC iview | ✗ | ✗ | ✗ | ✗ |
-| `BINGE` | Binge | ✓ | ✗ | ✗ | ✗ |
-| `DSNP` | Disney+ | ✓ | ✓ | ✗ | ✓ |
-| `HAYU` | Hayu | ✓ | ✗ | ✓ | ✗ |
-| `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✗ |
-| `NF` | Netflix | ✓ | ✗ | ✓ | ✓ |
-| `NINE` | 9Now | ✓ | ✓ | ✗ | ✗ |
-| `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✗ |
-| `SBS` | SBS On Demand | ✗ | ✗ | ✗ | ✗ |
-| `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✗ |
-| `STAN` | Stan | ✓ | ✗ | ✓ | ✗ |
-| `TEN` | 10 Play | ✗ | ✗ | ✗ | ✗ |
+| Tag | Name | .wvd | .prd | Pairing | Cookies | User/Pass |
+| --- | --- | --- | --- | --- | --- | --- |
+| `AMZN` | Amazon Prime Video | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `ATVP` | Apple TV+ | ✗ | ✓ | ✗ | ✓ | ✗ |
+| `AUBC` | ABC iview | ✗ | ✗ | ✓ | ✗ | ✗ |
+| `BINGE` | Binge | ✓ | ✗ | ✓ | ✗ | ✗ |
+| `DSNP` | Disney+ | ✓ | ✓ | ✓ | ✗ | ✓ |
+| `HAYU` | Hayu | ✓ | ✗ | ✓ | ✓ | ✗ |
+| `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `NF` | Netflix | ✓ | ✗ | ✗ | ✓ | ✓ |
+| `NINE` | 9Now | ✓ | ✓ | ✓ | ✗ | ✗ |
+| `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `SBS` | SBS On Demand | ✗ | ✗ | ✓ | ✗ | ✗ |
+| `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✓ | ✗ |
+| `STAN` | Stan | ✓ | ✗ | ✓ | ✓ | ✗ |
+| `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
 
 - BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
-- AUBC authenticates by linking an ABC Account to a private device session.
+- AUBC links an ABC Account to a private device session; current provider responses keep catalogue and media delivery public rather than authenticating playback with that link.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
 - HMAX accepts exported HBO Max cookies, or a paired TV session stored in a private session file.
 - PMTP accepts exported Paramount+ cookies, or an Android TV pairing stored in a private session file.
@@ -97,7 +97,7 @@ Highest tier the adapter path offers.
 | [`AUBC`](https://github.com/Artic0din/Molt/issues/187) | ABC iview | ✓ | ✓ | — | ✗ |
 | [`BINGE`](https://github.com/Artic0din/Molt/issues/188) | Binge | ✓ | ✓ | ✓ | ✗ |
 | [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | — | — |
-| [`HAYU`](https://github.com/Artic0din/Molt/issues/225) | Hayu | ✓ | ✓ | ✓ | ✗ |
+| [`HAYU`](https://github.com/Artic0din/Molt/issues/229) | Hayu | ✓ | ✓ | ✓ | ✗ |
 | [`HMAX`](https://github.com/Artic0din/Molt/issues/190) | HBO Max | ✓ | ✓ | ✓ | — |
 | [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | ✗ |
 | [`NINE`](https://github.com/Artic0din/Molt/issues/192) | 9Now | ✓ | ✓ | — | ✗ |
@@ -108,7 +108,8 @@ Highest tier the adapter path offers.
 | [`TEN`](https://github.com/Artic0din/Molt/issues/197) | 10 Play | ✓ | — | — | ✗ |
 
 Each tag links to that service's living record, which holds verification evidence, known limits, and open work.
-No service has an open defect; cross-service work is tracked in the migration epic [#1](https://github.com/Artic0din/Molt/issues/1).
+Implementation and live acceptance are tracked separately.
+Current authentication work is tracked in [#258](https://github.com/Artic0din/Molt/issues/258), with running-system media acceptance in [#257](https://github.com/Artic0din/Molt/issues/257).
 
 - AMZN 1080p is verified through remote vault CDMs; Amazon gates licences by CDM family, so report the CDM type with any licence evidence.
 - DSNP offers its full ladder to PlayReady SL3000 and Widevine L1/L2 CDMs; other CDMs stay at 720p. Above-720p evidence is not yet recorded.
@@ -129,7 +130,7 @@ services:
     session_file: /home/user/.config/unshackle/amazon-session.json
 ```
 
-The first run prints Amazon's approval URL and five-character code.
+The first run displays Amazon's approval URL and five-character code through the transient approval prompt.
 Browser cookies remain supported when `session_file` is not configured.
 Both authentication methods use the web-player DASH SDR path.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
@@ -222,7 +223,7 @@ services:
     session_file: /home/user/.config/unshackle/binge-session.json
 ```
 
-On the first BINGE run, open the printed Hubbl approval URL and confirm its TV code.
+On the first BINGE run, open the Hubbl approval URL from the transient approval prompt and confirm its TV code.
 BINGE stores the approved OAuth session with mode `0600` and renews it automatically.
 If the provider denies a stored session, BINGE starts a fresh pairing flow.
 Existing session files created by `BINGE.bootstrap` remain supported.
@@ -271,7 +272,7 @@ services:
     session_file: /home/user/.config/unshackle/stan-session.json
 ```
 
-With a session file configured and no cookies, the first run prints an activation code to approve at <https://stan.com.au/activate>, then stores the paired session with mode `0600`.
+With a session file configured and no cookies, the first run displays a transient activation code to approve at <https://stan.com.au/activate>, then stores the paired session with mode `0600`.
 Later runs restore and renew it without another code.
 
 ### PMTP
