@@ -8,6 +8,7 @@ import traceback
 import uuid
 from collections.abc import Generator as GeneratorABC
 from contextlib import contextmanager
+from copy import copy
 from http.cookiejar import CookieJar
 from importlib.util import find_spec
 from pathlib import Path
@@ -274,7 +275,7 @@ class PMTP(Service):
         return base64.b64encode(package).decode("utf-8")
 
     def search(self) -> Generator[SearchResult, None, None]:
-        results = self.client.get(
+        results = self._authenticated_get(
             url=self.endpoints["search"],
             params=self._get_params(
                 {"term": self.title, "showCanVids": "false", "showBadges": "true", "termCount": "10", "locale": "en-us"}
@@ -314,17 +315,27 @@ class PMTP(Service):
         credential: object | None = None,
     ) -> None:
         del credential
-        if cookies is not None and self._install_cookie_fallback(cookies):
+        self._fallback_cookies = self._paramount_cookies(cookies)
+        self._fallback_attempted = False
+        self._using_paired_session = False
+        if self.config.get("session_file") is None and self._install_retained_cookie_fallback():
             return
         session_path = self._session_path()
         with self._session_file_lock(session_path):
             state = self._read_session_state(session_path)
-            if state is not None and self._install_cookie_state(state.get("cookies")):
-                return
+            if state is not None:
+                if self._install_cookie_state(state.get("cookies")):
+                    self._using_paired_session = True
+                    return
+                if self._install_retained_cookie_fallback():
+                    return
             paired = self._pair_interactively()
             if not self._install_cookie_state(paired.cookies):
+                if self._install_retained_cookie_fallback():
+                    return
                 raise ValueError("Paramount+ paired session was not accepted")
             self._write_session_state(session_path, {"cookies": paired.cookies})
+            self._using_paired_session = True
 
     def _pair_interactively(self) -> PairedSession:
         pairing_session = requests.Session()
@@ -362,20 +373,63 @@ class PMTP(Service):
         )
 
     def _install_cookie_fallback(self, cookies: CookieJar) -> bool:
-        selected = [cookie for cookie in cookies if is_paramount_domain(cookie.domain)]
+        selected = self._paramount_cookies(cookies)
         if not any(cookie.name == "CBS_COM" for cookie in selected):
             return False
-        self.client.cookies.clear()
-        manifest_cookies = self.session.cookies
-        for cookie in list(getattr(manifest_cookies, "jar", manifest_cookies)):
+        previous_client = self._paramount_cookies(self.client.cookies)
+        previous_manifest = self._paramount_cookies(self.session.cookies)
+        accepted = False
+        try:
+            self._replace_paramount_cookies(self.client.cookies, selected)
+            self._replace_paramount_cookies(self.session.cookies, selected)
+            accepted = self._check_login_status()
+            return accepted
+        finally:
+            if not accepted:
+                self._replace_paramount_cookies(self.client.cookies, previous_client)
+                self._replace_paramount_cookies(self.session.cookies, previous_manifest)
+
+    @staticmethod
+    def _paramount_cookies(cookies: CookieJar | None) -> requests.cookies.RequestsCookieJar:
+        selected = requests.cookies.RequestsCookieJar()
+        if cookies is not None:
+            source = getattr(cookies, "jar", cookies)
+            for cookie in source:
+                if is_paramount_domain(cookie.domain):
+                    selected.set_cookie(copy(cookie))
+        return selected
+
+    @classmethod
+    def _replace_paramount_cookies(cls, target: object, cookies: CookieJar) -> None:
+        source = getattr(target, "jar", target)
+        for cookie in list(source):
             if is_paramount_domain(cookie.domain):
-                manifest_cookies.clear(cookie.domain, cookie.path, cookie.name)
-        selected_jar = requests.cookies.RequestsCookieJar()
-        for cookie in selected:
-            self.client.cookies.set_cookie(cookie)
-            selected_jar.set_cookie(cookie)
-        manifest_cookies.update(selected_jar)
-        return self._check_login_status()
+                target.clear(cookie.domain, cookie.path, cookie.name)
+        target.update(cls._paramount_cookies(cookies))
+
+    def _install_retained_cookie_fallback(self) -> bool:
+        if getattr(self, "_fallback_attempted", False):
+            return False
+        fallback = getattr(self, "_fallback_cookies", None)
+        accepted = fallback is not None and self._install_cookie_fallback(fallback)
+        self._fallback_attempted = True
+        if not accepted:
+            return False
+        self._using_paired_session = False
+        return True
+
+    def _authenticated_get(self, url: str, **kwargs: object) -> requests.Response:
+        response = self.client.get(url, **kwargs)
+        if not getattr(self, "_using_paired_session", False) or not self._authentication_rejected(response):
+            return response
+        if not self._install_retained_cookie_fallback():
+            return response
+        return self.client.get(url, **kwargs)
+
+    @staticmethod
+    def _authentication_rejected(response: requests.Response) -> bool:
+        # Paramount also uses 403 for entitlement and region failures.
+        return response.status_code == 401
 
     def _install_cookie_state(self, value: object) -> bool:
         if not isinstance(value, list):
@@ -523,7 +577,7 @@ class PMTP(Service):
     def _single_video(self, content_id):
         video_cid_url = self.endpoints["single_video"].format(content_id=content_id)
 
-        response = self.client.get(
+        response = self._authenticated_get(
             video_cid_url,
             params=self._get_params(
                 {
@@ -595,7 +649,7 @@ class PMTP(Service):
             }
         )
 
-        response = self.client.get(url, params=params)
+        response = self._authenticated_get(url, params=params)
 
         if response.status_code == 404:
             self._fail(f" - Movie not found with ID: {content_id}")
@@ -632,7 +686,7 @@ class PMTP(Service):
 
         url = self.endpoints["shows"].format(title=content_id)
 
-        response = self.client.get(url, params=self._get_params({"locale": "en-us"}))
+        response = self._authenticated_get(url, params=self._get_params({"locale": "en-us"}))
 
         if response.status_code == 404:
             self._fail(f" - Show not found with ID: {content_id}")
@@ -722,7 +776,7 @@ class PMTP(Service):
         menu_url = self.endpoints["menu"].format(show_id=show_id)
 
         try:
-            resp = self.client.get(menu_url, params=self._get_params())
+            resp = self._authenticated_get(menu_url, params=self._get_params())
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("showMenu"):
@@ -781,7 +835,7 @@ class PMTP(Service):
                 season_endpoint = f"/apps-api/v3.0/{device_type}/shows/{show_id}/video/season/availability.json"
                 season_url = urljoin(self.region_config["base_url"], season_endpoint)
 
-                season_resp = self.client.get(season_url, params=self._get_params())
+                season_resp = self._authenticated_get(season_url, params=self._get_params())
                 if season_resp.status_code == 200:
                     season_data = season_resp.json()
                     if season_data.get("success") and "video_available_season" in season_data:
@@ -855,7 +909,7 @@ class PMTP(Service):
             config_full_url = urljoin(self.region_config["base_url"], config_url)
 
             try:
-                config_resp = self.client.get(
+                config_resp = self._authenticated_get(
                     config_full_url, params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"})
                 )
 
@@ -1000,7 +1054,7 @@ class PMTP(Service):
             )
 
             try:
-                resp = self.client.get(full_url, params=params)
+                resp = self._authenticated_get(full_url, params=params)
                 if resp.status_code != 200:
                     if items:
                         self.log.error(
@@ -1100,7 +1154,7 @@ class PMTP(Service):
         config_full_url = urljoin(self.region_config["base_url"], config_url)
 
         try:
-            resp = self.client.get(
+            resp = self._authenticated_get(
                 config_full_url, params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"})
             )
             if resp.status_code == 200:
@@ -1280,7 +1334,7 @@ class PMTP(Service):
             }
         )
 
-        response = self.client.get(
+        response = self._authenticated_get(
             irdeto_url, params=params, headers={"Cache-Control": "max-age=10", "Accept-Encoding": "gzip"}
         )
 

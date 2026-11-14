@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Preferred saved Paramount+ pairing over browser cookies and retried one rejected paired catalogue or media request through provider-scoped retained cookies.
 - Retried Amazon Prime Video requests once through retained provider cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried HBO Max requests once through retained browser cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried Stan catalogue and stream requests once through retained browser cookies after confirmed paired-session rejection, including the protected-stream invalid-token response, while releasing outgoing leases before switching to the web playback identity.

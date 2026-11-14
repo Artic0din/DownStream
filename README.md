@@ -286,8 +286,11 @@ services:
     session_file: /home/user/.config/unshackle/pmtp-session.json
 ```
 
-On the first run without cookies, open <https://www.paramountplus.com/activate/androidtv/>, sign in, and enter the displayed five-character code.
-Later runs reuse the saved `CBS_COM` session; if Paramount rejects it, PMTP starts a new pairing.
+With `session_file` configured and no saved session, the first run starts Android TV pairing; exported cookies remain the fallback after rejection.
+Open <https://www.paramountplus.com/activate/androidtv/>, sign in, and enter the displayed five-character code.
+Later runs reuse the saved `CBS_COM` session.
+If Paramount rejects it during login, PMTP tries exported cookies once before starting a new pairing.
+A paired catalogue or media API request rejected with HTTP 401 switches once to exported cookies and retries that request without replacing the saved pairing.
 The region is detected from your IP address; override it with `-r/--region` (`us`, `intl`, or `fr`).
 Pass `-c/--clips` to download clips instead of full episodes.
 
