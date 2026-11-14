@@ -31,6 +31,11 @@ from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
 JsonObject = dict[str, object]
 _PAIRING_TRANSACTION_TIMEOUT_SECONDS = 660.0
+_PLAYBACK_AUTH_REJECTIONS = {"invalidauthtoken", "invalidtoken"}
+
+
+class _PlaybackAuthRejectedError(ValueError):
+    pass
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -104,6 +109,7 @@ class HAYU(Service):
         self._jwt_exp: int = 0
         self._mpx_token: str | None = None
         self._mpx_exp: float = 0.0
+        self._mpx_auth_method: str | None = None
         self._paired_state_denied = False
         super().__init__(ctx)
 
@@ -154,6 +160,7 @@ class HAYU(Service):
                 self._jwt_exp = 0
                 self._mpx_token = None
                 self._mpx_exp = 0.0
+                self._mpx_auth_method = None
             self._glt = glt
         paired = self._read_paired_state()
         if paired is not None:
@@ -194,6 +201,7 @@ class HAYU(Service):
         )
         self._mpx_token = token
         self._mpx_exp = expires_at - guard
+        self._mpx_auth_method = "pairing"
         self._paired_state_denied = False
         return token
 
@@ -260,6 +268,7 @@ class HAYU(Service):
             "MPX token guard",
         )
         self._mpx_exp = time.time() + duration - guard
+        self._mpx_auth_method = "cookies"
         return self._mpx_token
 
     def gigya_jwt(self) -> str:
@@ -401,13 +410,14 @@ class HAYU(Service):
         ):
             raise ValueError("Hayu episode media URL must use HTTPS on link.theplatform.eu")
         try:
-            response = self.session.get(
-                self.mpx_template("release_url", media_url=media_url, auth_token=self.mpx_token())
-            )
-            response.raise_for_status()
+            token = self.mpx_token()
+            manifest_url, release_pid = self._playback_smil(media_url, token)
+        except _PlaybackAuthRejectedError:
+            if self._mpx_auth_method != "pairing":
+                raise
+            manifest_url, release_pid = self._retry_playback_with_cookies(media_url)
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
-        manifest_url, release_pid = self.parse_smil(response.content)
         # The parser needs a fallback for unlabelled video; "unk" preserves the absence of evidence.
         tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language or "unk")
         for track in tracks:
@@ -418,6 +428,36 @@ class HAYU(Service):
                 track.is_original_lang = True
             track.data["hayu_release_pid"] = release_pid
         return tracks
+
+    def _playback_smil(self, media_url: str, token: str) -> tuple[str, str]:
+        try:
+            response = self.session.get(self.mpx_template("release_url", media_url=media_url, auth_token=token))
+            response.raise_for_status()
+        except RequestException:
+            raise ValueError("Hayu playback request failed") from None
+        return self.parse_smil(response.content)
+
+    def _retry_playback_with_cookies(self, media_url: str) -> tuple[str, str]:
+        self._mpx_token = None
+        self._mpx_exp = 0.0
+        self._mpx_auth_method = None
+        self._paired_state_denied = True
+        if not self._glt:
+            raise ValueError(
+                "Hayu paired playback authentication was rejected and cookie fallback is unavailable"
+            ) from None
+        try:
+            token = self.mpx_token()
+        except RequestException as error:
+            if error.response is not None and error.response.status_code in {400, 401, 403}:
+                raise ValueError(
+                    "Hayu paired playback authentication was rejected and cookie authentication was rejected"
+                ) from None
+            raise ValueError("Hayu playback request failed") from None
+        try:
+            return self._playback_smil(media_url, token)
+        except _PlaybackAuthRejectedError:
+            raise ValueError("Hayu pairing and cookie playback authentication were rejected") from None
 
     @staticmethod
     def parse_smil(content: bytes) -> tuple[str, str]:
@@ -435,7 +475,10 @@ class HAYU(Service):
         if media is None:
             first = refs[0] if refs else None
             if first is not None and first.get("title"):
-                raise ValueError(f"Hayu playback failed: {first.get('title')}")
+                title = require_string(first.get("title"), "playback error")
+                if re.sub(r"\s+", "", title).casefold() in _PLAYBACK_AUTH_REJECTIONS:
+                    raise _PlaybackAuthRejectedError(f"Hayu playback failed: {title}")
+                raise ValueError(f"Hayu playback failed: {title}")
             if first is None or not first.get("src"):
                 raise ValueError("Hayu returned a playback SMIL with no manifest")
             media = first

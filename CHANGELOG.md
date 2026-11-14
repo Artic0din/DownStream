@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Retried Hayu playback once through retained browser cookies when the provider explicitly rejects a paired-device token, without discarding the saved pairing.
 - Restored legacy Netflix Android/MSL caches that contain shared-reference markers, including after a time-zone change.
 - Applied the shared owner-only, no-follow, cross-process private-session guarantees to every remaining paired adapter and Netflix's Android/MSL state.
 - Preserved Hayu audio language as unknown when neither the catalogue nor manifest identifies it, instead of labelling it English and original.

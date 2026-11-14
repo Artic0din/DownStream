@@ -168,7 +168,7 @@ services:
 ```
 
 The first authenticated run displays a six-character code to enter at <https://www.hayu.com/pair>.
-Browser cookies remain a fallback; an export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
+Browser cookies remain a fallback, including one automatic retry when Hayu explicitly rejects a paired playback token; an export must include the `idp.hayu.com` `gmid` session cookie alongside the Gigya login-token cookie.
 Search works without signing in.
 
 ### AUBC

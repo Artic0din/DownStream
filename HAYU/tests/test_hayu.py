@@ -203,6 +203,7 @@ def make_service(
     service._jwt_exp = 0
     service._mpx_token = None
     service._mpx_exp = 0.0
+    service._mpx_auth_method = None
     service._paired_state_denied = False
     service.session = FakeSession(responses or {})
     service.config = {
@@ -238,6 +239,7 @@ def make_authenticated_service(responses: dict[tuple[str, str], object] | None =
     service._glt = "glt-token"
     service._mpx_token = "mpx-token"
     service._mpx_exp = float("inf")
+    service._mpx_auth_method = "cookies"
     return service
 
 
@@ -912,6 +914,24 @@ def test_get_tracks_rejects_unsafe_media_url_before_requesting_a_token(media_url
     assert service.session.calls == []
 
 
+def test_get_tracks_sanitizes_token_renewal_failures() -> None:
+    service = make_authenticated_service()
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/episode"},
+            "language": None,
+        },
+    )()
+
+    with (
+        patch.object(service, "mpx_token", side_effect=HTTPError("upstream rejected a private token")),
+        pytest.raises(ValueError, match="Hayu playback request failed"),
+    ):
+        service.get_tracks(title)
+
+
 def test_get_tracks_sanitizes_token_bearing_request_failures() -> None:
     service = make_authenticated_service()
     title = type(
@@ -988,6 +1008,209 @@ def test_get_tracks_raises_the_smil_error_title() -> None:
 
     with pytest.raises(ValueError, match="InvalidAuthToken"):
         service.get_tracks(title)
+
+
+def test_get_tracks_retries_once_with_cookies_when_paired_playback_is_rejected(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    paired_state = {"did": "paired-device", "key": "pairing-key"}
+    session_file.write_text(json.dumps(paired_state), encoding="utf-8")
+    session_file.chmod(0o600)
+    paired_url = (
+        "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
+        "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+    )
+    cookie_url = paired_url.replace("paired-playback-token", "cookie-playback-token")
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+            ("GET", paired_url): smil_error_payload("Invalid Token"),
+            ("POST", "https://idp.example/accounts.getJWT"): {
+                "id_token": jwt(),
+                "statusCode": 200,
+            },
+            ("POST", "https://api.example/user/authorize?portabilityEcho=true&platform=web"): {
+                "token": "cookie-playback-token",
+                "duration": 3600,
+            },
+            ("GET", cookie_url): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    service.config["session_file"] = str(session_file)
+    service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+    manifest = type("FakeManifest", (), {"to_tracks": lambda self, language: []})()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert service._mpx_token == "cookie-playback-token"
+    assert service._paired_state_denied
+    assert json.loads(session_file.read_text(encoding="utf-8")) == paired_state
+    assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url, cookie_url]
+
+
+def test_get_tracks_reports_when_paired_playback_is_rejected_without_cookies(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    paired_state = {"did": "paired-device", "key": "pairing-key"}
+    session_file.write_text(json.dumps(paired_state), encoding="utf-8")
+    session_file.chmod(0o600)
+    paired_url = (
+        "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
+        "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+    )
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+            ("GET", paired_url): smil_error_payload(),
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    service.authenticate()
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+
+    with pytest.raises(ValueError, match="cookie fallback is unavailable"):
+        service.get_tracks(title)
+
+    assert service._mpx_token is None
+    assert service._paired_state_denied
+    assert json.loads(session_file.read_text(encoding="utf-8")) == paired_state
+    assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url]
+
+
+def test_get_tracks_reports_when_pairing_and_cookie_playback_are_rejected(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    paired_url = (
+        "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
+        "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+    )
+    cookie_url = paired_url.replace("paired-playback-token", "cookie-playback-token")
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+            ("GET", paired_url): smil_error_payload("InvalidAuthToken"),
+            ("POST", "https://idp.example/accounts.getJWT"): {
+                "id_token": jwt(),
+                "statusCode": 200,
+            },
+            ("POST", "https://api.example/user/authorize?portabilityEcho=true&platform=web"): {
+                "token": "cookie-playback-token",
+                "duration": 3600,
+            },
+            ("GET", cookie_url): smil_error_payload("Invalid Token"),
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    service.authenticate(cookies=glt_cookie_jar())
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+
+    with pytest.raises(ValueError, match="pairing and cookie playback authentication were rejected"):
+        service.get_tracks(title)
+
+    assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url, cookie_url]
+
+
+def test_get_tracks_does_not_fallback_for_unrelated_paired_playback_errors(tmp_path: Path) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    paired_url = (
+        "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
+        "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+    )
+    service = make_service(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+            ("GET", paired_url): smil_error_payload("ConcurrentStreams"),
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    service.authenticate(cookies=glt_cookie_jar())
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+
+    with pytest.raises(ValueError, match="ConcurrentStreams"):
+        service.get_tracks(title)
+
+    assert service._mpx_token == "paired-playback-token"
+    assert not service._paired_state_denied
+    assert [url for method, url, _kwargs in service.session.calls if method == "GET"] == [paired_url]
+
+
+def test_cookie_fallback_does_not_reclassify_a_network_failure_as_auth_rejection() -> None:
+    paired_url = (
+        "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=paired-playback-token"
+        "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+    )
+    service = make_service({("GET", paired_url): smil_error_payload()})
+    service._glt = "browser-login-token"
+    service._mpx_auth_method = "pairing"
+    calls = 0
+
+    def mpx_token() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return "paired-playback-token"
+        raise HTTPError("cookie authorization network failure")
+
+    service.mpx_token = mpx_token  # type: ignore[method-assign]
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+
+    with pytest.raises(ValueError, match="Hayu playback request failed"):
+        service.get_tracks(title)
+
+    assert calls == 2
 
 
 def test_get_widevine_license_posts_the_challenge_and_returns_raw_bytes() -> None:
