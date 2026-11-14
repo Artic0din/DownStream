@@ -21,6 +21,7 @@ from requests.cookies import RequestsCookieJar
 
 from NF import NF, _audio_codec, _subtitle_codec, _video_codec
 from NF.android import AndroidSession
+from NF.msl import MslError
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
@@ -105,7 +106,10 @@ class FakeMsl:
         user_auth: dict[str, object],
     ) -> object:
         self.calls.append((endpoint, params, application_data, user_auth))
-        return self.results.pop(0)
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
 
 
 def config() -> dict[str, object]:
@@ -134,6 +138,7 @@ def make_service(*responses: FakeResponse) -> NF:
     service = object.__new__(NF)
     service.title = "80057281"
     service.session = FakeSession(*responses)
+    service.log = logging.getLogger("test.nf")
     service.config = config()
     service.cdm = FakeCdm()
     service.esn = "NFCDIE-03-TEST"
@@ -144,6 +149,7 @@ def make_service(*responses: FakeResponse) -> NF:
     }
     service._msl = FakeMsl()
     service._android = None
+    service._fallback_credential = None
     return service
 
 
@@ -242,12 +248,103 @@ def test_authenticate_uses_cookie_auth_and_builds_device_challenge() -> None:
     handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service.esn)
 
 
+def test_authenticate_prefers_complete_cookies_before_credentials() -> None:
+    service = make_service()
+    cookies = RequestsCookieJar()
+    cookies.set("NetflixId", "cookie-one", domain=".netflix.com")
+    cookies.set("SecureNetflixId", "cookie-two", domain=".netflix.com")
+    credential = Credential("username", "password")
+
+    with (
+        patch.object(service, "_authenticate_android") as authenticate_android,
+        patch("NF.MslClient.handshake", return_value=FakeMsl()) as handshake,
+    ):
+        service.authenticate(cookies, credential)
+
+    authenticate_android.assert_not_called()
+    handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service.esn)
+
+
+def test_authenticate_uses_credentials_when_complete_cookies_are_absent() -> None:
+    service = make_service()
+    credential = Credential("username", "password")
+
+    with patch.object(service, "_authenticate_android") as authenticate_android:
+        service.authenticate(RequestsCookieJar(), credential)
+
+    authenticate_android.assert_called_once_with(credential)
+    assert service._fallback_credential is None
+
+
 def test_authenticate_requires_both_netflix_cookies() -> None:
     service = make_service()
     cookies: CookieJar = RequestsCookieJar()
 
     with pytest.raises(EnvironmentError, match="NetflixId and SecureNetflixId"):
         service.authenticate(cookies, None)
+
+
+@pytest.mark.parametrize("response_code", [4, 7, 10])
+def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code: int) -> None:
+    service = make_service()
+    service._msl = FakeMsl(MslError("Browser session rejected", response_code=response_code))
+    service._fallback_credential = Credential("username", "password")
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+    manifest = manifest_payload()
+
+    with (
+        patch.object(service, "_authenticate_android") as authenticate_android,
+        patch.object(service, "_request_manifest_android", return_value=manifest) as request_android,
+    ):
+        result = service._request_manifest(title)
+
+    assert result is manifest
+    authenticate_android.assert_called_once()
+    request_android.assert_called_once_with(title)
+    assert service._fallback_credential is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        MslError("Entity reauthentication required", response_code=3),
+        ValueError("Invalid manifest response"),
+        OSError("Network unavailable"),
+    ],
+)
+def test_manifest_does_not_fall_back_for_unrelated_failures(error: BaseException) -> None:
+    service = make_service()
+    service._msl = FakeMsl(error)
+    service._fallback_credential = Credential("username", "password")
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    with patch.object(service, "_authenticate_android") as authenticate_android:
+        with pytest.raises(type(error)) as caught:
+            service._request_manifest(title)
+
+    assert caught.value is error
+    authenticate_android.assert_not_called()
+
+
+def test_manifest_cookie_fallback_retries_only_once() -> None:
+    service = make_service()
+    first_error = MslError("Browser session rejected", response_code=4)
+    retry_error = MslError("Credential session rejected", response_code=4)
+    service._msl = FakeMsl(first_error)
+    service._fallback_credential = Credential("username", "password")
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    with (
+        patch.object(service, "_authenticate_android") as authenticate_android,
+        patch.object(service, "_request_manifest_android", side_effect=retry_error) as request_android,
+    ):
+        with pytest.raises(MslError) as caught:
+            service._request_manifest(title)
+
+    assert caught.value is retry_error
+    authenticate_android.assert_called_once()
+    request_android.assert_called_once_with(title)
+    assert service._fallback_credential is None
 
 
 def test_get_titles_maps_movie_metadata() -> None:

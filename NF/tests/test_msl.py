@@ -5,6 +5,7 @@ import gzip
 import json
 from collections.abc import Mapping
 
+import pytest
 from Cryptodome.Cipher import AES, PKCS1_OAEP
 from Cryptodome.Hash import HMAC, SHA256
 from Cryptodome.PublicKey import RSA
@@ -30,6 +31,24 @@ def decode_objects(value: str) -> list[dict[str, object]]:
         assert isinstance(item, dict)
         objects.append(item)
     return objects
+
+
+@pytest.mark.parametrize("response_code", [4, 7, 10])
+def test_msl_error_preserves_response_classification_without_dumping_payload(response_code: int) -> None:
+    error_data = {
+        "errorcode": response_code,
+        "internalcode": 2019,
+        "errormsg": "User reauthentication required",
+        "private_detail": "not-for-errors",
+    }
+    header = {"errordata": base64.b64encode(json_bytes(error_data)).decode()}
+
+    with pytest.raises(ValueError) as caught:
+        MslClient._raise_error(header)
+
+    assert getattr(caught.value, "response_code", None) == response_code
+    assert getattr(caught.value, "internal_code", None) == 2019
+    assert "not-for-errors" not in str(caught.value)
 
 
 def b64url(value: bytes) -> str:

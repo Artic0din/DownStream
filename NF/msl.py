@@ -23,6 +23,19 @@ import requests
 JsonObject = dict[str, object]
 
 
+class MslError(ValueError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        response_code: int | None = None,
+        internal_code: int | None = None,
+    ) -> None:
+        super().__init__(f"Netflix MSL error: {message}")
+        self.response_code = response_code
+        self.internal_code = internal_code
+
+
 class HttpResponse(Protocol):
     text: str
 
@@ -430,5 +443,15 @@ class MslClient:
             json.loads(base64.b64decode(require_string(error_data, "error data"))),
             "error data",
         )
-        message = decoded.get("errormsg") or decoded
-        raise ValueError(f"Netflix MSL error: {message}")
+        message = decoded.get("errormsg")
+        response_code = decoded.get("errorcode")
+        internal_code = decoded.get("internalcode")
+        raise MslError(
+            message if isinstance(message, str) and message else "request rejected",
+            response_code=response_code
+            if isinstance(response_code, int) and not isinstance(response_code, bool)
+            else None,
+            internal_code=internal_code
+            if isinstance(internal_code, int) and not isinstance(internal_code, bool)
+            else None,
+        )

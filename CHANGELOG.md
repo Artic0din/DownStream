@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Tried Netflix browser cookies before account credentials and retried once through Android/MSL only when MSL classified a user-authentication rejection.
 - Routed every TV pairing approval through the transient core channel, including 7plus, so approval URLs and codes do not enter provider output or durable logs.
 - Retried Hayu playback once through retained browser cookies when the provider explicitly rejects a paired-device token, without discarding the saved pairing.
 - Restored legacy Netflix Android/MSL caches that contain shared-reference markers, including after a time-zone change.

@@ -43,7 +43,7 @@ from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Vi
 from session_files import exclusive_session_lock, read_private_json, write_private_json
 
 from .android import AndroidSession
-from .msl import MslClient
+from .msl import MslClient, MslError
 
 
 JsonObject = dict[str, object]
@@ -69,6 +69,7 @@ SEARCH_ARTWORK_PARAMS: JsonObject = {
     "dimension": {"width": 342, "height": 192},
     "features": {"enableLockBadgeChecks": True, "fallbackStrategy": "STILL"},
 }
+USER_REAUTH_RESPONSE_CODES = frozenset({4, 7, 10})
 _TITLE_CACHE_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _TITLE_CACHE_THREAD_LOCKS_GUARD = threading.Lock()
 
@@ -266,10 +267,10 @@ def _subtitle_url(download: JsonObject) -> str:
 class NF(Service):
     """Netflix (https://www.netflix.com).
 
-    Accepts a Netflix title ID or URL. Authentication uses account credentials
-    (email:password) via the Android-app session path, which unlocks 1080p
-    (playready-h264hpl40-dash). Browser cookies remain as a fallback that uses
-    the web-player path, which Netflix caps at 540p.
+    Accepts a Netflix title ID or URL. Browser cookies use the web-player path,
+    which Netflix caps at 540p. When Netflix explicitly rejects that user
+    authentication, configured credentials retry once through the Android-app
+    Widevine path up to 1080p (playready-h264hpl40-dash).
     """
 
     ALIASES = ("Netflix",)
@@ -300,6 +301,7 @@ class NF(Service):
         self._user_auth: JsonObject = {}
         self._msl: MslClient | None = None
         self._android: AndroidSession | None = None
+        self._fallback_credential: Credential | None = None
 
     def get_titles_cached(self, title_id: str | None = None) -> Titles_T:
         no_cache = bool(self.ctx and self.ctx.parent and self.ctx.parent.params.get("no_cache", False))
@@ -344,17 +346,19 @@ class NF(Service):
         super().authenticate(cookies, credential)
         if not is_widevine_cdm(self.cdm):
             raise ValueError("Netflix currently requires a Widevine CDM")
-        if credential:
-            self._authenticate_android(credential)
-            return
+        self._fallback_credential = None
         cookie_values = self.session.cookies.get_dict()
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
+        if not (netflix_id and secure_netflix_id) and credential:
+            self._authenticate_android(credential)
+            return
         if not netflix_id or not secure_netflix_id:
             raise EnvironmentError(
                 "Netflix requires account credentials or NetflixId and SecureNetflixId browser cookies"
             )
 
+        self._fallback_credential = credential
         self.esn = f"NFCDIE-03-{secrets.token_hex(15).upper()}"
         self._manifest_challenge = self._create_manifest_challenge()
         self._msl = MslClient.handshake(self.session, self._endpoint("manifest"), self.esn)
@@ -748,20 +752,29 @@ class NF(Service):
             "xid": str(int(time.time() * 1000)),
             "showAllSubDubTracks": True,
         }
-        return self._msl_client().request(
-            self._endpoint("manifest"),
-            params={"reqAttempt": 1, "reqPriority": 10, "reqName": "manifest"},
-            application_data={
-                "version": 2,
-                "url": "manifest",
-                "id": int(time.time()),
-                "esn": self.esn,
-                "languages": ["en-US"],
-                "clientVersion": "6.0026.291.011",
-                "params": parameters,
-            },
-            user_auth=self._user_auth,
-        )
+        try:
+            return self._msl_client().request(
+                self._endpoint("manifest"),
+                params={"reqAttempt": 1, "reqPriority": 10, "reqName": "manifest"},
+                application_data={
+                    "version": 2,
+                    "url": "manifest",
+                    "id": int(time.time()),
+                    "esn": self.esn,
+                    "languages": ["en-US"],
+                    "clientVersion": "6.0026.291.011",
+                    "params": parameters,
+                },
+                user_auth=self._user_auth,
+            )
+        except MslError as error:
+            credential = self._fallback_credential
+            if credential is None or error.response_code not in USER_REAUTH_RESPONSE_CODES:
+                raise
+            self._fallback_credential = None
+            self.log.warning("Netflix rejected browser-cookie authentication; retrying with account credentials")
+            self._authenticate_android(credential)
+            return self._request_manifest_android(title)
 
     def _request_manifest_android(self, title: Title_T) -> JsonObject:
         """Two-request Android manifest: SD profiles, then the HD hpl40 profile.
