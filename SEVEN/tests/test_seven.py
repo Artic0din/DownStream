@@ -353,13 +353,22 @@ def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
         {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "paired-refresh"},
     )
     service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
-    monkeypatch.setattr("SEVEN.time.sleep", lambda _seconds: None)
+    approvals: list[tuple[str, float, float]] = []
+
+    def wait_for_approval(message: str, check: object, timeout: float, interval: float) -> object:
+        approvals.append((message, timeout, interval))
+        assert callable(check)
+        assert check() is None
+        return check()
+
+    service.wait_for_approval = wait_for_approval  # type: ignore[method-assign]
 
     service.authenticate(cookies=RequestsCookieJar())
 
-    output = capsys.readouterr().out
-    assert "ABC123" in output
-    assert "https://7plus.com.au/connect" in output
+    assert capsys.readouterr().out == ""
+    assert approvals == [
+        ("Open https://7plus.com.au/connect and enter code ABC123", 600, 10),
+    ]
     device_id = json.loads(session_file.read_text(encoding="utf-8"))["device_id"]
     assert service.session.calls == [
         (
@@ -404,6 +413,36 @@ def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
     ]
     assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "paired-refresh"
     assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("error_type", [TimeoutError, RuntimeError], ids=["timeout", "cancelled"])
+def test_pairing_propagates_wait_failure_without_persisting_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    error_type: type[Exception],
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    service = make_service(
+        {
+            "device_code": "device-code",
+            "user_code": "ABC123",
+            "expires_in": 600,
+            "interval": 10,
+            "verification_uri": "https://7plus.com.au/connect",
+        },
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+
+    def fail_wait(*_args: object, **_kwargs: object) -> object:
+        raise error_type("approval ended")
+
+    service.wait_for_approval = fail_wait  # type: ignore[method-assign]
+
+    with pytest.raises(error_type, match="approval ended"):
+        service.authenticate(cookies=RequestsCookieJar())
+
+    assert capsys.readouterr().out == ""
+    assert not session_file.exists()
 
 
 def test_authenticate_falls_back_to_cookies_when_saved_pairing_is_rejected(tmp_path: Path) -> None:

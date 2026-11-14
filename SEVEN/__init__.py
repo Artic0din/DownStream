@@ -195,17 +195,15 @@ class SEVEN(Service):
             api_key,
             str(uuid.uuid4()),
         )
-        click.echo(f"Open {pairing.verification_uri} and enter code {pairing.user_code}")
-        deadline = time.monotonic() + pairing.expires_in
         token_endpoint = require_string(endpoints.get("token"), "TV token endpoint")
-        while time.monotonic() < deadline:
-            result = pairing.poll(self.session, token_endpoint, api_key)
-            if result is not None:
-                self._auth_token, self._auth_token_expires_at, self._paired_state = result
-                self._store_paired_state(self._paired_state)
-                return
-            time.sleep(pairing.interval)
-        raise TimeoutError("7plus TV pairing expired before it was approved")
+        result = self.wait_for_approval(
+            f"Open {pairing.verification_uri} and enter code {pairing.user_code}",
+            lambda: pairing.poll(self.session, token_endpoint, api_key),
+            timeout=pairing.expires_in,
+            interval=pairing.interval,
+        )
+        self._auth_token, self._auth_token_expires_at, self._paired_state = result
+        self._store_paired_state(self._paired_state)
 
     def _refresh_auth_token(self) -> None:
         if not self._auth_api_key:
