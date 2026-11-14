@@ -146,6 +146,7 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance._paired_profile_id = ""
     instance._paired_device_id = ""
     instance._session_generation = 0
+    instance._session_transitioning = False
     instance._persisted_state = None
     instance._endpoints = {
         "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
@@ -156,6 +157,7 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance._token_lock = threading.Lock()
     instance._stream_leases = []
     instance._stream_cleanups = []
+    instance._fallback_cookies = None
     return instance
 
 
@@ -1727,7 +1729,7 @@ def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(tmp_
         tmp_path,
         [
             StubResponse(login_endpoints()),
-            StubResponse({"errors": []}, status_code=403),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
             StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=403),
             StubResponse(login_endpoints()),
             StubResponse(program),
@@ -1876,7 +1878,7 @@ def test_provider_denial_retries_only_once_after_repair(tmp_path: Path) -> None:
     )
     instance.authenticate(None, None)
 
-    with pytest.raises(ValueError, match="expired or access was denied"):
+    with pytest.raises(ValueError, match="request was denied"):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert sum(call[1].endswith("/sessions/app") for call in instance.session.calls) == 1
@@ -2045,14 +2047,17 @@ def test_paired_tracks_request_the_android_tv_stream_body(monkeypatch: Any, tmp_
     assert stream_call[2]["headers"] == {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
 
 
-def test_paired_stream_denial_does_not_replay_its_rejected_form_body(monkeypatch: Any, tmp_path: Path) -> None:
+def test_paired_stream_denial_rebuilds_its_form_after_repair(monkeypatch: Any, tmp_path: Path) -> None:
     program = {
         "id": "6306086",
         "title": "Example",
         "programType": "movie",
         "audioTracks": [{"language": "en", "channelSet": {"type": "stereo"}}],
     }
-    instance = service("6306086", [StubResponse(program), StubResponse({"errors": []}, status_code=401)])
+    instance = service(
+        "6306086",
+        [StubResponse(program), StubResponse({"errors": []}, status_code=401), StubResponse({}, status_code=401)],
+    )
     instance._paired = True
     instance._paired_profile_id = "paired-profile"
     instance._paired_device_id = "paired-device"
@@ -2060,17 +2065,494 @@ def test_paired_stream_denial_does_not_replay_its_rejected_form_body(monkeypatch
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("6306086", STAN, "Example", data={})
     repair_calls: list[str] = []
-    monkeypatch.setattr(
-        instance,
-        "_repair_rejected_paired_session",
-        lambda rejected_token: repair_calls.append(rejected_token),
-    )
+
+    def repair(rejected_token: str) -> None:
+        repair_calls.append(rejected_token)
+        instance._playback_token = "repaired-playback"
+
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
 
     with pytest.raises(ValueError, match="session expired or access was denied"):
         instance.get_tracks(title)
 
-    assert repair_calls == []
+    assert repair_calls == ["synthetic-playback-token"]
+    assert len(instance.session.calls) == 3
+    assert instance.session.calls[1][2]["data"]["jwToken"] == "synthetic-playback-token"
+    assert instance.session.calls[2][2]["data"]["jwToken"] == "repaired-playback"
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("retry_denied", [False, True])
+def test_paired_stream_rejection_falls_back_to_cookies_once(
+    monkeypatch: Any, tmp_path: Path, status: int, retry_denied: bool
+) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    exchanged = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+    endpoints = {**login_endpoints(), "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"}}
+    retry = (
+        StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=401)
+        if retry_denied
+        else StubResponse({"concurrency": {}, "media": {}})
+    )
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(endpoints),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=status),
+            StubResponse(endpoints),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": exchanged}),
+            retry,
+        ],
+    )
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+    assert instance._paired is True
+    assert list(instance.session.cookies) == []
+
+    class NewLease:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def request_close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        instance, "_pair_interactively", lambda: pytest.fail("cookie fallback must not create a device")
+    )
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    monkeypatch.setattr(stan_module, "StreamLease", NewLease)
+    tracks = Tracks()
+    monkeypatch.setattr(instance, "_load_tracks", lambda *_args: tracks)
+    title = Movie("7777", STAN, "Example", data={})
+
+    if retry_denied:
+        with pytest.raises(ValueError, match="session expired or access was denied"):
+            instance.get_tracks(title)
+    else:
+        assert isinstance(instance.get_tracks(title), Tracks)
+
+    stream_calls = [call for call in instance.session.calls if call[1].endswith("/streams")]
+    assert len(stream_calls) == 2
+    assert stream_calls[0][2]["data"]["appName"] == "Stan-AndroidTV"
+    assert stream_calls[1][2]["data"] is None
+    assert stream_calls[1][2]["params"]["appName"] == "Stan-Web"
+    assert stream_calls[1][2]["params"]["jwToken"] == exchanged
+    assert instance._paired is False
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == paired
+    instance.close()
+
+
+def test_paired_catalogue_rejection_retries_through_cookies(tmp_path: Path) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+    program = {"id": "7777", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(None, status_code=401),
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": encoded_session(int(time.time()) + 3600)}),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+
+    assert instance._program("7777") == program
+    catalogue_calls = [call for call in instance.session.calls if call[1].endswith("/programs/7777.json")]
+    assert len(catalogue_calls) == 2
+    assert catalogue_calls[0][2]["params"] == {"jwToken": paired}
+    assert catalogue_calls[1][2]["params"] is None
+    assert instance._paired is False
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == paired
+
+
+def test_successful_catalogue_authentication_rejection_retries_through_cookies(tmp_path: Path) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+    program = {"id": "7777", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}),
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": encoded_session(int(time.time()) + 3600)}),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+
+    assert instance._program("7777") == program
+    catalogue_calls = [call for call in instance.session.calls if call[1].endswith("/programs/7777.json")]
+    assert len(catalogue_calls) == 2
+    assert catalogue_calls[0][2]["params"] == {"jwToken": paired}
+    assert catalogue_calls[1][2]["params"] is None
+    assert instance._paired is False
+
+
+def test_cookie_fallback_restarts_every_requested_variant(monkeypatch: Any) -> None:
+    instance = service("7777", [])
+    instance.log = logging.getLogger("STAN-test")
+    instance.track_request.codecs = [Video.Codec.AVC, Video.Codec.HEVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    instance.track_request.best_available = True
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: True)
+    calls: list[Video.Codec | None] = []
+
+    def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        assert range_ == Video.Range.SDR
+        calls.append(codec)
+        if len(calls) == 2:
+            raise stan_module._PairedStreamRejected("rejected-paired-session")
+        return Tracks()
+
+    monkeypatch.setattr(instance, "_get_tracks_variant_once", fetch_once)
+
+    instance.get_tracks(Movie("7777", STAN, "Example", data={}))
+
+    assert calls == [Video.Codec.AVC, Video.Codec.HEVC, Video.Codec.AVC, Video.Codec.HEVC]
+
+
+def test_paired_repair_releases_discarded_variant_leases_before_restart(monkeypatch: Any) -> None:
+    instance = service("7777", [])
+    instance.track_request.codecs = [Video.Codec.AVC, Video.Codec.HEVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
+    released: list[bool] = []
+    calls = 0
+
+    class DiscardedLease:
+        def close(self) -> None:
+            released.append(True)
+
+    def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            instance._stream_leases.append(DiscardedLease())
+        if calls == 2:
+            raise stan_module._PairedStreamRejected("rejected-paired-session")
+        return Tracks()
+
+    def repair(_rejected: str) -> None:
+        assert released == [True]
+
+    monkeypatch.setattr(instance, "_get_tracks_variant_once", fetch_once)
+    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+
+    instance.get_tracks(Movie("7777", STAN, "Example", data={}))
+
+    assert calls == 4
+    assert released == [True]
+
+
+def test_pairing_only_non_authentication_403_does_not_repair(tmp_path: Path, monkeypatch: Any) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Entitlement.DENIED"}]}, status_code=403),
+        ],
+    )
+    instance.authenticate(None, None)
+    monkeypatch.setattr(
+        instance,
+        "_repair_rejected_paired_session",
+        lambda _rejected: pytest.fail("entitlement denial must not repair authentication"),
+    )
+
+    with pytest.raises(ValueError, match="denied"):
+        instance._program("7777")
+
+    assert instance._paired is True
+    assert instance._session_value == paired
+
+
+def test_retained_fallback_cookies_are_provider_scoped_copies(tmp_path: Path) -> None:
+    write_paired_state(tmp_path / "stan-session.json", encoded_session(int(time.time()) + 7200))
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    cookie_value = encoded_session(int(time.time()) + 3600)
+    cookies = cookie_jar(cookie_value)
+    cookies.set_cookie(stan_cookie("unrelated", "unrelated-value"))
+    foreign = stan_cookie("streamco_profileid", "foreign-profile")
+    foreign.domain = ".example.test"
+    cookies.set_cookie(foreign)
+
+    instance.authenticate(cookies, None)
+    for cookie in cookies:
+        cookie.value = "changed-by-caller"
+
+    retained = list(instance._fallback_cookies or [])
+    assert len(retained) == 3
+    assert {cookie.domain for cookie in retained} == {".stan.com.au"}
+    assert {cookie.name for cookie in retained} == {"streamco_token", "streamco_device_id", "streamco_profileid"}
+    assert next(cookie.value for cookie in retained if cookie.name == "streamco_token") == cookie_value
+    assert list(instance.session.cookies) == []
+
+
+def test_cookie_fallback_validates_once_across_the_expiry_boundary(tmp_path: Path, monkeypatch: Any) -> None:
+    expiry = int(time.time()) + 3600
+    paired = encoded_session(expiry + 3600)
+    cookie_value = encoded_session(expiry)
+    exchanged = encoded_session(expiry + 7200)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": exchanged}),
+        ],
+    )
+    instance.authenticate(cookie_jar(cookie_value), None)
+    clock = iter([expiry - 1, expiry + 1])
+    monkeypatch.setattr(stan_module.time, "time", lambda: next(clock, expiry + 1))
+
+    assert instance._fallback_to_cookies(paired) is True
+    assert instance._paired is False
+    assert instance._cookie_token == cookie_value
+    assert instance._session_value == exchanged
+    assert instance._playback_token == exchanged
+    assert instance._fallback_cookies is None
+
+
+def test_successful_catalogue_authentication_rejection_repairs_pairing_without_cookies(tmp_path: Path) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    renewed = encoded_session(int(time.time()) + 10800)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    program = {"id": "7777", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}),
+            StubResponse({"jwToken": renewed}),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(None, None)
+
+    assert instance._program("7777") == program
+    assert instance._paired is True
+    assert instance._session_value == renewed
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["catalogue", "stream"])
+def test_old_rejection_keeps_a_concurrently_rotated_paired_session(
+    tmp_path: Path, monkeypatch: Any, stream: bool
+) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    rotated = encoded_session(int(time.time()) + 10800)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    endpoints = {**login_endpoints(), "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"}}
+    program = {"id": "7777", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path, [StubResponse(endpoints), StubResponse(None, status_code=401), StubResponse(program)]
+    )
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+    original_request = instance.session.request
+
+    def rotate(method: str, url: str, **kwargs: Any) -> StubResponse:
+        response = original_request(method, url, **kwargs)
+        if response.status_code == 401:
+            with instance._token_lock:
+                instance._session_value = instance._playback_token = rotated
+                instance._session_generation += 1
+        return response
+
+    monkeypatch.setattr(instance.session, "request", rotate)
+    if stream:
+        original_allocate = instance._get_tracks_variant_once
+        tracks = Tracks()
+        attempts: list[str] = []
+        instance.track_request.codecs = [Video.Codec.AVC]
+        instance.track_request.ranges = [Video.Range.SDR]
+        monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+
+        def allocate(title: Any, codec: Any, range_: Any) -> Tracks:
+            attempts.append(instance._session_value)
+            return original_allocate(title, codec, range_) if len(attempts) == 1 else tracks
+
+        monkeypatch.setattr(instance, "_get_tracks_variant_once", allocate)
+        assert isinstance(instance.get_tracks(Movie("7777", STAN, "Example")), Tracks)
+        assert attempts == [paired, rotated]
+    else:
+        assert instance._program("7777") == program
+    assert instance._paired is True
+    assert instance._session_value == rotated
+    assert list(instance.session.cookies) == []
+
+
+def test_cookie_validation_keeps_a_concurrently_rotated_paired_session(tmp_path: Path, monkeypatch: Any) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    rotated = encoded_session(int(time.time()) + 10800)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+    validate = instance._cookie_session_value
+
+    def validate_after_rotation(cookies: CookieJar | None) -> str:
+        value = validate(cookies)
+        with instance._token_lock:
+            instance._session_value = rotated
+            instance._playback_token = rotated
+            instance._cookie_token = rotated
+            instance._session_generation += 1
+        return value
+
+    monkeypatch.setattr(instance, "_cookie_session_value", validate_after_rotation)
+
+    assert instance._fallback_to_cookies(paired) is False
+    assert instance._paired is True
+    assert instance._session_value == rotated
+    assert instance._fallback_cookies is not None
+    assert list(instance.session.cookies) == []
+
+
+def test_cookie_transition_blocks_an_inflight_paired_renewal(tmp_path: Path, monkeypatch: Any) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    renewed = encoded_session(int(time.time()) + 10800)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+
+    def renew_during_transition(*_args: object, **_kwargs: object) -> str:
+        with instance._token_lock:
+            instance._session_transitioning = True
+            instance._session_generation += 1
+        return renewed
+
+    monkeypatch.setattr(stan_module, "renew_paired_token", renew_during_transition)
+
+    with pytest.raises(ValueError, match="session changed during renewal"):
+        instance._renew_playback_session()
+
+    assert instance._session_value == paired
+    assert instance._playback_token == paired
+
+
+def test_unusable_cookies_preserve_paired_stream_repair(tmp_path: Path, monkeypatch: Any) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    renewed = encoded_session(int(time.time()) + 3600)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    endpoints = {**login_endpoints(), "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"}}
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(endpoints), StubResponse(None, status_code=401), StubResponse({"jwToken": renewed})],
+    )
+    instance.authenticate(cookie_jar(encoded_session(1)), None)
+    attempts: list[str] = []
+    original = instance._get_tracks_variant_once
+    tracks = Tracks()
+
+    def allocate(title: Any, codec: Any, range_: Any) -> Tracks:
+        attempts.append(instance._session_value)
+        if len(attempts) == 1:
+            return original(title, codec, range_)
+        return tracks
+
+    monkeypatch.setattr(instance, "_get_tracks_variant_once", allocate)
+    instance.track_request.codecs = [Video.Codec.AVC]
+    instance.track_request.ranges = [Video.Range.SDR]
+    monkeypatch.setattr(instance, "_program", lambda _identifier: {})
+
+    assert isinstance(instance.get_tracks(Movie("7777", STAN, "Example")), Tracks)
+    assert attempts == [paired, renewed]
+    assert instance._paired is True
+    assert list(instance.session.cookies) == []
+
+
+@pytest.mark.parametrize("failure", [SessionDeniedError("renewal denied"), RenewalDeferred("renewal deferred")])
+def test_renewal_failure_cannot_trigger_cookie_fallback(tmp_path: Path, monkeypatch: Any, failure: ValueError) -> None:
+    write_paired_state(tmp_path / "stan-session.json", encoded_session(int(time.time()) + 7200))
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
+
+    def renew(*_args: object, **_kwargs: object) -> str:
+        raise failure
+
+    monkeypatch.setattr(instance, "_playback_session", renew)
+    with pytest.raises(type(failure), match=str(failure)):
+        instance._get_tracks_variant(Movie("7777", STAN, "Example"), Video.Codec.AVC, Video.Range.SDR)
+    assert instance._paired is True
+    assert list(instance.session.cookies) == []
+    assert len(instance.session.calls) == 1
+
+
+@pytest.mark.parametrize("cookie_value", [encoded_session(1), "malformed", ""], ids=["expired", "malformed", "empty"])
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        StubResponse(None, status_code=401),
+        StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}),
+    ],
+    ids=["http-401", "successful-auth-error"],
+)
+def test_unusable_cookies_do_not_block_paired_catalogue_repair(
+    tmp_path: Path, cookie_value: str, rejection: StubResponse
+) -> None:
+    paired = encoded_session(int(time.time()) + 7200)
+    renewed = encoded_session(int(time.time()) + 3600)
+    write_paired_state(tmp_path / "stan-session.json", paired)
+    program = {"id": "7777", "title": "Example", "programType": "movie"}
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            rejection,
+            StubResponse({"jwToken": renewed}),
+            StubResponse(program),
+        ],
+    )
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._program("7777") == program
+    assert instance._paired is True
+    assert instance._session_value == renewed
+    assert list(instance.session.cookies) == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        StubResponse({"errors": [{"code": "Streamco.Concurrency.LIMIT"}]}, status_code=403),
+        StubResponse({"errors": [{"code": "Streamco.Entitlement.DENIED"}]}, status_code=403),
+        StubResponse({"errors": [{"code": "Streamco.Region.DENIED"}]}, status_code=403),
+        StubResponse({"errors": [{"code": "Streamco.Catalogue.BAD_REQUEST"}]}, status_code=400),
+        StubResponse({"errors": [{"code": "Streamco.Catalogue.BAD_REQUEST"}]}, status_code=200),
+        NonJsonStubResponse(None, status_code=403),
+        StubResponse(None, status_code=503),
+    ],
+)
+def test_paired_non_authentication_denial_does_not_use_cookies(tmp_path: Path, response: StubResponse) -> None:
+    write_paired_state(tmp_path / "stan-session.json", encoded_session(int(time.time()) + 7200))
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints()), response])
+    cookies = cookie_jar(encoded_session(int(time.time()) + 3600))
+    instance.authenticate(cookies, None)
+
+    with pytest.raises(ValueError):
+        instance._program("7777")
+
+    assert instance._paired is True
+    assert instance._fallback_cookies is not cookies
+    assert len(list(instance._fallback_cookies or [])) == 3
     assert len(instance.session.calls) == 2
+    assert list(instance.session.cookies) == []
 
 
 def test_paired_playback_session_renews_near_expiry_and_persists(tmp_path: Path) -> None:

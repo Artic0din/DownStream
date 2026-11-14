@@ -15,6 +15,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Generator, Mapping
 from contextlib import nullcontext
+from copy import copy
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
@@ -47,6 +48,13 @@ from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred, StreamLease
 
 
 JsonObject = dict[str, object]
+
+
+class _PairedStreamRejected(RuntimeError):
+    def __init__(self, rejected_token: str) -> None:
+        super().__init__("Stan session expired or access was denied; export current Australian account cookies")
+        self.rejected_token = rejected_token
+
 
 # The Android TV device profile the pairing bootstrap presents, mirroring
 # the official TV app's DeviceSpec (reference/stan-androidtv-contract.md).
@@ -181,12 +189,22 @@ class STAN(Service):
         # persistence compares the file against it, not the in-memory token.
         self._persisted_state: JsonObject | None = None
         self._token_lock = threading.Lock()
+        self._session_transitioning = False
         self._endpoints: JsonObject = {}
         self._stream_leases: list[StreamLease] = []
         self._stream_cleanups: list[weakref.finalize] = []
+        self._fallback_cookies: CookieJar | None = None
         super().__init__(ctx)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+        fallback = CookieJar()
+        for cookie in cookies or []:
+            domain = cookie.domain.lstrip(".").lower()
+            if cookie.name in {"streamco_token", "streamco_device_id", "streamco_profileid"} and (
+                domain == "stan.com.au" or domain.endswith(".stan.com.au")
+            ):
+                fallback.set_cookie(copy(cookie))
+        self._fallback_cookies = fallback or None
         # A stored paired session is the durable identity: it survives cookie
         # exports and carries its own playback device. It is adopted first so
         # an expiring STAN.txt can never strand the account.
@@ -217,6 +235,11 @@ class STAN(Service):
                 # with the stan.com.au/activate code flow.
                 self._pair_interactively()
                 return
+        self._authenticate_cookies(cookies, self._cookie_session_value(cookies), credential)
+
+    @staticmethod
+    def _cookie_session_value(cookies: CookieJar | None) -> str:
+        session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
         try:
             payload_segment = session_value.split(".")[1]
             payload_segment += "=" * (-len(payload_segment) % 4)
@@ -228,7 +251,11 @@ class STAN(Service):
             raise ValueError("Stan requires current app.stan.com.au cookies in STAN.txt") from None
         if expiry <= time.time():
             raise ValueError("Stan session expired; sign in and export STAN.txt again")
+        return session_value
 
+    def _authenticate_cookies(
+        self, cookies: CookieJar | None, session_value: str, credential: Credential | None = None
+    ) -> None:
         # Read the identity cookies before touching any state: an unchanged
         # session cookie keeps its streams only when the playback identity it
         # carries is unchanged too.
@@ -303,6 +330,31 @@ class STAN(Service):
             self._playback_session()
         except ValueError:
             pass
+
+    def _fallback_to_cookies(self, rejected_token: str) -> bool:
+        with self._token_lock:
+            cookies = self._fallback_cookies
+            if not self._paired or self._session_value != rejected_token or not cookies:
+                return False
+        try:
+            session_value = self._cookie_session_value(cookies)
+        except ValueError:
+            return False
+        with self._token_lock:
+            if not self._paired or self._session_value != rejected_token or self._fallback_cookies is not cookies:
+                return False
+            self._fallback_cookies = None
+            self._session_transitioning = True
+            self._session_generation += 1
+        try:
+            logging.getLogger("STAN").info(
+                "Stan authentication path: cookie_fallback after paired authentication rejection"
+            )
+            self._authenticate_cookies(cookies, session_value)
+        finally:
+            with self._token_lock:
+                self._session_transitioning = False
+        return True
 
     def _load_endpoints(self) -> None:
         """Fetch the flat service configuration and its endpoint groups."""
@@ -724,7 +776,16 @@ class STAN(Service):
         self.close()
         title.data = self._program(str(title.id))
         try:
-            return self.get_tracks_for_variants(title, self._get_tracks_variant)
+            try:
+                return self.get_tracks_for_variants(title, self._get_tracks_variant)
+            except _PairedStreamRejected as error:
+                self.close()
+                if not self._fallback_to_cookies(error.rejected_token):
+                    self._repair_rejected_paired_session(error.rejected_token)
+                try:
+                    return self.get_tracks_for_variants(title, self._get_tracks_variant)
+                except _PairedStreamRejected as retry_error:
+                    raise ValueError(str(retry_error)) from None
         except Exception:
             self.close()
             raise
@@ -738,9 +799,11 @@ class STAN(Service):
         # generation; the adoption below and the renewal guard would then
         # accept the pre-re-auth credential and let it overwrite or rotate
         # past the freshly installed session (Kody review on #219). The
-        # renewal path needs no generation check beyond the snapshot: its
-        # token comparison catches the same swap.
+        # The generation check below also prevents an in-flight renewal from
+        # crossing a cookie fallback that keeps the same paired identity.
         with self._token_lock:
+            if self._session_transitioning:
+                raise RenewalDeferred("Stan session renewal deferred during authentication transition")
             token = self._playback_token or self._cookie_token
             generation = self._session_generation
         # Take the session-file lock before rotating: when another run holds
@@ -839,6 +902,8 @@ class STAN(Service):
                     (token == self._playback_token or token == self._cookie_token)
                     and self._paired
                     and self._device_id == client_id
+                    and self._session_generation == generation
+                    and not self._session_transitioning
                 )
                 identity_intact = identity_intact and self._paired_profile_id == profile_id
                 identity_intact = identity_intact and self._paired_device_id == device_id
@@ -1131,6 +1196,9 @@ class STAN(Service):
             lock.release()
 
     def _get_tracks_variant(self, title: Title_T, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
+        return self._get_tracks_variant_once(title, codec, range_)
+
+    def _get_tracks_variant_once(self, title: Title_T, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
         if range_ != Video.Range.SDR:
             raise ValueError("Stan web playback currently supports SDR video only")
         if codec is None or codec == Video.Codec.HEVC:
@@ -1473,7 +1541,35 @@ class STAN(Service):
                 capture_headers.update({str(name).lower(): value for name, value in response.headers.items()})
         except requests.RequestException:
             raise ValueError("Stan network request failed or returned invalid JSON") from None
-        if response.status_code in {401, 403} and rejected_token:
+        paired_stream = self._paired and data is not None and "jwToken" in data and provider_url.endswith("/streams")
+        rejected = False
+        if self._paired:
+            rejected = response.status_code == 401
+            if not rejected:
+                try:
+                    denial = response.json()
+                except (ValueError, json.JSONDecodeError):
+                    denial = None
+                errors = denial.get("errors") if isinstance(denial, dict) else None
+                rejected = isinstance(errors, list) and any(
+                    isinstance(error, dict) and error.get("code") == "Streamco.Login.UNAUTHORIZED" for error in errors
+                )
+            if not rejected and response.status_code in {401, 403}:
+                raise ValueError("Stan request was denied; check account access and title availability")
+            if rejected and paired_stream and data is not None:
+                # Rebuild the allocation as a web request instead of replaying the TV form.
+                raise _PairedStreamRejected(require_string(data.get("jwToken"), "rejected stream session"))
+            if rejected and rejected_token and self._fallback_to_cookies(rejected_token):
+                return self._request_json(
+                    method,
+                    provider_url,
+                    params=params,
+                    data=data,
+                    headers=headers,
+                    capture_headers=capture_headers,
+                    _retry_paired_denial=False,
+                )
+        if rejected_token and rejected:
             self._repair_rejected_paired_session(rejected_token)
             retry_params = dict(params) if params is not None else {}
             if "jwToken" not in retry_params and (data is None or "jwToken" not in data):
