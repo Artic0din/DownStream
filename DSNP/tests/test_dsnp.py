@@ -1060,9 +1060,18 @@ def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
     }
 
 
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        "invalid refresh token",
+        "Encrypted JWT rejected: XChaCha20Poly1305 decryption failed: "
+        "java.security.GeneralSecurityException: invalid MAC",
+    ],
+)
 def test_authenticate_falls_back_once_after_saved_pairing_is_rejected(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    rejection: str,
 ) -> None:
     session_file = session_file_config(
         tmp_path / "dsnp-session.json",
@@ -1081,7 +1090,7 @@ def test_authenticate_falls_back_once_after_saved_pairing_is_rejected(
     ) -> dict[str, object]:
         events.append(operation)
         if operation == "refreshToken":
-            raise ValueError("invalid refresh token")
+            raise ValueError(rejection)
         return {"authenticated": True}
 
     with (

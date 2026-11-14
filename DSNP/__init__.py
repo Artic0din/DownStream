@@ -304,7 +304,10 @@ class DSNP(Service):
         except requests.RequestException as error:
             raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
         except ValueError as error:
-            if str(error).strip().casefold() == "invalid refresh token":
+            message = str(error).strip().casefold()
+            if message == "invalid refresh token" or (
+                "encrypted jwt rejected:" in message and "decryption failed:" in message
+            ):
                 return None
             raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
 
