@@ -1552,7 +1552,12 @@ class STAN(Service):
                     denial = None
                 errors = denial.get("errors") if isinstance(denial, dict) else None
                 rejected = isinstance(errors, list) and any(
-                    isinstance(error, dict) and error.get("code") == "Streamco.Login.UNAUTHORIZED" for error in errors
+                    isinstance(error, dict)
+                    and (
+                        error.get("code") == "Streamco.Login.UNAUTHORIZED"
+                        or (paired_stream and error.get("code") == "Streamco.Concurrency.InvalidMPXToken")
+                    )
+                    for error in errors
                 )
             if not rejected and response.status_code in {401, 403}:
                 raise ValueError("Stan request was denied; check account access and title availability")

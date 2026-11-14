@@ -2081,10 +2081,18 @@ def test_paired_stream_denial_rebuilds_its_form_after_repair(monkeypatch: Any, t
     assert instance.session.calls[2][2]["data"]["jwToken"] == "repaired-playback"
 
 
-@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize(
+    ("status", "rejection_code"),
+    [
+        (401, "Streamco.Login.UNAUTHORIZED"),
+        (403, "Streamco.Login.UNAUTHORIZED"),
+        (403, "Streamco.Concurrency.InvalidMPXToken"),
+    ],
+    ids=["http-401", "explicit-login-rejection", "invalid-paired-stream-token"],
+)
 @pytest.mark.parametrize("retry_denied", [False, True])
 def test_paired_stream_rejection_falls_back_to_cookies_once(
-    monkeypatch: Any, tmp_path: Path, status: int, retry_denied: bool
+    monkeypatch: Any, tmp_path: Path, status: int, rejection_code: str, retry_denied: bool
 ) -> None:
     paired = encoded_session(int(time.time()) + 7200)
     exchanged = encoded_session(int(time.time()) + 3600)
@@ -2100,7 +2108,7 @@ def test_paired_stream_rejection_falls_back_to_cookies_once(
         tmp_path,
         [
             StubResponse(endpoints),
-            StubResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=status),
+            StubResponse({"errors": [{"code": rejection_code}]}, status_code=status),
             StubResponse(endpoints),
             StubResponse(profiles_response()),
             StubResponse({"jwToken": exchanged}),
@@ -2531,6 +2539,7 @@ def test_unusable_cookies_do_not_block_paired_catalogue_repair(
     "response",
     [
         StubResponse({"errors": [{"code": "Streamco.Concurrency.LIMIT"}]}, status_code=403),
+        StubResponse({"errors": [{"code": "Streamco.Concurrency.InvalidMPXToken"}]}, status_code=403),
         StubResponse({"errors": [{"code": "Streamco.Entitlement.DENIED"}]}, status_code=403),
         StubResponse({"errors": [{"code": "Streamco.Region.DENIED"}]}, status_code=403),
         StubResponse({"errors": [{"code": "Streamco.Catalogue.BAD_REQUEST"}]}, status_code=400),
