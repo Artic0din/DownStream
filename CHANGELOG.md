@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Retried Amazon Prime Video requests once through retained provider cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried HBO Max requests once through retained browser cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried Stan catalogue and stream requests once through retained browser cookies after confirmed paired-session rejection, including the protected-stream invalid-token response, while releasing outgoing leases before switching to the web playback identity.
+- Sent Stan TV session renewal with the provider's `tz` field so approved device pairing completes successfully.
 - Reported Disney+ credential login alongside pairing and recognized both legacy and encrypted-token saved-session rejections before transitioning once to credentials.
 - Tried Netflix browser cookies before account credentials and retried once through Android/MSL only when MSL classified a user-authentication rejection.
 - Routed every TV pairing approval through the transient core channel, including 7plus, so approval URLs and codes do not enter provider output or durable logs.

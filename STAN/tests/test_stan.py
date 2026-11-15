@@ -3048,8 +3048,30 @@ def test_paired_renewal_rejects_a_denied_session() -> None:
     session = StubSession([StubResponse({"errors": []}, status_code=403)])
     with pytest.raises(SessionDeniedError, match="re-pair"):
         renew_paired_token(
-            session, "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"}, "token", "profile"
+            session,
+            "https://api.stan.com.au/login/v1",
+            {"appName": "Stan-AndroidTV", "timezone": "Australia/Melbourne"},
+            "token",
+            "profile",
         )
+
+
+def test_paired_renewal_uses_the_tv_timezone_field() -> None:
+    session = StubSession([StubResponse({"jwToken": "renewed-token"})])
+
+    assert (
+        renew_paired_token(
+            session,
+            "https://api.stan.com.au/login/v1",
+            {"appName": "Stan-AndroidTV", "timezone": "Australia/Melbourne"},
+            "paired-token",
+            "profile",
+        )
+        == "renewed-token"
+    )
+    fields = session.calls[0][2]["data"]
+    assert fields["tz"] == "Australia/Melbourne"
+    assert "timezone" not in fields
 
 
 def test_pairing_poll_treats_transient_denials_as_pending() -> None:

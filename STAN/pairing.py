@@ -130,6 +130,7 @@ def renew_paired_token(
     """
     url = f"{_login_url(login_url)}/sessions/app"
     fields: dict[str, str] = dict(device)
+    fields["tz"] = fields.pop("timezone")
     fields["jwToken"] = jw_token
     fields["profileId"] = profile_id
     response = _form_post(session, url, fields)
