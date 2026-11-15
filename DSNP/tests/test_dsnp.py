@@ -893,11 +893,14 @@ def test_authenticate_uses_emailed_otp_when_disney_requires_it() -> None:
     assert service._authorization == "Bearer profile-access"
 
 
-def test_authenticate_with_credentials_bypasses_the_stored_session(tmp_path: Path) -> None:
-    # An explicitly supplied credential identifies the intended account; the
-    # stored session may belong to a different account and must not win.
+def test_authenticate_with_credentials_bypasses_a_differently_labelled_session(tmp_path: Path) -> None:
+    # A session known to belong to another account must not win over the
+    # explicitly configured credential fallback.
     session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    session_file.write_text(
+        json.dumps({"refresh_token": "stored-refresh", "method": "pairing", "account": "other@example.test"}),
+        encoding="utf-8",
+    )
     os.chmod(session_file, 0o600)
     home = "https://www.disneyplus.com"
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
@@ -1003,6 +1006,65 @@ def test_restore_ignores_a_session_owned_by_another_user(
 
     with patch.object(service, "_graphql", side_effect=lambda *_args, **_kwargs: pytest.fail("refresh attempted")):
         assert service._restore_session("client-key") is None
+
+
+def test_authenticate_with_credentials_restores_an_unlabelled_paired_session(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(
+        json.dumps({"refresh_token": "stored-refresh", "method": "pairing"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = service_with(
+        FakeSession(
+            {
+                ("GET", "https://www.disneyplus.com"): FakeResponse(
+                    text='{"clientId":"disney-web","clientApiKey":"client-key"}'
+                )
+            }
+        )
+    )
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    refreshed = {
+        "extensions": {
+            "sdk": {
+                "token": {
+                    "accessToken": "restored-session",
+                    "refreshToken": "rotated-refresh",
+                }
+            }
+        }
+    }
+
+    with (
+        patch.object(service, "_graphql", return_value=refreshed) as refresh,
+        patch.object(
+            service,
+            "_graphql_response",
+            side_effect=AssertionError("registered a device instead of restoring pairing"),
+        ),
+    ):
+        service.authenticate(credential=Credential("person@example.com", "test-value"))
+
+    assert service._authorization == "Bearer restored-session"
+    refresh.assert_called_once()
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["method"] == "pairing"
+    assert "account" not in stored
+
+
+def test_restore_rejects_an_unlabelled_credential_session_for_a_configured_account(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(
+        json.dumps({"refresh_token": "stored-refresh", "method": "credentials"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    with patch.object(service, "_graphql", side_effect=AssertionError("refreshed an unlabelled credential session")):
+        assert service._restore_session("client-key", account="viewer@example.test") is None
 
 
 def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog: pytest.LogCaptureFixture) -> None:
@@ -1387,11 +1449,12 @@ def test_authenticate_with_credentials_reuses_a_session_labelled_for_the_same_ac
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert operations == ["refreshToken"]
     assert session.calls[1][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
-    # The label is rewritten with the credential's canonical casing.
+    # A paired session keeps its provider-approved account label rather than
+    # relabelling it from the fallback credential.
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "rotated-refresh",
         "method": "pairing",
-        "account": "viewer@example.test",
+        "account": "Viewer@Example.test",
     }
 
 
@@ -1457,7 +1520,10 @@ def test_authenticate_restore_preserves_the_account_label_without_credentials(tm
 
 def test_authenticate_with_credentials_ignores_a_stale_stored_session(tmp_path: Path) -> None:
     session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text(json.dumps({"refresh_token": "stale-refresh"}), encoding="utf-8")
+    session_file.write_text(
+        json.dumps({"refresh_token": "stale-refresh", "method": "credentials"}),
+        encoding="utf-8",
+    )
     os.chmod(session_file, 0o600)
     home = "https://www.disneyplus.com"
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"

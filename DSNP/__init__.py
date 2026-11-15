@@ -213,8 +213,8 @@ class DSNP(Service):
         client_id, client_key = self._web_client()
         self._set_bamsdk_headers(client_id)
 
-        # An explicitly supplied credential identifies the intended account; a
-        # stored session is reused only when it is labelled for that account.
+        # An explicitly supplied credential identifies the fallback account.
+        # Pairing remains first; credential sessions require a matching label.
         account_label = credential.username if credential else None
         session_path = self._session_path()
         lock = (
@@ -293,7 +293,7 @@ class DSNP(Service):
             self._store_session(
                 authenticated,
                 method=method,
-                account=account_label,
+                account=account_label if method == "credentials" else None,
                 keep_label=restored_session,
                 evict_on_failure=fresh_credential_login,
             )
@@ -329,9 +329,12 @@ class DSNP(Service):
                 raise ValueError("invalid stored account")
         except (OSError, TypeError, ValueError):
             return None
-        if account is not None and (not isinstance(stored_account, str) or stored_account.lower() != account.lower()):
-            # The stored session belongs to another account (or predates account
-            # labelling); refreshing it would sign the wrong account back in.
+        if account is not None and (
+            (method == "credentials" and stored_account is None)
+            or (stored_account is not None and stored_account.lower() != account.lower())
+        ):
+            # Credential sessions require a matching account label. Pairing
+            # predates labels, but a known mismatch must still be rejected.
             return None
         try:
             self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method=method))
