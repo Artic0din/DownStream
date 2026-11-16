@@ -4,11 +4,9 @@ client:
   user_agent: "Dalvik/2.1.0 (Linux; U; Android 12; SHIELD Android TV Build/SR1A.211012.001)"
 
 auth:
-  device_code_url: "https://auth.streamotion.com.au/oauth/device/code"
-  token_url: "https://auth.streamotion.com.au/oauth/token"
-  client_id: "QQdtPlVtx1h9BkO09BDM2OrFi5vTPCty" # gitleaks:allow - public Android TV OAuth client ID
-  audience: "streamotion.com.au"
-  scope: "openid offline_access drm:low"
+  pairing_url: "https://second-screen.ar.indazn.com/v2/subscribe/qr"
+  pairing_status_url: "https://second-screen.ar.indazn.com/v1/subscribed/"
+  approval_url: "https://binge.com.au/signin/device/{}"
 
 endpoints:
   rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"

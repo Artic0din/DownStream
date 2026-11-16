@@ -224,10 +224,10 @@ services:
     session_file: /home/user/.config/unshackle/binge-session.json
 ```
 
-On the first BINGE run, open the Hubbl approval URL from the transient approval prompt and confirm its TV code.
-BINGE stores the approved OAuth session with mode `0600` and renews it automatically.
+On the first BINGE run, open the Binge approval URL from the transient approval prompt and confirm the device.
+BINGE stores the approved renewable playback session with mode `0600`.
 If the provider denies a stored session, BINGE starts a fresh pairing flow.
-Existing session files created by `BINGE.bootstrap` remain supported.
+Existing playback session files created by `BINGE.bootstrap` remain supported; obsolete OAuth session files are repaired through the current pairing flow.
 
 > [!WARNING]
 Keep the session file private because it contains renewable account access.

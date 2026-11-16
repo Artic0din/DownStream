@@ -41,7 +41,7 @@ from session_files import (
 )
 
 from .lease import PlaybackLease, RefreshDeferred
-from .pairing import DevicePairing, OAuthRenewalDeniedError, OAuthTokens
+from .pairing import DevicePairing
 
 
 JsonObject = dict[str, object]
@@ -129,7 +129,6 @@ class BINGE(Service):
         self.access_token = ""
         self.dazn_id = ""
         self.device_id = ""
-        self._oauth_refresh_token: str | None = None
         self._token_expiry: float | None = None
         self._token_lock = threading.Lock()
         # The token this run last read from or wrote to the session file; a
@@ -284,16 +283,30 @@ class BINGE(Service):
             self.access_token = require_string(state.get("token"), "session token")
             self.device_id = require_string(state.get("device_id"), "session device")
             self._stored_token = self.access_token
-            stored_oauth_refresh_token = state.get("oauth_refresh_token")
-            self._oauth_refresh_token = (
-                require_string(stored_oauth_refresh_token, "OAuth refresh token")
-                if stored_oauth_refresh_token is not None
-                else None
-            )
-            if self._oauth_refresh_token is not None:
-                self._install_token(self.access_token)
+            requires_current_pairing = state.get("oauth_refresh_token") is not None
         except (TypeError, ValueError):
             raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
+        if not requires_current_pairing and not session_was_paired:
+            try:
+                self._install_token(self.access_token)
+            except ValueError:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                self._pair_interactively(session_path, self._stored_token)
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+                )
+                return
+        if requires_current_pairing:
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+            )
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+            self._pair_interactively(session_path, self._stored_token)
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            return
         if session_was_paired:
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
             return
@@ -313,16 +326,7 @@ class BINGE(Service):
         except _SessionFileLockError:
             raise
         except (ValueError, requests.RequestException):
-            if (
-                self._oauth_refresh_token is None
-                or self._token_expiry is None
-                or self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS
-            ):
-                raise
-            logging.getLogger("BINGE").warning(
-                "Binge session renewal is temporarily unavailable; using the saved access token"
-            )
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            raise
         except OSError as error:
             # #169: the refreshed token is already in memory; a failed write
             # must not kill the run with only the old token on disk.
@@ -342,32 +346,29 @@ class BINGE(Service):
         ):
             if self._adopt_saved_pairing(session_path, replaced_token):
                 return
+            self.device_id = str(uuid.uuid4())
             pairing_session = requests.Session()
             try:
                 pairing = self._device_pairing(pairing_session)
                 try:
                     pairing.start()
-                    paired_tokens = self.wait_for_approval(
+                    paired_token = self.wait_for_approval(
                         f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
                         pairing.poll,
                         timeout=pairing.expires_in,
                         interval=pairing.interval,
                     )
-                    renewed_tokens = pairing.renew(paired_tokens.refresh_token)
                 finally:
                     pairing.close()
             finally:
                 pairing_session.close()
-            self.device_id = str(uuid.uuid4())
-            self._install_token(renewed_tokens.access_token)
-            self._oauth_refresh_token = renewed_tokens.refresh_token
+            self._install_token(paired_token)
             if self._adopt_saved_pairing(session_path, replaced_token):
                 return
             self._write_session_state(
                 session_path,
                 {
                     "token": self.access_token,
-                    "oauth_refresh_token": renewed_tokens.refresh_token,
                     "device_id": self.device_id,
                 },
             )
@@ -377,17 +378,13 @@ class BINGE(Service):
         state = read_private_json(session_path)
         if state is None:
             return False
+        if state.get("oauth_refresh_token") is not None:
+            return False
         stored_token = require_string(state.get("token"), "session token")
         if replaced_token is not None and stored_token == replaced_token:
             return False
         self._install_token(stored_token)
         self.device_id = require_string(state.get("device_id"), "session device")
-        stored_oauth_refresh_token = state.get("oauth_refresh_token")
-        self._oauth_refresh_token = (
-            require_string(stored_oauth_refresh_token, "OAuth refresh token")
-            if stored_oauth_refresh_token is not None
-            else None
-        )
         self._stored_token = stored_token
         return True
 
@@ -399,14 +396,20 @@ class BINGE(Service):
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
         pairing_session.proxies.update(self.session.proxies)
         pairing_session.trust_env = bool(getattr(self.session, "trust_env", False))
+        client = require_object(self.config.get("client"), "client configuration")
+        pairing_session.headers.update(
+            {
+                "User-Agent": require_string(client.get("user_agent"), "user agent"),
+                "X-BRAND": "binge",
+            }
+        )
         auth = require_object(self.config.get("auth"), "authentication configuration")
         return DevicePairing(
             pairing_session,
-            device_code_url=require_string(auth.get("device_code_url"), "device-code endpoint"),
-            token_url=require_string(auth.get("token_url"), "token endpoint"),
-            client_id=require_string(auth.get("client_id"), "OAuth client ID"),
-            audience=require_string(auth.get("audience"), "OAuth audience"),
-            scope=require_string(auth.get("scope"), "OAuth scope"),
+            start_url=require_string(auth.get("pairing_url"), "pairing endpoint"),
+            status_url=require_string(auth.get("pairing_status_url"), "pairing status endpoint"),
+            approval_url=require_string(auth.get("approval_url"), "approval URL"),
+            device_id=self.device_id,
         )
 
     def _session_path(self) -> Path:
@@ -453,20 +456,6 @@ class BINGE(Service):
         auth = require_object(refreshed.get("AuthToken"), "renewed session")
         return require_string(auth.get("Token"), "renewed session token")
 
-    def _renew_oauth_session(self, refresh_token: str) -> OAuthTokens:
-        pairing_session = requests.Session()
-        try:
-            pairing = self._device_pairing(pairing_session)
-            try:
-                try:
-                    return pairing.renew(refresh_token)
-                except OAuthRenewalDeniedError:
-                    raise _SessionDeniedError("Binge OAuth session was denied") from None
-            finally:
-                pairing.close()
-        finally:
-            pairing_session.close()
-
     def _refresh_session_locked(self, lock_wait: float = -1) -> bool:
         """Body of _refresh_session; the caller must hold _token_lock.
 
@@ -489,12 +478,8 @@ class BINGE(Service):
         try:
             state = self._read_session_state(session_path)
             stored_token = state.get("token")
-            stored_oauth_refresh_token = state.get("oauth_refresh_token")
-            oauth_refresh_token = (
-                require_string(stored_oauth_refresh_token, "OAuth refresh token")
-                if stored_oauth_refresh_token is not None
-                else None
-            )
+            if state.get("oauth_refresh_token") is not None:
+                raise _SessionDeniedError("Binge session requires current device pairing")
             if self._stored_token and isinstance(stored_token, str) and stored_token != self._stored_token:
                 # Another run rotated the session since this one last read or
                 # wrote the file; its token is current, and refreshing would
@@ -505,19 +490,10 @@ class BINGE(Service):
                 self._install_token(stored_token)
                 self.device_id = stored_device
                 self._stored_token = stored_token
-                self._oauth_refresh_token = oauth_refresh_token
                 if self._token_expiry is None or self._token_expiry > time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
                     return True
                 # The adopted token is itself expiring: refresh with it.
-            else:
-                oauth_refresh_token = getattr(self, "_oauth_refresh_token", None)
-            if oauth_refresh_token is None:
-                self._install_token(self._request_legacy_token())
-            else:
-                renewed_tokens = self._renew_oauth_session(oauth_refresh_token)
-                self._install_token(renewed_tokens.access_token)
-                self._oauth_refresh_token = renewed_tokens.refresh_token
-                state["oauth_refresh_token"] = renewed_tokens.refresh_token
+            self._install_token(self._request_legacy_token())
             state["token"] = self.access_token
             self._write_session_state(session_path, state)
             self._stored_token = self.access_token

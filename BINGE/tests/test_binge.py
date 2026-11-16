@@ -21,7 +21,6 @@ import BINGE as binge_module
 import BINGE.lease as lease_module
 from BINGE import BINGE
 from BINGE.lease import PlaybackLease, RefreshDeferred
-from BINGE.pairing import OAuthRenewalDeniedError, OAuthTokens
 from langcodes import Language
 from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
@@ -39,16 +38,15 @@ PLAYBACK_URL = "https://api.playback.indazn.com/v5/Playback"
 REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
 CONCURRENCY_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"
 SEARCH_URL = "https://search-binge.discovery.indazn.com/v1/search"
-AUTH_DEVICE_CODE_URL = "https://auth.streamotion.com.au/oauth/device/code"
-AUTH_TOKEN_URL = "https://auth.streamotion.com.au/oauth/token"
+PAIRING_URL = "https://second-screen.ar.indazn.com/v2/subscribe/qr"
+PAIRING_STATUS_URL = "https://second-screen.ar.indazn.com/v1/subscribed/"
+APPROVAL_URL = "https://binge.com.au/signin/device/{}"
 
 CONFIG: dict[str, object] = {
     "auth": {
-        "device_code_url": AUTH_DEVICE_CODE_URL,
-        "token_url": AUTH_TOKEN_URL,
-        "client_id": "public-client-id",
-        "audience": "streamotion.com.au",
-        "scope": "openid offline_access drm:low",
+        "pairing_url": PAIRING_URL,
+        "pairing_status_url": PAIRING_STATUS_URL,
+        "approval_url": APPROVAL_URL,
     },
     "client": {
         "app_version": "0.150.3",
@@ -182,8 +180,7 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    paired_token = "bootstrap-access-token"
-    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_100)
+    paired_token = fake_jwt(user="user-id", exp=4_000_000_100)
     session = FakeSession()
     service = make_service("asset", session)
     session_file = tmp_path / "binge-session.json"
@@ -193,6 +190,7 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
     class PairingSession:
         def __init__(self) -> None:
             self.closed = False
+            self.headers: dict[str, str] = {}
             self.proxies: dict[str, str] = {}
 
         def close(self) -> None:
@@ -203,8 +201,8 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
     pairing_sessions: list[object] = []
 
     class FakePairing:
-        code = "ABCD-EFGH"
-        approval_url = "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
+        code = "session-id"
+        approval_url = "https://binge.com.au/signin/device/session-id"
         expires_in = 900
         interval = 5
 
@@ -214,12 +212,8 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
         def start(self) -> None:
             pass
 
-        def poll(self) -> OAuthTokens:
-            return OAuthTokens(paired_token, "paired-refresh-token")
-
-        def renew(self, refresh_token: str) -> OAuthTokens:
-            assert refresh_token == "paired-refresh-token"
-            return OAuthTokens(refreshed_token, refresh_token)
+        def poll(self) -> str:
+            return paired_token
 
         def close(self) -> None:
             pass
@@ -230,15 +224,12 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
 
     service.authenticate()
 
-    assert prompts == [
-        "Open https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH to approve Binge code ABCD-EFGH"
-    ]
+    assert prompts == ["Open https://binge.com.au/signin/device/session-id to approve Binge code session-id"]
     assert pairing_sessions == [pairing_session]
     assert pairing_session.closed
-    assert service.access_token == refreshed_token
+    assert service.access_token == paired_token
     assert json.loads(session_file.read_text()) == {
-        "token": refreshed_token,
-        "oauth_refresh_token": "paired-refresh-token",
+        "token": paired_token,
         "device_id": ANY,
     }
     assert session_file.stat().st_mode & 0o777 == 0o600
@@ -249,8 +240,7 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
     monkeypatch: pytest.MonkeyPatch,
     authentication_observations: list[object],
 ) -> None:
-    paired_token = fake_jwt(user="user-id", exp=4_000_000_000)
-    refreshed_token = fake_jwt(user="user-id", exp=4_000_000_100)
+    paired_token = fake_jwt(user="user-id", exp=4_000_000_100)
     session = FakeSession()
     session.add(
         "POST",
@@ -259,12 +249,12 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
     )
     service = make_service("asset", session)
     service.observe_authentication = authentication_observations.append
-    session_file = make_session_file(tmp_path, service)
+    session_file = make_session_file(tmp_path, service, token=fake_jwt(user="saved-user-id"))
     monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
 
     class FakePairing:
-        code = "ABCD-EFGH"
-        approval_url = "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
+        code = "session-id"
+        approval_url = "https://binge.com.au/signin/device/session-id"
         expires_in = 900
         interval = 5
 
@@ -274,12 +264,8 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
         def start(self) -> None:
             pass
 
-        def poll(self) -> OAuthTokens:
-            return OAuthTokens(paired_token, "paired-refresh-token")
-
-        def renew(self, refresh_token: str) -> OAuthTokens:
-            assert refresh_token == "paired-refresh-token"
-            return OAuthTokens(refreshed_token, refresh_token)
+        def poll(self) -> str:
+            return paired_token
 
         def close(self) -> None:
             pass
@@ -289,10 +275,10 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
 
     service.authenticate()
 
-    assert service.access_token == refreshed_token
+    assert service.access_token == paired_token
     stored_session = json.loads(session_file.read_text())
-    assert stored_session["token"] == refreshed_token
-    assert stored_session["oauth_refresh_token"] == "paired-refresh-token"
+    assert stored_session["token"] == paired_token
+    assert "oauth_refresh_token" not in stored_session
     assert authentication_observations[0].available_methods == service.AUTH_METHODS
     assert [item.state.value for item in authentication_observations] == [
         "ready",
@@ -304,17 +290,65 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
     ]
 
 
-def test_authenticate_renews_an_oauth_session(
+def test_authenticate_repairs_a_malformed_saved_token_by_pairing_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    paired_token = fake_jwt(user="user-id", exp=4_000_000_100)
+    session_file = tmp_path / "session.json"
+    session_file.write_text(json.dumps({"token": "malformed", "device_id": "device-id"}))
+    session_file.chmod(0o600)
+    service = make_service("show-id", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    service.observe_authentication = authentication_observations.append
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    class FakePairing:
+        code = "session-id"
+        approval_url = "https://binge.com.au/signin/device/session-id"
+        expires_in = 600
+        interval = 5
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> str:
+            return paired_token
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
+    service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
+
+    service.authenticate()
+
+    assert service.access_token == paired_token
+    assert json.loads(session_file.read_text()) == {
+        "token": paired_token,
+        "device_id": ANY,
+    }
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
+
+
+def test_authenticate_repairs_an_obsolete_oauth_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    initial_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_000)
-    renewed_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_100)
+    obsolete_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_000)
+    paired_token = fake_jwt(user="user-id", exp=4_000_000_100)
     session_file = tmp_path / "session.json"
     session_file.write_text(
         json.dumps(
             {
-                "token": initial_token,
+                "token": obsolete_token,
                 "oauth_refresh_token": "saved-refresh-token",
                 "device_id": "device-id",
             }
@@ -324,110 +358,44 @@ def test_authenticate_renews_an_oauth_session(
     service = make_service("show-id", FakeSession())
     service.config = {**CONFIG, "session_file": str(session_file)}
     monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        service,
-        "_renew_oauth_session",
-        lambda refresh_token: OAuthTokens(renewed_token, refresh_token),
-    )
-
-    service.authenticate()
-
-    stored_session = json.loads(session_file.read_text())
-    assert service.access_token == renewed_token
-    assert service.dazn_id == "auth0|user-id"
-    assert stored_session["token"] == renewed_token
-    assert stored_session["oauth_refresh_token"] == "saved-refresh-token"
-
-
-def test_oauth_refresh_keeps_a_rotated_credential_after_a_write_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    initial_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_000)
-    first_renewed_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_100)
-    second_renewed_token = fake_jwt(sub="auth0|user-id", exp=4_000_000_200)
-    session_file = tmp_path / "session.json"
-    session_file.write_text(
-        json.dumps(
-            {
-                "token": initial_token,
-                "oauth_refresh_token": "saved-refresh-token",
-                "device_id": "device-id",
-            }
-        )
-    )
-    session_file.chmod(0o600)
-    service = make_service("show-id", FakeSession())
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    service._stored_token = initial_token
-    service._oauth_refresh_token = "saved-refresh-token"
-    refresh_credentials: list[str] = []
-
-    def renew(refresh_token: str) -> OAuthTokens:
-        refresh_credentials.append(refresh_token)
-        if len(refresh_credentials) == 1:
-            return OAuthTokens(first_renewed_token, "rotated-refresh-token")
-        return OAuthTokens(second_renewed_token, "rotated-refresh-token")
-
-    monkeypatch.setattr(service, "_renew_oauth_session", renew)
-    real_write = service._write_session_state
-    write_attempts = 0
-
-    def fail_once(path: Path, state: dict[str, object]) -> None:
-        nonlocal write_attempts
-        write_attempts += 1
-        if write_attempts == 1:
-            raise OSError("disk full")
-        real_write(path, state)
-
-    monkeypatch.setattr(service, "_write_session_state", fail_once)
-
-    with pytest.raises(OSError, match="disk full"):
-        service._refresh_session()
-    service._refresh_session()
-
-    assert refresh_credentials == ["saved-refresh-token", "rotated-refresh-token"]
-    stored_session = json.loads(session_file.read_text())
-    assert stored_session["token"] == second_renewed_token
-    assert stored_session["oauth_refresh_token"] == "rotated-refresh-token"
-
-
-def test_oauth_renewal_denial_becomes_a_repairable_session_denial(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = make_service("show-id", FakeSession())
-
-    class PairingSession:
-        closed = False
-        proxies: dict[str, str] = {}
-
-        def close(self) -> None:
-            self.closed = True
 
     class FakePairing:
-        def renew(self, _refresh_token: str) -> OAuthTokens:
-            raise OAuthRenewalDeniedError("denied")
+        code = "session-id"
+        approval_url = "https://binge.com.au/signin/device/session-id"
+        expires_in = 600
+        interval = 5
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> str:
+            return paired_token
 
         def close(self) -> None:
             pass
 
-    pairing_session = PairingSession()
-    monkeypatch.setattr(binge_module.requests, "Session", lambda: pairing_session)
     monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
+    service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
 
-    with pytest.raises(binge_module._SessionDeniedError):
-        service._renew_oauth_session("revoked-refresh-token")
+    service.authenticate()
 
-    assert pairing_session.closed
+    stored_session = json.loads(session_file.read_text())
+    assert service.access_token == paired_token
+    assert service.dazn_id == "user-id"
+    assert stored_session == {
+        "token": paired_token,
+        "device_id": ANY,
+    }
 
 
 def test_authenticate_refreshes_the_private_session_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    saved_token = fake_jwt(user="saved-user-id")
     refreshed_token = fake_jwt(user="user-id")
     session_file = tmp_path / "session.json"
-    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
+    session_file.write_text(json.dumps({"token": saved_token, "device_id": "device-id", "profile": "adult"}))
     session_file.chmod(0o600)
     session = FakeSession()
     session.add(
@@ -457,8 +425,9 @@ def test_authenticate_refreshes_the_private_session_file(
             {
                 "json": {"DeviceId": "device-id"},
                 "headers": {
-                    "Authorization": "Bearer old-token",
+                    "Authorization": f"Bearer {saved_token}",
                     "X-BRAND": "binge",
+                    "X-DAZNID": "saved-user-id",
                     "x-correlation-id": ANY,
                     "x-dazn-device": "device-id",
                 },
@@ -472,8 +441,9 @@ def test_authenticate_does_not_treat_lock_failure_as_a_persistence_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    saved_token = fake_jwt(user="saved-user-id")
     session_file = tmp_path / "session.json"
-    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id"}))
+    session_file.write_text(json.dumps({"token": saved_token, "device_id": "device-id"}))
     session_file.chmod(0o600)
     service = make_service("show-id", FakeSession())
     service.config = {**CONFIG, "session_file": str(session_file)}
@@ -535,31 +505,27 @@ def test_pairing_adopts_a_session_installed_while_approval_is_pending(
     service.config = {**CONFIG, "session_file": str(session_file)}
 
     class FakePairing:
-        code = "ABCD-EFGH"
-        approval_url = "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
+        code = "session-id"
+        approval_url = "https://binge.com.au/signin/device/session-id"
         expires_in = 900
         interval = 5
 
         def start(self) -> None:
             pass
 
-        def poll(self) -> OAuthTokens:
-            return OAuthTokens(paired_token, "paired-refresh-token")
-
-        def renew(self, refresh_token: str) -> OAuthTokens:
-            return OAuthTokens(paired_token, refresh_token)
+        def poll(self) -> str:
+            return paired_token
 
         def close(self) -> None:
             pass
 
     monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
 
-    def approve(_prompt: str, poll: Callable[[], OAuthTokens], **_kwargs: object) -> OAuthTokens:
+    def approve(_prompt: str, poll: Callable[[], str], **_kwargs: object) -> str:
         session_file.write_text(
             json.dumps(
                 {
                     "token": installed_token,
-                    "oauth_refresh_token": "installed-refresh-token",
                     "device_id": "installed-device",
                 }
             ),
@@ -574,11 +540,9 @@ def test_pairing_adopts_a_session_installed_while_approval_is_pending(
 
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "token": installed_token,
-        "oauth_refresh_token": "installed-refresh-token",
         "device_id": "installed-device",
     }
     assert service.access_token == installed_token
-    assert service._oauth_refresh_token == "installed-refresh-token"
     assert service.device_id == "installed-device"
 
 
@@ -605,7 +569,6 @@ def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
         json.dumps(
             {
                 "token": saved_token,
-                "oauth_refresh_token": "saved-refresh-token",
                 "device_id": "saved-device",
             }
         ),
@@ -623,60 +586,7 @@ def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
     service._pair_interactively(session_file)
 
     assert service.access_token == saved_token
-    assert service._oauth_refresh_token == "saved-refresh-token"
     assert service.device_id == "saved-device"
-
-
-@pytest.mark.parametrize(
-    "renewal_error",
-    [
-        ValueError("temporary Auth0 failure"),
-        binge_module.requests.ConnectionError("connection failed"),
-    ],
-    ids=["provider-error", "transport-error"],
-)
-def test_authenticate_keeps_a_valid_oauth_token_when_renewal_is_temporarily_unavailable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    renewal_error: Exception,
-    authentication_observations: list[object],
-) -> None:
-    saved_token = fake_jwt(sub="saved-user", exp=time.time() + 3_600)
-    session_file = tmp_path / "binge-session.json"
-    session_file.write_text(
-        json.dumps(
-            {
-                "token": saved_token,
-                "oauth_refresh_token": "saved-refresh-token",
-                "device_id": "saved-device",
-            }
-        ),
-        encoding="utf-8",
-    )
-    session_file.chmod(0o600)
-    service = make_service("asset", FakeSession())
-    service.observe_authentication = authentication_observations.append
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        service,
-        "_renew_oauth_session",
-        lambda _refresh_token: (_ for _ in ()).throw(renewal_error),
-    )
-
-    with caplog.at_level(logging.WARNING, logger="BINGE"):
-        service.authenticate()
-
-    assert service.access_token == saved_token
-    assert service.dazn_id == "saved-user"
-    assert "temporarily unavailable" in caplog.text
-    assert [item.state.value for item in authentication_observations] == [
-        "ready",
-        "session_present",
-        "renewing",
-        "authenticated",
-    ]
 
 
 def test_device_pairing_uses_the_configured_service_proxy() -> None:
@@ -692,6 +602,17 @@ def test_device_pairing_uses_the_configured_service_proxy() -> None:
         auth_session.close()
 
 
+def test_device_pairing_uses_the_android_tv_identity() -> None:
+    service = make_service("asset", FakeSession())
+    auth_session = binge_module.requests.Session()
+    try:
+        service._device_pairing(auth_session)
+        assert auth_session.headers["User-Agent"] == CONFIG["client"]["user_agent"]
+        assert auth_session.headers["X-BRAND"] == "binge"
+    finally:
+        auth_session.close()
+
+
 def test_authenticate_reraises_a_session_file_lock_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -703,7 +624,6 @@ def test_authenticate_reraises_a_session_file_lock_timeout(
         json.dumps(
             {
                 "token": saved_token,
-                "oauth_refresh_token": "saved-refresh-token",
                 "device_id": "saved-device",
             }
         ),
@@ -1928,9 +1848,10 @@ def test_a_failed_session_store_does_not_kill_the_refreshed_run(
 ) -> None:
     # #169: the refreshed token is already in memory when the store runs; a
     # disk error must not kill the run with only the old token on disk.
+    saved_token = fake_jwt(user="saved-user-id")
     refreshed_token = fake_jwt(user="user-id")
     session_file = tmp_path / "session.json"
-    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
+    session_file.write_text(json.dumps({"token": saved_token, "device_id": "device-id", "profile": "adult"}))
     session_file.chmod(0o600)
     session = FakeSession()
     session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
@@ -1949,7 +1870,7 @@ def test_a_failed_session_store_does_not_kill_the_refreshed_run(
     assert service.access_token == refreshed_token
     assert service.dazn_id == "user-id"
     # The on-disk state keeps the old token; the next login stores again.
-    assert json.loads(session_file.read_text())["token"] == "old-token"
+    assert json.loads(session_file.read_text())["token"] == saved_token
 
 
 def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
@@ -1958,9 +1879,10 @@ def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
 ) -> None:
     # The mkstemp descriptor must be closed when fchmod fails before
     # fdopen takes ownership; the run itself continues on the outer warning.
+    saved_token = fake_jwt(user="saved-user-id")
     refreshed_token = fake_jwt(user="user-id")
     session_file = tmp_path / "session.json"
-    session_file.write_text(json.dumps({"token": "old-token", "device_id": "device-id", "profile": "adult"}))
+    session_file.write_text(json.dumps({"token": saved_token, "device_id": "device-id", "profile": "adult"}))
     session_file.chmod(0o600)
     session = FakeSession()
     session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))

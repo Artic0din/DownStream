@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Retried Amazon Prime Video requests once through retained provider cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried HBO Max requests once through retained browser cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried Stan catalogue and stream requests once through retained browser cookies after confirmed paired-session rejection, including the protected-stream invalid-token response, while releasing outgoing leases before switching to the web playback identity.
+- Replaced Binge's obsolete Auth0 TV flow with the current second-screen pairing service so approval stores the playback bearer that catalogue renewal and protected media require.
 - Sent Stan TV session renewal with the provider's `tz` field so approved device pairing completes successfully.
 - Reported Disney+ credential login alongside pairing and recognized both legacy and encrypted-token saved-session rejections before transitioning once to credentials.
 - Tried Netflix browser cookies before account credentials and retried once through Android/MSL only when MSL classified a user-authentication rejection.
@@ -49,7 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Added Paramount+ Android TV pairing with owner-only cookie persistence and exported Paramount+ cookies as a fallback; title search now requires authentication like playback.
 - Added 9Now TV device pairing with owner-only saved sessions, automatic access-token renewal, and automatic re-pairing after the saved device session is revoked.
 - Added ABC iview TV pairing with private linked-device persistence, per-run revocation checks, and automatic re-pairing after remote unlink.
-- Added Binge TV device pairing: when the configured private session file is missing or denied, BINGE now prints a Hubbl approval URL and code, stores the approved OAuth session with mode `0600`, and renews it through Auth0 without browser-token capture. Live browser approval and two consecutive OAuth renewals completed successfully.
+- Added Binge TV device pairing with owner-only persistence, cross-process first-run coordination, playback-token renewal, and automatic repair of obsolete Auth0 sessions through the current second-screen approval flow.
 - Added Hayu TV-code authentication: a first run displays Hayu's six-character pairing code, stores the approved device pairing in an owner-only private session file, and reuses it without browser cookies. Cookie authentication remains available as a fallback. Refs [#229](https://github.com/Artic0din/Molt/issues/229).
 - Added 7plus TV device pairing with owner-only saved sessions, automatic refresh-token rotation, and the existing browser-cookie login as a fallback.
 - Added the Hayu service with anonymous title search, show/season/episode catalogue listing, cookie-based Gigya authentication, and DASH Widevine playback up to 1080p. Live search returned eight results for "below deck", and a 1080p episode completed, multiplexed, and decoded successfully. Fixes [#225](https://github.com/Artic0din/Molt/issues/225).

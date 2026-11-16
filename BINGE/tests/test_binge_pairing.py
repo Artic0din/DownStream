@@ -3,12 +3,14 @@ from __future__ import annotations
 from collections import deque
 
 import pytest
+import requests
 
-from BINGE.pairing import DevicePairing, OAuthRenewalDeniedError, OAuthTokens
+from BINGE.pairing import DevicePairing
 
 
-DEVICE_CODE_URL = "https://auth.streamotion.com.au/oauth/device/code"
-TOKEN_URL = "https://auth.streamotion.com.au/oauth/token"
+START_URL = "https://second-screen.ar.indazn.com/v2/subscribe/qr"
+STATUS_URL = "https://second-screen.ar.indazn.com/v1/subscribed/"
+APPROVAL_URL = "https://binge.com.au/signin/device/{}"
 
 
 class FakeResponse:
@@ -23,186 +25,150 @@ class FakeResponse:
 class FakeSession:
     def __init__(self, *responses: FakeResponse) -> None:
         self.responses = deque(responses)
-        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.calls: list[tuple[str, str, dict[str, object]]] = []
 
     def post(self, url: str, **kwargs: object) -> FakeResponse:
-        self.calls.append((url, kwargs))
+        self.calls.append(("POST", url, kwargs))
+        return self.responses.popleft()
+
+    def get(self, url: str, **kwargs: object) -> FakeResponse:
+        self.calls.append(("GET", url, kwargs))
         return self.responses.popleft()
 
 
-def pairing(session: FakeSession) -> DevicePairing:
+def pairing(session: FakeSession, *, approval_url: str = APPROVAL_URL) -> DevicePairing:
     return DevicePairing(
         session,
-        device_code_url=DEVICE_CODE_URL,
-        token_url=TOKEN_URL,
-        client_id="public-client-id",
-        audience="streamotion.com.au",
-        scope="openid offline_access drm:low",
+        start_url=START_URL,
+        status_url=STATUS_URL,
+        approval_url=approval_url,
+        device_id="device-id",
     )
 
 
 def test_device_pairing_starts_and_polls_until_approved() -> None:
     session = FakeSession(
-        FakeResponse(
-            {
-                "device_code": "device-code",
-                "user_code": "ABCD-EFGH",
-                "verification_uri": "https://auth.streamotion.com.au/activate",
-                "verification_uri_complete": "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH",
-                "expires_in": 900,
-                "interval": 5,
-            }
-        ),
-        FakeResponse(
-            {"error": "authorization_pending", "error_description": "User has yet to authorize device code."},
-            status_code=403,
-        ),
-        FakeResponse(
-            {
-                "access_token": "approved-access-token",
-                "refresh_token": "unused-refresh-token",
-                "id_token": "unused-id-token",
-                "scope": "openid offline_access drm:low",
-                "token_type": "Bearer",
-                "expires_in": 7200,
-            }
-        ),
+        FakeResponse({"secondScreenId": "session-id"}, status_code=201),
+        FakeResponse({}, status_code=204),
+        FakeResponse({"token": "approved-playback-token"}),
     )
     device_pairing = pairing(session)
 
     device_pairing.start()
 
-    assert device_pairing.code == "ABCD-EFGH"
-    assert device_pairing.approval_url == "https://auth.streamotion.com.au/activate?user_code=ABCD-EFGH"
-    assert device_pairing.expires_in == 900
+    assert device_pairing.code == "session-id"
+    assert device_pairing.approval_url == "https://binge.com.au/signin/device/session-id"
+    assert device_pairing.expires_in == 600
     assert device_pairing.interval == 5
     assert device_pairing.poll() is None
-    tokens = device_pairing.poll()
-    assert tokens is not None
-    assert tokens.access_token == "approved-access-token"
-    assert tokens.refresh_token
+    assert device_pairing.poll() == "approved-playback-token"
     assert session.calls == [
         (
-            DEVICE_CODE_URL,
+            "POST",
+            START_URL,
             {
-                "data": {
-                    "client_id": "public-client-id",
-                    "audience": "streamotion.com.au",
-                    "scope": "openid offline_access drm:low email",
+                "json": {
+                    "brand": "binge",
+                    "signIn": True,
+                    "country": "AU",
+                    "language": "en",
+                    "deviceId": "device-id",
+                    "oemTrackingDetails": {
+                        "platform": "androidtv",
+                        "manufacturer": "NVIDIA",
+                        "partnerID": "NVIDIA",
+                        "isSignUpDisabled": True,
+                        "productGroup": "BINGE",
+                        "content": "BINGE",
+                        "isFreemium": False,
+                        "sourceRef": "landing-page",
+                        "store": "GOOGLE_TV",
+                    },
                 },
                 "timeout": 10,
             },
         ),
-        (
-            TOKEN_URL,
-            {
-                "data": {
-                    "client_id": "public-client-id",
-                    "device_code": "device-code",
-                    "scope": "openid offline_access drm:low",
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                },
-                "timeout": 10,
-            },
-        ),
-        (
-            TOKEN_URL,
-            {
-                "data": {
-                    "client_id": "public-client-id",
-                    "device_code": "device-code",
-                    "scope": "openid offline_access drm:low",
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                },
-                "timeout": 10,
-            },
-        ),
+        ("GET", f"{STATUS_URL}session-id", {"timeout": 10}),
+        ("GET", f"{STATUS_URL}session-id", {"timeout": 10}),
     ]
 
 
-def test_device_pairing_renews_with_the_saved_refresh_token() -> None:
-    session = FakeSession(
-        FakeResponse(
-            {
-                "access_token": "renewed-access-token",
-                "id_token": "renewed-id-token",
-                "scope": "openid offline_access drm:low",
-                "token_type": "Bearer",
-                "expires_in": 7200,
-            }
-        )
-    )
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"Token": "capitalized-token"}, "capitalized-token"),
+        ({"AuthToken": {"Token": "nested-token"}}, "nested-token"),
+    ],
+)
+def test_device_pairing_accepts_supported_playback_token_shapes(
+    payload: object,
+    expected: str,
+) -> None:
+    session = FakeSession(FakeResponse({"secondScreenId": "session-id"}), FakeResponse(payload))
+    device_pairing = pairing(session)
+    device_pairing.start()
 
-    tokens = pairing(session).renew("saved-refresh-token")
-
-    assert tokens == OAuthTokens(
-        access_token="renewed-access-token",
-        refresh_token="saved-refresh-token",
-    )
-    assert session.calls == [
-        (
-            TOKEN_URL,
-            {
-                "data": {
-                    "client_id": "public-client-id",
-                    "grant_type": "refresh_token",
-                    "refresh_token": "saved-refresh-token",
-                    "scope": "openid offline_access drm:low",
-                },
-                "timeout": 10,
-            },
-        )
-    ]
-
-
-def test_device_pairing_reports_a_denied_session_renewal() -> None:
-    session = FakeSession(FakeResponse({"error": "invalid_grant"}, status_code=403))
-
-    with pytest.raises(OAuthRenewalDeniedError):
-        pairing(session).renew("revoked-refresh-token")
-
-
-def test_device_pairing_preserves_a_transient_session_renewal_failure() -> None:
-    session = FakeSession(FakeResponse({"error": "server_error"}, status_code=503))
-
-    with pytest.raises(ValueError, match="could not be renewed") as error:
-        pairing(session).renew("saved-refresh-token")
-
-    assert not isinstance(error.value, OAuthRenewalDeniedError)
+    assert device_pairing.poll() == expected
 
 
 def test_device_pairing_rejects_an_untrusted_approval_url() -> None:
-    session = FakeSession(
-        FakeResponse(
-            {
-                "device_code": "device-code",
-                "user_code": "ABCD-EFGH",
-                "verification_uri": "https://attacker.example/activate",
-                "expires_in": 900,
-                "interval": 5,
-            }
-        )
-    )
-
     with pytest.raises(ValueError, match="invalid approval URL"):
-        pairing(session).start()
+        pairing(FakeSession(), approval_url="https://attacker.example/device/{}")
 
 
 def test_device_pairing_reports_a_denied_code() -> None:
     session = FakeSession(
-        FakeResponse(
-            {
-                "device_code": "device-code",
-                "user_code": "ABCD-EFGH",
-                "verification_uri": "https://auth.streamotion.com.au/activate",
-                "expires_in": 900,
-                "interval": 5,
-            }
-        ),
+        FakeResponse({"secondScreenId": "session-id"}),
         FakeResponse({"error": "access_denied"}, status_code=403),
     )
     device_pairing = pairing(session)
     device_pairing.start()
 
     with pytest.raises(ValueError, match="denied or expired"):
+        device_pairing.poll()
+
+
+@pytest.mark.parametrize("error", [requests.Timeout(), requests.ConnectionError()])
+def test_device_pairing_retries_transient_polling_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    error: requests.RequestException,
+) -> None:
+    session = FakeSession(FakeResponse({"secondScreenId": "session-id"}))
+    device_pairing = pairing(session)
+    device_pairing.start()
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(session, "get", fail)
+
+    assert device_pairing.poll() is None
+
+
+def test_device_pairing_sanitizes_fatal_polling_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = FakeSession(FakeResponse({"secondScreenId": "session-id"}))
+    device_pairing = pairing(session)
+    device_pairing.start()
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise requests.exceptions.SSLError("https://second-screen.ar.indazn.com/v1/subscribed/session-id")
+
+    monkeypatch.setattr(session, "get", fail)
+
+    with pytest.raises(ValueError, match="Binge device pairing polling failed") as caught:
+        device_pairing.poll()
+
+    assert caught.value.__cause__ is None
+    assert "session-id" not in str(caught.value)
+
+
+def test_device_pairing_rejects_a_missing_playback_token() -> None:
+    session = FakeSession(
+        FakeResponse({"secondScreenId": "session-id"}),
+        FakeResponse({"Result": "approved"}),
+    )
+    device_pairing = pairing(session)
+    device_pairing.start()
+
+    with pytest.raises(ValueError, match="invalid paired playback token"):
         device_pairing.poll()
