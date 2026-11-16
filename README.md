@@ -96,7 +96,7 @@ Highest tier the adapter path offers.
 | [`ATVP`](https://github.com/Artic0din/Molt/issues/186) | Apple TV+ | ✓ | ✓ | ✓ | ✗ |
 | [`AUBC`](https://github.com/Artic0din/Molt/issues/187) | ABC iview | ✓ | ✓ | — | ✗ |
 | [`BINGE`](https://github.com/Artic0din/Molt/issues/188) | Binge | ✓ | ✓ | ✓ | ✗ |
-| [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | — | — |
+| [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | ✓ | — |
 | [`HAYU`](https://github.com/Artic0din/Molt/issues/229) | Hayu | ✓ | ✓ | ✓ | ✗ |
 | [`HMAX`](https://github.com/Artic0din/Molt/issues/190) | HBO Max | ✓ | ✓ | ✓ | — |
 | [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | ✗ |
@@ -112,7 +112,8 @@ Implementation and live acceptance are tracked separately.
 Current authentication work is tracked in [#258](https://github.com/Artic0din/Molt/issues/258), with running-system media acceptance in [#257](https://github.com/Artic0din/Molt/issues/257).
 
 - AMZN 1080p is verified through remote vault CDMs; Amazon gates licences by CDM family, so report the CDM type with any licence evidence.
-- DSNP offers its full ladder to PlayReady SL3000 and Widevine L1/L2 CDMs; other CDMs stay at 720p. Above-720p evidence is not yet recorded.
+- DSNP offers its full ladder to PlayReady SL3000 and Widevine L1/L2 CDMs; other CDMs stay at 720p.
+  Protected 1080p download, decryption, decode, and playback are verified on merged revision `25b6bed`; UHD remains unverified.
 - STAN has no full live pass recorded since its playback-denial fix.
 
 ## Service setup

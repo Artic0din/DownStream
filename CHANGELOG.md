@@ -59,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Documentation
 
+- Recorded Disney+'s verified protected 1080p media path and clarified why shared packages remain unsupported under the pinned lazy service loader.
 - Reconciled the authentication table, development evidence boundaries, and all living service records with the merged pairing and private-session implementation while keeping incomplete live media acceptance explicit.
 - Restructured the README with a centred header, prerequisites, per-service setup sections, and GitHub admonitions, and refreshed it against the merged code: DSNP and NINE now show PlayReady support (NINE also Widevine), STAN and PMTP setup are documented, geofences and NF's cookie-only search are noted, and the closed open-work issues are replaced by links to each service's living record.
 - Removed the obsolete TEN `api_key` setup instructions; the current timestamp-header login does not read a private signing value.

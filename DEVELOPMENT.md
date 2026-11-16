@@ -46,7 +46,8 @@ The service folder and class names must match exactly.
 Constraints for any future shared module:
 
 - Use a single `<name>.py` file.
-  A directory containing `__init__.py` is discovered as a service tag, records a load error, and `check_load_errors` then stops every service command.
+  A directory containing `__init__.py` is also importable, but the pinned loader discovers every `*/__init__.py` as a service candidate.
+  Directly loading another service does not import that candidate or record a load error; listing all services does, so shared packages remain unsupported without a core discovery change.
 - Hot reload (`reload_services`) works per service tag.
   A change to the shared file reloads nothing, and a changed service re-imports against the old shared module until restart.
 - The services directory is inserted ahead of the standard library and `site-packages`, so give the module a name neither uses.
