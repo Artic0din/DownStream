@@ -10,6 +10,7 @@ reference/stan-androidtv-contract.md) and verified live.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from urllib.parse import urlsplit
 
 import requests
@@ -18,6 +19,7 @@ JsonObject = dict[str, object]
 
 ACTIVATION_APPROVAL_URL = "https://stan.com.au/activate"
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
+PROVIDER_ERROR_CODE = re.compile(r"Streamco(?:\.[A-Za-z][A-Za-z0-9_-]{0,31}){1,4}\Z")
 
 
 class SessionDeniedError(ValueError):
@@ -47,6 +49,20 @@ def _form_post(session: requests.Session, url: str, fields: Mapping[str, object]
         headers={"Content-Type": FORM_CONTENT_TYPE},
         timeout=10,
     )
+
+
+def _provider_error_code(response: requests.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    errors = payload.get("errors")
+    if not isinstance(errors, list) or not errors or not isinstance(errors[0], dict):
+        return None
+    code = errors[0].get("code")
+    return code if isinstance(code, str) and PROVIDER_ERROR_CODE.fullmatch(code) else None
 
 
 def _provider_url(value: object, name: str) -> str:
@@ -110,6 +126,11 @@ class DevicePairing:
             raise ValueError("Stan activation returned invalid JSON") from None
         paired = _object(payload, "paired session")
         _string(paired.get("jwToken"), "paired session token")
+        profile_id = paired.get("profileId")
+        if profile_id is None:
+            paired["profileId"] = ""
+        elif not isinstance(profile_id, str):
+            raise ValueError("Stan returned invalid paired session profile")
         return paired
 
     def close(self) -> None:
@@ -134,10 +155,12 @@ def renew_paired_token(
     fields["jwToken"] = jw_token
     fields["profileId"] = profile_id
     response = _form_post(session, url, fields)
+    error_code = _provider_error_code(response)
+    error_detail = f"HTTP {response.status_code}" + (f", {error_code}" if error_code else "")
     if response.status_code in {401, 403}:
-        raise SessionDeniedError("Stan paired session was denied; re-pair the account")
+        raise SessionDeniedError(f"Stan paired session was denied ({error_detail}); re-pair the account")
     if response.status_code >= 400:
-        raise ValueError("Stan session renewal failed; check account access")
+        raise ValueError(f"Stan session renewal failed ({error_detail}); check account access")
     try:
         payload = response.json()
     except ValueError:

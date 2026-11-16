@@ -139,6 +139,21 @@ def require_string(value: object, name: str) -> str:
     return value
 
 
+def _select_account_profile(payload: object, preferred_profile_id: str = "") -> tuple[str, str]:
+    profiles = [require_object(item, "profile") for item in require_list(payload, "profile list")]
+    selected = next(
+        (profile for profile in profiles if preferred_profile_id and profile.get("id") == preferred_profile_id),
+        None,
+    )
+    if selected is None:
+        selected = next((profile for profile in profiles if profile.get("isPrimary") is True), None)
+    if selected is None and profiles:
+        selected = profiles[0]
+    if selected is None:
+        raise ValueError("Stan returned no account profiles")
+    return require_string(selected.get("userId"), "profile user ID"), require_string(selected.get("id"), "profile ID")
+
+
 def require_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"Stan returned invalid {name}")
@@ -463,6 +478,21 @@ class STAN(Service):
         """
         self._store_session_state_locked(state, replace_rejected=replace_rejected)
 
+    def _store_session_state_required(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
+        token = require_string(state.get("jwToken"), "paired session token")
+        expiry = _jwt_expiry(token)
+        if expiry is None or expiry <= time.time() + 60:
+            raise ValueError("Stan returned an invalid or already expired paired session token")
+        if not isinstance(state.get("profileId"), str):
+            raise ValueError("Stan paired session has an invalid profile")
+        require_string(state.get("clientId"), "paired client id")
+        require_string(state.get("deviceID"), "paired device id")
+        if self._session_state_path() is None:
+            return
+        self._store_session_state_locked(state, replace_rejected=replace_rejected)
+        if self._read_session_state() != state:
+            raise OSError("Stan could not persist the approved session")
+
     def _adopt_or_renew_paired_session(self, state: JsonObject) -> bool:
         """Adopt the stored paired session, renewing it first when expired."""
         token = require_string(state.get("jwToken"), "stored session token")
@@ -495,14 +525,29 @@ class STAN(Service):
                 # A renewal the login service refuses is a dead session, not a
                 # reason to stop: fall back to cookies or a fresh pairing.
                 return False
+            if state.get("profileId") == "":
+                self._store_session_state_required(state)
+            else:
+                try:
+                    self._adopt_paired_session(state)
+                finally:
+                    # The renewal was accepted: persist it even when adoption
+                    # fails at the endpoint load, so the renewed token survives
+                    # to the next run instead of being re-minted from the old.
+                    self._store_session_state_best_effort(state)
+                return True
+        else:
+            if state.get("profileId") == "":
+                self._load_endpoints()
+        if state.get("profileId") == "":
             try:
-                self._adopt_paired_session(state)
-            finally:
-                # The renewal was accepted: persist it even when adoption
-                # fails at the endpoint load, so the renewed token survives
-                # to the next run instead of being re-minted from the old.
-                self._store_session_state_best_effort(state)
-            return True
+                self._resolve_paired_profile(state)
+            except SessionDeniedError:
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+                )
+                return False
+            self._store_session_state_required(state)
         self._adopt_paired_session(state)
         return True
 
@@ -587,39 +632,48 @@ class STAN(Service):
         finally:
             pairing.close()
         profile_id = paired.get("profileId")
-        if not isinstance(profile_id, str):
+        if profile_id is None:
             profile_id = ""
+        elif not isinstance(profile_id, str):
+            raise ValueError("Stan paired session has an invalid profile")
         jw_token = require_string(paired.get("jwToken"), "paired session token")
-        # The activation token is a bootstrap credential: the login service
-        # exchanges it at the app session endpoint for the durable session
-        # token the TV client plays with (verified live: /streams rejects the
-        # bootstrap token with an auth denial).
-        jw_token = renew_paired_token(
-            self.session,
-            self._endpoint("login", "v1"),
-            device,
-            jw_token,
-            profile_id,
-        )
+        expiry = _jwt_expiry(jw_token)
+        if expiry is None or expiry <= time.time() + 60:
+            raise ValueError("Stan returned an invalid or already expired paired session token")
         state: JsonObject = {
             "jwToken": jw_token,
             "profileId": profile_id,
             "clientId": client_id,
             "deviceID": device_id,
         }
-        # Adopt in memory before touching the disk: the bootstrap is already
-        # spent, so a failed write must not strand the only durable token —
-        # this run plays on, and the next run re-pairs (#169). The store also
-        # runs when adoption fails after the install (a configuration outage
-        # at the endpoint load, say): the exchanged session is authoritative
-        # either way, and the spent bootstrap must not leave it undurable.
-        # The store replaces the file the read rejected — that rejection is
-        # why the pairing ran — while a valid file another process installed
-        # still wins.
+        self._store_session_state_required(state, replace_rejected=True)
+        if not profile_id:
+            self._resolve_paired_profile(state)
+            self._store_session_state_required(state)
+        self._adopt_paired_session(state)
+
+    def _resolve_paired_profile(self, state: JsonObject) -> None:
+        jw_token = require_string(state.get("jwToken"), "paired session token")
         try:
-            self._adopt_paired_session(state)
-        finally:
-            self._store_session_state_best_effort(state, replace_rejected=True)
+            response = self.session.request(
+                "GET",
+                f"{self._endpoint('accounts', 'v1')}/accounts/profiles",
+                params={"jwToken": jw_token},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException:
+            raise ValueError("Stan pairing profile request failed or returned invalid JSON") from None
+        if response.status_code == 401:
+            raise SessionDeniedError("Stan approved the device but denied its account profiles")
+        if response.status_code >= 400:
+            raise ValueError("Stan pairing profile request failed; check account access")
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            raise ValueError("Stan pairing profile request failed or returned invalid JSON") from None
+        user_id, profile_id = _select_account_profile(payload)
+        state["userId"] = user_id
+        state["profileId"] = profile_id
 
     def _playback_device_id(self) -> str:
         """Return the stable playback device identity.
@@ -666,25 +720,7 @@ class STAN(Service):
             raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
         if response.status_code >= 400:
             raise ValueError("Stan profile request failed; check account access")
-        parsed_profiles = [
-            require_object(raw_profile, "profile") for raw_profile in require_list(payload, "profile list")
-        ]
-        selected: JsonObject | None = next(
-            (
-                profile
-                for profile in parsed_profiles
-                if self._cookie_profile_id and profile.get("id") == self._cookie_profile_id
-            ),
-            None,
-        )
-        if selected is None:
-            selected = next((profile for profile in parsed_profiles if profile.get("isPrimary") is True), None)
-        if selected is None and parsed_profiles:
-            selected = parsed_profiles[0]
-        if selected is None:
-            raise ValueError("Stan returned no account profiles")
-        user_id = require_string(selected.get("userId"), "profile user ID")
-        profile_id = require_string(selected.get("id"), "profile ID")
+        user_id, profile_id = _select_account_profile(payload, self._cookie_profile_id)
         with self._token_lock:
             if cookie != self._cookie_token:
                 # The account changed while the lookup was in flight: the
