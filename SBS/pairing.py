@@ -15,6 +15,7 @@ PAIRING_PATH = "device/link"
 POLLING_PATH = "device/poll"
 REFRESH_COOKIE = "auth.refresh-token"
 AUTH_HOST = "auth.sbs.com.au"
+AUTH_BASE_URL = f"https://{AUTH_HOST}/"
 REFRESH_COOKIE_DOMAINS = frozenset({AUTH_HOST, "sbs.com.au"})
 APPROVAL_HOSTS = {"sbs.com.au", "www.sbs.com.au", "myaccount.sbs.com.au"}
 PENDING_STATUSES = {400, 401, 403, 404, 409, 428}
@@ -38,21 +39,6 @@ def _positive_int(value: object, name: str) -> int:
     return value
 
 
-def _auth_url(value: str) -> str:
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname != AUTH_HOST
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in {"", "/"}
-    ):
-        raise ValueError("SBS authentication URL is invalid")
-    return f"https://{AUTH_HOST}/"
-
-
 def _approval_url(value: object) -> str:
     raw_url = _string(value, "approval URL")
     url = raw_url if "://" in raw_url else f"https://{raw_url}"
@@ -62,8 +48,8 @@ def _approval_url(value: object) -> str:
     return url
 
 
-def _refresh_cookies(session: requests.Session) -> list[CookieState]:
-    cookies = [
+def refresh_cookie_states(session: requests.Session) -> list[CookieState]:
+    return [
         {
             "domain": cookie.domain,
             "domain_specified": cookie.domain_specified,
@@ -76,15 +62,11 @@ def _refresh_cookies(session: requests.Session) -> list[CookieState]:
         for cookie in session.cookies
         if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS
     ]
-    if len(cookies) != 1:
-        raise ValueError("SBS approved pairing without one domain-scoped refresh cookie")
-    return cookies
 
 
 @dataclass(frozen=True)
 class PairedSession:
     access_token: str
-    id_token: str
     expires_in: int
     cookies: list[CookieState]
 
@@ -94,12 +76,10 @@ class DevicePairing:
         self,
         session: requests.Session,
         *,
-        base_url: str,
         api_key: str,
         device_name: str,
     ) -> None:
         self._session = session
-        self._base_url = _auth_url(base_url)
         self._headers = {
             "accept-language": "en",
             "Content-Type": "application/json",
@@ -115,7 +95,7 @@ class DevicePairing:
     def start(self) -> None:
         try:
             response = self._session.post(
-                urljoin(self._base_url, PAIRING_PATH),
+                urljoin(AUTH_BASE_URL, PAIRING_PATH),
                 headers=self._headers,
                 json={"deviceName": self._device_name},
                 timeout=10,
@@ -134,11 +114,14 @@ class DevicePairing:
             raise ValueError("SBS pairing has not started")
         try:
             response = self._session.post(
-                urljoin(self._base_url, POLLING_PATH),
+                urljoin(AUTH_BASE_URL, POLLING_PATH),
                 headers=self._headers,
                 json={"deviceCode": self.device_code, "refreshTokenInBody": False},
                 timeout=10,
             )
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            # Retrying cannot fix a TLS or proxy fault; the exception text carries the URL.
+            raise ValueError("SBS pairing request failed") from None
         except requests.RequestException:
             return None
         if response.status_code in PENDING_STATUSES or response.status_code in {408, 425, 429}:
@@ -146,11 +129,13 @@ class DevicePairing:
         if response.status_code >= 500:
             return None
         payload = self._response(response, "pairing status")
+        cookies = refresh_cookie_states(self._session)
+        if len(cookies) != 1:
+            raise ValueError("SBS approved pairing without one domain-scoped refresh cookie")
         return PairedSession(
             access_token=_string(payload.get("accessToken"), "access token"),
-            id_token=_string(payload.get("idToken"), "ID token"),
             expires_in=_positive_int(payload.get("expiresIn"), "access token expiry"),
-            cookies=_refresh_cookies(self._session),
+            cookies=cookies,
         )
 
     @staticmethod

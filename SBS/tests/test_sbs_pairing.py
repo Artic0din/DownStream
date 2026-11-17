@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
+from requests import ConnectTimeout, ReadTimeout
+from requests.exceptions import ProxyError, SSLError
+from requests import ConnectionError as RequestsConnectionError
 from requests.cookies import RequestsCookieJar
 
 from SBS import SBS
@@ -57,7 +60,6 @@ def paired_payload() -> dict[str, object]:
     return {
         "accessToken": "paired-access",
         "expiresIn": 3600,
-        "idToken": "paired-id",
     }
 
 
@@ -65,7 +67,6 @@ def service_with_session(session_file: Path, *responses: FakeResponse) -> SBS:
     service = object.__new__(SBS)
     service.config = {
         "auth_api_key": "tv-api-key",
-        "endpoints": {"auth": "https://auth.sbs.com.au/"},
         "session_file": str(session_file),
     }
     service.session = FakeSession(*responses)
@@ -108,6 +109,18 @@ def write_session(
     path.chmod(0o600)
 
 
+def saved_cookie(*, domain: str = ".sbs.com.au", name: str = "auth.refresh-token") -> dict[str, object]:
+    return {
+        "domain": domain,
+        "domain_specified": True,
+        "expires": None,
+        "name": name,
+        "path": "/",
+        "secure": True,
+        "value": "saved-refresh",
+    }
+
+
 def test_device_pairing_starts_the_current_tv_link_flow() -> None:
     session = FakeSession(
         FakeResponse(
@@ -124,7 +137,6 @@ def test_device_pairing_starts_the_current_tv_link_flow() -> None:
     )
     pairing = DevicePairing(
         session,
-        base_url="https://auth.sbs.com.au/",
         api_key="tv-api-key",
         device_name="Unshackle",
     )
@@ -155,7 +167,6 @@ def test_device_pairing_starts_the_current_tv_link_flow() -> None:
 def test_device_pairing_treats_an_unapproved_code_as_pending() -> None:
     pairing = DevicePairing(
         FakeSession(FakeResponse(400, {"message": "Authorization pending"})),
-        base_url="https://auth.sbs.com.au/",
         api_key="tv-api-key",
         device_name="Unshackle",
     )
@@ -176,7 +187,6 @@ def test_device_pairing_adopts_tokens_and_the_domain_refresh_cookie(refresh_cook
     )
     pairing = DevicePairing(
         session,
-        base_url="https://auth.sbs.com.au/",
         api_key="tv-api-key",
         device_name="Unshackle",
     )
@@ -186,7 +196,6 @@ def test_device_pairing_adopts_tokens_and_the_domain_refresh_cookie(refresh_cook
 
     assert paired == PairedSession(
         access_token="paired-access",
-        id_token="paired-id",
         expires_in=3600,
         cookies=[
             {
@@ -466,3 +475,174 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+def pairing_with(session: FakeSession) -> DevicePairing:
+    pairing = DevicePairing(
+        session,
+        api_key="tv-api-key",
+        device_name="Unshackle",
+    )
+    pairing.device_code = "device-code"
+    return pairing
+
+
+def link_payload(verify_uri: str) -> dict[str, object]:
+    return {
+        "deviceCode": "device-code",
+        "expiresIn": 1800,
+        "interval": 5,
+        "userCode": "ABCDE",
+        "verifyURI": verify_uri,
+    }
+
+
+@pytest.mark.parametrize(
+    "verify_uri",
+    [
+        "https://evil.example/connect",
+        "https://sbs.com.au.evil.example/connect",
+        "http://sbs.com.au/connect",
+        "https://user:secret@sbs.com.au/connect",
+    ],
+)
+def test_pairing_refuses_an_approval_url_outside_the_sbs_hosts(verify_uri: str) -> None:
+    pairing = pairing_with(FakeSession(FakeResponse(200, link_payload(verify_uri))))
+
+    with pytest.raises(ValueError, match="SBS approval URL is invalid") as raised:
+        pairing.start()
+
+    assert "evil" not in str(raised.value)
+    assert "secret" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("verify_uri", "approval_url"),
+    [
+        ("myaccount.sbs.com.au/connect", "https://myaccount.sbs.com.au/connect"),
+        ("https://www.sbs.com.au/connect", "https://www.sbs.com.au/connect"),
+    ],
+)
+def test_pairing_accepts_the_sbs_approval_hosts(verify_uri: str, approval_url: str) -> None:
+    pairing = pairing_with(FakeSession(FakeResponse(200, link_payload(verify_uri))))
+
+    pairing.start()
+
+    assert pairing.approval_url == approval_url
+
+
+@pytest.mark.parametrize("cookie_count", [0, 2])
+def test_pairing_needs_exactly_one_refresh_cookie(cookie_count: int) -> None:
+    session = FakeSession(FakeResponse(200, paired_payload()))
+    for domain in ("auth.sbs.com.au", ".sbs.com.au")[:cookie_count]:
+        session.cookies.set("auth.refresh-token", f"refresh-{domain}", domain=domain, path="/", secure=True)
+
+    with pytest.raises(ValueError, match="without one domain-scoped refresh cookie"):
+        pairing_with(session).poll()
+
+
+def test_pairing_ignores_a_refresh_cookie_from_another_domain() -> None:
+    session = FakeSession(FakeResponse(200, paired_payload()))
+    session.cookies.set("auth.refresh-token", "foreign", domain="evil.example", path="/", secure=True)
+
+    with pytest.raises(ValueError, match="without one domain-scoped refresh cookie"):
+        pairing_with(session).poll()
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 428, 408, 425, 429, 500, 502, 503])
+def test_pairing_keeps_polling_on_a_pending_or_transient_status(status: int) -> None:
+    assert pairing_with(FakeSession(FakeResponse(status, {"message": "try later"}))).poll() is None
+
+
+class RaisingSession(FakeSession):
+    def __init__(self, failure: Exception) -> None:
+        super().__init__()
+        self.failure = failure
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
+        raise self.failure
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ReadTimeout("timed out"), ConnectTimeout("timed out"), RequestsConnectionError("connection dropped")],
+)
+def test_pairing_keeps_polling_through_a_dropped_connection(failure: Exception) -> None:
+    assert pairing_with(RaisingSession(failure)).poll() is None
+
+
+@pytest.mark.parametrize("cookie_domain", ["evil.example", "sbs.com.au.evil.example"])
+def test_saved_session_cookie_must_belong_to_the_sbs_domain(tmp_path: Path, cookie_domain: str) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json")
+
+    with pytest.raises(ValueError, match="invalid domain"):
+        service._install_cookies([saved_cookie(domain=cookie_domain)])
+
+    assert list(service.session.cookies) == []
+
+
+def test_saved_session_may_hold_only_the_refresh_cookie(tmp_path: Path) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json")
+
+    with pytest.raises(ValueError, match="unexpected cookie"):
+        service._install_cookies([saved_cookie(name="tracking")])
+
+    assert list(service.session.cookies) == []
+
+
+def test_pairing_without_an_api_key_names_the_setting(tmp_path: Path) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json")
+    del service.config["auth_api_key"]
+
+    with pytest.raises(ValueError, match=r"services\.SBS\.auth_api_key"):
+        service._pair_interactively()
+
+
+def test_refresh_without_an_api_key_names_the_setting(tmp_path: Path) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json")
+    del service.config["auth_api_key"]
+    service.session.cookies.set("auth.refresh-token", "saved-refresh", domain=".sbs.com.au", path="/", secure=True)
+
+    with pytest.raises(ValueError, match=r"services\.SBS\.auth_api_key"):
+        service._refresh_paired_session()
+
+
+def test_refresh_does_not_store_an_id_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session_file = tmp_path / "sbs-session.json"
+    write_session(session_file, expires_at=1)
+    service = service_with_session(
+        session_file,
+        FakeResponse(200, paired_payload(), refresh_cookie="rotated-refresh", refresh_cookie_domain="auth.sbs.com.au"),
+    )
+    monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+
+    service.authenticate()
+
+    state = json.loads(session_file.read_text())
+    assert service.access_token == "paired-access"
+    assert state["cookies"][0]["value"] == "rotated-refresh"
+    assert "id_token" not in state
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SSLError("certificate verify failed for https://auth.sbs.com.au/device/poll"),
+        ProxyError("proxy refused https://auth.sbs.com.au/device/poll"),
+    ],
+)
+def test_pairing_poll_surfaces_permanent_transport_failures(failure: Exception) -> None:
+    with pytest.raises(ValueError, match="SBS pairing request failed") as raised:
+        pairing_with(RaisingSession(failure)).poll()
+
+    assert "auth.sbs.com.au" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+def test_refresh_goes_to_the_sbs_auth_host_without_any_endpoint_setting(tmp_path: Path) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json", FakeResponse(400, {"message": "rejected"}))
+    service.session.cookies.set("auth.refresh-token", "saved-refresh", domain=".sbs.com.au", path="/", secure=True)
+
+    assert service._refresh_paired_session() is None
+
+    assert service.session.calls[0][1] == "https://auth.sbs.com.au/refresh"

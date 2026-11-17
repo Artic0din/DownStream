@@ -52,6 +52,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Adopted Stan's approved TV session directly, selecting the primary account profile when approval omits one instead of retrying the rejected fresh `/sessions/app` exchange. Pairing persists the approval before profile resolution so a transient lookup failure resumes without a new activation code, and failed private persistence prevents session adoption.
 - Sent Stan TV session renewal with the provider's `tz` field so approved device pairing completes successfully.
 - Kept the 9Now pairing code alive through a dropped or failed status check: a timeout, a 408, 425 or 429 reply or a server error now keeps waiting for approval instead of abandoning the code on screen.
+- Stopped SBS pairing at once with a clear error when the connection fails on a TLS or proxy fault, instead of polling for the whole approval window and ending as "No approval".
+- Stopped SBS requiring and saving an ID token it never uses, so a refresh response without one no longer fails after the refresh cookie has already rotated.
+- Named the missing `services.SBS.auth_api_key` setting when SBS pairing or refresh starts without it, instead of reporting that SBS returned an invalid TV API key.
 - Reported Disney+ credential login alongside pairing and recognized both legacy and encrypted-token saved-session rejections before transitioning once to credentials.
 - Tried Netflix browser cookies before account credentials and retried once through Android/MSL only when MSL classified a user-authentication rejection.
 - Routed every TV pairing approval through the transient core channel, including 7plus, so approval URLs and codes do not enter provider output or durable logs.

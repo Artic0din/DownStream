@@ -36,12 +36,13 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from .pairing import (
-    AUTH_HOST,
+    AUTH_BASE_URL,
     REFRESH_COOKIE,
     REFRESH_COOKIE_DOMAINS,
     CookieState,
     DevicePairing,
     PairedSession,
+    refresh_cookie_states,
 )
 
 
@@ -191,8 +192,7 @@ class SBS(Service):
         ensure_user_present(self._input_bridge)
         pairing = DevicePairing(
             self.session,
-            base_url=self._auth_base_url(),
-            api_key=require_string(self.config.get("auth_api_key"), "TV API key"),
+            api_key=self._auth_api_key(),
             device_name=DEVICE_NAME,
         )
         pairing.start()
@@ -208,11 +208,11 @@ class SBS(Service):
         headers = {
             "accept-language": "en",
             "Content-Type": "application/json",
-            "x-api-key": require_string(self.config.get("auth_api_key"), "TV API key"),
+            "x-api-key": self._auth_api_key(),
         }
         try:
             response = self.session.post(
-                f"{self._auth_base_url()}refresh",
+                f"{AUTH_BASE_URL}refresh",
                 headers=headers,
                 json={"deviceName": DEVICE_NAME, "refreshTokenInBody": False},
                 timeout=10,
@@ -231,18 +231,15 @@ class SBS(Service):
             raise ValueError("SBS returned invalid access token expiry")
         return PairedSession(
             access_token=require_string(payload.get("accessToken"), "access token"),
-            id_token=require_string(payload.get("idToken"), "ID token"),
             expires_in=expires_in,
             cookies=self._refresh_cookie_states(previous_cookies),
         )
 
-    def _auth_base_url(self) -> str:
-        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        auth_url = self._https_url(endpoints.get("auth"), "authentication")
-        parsed = urlsplit(auth_url)
-        if parsed.hostname != AUTH_HOST or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError("SBS authentication URL is invalid")
-        return f"https://{AUTH_HOST}/"
+    def _auth_api_key(self) -> str:
+        api_key = self.config.get("auth_api_key")
+        if not isinstance(api_key, str) or not api_key:
+            raise ValueError("Configure services.SBS.auth_api_key before pairing SBS")
+        return api_key
 
     @contextmanager
     def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
@@ -289,23 +286,10 @@ class SBS(Service):
             "access_token": paired.access_token,
             "cookies": paired.cookies,
             "expires_at": self._access_token_expires_at,
-            "id_token": paired.id_token,
         }
 
     def _refresh_cookie_states(self, previous: list[CookieState] | None = None) -> list[CookieState]:
-        cookies = [
-            {
-                "domain": cookie.domain,
-                "domain_specified": cookie.domain_specified,
-                "expires": cookie.expires,
-                "name": cookie.name,
-                "path": cookie.path,
-                "secure": cookie.secure,
-                "value": cookie.value,
-            }
-            for cookie in self.session.cookies
-            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS
-        ]
+        cookies = refresh_cookie_states(self.session)
         if len(cookies) == 1:
             return cookies
         rotated = [cookie for cookie in cookies if previous is not None and cookie not in previous]

@@ -1,5 +1,4 @@
 endpoints:
-  auth: https://auth.sbs.com.au/
   catalogue: https://catalogue.pr.sbsod.com/tv-series/{slug}
   playback: https://playback.pr.sbsod.com/stream/{id}
   search: https://content-search.pr.sbsod.com/catalogue

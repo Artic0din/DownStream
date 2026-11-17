@@ -135,7 +135,6 @@ def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "
     service.session = FakeSession(*payloads)
     service.config = {
         "endpoints": {
-            "auth": "https://auth.example.test/login",
             "catalogue": "https://catalogue.example.test/tv-series/{slug}",
             "playback": "https://playback.example.test/stream/{id}",
             "search": "https://search.example.test/catalogue",
