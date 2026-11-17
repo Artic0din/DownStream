@@ -272,16 +272,10 @@ class ATVP(Service):
             }
         )
 
-    def _search_country(self) -> str:
-        """Storefront country for an anonymous search: the account's when cookies exist, else AU."""
-        for cookie in self.session.cookies:
-            if cookie.name == "itua" and cookie.value:
-                return cookie.value.lower()
-        return "au"
-
     def search(self) -> Generator[SearchResult, None, None]:
         if not self.api_base:
-            self._load_web_config(self._search_country())
+            # ANONYMOUS_SEARCH means the core loads no cookies, so there is no account storefront.
+            self._load_web_config("au")
         url = self._endpoint("search", api=self.api_base)
         headers = {name: value for name, value in self._credentials(url).items() if value}
         response = self.session.get(
@@ -477,7 +471,7 @@ class ATVP(Service):
             "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
         }
         tracks = HLS.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
-        return Tracks(self._prefer_apple_cdn(tracks))
+        return Tracks(self._prefer_apple_cdn(tracks), manifest_url=tracks.manifest_url)
 
     @classmethod
     def _prefer_apple_cdn(cls, tracks: Tracks) -> list[AnyTrack]:

@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Retried Amazon Prime Video requests once through retained provider cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried HBO Max requests once through retained browser cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried Stan catalogue and stream requests once through retained browser cookies after confirmed paired-session rejection, including the protected-stream invalid-token response, while releasing outgoing leases before switching to the web playback identity.
+- Kept the Apple TV+ master playlist address on the tracks it returns, so an export records the whole stream instead of a single rendition.
 - Replaced Binge's obsolete Auth0 TV flow with the current second-screen pairing service so approval stores the playback bearer that catalogue renewal and protected media require.
 - Adopted Stan's approved TV session directly, selecting the primary account profile when approval omits one instead of retrying the rejected fresh `/sessions/app` exchange. Pairing persists the approval before profile resolution so a transient lookup failure resumes without a new activation code, and failed private persistence prevents session adoption.
 - Sent Stan TV session renewal with the provider's `tz` field so approved device pairing completes successfully.

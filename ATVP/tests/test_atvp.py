@@ -493,6 +493,26 @@ def test_get_titles_paginates_every_show_episode() -> None:
     assert get.call_args_list[2].kwargs["params"]["nextToken"] == "10:10"
 
 
+def fetch_episodes(episodes: list[dict[str, Any]], total: int) -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    page = FakeResponse(payload=response_data({"episodes": episodes, "totalEpisodeCount": total}))
+    with patch.object(session, "get", return_value=page):
+        service._episodes(show_payload())
+
+
+def test_get_titles_rejects_a_season_shorter_than_its_reported_total() -> None:
+    with pytest.raises(ValueError, match="returned 2 of 3 episodes"):
+        fetch_episodes([episode(1), episode(2)], total=3)
+
+
+def test_get_titles_rejects_an_episode_from_another_show() -> None:
+    foreign = {**episode(2), "showId": "umc.cmc.other-show"}
+
+    with pytest.raises(ValueError, match="episode from another show"):
+        fetch_episodes([episode(1), foreign], total=2)
+
+
 def test_get_titles_maps_a_movie(authentication_observations: list[object]) -> None:
     show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
     movie_url = "https://tv.apple.com/api/uts/v3/movies/umc.cmc.show"
@@ -634,6 +654,33 @@ def test_get_tracks_uses_entitled_playable_and_keeps_one_cdn() -> None:
     from_url.assert_called_once_with(url=manifest_url, session=session)
     assert list(tracks) == [apple_track]
     assert service._playback["umc.cmc.episode-1"]["licence_url"] == licence_url
+
+
+def test_get_tracks_keeps_the_master_playlist_url() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    manifest_url = "https://media.example.test/master.m3u8"
+    playable = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": manifest_url,
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=response_data({"playables": [playable]}))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU"))
+    parsed = Tracks(
+        Subtitle(url="https://play.example.test/en.vtt", language="en", codec=Subtitle.Codec.WebVTT, id_="en"),
+        manifest_url=manifest_url,
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **_: parsed)
+
+    with patch("ATVP.HLS.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert tracks.manifest_url == manifest_url
 
 
 APPLE_CDN = "vod-ap-aoc.tv.apple.com"
