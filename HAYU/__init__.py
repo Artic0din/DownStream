@@ -15,6 +15,8 @@ from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
 import click
+from langcodes import Language
+from langcodes.tag_parser import LanguageTagError
 from requests import RequestException
 
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
@@ -23,7 +25,7 @@ from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
-from unshackle.core.tracks import Audio, Chapters, Tracks
+from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
 from session_files import exclusive_session_lock, read_private_json, write_private_json
 
@@ -400,31 +402,65 @@ class HAYU(Service):
         if self.content_type == "query":
             raise ValueError(f"Hayu titles must be a show, season, or episode URL, not a search query: {self.title!r}")
         if self.content_type == "show":
-            show_title, items = self.show_titles(self.content_id)
+            show_title, language, items = self.show_metadata(self.content_id)
         elif self.content_type == "season":
             items = self.season_items(self.content_id)
             first_episode = next((item for item in items if self.is_episode(item)), None)
             if first_episode is None:
                 raise ValueError("Hayu returned a season with no episodes")
-            show_title = self.episode_show_title(identifier(first_episode.get("id"), "episode ID"))
+            show_title, show_id = self.episode_show(identifier(first_episode.get("id"), "episode ID"))
+            try:
+                language = self.show_language(show_id)
+            except (RequestException, ValueError):
+                # The season and its episodes are already in hand: a failed show-page
+                # lookup costs the language, not the listing.
+                language = None
         else:
             episode = self.episode(self.content_id)
             show = require_object(episode.get("show"), "episode show")
-            show_title, items = self.show_titles(identifier(show.get("id"), "episode show ID"))
-        return Series([self.episode_title(item, show_title) for item in items if self.is_episode(item)])
+            show_title, language, items = self.show_metadata(identifier(show.get("id"), "episode show ID"))
+        return Series([self.episode_title(item, show_title, language) for item in items if self.is_episode(item)])
 
-    def show_titles(self, show_id: str) -> tuple[str, list[JsonObject]]:
-        response = self.session.get(self.endpoint("show", show_id=show_id))
-        response.raise_for_status()
-        payload = self.api_payload(response.json(), "show")
+    def show_metadata(self, show_id: str) -> tuple[str, Language | None, list[JsonObject]]:
+        payload = self.show_payload(show_id)
         header = require_object(payload.get("header"), "show header")
         show = require_object(header.get("show"), "show")
         show_title = require_string(show.get("title"), "show title")
+        language = self.availability_language(show)
         items: list[JsonObject] = []
         for season in require_list(payload.get("seasons"), "show seasons"):
             entry = require_object(season, "show season")
             items.extend(self.season_items(identifier(entry.get("id"), "season ID")))
-        return show_title, items
+        return show_title, language, items
+
+    def show_language(self, show_id: str) -> Language | None:
+        header = require_object(self.show_payload(show_id).get("header"), "show header")
+        return self.availability_language(require_object(header.get("show"), "show"))
+
+    @staticmethod
+    def availability_language(show: JsonObject) -> Language | None:
+        # The DASH manifest labels every track "und", so the availability list (en-AU,
+        # en-GB, ...) is the only per-title language Hayu publishes. None when it names
+        # no single language: an ambiguous list must not pick one.
+        entries = show.get("availability")
+        if not isinstance(entries, list):
+            return None
+        languages: dict[str, Language] = {}
+        for entry in entries:
+            if not isinstance(entry, str) or "-" not in entry:
+                continue
+            try:
+                language = Language.get(entry.split("-", 1)[0])
+            except LanguageTagError:
+                continue
+            if language.is_valid() and language.language not in (None, "mul", "und", "zxx"):
+                languages[str(language)] = language
+        return next(iter(languages.values())) if len(languages) == 1 else None
+
+    def show_payload(self, show_id: str) -> JsonObject:
+        response = self.session.get(self.endpoint("show", show_id=show_id), timeout=30)
+        response.raise_for_status()
+        return self.api_payload(response.json(), "show")
 
     def season_items(self, season_id: str) -> list[JsonObject]:
         response = self.session.get(self.endpoint("season", season_id=season_id))
@@ -439,16 +475,20 @@ class HAYU(Service):
         response.raise_for_status()
         return self.api_payload(response.json(), "episode")
 
-    def episode_show_title(self, episode_id: str) -> str:
+    def episode_show(self, episode_id: str) -> tuple[str, str]:
         episode = self.episode(episode_id)
-        return require_string(require_object(episode.get("show"), "episode show").get("title"), "episode show title")
+        show = require_object(episode.get("show"), "episode show")
+        return (
+            require_string(show.get("title"), "episode show title"),
+            identifier(show.get("id"), "episode show ID"),
+        )
 
     @staticmethod
     def is_episode(item: JsonObject) -> bool:
         # isAvailable is an auth-state flag (false for every item when anonymous), not a filter.
         return item.get("subtype") == "episode" and item.get("isTrailer") is not True
 
-    def episode_title(self, item: JsonObject, show_title: str) -> Episode:
+    def episode_title(self, item: JsonObject, show_title: str, language: Language | None) -> Episode:
         return Episode(
             id_=identifier(item.get("id"), "episode ID"),
             service=self.__class__,
@@ -456,7 +496,13 @@ class HAYU(Service):
             season=require_int(item.get("tvSeasonNumber"), "episode season number"),
             number=require_int(item.get("tvSeasonEpisodeNumber"), "episode number"),
             name=item.get("episodeTitle") if isinstance(item.get("episodeTitle"), str) else None,
-            data={"media_url": require_string(item.get("mediaUrl"), "episode media URL")},
+            language=language,
+            data={
+                "media_url": require_string(item.get("mediaUrl"), "episode media URL"),
+                # The title carries its own provenance so a cache hit, which never
+                # runs get_titles, knows the language was inferred.
+                "language_inferred": language is not None,
+            },
         )
 
     def get_tracks(self, title: Title_T) -> Tracks:
@@ -485,11 +531,25 @@ class HAYU(Service):
         self._complete_cookie_playback_recovery()
         # The parser needs a fallback for unlabelled video; "unk" preserves the absence of evidence.
         tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language or "unk")
+        inferred = bool(title_data.get("language_inferred"))
         for track in tracks:
-            if title.language is None:
-                track.is_original_lang = False
-            elif isinstance(track, Audio) and str(track.language) == "unk":
+            relabelled = (
+                title.language is not None
+                and isinstance(track, (Audio, Video))
+                and str(track.language) in ("unk", "und")
+            )
+            if relabelled:
+                # The manifest states no usable language (it carries "und" or "unk"), which
+                # no -l/--v-lang request can match. The show's availability names the
+                # language Hayu offers, so label the stream with it. Subtitles keep their
+                # own language: it is independent of the spoken one.
                 track.language = title.language
+            if title.language is None or inferred:
+                # The parser marks a stream original when it matches the fallback it was
+                # given; an inferred language must clear that flag on every track, whether
+                # or not this loop relabelled it.
+                track.is_original_lang = False
+            elif relabelled and isinstance(track, Audio):
                 track.is_original_lang = True
             track.data["hayu_release_pid"] = release_pid
         return tracks

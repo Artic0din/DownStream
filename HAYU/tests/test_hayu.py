@@ -33,7 +33,8 @@ class FakeResponse:
         self.status_code = status_code
 
     def raise_for_status(self) -> None:
-        return None
+        if self.status_code >= 400:
+            raise HTTPError(f"HTTP {self.status_code}")
 
     def json(self) -> object:
         return self.payload
@@ -776,7 +777,9 @@ def test_get_titles_maps_a_show_to_every_season_episode() -> None:
     assert first.name == "All Hands on Deck"
     assert first.language is None
     assert first.data["media_url"] == "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"
+    assert first.data["language_inferred"] is False
     assert titles[2].season == 2
+    assert service.session.calls[0][2]["timeout"] == 30
 
 
 def test_get_titles_episode_url_lists_the_whole_show() -> None:
@@ -820,6 +823,10 @@ def test_get_titles_season_url_uses_the_episode_show_title() -> None:
                 "GET",
                 "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web",
             ): episode_payload(),
+            (
+                "GET",
+                "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web",
+            ): show_payload(),
         },
         title="https://www.hayu.com/show/season/60663336200",
         content_type="season",
@@ -830,6 +837,99 @@ def test_get_titles_season_url_uses_the_episode_show_title() -> None:
 
     assert len(titles) == 1
     assert titles[0].title == "Below Deck"
+
+
+def test_get_titles_uses_the_availability_language_for_the_episodes() -> None:
+    payload = show_payload()
+    payload["header"]["show"]["availability"] = ["en-AU", "en-GB"]
+    service = make_service(
+        {
+            ("GET", "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web"): payload,
+            ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
+                season_item("30034472282", 0, "All Hands on Deck")
+            ),
+            (
+                "GET",
+                "https://api.example/content/season/29542952260?portabilityEcho=true&platform=web",
+            ): season_payload(),
+        }
+    )
+
+    titles = service.get_titles()
+
+    assert {episode.language for episode in titles} == {Language.get("en")}
+    assert all(episode.data["language_inferred"] is True for episode in titles)
+
+
+def test_get_titles_leaves_the_language_unknown_when_availability_disagrees() -> None:
+    payload = show_payload()
+    payload["header"]["show"]["availability"] = ["en-AU", "es-ES"]
+    service = make_service(
+        {
+            ("GET", "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web"): payload,
+            ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
+                season_item("30034472282", 0, "All Hands on Deck")
+            ),
+            (
+                "GET",
+                "https://api.example/content/season/29542952260?portabilityEcho=true&platform=web",
+            ): season_payload(),
+        }
+    )
+
+    titles = service.get_titles()
+
+    assert {episode.language for episode in titles} == {None}
+
+
+def test_get_titles_season_url_reads_the_availability_language() -> None:
+    payload = show_payload()
+    payload["header"]["show"]["availability"] = ["en-AU"]
+    service = make_service(
+        {
+            ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
+                season_item("30034472282", 1, "It's Not Easy Being Green"),
+            ),
+            (
+                "GET",
+                "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web",
+            ): episode_payload(),
+            ("GET", "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web"): payload,
+        },
+        title="https://www.hayu.com/show/season/60663336200",
+        content_type="season",
+        content_id="60663336200",
+    )
+
+    titles = service.get_titles()
+
+    assert titles[0].language == Language.get("en")
+
+
+def test_get_titles_season_url_survives_a_failed_show_page() -> None:
+    service = make_service(
+        {
+            ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
+                season_item("30034472282", 1, "It's Not Easy Being Green"),
+            ),
+            (
+                "GET",
+                "https://api.example/content/episode/30034472282?portabilityEcho=true&platform=web",
+            ): episode_payload(),
+            (
+                "GET",
+                "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web",
+            ): FakeResponse({}, status_code=503),
+        },
+        title="https://www.hayu.com/show/season/60663336200",
+        content_type="season",
+        content_id="60663336200",
+    )
+
+    titles = service.get_titles()
+
+    assert len(titles) == 1
+    assert titles[0].language is None
 
 
 def test_get_titles_raises_the_api_error_message() -> None:
@@ -1005,6 +1105,208 @@ def test_get_tracks_preserves_unlabelled_representations_with_the_real_dash_pars
 
     assert str(tracks.videos[0].language) == "unk"
     assert tracks.videos[0].is_original_lang is False
+    assert str(tracks.audio[0].language) == "en"
+    assert tracks.audio[0].is_original_lang is False
+
+
+def test_get_tracks_labels_unlabelled_tracks_with_the_title_language() -> None:
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = hayu_module.DASH.from_text(
+        """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT10S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="video" bandwidth="1000000" codecs="avc1.640028" width="1920" height="1080">
+                <BaseURL>video.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="und">
+              <Representation id="audio" bandwidth="128000" codecs="mp4a.40.2">
+                <BaseURL>audio.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """,
+        "https://manifest.example/manifest.mpd",
+    )
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": Language.get("en"),
+        },
+    )()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert Tracks.by_language(tracks.videos, ["en"]) == tracks.videos
+    assert Tracks.by_language(tracks.audio, ["en"]) == tracks.audio
+
+
+def test_get_tracks_relabels_manifest_unknown_languages() -> None:
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = hayu_module.DASH.from_text(
+        """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT10S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4" lang="unk">
+              <Representation id="video" bandwidth="1000000" codecs="avc1.640028" width="1920" height="1080">
+                <BaseURL>video.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="unk">
+              <Representation id="audio" bandwidth="128000" codecs="mp4a.40.2">
+                <BaseURL>audio.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """,
+        "https://manifest.example/manifest.mpd",
+    )
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": Language.get("en"),
+        },
+    )()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert Tracks.by_language(tracks.videos, ["en"]) == tracks.videos
+    assert Tracks.by_language(tracks.audio, ["en"]) == tracks.audio
+
+
+def test_get_tracks_leaves_subtitle_languages_alone() -> None:
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = hayu_module.DASH.from_text(
+        """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT10S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4" lang="unk">
+              <Representation id="video" bandwidth="1000000" codecs="avc1.640028" width="1920" height="1080">
+                <BaseURL>video.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="unk">
+              <Representation id="audio" bandwidth="128000" codecs="mp4a.40.2">
+                <BaseURL>audio.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="text" mimeType="text/vtt" lang="unk">
+              <Representation id="subs" bandwidth="1000">
+                <BaseURL>subs.vtt</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """,
+        "https://manifest.example/manifest.mpd",
+    )
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": Language.get("en"),
+        },
+    )()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert str(tracks.subtitles[0].language) == "unk"
+    assert tracks.subtitles[0].is_original_lang is False
+
+
+def test_get_tracks_does_not_mark_an_inferred_language_original() -> None:
+    # A cache hit never runs get_titles, so the title itself must carry the
+    # provenance; a fresh service instance must still see it.
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = hayu_module.DASH.from_text(
+        """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT10S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4" lang="unk">
+              <Representation id="video" bandwidth="1000000" codecs="avc1.640028" width="1920" height="1080">
+                <BaseURL>video.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="unk">
+              <Representation id="audio" bandwidth="128000" codecs="mp4a.40.2">
+                <BaseURL>audio.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """,
+        "https://manifest.example/manifest.mpd",
+    )
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {
+                "media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282",
+                "language_inferred": True,
+            },
+            "language": Language.get("en"),
+        },
+    )()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
     assert str(tracks.audio[0].language) == "en"
     assert tracks.audio[0].is_original_lang is False
 
@@ -1555,3 +1857,56 @@ def test_search_returns_nothing_for_a_query_without_shows() -> None:
     )
 
     assert list(service.search()) == []
+
+
+def test_get_tracks_clears_a_parser_fallback_original_flag_for_inferred_language() -> None:
+    # An "und" manifest makes the parser apply the fallback and mark the stream
+    # original before this loop sees it; an inferred language must clear that too.
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = hayu_module.DASH.from_text(
+        """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT10S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="video" bandwidth="1000000" codecs="avc1.640028" width="1920" height="1080">
+                <BaseURL>video.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="und">
+              <Representation id="audio" bandwidth="128000" codecs="mp4a.40.2">
+                <BaseURL>audio.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """,
+        "https://manifest.example/manifest.mpd",
+    )
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {
+                "media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282",
+                "language_inferred": True,
+            },
+            "language": Language.get("en"),
+        },
+    )()
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert str(tracks.audio[0].language) == "en"
+    assert tracks.audio[0].is_original_lang is False
