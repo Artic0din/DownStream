@@ -11,11 +11,29 @@ import pytest
 
 from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
+    ensure_user_active,
     exclusive_session_lock,
     read_private_json,
     session_file_lock,
     write_private_json,
 )
+
+
+def test_user_activity_check_ignores_the_api_no_user_bridge() -> None:
+    class NoUserBridge:
+        def ensure_active(self) -> None:
+            raise RuntimeError("This login needs the user")
+
+    ensure_user_active(NoUserBridge())
+
+
+def test_user_activity_check_still_stops_a_cancelled_run() -> None:
+    class CancelledBridge:
+        def ensure_active(self) -> None:
+            raise RuntimeError("Session was cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        ensure_user_active(CancelledBridge())
 
 
 def test_write_private_json_replaces_file_with_private_atomic_state(tmp_path, monkeypatch):

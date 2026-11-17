@@ -27,7 +27,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
-from session_files import exclusive_session_lock, read_private_json, write_private_json
+from session_files import ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
@@ -272,11 +272,8 @@ class HAYU(Service):
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
-        # A request served without a user has no run to cancel; the API's
-        # NoUserBridge raises from ensure_active() by design.
-        if bridge is None or type(bridge).__name__ == "NoUserBridge":
-            return
-        bridge.ensure_active()
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def mpx_token(self) -> str:
         if self._mpx_token and time.time() < self._mpx_exp:

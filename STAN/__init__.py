@@ -36,6 +36,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 from session_files import (
+    ensure_user_active,
     SessionFileLock,
     SessionFileLockError,
     exclusive_session_lock,
@@ -431,11 +432,8 @@ class STAN(Service):
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
-        # A request served without a user has no run to cancel; the API's
-        # NoUserBridge raises from ensure_active() by design.
-        if bridge is None or type(bridge).__name__ == "NoUserBridge":
-            return
-        bridge.ensure_active()
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _read_session_state(self) -> JsonObject | None:
         """Return the stored paired session, or None when absent or unsafe."""

@@ -27,7 +27,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
-from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 
 JsonObject = dict[str, object]
@@ -171,11 +171,8 @@ class AUBC(Service):
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
-        # A request served without a user has no run to cancel; the API's
-        # NoUserBridge raises from ensure_active() by design.
-        if bridge is None or type(bridge).__name__ == "NoUserBridge":
-            return
-        bridge.ensure_active()
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     @staticmethod
     def _read_session_state(path: Path) -> JsonObject | None:

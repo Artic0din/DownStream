@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 
 # Existing shared-lock callers can hold the transaction for SBS's 30-minute approval window.
@@ -20,6 +20,22 @@ SESSION_LOCK_POLL_SECONDS = 0.05
 
 class SessionFileBusyError(ValueError):
     """Another process held a private session transaction past its deadline."""
+
+
+class _ActivityBridge(Protocol):
+    def ensure_active(self) -> None: ...
+
+
+def ensure_user_active(bridge: _ActivityBridge) -> None:
+    """Raise only when an interactive run has been cancelled.
+
+    The API serves list and search requests with NoUserBridge, which raises from
+    ensure_active() by design: a request with no user cannot be cancelled, so its
+    answer is not a cancellation signal.
+    """
+    if type(bridge).__name__ == "NoUserBridge":
+        return
+    bridge.ensure_active()
 
 
 class SessionFileLockError(OSError):

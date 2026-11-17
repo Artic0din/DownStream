@@ -31,6 +31,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Tracks
 
 from session_files import (
+    ensure_user_active,
     SessionFileBusyError as _SessionFileBusyError,
     SessionFileLockError as _SessionFileLockError,
     SessionFileLock as _SessionFileLock,
@@ -390,11 +391,8 @@ class BINGE(Service):
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
-        # A request served without a user has no run to cancel; the API's
-        # NoUserBridge raises from ensure_active() by design.
-        if bridge is None or type(bridge).__name__ == "NoUserBridge":
-            return
-        bridge.ensure_active()
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
         pairing_session.proxies.update(self.session.proxies)

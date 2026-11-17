@@ -26,7 +26,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
-from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 
@@ -221,11 +221,8 @@ class SEVEN(Service):
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
-        # A request served without a user has no run to cancel; the API's
-        # NoUserBridge raises from ensure_active() by design.
-        if bridge is None or type(bridge).__name__ == "NoUserBridge":
-            return
-        bridge.ensure_active()
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _read_paired_state(self) -> JsonObject | None:
         path = self._session_path()
