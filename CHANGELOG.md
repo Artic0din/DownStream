@@ -77,6 +77,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Preserved Hayu audio language as unknown when neither the catalogue nor manifest identifies it, instead of labelling it English and original.
 - Secured Hayu and Binge private-session reads against symlinks and serialized each complete first-run pairing transaction so competing processes reuse one saved device session.
 - Repaired remotely revoked Stan TV sessions on the first rejected catalogue request, then retried that request once with the renewed or newly paired session.
+- Accepted a Netflix MSL response whose only payload is an empty final chunk as an empty result instead of failing with a JSON decoding error.
+- Refused a Netflix Android appboot, handshake or login endpoint that is not HTTPS on netflix.com before any request, so a misconfigured endpoint can no longer send the account password over plain HTTP or to another host.
+- Stopped Netflix search early with a clear browser-cookies message when only one of `NetflixId` and `SecureNetflixId` is present or the run is signed in through the Android session, instead of an unexplained gateway rejection.
+- Left out Netflix Intro and Main chapters when the intro marker is empty or reversed, which labelled the whole programme "Intro" or failed with a duplicate chapter timestamp.
+- Signed in to Netflix again once with the stored account credentials when Netflix rejects a saved Android session, and replaced the saved session file, instead of reusing the rejected session on every run; a concurrent job that finds the session already replaced reuses it instead of deleting it and signing in again.
+- Replaced an old-format, other-version, bad-checksum or unreadable saved Netflix Android session with a fresh password login instead of failing every run with "Netflix Android session cache is invalid".
 - Accepted 10 Play's whole-number JSON expiry during TV pairing and session renewal.
 - Accepted SBS On Demand's domain-scoped refresh cookie during TV pairing and renewal.
 - Reported Disney+ device pairing in service authentication metadata.

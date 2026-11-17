@@ -11,6 +11,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Protocol, cast
+from urllib.parse import urlsplit
 
 from Cryptodome.Cipher import AES, PKCS1_OAEP
 from Cryptodome.Hash import HMAC, SHA256
@@ -25,16 +26,9 @@ JsonObject = dict[str, object]
 
 
 class MslError(ValueError):
-    def __init__(
-        self,
-        message: str,
-        *,
-        response_code: int | None = None,
-        internal_code: int | None = None,
-    ) -> None:
+    def __init__(self, message: str, *, response_code: int | None = None) -> None:
         super().__init__(f"Netflix MSL error: {message}")
         self.response_code = response_code
-        self.internal_code = internal_code
 
 
 class HttpResponse(Protocol):
@@ -76,6 +70,13 @@ def require_string(value: object, label: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Netflix MSL returned invalid {label}")
     return value
+
+
+def require_https(endpoint: str, name: str) -> str:
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"Netflix {name} endpoint must use HTTPS")
+    return endpoint
 
 
 def compact_json(value: object) -> str:
@@ -154,19 +155,7 @@ class MslClient:
                 "publickey": base64.b64encode(rsa_key.publickey().export_key(format="DER")).decode(),
             },
         }
-        header_data = cls._header_data(message_id, sender, handshake=True, key_request=key_request)
-        header = {
-            "entityauthdata": {"scheme": "NONE", "authdata": {"identity": sender}},
-            "headerdata": base64.b64encode(compact_json(header_data).encode()).decode(),
-            "signature": "",
-        }
-        payload = {
-            "payload": base64.b64encode(
-                compact_json({"messageid": message_id, "data": "", "sequencenumber": 1, "endofmsg": True}).encode()
-            ).decode(),
-            "signature": "",
-        }
-        response = session.post(endpoint, data=compact_json(header) + compact_json(payload))
+        response = session.post(endpoint, data=cls._handshake_message(message_id, sender, key_request))
         response.raise_for_status()
         keys = cls._read_handshake(response.text, rsa_key)
         return cls(session, sender, keys, message_id)
@@ -196,24 +185,30 @@ class MslClient:
                 "scheme": "WIDEVINE",
                 "keydata": {"keyrequest": base64.b64encode(challenge).decode()},
             }
-            header_data = cls._header_data(message_id, sender, handshake=True, key_request=key_request)
-            header = {
-                "entityauthdata": {"scheme": "NONE", "authdata": {"identity": sender}},
-                "headerdata": base64.b64encode(compact_json(header_data).encode()).decode(),
-                "signature": "",
-            }
-            payload = {
-                "payload": base64.b64encode(
-                    compact_json({"messageid": message_id, "data": "", "sequencenumber": 1, "endofmsg": True}).encode()
-                ).decode(),
-                "signature": "",
-            }
-            response = session.post(endpoint, data=compact_json(header) + compact_json(payload), headers=headers)
+            response = session.post(
+                endpoint, data=cls._handshake_message(message_id, sender, key_request), headers=headers
+            )
             response.raise_for_status()
             keys = cls._read_widevine_handshake(response.text, cdm, cdm_session)
         finally:
             cdm.close(cdm_session)
         return cls(session, sender, keys, message_id)
+
+    @classmethod
+    def _handshake_message(cls, message_id: int, sender: str, key_request: JsonObject) -> str:
+        header_data = cls._header_data(message_id, sender, handshake=True, key_request=key_request)
+        header = {
+            "entityauthdata": {"scheme": "NONE", "authdata": {"identity": sender}},
+            "headerdata": base64.b64encode(compact_json(header_data).encode()).decode(),
+            "signature": "",
+        }
+        payload = {
+            "payload": base64.b64encode(
+                compact_json({"messageid": message_id, "data": "", "sequencenumber": 1, "endofmsg": True}).encode()
+            ).decode(),
+            "signature": "",
+        }
+        return compact_json(header) + compact_json(payload)
 
     @staticmethod
     def _read_widevine_handshake(message: str, cdm: WidevineCdm, cdm_session: bytes) -> MslKeys:
@@ -357,9 +352,6 @@ class MslClient:
             )
         ]
 
-    def parse_response(self, message: str) -> object:
-        return self.parse_response_with_header(message)[1]
-
     def parse_response_with_header(self, message: str) -> tuple[JsonObject, object]:
         objects = decode_objects(message)
         if not objects:
@@ -390,6 +382,8 @@ class MslClient:
             if plaintext.get("compressionalgo") == "GZIP":
                 data = gzip.decompress(data)
             chunks.append(data)
+        if not chunks:
+            return header, {}
         body = require_object(json.loads(b"".join(chunks).decode()), "response body")
         error = body.get("error")
         if error is not None:
@@ -469,13 +463,9 @@ class MslClient:
         )
         message = decoded.get("errormsg")
         response_code = decoded.get("errorcode")
-        internal_code = decoded.get("internalcode")
         raise MslError(
             message if isinstance(message, str) and message else "request rejected",
             response_code=response_code
             if isinstance(response_code, int) and not isinstance(response_code, bool)
-            else None,
-            internal_code=internal_code
-            if isinstance(internal_code, int) and not isinstance(internal_code, bool)
             else None,
         )

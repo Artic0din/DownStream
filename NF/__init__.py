@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 import zlib
@@ -23,11 +25,6 @@ from langcodes import Language
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
 import yaml
-
-try:
-    import fcntl
-except ImportError:  # Windows has no flock; the thread lock still prevents in-process races.
-    fcntl = None
 
 from unshackle.core.cdm.detect import is_widevine_cdm
 from unshackle.core.cacher import Cacher
@@ -50,7 +47,7 @@ from session_files import (
 )
 
 from .android import AndroidSession
-from .msl import MslClient, MslError
+from .msl import MslClient, MslError, require_https
 
 
 JsonObject = dict[str, object]
@@ -61,6 +58,11 @@ MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
 def _android_cache_checksum(payload: JsonObject) -> int:
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return zlib.crc32(encoded.encode("utf8"))
+
+
+def _android_master_token(data: object) -> object:
+    keys = data.get("keys") if isinstance(data, dict) else None
+    return keys.get("master_token") if isinstance(keys, dict) else None
 
 
 # The website's search page runs the pre-persisted GraphQL document SearchPageQueryResults
@@ -91,17 +93,14 @@ def _title_cache_thread_lock(cache_path: Path) -> threading.Lock:
 def _title_cache_lock(cache_path: Path) -> Generator[None, None, None]:
     """Serialize core's non-atomic title-cache reads and writes for NF."""
     with _title_cache_thread_lock(cache_path):
-        descriptor: int | None = None
+        lock_path = cache_path.with_name(cache_path.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            if fcntl is not None:
-                lock_path = cache_path.with_name(cache_path.name + ".lock")
-                lock_path.parent.mkdir(parents=True, exist_ok=True)
-                descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
             yield
         finally:
-            if descriptor is not None:
-                os.close(descriptor)
+            os.close(descriptor)
 
 
 def _search_variables(term: str, session_id: str) -> JsonObject:
@@ -366,6 +365,7 @@ class NF(Service):
         if not (netflix_id and secure_netflix_id) and credential:
             restored = self._authenticate_android(credential)
             if restored:
+                self._fallback_credential = credential
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="credentials")
                 )
@@ -389,29 +389,29 @@ class NF(Service):
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
-    def _authenticate_android(self, credential: Credential) -> bool:
+    def _authenticate_android(self, credential: Credential, rejected: JsonObject | None = None) -> bool:
         device_type = str(getattr(self.cdm, "device_type", ""))
         if not device_type.endswith("ANDROID"):
             raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
-        cache_key = f"android_session_{credential.sha1}"
-        if isinstance(self.cache, Cacher):
-            cached = Cacher(self.cache.service_tag, cache_key)
-            with exclusive_session_lock(cached.path, check_active=self._check_session_wait_active):
-                created = self._restore_or_bootstrap_android(credential, self._read_android_cache(cached))
-                if created:
-                    try:
-                        self._write_android_cache(cached, self._android.cache_data(), self._android.expires)
-                    except BaseException:
-                        self._android = None
-                        raise
-        else:
-            cached = self.cache.get(cache_key)
-            cached_data = cached.data if cached and not cached.expired and cached.data else None
+        cached = self._android_cache(credential)
+        with exclusive_session_lock(cached.path, check_active=self._check_session_wait_active):
+            cached_data = self._read_android_cache(cached)
+            # A different master token means a peer job already replaced the rejected session.
+            if rejected is not None and _android_master_token(cached_data) == _android_master_token(rejected):
+                cached.path.unlink(missing_ok=True)
+                cached_data = None
             created = self._restore_or_bootstrap_android(credential, cached_data)
             if created:
-                cached.set(self._android.cache_data(), expiration=self._android.expires)
+                try:
+                    self._write_android_cache(cached, self._android.cache_data(), self._android.expires)
+                except BaseException:
+                    self._android = None
+                    raise
         self._user_auth = self._android.user_auth
         return not created
+
+    def _android_cache(self, credential: Credential) -> Cacher:
+        return Cacher(self.cache.service_tag, f"android_session_{credential.sha1}")
 
     def _restore_or_bootstrap_android(self, credential: Credential, cached_data: object | None) -> bool:
         if cached_data is not None:
@@ -432,9 +432,18 @@ class NF(Service):
         try:
             state = read_private_json(cached.path)
         except ValueError:
-            raise ValueError(
-                f"Netflix Android session cache must be a regular owner-only file: {cached.path}"
-            ) from None
+            # read_private_json raises the same error for unsafe files and unreadable contents;
+            # only the unsafe file must stop the run, unreadable contents get a new login.
+            file_stat = cached.path.lstat()
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+            ):
+                raise ValueError(
+                    f"Netflix Android session cache must be a regular owner-only file: {cached.path}"
+                ) from None
+            return None
         if state is None:
             return None
         version = state.get("version")
@@ -449,7 +458,7 @@ class NF(Service):
             or not isinstance(checksum, int)
             or (expiration_value is not None and not isinstance(expiration_value, dict))
         ):
-            raise ValueError("Netflix Android session cache is invalid")
+            return None
         payload = {
             "data": state.get("data"),
             "expiration": expiration_value,
@@ -460,7 +469,7 @@ class NF(Service):
         if legacy:
             # Legacy Cacher checksummed jsonpickle's spaced JSON, including its reference markers.
             if zlib.crc32(json.dumps(payload).encode("utf8")) != checksum:
-                raise ValueError("Netflix Android session cache checksum mismatch")
+                return None
             data = payload["data"]
             if isinstance(data, dict):
                 keys = data.get("keys")
@@ -477,7 +486,7 @@ class NF(Service):
                         or not isinstance(reference_id, int)
                         or not isinstance(master_token, dict)
                     ):
-                        raise ValueError("Netflix Android session cache is invalid")
+                        return None
                     payload["data"] = {
                         **data,
                         "user_auth": {
@@ -598,10 +607,11 @@ class NF(Service):
         # return Netflix's own related rows — exactly what the website shows for that query.
         # Only the first gallery page (48 titles) is read; deeper pages are client-side
         # fetch-more calls and add nothing for an exact-title auto-match.
-        if not any(cookie.name in ("NetflixId", "SecureNetflixId") for cookie in self.session.cookies):
-            # A credential-only configuration authenticates over the Android path and
-            # never establishes web cookies, and the member GraphQL gateway does not
-            # accept the Android session — fail loudly instead of an opaque gateway 401.
+        cookie_names = {cookie.name for cookie in self.session.cookies}
+        if self._android is not None or not {"NetflixId", "SecureNetflixId"} <= cookie_names:
+            # The member GraphQL gateway needs both web cookies and does not accept the
+            # Android session, whose login can leave cookies behind — fail loudly instead
+            # of an opaque gateway 401.
             raise ValueError(
                 "Netflix search uses the website's GraphQL gateway and needs browser cookies "
                 "(Cookies/NF.txt); a credential-only Android session cannot authenticate it"
@@ -730,7 +740,29 @@ class NF(Service):
 
     def _request_manifest(self, title: Title_T) -> object:
         if self._android is not None:
-            return self._request_manifest_android(title)
+            try:
+                return self._request_manifest_android(title)
+            except MslError as error:
+                credential = self._fallback_credential
+                if error.response_code not in USER_REAUTH_RESPONSE_CODES or credential is None:
+                    raise
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="credentials")
+                )
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.REPAIRING, method="credentials")
+                )
+                self._fallback_credential = None
+                self.log.warning(
+                    "Netflix rejected the saved Android session; signing in again with account credentials"
+                )
+                rejected = self._android.cache_data()
+                self._android = None
+                self._authenticate_android(credential, rejected)
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
+                )
+                return self._request_manifest_android(title)
         profiles_config = require_object(self.config.get("profiles"), "profile configuration")
         profile_groups = [
             require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("video", "audio", "subtitles")
@@ -1088,9 +1120,8 @@ class NF(Service):
                 intro = require_object(intro_value, "intro marker")
                 start = intro.get("start")
                 end = intro.get("end")
-                if isinstance(start, (int, float)) and start >= 0:
+                if isinstance(start, (int, float)) and isinstance(end, (int, float)) and 0 <= start < end:
                     chapters.append(Chapter(timestamp=start, name="Intro"))
-                if isinstance(end, (int, float)) and end > 0:
                     chapters.append(Chapter(timestamp=end, name="Main"))
         credits = data.get("creditsOffset")
         if isinstance(credits, (int, float)) and credits > 0:
@@ -1161,11 +1192,7 @@ class NF(Service):
 
     def _endpoint(self, name: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        endpoint = require_string(endpoints.get(name), f"{name} endpoint")
-        parsed = urlsplit(endpoint)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError(f"Netflix {name} endpoint must use HTTPS")
-        return endpoint
+        return require_https(require_string(endpoints.get(name), f"{name} endpoint"), name)
 
     def _msl_client(self) -> MslClient:
         if self._msl is None:

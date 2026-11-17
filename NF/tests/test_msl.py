@@ -47,7 +47,6 @@ def test_msl_error_preserves_response_classification_without_dumping_payload(res
         MslClient._raise_error(header)
 
     assert getattr(caught.value, "response_code", None) == response_code
-    assert getattr(caught.value, "internal_code", None) == 2019
     assert "not-for-errors" not in str(caught.value)
 
 
@@ -230,7 +229,7 @@ def test_msl_rejects_tampered_payload_signature() -> None:
     tampered = json.dumps({"payload": base64.b64encode(payload_envelope.encode()).decode(), "signature": "invalid"})
 
     try:
-        client.parse_response("{}" + tampered)
+        client.parse_response_with_header("{}" + tampered)
     except ValueError as error:
         assert str(error) == "Netflix MSL payload signature is invalid"
     else:
@@ -262,4 +261,18 @@ def test_msl_joins_payload_bytes_before_decoding_utf8() -> None:
             )
         )
 
-    assert client.parse_response("{}" + "".join(payloads)) == {"title": "Café"}
+    assert client.parse_response_with_header("{}" + "".join(payloads))[1] == {"title": "Café"}
+
+
+def test_msl_header_with_only_an_empty_final_payload_returns_no_data() -> None:
+    session = FakeMslSession()
+    client = MslClient.handshake(session, "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    payload_envelope = envelope(
+        {"messageid": 1, "data": "", "sequencenumber": 1, "endofmsg": True},
+        "NFCDIE-03-TEST_7",
+    )
+    payload = json.dumps(
+        {"payload": base64.b64encode(payload_envelope.encode()).decode(), "signature": signature(payload_envelope)}
+    )
+
+    assert client.parse_response_with_header("{}" + payload) == ({}, {})

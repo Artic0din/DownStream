@@ -18,12 +18,21 @@ import random
 import time
 from dataclasses import dataclass
 from typing import Protocol, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import unpad
 
-from .msl import JsonObject, MslClient, MslKeys, WidevineCdm, compact_json, require_object, require_string
+from .msl import (
+    JsonObject,
+    MslClient,
+    MslKeys,
+    WidevineCdm,
+    compact_json,
+    require_https,
+    require_object,
+    require_string,
+)
 
 ANDROID_ESN_PREFIX = "NFANDROID1-PRV-P-"
 ESN_RANDOM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -194,6 +203,14 @@ class AndroidSession:
         password: str,
     ) -> AndroidSession:
         endpoints = require_object(config.get("endpoints"), "endpoint configuration")
+        appboot, handshake, verify = (
+            _require_netflix_host(require_https(require_string(endpoints.get(name), label), name), name)
+            for name, label in (
+                ("android_appboot", "Android appboot endpoint"),
+                ("android_handshake", "Android handshake endpoint"),
+                ("android_verify", "Android verify endpoint"),
+            )
+        )
         android = require_object(config.get("android"), "Android configuration")
         user_agent = require_string(android.get("user_agent"), "Android user agent")
         app_version = require_string(android.get("app_version"), "Android app version")
@@ -206,7 +223,6 @@ class AndroidSession:
         session.headers.update({"User-Agent": user_agent, "Accept": "*/*"})
         session.get("https://www.netflix.com/", timeout=30)
 
-        appboot = require_string(endpoints.get("android_appboot"), "Android appboot endpoint")
         appboot_response = session.post(
             appboot,
             params={"keyVersion": "1"},
@@ -228,7 +244,7 @@ class AndroidSession:
         handshake_headers = _handshake_headers(esn, user_agent, app_version, device_model)
         msl = AndroidMslClient.widevine_handshake(
             session,
-            require_string(endpoints.get("android_handshake"), "Android handshake endpoint"),
+            handshake,
             esn,
             cdm,
             headers=handshake_headers,
@@ -261,7 +277,7 @@ class AndroidSession:
             "content-encoding": "msl_v1",
         }
         header, payload = msl.request_with_header(
-            require_string(endpoints.get("android_verify"), "Android verify endpoint"),
+            verify,
             params=verify_params,
             application_data={},
             user_auth=None,
@@ -290,6 +306,14 @@ class AndroidSession:
             user_auth=user_auth,
             expires=float(renewal_window - CACHE_RENEWAL_HEADROOM_SECONDS),
         )
+
+
+def _require_netflix_host(endpoint: str, name: str) -> str:
+    # These endpoints receive the account password and cookies.
+    hostname = urlsplit(endpoint).hostname or ""
+    if hostname != "netflix.com" and not hostname.endswith(".netflix.com"):
+        raise ValueError(f"Netflix {name} endpoint must be on netflix.com")
+    return endpoint
 
 
 def _cookie_value(session: HttpSession, name: str) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import stat
@@ -757,6 +758,46 @@ def test_android_session_is_cleared_when_the_private_cache_write_fails(
     assert service._android is None
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"data": {"old": True}, "expiration": None, "version": 1, "crc32": 0},
+        {"data": {"old": True}, "expires_at": 4102444800, "version": 99, "crc32": 0},
+        {"data": {"old": True}, "expires_at": 4102444800, "version": 1, "crc32": 0},
+        '{"data": {"old": true}, "expires_at": 41024',
+        "[]",
+        b"\xff\xfe",
+    ],
+    ids=["no-expires-at", "other-version", "bad-checksum", "truncated-json", "not-an-object", "not-utf8"],
+)
+def test_android_session_replaces_an_unreadable_private_cache(
+    state: dict[str, object] | str | bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service()
+    service.cache = Cacher("NF")
+    service.cdm.device_type = "PIXEL_ANDROID"
+    credential = Credential("person@example.invalid", "unit-test-password")
+    cache_entry = Cacher("NF", f"android_session_{credential.sha1}")
+    cache_entry.path.parent.mkdir(parents=True)
+    contents = state if isinstance(state, bytes) else (state if isinstance(state, str) else json.dumps(state)).encode()
+    cache_entry.path.write_bytes(contents)
+    cache_entry.path.chmod(0o600)
+    fresh = SimpleNamespace(
+        cache_data=lambda: {"fresh": True},
+        expires=3600,
+        user_auth={"scheme": "USER_ID_TOKEN"},
+    )
+    monkeypatch.setattr(AndroidSession, "bootstrap", lambda **_: fresh)
+
+    assert service._authenticate_android(credential) is False
+
+    assert service._android is fresh
+    assert NF._read_android_cache(cache_entry) == {"fresh": True}
+
+
 def test_android_session_cache_rejects_a_symlink(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -981,6 +1022,24 @@ def test_get_chapters_uses_intro_and_credits_markers() -> None:
     ]
 
 
+@pytest.mark.parametrize("intro", [{"start": 0, "end": 0}, {"start": 30, "end": 30}, {"start": 40, "end": 30}])
+def test_get_chapters_skips_an_empty_intro_marker(intro: dict[str, object]) -> None:
+    service = make_service()
+    title = Movie(
+        id_=80057281,
+        service=NF,
+        name="The Movie",
+        data={"skipMarkers": {"intro": intro}, "creditsOffset": 5400},
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Credits", "01:30:00.000"),
+    ]
+
+
 def test_audio_widevine_license_returns_provider_payload() -> None:
     service = make_service()
     service._msl = FakeMsl([{"licenseResponseBase64": "license-response"}])
@@ -1078,6 +1137,7 @@ def make_search_service(*responses: FakeResponse, cache: FakeCache | None = None
     service = make_service(*responses)
     service.title = "rogue"
     service.session.cookies.set("NetflixId", "test-web-session", domain=".netflix.test")
+    service.session.cookies.set("SecureNetflixId", "test-secure-web-session", domain=".netflix.test")
     if cache is not None:
         service.cache = cache
     return service
@@ -1086,6 +1146,26 @@ def make_search_service(*responses: FakeResponse, cache: FakeCache | None = None
 def test_search_requires_web_cookies() -> None:
     service = make_search_service(FakeResponse(search_page(gallery_section())))
     service.session.cookies.clear()
+
+    with pytest.raises(ValueError, match="browser cookies"):
+        list(service.search())
+
+    assert service.session.post_calls == []
+
+
+def test_search_requires_both_web_cookies() -> None:
+    service = make_search_service(FakeResponse(search_page(gallery_section())))
+    service.session.cookies.clear(".netflix.test", "/", "SecureNetflixId")
+
+    with pytest.raises(ValueError, match="browser cookies"):
+        list(service.search())
+
+    assert service.session.post_calls == []
+
+
+def test_search_rejects_an_android_session_with_web_cookies() -> None:
+    service = make_search_service(FakeResponse(search_page(gallery_section())))
+    service._android = SimpleNamespace()
 
     with pytest.raises(ValueError, match="browser cookies"):
         list(service.search())

@@ -11,8 +11,6 @@ import gzip
 import hmac
 import json
 import logging
-import os
-import tempfile
 import time
 from hashlib import sha256
 from pathlib import Path
@@ -30,7 +28,10 @@ from requests.cookies import RequestsCookieJar
 
 from NF import NF
 from NF.android import AndroidSession, build_esn
-from NF.msl import MslClient
+from NF.msl import MslClient, MslError
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.cacher import Cacher
+from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
 from unshackle.core.tracks import Audio
 
@@ -211,9 +212,9 @@ def android_config() -> dict[str, object]:
             "metadata": "https://netflix.test/metadata",
             "manifest": "https://netflix.test/manifest",
             "license": "https://netflix.test/license",
-            "android_appboot": "https://netflix.test/appboot/NFANDROID1-PRV-P-",
-            "android_handshake": "https://netflix.test/android-handshake",
-            "android_verify": "https://netflix.test/verify",
+            "android_appboot": "https://appboot.netflix.com/appboot/NFANDROID1-PRV-P-",
+            "android_handshake": "https://android.netflix.com/android-handshake",
+            "android_verify": "https://android.netflix.com/verify",
         },
         "android": {
             "user_agent": "com.netflix.mediaclient/63988 (Linux; U; Android 15; en_US; SM-F711N)",
@@ -228,30 +229,6 @@ def android_config() -> dict[str, object]:
             "subtitles": ["webvtt-lssdh-ios8"],
         },
     }
-
-
-class FakeCacheEntry:
-    def __init__(self, data: object = None) -> None:
-        self.data = data
-        self.expired = data is None
-        self.stored: object = None
-        self.path: Path | None = None
-
-    def set(self, data: object, expiration: object = None) -> None:
-        self.stored = data
-        # The service tightens the written file to 0600, so the fake needs a real file.
-        descriptor, path = tempfile.mkstemp()
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            file.write(json.dumps(data))
-        self.path = Path(path)
-
-
-class FakeCache:
-    def __init__(self, entry: FakeCacheEntry | None = None) -> None:
-        self.entry = entry or FakeCacheEntry()
-
-    def get(self, key: str) -> FakeCacheEntry:
-        return self.entry
 
 
 class FakeAndroidMsl:
@@ -286,12 +263,12 @@ def make_android_service(*msl_results: object) -> NF:
     service.session = FakeHttpSession()
     service.config = android_config()
     service.cdm = FakeAndroidCdm()
-    service.cache = FakeCache()
     service.log = logging.getLogger("NF")
     service.esn = ""
     service._manifest_challenge = ""
     service._user_auth = {}
     service._msl = None
+    service._fallback_credential = None
     service._android = AndroidSession(
         msl=FakeAndroidMsl(*msl_results),
         esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST",
@@ -304,10 +281,14 @@ def make_android_service(*msl_results: object) -> NF:
 
 def test_authenticate_with_credentials_bootstraps_android_session(
     authentication_observations: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     service = make_android_service()
     service.observe_authentication = authentication_observations.append
     service._android = None
+    service.cache = Cacher("NF")
     credential = Credential("user@test.com", "secret")
     bootstrapped = AndroidSession(
         msl=FakeAndroidMsl(),
@@ -324,13 +305,17 @@ def test_authenticate_with_credentials_bootstraps_android_session(
     bootstrap.assert_called_once()
     assert bootstrap.call_args.kwargs["username"] == "user@test.com"
     assert bootstrap.call_args.kwargs["password"] == "secret"
-    assert service.cache.entry.stored is not None
+    assert NF._read_android_cache(Cacher("NF", f"android_session_{credential.sha1}")) == bootstrapped.cache_data()
     assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
 
 
 def test_authenticate_with_credentials_restores_valid_cache(
     authentication_observations: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    credential = Credential("user@test.com", "secret")
     cache_data = {
         "esn": "NFANDROID1-PRV-P-SAMSUSM-F711N-12063-CACHED",
         "keys": {
@@ -344,10 +329,11 @@ def test_authenticate_with_credentials_restores_valid_cache(
     service = make_android_service()
     service.observe_authentication = authentication_observations.append
     service._android = None
-    service.cache = FakeCache(FakeCacheEntry(cache_data))
+    service.cache = Cacher("NF")
+    NF._write_android_cache(Cacher("NF", f"android_session_{credential.sha1}"), cache_data, 3600)
 
     with patch("NF.AndroidSession.bootstrap") as bootstrap:
-        service.authenticate(None, Credential("user@test.com", "secret"))
+        service.authenticate(None, credential)
 
     bootstrap.assert_not_called()
     assert [item.state.value for item in authentication_observations] == [
@@ -403,6 +389,108 @@ def android_manifest(
         ],
         "timedtexttracks": [],
     }
+
+
+def restored_then_rejected_service(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fresh_msl: FakeAndroidMsl
+) -> tuple[NF, Credential, Cacher, list[bool]]:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    credential = Credential("user@test.com", "secret")
+    cached = Cacher("NF", f"android_session_{credential.sha1}")
+    restored_msl = FakeAndroidMsl(MslError("User session rejected", response_code=4))
+    restored_msl.keys.master_token = {"tokendata": "c2F2ZWQ=", "signature": "saved"}
+    NF._write_android_cache(cached, {"keys": {"master_token": restored_msl.keys.master_token}}, 3600)
+    service = make_android_service()
+    service.observe_authentication = lambda _observation: None
+    service._android = None
+    service.cache = Cacher("NF")
+    restored = AndroidSession(
+        msl=restored_msl,
+        esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-SAVED",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {}, "mastertoken": {}}},
+        expires=time.time() + 3600,
+    )
+    fresh = AndroidSession(
+        msl=fresh_msl,
+        esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-FRESH",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {}, "mastertoken": {}}},
+        expires=time.time() + 3600,
+    )
+    saved_file_existed_at_login: list[bool] = []
+
+    def bootstrap(**_kwargs: object) -> AndroidSession:
+        saved_file_existed_at_login.append(cached.path.exists())
+        return fresh
+
+    monkeypatch.setattr(AndroidSession, "from_cache", lambda *_args: restored)
+    monkeypatch.setattr(AndroidSession, "bootstrap", bootstrap)
+    service.authenticate(None, credential)
+    return service, credential, cached, saved_file_existed_at_login
+
+
+def test_rejected_saved_android_session_logs_in_again_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    service, _credential, cached, saved_file_existed_at_login = restored_then_rejected_service(
+        monkeypatch, tmp_path, FakeAndroidMsl(sd, hd)
+    )
+    observations: list[AuthenticationObservation] = []
+    service.observe_authentication = observations.append
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    assert [(item.state, item.method) for item in observations] == [
+        (AuthenticationState.SESSION_REJECTED, "credentials"),
+        (AuthenticationState.REPAIRING, "credentials"),
+        (AuthenticationState.AUTHENTICATED, "credentials"),
+    ]
+    assert saved_file_existed_at_login == [False]
+    assert service._android is not None and service._android.esn.endswith("-FRESH")
+    assert NF._read_android_cache(cached)["esn"].endswith("-FRESH")
+
+
+def test_rejected_android_session_adopts_the_session_a_peer_job_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    service, _credential, cached, saved_file_existed_at_login = restored_then_rejected_service(
+        monkeypatch, tmp_path, FakeAndroidMsl()
+    )
+    peer = AndroidSession(
+        msl=FakeAndroidMsl(sd, hd),
+        esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-PEER",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {}, "mastertoken": {}}},
+        expires=time.time() + 3600,
+    )
+    peer_data = {"keys": {"master_token": {"tokendata": "cGVlcg==", "signature": "peer"}}}
+    # Another job restored the same session, saw it rejected, and saved its repair first.
+    NF._write_android_cache(cached, peer_data, 3600)
+    monkeypatch.setattr(AndroidSession, "from_cache", lambda _session, data: peer if data == peer_data else None)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    assert saved_file_existed_at_login == []
+    assert service._android is peer
+    assert NF._read_android_cache(cached) == peer_data
+
+
+def test_rejected_fresh_android_login_is_not_retried_again(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    retry_error = MslError("User session rejected", response_code=4)
+    service, _credential, _cached, saved_file_existed_at_login = restored_then_rejected_service(
+        monkeypatch, tmp_path, FakeAndroidMsl(retry_error)
+    )
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    with pytest.raises(MslError) as caught:
+        service.get_tracks(title)
+
+    assert caught.value is retry_error
+    assert saved_file_existed_at_login == [False]
 
 
 def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() -> None:
@@ -724,15 +812,48 @@ def test_bootstrap_runs_appboot_handshake_login_verify_chain() -> None:
     assert android_session.esn.startswith("NFANDROID1-PRV-P-SAMSUSM-F711N-12063-")
 
     urls = [url for url, _ in get_session.posts]
-    assert urls[0].startswith("https://netflix.test/appboot/NFANDROID1-PRV-P-")
-    assert urls[1] == "https://netflix.test/android-handshake"
-    assert urls[2] == "https://netflix.test/verify"
+    assert urls[0].startswith("https://appboot.netflix.com/appboot/NFANDROID1-PRV-P-")
+    assert urls[1] == "https://android.netflix.com/android-handshake"
+    assert urls[2] == "https://android.netflix.com/verify"
     _, verify_kwargs = get_session.posts[2]
     verify_params = verify_kwargs.get("params") or {}
     assert verify_params["userLoginId"] == "user@test.com"
     assert verify_params["password"] == "secret"
     assert verify_params["flwssn"] == "flwssn-value"
     assert verify_params["path"] == '["signInVerify"]'
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "error"),
+    [
+        ("http://android.netflix.com/plain", "must use HTTPS"),
+        ("https://login.example.test/collect", "must be on netflix.com"),
+        ("https://netflix.com.example.test/collect", "must be on netflix.com"),
+    ],
+)
+@pytest.mark.parametrize("name", ["android_appboot", "android_handshake", "android_verify"])
+def test_bootstrap_refuses_an_unsafe_android_endpoint_before_any_request(name: str, endpoint: str, error: str) -> None:
+    class RecordingSession(FakeHttpSession):
+        def get(self, url: str, **kwargs: object) -> FakePostResponse:
+            self.posts.append((url, kwargs))
+            return FakePostResponse("")
+
+    session = RecordingSession()
+    session.post_responses.extend([FakePostResponse(""), FakePostResponse(handshake_response())])
+    session.cookies.set("nfvdid", "nfvdid-value", domain=".netflix.com")
+    session.cookies.set("flwssn", "flwssn-value", domain=".netflix.com")
+    config = android_config()
+    endpoints = config["endpoints"]
+    assert isinstance(endpoints, dict)
+    endpoints[name] = endpoint
+
+    with pytest.raises(ValueError, match=f"Netflix {name} endpoint {error}") as caught:
+        AndroidSession.bootstrap(
+            session=session, cdm=FakeAndroidCdm(), config=config, username="user@test.com", password="secret"
+        )
+
+    assert endpoint not in str(caught.value)
+    assert session.posts == []
 
 
 def test_cookie_path_still_requires_cookies_without_credentials() -> None:
