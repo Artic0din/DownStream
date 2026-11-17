@@ -53,6 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Used valid HBO Max browser cookies for list and search requests with no user to approve a pairing code, instead of failing with the no-user error.
 - Retried Amazon Prime Video requests once through retained provider cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried HBO Max requests once through retained browser cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
+- Kept the 7plus licence ticket out of licence errors: a failed licence request now reports only its HTTP status instead of the full address with the ticket.
+- Reported the real problem for an unreadable 7plus session file (for example broken JSON) instead of always saying it must be owner-only.
+- Refused a 7plus sign-in address that is not https on a 7plus.com.au host, so a changed or spoofed pairing response can no longer send you to another site.
+- Kept 7plus pairing waiting when the server asks to slow down or has a short outage, instead of treating it as a denied pairing or a failure; a TLS or proxy failure now stops with an error that carries no address.
 - Retried Stan catalogue and stream requests once through retained browser cookies after confirmed paired-session rejection, including the protected-stream invalid-token response, while releasing outgoing leases before switching to the web playback identity.
 - Kept the Apple TV+ master playlist address on the tracks it returns, so an export records the whole stream instead of a single rendition.
 - Replaced Binge's obsolete Auth0 TV flow with the current second-screen pairing service so approval stores the playback bearer that catalogue renewal and protected media require.

@@ -5,12 +5,18 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from typing import Protocol, cast
+from urllib.parse import urlsplit
+
+import requests
 
 
 JsonObject = dict[str, object]
 PLATFORM_ID = "androidtv"
 REGISTRATION_SOURCE = "7plus"
 REQUEST_TIMEOUT_SECONDS = 30
+SIGN_IN_HOST = "7plus.com.au"
+PENDING_ERRORS = {"authorization_pending", "slow_down"}
+TRANSIENT_STATUSES = {408, 425, 429}
 
 
 class Response(Protocol):
@@ -39,6 +45,22 @@ def _string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"7plus returned invalid {name}")
     return value
+
+
+def _sign_in_url(value: object, name: str) -> str:
+    url = _string(value, name)
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if (
+        # Browsers read a backslash as a slash and drop tabs, so the host shown is not the host opened.
+        any(character.isspace() or character == "\\" for character in url)
+        or parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or not (host == SIGN_IN_HOST or host.endswith(f".{SIGN_IN_HOST}"))
+    ):
+        raise ValueError(f"7plus returned invalid {name}")
+    return url
 
 
 def _positive_int(value: object, name: str) -> int:
@@ -89,29 +111,43 @@ class DevicePairing:
             device_id=device_id,
             device_code=_string(payload.get("device_code"), "TV device code"),
             user_code=_string(payload.get("user_code"), "TV user code"),
-            verification_uri=_string(payload.get("verification_uri"), "TV verification URL"),
+            verification_uri=_sign_in_url(payload.get("verification_uri"), "TV verification URL"),
             expires_in=_positive_int(payload.get("expires_in"), "TV pairing expiry"),
             interval=_positive_int(payload.get("interval"), "TV polling interval"),
         )
 
     def poll(self, session: Session, url: str, api_key: str) -> tuple[str, float, JsonObject] | None:
-        response = session.post(
-            url,
-            headers=_headers(api_key),
-            data={
-                "platformId": PLATFORM_ID,
-                "regSource": REGISTRATION_SOURCE,
-                "deviceCode": self.device_code,
-                "deviceId": self.device_id,
-            },
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
+        try:
+            response = session.post(
+                url,
+                headers=_headers(api_key),
+                data={
+                    "platformId": PLATFORM_ID,
+                    "regSource": REGISTRATION_SOURCE,
+                    "deviceCode": self.device_code,
+                    "deviceId": self.device_id,
+                },
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            raise ValueError("7plus TV pairing poll failed") from None
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.RetryError,
+            requests.exceptions.ChunkedEncodingError,
+        ):
+            return None
+        if response.status_code in TRANSIENT_STATUSES or response.status_code >= 500:
+            return None
         if response.status_code == 400:
             error = _object(response.json(), "TV pairing status")
-            if error.get("error") == "authorization_pending":
+            code = error.get("error")
+            if isinstance(code, str) and code in PENDING_ERRORS:
                 return None
             raise PairingDeniedError("7plus rejected the TV pairing")
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise ValueError(f"7plus TV pairing poll failed with HTTP {response.status_code}")
         return _token_result(response.json(), self.device_id)
 
 

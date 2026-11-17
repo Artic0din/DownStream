@@ -16,6 +16,7 @@ from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Tracks
 
 from SEVEN import SEVEN
+from SEVEN.pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 from session_files import session_file_lock
 
 
@@ -307,6 +308,170 @@ def test_reading_a_session_rejects_a_file_owned_by_another_user(
 
     with pytest.raises(ValueError, match="owner-only"):
         service._read_paired_state()
+
+
+def test_reading_an_owner_only_session_with_broken_json_reports_the_json(tmp_path: Path) -> None:
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text("{not json", encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service()
+    service.config["session_file"] = str(session_file)
+
+    with pytest.raises(ValueError, match="valid JSON"):
+        service._read_paired_state()
+
+
+def pairing_start_payload(verification_uri: str = "https://7plus.com.au/connect") -> dict[str, object]:
+    return {
+        "device_code": "device-code",
+        "user_code": "ABC123",
+        "expires_in": 600,
+        "interval": 10,
+        "verification_uri": verification_uri,
+    }
+
+
+def test_pairing_start_accepts_a_7plus_sign_in_address() -> None:
+    session = FakeSession(pairing_start_payload("https://www.7plus.com.au/connect"))
+
+    pairing = DevicePairing.start(session, "https://auth.example/authorize", "tv-client-key", "device-id")
+
+    assert pairing.verification_uri == "https://www.7plus.com.au/connect"
+
+
+@pytest.mark.parametrize(
+    "verification_uri",
+    [
+        "http://7plus.com.au/connect",
+        "https://example.com/connect",
+        "https://7plus.com.au.example.com/connect",
+        "https://not7plus.com.au/connect",
+        "https://7plus.com.au@example.com/connect",
+        "https://user@7plus.com.au/connect",
+        "https://attacker.example\\login.7plus.com.au/connect",
+        "https://attacker.example\tlogin.7plus.com.au/connect",
+        "https://login.7plus.com.au /connect",
+        "7plus.com.au/connect",
+    ],
+)
+def test_pairing_start_rejects_a_sign_in_address_that_is_not_https_on_7plus(verification_uri: str) -> None:
+    session = FakeSession(pairing_start_payload(verification_uri))
+
+    with pytest.raises(ValueError, match="invalid TV verification URL") as error:
+        DevicePairing.start(session, "https://auth.example/authorize", "tv-client-key", "device-id")
+
+    assert verification_uri not in str(error.value)
+
+
+def started_pairing() -> DevicePairing:
+    return DevicePairing(
+        device_id="device-id",
+        device_code="device-code",
+        user_code="ABC123",
+        verification_uri="https://7plus.com.au/connect",
+        expires_in=600,
+        interval=10,
+    )
+
+
+def poll(session: object) -> object:
+    return started_pairing().poll(session, "https://auth.example/token", "tv-client-key")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse({"error": "slow_down"}, status_code=400),
+        FakeResponse({}, status_code=408),
+        FakeResponse({}, status_code=425),
+        FakeResponse({}, status_code=429),
+        FakeResponse({}, status_code=503),
+    ],
+    ids=["slow_down", "408", "425", "429", "503"],
+)
+def test_pairing_poll_keeps_waiting_when_the_viewer_has_not_finished_or_the_server_is_busy(
+    response: FakeResponse,
+) -> None:
+    assert poll(FakeSession(response)) is None
+
+
+class FailingSession:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.Timeout("timed out"),
+        requests.ConnectionError("connection dropped"),
+        requests.exceptions.RetryError("too many 503 responses"),
+        requests.exceptions.ChunkedEncodingError("body dropped"),
+    ],
+    ids=["timeout", "dropped-connection", "retries-exhausted", "body-dropped"],
+)
+def test_pairing_poll_keeps_waiting_after_a_network_hiccup(error: Exception) -> None:
+    assert poll(FailingSession(error)) is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [requests.exceptions.SSLError, requests.exceptions.ProxyError],
+    ids=["tls", "proxy"],
+)
+def test_pairing_poll_fails_at_once_on_tls_and_proxy_errors_without_the_address(error: type[Exception]) -> None:
+    secret_url = "https://auth.example/token?code=private-marker"
+
+    with pytest.raises(ValueError) as raised:
+        poll(FailingSession(error(f"failed for {secret_url}")))
+
+    assert "private-marker" not in str(raised.value)
+    assert "auth.example" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__
+
+
+def test_pairing_poll_error_status_does_not_carry_the_address() -> None:
+    class UrlErrorResponse(FakeResponse):
+        def raise_for_status(self) -> None:
+            raise HTTPError("403 Client Error for url: https://auth.example/token?code=private-marker")
+
+    with pytest.raises(ValueError, match="HTTP 403") as raised:
+        poll(FakeSession(UrlErrorResponse({}, status_code=403)))
+
+    assert "private-marker" not in str(raised.value)
+    assert "auth.example" not in str(raised.value)
+
+
+def test_pairing_poll_treats_any_other_400_as_a_denial() -> None:
+    with pytest.raises(PairingDeniedError, match="rejected the TV pairing"):
+        poll(FakeSession(FakeResponse({"error": "expired_token"}, status_code=400)))
+
+
+@pytest.mark.parametrize("status_code", [400, 401])
+def test_paired_refresh_treats_400_and_401_as_a_rejected_pairing(status_code: int) -> None:
+    session = FakeSession(FakeResponse({"error": "invalid_grant"}, status_code=status_code))
+
+    with pytest.raises(PairingDeniedError, match="rejected the stored TV pairing"):
+        refresh_paired_device(
+            session,
+            "https://auth.example/token",
+            "tv-client-key",
+            {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+        )
+
+
+def test_playback_headers_report_a_missing_saved_pairing(tmp_path: Path) -> None:
+    service = make_service()
+    service.config["session_file"] = str(tmp_path / "seven-session.json")
+    service._paired_state = {"device_id": "saved-device", "refresh_token": "saved-refresh"}
+    service._auth_token_expires_at = 0
+
+    with pytest.raises(ValueError, match="saved TV pairing is missing"):
+        service._playback_headers()
 
 
 def test_pairing_lock_times_out_instead_of_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -967,6 +1132,16 @@ def test_title_url_parser_requires_a_7plus_episode_url() -> None:
         SEVEN.parse_title_url("https://example.com/mighty-ships?episode-id=MTYS05-006")
 
 
+@pytest.mark.parametrize(
+    "query",
+    ["episode-id=MTYS05-006&episode-id=MTYS05-007", "episode-id="],
+    ids=["repeated", "empty"],
+)
+def test_title_url_parser_rejects_a_repeated_or_empty_episode_id(query: str) -> None:
+    with pytest.raises(ValueError, match="at most one non-empty episode-id"):
+        SEVEN.parse_title_url(f"https://7plus.com.au/mighty-ships?{query}")
+
+
 def test_colon_title_is_treated_as_a_search_query(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("SEVEN.Service.__init__", lambda *_: None)
 
@@ -1084,6 +1259,39 @@ def test_get_titles_maps_every_episode_from_every_returned_season() -> None:
     ]
 
 
+def test_get_titles_skips_season_items_that_are_not_episodes() -> None:
+    payload = series_payload()
+    first_season = payload["items"][0]["items"][0]["items"][0]
+    first_season["items"].append({"componentData": {"componentType": "Promo"}, "contentType": "trailer"})
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    assert [title.id for title in titles] == ["NCIS01-001", "NCIS01-002", "NCIS01-003", "NCIS02-001"]
+
+
+def test_get_titles_orders_episodes_by_season_then_number() -> None:
+    payload = series_payload()
+    seasons = payload["items"][0]["items"][0]["items"]
+    seasons.reverse()
+    seasons[1]["items"].reverse()
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    assert [(title.season, title.number) for title in titles] == [(1, 1), (1, 2), (1, 3), (2, 1)]
+
+
 def test_get_titles_accepts_current_generic_episode_labels() -> None:
     payload = series_payload()
     shelf = payload["items"][0]
@@ -1198,6 +1406,23 @@ def test_get_tracks_falls_back_to_hls_and_disables_the_ad_rule(monkeypatch: pyte
     }
 
 
+def test_get_tracks_keeps_the_widevine_licence_address_for_the_licence_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = make_service(content_payload(), playback_payload(), b"license")
+    title = service.get_titles()[0]
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    assert service.get_widevine_license(challenge=b"challenge", title=title, track=object()) == b"license"
+    assert service.session.calls[-1][0] == "https://media.example/license?ticket=opaque"
+
+
 def test_get_widevine_license_posts_the_challenge() -> None:
     service = make_service(b"license")
     service._widevine_license_url = "https://media.example/license?ticket=opaque"
@@ -1212,6 +1437,39 @@ def test_get_widevine_license_posts_the_challenge() -> None:
             },
         )
     ]
+
+
+def test_get_widevine_license_error_does_not_carry_the_ticket_address() -> None:
+    class TicketErrorResponse(FakeResponse):
+        def raise_for_status(self) -> None:
+            raise HTTPError("403 Client Error for url: https://media.example/license?ticket=private-marker")
+
+    service = make_service(TicketErrorResponse(b"", status_code=403))
+    service._widevine_license_url = "https://media.example/license?ticket=private-marker"
+
+    with pytest.raises(HTTPError, match="HTTP 403") as raised:
+        service.get_widevine_license(challenge=b"challenge", title=object(), track=object())
+
+    assert "private-marker" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_get_widevine_license_request_failure_does_not_carry_the_ticket_address() -> None:
+    class RetryExhaustedSession:
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            raise requests.exceptions.RetryError(f"too many 503 error responses for url: {url}")
+
+    service = make_service()
+    service.session = RetryExhaustedSession()  # type: ignore[assignment]
+    service._widevine_license_url = "https://media.example/license?ticket=private-marker"
+
+    with pytest.raises(HTTPError, match="licence request failed") as raised:
+        service.get_widevine_license(challenge=b"challenge", title=object(), track=object())
+
+    assert "private-marker" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__
 
 
 def test_get_tracks_rejects_a_mismatched_playback_identity() -> None:
@@ -1430,3 +1688,9 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+@pytest.mark.parametrize("error", [{"code": "denied"}, ["denied"], None], ids=["object", "list", "missing"])
+def test_pairing_poll_treats_a_non_text_error_as_a_denial(error: object) -> None:
+    with pytest.raises(PairingDeniedError):
+        poll(FakeSession(FakeResponse({"error": error}, status_code=400)))

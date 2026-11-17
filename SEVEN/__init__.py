@@ -17,6 +17,7 @@ from typing import Literal, cast
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import click
+from requests import HTTPError, RequestException
 
 from unshackle.core.constants import AnyTrack
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
@@ -244,10 +245,7 @@ class SEVEN(Service):
         path = self._session_path()
         if path is None:
             return None
-        try:
-            state = read_private_json(path)
-        except ValueError:
-            raise ValueError(f"7plus session file must be owner-only: {path}") from None
+        state = read_private_json(path)
         return require_object(state, "paired session file") if state is not None else None
 
     def _store_paired_state(self, state: JsonObject) -> None:
@@ -595,12 +593,16 @@ class SEVEN(Service):
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
         if not self._widevine_license_url:
             raise RuntimeError("7plus did not provide a Widevine licence URL")
-        response = self.session.post(
-            self._widevine_license_url,
-            data=challenge,
-            headers={"Content-Type": "application/octet-stream"},
-        )
-        response.raise_for_status()
+        try:
+            response = self.session.post(
+                self._widevine_license_url,
+                data=challenge,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+        except RequestException:
+            raise HTTPError("7plus licence request failed") from None
+        if response.status_code >= 400:
+            raise HTTPError(f"7plus licence request failed with HTTP {response.status_code}")
         return response.content
 
     def get_chapters(self, title: Title_T) -> Chapters:
