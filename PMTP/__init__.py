@@ -10,7 +10,6 @@ from collections.abc import Generator as GeneratorABC
 from contextlib import contextmanager
 from copy import copy
 from http.cookiejar import CookieJar
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Generator, Optional, Union
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -28,8 +27,9 @@ from unshackle.core.manifests import DASH, HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Tracks, Video
+from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.utilities import is_close_match
+from unshackle.core.utils import run_proxy
 
 from session_files import (
     SessionFileBusyError,
@@ -43,11 +43,6 @@ from session_files import (
 )
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
-
-# Newer unshackle releases probe HDR10+ properly themselves; older ones need
-# the manual representation-string check in get_tracks.
-HDR10PLUS_PROBE_AVAILABLE = find_spec("unshackle.core.utils.hdr10plus") is not None
-
 
 class _PartialSectionError(EnvironmentError):
     """A section listing failed after some items were already fetched.
@@ -109,20 +104,11 @@ class PMTP(Service):
     )
     ANONYMOUS_SEARCH = False
 
-    #    TITLE_RE = r"https?://(?:www\.)?paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
     TITLE_RE = r"https?://(?:[a-z0-9-]+\.)*paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?:video/)?(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
-
-    VIDEO_RANGE_MAP = {
-        Video.Range.SDR: "sdr",
-        Video.Range.HLG: "hlg",
-        Video.Range.HDR10: "hdr10",
-        Video.Range.HDR10P: "hdr10plus",
-        Video.Range.DV: "dolby_vision",
-    }
 
     @staticmethod
     @click.command(name="PMTP", short_help="https://paramountplus.com")
-    @click.argument("title", type=str, required=False)
+    @click.argument("title", type=str, required=True)
     @click.option("-r", "--region", default=None, help="Specify region (us, intl, fr). Auto-detects if omitted.")
     @click.option("-c", "--clips", is_flag=True, default=False, help="Download clips instead of full episodes")
     @click.pass_context
@@ -145,18 +131,9 @@ class PMTP(Service):
         self.is_widevine = is_widevine_cdm(self.cdm)
 
         if self.is_playready:
-            #    self.device = "playready_tv"
             self.log.info(" + PlayReady CDM detected")
         elif self.is_widevine:
             self.log.info(" + Widevine CDM detected")
-
-        # pmtp auth profile selection (default to "default" if not provided)
-        self.profile = (ctx.parent.params.get("profile") if ctx.parent else None) or "default"
-
-        if self.is_widevine and getattr(self.cdm, "security_level", None) == 3:
-            self.log.warning(" ! L3 CDM detected - clamping to AVC/SDR")
-            self.track_request.codecs = [Video.Codec.AVC]
-            self.track_request.ranges = [Video.Range.SDR]
 
         if self.config is None:
             raise EnvironmentError("config.yaml is missing for this service.")
@@ -182,6 +159,7 @@ class PMTP(Service):
         )
         if proxy_value:
             self.client.proxies.update({"http": proxy_value, "https": proxy_value})
+            run_proxy.pin(self.client)
 
         self.region = None
         self.app_secret = None  # set from config by _apply_region, never hardcoded
@@ -196,25 +174,23 @@ class PMTP(Service):
             self.log.info(f" + Region override: {region_override}")
             self._apply_region(region_override)
         else:
+            self.country = None
             try:
                 self.log.info("Auto-detecting region...")
                 ip_info = self.client.get("https://www.intl.paramountplus.com/apps/user/ip.json").json()
-                self.country = ip_info.get("region", "US").upper()
-                self.log.info(f" + Detected region: {self.country}")
-
-                if self.country not in self.GEOFENCE:
-                    self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
-
-                detected_region = {"US": "US", "FR": "FR"}.get(self.country, "INTL")
-
+                self.country = ip_info["region"].upper() or None
             except Exception as e:
                 self.log.debug(f" + Region detection failed: {e}")
-                self.log.warning(" + Could not detect region, using US as default.")
-                detected_region = "US"
+            # Failed outside the handler: a guessed US platform would send a
+            # non-US account to the wrong endpoints with the wrong secret.
+            if self.country is None:
+                self._fail(" - Could not detect the Paramount+ region. Run it again with -r/--region us, intl or fr.")
+            self.log.info(f" + Detected region: {self.country}")
 
-            # Applied outside the detection handler so a configuration error
-            # (non-string secret) is not swallowed into the US fallback.
-            self._apply_region(detected_region)
+            if self.country not in self.GEOFENCE:
+                self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
+
+            self._apply_region({"US": "US", "FR": "FR"}.get(self.country, "INTL"))
 
         self.session.headers.update({"User-Agent": self.client.headers["User-Agent"]})
 
@@ -232,7 +208,6 @@ class PMTP(Service):
             region_key = "INTL" if "INTL" in regions else "US" if "US" in regions else list(regions.keys())[0]
 
         self.log.info(f" + Using configuration for: {region_key}")
-        self._region_key = region_key
         self.region_config = regions[region_key]
 
         if not self.region_config:
@@ -287,21 +262,31 @@ class PMTP(Service):
         return base64.b64encode(package).decode("utf-8")
 
     def search(self) -> Generator[SearchResult, None, None]:
-        results = self._authenticated_get(
+        response = self._authenticated_get(
             url=self.endpoints["search"],
             authenticated_operation=True,
             params=self._get_params(
                 {"term": self.title, "showCanVids": "false", "showBadges": "true", "termCount": "10", "locale": "en-us"}
             ),
-        ).json()
+        )
+        if response.status_code != 200:
+            self._fail(f" - Paramount+ search failed with HTTP {response.status_code}")
+        try:
+            results = response.json()
+        except ValueError:
+            results = None
+        terms = results.get("terms") if isinstance(results, dict) else None
+        if not isinstance(terms, list):
+            self._fail(" - Paramount+ search returned an unexpected response")
 
-        for result in results["terms"]:
-            if result.get("term_type") == "movie":
-                content_slug = "/movies/video/" + result.get("movie_content_id") + "/"
-            elif result.get("term_type") == "show":
-                content_slug = result.get("path")
+        for result in terms:
+            term_type = result.get("term_type")
+            if term_type == "movie" and result.get("movie_content_id"):
+                content_slug = f"/movies/video/{result['movie_content_id']}/"
+            elif term_type == "show" and result.get("path"):
+                content_slug = result["path"]
             else:
-                # Sports, collections, and other term types have no movie/show URL shape.
+                # Sports, collections, other term types, and terms without an ID or path have no URL.
                 continue
             content_url = urljoin(self.region_config["base_url"], content_slug)
             available_features = result.get("premiumFeatures", [])
@@ -726,8 +711,8 @@ class PMTP(Service):
 
     def _build_episode(self, ep: dict) -> Optional[Episode]:
         """Build an Episode from a metadata item, or None when the item is too
-        incomplete to construct one (no content ID, or no usable episode/clip
-        number). One bad item must not kill the whole listing."""
+        incomplete to construct one (no content ID, series title, or usable
+        season/episode/clip number). One bad item must not kill the whole listing."""
         content_id = ep.get("contentId") or ep.get("content_id")
         # Clips are numbered by their rail position; everything else keeps its
         # episode number, including flag-less items that _is_full_episode lets
@@ -739,20 +724,23 @@ class PMTP(Service):
             number = episode_num if episode_num is not None else ep.get("positionNum")
         if not content_id or number is None:
             return None
-        air_year = (ep.get("_airDateISO") or "")[:4]
-        year = int(air_year) if len(air_year) == 4 and air_year.isdigit() else None
-        return Episode(
-            id_=content_id,
-            service=self.__class__,
-            title=ep.get("seriesTitle") or ep.get("series_title"),
-            season=ep.get("seasonNum") or ep.get("season_number") or 0,
-            number=number,
-            name=ep.get("label"),
-            description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
-            year=year,
-            language="en",
-            data=ep,
-        )
+        try:
+            return Episode(
+                id_=content_id,
+                service=self.__class__,
+                title=ep.get("seriesTitle") or ep.get("series_title"),
+                season=ep.get("seasonNum") or ep.get("season_number") or 0,
+                number=number,
+                name=ep.get("label"),
+                description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
+                # No year: the episode's own air year would split one season across two year folders.
+                language="en",
+                data=ep,
+            )
+        except (TypeError, ValueError) as error:
+            # Skipped, never silently: a whole season can carry a label the core rejects.
+            self.log.warning(f" - Skipped item {content_id}: {type(error).__name__} building its episode")
+            return None
 
     def _get_movie(self, content_id: str):
 
@@ -824,13 +812,11 @@ class PMTP(Service):
 
         # Get show_id
         show_id = None
-        show_info = None
 
         show_results = data.get("show", {}).get("results", [])
         for result in show_results:
             if result.get("type") == "show":
                 show_id = result.get("show_id") or result.get("id")
-                show_info = result
                 break
 
         if not show_id:
@@ -871,28 +857,12 @@ class PMTP(Service):
 
         if menu_configs:
             self.log.debug(f" + Found menu configs: {menu_configs}")
-            episodes = self._fetch_from_configs(show_id, menu_configs, seasons, show_info, clips_mode)
+            episodes = self._fetch_from_configs(show_id, menu_configs, seasons, clips_mode)
 
-        # SECOND: If no titles found, try fallback configs
         if not episodes:
             return None
 
-        # FIX: final deduplication pass by content ID before returning
-        seen_ids = set()
-        unique_episodes = []
-        for ep in episodes:
-            if ep.get("contentId") not in seen_ids:
-                seen_ids.add(ep.get("contentId"))
-                unique_episodes.append(ep)
-
-        if len(unique_episodes) < len(episodes):
-            self.log.debug(f" + Deduplicated {len(episodes) - len(unique_episodes)} duplicate episode(s)")
-
-        episodes = unique_episodes
-
-        # Sort by season and episode
-        episodes.sort(key=lambda x: (x.get("seasonNum") or 0, x.get("episodeNum") or 0))
-
+        # _fetch_from_configs already dedupes by item ID, and Series sorts itself.
         return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
 
     def _fetch_menu(self, show_id: str) -> Optional[dict]:
@@ -943,15 +913,16 @@ class PMTP(Service):
         seasons = []
 
         # Method 1: available_video_seasons
-        available_seasons = data.get("available_video_seasons", {})
+        available_seasons = data.get("available_video_seasons")
         if isinstance(available_seasons, dict):
             items = available_seasons.get("itemList", [])
             for season in items:
                 if season.get("seasonNum"):
                     seasons.append(str(season["seasonNum"]))
-            # Sort numerical strings in ascending order
-            seasons.sort(key=int)
-            return seasons
+            if seasons:
+                # Numbers ascending, then non-numeric labels such as "2024A".
+                seasons.sort(key=lambda season: (0, int(season)) if season.isdecimal() else (1, season))
+                return seasons
 
         # Method 2: availability API (P1: v3.0)
         if not seasons:
@@ -980,6 +951,8 @@ class PMTP(Service):
         return seasons
 
     def _is_full_episode(self, ep: dict) -> bool:
+        if self._is_clip(ep):
+            return False
         full_ep = ep.get("fullEpisode")
         if full_ep is True or (isinstance(full_ep, str) and full_ep.lower() == "true") or full_ep == 1:
             return True
@@ -992,12 +965,7 @@ class PMTP(Service):
         if ep_type in ("fullepisode", "episode", "full"):
             return True
 
-        if ep.get("seasonNum") and ep.get("episodeNum"):
-            clip_flag = ep.get("isClip") or ep.get("clip")
-            if clip_flag is not True and str(clip_flag).lower() != "true":
-                return True
-
-        return False
+        return bool(ep.get("seasonNum") and ep.get("episodeNum"))
 
     def _is_clip(self, ep: dict) -> bool:
         full_ep = ep.get("fullEpisode")
@@ -1014,7 +982,11 @@ class PMTP(Service):
 
         return False
 
-    def _fetch_from_configs(self, show_id: str, configs: list, seasons: list, show_info: dict, clips_mode: bool):
+    @staticmethod
+    def _item_id(item: dict) -> object:
+        return item.get("contentId") or item.get("content_id") or item.get("id")
+
+    def _fetch_from_configs(self, show_id: str, configs: list, seasons: list, clips_mode: bool):
         episode_list = []
         device_type = self.config.get("device_type", "androidphone")
 
@@ -1027,10 +999,7 @@ class PMTP(Service):
 
         for config in configs:
             # Per-config state: a failed config must not leak partial episodes,
-            # dedup state, the season-detection verdict, or a soft section
-            # failure into the fallback.
-            first_page_ids = None
-            api_ignores_season = False
+            # dedup state, or a soft section failure into the fallback.
             self._section_fetch_failed = False
             self.log.debug(f" + Trying config: {config}")
 
@@ -1073,6 +1042,9 @@ class PMTP(Service):
                         display_seasons = meta.get("display_seasons", False)
 
                 for section_id in section_ids:
+                    # The season-blind verdict belongs to one section's API.
+                    first_page_ids = None
+                    api_ignores_season = False
                     if display_seasons and seasons and seasons[0] != "all":
                         all_items = []
 
@@ -1083,13 +1055,9 @@ class PMTP(Service):
                             items = self._fetch_items_from_section(section_id, show_id, season)
 
                             if i == 0:
-                                first_page_ids = {
-                                    item.get("contentId") or item.get("content_id") or item.get("id") for item in items
-                                }
+                                first_page_ids = {self._item_id(item) for item in items}
                             elif not api_ignores_season and first_page_ids:
-                                current_ids = {
-                                    item.get("contentId") or item.get("content_id") or item.get("id") for item in items
-                                }
+                                current_ids = {self._item_id(item) for item in items}
                                 overlap = len(first_page_ids & current_ids)
                                 if len(first_page_ids) > 0 and overlap / len(first_page_ids) > 0.8:
                                     api_ignores_season = True
@@ -1104,7 +1072,7 @@ class PMTP(Service):
                         if api_ignores_season:
                             season_set = set(str(s) for s in seasons if s != "all")
                             for item in all_items:
-                                ep_id = item.get("contentId") or item.get("content_id") or item.get("id")
+                                ep_id = self._item_id(item)
                                 item_season = str(item.get("seasonNum") or item.get("seasonNumber") or "")
                                 if (
                                     ep_id
@@ -1113,22 +1081,26 @@ class PMTP(Service):
                                     and content_filter(item)
                                 ):
                                     seen_ids.add(ep_id)
-                                    episode_list.append(item)  # (self._create_episode_from_item(item, show_info))
+                                    episode_list.append(item)
                         else:
                             for item in all_items:
-                                ep_id = item.get("contentId") or item.get("content_id") or item.get("id")
+                                ep_id = self._item_id(item)
                                 if ep_id and ep_id not in seen_ids and content_filter(item):
                                     seen_ids.add(ep_id)
-                                    episode_list.append(item)  # (self._create_episode_from_item(item, show_info))
+                                    episode_list.append(item)
                     else:
                         items = self._fetch_items_from_section(section_id, show_id, None)
                         for item in items:
-                            ep_id = item.get("contentId") or item.get("content_id") or item.get("id")
+                            ep_id = self._item_id(item)
                             if ep_id and ep_id not in seen_ids and content_filter(item):
                                 seen_ids.add(ep_id)
-                                episode_list.append(item)  # (self._create_episode_from_item(item, show_info))
+                                episode_list.append(item)
 
                 if episode_list:
+                    if self._section_fetch_failed:
+                        raise _PartialSectionError(
+                            f" - Config {config} lost a section page; refusing to return a partial listing."
+                        )
                     return episode_list
 
                 # A config that completes with zero items and no failed
@@ -1252,8 +1224,9 @@ class PMTP(Service):
                 page += 1
 
                 if page > 50:
-                    self.log.warning(f" + Too many pages, stopping at {page}")
-                    break
+                    raise _PartialSectionError(
+                        f" - Section {section_id} reached the {page}-page limit; refusing to return a partial section."
+                    )
 
             except _PartialSectionError:
                 raise  # raised above inside the try; do not re-wrap
@@ -1277,28 +1250,6 @@ class PMTP(Service):
 
         self.log.debug(f" + Returning {len(items)} items from section {section_id}")
         return items
-
-    def _get_section_from_config(self, show_id: str, config: str):
-        """Get section ID from config name."""
-        device_type = self.config.get("device_type", "androidphone")
-        config_url = f"/apps-api/v2.0/{device_type}/shows/{show_id}/videos/config/{config}.json"
-        config_full_url = urljoin(self.region_config["base_url"], config_url)
-
-        try:
-            resp = self._authenticated_get(
-                config_full_url,
-                authenticated_operation=True,
-                params=self._get_params({"platformType": "apps", "rows": "1", "begin": "0"}),
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                section_ids = data.get("sectionIds", [])
-                if section_ids:
-                    return str(section_ids[0])
-        except Exception:
-            pass
-
-        return None
 
     def get_tracks(self, title: Title_T) -> Tracks:
         """Get tracks for the title."""
@@ -1333,7 +1284,7 @@ class PMTP(Service):
         # shows only the debuggable scheme/host/path (#209).
         self.log.info(f" Manifest URL: {self._loggable_url(raw_url)}")
 
-        invalid_url = False
+        manifest_error = None
         try:
             if raw_url.endswith(".mpd") or "mpd" in raw_url.lower():
                 dash_manifest = DASH.from_url(url=raw_url, session=self.session)
@@ -1350,39 +1301,19 @@ class PMTP(Service):
             # The guard above covers the shapes urlsplit rejects; requests
             # can still refuse other forms. Flag and fail below, outside
             # the handler (Kody #209).
-            invalid_url = True
-        if invalid_url:
-            # requests' InvalidURL message embeds the full signed URL;
+            manifest_error = " - Manifest URL is malformed; cannot fetch tracks."
+        except requests.RequestException as exc:
+            manifest_error = f" - Manifest request failed ({type(exc).__name__}); cannot fetch tracks."
+        if manifest_error:
+            # requests exception messages embed the full signed URL;
             # failing inside the handler would chain it via __context__
             # and leak credentials into formatted tracebacks.
-            self._fail(" - Manifest URL is malformed; cannot fetch tracks.")
+            self._fail(manifest_error)
 
         if not tracks.videos and not tracks.audio:
             self._fail(" - No tracks could be obtained for this title.")
 
         self._align_title_language(title, tracks)
-
-        if not HDR10PLUS_PROBE_AVAILABLE:
-            # fixing hdr10 vs hdr10+ detection,
-            for video in tracks.videos:
-                # for debugging purposes, prints some info.
-                #            self.log.info(f" + Video track: {video.height}, {video.width}, {video.bitrate}, {video.codec}, {video.range if video.range else 'SDR'}")
-                dash_data = video.data.get("dash", {})
-                rep = dash_data.get("representation")
-
-                if rep is not None:
-                    base_url = (rep.findtext("BaseURL") or "").lower()
-
-                    seg_base = rep.find("SegmentBase")
-                    init_elem = seg_base.find("Initialization") if seg_base is not None else None
-                    init_attrs = str(init_elem.attrib).lower() if init_elem is not None else ""
-
-                    combined = f"{base_url} {init_attrs}"
-
-                    if "hdr10plus" in combined:
-                        video.range = Video.Range.HDR10P
-                    elif "hdr10" in combined:
-                        video.range = Video.Range.HDR10
 
         return tracks
 
@@ -1442,9 +1373,10 @@ class PMTP(Service):
 
         if "cenc_precon_" in url:
             candidate_url = url.replace("cenc_precon_", "cenc_")
-            # Try cenc_ instead of cenc_precon_, httpx client is getting 404 for some reason, requests works here.
+            # Try cenc_ instead of cenc_precon_. The probe carries the signed URL, so it goes through the
+            # client pinned to the run proxy, which does not retry: a retry would log the signed query.
             try:
-                response = requests.get(
+                response = self.client.get(
                     candidate_url,
                     headers={
                         "Accept": "*/*",
@@ -1514,13 +1446,11 @@ class PMTP(Service):
 
         return data.get("ls_session")
 
-    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> Optional[Union[bytes, str]]:
+    def _post_license(
+        self, title: Title_T, endpoint: str, challenge: bytes, headers: dict[str, str]
+    ) -> requests.Response:
         content_id = title.data.get("contentId") or title.data.get("content_id")
-
         token = self._get_irdeto_session(content_id)
-
-        license_url = self.endpoints["wv_license"]
-
         params = self._get_params(
             {
                 "CrmId": "cbsi",
@@ -1529,18 +1459,20 @@ class PMTP(Service):
                 "ContentId": content_id,
             }
         )
-
         headers = {
-            "Content-Type": "application/octet-stream",
+            **headers,
             "Host": "cbsi.live.ott.irdeto.com",
             "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; SM-S911B Build/UE1A.230829.050)",
-            "Connection": "Keep-Alive",
             "Accept-Encoding": "gzip",
             "Authorization": f"Bearer {token}",
             "X-DEVICE-CAPS": "GAAAGA",
         }
+        return self.client.post(self.endpoints[endpoint], params=params, headers=headers, data=challenge, timeout=30)
 
-        response = self.client.post(license_url, params=params, headers=headers, data=challenge, timeout=30)
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> Optional[Union[bytes, str]]:
+        response = self._post_license(
+            title, "wv_license", challenge, {"Content-Type": "application/octet-stream", "Connection": "Keep-Alive"}
+        )
 
         if not response.ok:
             self._fail(f" - License request failed: {response.text}")
@@ -1554,57 +1486,6 @@ class PMTP(Service):
     def get_playready_license(
         self, *, challenge: bytes, title: Title_T, track: AnyTrack
     ) -> Optional[Union[bytes, str]]:
-
-        content_id = title.data.get("contentId") or title.data.get("content_id")
-
-        token = self._get_irdeto_session(content_id)
-
-        license_url = self.endpoints["pr_license"]
-
-        params = self._get_params(
-            {
-                "CrmId": "cbsi",
-                "AccountId": "cbsi",
-                "SubContentType": "Default",
-                "ContentId": content_id,
-            }
-        )
-
-        headers = {
-            "Content-Type": "text/xml; charset=utf-8",
-            "Host": "cbsi.live.ott.irdeto.com",
-            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; SM-S911B Build/UE1A.230829.050)",
-            "Accept-Encoding": "gzip",
-            "Authorization": f"Bearer {token}",
-            "X-DEVICE-CAPS": "GAAAGA",
-        }
-
-        response = self.client.post(url=license_url, params=params, headers=headers, data=challenge, timeout=30)
+        response = self._post_license(title, "pr_license", challenge, {"Content-Type": "text/xml; charset=utf-8"})
         response.raise_for_status()
         return response.content
-
-    def _duration_to_seconds(self, duration) -> float:
-        """Parse ISO 8601 duration (e.g., P1DT2H27M25.208542S) to float seconds."""
-        if isinstance(duration, (int, float)):
-            return float(duration)
-        if not duration or not isinstance(duration, str):
-            return 0.0
-
-        # Matches optional Days (D), Hours (H), Minutes (M), and Seconds (S)
-        pattern = (
-            r"P(?:(?P<days>[\d.]+)D)?(?:T(?:(?P<hours>[\d.]+)H)?(?:(?P<minutes>[\d.]+)M)?(?:(?P<seconds>[\d.]+)S)?)?"
-        )
-        match = re.match(pattern, duration.strip(), re.IGNORECASE)
-
-        if not match or not match.group(0):
-            return 0.0
-
-        days = float(match.group("days") or 0)
-        hours = float(match.group("hours") or 0)
-        minutes = float(match.group("minutes") or 0)
-        seconds = float(match.group("seconds") or 0)
-
-        return days * 86400 + hours * 3600 + minutes * 60 + seconds
-
-    def certificate(self, **kwargs):
-        return None

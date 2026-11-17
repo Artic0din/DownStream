@@ -58,6 +58,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Retried Hayu playback once through retained browser cookies when the provider explicitly rejects a paired-device token, without discarding the saved pairing.
 - Restored legacy Netflix Android/MSL caches that contain shared-reference markers, including after a time-zone change.
 - Applied the shared owner-only, no-follow, cross-process private-session guarantees to every remaining paired adapter and Netflix's Android/MSL state.
+- Stopped a failed Paramount+ manifest request, such as one that ran out of retries, from printing the signed manifest URL in its error.
+- Made the Paramount+ title argument required, so a run without one stops with a usage error instead of a `TypeError`.
+- Stopped Paramount+ naming episodes with their own air year, which split one season across two year folders.
+- Made Paramount+ search report a clear error for a failed or malformed response and skip results without a movie ID or show path, instead of crashing.
+- Listed every Paramount+ episode whose metadata uses snake-case IDs instead of only the first, and stopped mixed text and number season values crashing the listing.
+- Skipped a Paramount+ catalogue item with a blank episode number or no series title instead of failing the whole listing.
+- Let Paramount+ shows without a season list ask the season availability API, and stopped a non-numeric season such as `2024A` crashing the listing.
+- Kept Paramount+ clips that carry season and episode numbers out of the full-episode listing.
+- Kept every Paramount+ request on the run's `--proxy`: the manifest probe no longer goes out from the real IP, and `HTTPS_PROXY` no longer overrides the proxy for API and licence calls.
+- Stopped Paramount+ switching to the US platform when region detection failed or the detected country was outside the service area; it now fails, and the detection error names the `-r/--region` option.
+- Kept Paramount+ episodes from a later section of a show when an earlier section ignored the season filter, instead of dropping them.
+- Stopped Paramount+ returning a short series with no error when one season page failed or a section reached the 51-page limit; the listing now fails instead.
 - Preserved Hayu audio language as unknown when neither the catalogue nor manifest identifies it, instead of labelling it English and original.
 - Secured Hayu and Binge private-session reads against symlinks and serialized each complete first-run pairing transaction so competing processes reuse one saved device session.
 - Repaired remotely revoked Stan TV sessions on the first rejected catalogue request, then retried that request once with the renewed or newly paired session.

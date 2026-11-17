@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import click
 import pytest
@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from langcodes import Language
 
 from PMTP import PMTP
+from unshackle.core.service import Service
 from unshackle.core.tracks import Audio, Tracks, Video
 
 AT_KEY = bytes.fromhex("302a6a0d70a7e9b967f91d39fef3e387816e3095925ae4537bce96063311f9c5")
@@ -184,6 +185,8 @@ class TestContentClassification:
             {"isClip": True},
             {"mediaType": "clip"},
             {"mediaType": "Highlight"},
+            {"fullEpisode": False, "seasonNum": 1, "episodeNum": 7},
+            {"mediaType": "clip", "type": "episode"},
         ],
     )
     def test_clip_detection(self, item: dict) -> None:
@@ -201,20 +204,43 @@ class TestAssetTypeNormalization:
         assert "/o(" not in normalized
         assert "r(3840x2160)" not in normalized
 
+    def test_precon_probe_goes_through_the_pinned_client(self) -> None:
+        service = make_service()
+        service.client = Mock()
+        service.client.get.return_value = SimpleNamespace(status_code=200)
+        url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd"
+        with patch("PMTP.requests.get") as direct_get:
+            direct_get.return_value = SimpleNamespace(status_code=404)
+            normalized = service._replace_asset_type(url)
+        direct_get.assert_not_called()
+        assert normalized == url.replace("cenc_precon_", "cenc_")
+        assert service.client.get.call_args.args[0] == normalized
+
+    def test_precon_probe_does_not_use_the_retrying_session(self) -> None:
+        # The core session retries, and urllib3 logs each retried URL with its signed query.
+        service = make_service()
+        service.session = Mock()
+        service.client = Mock()
+        service.client.get.return_value = SimpleNamespace(status_code=200)
+        url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=fake-signature"
+        normalized = service._replace_asset_type(url)
+        service.session.get.assert_not_called()
+        assert service.client.get.call_args.args[0] == normalized
+
     def test_precon_candidate_is_used_when_it_responds_200(self) -> None:
         service = make_service()
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd"
-        with patch("PMTP.requests.get") as mock_get:
-            mock_get.return_value = SimpleNamespace(status_code=200)
-            normalized = service._replace_asset_type(url)
+        service.client = Mock()
+        service.client.get.return_value = SimpleNamespace(status_code=200)
+        normalized = service._replace_asset_type(url)
         assert normalized == "https://vod.pplus.paramount.tech/intl_vms/x/cenc_fmp4_dash/stream.mpd"
 
     def test_precon_falls_back_when_candidate_unavailable(self) -> None:
         service = make_service()
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd"
-        with patch("PMTP.requests.get") as mock_get:
-            mock_get.return_value = SimpleNamespace(status_code=404)
-            normalized = service._replace_asset_type(url)
+        service.client = Mock()
+        service.client.get.return_value = SimpleNamespace(status_code=404)
+        normalized = service._replace_asset_type(url)
         assert normalized == url
 
     class FormattingLog:
@@ -235,16 +261,16 @@ class TestAssetTypeNormalization:
         service = make_service()
         service.log = self.FormattingLog()
         url = "https://user:pass@vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET&token=SECRET2"
-        with patch("PMTP.requests.get") as mock_get:
-            mock_get.return_value = SimpleNamespace(status_code=200)
-            service._replace_asset_type(url)
+        service.client = Mock()
+        service.client.get.return_value = SimpleNamespace(status_code=200)
+        service._replace_asset_type(url)
         combined = "\n".join(service.log.messages)
         assert service.log.messages, "the probe must log its outcome"
         assert "SECRET" not in combined
         assert "user:pass" not in combined
         assert "vod.pplus.paramount.tech" in combined and "stream.mpd" in combined
         # The probe itself still fetches the full signed candidate.
-        assert mock_get.call_args.args[0] == url.replace("cenc_precon_", "cenc_")
+        assert service.client.get.call_args.args[0] == url.replace("cenc_precon_", "cenc_")
 
     def test_precon_probe_failure_log_strips_url_and_exception_text(self) -> None:
         # requests exception messages embed the failed URL, so the failure log
@@ -252,12 +278,12 @@ class TestAssetTypeNormalization:
         service = make_service()
         service.log = self.FormattingLog()
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
-        with patch("PMTP.requests.get") as mock_get:
-            mock_get.side_effect = requests.ConnectionError(
-                "HTTPSConnectionPool(host='vod.pplus.paramount.tech'): Max retries exceeded "
-                "with url: /intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
-            )
-            service._replace_asset_type(url)
+        service.client = Mock()
+        service.client.get.side_effect = requests.ConnectionError(
+            "HTTPSConnectionPool(host='vod.pplus.paramount.tech'): Max retries exceeded "
+            "with url: /intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
+        )
+        service._replace_asset_type(url)
         combined = "\n".join(service.log.messages)
         assert service.log.messages, "the failed probe must log its outcome"
         assert "SECRET" not in combined
@@ -377,20 +403,6 @@ class TestLicenses:
         assert kwargs["headers"]["Authorization"] == "Bearer jwt-token"
 
 
-class TestRegionSelection:
-    def test_l3_widevine_clamps_to_avc_sdr(self) -> None:
-        # The L3 clamp happens in __init__; exercise the same guard directly.
-        from unshackle.core.tracks import Video
-
-        track_request = SimpleNamespace(codecs=None, ranges=None)
-        cdm = SimpleNamespace(security_level=3)
-        if getattr(cdm, "security_level", None) == 3:
-            track_request.codecs = [Video.Codec.AVC]
-            track_request.ranges = [Video.Range.SDR]
-        assert track_request.codecs == [Video.Codec.AVC]
-        assert track_request.ranges == [Video.Range.SDR]
-
-
 class TestEpisodeConstruction:
     """#159: incomplete metadata must not kill a whole listing."""
 
@@ -419,20 +431,11 @@ class TestEpisodeConstruction:
         assert titles[0].year is None
         assert titles[0].number == 2
 
-    def test_full_episode_keeps_air_date_year(self) -> None:
+    def test_episode_year_ignores_the_air_date(self) -> None:
+        # The air year differs across one season, so it would split the season into two year folders.
         service = self.make_video_service(
             {"success": True, "itemList": [self.full_episode(**{"_airDateISO": "2023-04-05"})]}
         )
-        titles = service._single_video("abc")
-        assert titles[0].year == 2023
-
-    def test_short_air_date_prefix_yields_none_year(self) -> None:
-        service = self.make_video_service({"success": True, "itemList": [self.full_episode(**{"_airDateISO": "202"})]})
-        titles = service._single_video("abc")
-        assert titles[0].year is None
-
-    def test_garbage_air_date_yields_none_year(self) -> None:
-        service = self.make_video_service({"success": True, "itemList": [self.full_episode(**{"_airDateISO": "N/A"})]})
         titles = service._single_video("abc")
         assert titles[0].year is None
 
@@ -492,6 +495,26 @@ class TestEpisodeConstruction:
         titles = service._single_video("abc")
         assert [t.id for t in titles] == ["cid-1"]
 
+    def test_item_with_blank_episode_num_is_skipped(self) -> None:
+        broken = self.full_episode(contentId="cid-9", episodeNum="")
+        service = self.make_video_service({"success": True, "itemList": [broken, self.full_episode()]})
+        titles = service._single_video("abc")
+        assert [t.id for t in titles] == ["cid-1"]
+
+    def test_item_without_series_title_is_skipped(self) -> None:
+        broken = self.full_episode(contentId="cid-9")
+        del broken["seriesTitle"]
+        service = self.make_video_service({"success": True, "itemList": [broken, self.full_episode()]})
+        titles = service._single_video("abc")
+        assert [t.id for t in titles] == ["cid-1"]
+
+    def test_a_skipped_item_is_named_in_a_warning(self) -> None:
+        broken = self.full_episode(contentId="cid-9", seasonNum="2024A")
+        service = self.make_video_service({"success": True, "itemList": [broken, self.full_episode()]})
+        titles = service._single_video("abc")
+        assert [t.id for t in titles] == ["cid-1"]
+        assert any("cid-9" in message for message in service.log.messages)
+
     def test_item_without_content_id_is_skipped(self) -> None:
         broken = self.full_episode()
         del broken["contentId"]
@@ -508,6 +531,11 @@ class TestEpisodeConstruction:
         titles = service._get_movie("film")
         assert len(titles) == 1
         assert titles[0].year is None
+
+
+def test_cli_requires_a_title() -> None:
+    with pytest.raises(click.MissingParameter, match="title"):
+        PMTP.cli.make_context("PMTP", [])
 
 
 class TestGetTitlesDispatch:
@@ -641,6 +669,23 @@ class TestRegionOverride:
             PMTP(self.make_ctx(config_map), title="landman", region="us")
         assert calls == []
 
+    def test_client_ignores_the_environment_proxy_when_the_run_has_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.invalid:3128")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        config_map = self.service_config()
+
+        def run_with_proxy(self: PMTP, ctx: click.Context) -> None:
+            self.config = config_map
+            self.log = FakeLog()
+            self.session = requests.Session()
+            self.session.proxies["all"] = "http://run-proxy.invalid:8080"
+
+        with patch.object(Service, "__init__", run_with_proxy):
+            service = PMTP(self.make_ctx(config_map), title="landman", region="us")
+        settings = service.client.merge_environment_settings("https://www.paramountplus.com/x", {}, None, None, None)
+        assert settings["proxies"]["https"] == "http://run-proxy.invalid:8080"
+
     def test_auto_detect_still_applies_without_override(self) -> None:
         config_map = self.service_config()
         calls, probe = self.make_probe({"region": "AU"})
@@ -696,9 +741,8 @@ class TestGetTracksUrlGuard:
         assert "manifest.ism" not in message
 
     def fake_tracks(self) -> SimpleNamespace:
-        # HDR10PLUS_PROBE_AVAILABLE is False under the pinned unshackle, so
-        # get_tracks walks video.data["dash"] on every returned video.
-        return SimpleNamespace(videos=[SimpleNamespace(data={"dash": {}})], audio=[])
+        # One video passes the no-tracks guard; no audio leaves the title language alone.
+        return SimpleNamespace(videos=[SimpleNamespace()], audio=[])
 
     def test_dash_url_still_builds_tracks(self) -> None:
         service = self.make_tracks_service()
@@ -774,6 +818,19 @@ class TestGetTracksUrlGuard:
                 service.get_tracks(self.make_title({"streamingUrl": signed_url}))
         assert "secret-token" not in str(exc_info.value)
 
+    def test_manifest_transport_error_is_sanitized(self) -> None:
+        service = self.make_tracks_service()
+        signed_url = "https://vod.example.com/x/stream.mpd?hdnts=secret-token"
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.side_effect = requests.exceptions.RetryError(
+                f"Max retries exceeded with url: /x/stream.mpd?hdnts=secret-token ({signed_url})"
+            )
+            with pytest.raises(EnvironmentError, match="Manifest request failed") as exc_info:
+                service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        assert exc_info.value.__context__ is None
+        formatted = "".join(traceback.format_exception(exc_info.value))
+        assert "secret-token" not in formatted
+
     def test_malformed_url_traceback_does_not_chain_the_parse_error(self) -> None:
         # Kody review on #209: urlsplit's NFKC error message embeds the
         # netloc — user-info included. Failing inside the handler chains
@@ -835,6 +892,30 @@ class TestSearchTermTypes:
         results = list(service.search())
         assert [r.title for r in results] == ["Film", "Landman"]
 
+    def test_terms_without_an_id_or_path_are_skipped(self) -> None:
+        service = self.make_search_service(
+            [
+                {"term_type": "movie", "title": "No ID", "cms_id": "c1"},
+                {"term_type": "show", "title": "No Path", "cms_id": "c2"},
+                {"term_type": "show", "path": "/shows/landman/", "title": "Landman", "cms_id": "c3"},
+            ]
+        )
+        assert [r.title for r in service.search()] == ["Landman"]
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            FakeResponse({"success": False, "message": "bad request"}, status_code=500),
+            FakeResponse({"success": False, "message": "bad request"}),
+            FakeResponse(None),
+        ],
+    )
+    def test_error_body_fails_with_a_clear_message(self, response: FakeResponse) -> None:
+        service = self.make_search_service([])
+        service.client = FakeClient(response)
+        with pytest.raises(EnvironmentError, match="search"):
+            list(service.search())
+
     def test_movie_and_show_urls_resolve_against_base(self) -> None:
         service = self.make_search_service(
             [
@@ -880,6 +961,11 @@ class TestSectionPagination:
         items = service._fetch_items_from_section("sec-1", "show-1")
         assert [i["contentId"] for i in items] == ["a", "b", "c"]
 
+    def test_page_cap_raises_instead_of_returning_a_truncated_section(self) -> None:
+        service = self.make_section_service(*(self.page(f"a{n}", f"b{n}") for n in range(51)))
+        with pytest.raises(EnvironmentError, match="partial"):
+            service._fetch_items_from_section("sec-1", "show-1")
+
 
 class TestConfigFallback:
     """#168 (Kody review on PR #206): a failed config must not leave partial
@@ -920,7 +1006,7 @@ class TestConfigFallback:
             FakeResponse(status_code=500),  # sB page 1 dies too
         )
         with pytest.raises(EnvironmentError, match="partial"):
-            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False)
+            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False)
 
     def test_clean_empty_fallback_suppresses_pagination_error(self) -> None:
         # Sol review R2 on PR #206: a config that completes cleanly with zero
@@ -934,7 +1020,7 @@ class TestConfigFallback:
             self.config_payload("sB"),
             FakeResponse({"itemList": []}),  # fallback completes cleanly, empty
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_clean_empty_first_config_suppresses_later_error(self) -> None:
         service = self.make_config_service(
@@ -944,7 +1030,7 @@ class TestConfigFallback:
             FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),
             FakeResponse(status_code=500),  # second config dies mid-pagination
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_fallback_with_failed_section_fetch_is_not_a_clean_empty(self) -> None:
         # Codex review on PR #206: a fallback whose own section fetch fails on
@@ -959,7 +1045,7 @@ class TestConfigFallback:
             FakeResponse(status_code=500),  # cfgB's section fails on page 0
         )
         with pytest.raises(EnvironmentError, match="partial"):
-            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False)
+            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False)
 
     def test_empty_sections_fallback_suppresses_pagination_error(self) -> None:
         # Kody review on PR #206: a successful config whose response yields no
@@ -971,7 +1057,7 @@ class TestConfigFallback:
             FakeResponse(status_code=500),  # cfgA dies mid-pagination
             FakeResponse({"success": True, "sectionIds": []}),  # cfgB: healthy, no sections
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_unrelated_config_error_keeps_legacy_silent_fallback(self) -> None:
         # Kody review on PR #206: a config response that is not valid JSON is
@@ -981,7 +1067,7 @@ class TestConfigFallback:
             FakeResponse(None),  # cfgA's config response is invalid JSON
             FakeResponse(status_code=404),  # cfgB is unavailable
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False) == []
+        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_recovering_fallback_is_not_contaminated_by_failed_config(self) -> None:
         service = self.make_config_service(
@@ -992,8 +1078,31 @@ class TestConfigFallback:
             self.config_payload("sB"),
             FakeResponse({"itemList": [self.item("b1")]}),
         )
-        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], {}, False)
+        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False)
         assert [i["contentId"] for i in items] == ["b1"]
+
+    def test_failed_season_page_fails_instead_of_returning_other_seasons(self) -> None:
+        service = self.make_config_service(
+            self.config_payload("sec", display_seasons=True),
+            FakeResponse({"itemList": [self.item("s1e1", seasonNum=1)]}),  # season 1
+            FakeResponse(status_code=500),  # season 2 fails on its first page
+        )
+        with pytest.raises(EnvironmentError, match="partial"):
+            service._fetch_from_configs("show-1", ["cfgA"], ["1", "2"], False)
+
+    def test_season_detection_state_resets_between_sections(self) -> None:
+        service = self.make_config_service(
+            self.config_payload("secA", "secB", display_seasons=True),
+            # secA ignores the season parameter, so it is judged season-blind.
+            FakeResponse({"itemList": [self.item("x1", seasonNum=1)]}),  # season 1
+            FakeResponse({"itemList": [self.item("x1", seasonNum=1)]}),  # season 2 -> overlap
+            FakeResponse({"itemList": [self.item("x1", seasonNum=1)]}),  # unfiltered retry
+            # secB items carry no season fields; a leaked verdict would filter them out.
+            FakeResponse({"itemList": [self.item("b1")]}),  # season 1
+            FakeResponse({"itemList": [self.item("b2")]}),  # season 2
+        )
+        items = service._fetch_from_configs("show-1", ["cfgA"], ["1", "2"], False)
+        assert [i["contentId"] for i in items] == ["x1", "b1", "b2"]
 
     def test_season_detection_state_resets_between_configs(self) -> None:
         service = self.make_config_service(
@@ -1009,8 +1118,104 @@ class TestConfigFallback:
             FakeResponse({"itemList": [self.item("b1")]}),  # season 1
             FakeResponse({"itemList": [self.item("b2")]}),  # season 2
         )
-        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["1", "2"], {}, False)
+        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["1", "2"], False)
         assert [i["contentId"] for i in items] == ["b1", "b2"]
+
+
+class TestGetSeries:
+    def make_series_service(self, *items: dict) -> PMTP:
+        service = make_service()
+        service.config = {"streaming": {"rows": 30}}
+        service.region_config = {"base_url": "https://example.test"}
+        service.endpoints = {
+            "shows": "https://example.test/shows/{title}.json",
+            "menu": "https://example.test/menu/{show_id}.json",
+        }
+        service.client = FakeClient(
+            FakeResponse(
+                {
+                    "success": True,
+                    "show": {"results": [{"type": "show", "show_id": "show-1"}]},
+                    "available_video_seasons": {"itemList": [{"seasonNum": 1}, {"seasonNum": 2}]},
+                }
+            ),
+            FakeResponse({"showMenu": [{"links": [{"title": "Episodes", "videoConfigUniqueName": "CFG"}]}]}),
+            FakeResponse({"success": True, "sectionIds": ["sec"], "videoSectionMetadata": []}),
+            FakeResponse({"itemList": list(items)}),
+        )
+        return service
+
+    @staticmethod
+    def episode(content_id: str, season: object, number: object) -> dict:
+        return {
+            "contentId": content_id,
+            "seriesTitle": "Show",
+            "seasonNum": season,
+            "episodeNum": number,
+            "fullEpisode": True,
+        }
+
+    def test_lists_menu_config_episodes_in_season_order(self) -> None:
+        service = self.make_series_service(
+            self.episode("ep-3", 2, 1), self.episode("ep-1", 1, 1), self.episode("ep-2", 1, 2)
+        )
+        titles = service._get_series("show")
+        assert [(t.season, t.number) for t in titles] == [(1, 1), (1, 2), (2, 1)]
+        assert "/menu/show-1.json" in service.client.calls[1][1]
+
+    def test_snake_case_items_keep_every_episode(self) -> None:
+        items = [
+            {"content_id": f"cid-{n}", "series_title": "Show", "season_number": 1, "episodeNum": n, "fullEpisode": True}
+            for n in (1, 2)
+        ]
+        titles = self.make_series_service(*items)._get_series("show")
+        assert [t.id for t in titles] == ["cid-1", "cid-2"]
+
+    def test_mixed_type_season_numbers_do_not_crash_the_listing(self) -> None:
+        titles = self.make_series_service(self.episode("ep-2", "2", 1), self.episode("ep-1", 1, 1))._get_series("show")
+        assert [t.id for t in titles] == ["ep-1", "ep-2"]
+
+    def test_show_without_episodes_returns_none(self) -> None:
+        assert self.make_series_service()._get_series("show") is None
+
+
+class TestGetSeasons:
+    def make_seasons_service(self, *responses: FakeResponse) -> PMTP:
+        service = make_service()
+        service.config = {}
+        service.region_config = {"base_url": "https://example.test"}
+        service.client = FakeClient(*responses)
+        return service
+
+    @staticmethod
+    def availability(*season_nums: object) -> FakeResponse:
+        return FakeResponse(
+            {"success": True, "video_available_season": {"itemList": [{"seasonNum": n} for n in season_nums]}}
+        )
+
+    def test_listed_seasons_sort_numerically_without_a_request(self) -> None:
+        service = self.make_seasons_service()
+        data = {"available_video_seasons": {"itemList": [{"seasonNum": 10}, {"seasonNum": 2}]}}
+        assert service._get_seasons(data, "show-1") == ["2", "10"]
+        assert service.client.calls == []
+
+    def test_non_numeric_season_sorts_after_numbers(self) -> None:
+        service = self.make_seasons_service()
+        data = {"available_video_seasons": {"itemList": [{"seasonNum": "2024A"}, {"seasonNum": 10}, {"seasonNum": 2}]}}
+        assert service._get_seasons(data, "show-1") == ["2", "10", "2024A"]
+
+    def test_missing_season_list_uses_the_availability_api(self) -> None:
+        service = self.make_seasons_service(self.availability(1, 2))
+        assert service._get_seasons({}, "show-1") == ["1", "2"]
+        assert "/shows/show-1/video/season/availability.json" in service.client.calls[0][1]
+
+    def test_empty_season_list_uses_the_availability_api(self) -> None:
+        service = self.make_seasons_service(self.availability(3))
+        assert service._get_seasons({"available_video_seasons": {"itemList": []}}, "show-1") == ["3"]
+
+    def test_no_seasons_anywhere_discovers_from_content(self) -> None:
+        service = self.make_seasons_service(FakeResponse(status_code=404))
+        assert service._get_seasons({}, "show-1") == ["all"]
 
 
 class TestAppSecretConfig:
@@ -1028,17 +1233,30 @@ class TestAppSecretConfig:
         parent.params = {"no_proxy": True}
         return click.Context(click.Command("PMTP"), parent=parent, obj=SimpleNamespace(config=config_map, cdm=None))
 
-    def test_detection_failure_fallback_reads_secret_from_config(self) -> None:
-        config_map = self.service_config()
-        config_map["app_secret_us"] = self.SENTINEL
-
+    def test_detection_failure_fails_and_names_the_region_option(self) -> None:
         def boom(self: requests.Session, method: str, url: str, **kwargs: object) -> None:
             raise ConnectionError("no network")
 
         with patch.object(requests.Session, "request", boom):
-            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
-        assert service.region == "US"
-        assert service.app_secret == self.SENTINEL
+            with pytest.raises(EnvironmentError, match="-r/--region"):
+                PMTP(self.make_ctx(self.service_config()), title="landman", region=None)
+
+    @pytest.mark.parametrize("payload", [{}, {"region": ""}, {"region": None}])
+    def test_detection_without_a_region_fails_and_names_the_region_option(self, payload: dict) -> None:
+        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(json=lambda: payload)
+
+        with patch.object(requests.Session, "request", probe):
+            with pytest.raises(EnvironmentError, match="-r/--region"):
+                PMTP(self.make_ctx(self.service_config()), title="landman", region=None)
+
+    def test_geofenced_country_fails_instead_of_falling_back_to_us(self) -> None:
+        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(json=lambda: {"region": "JP"})
+
+        with patch.object(requests.Session, "request", probe):
+            with pytest.raises(EnvironmentError, match="not available in JP"):
+                PMTP(self.make_ctx(self.service_config()), title="landman", region=None)
 
     def test_detected_region_reads_secret_from_config(self) -> None:
         config_map = self.service_config()
@@ -1052,19 +1270,6 @@ class TestAppSecretConfig:
         assert service.app_secret == self.SENTINEL
         # The token pipeline consumes the config secret end to end.
         assert decrypt_at_token(service._generate_at_token()).endswith(f"|{self.SENTINEL}")
-
-    def test_numeric_app_secret_in_fallback_fails_with_clear_message(self) -> None:
-        # Kody review on PR #208: a YAML-numeric secret reached len() inside
-        # _generate_at_token, raising TypeError instead of a config error.
-        config_map = self.service_config()
-        config_map["app_secret_us"] = 1234567890123456
-
-        def boom(self: requests.Session, method: str, url: str, **kwargs: object) -> None:
-            raise ConnectionError("no network")
-
-        with patch.object(requests.Session, "request", boom):
-            with pytest.raises(EnvironmentError, match="app_secret_us"):
-                PMTP(self.make_ctx(config_map), title="landman", region=None)
 
     def test_numeric_app_secret_in_detected_region_fails_with_clear_message(self) -> None:
         config_map = self.service_config()
