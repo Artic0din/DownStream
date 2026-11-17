@@ -23,7 +23,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
-from unshackle.core.tracks import Tracks
+from unshackle.core.tracks import Audio, Tracks, Video
 
 
 CONFIG = {
@@ -1846,7 +1846,7 @@ def test_get_titles_returns_movie_metadata() -> None:
     assert titles[0].name == "Moana"
     assert titles[0].year == 2016
     assert titles[0].language == Language.get("en")
-    assert titles[0].data == {"resource_id": "movie-resource"}
+    assert titles[0].data == {"resource_id": "movie-resource", "language_inferred": False}
 
 
 def test_get_titles_paginates_series_episodes() -> None:
@@ -1967,7 +1967,7 @@ def test_language_reads_the_live_top_level_original_language() -> None:
     )
     service = service_with(session)
 
-    assert service._language(playback_action("resource-live", "avail-live")) == Language.get("en")
+    assert service._language(playback_action("resource-live", "avail-live")) == (Language.get("en"), False)
 
 
 def test_language_prefers_audio_selection_over_target_language() -> None:
@@ -1991,7 +1991,29 @@ def test_language_prefers_audio_selection_over_target_language() -> None:
     )
     service = service_with(session)
 
-    assert service._language(playback_action("resource-legacy", "avail-legacy")) == Language.get("es")
+    assert service._language(playback_action("resource-legacy", "avail-legacy")) == (Language.get("es"), False)
+
+
+def test_language_marks_the_viewer_locale_fallback() -> None:
+    """audioSelection absent: targetLanguage is the viewer's locale, not the content's."""
+    base = "https://disney.api.edge.bamgrid.com/explore/v1.10"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/playerExperience/avail-locale"): FakeResponse(
+                payload={
+                    "data": {
+                        "playerExperience": {
+                            "availId": "avail-locale",
+                            "targetLanguage": "en",
+                        }
+                    }
+                }
+            ),
+        }
+    )
+    service = service_with(session)
+
+    assert service._language(playback_action("resource-locale", "avail-locale")) == (Language.get("en"), True)
 
 
 def test_get_titles_looks_up_the_series_language_once() -> None:
@@ -2266,3 +2288,90 @@ def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
     # The failed wait released the in-process lock too.
     assert lock.acquire(timeout=5) is True
     lock.release()
+
+
+def test_get_tracks_adopts_the_manifest_audio_language() -> None:
+    # `targetLanguage` is the viewer's locale, so the manifest's single audio
+    # language must win over it.
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
+    manifest_url = "https://media.example.test/master.m3u8"
+    session = FakeSession(
+        {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
+    )
+    service = service_with(session)
+    title = Movie(
+        id_="movie-1",
+        service=DSNP,
+        name="Example Movie",
+        language="en",
+        data={"resource_id": "movie-resource", "language_inferred": True},
+    )
+    tracks = Tracks(
+        Video(url="https://media.example.test/video.mp4", language=Language.get("en")),
+        Audio(url="https://media.example.test/audio.mp4", language=Language.get("es"), channels=2.0),
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **kwargs: tracks)
+
+    with patch("DSNP.HLS.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert str(title.language) == "es"
+    assert {str(track.language) for track in tracks.videos} == {"es"}
+    assert tracks.videos[0].is_original_lang is True
+    assert tracks.audio[0].is_original_lang is True
+
+
+def test_get_tracks_keeps_an_explicit_catalogue_language_over_the_manifest() -> None:
+    # A dub-only manifest must not overwrite the catalogue's originalLanguage.
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
+    manifest_url = "https://media.example.test/master.m3u8"
+    session = FakeSession(
+        {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
+    )
+    service = service_with(session)
+    title = Movie(
+        id_="movie-1",
+        service=DSNP,
+        name="Example Movie",
+        language="en",
+        data={"resource_id": "movie-resource", "language_inferred": False},
+    )
+    tracks = Tracks(
+        Video(url="https://media.example.test/video.mp4", language=Language.get("en")),
+        Audio(url="https://media.example.test/audio.mp4", language=Language.get("fr"), channels=2.0),
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **kwargs: tracks)
+
+    with patch("DSNP.HLS.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert str(title.language) == "en"
+    assert {str(track.language) for track in tracks.videos} == {"en"}
+    assert tracks.audio[0].is_original_lang is False
+
+
+def test_get_tracks_keeps_the_title_language_when_the_manifest_agrees() -> None:
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
+    manifest_url = "https://media.example.test/master.m3u8"
+    session = FakeSession(
+        {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
+    )
+    service = service_with(session)
+    title = Movie(
+        id_="movie-1",
+        service=DSNP,
+        name="Example Movie",
+        language="en",
+        data={"resource_id": "movie-resource"},
+    )
+    tracks = Tracks(
+        Video(url="https://media.example.test/video.mp4", language=Language.get("en")),
+        Audio(url="https://media.example.test/audio.mp4", language=Language.get("en"), channels=2.0),
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **kwargs: tracks)
+
+    with patch("DSNP.HLS.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    assert str(title.language) == "en"
+    assert {str(track.language) for track in tracks.videos} == {"en"}

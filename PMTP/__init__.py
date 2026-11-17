@@ -19,6 +19,7 @@ import click
 import requests
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from langcodes import Language
 
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
@@ -28,6 +29,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks, Video
+from unshackle.core.utilities import is_close_match
 
 from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
 
@@ -1344,8 +1346,10 @@ class PMTP(Service):
             # and leak credentials into formatted tracebacks.
             self._fail(" - Manifest URL is malformed; cannot fetch tracks.")
 
-        if not tracks.videos and not tracks.audios:
+        if not tracks.videos and not tracks.audio:
             self._fail(" - No tracks could be obtained for this title.")
+
+        self._align_title_language(title, tracks)
 
         if not HDR10PLUS_PROBE_AVAILABLE:
             # fixing hdr10 vs hdr10+ detection,
@@ -1370,6 +1374,30 @@ class PMTP(Service):
                         video.range = Video.Range.HDR10
 
         return tracks
+
+    @staticmethod
+    def _align_title_language(title: Title_T, tracks: Tracks) -> None:
+        """Adopt the one language the manifest states when the title's label disagrees.
+
+        The catalogue hardcodes English, so a manifest naming a single audio
+        language is the only evidence of what the title carries.
+        """
+        languages = {str(track.language) for track in tracks.audio} - {"und", "unk"}
+        if len(languages) != 1:
+            return
+        manifest_language = Language.get(languages.pop())
+        if title.language is not None and is_close_match(manifest_language, [title.language]):
+            return
+        previous = title.language
+        title.language = manifest_language
+        for video in tracks.videos:
+            inherited = str(video.language) in {"und", "unk"} or (
+                previous is not None and is_close_match(video.language, [previous])
+            )
+            if inherited:
+                video.language = manifest_language
+        for track in tracks:
+            track.is_original_lang = is_close_match(track.language, [manifest_language])
 
     @staticmethod
     def _loggable_url(url: str) -> str:

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import click
 import requests
+from langcodes import Language
 
 from session_files import exclusive_session_lock, read_private_json, write_private_json
 
@@ -400,6 +401,7 @@ class SBS(Service):
         stream = self._request_stream(self.title_id)
         entity_type = require_string(stream.get("entityType"), "entity type")
         title = require_string(stream.get("title"), "title")
+        language = self.catalogue_language(stream)
 
         if entity_type in {"TV_EPISODE", "NEWS_EPISODE", "SPORTS_EPISODE"}:
             return Series(
@@ -411,15 +413,39 @@ class SBS(Service):
                         season=require_int(stream.get("seasonNumber"), "season number"),
                         number=require_int(stream.get("episodeNumber"), "episode number"),
                         name=title,
-                        language="en",
+                        language=language,
                     )
                 ]
             )
 
         if entity_type == "MOVIE":
-            return Movies([Movie(id_=self.title_id, service=self.__class__, name=title, language="en")])
+            return Movies([Movie(id_=self.title_id, service=self.__class__, name=title, language=language)])
 
         raise ValueError(f"SBS returned unsupported entity type {entity_type}")
+
+    @staticmethod
+    def catalogue_language(payload: JsonObject) -> Language | None:
+        """The one language the catalogue names, else None.
+
+        SBS lists language names ("Italian", "Norwegian"), and `localeID` is the
+        page language rather than the content's. A multilingual title names
+        several, so it reports no single original.
+        """
+        entries = payload.get("languages")
+        if not isinstance(entries, list):
+            return None
+        languages: dict[str, Language] = {}
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            try:
+                language = Language.find(entry.strip())
+            except LookupError:
+                # An unrecognised name is not evidence for any language.
+                return None
+            if language.is_valid() and language.language not in (None, "mul", "und", "zxx"):
+                languages[str(language)] = language
+        return next(iter(languages.values())) if len(languages) == 1 else None
 
     def _get_series_titles(self) -> Series:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
@@ -434,6 +460,7 @@ class SBS(Service):
             raise ValueError("SBS returned an invalid TV series catalogue")
 
         series_title = require_string(catalogue.get("title"), "series title")
+        language = self.catalogue_language(catalogue)
         episodes: list[Episode] = []
         for raw_season in require_list(catalogue.get("seasons"), "seasons"):
             season = require_object(raw_season, "season")
@@ -449,7 +476,7 @@ class SBS(Service):
                         season=require_int(episode.get("seasonNumber"), "season number"),
                         number=require_int(episode.get("episodeNumber"), "episode number"),
                         name=require_string(episode.get("title"), "episode title"),
-                        language="en",
+                        language=language,
                     )
                 )
 
@@ -472,7 +499,7 @@ class SBS(Service):
             raise ValueError("SBS returned no direct HLS stream")
 
         manifest_url = self._https_url(provider.get("url"), "manifest")
-        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language or "und")
+        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language or "unk")
 
         for raw_track in require_list(provider.get("textTracks"), "text tracks"):
             text_track = require_object(raw_track, "text track")

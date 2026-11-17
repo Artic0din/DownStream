@@ -475,7 +475,47 @@ def test_get_titles_maps_current_episode_metadata() -> None:
     assert titles[0].season == 2026
     assert titles[0].number == 3
     assert titles[0].name == "Beats Beyond Bars"
-    assert str(titles[0].language) == "en"
+    assert titles[0].language is None
+
+
+def test_get_titles_uses_the_series_catalogue_language() -> None:
+    payload = series_payload()
+    payload["languages"] = ["Italian"]
+    service = make_service(payload, title_kind="series", title_id="gomorrah")
+
+    titles = service.get_titles()
+
+    assert {str(title.language) for title in titles} == {"it"}
+
+
+def test_get_titles_keeps_the_language_unknown_when_the_catalogue_names_several() -> None:
+    payload = series_payload()
+    payload["languages"] = ["Polish", "Arabic", "French", "English"]
+    service = make_service(payload, title_kind="series", title_id="green-border")
+
+    titles = service.get_titles()
+
+    assert {title.language for title in titles} == {None}
+
+
+def test_get_titles_leaves_the_language_unknown_for_an_unrecognised_name() -> None:
+    payload = series_payload()
+    payload["languages"] = ["Nonsense Gibberish"]
+    service = make_service(payload, title_kind="series", title_id="unknown-language")
+
+    titles = service.get_titles()
+
+    assert {title.language for title in titles} == {None}
+
+
+def test_get_titles_uses_the_watch_payload_language() -> None:
+    payload = stream_payload()
+    payload["languages"] = ["Norwegian"]
+    service = make_service(payload)
+
+    titles = service.get_titles()
+
+    assert str(titles[0].language) == "no"
 
 
 def test_get_titles_maps_every_episode_across_series_seasons() -> None:
@@ -544,7 +584,7 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
     tracks = service.get_tracks(title)
 
     assert tracks is manifest_tracks
-    assert str(parsed.pop("language")) == "en"
+    assert str(parsed.pop("language")) == "unk"
     assert parsed == {
         "url": "https://media.example.test/master.m3u8?signature=opaque",
         "session": service.session,

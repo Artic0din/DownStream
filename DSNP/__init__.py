@@ -26,6 +26,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
+from unshackle.core.utilities import is_close_match
 from session_files import (
     SessionFileLock,
     exclusive_session_lock,
@@ -941,6 +942,7 @@ class DSNP(Service):
             return Series(self._episodes(name, episodes))
 
         action = self._playback_action(details)
+        language, language_inferred = self._language(action)
         return Movies(
             [
                 Movie(
@@ -948,8 +950,11 @@ class DSNP(Service):
                     service=type(self),
                     name=name,
                     year=self._year(visuals),
-                    language=self._language(action),
-                    data={"resource_id": require_string(action.get("resourceId"), "movie resource ID")},
+                    language=language,
+                    data={
+                        "resource_id": require_string(action.get("resourceId"), "movie resource ID"),
+                        "language_inferred": language_inferred,
+                    },
                     description=self._description(visuals),
                 )
             ]
@@ -959,6 +964,7 @@ class DSNP(Service):
         seasons = [require_object(value, "season") for value in require_list(container.get("seasons"), "seasons")]
         episodes: list[Episode] = []
         language: Language | None = None
+        language_inferred = False
         for season in seasons:
             season_id = require_string(season.get("id"), "season ID")
             for item in self._season_items(season_id):
@@ -966,7 +972,7 @@ class DSNP(Service):
                 action = self._playback_action(item)
                 if language is None:
                     # shortcut: one language per series, from the first episode; upgrade if per-episode originals appear
-                    language = self._language(action)
+                    language, language_inferred = self._language(action)
                 episodes.append(
                     Episode(
                         id_=require_string(item.get("id"), "episode ID"),
@@ -977,7 +983,10 @@ class DSNP(Service):
                         name=optional_string(visuals.get("episodeTitle")),
                         year=self._year(visuals),
                         language=language,
-                        data={"resource_id": require_string(action.get("resourceId"), "episode resource ID")},
+                        data={
+                            "resource_id": require_string(action.get("resourceId"), "episode resource ID"),
+                            "language_inferred": language_inferred,
+                        },
                         description=self._description(visuals),
                     )
                 )
@@ -1033,15 +1042,17 @@ class DSNP(Service):
         # describes the content's default audio, while targetLanguage is the
         # viewer's playback locale, so targetLanguage is only a last resort.
         language = optional_string(experience.get("originalLanguage"))
+        inferred = False
         if language is None:
             audio = experience.get("audioSelection")
             if isinstance(audio, dict):
                 language = optional_string(audio.get("default"))
         if language is None:
             language = optional_string(experience.get("targetLanguage"))
+            inferred = True
         if language is None:
             raise ValueError("Disney+ returned no original language")
-        return Language.get(language)
+        return Language.get(language), inferred
 
     @staticmethod
     def _playback_action(value: JsonObject) -> JsonObject:
@@ -1111,7 +1122,38 @@ class DSNP(Service):
         if manifest.scheme != "https" or not manifest.hostname:
             raise ValueError("Disney+ returned invalid manifest URL")
         self._playback[str(title.id)] = playback
-        return HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language)
+        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language)
+        self._align_title_language(title, tracks)
+        return tracks
+
+    @staticmethod
+    def _align_title_language(title: Title_T, tracks: Tracks) -> None:
+        """Adopt the one language the manifest states when the title's label disagrees.
+
+        `targetLanguage` is the viewer's playback locale, so a manifest naming a
+        single audio language is better evidence of what the title carries — but
+        only where the catalogue gave no explicit language of its own.
+        """
+        languages = {str(track.language) for track in tracks.audio} - {"und", "unk"}
+        if len(languages) != 1:
+            return
+        manifest_language = Language.get(languages.pop())
+        if title.language is not None:
+            if is_close_match(manifest_language, [title.language]):
+                return
+            data = title.data if isinstance(title.data, dict) else {}
+            if not data.get("language_inferred"):
+                return
+        previous = title.language
+        title.language = manifest_language
+        for video in tracks.videos:
+            inherited = str(video.language) in {"und", "unk"} or (
+                previous is not None and is_close_match(video.language, [previous])
+            )
+            if inherited:
+                video.language = manifest_language
+        for track in tracks:
+            track.is_original_lang = is_close_match(track.language, [manifest_language])
 
     def get_chapters(self, title: Title_T) -> Chapters:
         playback = self._playback.get(str(title.id))

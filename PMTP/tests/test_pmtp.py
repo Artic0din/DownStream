@@ -22,8 +22,10 @@ import requests
 import yaml
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from langcodes import Language
 
 from PMTP import PMTP
+from unshackle.core.tracks import Audio, Tracks, Video
 
 AT_KEY = bytes.fromhex("302a6a0d70a7e9b967f91d39fef3e387816e3095925ae4537bce96063311f9c5")
 US_SECRET = "3c99000d0faa8dd6"
@@ -695,7 +697,7 @@ class TestGetTracksUrlGuard:
     def fake_tracks(self) -> SimpleNamespace:
         # HDR10PLUS_PROBE_AVAILABLE is False under the pinned unshackle, so
         # get_tracks walks video.data["dash"] on every returned video.
-        return SimpleNamespace(videos=[SimpleNamespace(data={"dash": {}})], audios=[])
+        return SimpleNamespace(videos=[SimpleNamespace(data={"dash": {}})], audio=[])
 
     def test_dash_url_still_builds_tracks(self) -> None:
         service = self.make_tracks_service()
@@ -1086,3 +1088,59 @@ class TestAppSecretConfig:
         with patch.object(requests.Session, "request", probe):
             with pytest.raises(EnvironmentError, match="app_secret_int"):
                 PMTP(self.make_ctx(config_map), title="landman", region=None)
+
+
+class TestGetTracksLanguage:
+    """The catalogue hardcodes English; a manifest that names one language wins."""
+
+    def make_title(self, language: str | None = "en") -> SimpleNamespace:
+        return SimpleNamespace(
+            name="Episode", data={"streamingUrl": "https://vod.example.com/x/stream.mpd"}, language=language
+        )
+
+    def make_service(self) -> PMTP:
+        service = make_service()
+        service.session = None
+        service.log = FakeLog()
+        return service
+
+    def run_tracks(self, tracks: Tracks, title: SimpleNamespace) -> None:
+        with patch("PMTP.DASH") as mock_dash:
+            mock_dash.from_url.return_value.to_tracks.return_value = tracks
+            self.make_service().get_tracks(title)
+
+    def test_adopts_the_one_language_the_manifest_states(self) -> None:
+        video = Video(url="https://cdn.example/v.mp4", language=Language.get("en"))
+        tracks = Tracks(video, Audio(url="https://cdn.example/a.mp4", language=Language.get("es"), channels=2.0))
+        title = self.make_title()
+
+        self.run_tracks(tracks, title)
+
+        assert str(title.language) == "es"
+        assert {str(track.language) for track in tracks.videos} == {"es"}
+        assert tracks.videos[0].is_original_lang is True
+        assert tracks.audio[0].is_original_lang is True
+
+    def test_keeps_the_title_language_when_the_manifest_has_several(self) -> None:
+        video = Video(url="https://cdn.example/v.mp4", language=Language.get("en"))
+        tracks = Tracks(
+            video,
+            Audio(url="https://cdn.example/a.mp4", language=Language.get("en"), channels=2.0),
+            Audio(url="https://cdn.example/a2.mp4", language=Language.get("es"), channels=2.0),
+        )
+        title = self.make_title()
+
+        self.run_tracks(tracks, title)
+
+        assert str(title.language) == "en"
+        assert {str(track.language) for track in tracks.videos} == {"en"}
+
+    def test_adopts_the_manifest_language_when_the_title_language_is_unknown(self) -> None:
+        video = Video(url="https://cdn.example/v.mp4", language=Language.get("unk"))
+        tracks = Tracks(video, Audio(url="https://cdn.example/a.mp4", language=Language.get("fr"), channels=2.0))
+        title = self.make_title(language=None)
+
+        self.run_tracks(tracks, title)
+
+        assert str(title.language) == "fr"
+        assert {str(track.language) for track in tracks.videos} == {"fr"}
