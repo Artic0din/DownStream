@@ -107,6 +107,9 @@ class DevicePairing:
                 json={},
                 timeout=REQUEST_TIMEOUT,
             )
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            # Retrying cannot fix a TLS or proxy fault; the exception text carries the URL.
+            raise ValueError("HBO Max pairing request failed") from None
         except requests.RequestException:
             return None
         if response.status_code == 204 or response.status_code in {408, 425, 429} or response.status_code >= 500:

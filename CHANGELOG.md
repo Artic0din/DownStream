@@ -44,6 +44,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restored unlabelled Disney+ device-pairing sessions before the configured credential fallback without weakening labelled account isolation.
 - Retried 7plus playback once after a confirmed paired-session rejection, adopting newer shared pairing state before retained browser cookies without reclassifying unrelated provider failures.
 - Preferred saved Paramount+ pairing over browser cookies and retried one rejected paired catalogue or media request through provider-scoped retained cookies.
+- Reported HBO Max pairing TLS and proxy failures straight away instead of polling for the whole approval window and ending as "No approval".
+- Fixed HBO Max chapter listing crashing when an intro end and a credits start fall in the same millisecond.
+- Stopped HBO Max title listing aborting when a video in the response has a null `show` or `relationships` field.
+- Kept the signed HBO Max manifest address out of the error shown when the manifest request fails to connect.
+- Re-paired HBO Max when the saved pairing was revoked and the retained browser cookies were also rejected, instead of failing with "HBO Max rejected the browser session".
+- Named HBO Max episodes by season and episode (`S01E01`) again instead of by air date, so Sonarr can match the files.
+- Used valid HBO Max browser cookies for list and search requests with no user to approve a pairing code, instead of failing with the no-user error.
 - Retried Amazon Prime Video requests once through retained provider cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried HBO Max requests once through retained browser cookies after a confirmed paired-session rejection, while preserving saved pairing and unrelated provider errors.
 - Retried Stan catalogue and stream requests once through retained browser cookies after confirmed paired-session rejection, including the protected-stream invalid-token response, while releasing outgoing leases before switching to the web playback identity.

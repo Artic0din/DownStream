@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import click
 from langcodes import Language
-from requests import Response
+from requests import RequestException, Response
 
 from session_files import (
     SessionFileBusyError,
@@ -169,12 +169,12 @@ class HMAX(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
             return
 
-        if not self._authenticate_cookies(cookies):
+        if not self._authenticate_cookies(cookies, raise_if_rejected=True):
             raise ValueError("HBO Max cookies must include the st cookie")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
-    def _authenticate_cookies(self, cookies: CookieJar | None = None) -> bool:
+    def _authenticate_cookies(self, cookies: CookieJar | None = None, *, raise_if_rejected: bool = False) -> bool:
         source = cookies or self.session.cookies
         session_token = next((cookie.value for cookie in source if cookie.name == "st"), None)
         if not session_token:
@@ -182,7 +182,9 @@ class HMAX(Service):
         session_value = next((cookie.value for cookie in source if cookie.name == "session"), None)
         device_id = self._session_device_id(session_value) or self.device_id
         if not self._install_authentication(session_token, device_id):
-            raise ValueError("HBO Max rejected the browser session")
+            if raise_if_rejected:
+                raise ValueError("HBO Max rejected the browser session")
+            return False
         return True
 
     def _install_authentication(
@@ -318,6 +320,22 @@ class HMAX(Service):
                     )
 
             if force and self._authenticate_cookies():
+                self.observe_authentication(
+                    AuthenticationObservation(
+                        AuthenticationState.FALLBACK,
+                        method="pairing",
+                        next_method="cookies",
+                        failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+                    )
+                )
+                return False
+
+            try:
+                ensure_user_present(self._input_bridge)
+            except RuntimeError:
+                # No user can approve a code, so valid cookies are the only way to answer this request.
+                if not self._authenticate_cookies():
+                    raise
                 self.observe_authentication(
                     AuthenticationObservation(
                         AuthenticationState.FALLBACK,
@@ -741,9 +759,9 @@ class HMAX(Service):
     def _belongs_to_content(self, item: JsonObject) -> bool:
         if item.get("type") != "video":
             return False
-        relationships = require_object(item.get("relationships", {}), "video relationships")
-        show = require_object(relationships.get("show", {}), "show relationship")
-        data = require_object(show.get("data", {}), "show relationship data")
+        relationships = require_object(item.get("relationships") or {}, "video relationships")
+        show = require_object(relationships.get("show") or {}, "show relationship")
+        data = require_object(show.get("data") or {}, "show relationship data")
         return data.get("id") == self.content_id
 
     @staticmethod
@@ -758,7 +776,7 @@ class HMAX(Service):
 
     @staticmethod
     def _edit_id(item: JsonObject) -> str | None:
-        relationships = require_object(item.get("relationships", {}), "video relationships")
+        relationships = require_object(item.get("relationships") or {}, "video relationships")
         edit = relationships.get("edit")
         if not isinstance(edit, dict):
             # JSON:API can send the whole empty to-one relation as
@@ -782,10 +800,8 @@ class HMAX(Service):
             season=require_integer(attributes.get("seasonNumber"), "season number"),
             number=require_integer(attributes.get("episodeNumber"), "episode number"),
             name=attributes.get("name") if isinstance(attributes.get("name"), str) else None,
-            year=self._year(attributes),
             language=Language.get("en"),
             data={"edit_id": require_string(self._edit_id(item), "edit ID")},
-            air_date=self._air_date(attributes),
         )
 
     @staticmethod
@@ -835,7 +851,12 @@ class HMAX(Service):
         manifest = require_object(playback.get("manifest"), "playback manifest")
         manifest_url = self.https_url(manifest.get("url"), "manifest")
 
-        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        try:
+            dash = DASH.from_url(url=manifest_url, session=self.session)
+        except RequestException:
+            # The signed manifest query is in the exception text.
+            raise ValueError("HBO Max manifest request failed") from None
+        tracks = dash.to_tracks(language=title.language)
         for track in tracks:
             track.data["hmax_license_url"] = license_url
         return tracks
@@ -959,7 +980,8 @@ class HMAX(Service):
     def get_chapters(self, title: Title_T) -> Chapters:
         title_data = require_object(title.data, "title data")
         annotations = require_list(title_data.get("annotations", []), "playback annotations")
-        markers: dict[float, str | None] = {}
+        # Keyed by the core's rounded timestamp: it rejects two chapters in the same millisecond.
+        markers: dict[str, str | None] = {}
         for value in annotations:
             annotation = require_object(value, "playback annotation")
             start = annotation.get("start")
@@ -967,10 +989,10 @@ class HMAX(Service):
             if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
                 continue
             if annotation.get("secondaryType") == "intro":
-                markers[float(start)] = "Intro"
+                markers[Chapter(float(start)).timestamp] = "Intro"
             elif annotation.get("type") == "end-credits":
-                markers[float(start)] = "Credits"
+                markers[Chapter(float(start)).timestamp] = "Credits"
             else:
                 continue
-            markers.setdefault(float(end), None)
+            markers.setdefault(Chapter(float(end)).timestamp, None)
         return Chapters(Chapter(timestamp, name) for timestamp, name in sorted(markers.items()))

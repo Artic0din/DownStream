@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from langcodes import Language
+from requests import ConnectionError as RequestsConnectionError
 from requests.cookies import RequestsCookieJar
 from yaml import safe_load
 
@@ -273,7 +274,9 @@ def test_get_titles_maps_only_playable_show_episodes() -> None:
     assert titles[0].title == "The Example"
     assert titles[0].season == 1
     assert titles[0].number == 1
-    assert titles[0].air_date.isoformat() == "2026-11-01"
+    # air_date makes the core name files by date; episodes must stay SxxExx.
+    assert titles[0].air_date is None
+    assert titles[0].year is None
     assert titles[0].data == {"edit_id": "edit-1"}
     assert session.calls == [
         ("GET", content_url, {"headers": {}}),
@@ -396,6 +399,41 @@ def test_get_titles_maps_a_playable_movie() -> None:
     assert titles[0].name == "Example Movie"
     assert titles[0].year == 2025
     assert titles[0].data == {"edit_id": "feature-edit"}
+
+
+@pytest.mark.parametrize(
+    "unrelated_relationships",
+    [None, {"show": None}, {"show": {"data": None}}],
+)
+def test_get_titles_skips_videos_with_null_show_relationships(unrelated_relationships: object) -> None:
+    content_url = "https://api.example.test/cms/routes/movie/movie-id?include=default"
+    payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "generic-movie-blueprint-page", "title": "Example Movie"},
+            },
+            {"id": "stub-id", "type": "video", "relationships": unrelated_relationships},
+            {
+                "id": "feature-id",
+                "type": "video",
+                "attributes": {"videoType": "FEATURE"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "feature-edit"}},
+                },
+            },
+        ]
+    }
+    service = service_with("movie/movie-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    titles = service.get_titles()
+
+    assert [title.data for title in titles] == [{"edit_id": "feature-edit"}]
+
+
+def test_edit_id_tolerates_null_relationships() -> None:
+    assert HMAX._edit_id({"relationships": None}) is None
 
 
 def test_get_titles_skips_a_trailer_with_a_null_edit_relation() -> None:
@@ -615,6 +653,28 @@ def test_get_tracks_rejects_non_https_provider_urls() -> None:
         service.get_tracks(SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en")))
 
 
+def test_manifest_transport_error_does_not_leak_the_signed_query() -> None:
+    playback_url = CONFIG["endpoints"]["playback"]
+    playback = {
+        "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "manifest": {"url": "https://cdn.example.test/primary.mpd?sig=fake-signature"},
+    }
+    session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
+    service = service_with("show/show-id", session)
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+    transport_error = RequestsConnectionError("GET https://cdn.example.test/primary.mpd?sig=fake-signature failed")
+
+    with patch("HMAX.DASH.from_url", side_effect=transport_error):
+        with pytest.raises(ValueError, match="HBO Max manifest request failed") as raised:
+            service.get_tracks(title)
+
+    assert "fake-signature" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__
+
+
 def test_playready_playback_body_requests_sl3000() -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
@@ -781,6 +841,27 @@ def test_get_chapters_maps_intro_and_credits_ranges() -> None:
         ("00:00:10.000", "Intro"),
         ("00:00:20.000", None),
         ("00:00:50.000", "Credits"),
+        ("00:01:00.000", None),
+    ]
+
+
+def test_get_chapters_merges_markers_that_round_to_the_same_millisecond() -> None:
+    service = service_with("show/show-id", FakeSession({}))
+    title = SimpleNamespace(
+        data={
+            "annotations": [
+                {"type": "skip", "secondaryType": "intro", "start": 10.0, "end": 20.0001},
+                {"type": "end-credits", "start": 20.0004, "end": 60.0},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", None),
+        ("00:00:10.000", "Intro"),
+        ("00:00:20.000", "Credits"),
         ("00:01:00.000", None),
     ]
 

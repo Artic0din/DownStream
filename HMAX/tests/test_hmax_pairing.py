@@ -12,6 +12,9 @@ import pytest
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 from requests import HTTPError, RequestException
+from requests import ConnectionError as RequestsConnectionError
+from requests import ConnectTimeout, ReadTimeout
+from requests.exceptions import ProxyError, SSLError
 from requests.cookies import RequestsCookieJar
 
 from HMAX import HMAX
@@ -110,6 +113,7 @@ def service_with(session_file: Path, session: FakeSession) -> HMAX:
     service._paired = False
     service._paired_token = None
     service._paired_expires_at = 0
+    service._input_bridge = None
     return service
 
 
@@ -155,6 +159,63 @@ def test_device_pairing_uses_the_live_initiate_and_poll_contract() -> None:
         ("POST", "https://default.any-apac.prd.api.discomax.com/authentication/linkDevice/login"),
         ("POST", "https://default.any-apac.prd.api.discomax.com/authentication/linkDevice/login"),
     ]
+
+
+class RaisingSession(FakeSession):
+    def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+        outcome = self.responses[0]
+        if isinstance(outcome, Exception):
+            self.responses.pop(0)
+            raise outcome
+        return super().request(method, url, **kwargs)
+
+
+def started_pairing(poll_outcome: Exception) -> DevicePairing:
+    session = RaisingSession(
+        [
+            FakeResponse(payload={"data": {"attributes": {"token": "anonymous"}}}),
+            FakeResponse(payload=pairing_bootstrap()),
+            FakeResponse(
+                payload={
+                    "data": {"attributes": {"linkingCode": "123456", "targetUrl": "https://www.hbomax.com/signin"}}
+                }
+            ),
+            poll_outcome,  # type: ignore[list-item]
+        ]
+    )
+    pairing = DevicePairing(
+        session,
+        base_url="https://default.any-any.prd.api.discomax.com",
+        realm="bolt",
+        headers={"x-disco-client": "ANDROIDTV:9:beam:5.12.0.71"},
+    )
+    pairing.start()
+    return pairing
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SSLError("certificate verify failed for https://default.any-apac.prd.api.discomax.com/login"),
+        ProxyError("proxy refused https://default.any-apac.prd.api.discomax.com/login"),
+    ],
+)
+def test_pairing_poll_surfaces_permanent_transport_failures(failure: Exception) -> None:
+    pairing = started_pairing(failure)
+
+    with pytest.raises(ValueError, match="HBO Max pairing request failed") as raised:
+        pairing.poll()
+
+    assert "discomax" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ReadTimeout("timed out"), ConnectTimeout("timed out"), RequestsConnectionError("connection dropped")],
+)
+def test_pairing_poll_keeps_waiting_through_transient_transport_failures(failure: Exception) -> None:
+    assert started_pairing(failure).poll() is None
 
 
 def test_authenticate_reuses_a_private_unexpired_paired_session(
@@ -604,20 +665,55 @@ def test_unrelated_paired_failure_does_not_use_cookies(
     }
 
 
-def test_rejected_cookie_fallback_does_not_pair_or_retry_playback(tmp_path: Path) -> None:
+def test_rejected_cookie_counts_as_no_cookie_and_re_pairs_instead_of_failing(tmp_path: Path) -> None:
+    revoked = jwt(int(time.time()) + 3600, "revoked")
+    renewed = jwt(int(time.time()) + 7200, "renewed")
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "expires_at": int(time.time()) + 3600, "token": revoked})
+    )
+    session_file.chmod(0o600)
+    session = FakeSession(
+        [
+            FakeResponse(status_code=401),
+            FakeResponse(status_code=401),
+            FakeResponse(headers={"x-wbd-session-state": "state"}),
+        ]
+    )
+    session.cookies.set("st", "old-browser-session", domain=".hbomax.com")
+    service = service_with(session_file, session)
+
+    with patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)) as pair:
+        service._ensure_fresh_paired_session()
+
+    pair.assert_called_once()
+    assert service._paired is True
+    assert json.loads(session_file.read_text())["token"] == renewed
+
+
+def test_rejected_cookie_fallback_after_rejected_playback_re_pairs(tmp_path: Path) -> None:
     token = jwt(int(time.time()) + 3600)
-    session = FakeSession([FakeResponse(status_code=401), FakeResponse(status_code=401)])
+    renewed = jwt(int(time.time()) + 7200, "renewed")
+    session = FakeSession(
+        [
+            FakeResponse(status_code=401),
+            FakeResponse(status_code=401),
+            FakeResponse(headers={"x-wbd-session-state": "state"}),
+            FakeResponse(status_code=200),
+        ]
+    )
     session.cookies.set("st", "browser-session", domain=".hbomax.com")
     service = service_with(tmp_path / "hmax.json", session)
     service._paired = True
     service._paired_token = token
     service._paired_expires_at = int(time.time()) + 3600
 
-    with patch.object(service, "_pair_interactively") as pair, pytest.raises(ValueError, match="browser session"):
-        service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
+    with patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)) as pair:
+        response = service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
 
-    pair.assert_not_called()
-    assert len(session.calls) == 2
+    pair.assert_called_once()
+    assert response.status_code == 200
+    assert service._paired_token == renewed
 
 
 def test_failed_cookie_fallback_does_not_report_authenticated(
@@ -781,3 +877,86 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+def expired_saved_pairing(tmp_path: Path) -> Path:
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "device_id": "saved-device",
+                "expires_at": int(time.time()) - 60,
+                "token": jwt(int(time.time()) - 60, "expired"),
+            }
+        )
+    )
+    session_file.chmod(0o600)
+    return session_file
+
+
+def test_request_without_a_user_uses_valid_cookies_instead_of_pairing(
+    tmp_path: Path,
+    provider_requests: list[str],
+    authentication_observations: list[object],
+) -> None:
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "cookie-state"})])
+    session.cookies.set("st", "browser-session", domain=".hbomax.com")
+    service = service_with(expired_saved_pairing(tmp_path), session)
+    service._input_bridge = NoUserBridge()
+    service.observe_authentication = authentication_observations.append
+
+    with patch.object(service, "_pair_interactively", wraps=service._pair_interactively) as pair:
+        service._ensure_fresh_paired_session()
+
+    assert service._paired is False
+    assert [request[2]["headers"]["Authorization"] for request in session.calls] == ["Bearer browser-session"]
+    assert provider_requests == []
+    assert authentication_observations[-1].state.value == "fallback"
+    assert authentication_observations[-1].next_method == "cookies"
+    assert pair.call_count == 0
+
+
+def test_request_without_a_user_or_cookies_raises_the_no_user_error(
+    tmp_path: Path,
+    provider_requests: list[str],
+) -> None:
+    session = FakeSession([])
+    service = service_with(expired_saved_pairing(tmp_path), session)
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._ensure_fresh_paired_session()
+
+    assert session.calls == []
+    assert provider_requests == []
+
+
+def test_request_without_a_user_and_rejected_cookies_raises_the_no_user_error(tmp_path: Path) -> None:
+    session = FakeSession([FakeResponse(status_code=401)])
+    session.cookies.set("st", "old-browser-session", domain=".hbomax.com")
+    service = service_with(expired_saved_pairing(tmp_path), session)
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._ensure_fresh_paired_session()
+
+    assert len(session.calls) == 1
+
+
+def test_interactive_run_pairs_before_trying_cookies(tmp_path: Path) -> None:
+    renewed = jwt(int(time.time()) + 3600, "renewed")
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
+    session.cookies.set("st", "browser-session", domain=".hbomax.com")
+    service = service_with(expired_saved_pairing(tmp_path), session)
+    service._input_bridge = SimpleNamespace(
+        status=SimpleNamespace(name="WAITING"),
+        ensure_active=lambda: None,
+        set_authentication_observation=lambda _observation: None,
+    )
+
+    with patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)) as pair:
+        service._ensure_fresh_paired_session()
+
+    pair.assert_called_once()
+    assert service._paired is True
+    assert [request[2]["headers"]["Authorization"] for request in session.calls] == [f"Bearer {renewed}"]
