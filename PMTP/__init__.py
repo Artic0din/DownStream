@@ -35,6 +35,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -412,6 +413,7 @@ class PMTP(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self) -> PairedSession:
+        ensure_user_present(self._input_bridge)
         pairing_session = requests.Session()
         pairing_session.headers["User-Agent"] = self.config["user_agent_tv"]
         pairing_session.proxies.update(getattr(self.session, "proxies", {}))

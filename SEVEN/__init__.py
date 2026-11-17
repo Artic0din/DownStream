@@ -30,6 +30,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -271,6 +272,7 @@ class SEVEN(Service):
         self._authentication_recovery_pending = "pairing"
 
     def _pair_interactively(self) -> None:
+        ensure_user_present(self._input_bridge)
         api_key, endpoints = self._pairing_config()
         pairing = DevicePairing.start(
             self.session,

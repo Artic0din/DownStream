@@ -38,6 +38,16 @@ def ensure_user_active(bridge: _ActivityBridge) -> None:
     bridge.ensure_active()
 
 
+def ensure_user_present(bridge: _ActivityBridge | None) -> None:
+    """Raise the core's no-user error before a pairing step contacts the provider.
+
+    A request served by NoUserBridge cannot show a pairing code, so asking the
+    provider for one would only leave an unused device registration behind.
+    """
+    if bridge is not None and type(bridge).__name__ == "NoUserBridge":
+        bridge.ensure_active()
+
+
 class SessionFileLockError(OSError):
     """The private session lock could not be opened or acquired."""
 

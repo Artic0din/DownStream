@@ -24,6 +24,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -349,6 +350,7 @@ class HMAX(Service):
             return was_paired
 
     def _pair_interactively(self) -> JsonObject:
+        ensure_user_present(self._input_bridge)
         config = require_object(self.config.get("pairing"), "pairing configuration")
         raw_headers = require_object(config.get("headers"), "pairing header configuration")
         if not all(isinstance(key, str) and isinstance(value, str) for key, value in raw_headers.items()):

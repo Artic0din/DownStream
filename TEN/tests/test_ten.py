@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 from requests import HTTPError, RequestException
 
 from unshackle.core.service import Service
@@ -1192,3 +1194,13 @@ def test_relative_session_file_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="absolute path"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = make_service(session=requests.Session(), session_file=tmp_path / "ten.json")
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

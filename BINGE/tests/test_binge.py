@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from unittest.mock import ANY
 
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 import session_files
 from requests import HTTPError
 
@@ -2132,3 +2134,14 @@ def test_session_wait_check_still_stops_a_cancelled_run() -> None:
 
     with pytest.raises(RuntimeError, match="cancelled"):
         service._check_session_wait_active()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = make_service("title", requests.Session())
+    service.config = {**CONFIG, "session_file": str(tmp_path / "binge.json")}
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively(tmp_path / "binge.json")
+
+    assert provider_requests == []

@@ -4,6 +4,8 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 from requests.cookies import RequestsCookieJar
 
 from SBS import SBS
@@ -453,3 +455,14 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside this repository"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = service_with_session(tmp_path / "sbs.json")
+    service.session = requests.Session()
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

@@ -30,6 +30,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -467,6 +468,7 @@ class AMZN(Service):
             self._install_paired_session(paired)
 
     def _pair_interactively(self) -> JsonObject:
+        ensure_user_present(self._input_bridge)
         pairing_config = require_object(self.config.get("pairing"), "pairing configuration")
         configured_device = require_object(pairing_config.get("device"), "pairing device")
         device = dict(configured_device)

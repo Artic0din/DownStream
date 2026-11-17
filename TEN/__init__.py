@@ -19,6 +19,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -133,6 +134,7 @@ class TEN(Service):
             self._install_session(paired_state)
 
     def _pair_interactively(self) -> dict[str, object]:
+        ensure_user_present(self._input_bridge)
         pairing_config = self.config.get("pairing")
         if not isinstance(pairing_config, dict):
             raise ValueError("TEN pairing settings must be configured")

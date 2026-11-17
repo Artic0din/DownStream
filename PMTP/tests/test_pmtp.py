@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import click
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 import yaml
 from cryptography.hazmat.primitives import padding
@@ -1167,3 +1168,20 @@ def test_session_wait_check_still_stops_a_cancelled_run() -> None:
 
     with pytest.raises(RuntimeError, match="cancelled"):
         service._check_session_wait_active()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = make_service(
+        config={
+            "user_agent_tv": "tv-agent",
+            "pairing": {"approval_url": "https://www.paramountplus.com/activate", "device_name": "Unshackle"},
+        },
+        region_config={"base_url": "https://www.paramountplus.com"},
+        session=SimpleNamespace(proxies={}, trust_env=False),
+    )
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

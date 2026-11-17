@@ -31,6 +31,7 @@ from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 from session_files import (
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -280,6 +281,7 @@ class HAYU(Service):
                     return
                 except PairingDeniedError:
                     self._paired_state_denied = True
+            ensure_user_present(self._input_bridge)
             device_id = str(uuid.uuid4())
             pairing = DevicePairing(
                 self.session,

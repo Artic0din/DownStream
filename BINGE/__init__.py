@@ -33,6 +33,7 @@ from unshackle.core.tracks import Chapters, Tracks
 from session_files import (
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     SessionFileBusyError as _SessionFileBusyError,
     SessionFileLockError as _SessionFileLockError,
     SessionFileLock as _SessionFileLock,
@@ -348,6 +349,7 @@ class BINGE(Service):
         ):
             if self._adopt_saved_pairing(session_path, replaced_token):
                 return
+            ensure_user_present(self._input_bridge)
             self.device_id = str(uuid.uuid4())
             pairing_session = requests.Session()
             try:

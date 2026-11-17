@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 import HAYU as hayu_module
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import unpad
@@ -2032,3 +2034,15 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside this repository"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = make_service()
+    service.session = requests.Session()
+    service.config["session_file"] = str(tmp_path / "hayu.json")
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

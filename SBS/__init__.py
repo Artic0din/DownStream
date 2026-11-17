@@ -20,6 +20,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -183,6 +184,7 @@ class SBS(Service):
             return had_access_token
 
     def _pair_interactively(self) -> PairedSession:
+        ensure_user_present(self._input_bridge)
         pairing = DevicePairing(
             self.session,
             base_url=self._auth_base_url(),

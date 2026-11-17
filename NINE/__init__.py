@@ -29,6 +29,7 @@ from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     write_private_json,
@@ -135,6 +136,7 @@ class NINE(Service):
         )
 
     def _pair_interactively(self, pairing: DevicePairing) -> PairedSession:
+        ensure_user_present(self._input_bridge)
         pairing.start()
         return self.wait_for_approval(
             f"Open {pairing.approval_url}, sign in, and enter 9Now code {pairing.code}",

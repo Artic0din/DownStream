@@ -30,6 +30,7 @@ from unshackle.core.utilities import is_close_match
 from session_files import (
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     SessionFileLock,
     exclusive_session_lock,
     read_private_json,
@@ -237,6 +238,9 @@ class DSNP(Service):
             restored_session = restored is not None
             fresh_credential_login = False
             if restored is None:
+                if not credential:
+                    # Only pairing is left, so fail before registering a device nobody can approve.
+                    ensure_user_present(self._input_bridge)
                 device, region = self._graphql_response(
                     self._endpoint("register"),
                     "registerDevice",
@@ -498,6 +502,7 @@ class DSNP(Service):
         return require_string(operations[0], "account login operation")
 
     def _device_login(self, device: JsonObject, region: str, client_key: str) -> JsonObject:
+        ensure_user_present(self._input_bridge)
         config = self._bamsdk_config()
         license_plate, expires = self._request_license_plate(self._access_token(device))
         pairing = self._pairing_client(config, region, device)

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
@@ -2406,3 +2407,35 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside this repository"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = service_with(requests.Session())
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._device_login({}, "us-east-1", "public-client-value")
+
+    assert provider_requests == []
+
+
+def test_login_without_a_user_or_credential_does_not_register_a_device() -> None:
+    service = service_with(FakeSession({}))
+    service._input_bridge = NoUserBridge()
+    events: list[str] = []
+
+    with (
+        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(service, "_set_bamsdk_headers"),
+        patch.object(service, "_restore_session", return_value=None),
+        patch.object(
+            service,
+            "_graphql_response",
+            side_effect=lambda *_args, **_kwargs: events.append("register") or ({}, "AU"),
+        ),
+        patch.object(service, "_access_token", return_value="device-access"),
+        pytest.raises(RuntimeError, match=NO_USER_MESSAGE),
+    ):
+        service.authenticate()
+
+    assert events == []

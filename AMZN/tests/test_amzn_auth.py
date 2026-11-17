@@ -9,6 +9,7 @@ from typing import Any
 
 import requests
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from requests.cookies import RequestsCookieJar
 
 from AMZN import AMZN
@@ -1041,3 +1042,13 @@ def test_relative_session_file_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="absolute path"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

@@ -16,6 +16,7 @@ from uuid import UUID
 
 import requests
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
 from unshackle.core.service import TrackRequest
@@ -5312,3 +5313,14 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside this repository"):
         service._session_state_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    instance = service("https://www.stan.com.au/watch/example", [])
+    instance.session = requests.Session()
+    instance._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        instance._pair_interactively()
+
+    assert provider_requests == []

@@ -38,6 +38,7 @@ from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 from session_files import (
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     SessionFileLock,
     SessionFileLockError,
     exclusive_session_lock,
@@ -620,6 +621,7 @@ class STAN(Service):
 
     def _pair_interactively(self) -> None:
         """Bootstrap the account with the stan.com.au/activate code flow."""
+        ensure_user_present(self._input_bridge)
         self._load_endpoints()
         client_id = str(uuid.uuid4())
         device_id = str(uuid.uuid4())

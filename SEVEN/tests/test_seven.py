@@ -6,6 +6,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import click
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 from requests import HTTPError
 from requests.cookies import RequestsCookieJar
 from unshackle.core.search_result import SearchResult
@@ -1416,3 +1418,15 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside this repository"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = make_service()
+    service.config.update({"api_key": "tv-client-key", "session_file": str(tmp_path / "seven.json")})
+    service.session = requests.Session()
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

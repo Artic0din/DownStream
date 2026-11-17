@@ -9,6 +9,8 @@ from typing import Any
 from unittest.mock import call, patch
 
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 from requests import HTTPError, RequestException
 from requests.cookies import RequestsCookieJar
 
@@ -768,3 +770,14 @@ def test_invalid_utf8_in_paired_token_is_rejected_cleanly() -> None:
 
     with pytest.raises(ValueError, match="invalid paired session token"):
         HMAX._token_expiry(token)
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = service_with(tmp_path / "hmax.json", FakeSession([]))
+    service.session = requests.Session()
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively()
+
+    assert provider_requests == []

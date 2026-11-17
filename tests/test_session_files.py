@@ -13,6 +13,7 @@ from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
     ensure_outside_repository,
     ensure_user_active,
+    ensure_user_present,
     exclusive_session_lock,
     read_private_json,
     session_file_lock,
@@ -35,6 +36,22 @@ def test_user_activity_check_still_stops_a_cancelled_run() -> None:
 
     with pytest.raises(RuntimeError, match="cancelled"):
         ensure_user_active(CancelledBridge())
+
+
+def test_user_presence_check_raises_the_core_error_for_a_real_no_user_bridge() -> None:
+    from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        ensure_user_present(NoUserBridge())
+
+
+def test_user_presence_check_allows_interactive_and_bridgeless_runs() -> None:
+    class InteractiveBridge:
+        def ensure_active(self) -> None:
+            raise AssertionError("an interactive run must not be asked")
+
+    ensure_user_present(InteractiveBridge())
+    ensure_user_present(None)
 
 
 def test_write_private_json_replaces_file_with_private_atomic_state(tmp_path, monkeypatch):

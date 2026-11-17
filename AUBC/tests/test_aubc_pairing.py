@@ -2,6 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 
 from AUBC import AUBC
 from AUBC.pairing import DevicePairing, LinkedAccount
@@ -227,3 +229,19 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="outside this repository"):
         service._session_path()
+
+
+def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
+    service = object.__new__(AUBC)
+    service.config = {
+        "profile_url": "https://mylogin-api.abc.net.au/latest/",
+        "profile_api_key": "private-runtime-key",
+        "session_file": str(tmp_path / "aubc.json"),
+    }
+    service.session = requests.Session()
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._pair_interactively(service._device_pairing("device-id"))
+
+    assert provider_requests == []
