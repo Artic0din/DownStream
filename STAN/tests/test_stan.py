@@ -5295,3 +5295,12 @@ def test_session_wait_check_still_stops_a_cancelled_run() -> None:
 
     with pytest.raises(RuntimeError, match="cancelled"):
         service._check_session_wait_active()
+
+
+def test_retry_logs_do_not_carry_the_session_token(retry_log_messages) -> None:
+    messages = retry_log_messages(
+        "stan-query-token", "GET", "https://api.example.test/streams?jwToken=fake-stan-token&programId=1234"
+    )
+
+    assert any("/streams" in message for message in messages)
+    assert not any("fake-stan-token" in message for message in messages)

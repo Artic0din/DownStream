@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import time
 import uuid
@@ -39,6 +40,23 @@ _PLAYBACK_AUTH_REJECTIONS = {"invalidauthtoken", "invalidtoken"}
 
 class _PlaybackAuthRejectedError(ValueError):
     pass
+
+
+class _QueryTokenFilter(logging.Filter):
+    """Keep the release and licence tokens out of urllib3's retry and debug logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = re.sub(r"(?i)([?&](?:auth|token)=)[^&\s'\"]+", r"\1[REDACTED]", message)
+        if redacted != message:
+            record.msg, record.args = redacted, ()
+        return True
+
+
+for _logger_name in ("urllib3.connectionpool", "urllib3.util.retry"):
+    _transport_log = logging.getLogger(_logger_name)
+    if not any(filter_.name == "hayu-query-token" for filter_ in _transport_log.filters):
+        _transport_log.addFilter(_QueryTokenFilter("hayu-query-token"))
 
 
 def require_object(value: object, name: str) -> JsonObject:

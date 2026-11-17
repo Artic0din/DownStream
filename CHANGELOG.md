@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Kept the Stan session token out of the HTTP retry log lines, which printed it when a request was retried.
+- Kept Hayu playback and licence tokens out of the HTTP retry and debug log lines that printed the full request URL when a connection failed and was retried.
+- Kept the Netflix account password, email and login cookies out of the HTTP retry and debug log lines that printed the full login request URL when a connection failed and was retried.
 - Restored Binge, Disney+, Stan, Paramount+, 7plus, Hayu, Netflix, 9Now and ABC iview listing in the API, where the no-user bridge failed the session lock's activity check and every refresh reported "this login needs the user".
 - Selected Hayu tracks by language again: unlabelled `und`/`unk` tracks take the show's availability language, so a `-l en` download no longer fails in track selection with "en not found in video tracks and no fallback available".
 - Labelled SBS titles with the language its catalogue publishes instead of English, and let Paramount+ and Disney+ adopt the manifest's single audio language over the hardcoded or locale-derived one.

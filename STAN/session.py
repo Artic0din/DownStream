@@ -30,9 +30,10 @@ class QueryTokenFilter(logging.Filter):
         return True
 
 
-transport_log = logging.getLogger("urllib3.connectionpool")
-if not any(filter_.name == "stan-query-token" for filter_ in transport_log.filters):
-    transport_log.addFilter(QueryTokenFilter("stan-query-token"))
+for _logger_name in ("urllib3.connectionpool", "urllib3.util.retry"):
+    _transport_log = logging.getLogger(_logger_name)
+    if not any(filter_.name == "stan-query-token" for filter_ in _transport_log.filters):
+        _transport_log.addFilter(QueryTokenFilter("stan-query-token"))
 
 
 class RenewalDeferred(ValueError):

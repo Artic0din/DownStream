@@ -1933,3 +1933,16 @@ def test_session_wait_check_still_stops_a_cancelled_run() -> None:
 
     with pytest.raises(RuntimeError, match="cancelled"):
         service._check_session_wait_active()
+
+
+def test_playback_retry_logs_do_not_carry_the_mpx_token(retry_log_messages) -> None:
+    messages = retry_log_messages(
+        "hayu-query-token", "GET", "https://media.example.test/release?auth=fake-hayu-auth&format=SMIL"
+    )
+    messages += retry_log_messages(
+        "hayu-query-token", "POST", "https://licence.example.test/wv?schema=1.0&token=fake-hayu-token", data=b"x"
+    )
+
+    assert any("/release" in message for message in messages)
+    assert any("/wv" in message for message in messages)
+    assert not any("fake-hayu-auth" in message or "fake-hayu-token" in message for message in messages)

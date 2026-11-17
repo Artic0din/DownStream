@@ -753,3 +753,22 @@ def test_android_path_requires_android_cdm() -> None:
 
     with pytest.raises(ValueError, match="Android"):
         service.authenticate(None, Credential("user@test.com", "secret"))
+
+
+def test_login_retry_logs_do_not_carry_the_password(retry_log_messages) -> None:
+    messages = retry_log_messages(
+        "nf-url-query",
+        "POST",
+        "https://android.example.test/verify",
+        params={
+            "userLoginId": "fake-user@example.test",
+            "password": "fake-nf-password",
+            "netflixId": "fake-netflix-id",
+        },
+        data="message",
+    )
+
+    assert any("/verify" in message for message in messages)
+    assert not any(
+        "fake-nf-password" in message or "fake-user" in message or "fake-netflix-id" in message for message in messages
+    )
