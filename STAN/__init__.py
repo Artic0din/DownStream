@@ -48,7 +48,7 @@ from session_files import (
     publish_observation_unless_logged_in,
 )
 
-from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, renew_paired_token
+from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, _provider_url, renew_paired_token
 from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred, StreamLease
 
 
@@ -214,6 +214,7 @@ class STAN(Service):
         self._stream_leases: list[StreamLease] = []
         self._stream_cleanups: list[weakref.finalize] = []
         self._fallback_cookies: CookieJar | None = None
+        self._authentication_recovery_pending: tuple[str, int] | None = None
         super().__init__(ctx)
 
     def observe_authentication(self, observation: AuthenticationObservation) -> None:
@@ -253,6 +254,12 @@ class STAN(Service):
         # concurrent run cannot overwrite this session with another pairing.
         with lock:
             state = self._read_session_state()
+            if state is None and session_path is not None and os.path.lexists(session_path):
+                logging.getLogger("STAN").warning(
+                    "Stan ignored session file %s; it must be an owner-only (0600) regular file "
+                    "holding a paired session, and it is replaced if pairing runs",
+                    session_path,
+                )
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -266,9 +273,23 @@ class STAN(Service):
                 )
                 return
             session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
+            if session_value and session_path is not None:
+                try:
+                    self._cookie_session_value(cookies)
+                except ValueError:
+                    # An expired or malformed export is no session, exactly as
+                    # the mid-run cookie fallback treats it: pair instead.
+                    session_value = ""
             if not session_value:
-                # No paired session and no cookie export: bootstrap the account
-                # with the stan.com.au/activate code flow.
+                # No paired session and no usable cookie export: bootstrap the
+                # account with the stan.com.au/activate code flow.
+                if session_path is None:
+                    # Without a file the approval lives in memory only, so every
+                    # run would pair again and register another device.
+                    raise ValueError(
+                        "Stan device pairing requires services.STAN.session_file; "
+                        "set it, or export current app.stan.com.au cookies to STAN.txt"
+                    )
                 if state is not None:
                     self.observe_authentication(
                         AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
@@ -293,15 +314,9 @@ class STAN(Service):
     @staticmethod
     def _cookie_session_value(cookies: CookieJar | None) -> str:
         session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
-        try:
-            payload_segment = session_value.split(".")[1]
-            payload_segment += "=" * (-len(payload_segment) % 4)
-            claims = require_object(json.loads(base64.urlsafe_b64decode(payload_segment)), "session cookie")
-            expiry = claims.get("exp")
-            if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
-                raise ValueError
-        except (IndexError, TypeError, ValueError, binascii.Error, json.JSONDecodeError):
-            raise ValueError("Stan requires current app.stan.com.au cookies in STAN.txt") from None
+        expiry = _jwt_expiry(session_value)
+        if expiry is None:
+            raise ValueError("Stan requires current app.stan.com.au cookies in STAN.txt")
         if expiry <= time.time():
             raise ValueError("Stan session expired; sign in and export STAN.txt again")
         return session_value
@@ -465,28 +480,6 @@ class STAN(Service):
             return None
         return state
 
-    def _store_session_state(self, state: JsonObject) -> None:
-        """Persist the paired session atomically with owner-only permissions."""
-        path = self._session_state_path()
-        if path is None:
-            return
-        write_private_json(path, state)
-
-    def _store_session_state_best_effort(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
-        """Persist a freshly adopted session without ever stranding its token.
-
-        The token is already installed in memory when this runs, so the
-        write goes through the guarded locked store: filesystem errors warn
-        and continue, a file another pairing owns is never overwritten, and
-        the persisted baseline only advances on a successful write. A
-        renewal that discovers a peer's newer rotation adopts it as the
-        baseline instead of clobbering it. A fresh pairing passes
-        ``replace_rejected`` so it may replace the file its read rejected —
-        that rejection is why the pairing ran — while a valid file installed
-        by a concurrent process still wins.
-        """
-        self._store_session_state_locked(state, replace_rejected=replace_rejected)
-
     def _store_session_state_required(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
         token = require_string(state.get("jwToken"), "paired session token")
         expiry = _jwt_expiry(token)
@@ -496,8 +489,6 @@ class STAN(Service):
             raise ValueError("Stan paired session has an invalid profile")
         require_string(state.get("clientId"), "paired client id")
         require_string(state.get("deviceID"), "paired device id")
-        if self._session_state_path() is None:
-            return
         self._store_session_state_locked(state, replace_rejected=replace_rejected)
         if self._read_session_state() != state:
             raise OSError("Stan could not persist the approved session")
@@ -543,7 +534,7 @@ class STAN(Service):
                     # The renewal was accepted: persist it even when adoption
                     # fails at the endpoint load, so the renewed token survives
                     # to the next run instead of being re-minted from the old.
-                    self._store_session_state_best_effort(state)
+                    self._store_session_state_locked(state)
                 return True
         else:
             if state.get("profileId") == "":
@@ -615,7 +606,6 @@ class STAN(Service):
             self._session_value = token
             self._cookie_device_id = ""
             self._device_id = client_id
-            self._user_id = state.get("userId") if isinstance(state.get("userId"), str) else ""
             self._profile_id = profile_id
             self._playback_token = token
             self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
@@ -631,16 +621,13 @@ class STAN(Service):
         device_id = str(uuid.uuid4())
         device = {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id}
         pairing = DevicePairing(self.session, self._endpoint("login", "v1"), device)
-        try:
-            pairing.start()
-            paired = self.wait_for_approval(
-                f"Open {pairing.approval_url}, sign in, and enter code {pairing.code}",
-                pairing.poll,
-                timeout=300,
-                interval=5,
-            )
-        finally:
-            pairing.close()
+        pairing.start()
+        paired = self.wait_for_approval(
+            f"Open {pairing.approval_url}, sign in, and enter code {pairing.code}",
+            pairing.poll,
+            timeout=300,
+            interval=5,
+        )
         profile_id = paired.get("profileId")
         if profile_id is None:
             profile_id = ""
@@ -681,9 +668,7 @@ class STAN(Service):
             payload = response.json()
         except (ValueError, json.JSONDecodeError):
             raise ValueError("Stan pairing profile request failed or returned invalid JSON") from None
-        user_id, profile_id = _select_account_profile(payload)
-        state["userId"] = user_id
-        state["profileId"] = profile_id
+        _, state["profileId"] = _select_account_profile(payload)
 
     def _playback_device_id(self) -> str:
         """Return the stable playback device identity.
@@ -788,7 +773,7 @@ class STAN(Service):
                     "screen": "1440x900",
                     "tz": "Australia/Melbourne",
                 },
-                headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
+                headers={"Content-Type": FORM_CONTENT_TYPE},
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             exchange_payload = exchange_response.json()
@@ -906,7 +891,7 @@ class STAN(Service):
     ) -> None:
         with self._token_lock:
             expected_generation = self._session_generation if generation is None else generation
-            if getattr(self, "_authentication_recovery_pending", None) != (kind, expected_generation):
+            if self._authentication_recovery_pending != (kind, expected_generation):
                 return
             if self._session_generation != expected_generation:
                 return
@@ -1241,7 +1226,8 @@ class STAN(Service):
                 # reader never sees partial JSON, a crashed write cannot
                 # leave a truncated file blocking recovery forever, and a
                 # pairing created by another process is never replaced. The
-                # in-process lock cannot see other processes; the link can.
+                # session lock only excludes runs that take it; the link also
+                # refuses a writer that does not.
                 # A filesystem error warns and continues: the in-memory
                 # token is already renewed and must keep playing.
                 published = False
@@ -1254,6 +1240,10 @@ class STAN(Service):
                         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
                             ownership_taken = True
                             json.dump(state, file)
+                            # The link publishes the approval at once, so its
+                            # bytes must be on disk before they are visible.
+                            file.flush()
+                            os.fsync(file.fileno())
                         try:
                             os.link(temporary_path, path)
                         except FileExistsError:
@@ -1285,6 +1275,22 @@ class STAN(Service):
                             os.close(descriptor)
                         if os.path.exists(temporary_path):
                             os.unlink(temporary_path)
+                    if published:
+                        # The link or rename is durable only once its directory entry is.
+                        # The file is already published, so a failed sync only warns:
+                        # the baseline below must still advance.
+                        try:
+                            directory = os.open(path.parent, os.O_RDONLY)
+                            try:
+                                os.fsync(directory)
+                            finally:
+                                os.close(directory)
+                        except PermissionError:
+                            pass
+                        except OSError as error:
+                            logging.getLogger("STAN").warning(
+                                "Stan paired session was stored but its directory could not be synced: %s", error
+                            )
                 except FileExistsError:
                     # Another process published first; never replace it.
                     return
@@ -1312,7 +1318,7 @@ class STAN(Service):
                 self._persisted_state = dict(state)
                 return
             try:
-                self._store_session_state(state)
+                write_private_json(path, state)
             except OSError as error:
                 logging.getLogger("STAN").warning(
                     "Stan paired session could not be stored; the next run restores the previous token: %s", error
@@ -1323,9 +1329,6 @@ class STAN(Service):
             lock.release()
 
     def _get_tracks_variant(self, title: Title_T, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
-        return self._get_tracks_variant_once(title, codec, range_)
-
-    def _get_tracks_variant_once(self, title: Title_T, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
         if range_ != Video.Range.SDR:
             raise ValueError("Stan web playback currently supports SDR video only")
         if codec is None or codec == Video.Codec.HEVC:
@@ -1627,7 +1630,7 @@ class STAN(Service):
 
     def _endpoint(self, group: str, version: str) -> str:
         endpoints = require_object(self._endpoints.get(group), f"{group} endpoint configuration")
-        return self._provider_url(endpoints.get(version), f"{group} endpoint").rstrip("/")
+        return _provider_url(endpoints.get(version), f"{group} endpoint").rstrip("/")
 
     def _request_json(
         self,
@@ -1640,7 +1643,7 @@ class STAN(Service):
         capture_headers: dict[str, str] | None = None,
         _retry_paired_denial: bool = True,
     ) -> JsonObject:
-        provider_url = self._provider_url(url, "provider URL")
+        provider_url = _provider_url(url, "provider URL")
         request_params = dict(params) if params is not None else {}
         with self._token_lock:
             rejected_token = (
@@ -1708,7 +1711,7 @@ class STAN(Service):
             self._repair_rejected_paired_session(rejected_token)
             retry_params = dict(params) if params is not None else {}
             with self._token_lock:
-                pending = getattr(self, "_authentication_recovery_pending", None)
+                pending = self._authentication_recovery_pending
                 recovery_kind = "tracks" if pending and pending[0] == "tracks" else "request"
                 self._authentication_recovery_pending = (recovery_kind, self._session_generation)
                 if "jwToken" not in retry_params and (data is None or "jwToken" not in data):
@@ -1742,14 +1745,6 @@ class STAN(Service):
                 session_value=request_token,
             )
         return parsed
-
-    @staticmethod
-    def _provider_url(value: object, name: str) -> str:
-        url = require_string(value, name)
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or parsed.hostname != "api.stan.com.au" or parsed.username or parsed.password:
-            raise ValueError(f"Stan returned invalid {name}")
-        return url
 
     @staticmethod
     def _secure_url(value: object, name: str) -> str:

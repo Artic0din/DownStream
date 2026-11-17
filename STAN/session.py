@@ -10,10 +10,9 @@ from collections.abc import Callable
 
 import requests
 
-from .pairing import SessionDeniedError
+from .pairing import REQUEST_TIMEOUT_SECONDS, SessionDeniedError
 
 
-REQUEST_TIMEOUT_SECONDS = 10
 # A heartbeat during close() can run an exchange, an update, and the unlock
 # sequentially, so the cleanup budget must cover three request timeouts.
 CLEANUP_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS * 3 + 5

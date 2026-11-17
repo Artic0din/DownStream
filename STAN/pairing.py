@@ -19,6 +19,7 @@ JsonObject = dict[str, object]
 
 ACTIVATION_APPROVAL_URL = "https://stan.com.au/activate"
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
+REQUEST_TIMEOUT_SECONDS = 10
 PROVIDER_ERROR_CODE = re.compile(r"Streamco(?:\.[A-Za-z][A-Za-z0-9_-]{0,31}){1,4}\Z")
 
 
@@ -43,12 +44,15 @@ def _string(value: object, name: str) -> str:
 
 
 def _form_post(session: requests.Session, url: str, fields: Mapping[str, object]) -> requests.Response:
-    return session.post(
-        url,
-        data=fields,
-        headers={"Content-Type": FORM_CONTENT_TYPE},
-        timeout=10,
-    )
+    try:
+        return session.post(
+            url,
+            data=fields,
+            headers={"Content-Type": FORM_CONTENT_TYPE},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException:
+        raise ValueError("Stan network request failed") from None
 
 
 def _provider_error_code(response: requests.Response) -> str | None:
@@ -115,7 +119,14 @@ class DevicePairing:
 
     def poll(self) -> JsonObject | None:
         """Return the paired session once approved, or None while pending."""
-        response = self._session.request("GET", self._poll_url, allow_redirects=False, timeout=10)
+        try:
+            response = self._session.request("GET", self._poll_url, allow_redirects=False, timeout=REQUEST_TIMEOUT_SECONDS)
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            # Not transient: polling again cannot help, and the message carries no URL.
+            raise ValueError("Stan network request failed") from None
+        except requests.RequestException:
+            # A timeout or dropped connection: keep polling inside the approval window.
+            return None
         if response.status_code in {204, 403, 404}:
             return None
         if response.status_code != 200:
@@ -132,9 +143,6 @@ class DevicePairing:
         elif not isinstance(profile_id, str):
             raise ValueError("Stan returned invalid paired session profile")
         return paired
-
-    def close(self) -> None:
-        """Release the bootstrap; the REST flow holds no connection."""
 
 
 def renew_paired_token(

@@ -46,13 +46,14 @@ Key classes: `StanServicesRepositoryImpl`, `BasicLoginRepository`, `BasicLoginAc
    `/sessions/guest`, role "guest".)
 2. **Activation code**: `POST {login_v1}/activation-codes/` — form fields:
    `generate=true`, `jwToken` (guest token), `appName` →
-   `ActivationCode { pollUrl, code, qrCodeUrl }`.
+   `ActivationCode { url, code, qrCodeUrl }` (the poll URL field is `url`).
    - The QR shown on TV: `{login_v1}/activation-qr-code?code={code}` (sample string in APK).
    - User opens `https://stan.com.au/activate`, signs in, enters `code`.
-3. **Poll**: `GET {pollUrl}` (from step 2) → `ActivationSession { jwToken, profileId }`
-   once approved. 404/403 until approved (TV retries with a delay).
+3. **Poll**: `GET {url}` (from step 2) → `ActivationSession { jwToken, profileId }`
+   once approved. 204, 403 or 404 until approved (TV retries with a delay).
 4. **Renew**: `POST {login_v1}/sessions/app` with `jwToken` + `profileId` + device fields →
    fresh `UserSession` (also `renewSession`).
+   The time zone field on this request is `tz`, not `timezone`.
 
 Direct login (no pairing) also exists: `POST {login_v1}/sessions/app` form fields: appName,
 appVersion, audioCodec, clientId, colorSpace, device, deviceID, drm, email, hdcpVersion,
@@ -89,7 +90,7 @@ Fields:
 - `position` — long (resume position, `0` for start)
 
 Response `ConcurrencyStreamsEntity`:
-- `concurrency` — lock info (`ConcurrencyEntity`: lockId, sequenceToken, encryptedLock, …)
+- `concurrency` — lock info (`ConcurrencyEntity`: `lockID`, `lockSequenceToken`, `updateInterval`, encryptedLock, …)
 - `media` — playback media (`MediaEntity`: videoUrl/manifest, drm, captions, ads, …)
 
 **Important**: the response carries a `common-access-token` **response header**
@@ -97,10 +98,16 @@ Response `ConcurrencyStreamsEntity`:
 
 ## Heartbeat / release
 
-- Heartbeat: `PUT {concurrency_v1}/update` — query params: `_clientId`, `_id` (lockId),
-  `_sequenceToken` (int), `_encryptedLock`, `appName`, `jwToken`; header
+- Heartbeat: `PUT {concurrency_v1}/update` — query params: `_clientId`, `_id` (`lockID`),
+  `_sequenceToken` (`lockSequenceToken`), `_encryptedLock`, `appName`, `jwToken`; header
   `common-access-token: {stored}` → `ConcurrencyUpdateEntity`.
+  The next `_sequenceToken` is `updateResponse.lockSequenceToken`, and beats run every `updateInterval` seconds.
 - Release: `DELETE {concurrency_v1}/unlock` — same query params + `appName`, `jwToken`.
+
+### Deliberate differences in the adapter
+
+- `_encryptedLock` is sent as the constant `STAN`, not a value read from the stream response.
+- The adapter fetches `media.videoUrl` directly instead of routing it through the manifest proxy below.
 
 ## Manifest proxy (TV)
 

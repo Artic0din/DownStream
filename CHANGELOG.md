@@ -30,6 +30,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stopped list and search requests that have no user from asking AMZN, AUBC, BINGE, DSNP, HAYU, HMAX, NINE, PMTP, SBS, SEVEN, STAN and TEN for a device pairing code they could never show, which left an unused device registration at the provider.
 - Fixed Apple TV+, Prime Video, Stan, Paramount+, HBO Max and the other providers failing in a remote session after login: status updates the core no longer accepts are now dropped, so title listing and cookie fallbacks complete, while a cancelled or failed session still stops.
 - Restored Binge, Disney+, Stan, Paramount+, 7plus, Hayu, Netflix, 9Now and ABC iview listing in the API, where the no-user bridge failed the session lock's activity check and every refresh reported "this login needs the user".
+- Flushed a newly approved Stan pairing to disk before publishing its session file, so a crash or power loss right after approval cannot leave an empty file.
+- Warned with the file name when Stan ignores an existing session file it cannot trust, such as one with group or world read permission, instead of re-pairing silently.
+- Reported Stan pairing and session-renewal network failures, including exhausted 5xx retries, as a clear "Stan network request failed" error instead of a raw HTTP library exception.
+- Started Stan device pairing when the exported `STAN.txt` cookie has expired and `session_file` is configured, instead of stopping with "Stan session expired".
 - Selected Hayu tracks by language again: unlabelled `und`/`unk` tracks take the show's availability language, so a `-l en` download no longer fails in track selection with "en not found in video tracks and no fallback available".
 - Labelled SBS titles with the language its catalogue publishes instead of English, and let Paramount+ and Disney+ adopt the manifest's single audio language over the hardcoded or locale-derived one.
 - Fixed Paramount+ track discovery crashing on the removed `Tracks.audios` attribute.
@@ -165,6 +169,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Proved that a single-file module shared between services loads under Unshackle's real service loader, and recorded the constraints for extracting the duplicated validation helpers.
 - Recorded the 2026-11-07 authorised end-to-end download matrix and linked the open follow-up issues for Amazon licence 403, Disney+ series URLs, 9Now show pages, and the Binge post-#76 retest.
 - Removed an unreachable status branch from Stan stream-heartbeat retries.
+- Stopped Stan device pairing before it starts when `services.STAN.session_file` is not set, with an error naming the setting, because an unsaved pairing added a new device on every run.
 - Moved the Apple TV+, HBO Max, 9Now, and Stan tests into their service folders.
 - Required test-first behaviour changes and a Ponytail review before every commit.
 - Pinned the test suite to this checkout so a differently configured Unshackle services directory no longer replaces the services under test.

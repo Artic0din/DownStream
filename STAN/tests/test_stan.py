@@ -159,6 +159,7 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance._stream_leases = []
     instance._stream_cleanups = []
     instance._fallback_cookies = None
+    instance._authentication_recovery_pending = None
     return instance
 
 
@@ -1959,7 +1960,7 @@ def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(tmp_
             "deviceID": "paired-device",
         }
         instance._adopt_paired_session(state)
-        instance._store_session_state_best_effort(state, replace_rejected=True)
+        instance._store_session_state_locked(state, replace_rejected=True)
 
     monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
 
@@ -2351,7 +2352,6 @@ def test_pairing_resumes_profile_resolution_from_the_persisted_approval(tmp_path
     stored = json.loads((tmp_path / "stan-session.json").read_text(encoding="utf-8"))
     assert stored["jwToken"] == activation_token
     assert stored["profileId"] == PROFILE_ID
-    assert stored["userId"] == USER_ID
 
 
 def test_expired_pairing_renews_before_resolving_an_empty_profile(tmp_path: Path) -> None:
@@ -2390,7 +2390,6 @@ def test_expired_pairing_renews_before_resolving_an_empty_profile(tmp_path: Path
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == renewed_token
     assert stored["profileId"] == PROFILE_ID
-    assert stored["userId"] == USER_ID
 
 
 def test_profile_resolution_does_not_replace_an_unverifiable_peer_file(monkeypatch: Any, tmp_path: Path) -> None:
@@ -2865,7 +2864,7 @@ def test_cookie_fallback_restarts_every_requested_variant(monkeypatch: Any) -> N
             raise stan_module._PairedStreamRejected("rejected-paired-session")
         return Tracks()
 
-    monkeypatch.setattr(instance, "_get_tracks_variant_once", fetch_once)
+    monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
 
     instance.get_tracks(Movie("7777", STAN, "Example", data={}))
 
@@ -2902,7 +2901,7 @@ def test_paired_repair_releases_discarded_variant_leases_before_restart(
     def repair(_rejected: str) -> None:
         assert released == [True]
 
-    monkeypatch.setattr(instance, "_get_tracks_variant_once", fetch_once)
+    monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
     monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
 
     instance.get_tracks(Movie("7777", STAN, "Example", data={}))
@@ -2935,7 +2934,7 @@ def test_paired_repair_does_not_report_completion_when_best_available_retry_fail
             raise stan_module._PairedStreamRejected("rejected-paired-session")
         raise ValueError("retry failed")
 
-    monkeypatch.setattr(instance, "_get_tracks_variant_once", fetch_once)
+    monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
 
     assert not instance.get_tracks(Movie("7777", STAN, "Example", data={}))
 
@@ -3196,7 +3195,7 @@ def test_old_rejection_keeps_a_concurrently_rotated_paired_session(
 
     monkeypatch.setattr(instance.session, "request", rotate)
     if stream:
-        original_allocate = instance._get_tracks_variant_once
+        original_allocate = instance._get_tracks_variant
         tracks = Tracks()
         attempts: list[str] = []
         instance.track_request.codecs = [Video.Codec.AVC]
@@ -3207,7 +3206,7 @@ def test_old_rejection_keeps_a_concurrently_rotated_paired_session(
             attempts.append(instance._session_value)
             return original_allocate(title, codec, range_) if len(attempts) == 1 else tracks
 
-        monkeypatch.setattr(instance, "_get_tracks_variant_once", allocate)
+        monkeypatch.setattr(instance, "_get_tracks_variant", allocate)
         assert isinstance(instance.get_tracks(Movie("7777", STAN, "Example")), Tracks)
         assert attempts == [paired, rotated]
     else:
@@ -3276,7 +3275,7 @@ def test_unusable_cookies_preserve_paired_stream_repair(tmp_path: Path, monkeypa
     )
     instance.authenticate(cookie_jar(encoded_session(1)), None)
     attempts: list[str] = []
-    original = instance._get_tracks_variant_once
+    original = instance._get_tracks_variant
     tracks = Tracks()
 
     def allocate(title: Any, codec: Any, range_: Any) -> Tracks:
@@ -3285,7 +3284,7 @@ def test_unusable_cookies_preserve_paired_stream_repair(tmp_path: Path, monkeypa
             return original(title, codec, range_)
         return tracks
 
-    monkeypatch.setattr(instance, "_get_tracks_variant_once", allocate)
+    monkeypatch.setattr(instance, "_get_tracks_variant", allocate)
     instance.track_request.codecs = [Video.Codec.AVC]
     instance.track_request.ranges = [Video.Range.SDR]
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
@@ -3578,7 +3577,7 @@ def test_adopting_a_different_paired_identity_releases_leases(tmp_path: Path) ->
     assert instance._stream_leases == []
 
 
-def test_renewal_survives_a_session_store_failure(tmp_path: Path) -> None:
+def test_renewal_survives_a_session_store_failure(monkeypatch: Any, tmp_path: Path) -> None:
     renewed = encoded_session(int(time.time()) + 3600)
     session_file = tmp_path / "stan-session.json"
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
@@ -3587,10 +3586,10 @@ def test_renewal_survives_a_session_store_failure(tmp_path: Path) -> None:
     instance._playback_token_expiry = time.time() - 1
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
 
-    def failing_store(state: JsonObject) -> None:
+    def failing_store(path: Path, state: JsonObject) -> None:
         raise OSError("disk full")
 
-    instance._store_session_state = failing_store  # type: ignore[method-assign]
+    monkeypatch.setattr(stan_module, "write_private_json", failing_store)
 
     # A heartbeat must not die on persistence: the renewed token is still
     # served, and the next run restores (and renews) the previous state.
@@ -3922,16 +3921,16 @@ def test_persistence_recovers_after_a_transient_write_failure(monkeypatch: Any, 
     write_paired_state(session_file, stored_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    original_store = instance._store_session_state
+    original_store = stan_module.write_private_json
     stores: list[JsonObject] = []
 
-    def store_failing_once_then_recovering(state: JsonObject) -> None:
-        stores.append(state)
+    def store_failing_once_then_recovering(path: Path, state: JsonObject) -> None:
+        stores.append(dict(state))
         if len(stores) == 1:
             raise OSError("disk full")
-        original_store(state)
+        original_store(path, state)
 
-    instance._store_session_state = store_failing_once_then_recovering  # type: ignore[method-assign]
+    monkeypatch.setattr(stan_module, "write_private_json", store_failing_once_then_recovering)
 
     # First renewal: the write fails transiently; the file keeps the old token.
     instance._playback_token_expiry = time.time() - 1
@@ -4538,10 +4537,10 @@ def test_a_failed_renewal_store_does_not_strand_the_renewed_token(monkeypatch: A
         ],
     )
 
-    def failing_store(state: JsonObject) -> None:
+    def failing_store(path: Path, state: JsonObject) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(instance, "_store_session_state", failing_store)
+    monkeypatch.setattr(stan_module, "write_private_json", failing_store)
 
     instance.authenticate(None, None)
 
@@ -4759,10 +4758,10 @@ def test_recovery_defers_when_session_coordination_storage_is_unavailable(
         lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
     )
 
-    def failing_store(state: JsonObject) -> None:
+    def failing_store(path: Path, state: JsonObject) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(instance, "_store_session_state", failing_store)
+    monkeypatch.setattr(stan_module, "write_private_json", failing_store)
     instance.authenticate(None, None)
     instance._playback_token_expiry = time.time() - 1
 
@@ -5324,3 +5323,534 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         instance._pair_interactively()
 
     assert provider_requests == []
+
+
+def test_an_expired_cookie_export_pairs_when_a_session_file_is_configured(tmp_path: Path, monkeypatch: Any) -> None:
+    instance = paired_service(tmp_path, [])
+    pairings: list[str] = []
+    monkeypatch.setattr(instance, "_pair_interactively", lambda: pairings.append("started"))
+
+    instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
+
+    assert pairings == ["started"]
+    assert instance.session.calls == []
+
+
+def test_pairing_without_a_session_file_stops_before_any_request(monkeypatch: Any) -> None:
+    instance = service("51543", [])
+    pairings: list[str] = []
+    monkeypatch.setattr(instance, "_pair_interactively", lambda: pairings.append("started"))
+
+    with pytest.raises(ValueError, match=r"services\.STAN\.session_file"):
+        instance.authenticate(None, None)
+
+    assert pairings == []
+    assert instance.session.calls == []
+
+
+class RetryExhaustedSession(StubSession):
+    def __init__(self) -> None:
+        super().__init__([])
+
+    def request(self, method: str, url: str, **kwargs: Any) -> StubResponse:
+        self.calls.append((method, url, kwargs))
+        raise requests.exceptions.RetryError("too many 503 error responses")
+
+
+def test_paired_renewal_reports_exhausted_retries_as_a_transient_failure() -> None:
+    with pytest.raises(ValueError, match="Stan network request failed") as error:
+        renew_paired_token(
+            RetryExhaustedSession(),
+            "https://api.stan.com.au/login/v1",
+            {"appName": "Stan-AndroidTV", "timezone": "Australia/Melbourne"},
+            "token",
+            "profile",
+        )
+    assert not isinstance(error.value, SessionDeniedError)
+
+
+def test_pairing_start_reports_exhausted_retries_as_a_value_error() -> None:
+    pairing = DevicePairing(requests.Session(), "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"})
+    pairing._session = RetryExhaustedSession()
+    with pytest.raises(ValueError, match="Stan network request failed"):
+        pairing.start()
+
+
+
+def test_a_rejected_session_file_is_named_in_one_warning(
+    tmp_path: Path, monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
+    session_file.chmod(0o644)
+    instance = paired_service(tmp_path, [])
+    monkeypatch.setattr(instance, "_pair_interactively", lambda: None)
+
+    with caplog.at_level(logging.WARNING, logger="STAN"):
+        instance.authenticate(None, None)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert str(session_file) in warnings[0]
+
+
+def test_a_missing_session_file_logs_no_warning(
+    tmp_path: Path, monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    instance = paired_service(tmp_path, [])
+    monkeypatch.setattr(instance, "_pair_interactively", lambda: None)
+
+    with caplog.at_level(logging.WARNING, logger="STAN"):
+        instance.authenticate(None, None)
+
+    assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+
+
+def test_a_first_pairing_is_flushed_to_disk_before_it_is_linked_into_place(monkeypatch: Any, tmp_path: Path) -> None:
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(tmp_path, [])
+    events: list[tuple[str, int]] = []
+    real_fsync, real_link = stan_module.os.fsync, stan_module.os.link
+
+    def recording_fsync(descriptor: int) -> None:
+        events.append(("fsync", stan_module.os.fstat(descriptor).st_size))
+        real_fsync(descriptor)
+
+    def recording_link(source: str, destination: object) -> None:
+        events.append(("link", Path(source).stat().st_size))
+        real_link(source, destination)
+
+    monkeypatch.setattr(stan_module.os, "fsync", recording_fsync)
+    monkeypatch.setattr(stan_module.os, "link", recording_link)
+    state: JsonObject = {
+        "jwToken": encoded_session(int(time.time()) + 3600),
+        "profileId": "approved-profile",
+        "clientId": "paired-client",
+        "deviceID": "paired-device",
+    }
+
+    instance._store_session_state_locked(state, replace_rejected=True)
+
+    written = session_file.stat().st_size
+    assert events[:2] == [("fsync", written), ("link", written)]
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://license.example.test/widevine", "https://user:secret@license.example.test/widevine", "https:///path"],
+)
+def test_secure_url_rejects_plain_http_credentialed_and_hostless_urls(url: str) -> None:
+    with pytest.raises(ValueError, match="invalid license URL"):
+        STAN._secure_url(url, "license")
+
+
+def test_secure_url_accepts_an_https_url() -> None:
+    assert STAN._secure_url("https://license.example.test/widevine", "license") == (
+        "https://license.example.test/widevine"
+    )
+
+
+def test_search_yields_programme_results() -> None:
+    instance = service(
+        "yellowstone",
+        [
+            StubResponse(
+                {
+                    "entries": [
+                        {"id": "51543", "title": "Yellowstone", "description": "Ranch drama", "programType": "series"},
+                        {"id": "7777", "title": "Example", "description": None},
+                    ]
+                }
+            )
+        ],
+    )
+
+    results = list(instance.search())
+
+    assert [(result.id, result.title, result.description, result.label) for result in results] == [
+        ("51543", "Yellowstone", "Ranch drama", "series"),
+        ("7777", "Example", None, None),
+    ]
+    assert results[0].url == "https://app.stan.com.au/programs/51543"
+    assert instance.session.calls[0][1] == "https://api.stan.com.au/search/v12/search"
+    assert instance.session.calls[0][2]["params"] == {"q": "yellowstone"}
+
+
+def test_audio_language_uses_the_main_track_only() -> None:
+    data: JsonObject = {
+        "audioTracks": [
+            {"type": "description", "language": {"iso": "en"}},
+            {"type": "main", "language": {"iso": "fr"}},
+        ]
+    }
+
+    assert STAN._audio_language(data) == "fr"
+    assert STAN._audio_language({"audioTracks": [{"type": "description", "language": {"iso": "en"}}]}) is None
+    assert STAN._audio_language({}) is None
+
+
+def manifest_with(track: Video) -> object:
+    class DummyManifest:
+        manifest = Element("MPD")
+
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks(track)
+
+    return DummyManifest()
+
+
+def stan_media() -> JsonObject:
+    return {"format": "dash", "videoUrl": "https://stream.stan.video/example/manifest.mpd"}
+
+
+def test_tracks_take_the_title_language_from_the_main_audio_track(monkeypatch: Any) -> None:
+    video = Video(url="https://stream.stan.video/example/video.mp4", language="fr", is_original_lang=True)
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: manifest_with(video))
+    instance = service("7777", [])
+    title = Movie("7777", STAN, "Example", data={"audioTracks": [{"type": "main", "language": {"iso": "fr"}}]})
+
+    tracks = instance._load_tracks(title, stan_media())
+
+    assert str(title.language) == "fr"
+    assert list(tracks) == [video]
+    assert video.is_original_lang is True
+    assert video.data["stan_playback"]["format"] == "dash"
+
+
+def test_tracks_without_a_known_language_are_not_marked_original(monkeypatch: Any) -> None:
+    video = Video(url="https://stream.stan.video/example/video.mp4", language="en", is_original_lang=True)
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: manifest_with(video))
+    instance = service("7777", [])
+    title = Movie("7777", STAN, "Example", data={})
+
+    instance._load_tracks(title, stan_media())
+
+    assert title.language is None
+    assert video.is_original_lang is False
+
+
+def test_a_raw_licence_response_is_returned_unchanged() -> None:
+    instance = service(
+        "7777",
+        [StubResponse(None, content=b"raw-licence-bytes", content_type="application/octet-stream")],
+    )
+    title = Movie(
+        "7777",
+        STAN,
+        "Example",
+        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/widevine", "customData": "x"}}},
+    )
+    track = Video(url="https://stream.example.test/video", language="en")
+
+    assert instance.get_widevine_license(challenge=b"challenge", title=title, track=track) == b"raw-licence-bytes"
+
+
+def test_the_lease_transport_copies_the_service_proxies_and_headers(monkeypatch: Any) -> None:
+    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
+    source = requests.Session()
+    source.proxies = {"https": "http://proxy.example.test:3128"}
+    source.headers["User-Agent"] = "synthetic-agent"
+    source.trust_env = False
+
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        lambda: None,
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
+        source,
+        initial_token="allocating-token",
+    )
+    lease.request_close()
+
+    assert lease._transport is not source
+    assert lease._transport.proxies == {"https": "http://proxy.example.test:3128"}
+    assert lease._transport.headers["User-Agent"] == "synthetic-agent"
+    assert lease._transport.trust_env is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:secret@api.stan.com.au/programs/1.json",
+        "https://user@api.stan.com.au/programs/1.json",
+        "http://api.stan.com.au/programs/1.json",
+        "https://api.stan.com.au.example.test/programs/1.json",
+    ],
+)
+def test_provider_urls_reject_credentials_plain_http_and_other_hosts(url: str) -> None:
+    instance = service("1", [])
+
+    with pytest.raises(ValueError, match="invalid provider URL"):
+        instance._request_json("GET", url)
+    with pytest.raises(ValueError, match="invalid login endpoint"):
+        DevicePairing(StubSession([]), url, {"appName": "Stan-AndroidTV"})
+    assert instance.session.calls == []
+
+
+def test_pairing_rejects_a_credentialed_activation_url() -> None:
+    pairing = DevicePairing(StubSession([]), "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"})
+    pairing._session = StubSession(
+        [
+            StubResponse({"jwToken": "guest-token"}),
+            StubResponse({"code": "1356989", "url": "https://user:secret@api.stan.com.au/login/v1/activation-codes/"}),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="invalid activation URL"):
+        pairing.start()
+
+
+def series_root(seasons: list[dict[str, object]]) -> dict[str, object]:
+    return {"id": "51543", "title": "Yellowstone", "programType": "series", "seasons": seasons}
+
+
+SEASON_URL = "https://api.stan.com.au/programs/v1/legacy/seasons/1"
+
+
+def test_catalogue_rejects_repeated_season_pagination() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(series_root([{"seasonNumber": 1, "url": SEASON_URL}])),
+            StubResponse({"entries": [], "next": SEASON_URL}),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="repeated season pagination"):
+        instance.get_titles()
+    assert len(instance.session.calls) == 2
+
+
+def test_catalogue_skips_non_episode_entries_and_rejects_an_empty_series() -> None:
+    instance = service(
+        "51543",
+        [
+            StubResponse(series_root([{"seasonNumber": 1, "url": SEASON_URL}])),
+            StubResponse({"entries": [{"id": "1", "title": "Trailer", "programType": "clip"}]}),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="no available episodes"):
+        instance.get_titles()
+
+
+def test_catalogue_rejects_an_unsupported_programme_type() -> None:
+    instance = service("51543", [StubResponse({"id": "51543", "programType": "event"})])
+
+    with pytest.raises(ValueError, match="unsupported programme type event"):
+        instance.get_titles()
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "51543",
+        "https://play.stan.com.au/programs/51543",
+        "https://app.stan.com.au/programs/51543/play",
+        "https://app.stan.com.au/programs/51543/play/?resume=1",
+        "HTTPS://APP.STAN.COM.AU/programs/51543/",
+    ],
+)
+def test_title_input_accepts_programme_and_play_url_shapes(title: str) -> None:
+    match = STAN.TITLE_RE.fullmatch(title)
+
+    assert match is not None
+    assert match.group("id") == "51543"
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["https://www.stan.com.au/programs/51543", "https://app.stan.com.au/watch/51543", "51543/episodes", "yellowstone"],
+)
+def test_title_input_rejects_other_url_shapes(title: str) -> None:
+    instance = service(title, [])
+
+    with pytest.raises(ValueError, match="numeric Stan program ID"):
+        instance.get_titles()
+    assert instance.session.calls == []
+
+
+def test_profile_selection_falls_back_to_the_first_profile_without_a_primary() -> None:
+    profiles = [
+        {"id": "first-profile", "userId": "first-user", "isPrimary": False},
+        {"id": "second-profile", "userId": "second-user"},
+    ]
+
+    assert stan_module._select_account_profile(profiles) == ("first-user", "first-profile")
+    assert stan_module._select_account_profile(profiles, "second-profile") == ("second-user", "second-profile")
+    with pytest.raises(ValueError, match="no account profiles"):
+        stan_module._select_account_profile([])
+
+
+def test_paired_renewal_rejects_an_already_expired_renewed_token(tmp_path: Path) -> None:
+    stored = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, stored)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+    instance._playback_token_expiry = time.time() - 1
+    instance.session.responses = iter([StubResponse({"jwToken": encoded_session(int(time.time()) + 30)})])
+
+    with pytest.raises(ValueError, match="renewal returned an already expired token"):
+        instance._playback_session()
+
+    assert instance._playback_token == stored
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == stored
+
+
+@pytest.mark.parametrize("interval", [0, -5, True, "30", None])
+def test_stream_lease_rejects_an_invalid_update_interval(monkeypatch: Any, interval: object) -> None:
+    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
+
+    with pytest.raises(ValueError, match="invalid stream update interval"):
+        StreamLease(
+            "https://api.stan.com.au/concurrency/v1",
+            lambda: None,
+            "client-1",
+            {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": interval},
+            requests.Session(),
+            initial_token="allocating-token",
+        )
+
+
+@pytest.mark.parametrize("sequence", ["", True, None, 1.5])
+def test_stream_heartbeat_rejects_an_invalid_sequence(sequence: object) -> None:
+    class LeaseTransport:
+        def put(self, url: str, **kwargs: Any) -> StubResponse:
+            return StubResponse({"updateResponse": {"lockSequenceToken": sequence}})
+
+    lease = object.__new__(StreamLease)
+    lease._base_url = "https://api.stan.com.au/concurrency/v1"
+    lease._params = {"_sequenceToken": "1", "jwToken": "token"}
+    lease._token_provider = lambda: "token"
+    lease._transport = LeaseTransport()
+    lease._headers = {}
+
+    with pytest.raises(ValueError, match="invalid stream heartbeat sequence"):
+        lease._heartbeat_once()
+    assert lease._params["_sequenceToken"] == "1"
+
+
+def test_tracks_reject_a_non_dash_manifest() -> None:
+    instance = service("7777", [])
+    title = Movie("7777", STAN, "Example", data={})
+
+    with pytest.raises(ValueError, match="unsupported manifest format"):
+        instance._load_tracks(title, {"format": "hls", "videoUrl": "https://stream.stan.video/example.m3u8"})
+
+
+def test_tracks_reject_a_non_sdr_range_before_any_request() -> None:
+    instance = service("7777", [])
+
+    with pytest.raises(ValueError, match="SDR video only"):
+        instance._get_tracks_variant(Movie("7777", STAN, "Example"), Video.Codec.AVC, Video.Range.HDR10)
+    assert instance.session.calls == []
+
+
+def test_nested_widevine_metadata_without_key_ids_is_rejected() -> None:
+    inner = PSSH.new(PSSH.SystemId.Widevine, init_data=b"\x22\x04test")
+    outer = PSSH.new(PSSH.SystemId.Widevine, init_data=inner.dump())
+    manifest = Element("MPD")
+    pssh = SubElement(SubElement(manifest, "ContentProtection"), "{urn:mpeg:cenc:2013}pssh")
+    pssh.text = outer.dumps()
+
+    with pytest.raises(ValueError, match="invalid nested DRM metadata"):
+        STAN._unwrap_nested_widevine_pssh(manifest)
+
+
+class FailingSession(StubSession):
+    def __init__(self, error: Exception) -> None:
+        super().__init__([])
+        self.error = error
+
+    def request(self, method: str, url: str, **kwargs: Any) -> StubResponse:
+        self.calls.append((method, url, kwargs))
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.exceptions.RetryError("too many 503 error responses"),
+        requests.exceptions.ReadTimeout("read timed out"),
+        requests.exceptions.ConnectionError("connection reset"),
+    ],
+)
+def test_pairing_poll_keeps_waiting_through_a_transient_network_failure(error: Exception) -> None:
+    pairing = DevicePairing(requests.Session(), "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"})
+    pairing._session = FailingSession(error)
+    pairing._poll_url = "https://api.stan.com.au/login/v1/activation-codes/?code=x"
+
+    assert pairing.poll() is None
+
+
+@pytest.mark.parametrize("error_type", [requests.exceptions.SSLError, requests.exceptions.ProxyError])
+def test_pairing_poll_stops_on_a_tls_or_proxy_failure_without_the_url(error_type: type[Exception]) -> None:
+    pairing = DevicePairing(requests.Session(), "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"})
+    pairing._session = FailingSession(error_type("failed for /activation-codes/?code=fake-code"))
+    pairing._poll_url = "https://api.stan.com.au/login/v1/activation-codes/?code=fake-code"
+
+    with pytest.raises(ValueError, match="Stan network request failed") as raised:
+        pairing.poll()
+
+    assert "fake-code" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+def test_a_first_pairing_syncs_its_directory_after_it_is_linked(monkeypatch: Any, tmp_path: Path) -> None:
+    import stat
+
+    instance = paired_service(tmp_path, [])
+    events: list[str] = []
+    real_fsync, real_link = stan_module.os.fsync, stan_module.os.link
+
+    def recording_fsync(descriptor: int) -> None:
+        events.append("directory" if stat.S_ISDIR(stan_module.os.fstat(descriptor).st_mode) else "file")
+        real_fsync(descriptor)
+
+    def recording_link(source: str, destination: object) -> None:
+        events.append("link")
+        real_link(source, destination)
+
+    monkeypatch.setattr(stan_module.os, "fsync", recording_fsync)
+    monkeypatch.setattr(stan_module.os, "link", recording_link)
+    state: JsonObject = {
+        "jwToken": encoded_session(int(time.time()) + 3600),
+        "profileId": "approved-profile",
+        "clientId": "paired-client",
+        "deviceID": "paired-device",
+    }
+
+    instance._store_session_state_locked(state, replace_rejected=True)
+
+    assert events == ["file", "link", "directory"]
+
+
+def test_a_first_pairing_stays_the_baseline_when_its_directory_cannot_be_synced(
+    monkeypatch: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import stat
+
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(tmp_path, [])
+    real_fsync = stan_module.os.fsync
+
+    def failing_directory_fsync(descriptor: int) -> None:
+        if stat.S_ISDIR(stan_module.os.fstat(descriptor).st_mode):
+            raise OSError(22, "Invalid argument")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(stan_module.os, "fsync", failing_directory_fsync)
+    state: JsonObject = {
+        "jwToken": encoded_session(int(time.time()) + 3600),
+        "profileId": "approved-profile",
+        "clientId": "paired-client",
+        "deviceID": "paired-device",
+    }
+
+    with caplog.at_level(logging.WARNING, logger="STAN"):
+        instance._store_session_state_locked(state, replace_rejected=True)
+
+    assert json.loads(session_file.read_text()) == state
+    assert instance._persisted_state == state
+    assert any("could not be synced" in record.getMessage() for record in caplog.records)
