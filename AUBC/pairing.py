@@ -49,10 +49,13 @@ def _approval_url(value: object) -> str:
     return url
 
 
+class LinkStatusUnavailableError(ValueError):
+    """The link status could not be read, so linked or not is unknown."""
+
+
 @dataclass(frozen=True)
 class LinkedAccount:
     uid: str
-    request_id: str
 
 
 class DevicePairing:
@@ -89,12 +92,28 @@ class DevicePairing:
         self.expires_in = max(1, int((expires_at - issued_at).total_seconds()))
 
     def poll(self) -> LinkedAccount | None:
-        response = self._session.get(
-            urljoin(self._profile_url, "ctv/status"),
-            headers=self._headers,
-            params={"productId": "iview", "deviceId": self._device_id},
-            timeout=10,
-        )
+        """Return the linked account, or None while unlinked or the status is unavailable."""
+        try:
+            return self.check()
+        except LinkStatusUnavailableError:
+            return None
+
+    def check(self) -> LinkedAccount | None:
+        """Return the linked account, None when the provider says unlinked, or raise when it cannot say."""
+        try:
+            response = self._session.get(
+                urljoin(self._profile_url, "ctv/status"),
+                headers=self._headers,
+                params={"productId": "iview", "deviceId": self._device_id},
+                timeout=10,
+            )
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            # Not transient: polling again cannot help, and the message carries no URL.
+            raise ValueError("ABC iview link status request failed") from None
+        except requests.RequestException:
+            raise LinkStatusUnavailableError("ABC iview link status could not be checked") from None
+        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+            raise LinkStatusUnavailableError("ABC iview link status could not be checked")
         try:
             payload = _object(response.json(), "link status")
         except ValueError:
@@ -103,16 +122,13 @@ class DevicePairing:
             return None
         if response.status_code != 200:
             raise ValueError(f"ABC iview link status failed with HTTP {response.status_code}")
-        return LinkedAccount(
-            uid=_string(payload.get("UID"), "linked account ID"),
-            request_id=_string(payload.get("requestId"), "link request ID"),
-        )
+        return LinkedAccount(uid=_string(payload.get("UID"), "linked account ID"))
 
     @staticmethod
     def _timestamp(value: object, name: str) -> datetime:
         raw_value = _string(value, name)
         try:
-            return datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
+            return datetime.fromisoformat(raw_value)
         except ValueError:
             raise ValueError(f"ABC iview returned invalid {name}") from None
 

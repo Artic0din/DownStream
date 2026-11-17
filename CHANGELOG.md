@@ -55,6 +55,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reported Disney+ credential login alongside pairing and recognized both legacy and encrypted-token saved-session rejections before transitioning once to credentials.
 - Tried Netflix browser cookies before account credentials and retried once through Android/MSL only when MSL classified a user-authentication rejection.
 - Routed every TV pairing approval through the transient core channel, including 7plus, so approval URLs and codes do not enter provider output or durable logs.
+- Kept waiting for the ABC iview link code approval through a dropped connection or a temporary server error, instead of cancelling the 30-minute approval on one failed check.
+- Stopped ABC iview login failing when the link check reply had no request ID, a field the login never used.
+- Kept a saved ABC iview login through a dropped connection or a temporary server error on startup, which reported the device as unlinked and started a new pairing; the run now stops with a retry message instead.
+- Left an ABC iview episode with no title of its own unnamed when listed from a show link, as it already was from a video link, instead of naming it "Series 1 Episode 3".
 - Retried Hayu playback once through retained browser cookies when the provider explicitly rejects a paired-device token, without discarding the saved pairing.
 - Restored legacy Netflix Android/MSL caches that contain shared-reference markers, including after a time-zone change.
 - Applied the shared owner-only, no-follow, cross-process private-session guarantees to every remaining paired adapter and Netflix's Android/MSL state.

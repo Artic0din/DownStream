@@ -122,7 +122,7 @@ class AUBC(Service):
             device_id = require_string(state.get("device_id"), "session device ID") if state else str(uuid.uuid4())
             pairing = self._device_pairing(device_id)
             if state is not None:
-                linked_account = pairing.poll()
+                linked_account = pairing.check()
                 if linked_account is not None:
                     saved_uid = require_string(state.get("uid"), "session account ID")
                     if linked_account.uid != saved_uid:
@@ -136,10 +136,7 @@ class AUBC(Service):
                 )
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             linked_account = self._pair_interactively(pairing)
-            self._write_session_state(
-                session_path,
-                {"device_id": device_id, "uid": linked_account.uid},
-            )
+            write_private_json(session_path, {"device_id": device_id, "uid": linked_account.uid})
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self, pairing: DevicePairing) -> LinkedAccount:
@@ -192,10 +189,6 @@ class AUBC(Service):
             return require_object(state, "session file") if state is not None else None
         except (OSError, TypeError, ValueError):
             raise ValueError("ABC iview session_file must be valid JSON in a private 0600 file") from None
-
-    @staticmethod
-    def _write_session_state(path: Path, state: JsonObject) -> None:
-        write_private_json(path, state)
 
     @staticmethod
     def parse_title_url(title: str) -> tuple[str, str]:
@@ -428,9 +421,12 @@ class AUBC(Service):
         number = require_positive_int(item.get("episodeNumber"), "episode number")
         raw_title = require_string(item.get("title"), "episode title")
         match = self.EPISODE_TITLE_RE.fullmatch(raw_title)
-        name = match.group("name") if match else item.get("displaySubtitle")
-        if not isinstance(name, str) or not name:
-            name = raw_title
+        name: str | None
+        if match:
+            name = match.group("name")
+        else:
+            subtitle = item.get("displaySubtitle")
+            name = subtitle if isinstance(subtitle, str) and subtitle else raw_title
         description = item.get("description")
         if description is not None and not isinstance(description, str):
             raise ValueError("ABC iview returned invalid description")
@@ -440,7 +436,7 @@ class AUBC(Service):
             title=unescape(show_title),
             season=season,
             number=number,
-            name=unescape(name),
+            name=unescape(name) if name else None,
             language=Language.get("en-AU"),
             data={},
             description=description,

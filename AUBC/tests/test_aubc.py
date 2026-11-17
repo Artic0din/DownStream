@@ -331,6 +331,19 @@ def test_get_titles_maps_every_show_season() -> None:
     ]
 
 
+def test_get_titles_leaves_an_unnamed_show_episode_unnamed() -> None:
+    unnamed = {**catalogue_episode("CO2503V001S00", 1, 3, ""), "title": "Series 1 Episode 3"}
+    service = make_service(
+        "bad-company",
+        FakeResponse(payload=show_payload(selected=season_payload(1, unnamed))),
+        kind="show",
+    )
+
+    titles = service.get_titles()
+
+    assert [(title.season, title.number, title.name) for title in titles] == [(1, 3, None)]
+
+
 def test_get_titles_follows_episode_continuation() -> None:
     first_page = season_payload(
         1,
