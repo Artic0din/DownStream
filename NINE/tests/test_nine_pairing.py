@@ -132,6 +132,52 @@ def test_device_pairing_polls_until_authorised() -> None:
     )
 
 
+@pytest.mark.parametrize("status_code", [408, 425, 429, 500, 502, 503])
+def test_device_pairing_keeps_waiting_through_a_transient_poll_status(status_code: int) -> None:
+    session = FakeSession(FakeResponse(status_code, {}), FakeResponse(200, paired_payload()))
+    device_pairing = pairing(session)
+    device_pairing.code = "123456"
+    device_pairing.device_code = "device-value"
+
+    assert device_pairing.poll() is None
+    assert device_pairing.poll() is not None
+
+
+def test_device_pairing_keeps_waiting_through_a_dropped_poll() -> None:
+    class DroppedSession(FakeSession):
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            if not self.calls:
+                self.calls.append(("GET", url, kwargs))
+                raise requests.ConnectionError("dropped")
+            return super().get(url, **kwargs)
+
+    device_pairing = pairing(DroppedSession(FakeResponse(200, paired_payload())))
+    device_pairing.code = "123456"
+    device_pairing.device_code = "device-value"
+
+    assert device_pairing.poll() is None
+    assert device_pairing.poll() is not None
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 422])
+def test_device_pairing_poll_reports_a_denied_or_expired_code(status_code: int) -> None:
+    device_pairing = pairing(FakeSession(FakeResponse(status_code, {})))
+    device_pairing.code = "123456"
+    device_pairing.device_code = "device-value"
+
+    with pytest.raises(ValueError, match="denied or expired"):
+        device_pairing.poll()
+
+
+def test_device_pairing_poll_still_fails_on_an_unexpected_status() -> None:
+    device_pairing = pairing(FakeSession(FakeResponse(404, {})))
+    device_pairing.code = "123456"
+    device_pairing.device_code = "device-value"
+
+    with pytest.raises(ValueError, match="HTTP 404"):
+        device_pairing.poll()
+
+
 def test_device_pairing_refreshes_or_reports_revocation() -> None:
     session = FakeSession(FakeResponse(200, paired_payload()), FakeResponse(401, object()))
     device_pairing = pairing(session)
@@ -155,6 +201,42 @@ def test_device_pairing_refreshes_or_reports_revocation() -> None:
             "timeout": 10,
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("login_url", "approval_url"),
+    [
+        ("https://login.example.test", "https://www.9now.com.au/activate"),
+        ("http://login.nine.com.au", "https://www.9now.com.au/activate"),
+        ("https://user@login.nine.com.au", "https://www.9now.com.au/activate"),
+        ("https://login.nine.com.au/extra", "https://www.9now.com.au/activate"),
+        ("https://login.nine.com.au", "https://www.example.test/activate"),
+        ("https://login.nine.com.au", "http://www.9now.com.au/activate"),
+        ("https://login.nine.com.au", "https://www.9now.com.au/other"),
+    ],
+)
+def test_device_pairing_rejects_foreign_login_and_approval_urls(login_url: str, approval_url: str) -> None:
+    with pytest.raises(ValueError, match="is invalid"):
+        DevicePairing(FakeSession(), login_url=login_url, client_id="9nowdevice", approval_url=approval_url)
+
+
+def test_device_pairing_refresh_keeps_the_saved_token_when_none_is_returned() -> None:
+    payload = paired_payload()
+    del payload["refresh_token"]
+    device_pairing = pairing(FakeSession(FakeResponse(200, payload)))
+
+    assert device_pairing.refresh("saved-refresh").refresh_token == "saved-refresh"
+
+
+def test_device_pairing_poll_needs_a_refresh_token_when_there_is_no_fallback() -> None:
+    payload = paired_payload()
+    del payload["refresh_token"]
+    device_pairing = pairing(FakeSession(FakeResponse(200, payload)))
+    device_pairing.code = "123456"
+    device_pairing.device_code = "device-value"
+
+    with pytest.raises(ValueError, match="invalid refresh token"):
+        device_pairing.poll()
 
 
 def test_device_pairing_transport_errors_do_not_expose_refresh_credentials() -> None:
@@ -379,6 +461,57 @@ def test_anonymous_search_does_not_complete_pending_pairing_recovery(
     assert authentication_observations[-1].method == "pairing"
 
 
+def test_pairing_session_inherits_the_proxy_settings() -> None:
+    provider_session = FakeSession()
+    provider_session.proxies = {"https": "http://proxy.invalid:8080"}
+    provider_session.trust_env = True
+    pairing_session = FakeSession()
+    service = service_with(Path("unused"), provider_session)
+
+    service._device_pairing(pairing_session)
+
+    assert pairing_session.proxies == {"https": "http://proxy.invalid:8080"}
+    assert pairing_session.trust_env is True
+
+
+def test_saved_session_is_renewed_once_it_is_within_sixty_seconds_of_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_with(Path("unused"), FakeSession())
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+
+    assert not service._install_saved_session({"access_token": "saved-access", "expires_at": 1_800_000_060})
+    assert service._install_saved_session({"access_token": "saved-access", "expires_at": 1_800_000_061})
+    assert service._access_token == "saved-access"
+
+
+def test_provider_request_adopts_a_token_another_run_already_refreshed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "nine-session.json"
+    session_file.write_text(
+        json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+    provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(200, {}))
+    service = service_with(session_file, provider_session)
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+    service.authenticate()
+    session_file.write_text(
+        json.dumps({"access_token": "other-run-access", "refresh_token": "other-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+
+    def no_pairing_session() -> FakeSession:
+        raise AssertionError("the token was already refreshed, so nothing should be renewed")
+
+    monkeypatch.setattr("NINE.requests.Session", no_pairing_session)
+
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 200
+    assert provider_session.calls[1][2]["headers"] == {"Authorization": "Bearer other-run-access"}
+
+
 def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
     session_file = tmp_path / "nine-session.json"
     session_file.write_text(
@@ -423,3 +556,20 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively(pairing(requests.Session()))
 
     assert provider_requests == []
+
+
+@pytest.mark.parametrize("error_type", [requests.exceptions.SSLError, requests.exceptions.ProxyError])
+def test_device_pairing_poll_stops_on_a_tls_or_proxy_failure_without_the_url(error_type: type[Exception]) -> None:
+    class BrokenTransportSession(FakeSession):
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            raise error_type("failed for /api/device/token?device_code=fake-device-code")
+
+    device_pairing = pairing(BrokenTransportSession(FakeResponse(200, paired_payload())))
+    device_pairing.code = "123456"
+    device_pairing.device_code = "fake-device-code"
+
+    with pytest.raises(ValueError, match="9Now pairing status request failed") as raised:
+        device_pairing.poll()
+
+    assert "fake-device-code" not in str(raised.value)
+    assert raised.value.__cause__ is None

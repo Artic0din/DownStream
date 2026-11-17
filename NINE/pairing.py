@@ -15,6 +15,7 @@ import requests
 
 JsonObject = dict[str, object]
 DENIED_STATUSES = {400, 401, 403, 422}
+TRANSIENT_POLL_STATUSES = {408, 425, 429}
 PRIVATE_QUERY_FIELDS = ("auth_code", "device_code", "refresh_token")
 
 
@@ -129,8 +130,13 @@ class DevicePairing:
                     },
                     timeout=10,
                 )
-        except requests.RequestException:
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            # Not transient: polling again cannot help, and the message carries no URL.
             raise ValueError("9Now pairing status request failed") from None
+        except requests.RequestException:
+            return None
+        if response.status_code in TRANSIENT_POLL_STATUSES or response.status_code >= 500:
+            return None
         if response.status_code in DENIED_STATUSES:
             raise ValueError("9Now pairing was denied or expired")
         if response.status_code != 200:

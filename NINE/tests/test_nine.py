@@ -532,6 +532,48 @@ def test_get_tracks_caches_the_brightcove_policy_key_across_episodes() -> None:
     assert session.calls[0] == ("GET", player_url, {})
 
 
+def test_get_tracks_prefers_an_https_source_with_the_most_key_systems() -> None:
+    player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
+    playback_url = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
+    licence = {"license_url": "https://license.example.test/drm"}
+    session = FakeSession(
+        {
+            player_url: FakeResponse(payload={"video_cloud": {"policy_key": "policy"}}),
+            playback_url: FakeResponse(
+                payload={
+                    "sources": [
+                        {
+                            "type": "application/dash+xml",
+                            "src": "http://media.example.test/insecure.mpd",
+                            "key_systems": {"com.widevine.alpha": licence, "com.microsoft.playready": licence},
+                        },
+                        {"type": "application/dash+xml", "src": "https://media.example.test/clear.mpd"},
+                        {
+                            "type": "application/dash+xml",
+                            "src": "https://media.example.test/widevine.mpd",
+                            "key_systems": {"com.widevine.alpha": licence},
+                        },
+                        {
+                            "type": "application/dash+xml",
+                            "src": "https://media.example.test/both.mpd",
+                            "key_systems": {"com.widevine.alpha": licence, "com.microsoft.playready": licence},
+                        },
+                    ],
+                    "text_tracks": [],
+                }
+            ),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch("NINE.DASH.from_url", return_value=manifest) as from_url:
+        service.get_tracks(SimpleNamespace(data={"brightcove_id": "6405468467112"}, language=Language.get("en-AU")))
+
+    from_url.assert_called_once_with(url="https://media.example.test/both.mpd", session=session)
+    assert set(service._license_urls) == {"com.widevine.alpha", "com.microsoft.playready"}
+
+
 def test_get_tracks_rejects_non_https_provider_urls() -> None:
     player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
     playback_url = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
