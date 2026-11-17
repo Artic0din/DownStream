@@ -5,8 +5,6 @@ import json
 import logging
 import os
 import stat
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,8 +16,7 @@ from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
-import DSNP as dsnp_module
-from DSNP import DSNP, _session_file_lock
+from DSNP import DSNP
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -1674,11 +1671,6 @@ def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_la
     }
 
 
-def test_session_file_lock_shares_one_lock_across_path_spellings(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    assert _session_file_lock(Path("dsnp-session.json")) is _session_file_lock(tmp_path / "dsnp-session.json")
-
-
 def test_authenticate_uses_device_pairing_without_credentials() -> None:
     home = "https://www.disneyplus.com"
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
@@ -2228,69 +2220,6 @@ def test_playback_rejects_an_insecure_manifest_url() -> None:
         service.get_tracks(title)
 
 
-HOLD_SESSION_FILE_LOCK = """
-import sys, time
-from pathlib import Path
-from DSNP import _session_file_lock
-_session_file_lock(Path(sys.argv[1])).acquire()
-print("held", flush=True)
-time.sleep(60)
-"""
-
-
-def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
-    # #174: overlapping CLI runs share one session file, so a thread lock alone cannot serialise
-    # their refreshes. A second process holds the lock; this process must wait for it.
-    session_file = tmp_path / "dsnp-session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
-        cwd=Path(__file__).resolve().parents[2],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    lock = dsnp_module._session_file_lock(session_file)
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        assert lock.acquire(timeout=0.2) is False
-    finally:
-        holder.kill()
-        holder.wait()
-    # The kernel drops the killed holder's lock: a crashed run leaves no stale lock behind.
-    assert lock.acquire(timeout=5) is True
-    lock.release()
-
-
-def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Review follow-up: proceeding unlocked while another run is still signing in would race it
-    # again; a blocking wait that runs out must stop with a clear error instead.
-    monkeypatch.setattr(dsnp_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
-    session_file = tmp_path / "dsnp-session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
-        cwd=Path(__file__).resolve().parents[2],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    lock = dsnp_module._session_file_lock(session_file)
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        with pytest.raises(ValueError, match="Another run is using"):
-            with dsnp_module.exclusive_session_lock(
-                session_file,
-                timeout=dsnp_module._SESSION_FILE_LOCK_WAIT_SECONDS,
-                lock_suffix=".session-lock",
-            ):
-                pass
-    finally:
-        holder.kill()
-        holder.wait()
-    # The failed wait released the in-process lock too.
-    assert lock.acquire(timeout=5) is True
-    lock.release()
-
-
 def test_get_tracks_adopts_the_manifest_audio_language() -> None:
     # `targetLanguage` is the viewer's locale, so the manifest's single audio
     # language must win over it.
@@ -2439,3 +2368,55 @@ def test_login_without_a_user_or_credential_does_not_register_a_device() -> None
         service.authenticate()
 
     assert events == []
+
+
+def test_get_chapters_closes_named_chapters_with_unnamed_ones_at_exact_milliseconds() -> None:
+    service = service_with(FakeSession({}))
+    title = Movie(id_="movie-title", service=DSNP, name="Movie", data={})
+    service._playback["movie-title"] = {
+        "stream": {
+            "editorial": [
+                {"label": "recap_start", "offsetMillis": 0},
+                {"label": "recap_end", "offsetMillis": 5_001},
+                {"label": "intro_start", "offsetMillis": 62_000},
+                {"label": "intro_end", "offsetMillis": 90_501},
+                {"label": "up_next", "offsetMillis": 1_422_000},
+            ]
+        }
+    }
+
+    assert service.get_chapters(title).dumps(fallback_name="Chapter {j}") == (
+        "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Recap\n"
+        "CHAPTER02=00:00:05.001\nCHAPTER02NAME=Chapter 1\n"
+        "CHAPTER03=00:01:02.000\nCHAPTER03NAME=Intro\n"
+        "CHAPTER04=00:01:30.501\nCHAPTER04NAME=Chapter 2\n"
+        "CHAPTER05=00:23:42.000\nCHAPTER05NAME=Credits"
+    )
+
+
+def test_get_chapters_keeps_a_named_start_when_an_end_shares_its_offset() -> None:
+    service = service_with(FakeSession({}))
+    title = Movie(id_="movie-title", service=DSNP, name="Movie", data={})
+    service._playback["movie-title"] = {
+        "stream": {
+            "editorial": [
+                {"label": "recap_end", "offsetMillis": 62_000},
+                {"label": "intro_start", "offsetMillis": 62_000},
+            ]
+        }
+    }
+
+    assert [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(title)] == [
+        ("00:00:00.000", None),
+        ("00:01:02.000", "Intro"),
+    ]
+
+
+def test_get_tracks_rejects_empty_playback_sources() -> None:
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
+    session = FakeSession({("POST", playback_url): FakeResponse(payload={"stream": {"sources": []}})})
+    service = service_with(session)
+    title = Movie(id_="movie-title", service=DSNP, name="Movie", language="en", data={"resource_id": "movie-resource"})
+
+    with pytest.raises(ValueError, match="Disney\\+ returned invalid playback source"):
+        service.get_tracks(title)

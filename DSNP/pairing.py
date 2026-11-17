@@ -75,7 +75,11 @@ class DevicePairing:
     def close(self) -> None:
         self._stop.set()
         if self._loop is not None and not self._loop.is_closed() and self._task is not None:
-            self._loop.call_soon_threadsafe(self._task.cancel)
+            try:
+                self._loop.call_soon_threadsafe(self._task.cancel)
+            except RuntimeError:
+                # The loop closed after the check above: nothing is left to cancel.
+                pass
         if self._thread is not None:
             self._thread.join(timeout=5)
             if self._thread.is_alive():

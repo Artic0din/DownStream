@@ -24,14 +24,15 @@ import sys
 import uuid
 from pathlib import Path
 
-from session_files import exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+# Bounded so a stuck lock holder cannot stall a finished pairing for the shared 31-minute default.
+PUBLISH_LOCK_WAIT_SECONDS = 60.0
 
 
 def run_pairing(config: dict) -> None:
     """Drive the real adapter through device pairing; it stores the session."""
-    import requests
     import yaml
 
     from . import DSNP
@@ -40,7 +41,7 @@ def run_pairing(config: dict) -> None:
     merged = {**yaml.safe_load(config_path.read_text(encoding="utf-8")), **config}
     instance = object.__new__(DSNP)
     instance.config = merged
-    instance.session = requests.Session()
+    instance.session = DSNP.get_session()
     instance._playback = {}
     instance._authorization = ""
     instance._device_authorization = ""
@@ -67,14 +68,7 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
     if target.is_symlink():
         raise SystemExit("Refusing to write through a symbolic link")
 
-    try:
-        lock = exclusive_session_lock(target, timeout=0, lock_suffix=".session-lock")
-        with lock:
-            _run_bootstrap(target, args.force, runner)
-    except ValueError as error:
-        if "Another run is using" in str(error):
-            raise SystemExit(f"Another bootstrap holds {target}; retry when it finishes") from None
-        raise
+    _run_bootstrap(target, args.force, runner)
 
     print(f"Disney+ session stored at {target} (mode 0600).")
     print("Point services.DSNP.session_file at this path in your private unshackle configuration.")
@@ -82,8 +76,10 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
 
 
 def _run_bootstrap(target: Path, force: bool, runner) -> None:
-    """Pair and atomically publish one session while the shared path lock is held."""
+    """Pair against a temporary sibling, then publish it under the shared path lock."""
     try:
+        # Checked before pairing so a refused run wastes no approval, and again
+        # under the lock below because another run may create the file meanwhile.
         if target.exists() and not force:
             raise SystemExit("The session file already exists; pass --force to replace it")
 
@@ -91,10 +87,10 @@ def _run_bootstrap(target: Path, force: bool, runner) -> None:
         # refresh the existing session, and the old session stays usable until a
         # new one is fully stored. The destination is replaced atomically.
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        temporary_lock = temporary.with_name(f"{temporary.name}.session-lock")
         try:
-            # The pairing code reaches the user through the adapter's log:
-            # core's show_notice is inert without a registered handler, and the
-            # root logger defaults to WARNING, so make INFO visible.
+            # Progress such as "Waiting for device approval" is logged at INFO;
+            # the root logger defaults to WARNING, so make INFO visible.
             logging.basicConfig(level=logging.INFO, format="%(message)s")
             runner({"session_file": str(temporary)})
             if not temporary.exists():
@@ -106,25 +102,31 @@ def _run_bootstrap(target: Path, force: bool, runner) -> None:
                 os.chmod(temporary, 0o600, follow_symlinks=False)
             except OSError:
                 raise SystemExit("Pairing finished without storing a valid session; keeping the existing one") from None
-            if not _valid_session(temporary):
-                raise SystemExit("Pairing finished without storing a valid session; keeping the existing one")
-            state = read_private_json(temporary)
+            state = _read_valid_session(temporary)
             if state is None:
                 raise SystemExit("Pairing finished without storing a valid session; keeping the existing one")
-            write_private_json(target, state)
+            try:
+                with exclusive_session_lock(target, timeout=PUBLISH_LOCK_WAIT_SECONDS, lock_suffix=".session-lock"):
+                    if target.exists() and not force:
+                        raise SystemExit("The session file already exists; pass --force to replace it")
+                    write_private_json(target, state)
+            except SessionFileBusyError:
+                raise SystemExit(f"Another bootstrap holds {target}; retry when it finishes") from None
         finally:
-            if temporary.exists():
-                temporary.unlink()
+            temporary.unlink(missing_ok=True)
+            temporary_lock.unlink(missing_ok=True)
     except ValueError as error:
         raise SystemExit(str(error)) from None
 
 
-def _valid_session(path: Path) -> bool:
+def _read_valid_session(path: Path) -> dict[str, object] | None:
     try:
         state = read_private_json(path)
     except (OSError, ValueError):
-        return False
-    return isinstance(state, dict) and isinstance(state.get("refresh_token"), str) and bool(state["refresh_token"])
+        return None
+    if state is not None and isinstance(state.get("refresh_token"), str) and state["refresh_token"]:
+        return state
+    return None
 
 
 if __name__ == "__main__":

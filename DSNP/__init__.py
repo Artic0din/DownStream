@@ -31,10 +31,8 @@ from session_files import (
     ensure_outside_repository,
     ensure_user_active,
     ensure_user_present,
-    SessionFileLock,
     exclusive_session_lock,
     read_private_json,
-    session_file_lock,
     write_private_json,
 )
 
@@ -44,11 +42,6 @@ JsonObject = dict[str, object]
 # Seconds a session operation waits for another run's session-file lock before
 # failing, so a hung run never deadlocks another.
 _SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
-
-
-def _session_file_lock(path: Path) -> SessionFileLock:
-    """Per-session-file lock serializing restores, logins, and stores across runs."""
-    return session_file_lock(path, lock_suffix=".session-lock")
 
 
 def require_object(value: object, label: str) -> JsonObject:
@@ -112,7 +105,9 @@ class DSNP(Service):
     Accepts a Disney+ entity ID, browse URL, or series or movie page URL.
     Authentication uses a saved
     account, an emailed code when Disney requires one, or Disney's browser-based
-    device pairing. The web-player path supports HLS up to 720p with Widevine.
+    device pairing. Playback is HLS with Widevine or PlayReady licences: a 720p
+    ladder by default, and the full ladder (up to 4K) for Widevine L1/L2 and
+    PlayReady SL3000 CDMs.
     """
 
     ALIASES = ("DisneyPlus", "Disney+")
@@ -693,13 +688,7 @@ class DSNP(Service):
         variables: JsonObject,
         bearer: str,
     ) -> JsonObject:
-        response = self.session.post(
-            url,
-            json={"operationName": operation, "query": query, "variables": variables},
-            headers={"Authorization": f"Bearer {bearer}"},
-        )
-        response.raise_for_status()
-        return self._api_payload(response, operation)
+        return self._graphql_response(url, operation, query, variables, bearer)[0]
 
     def _graphql_response(
         self,
@@ -1035,7 +1024,7 @@ class DSNP(Service):
                 raise ValueError("Disney+ returned an empty non-terminal season page")
             offset = next_offset
 
-    def _language(self, action: JsonObject) -> Language:
+    def _language(self, action: JsonObject) -> tuple[Language, bool]:
         availability_id = require_string(action.get("availId"), "availability ID")
         response = self.session.get(
             self._endpoint("player_experience", id=availability_id),
@@ -1124,7 +1113,9 @@ class DSNP(Service):
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
         stream = require_object(playback.get("stream"), "playback stream")
-        source = require_object(require_list(stream.get("sources"), "playback sources")[0], "playback source")
+        source = require_object(
+            next(iter(require_list(stream.get("sources"), "playback sources")), None), "playback source"
+        )
         complete = require_object(source.get("complete"), "complete playback source")
         manifest_url = require_string(complete.get("url"), "manifest URL")
         manifest = urlsplit(manifest_url)
@@ -1170,15 +1161,24 @@ class DSNP(Service):
             return Chapters()
         stream = require_object(playback.get("stream"), "playback stream")
         editorial = stream.get("editorial", [])
-        names = {"recap_start": "Recap", "intro_start": "Intro", "up_next": "Credits", "tag_start": "Tag"}
-        markers: dict[int, str] = {}
+        # An end marker has no name: it closes the named chapter before it.
+        names: dict[str, str | None] = {
+            "recap_start": "Recap",
+            "recap_end": None,
+            "intro_start": "Intro",
+            "intro_end": None,
+            "up_next": "Credits",
+            "tag_start": "Tag",
+        }
+        markers: dict[int, str | None] = {}
         for value in require_list(editorial, "editorial markers"):
             marker = require_object(value, "editorial marker")
             label = optional_string(marker.get("label"))
             milliseconds = optional_int(marker.get("offsetMillis"))
             if label in names and milliseconds is not None:
-                markers.setdefault(milliseconds, names[label])
-        return Chapters(Chapter(milliseconds / 1000, markers[milliseconds]) for milliseconds in sorted(markers))
+                if markers.get(milliseconds) is None:
+                    markers[milliseconds] = names[label]
+        return Chapters(Chapter(milliseconds, markers[milliseconds]) for milliseconds in sorted(markers))
 
     def get_widevine_license(
         self,

@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Saved an approved Hayu pairing before the first token request, so a failed request right after approval no longer discards the approval and asks for a new code.
 - Kept the Stan session token out of the HTTP retry log lines, which printed it when a request was retried.
 - Kept Hayu playback and licence tokens out of the HTTP retry and debug log lines that printed the full request URL when a connection failed and was retried.
+- Stopped the Disney+ session bootstrap from blocking other runs on the same session file while it waits for device approval, from leaving a temporary lock file behind, and from making requests with no timeout.
+- Closed Disney+ Recap and Intro chapters at their end markers, kept chapter times exact to the millisecond, and reported a playback response with no sources as invalid instead of crashing.
 - Kept the Netflix account password, email and login cookies out of the HTTP retry and debug log lines that printed the full login request URL when a connection failed and was retried.
 - Stopped Amazon Prime Video, HBO Max, SBS and 10 waiting up to 31 minutes on a busy session file: they now give up after 60 seconds with a clear error naming the service, and a cancelled job stops waiting at once.
 - Refused a `session_file` inside the Molt repository for Disney+, ABC iview, 9Now, 7plus, Hayu and Stan, so a login token and its lock file can no longer be created where `git add -A` would stage them.

@@ -16,7 +16,8 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from DSNP import bootstrap  # noqa: E402
-from session_files import session_file_lock  # noqa: E402
+from session_files import exclusive_session_lock, session_file_lock, write_private_json  # noqa: E402
+from unshackle.core.service import TimeoutSession  # noqa: E402
 
 
 def test_bootstrap_pairs_to_a_temporary_path_then_replaces_the_output(tmp_path: Path) -> None:
@@ -47,7 +48,8 @@ def test_bootstrap_creates_a_missing_output_directory(tmp_path: Path) -> None:
     target = tmp_path / "nested" / "config" / "dsnp-session.json"
 
     def runner(config: dict) -> None:
-        Path(config["session_file"]).write_text(json.dumps({"refresh_token": "account-refresh"}), encoding="utf-8")
+        # The adapter creates the directory when it stores the session.
+        write_private_json(Path(config["session_file"]), {"refresh_token": "account-refresh"})
 
     result = bootstrap.main(["--output", str(target)], runner=runner)
 
@@ -121,10 +123,7 @@ def test_bootstrap_force_keeps_the_existing_session_when_pairing_fails(tmp_path:
         bootstrap.main(["--output", str(target), "--force"], runner=runner)
 
     assert target.read_text(encoding="utf-8") == '{"refresh_token": "existing"}'
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "dsnp-session.json",
-        "dsnp-session.json.session-lock",
-    ]
+    assert [path.name for path in tmp_path.iterdir()] == ["dsnp-session.json"]
 
 
 def test_bootstrap_force_keeps_the_existing_session_when_pairing_stores_nothing(tmp_path: Path) -> None:
@@ -171,9 +170,8 @@ def test_run_pairing_wires_the_attributes_wait_for_approval_needs(
 
 
 def test_bootstrap_makes_the_pairing_log_visible(tmp_path: Path) -> None:
-    """The pairing code is shown through self.log.info; with the root logger at
-    its WARNING default the code never reaches the user (regression: the real
-    pairing run polled silently until the device code expired)."""
+    """Pairing progress is logged at INFO; with the root logger at its WARNING
+    default the run would look silent while it waits for approval."""
     root = logging.getLogger()
     saved_handlers, saved_level = root.handlers[:], root.level
     root.handlers.clear()
@@ -205,7 +203,33 @@ def test_bootstrap_refuses_an_invalid_stored_session(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == '{"refresh_token": "existing"}'
 
 
-def test_bootstrap_refuses_to_run_while_another_bootstrap_holds_the_lock(tmp_path: Path) -> None:
+def test_bootstrap_does_not_hold_the_target_lock_while_pairing(tmp_path: Path) -> None:
+    target = tmp_path / "dsnp-session.json"
+    other_run_got_the_lock: list[bool] = []
+
+    def other_run() -> None:
+        lock = session_file_lock(target, lock_suffix=".session-lock")
+        acquired = lock.acquire(timeout=0)
+        if acquired:
+            lock.release()
+        other_run_got_the_lock.append(acquired)
+
+    def runner(config: dict) -> None:
+        # The lock is re-entrant per thread, so probe it from another thread.
+        probe = threading.Thread(target=other_run)
+        probe.start()
+        probe.join()
+        Path(config["session_file"]).write_text(json.dumps({"refresh_token": "account-refresh"}), encoding="utf-8")
+
+    assert bootstrap.main(["--output", str(target)], runner=runner) == 0
+
+    assert other_run_got_the_lock == [True]
+
+
+def test_bootstrap_refuses_to_publish_while_another_run_holds_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bootstrap, "PUBLISH_LOCK_WAIT_SECONDS", 0.2)
     target = tmp_path / "dsnp-session.json"
     called = False
     started = threading.Event()
@@ -225,6 +249,7 @@ def test_bootstrap_refuses_to_run_while_another_bootstrap_holds_the_lock(tmp_pat
     def runner(config: dict) -> None:
         nonlocal called
         called = True
+        Path(config["session_file"]).write_text(json.dumps({"refresh_token": "account-refresh"}), encoding="utf-8")
 
     try:
         with pytest.raises(SystemExit, match="Another bootstrap"):
@@ -233,7 +258,59 @@ def test_bootstrap_refuses_to_run_while_another_bootstrap_holds_the_lock(tmp_pat
         release.set()
         holder.join()
 
-    assert not called
+    assert called
+    assert not target.exists()
+
+
+def test_bootstrap_does_not_replace_a_session_another_run_created_while_pairing(tmp_path: Path) -> None:
+    target = tmp_path / "dsnp-session.json"
+
+    def runner(config: dict) -> None:
+        target.write_text('{"refresh_token": "other-run"}', encoding="utf-8")
+        Path(config["session_file"]).write_text('{"refresh_token": "paired"}', encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="already exists"):
+        bootstrap.main(["--output", str(target)], runner=runner)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "other-run"}
+
+
+def test_bootstrap_leaves_no_temporary_lock_file(tmp_path: Path) -> None:
+    target = tmp_path / "dsnp-session.json"
+
+    def runner(config: dict) -> None:
+        session_file = Path(config["session_file"])
+        with exclusive_session_lock(session_file, timeout=0, lock_suffix=".session-lock"):
+            session_file.write_text(json.dumps({"refresh_token": "account-refresh"}), encoding="utf-8")
+
+    assert bootstrap.main(["--output", str(target)], runner=runner) == 0
+
+    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp.session-lock")] == []
+
+
+def test_bootstrap_removes_the_temporary_lock_file_when_pairing_fails(tmp_path: Path) -> None:
+    target = tmp_path / "dsnp-session.json"
+
+    def runner(config: dict) -> None:
+        with exclusive_session_lock(Path(config["session_file"]), timeout=0, lock_suffix=".session-lock"):
+            raise RuntimeError("pairing failed")
+
+    with pytest.raises(RuntimeError):
+        bootstrap.main(["--output", str(target)], runner=runner)
+
+    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp.session-lock")] == []
+
+
+def test_run_pairing_uses_the_service_session_with_its_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from DSNP import DSNP as DSNPService
+
+    seen: list[object] = []
+    monkeypatch.setattr(DSNPService, "authenticate", lambda self: seen.append(self.session))
+
+    bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
+
+    (session,) = seen
+    assert isinstance(session, TimeoutSession)
 
 
 def test_bootstrap_stores_the_output_with_private_permissions(tmp_path: Path) -> None:

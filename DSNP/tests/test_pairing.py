@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import socket
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -74,6 +75,22 @@ def test_pairing_start_publishes_a_cancellable_listener() -> None:
 
     assert client._thread is not None
     assert not client._thread.is_alive()
+
+
+def test_pairing_close_survives_a_loop_that_closed_after_the_check() -> None:
+    client = pairing()
+
+    class ClosingLoop:
+        def is_closed(self) -> bool:
+            return False
+
+        def call_soon_threadsafe(self, *_args: object) -> None:
+            raise RuntimeError("Event loop is closed")
+
+    client._loop = ClosingLoop()  # type: ignore[assignment]
+    client._task = SimpleNamespace(cancel=lambda: None)  # type: ignore[assignment]
+
+    client.close()
 
 
 async def socks5_tunnel(
