@@ -31,6 +31,7 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
+    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json,
 )
@@ -75,6 +76,9 @@ class NINE(Service):
         self._policy_key: str | None = None
         self._access_token: str | None = None
         super().__init__(ctx)
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(
         self,

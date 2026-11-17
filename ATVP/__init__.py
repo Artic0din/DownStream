@@ -25,6 +25,8 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
+from session_files import publish_observation_unless_logged_in
+
 
 JsonObject = dict[str, object]
 MELBOURNE = ZoneInfo("Australia/Melbourne")
@@ -219,6 +221,9 @@ class ATVP(Service):
         self._held_account_headers = None
         self.session.send = guarded  # type: ignore[method-assign]
         self.session._atvp_token_guard = True  # type: ignore[attr-defined]
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)

@@ -41,7 +41,13 @@ from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
-from session_files import ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+    publish_observation_unless_logged_in,
+)
 
 from .android import AndroidSession
 from .msl import MslClient, MslError
@@ -338,6 +344,9 @@ class NF(Service):
                 if index < len(parts) and cls.ID_RE.fullmatch(parts[index]):
                     return parts[index]
         raise ValueError("Expected a Netflix title ID or URL")
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(
         self,

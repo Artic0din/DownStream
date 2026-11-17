@@ -45,6 +45,7 @@ from session_files import (
     read_private_json,
     session_file_lock,
     write_private_json,
+    publish_observation_unless_logged_in,
 )
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, renew_paired_token
@@ -214,6 +215,9 @@ class STAN(Service):
         self._stream_cleanups: list[weakref.finalize] = []
         self._fallback_cookies: CookieJar | None = None
         super().__init__(ctx)
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         self.observe_authentication(

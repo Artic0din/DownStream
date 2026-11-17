@@ -22,6 +22,7 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
+    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json,
 )
@@ -119,6 +120,9 @@ class SBS(Service):
             if match := cls.SERIES_PATH.fullmatch(parsed.path):
                 return "series", match.group("slug")
         raise ValueError("Expected an SBS On Demand watch or TV series URL")
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)

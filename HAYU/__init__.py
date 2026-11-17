@@ -33,6 +33,7 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
+    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json,
 )
@@ -167,6 +168,9 @@ class HAYU(Service):
     def mpx_template(self, name: str, **values: str) -> str:
         mpx = require_object(self.config.get("mpx"), "MPX configuration")
         return require_string(mpx.get(name), f"MPX {name}").format(**values)
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)

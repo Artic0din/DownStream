@@ -37,6 +37,7 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
+    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json,
 )
@@ -320,6 +321,9 @@ class PMTP(Service):
         params = dict(extra) if extra else {}
         params["at"] = self._generate_at_token()
         return params
+
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(
         self,
