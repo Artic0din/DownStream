@@ -151,20 +151,13 @@ class BINGE(Service):
         return endpoint
 
     @staticmethod
-    def _authorized_headers(
-        access_token: str,
-        device_id: str,
-        dazn_id: str = "",
-        *,
-        include_device: bool = True,
-    ) -> dict[str, str]:
+    def _authorized_headers(access_token: str, device_id: str, dazn_id: str = "") -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {access_token}",
             "X-BRAND": "binge",
             "x-correlation-id": str(uuid.uuid4()),
+            "x-dazn-device": device_id,
         }
-        if include_device:
-            headers["x-dazn-device"] = device_id
         if dazn_id:
             headers["X-DAZNID"] = dazn_id
         return headers
@@ -177,6 +170,7 @@ class BINGE(Service):
         params: dict[str, str] | None = None,
         payload: JsonObject | None = None,
         authorized: bool = False,
+        max_retries: int | None = None,
     ) -> requests.Response | RnetResponse:
         headers = (
             self._authorized_headers(self.access_token, self.device_id, self.dazn_id)
@@ -188,6 +182,8 @@ class BINGE(Service):
             request_args["params"] = params
         if payload is not None:
             request_args["json"] = payload
+        if max_retries is not None:
+            request_args["max_retries"] = max_retries
         try:
             return self.session.request(method, endpoint, **request_args)
         except (requests.RequestException, MaxRetriesError):
@@ -201,7 +197,8 @@ class BINGE(Service):
             raise ValueError(f"Binge request failed with HTTP {response.status_code}")
         try:
             data = response.json()
-        except ValueError:
+        except Exception:
+            # rnet body-read errors are not ValueError.
             raise ValueError("Binge request failed or returned invalid JSON") from None
         return require_object(data, "response")
 
@@ -358,16 +355,13 @@ class BINGE(Service):
             pairing_session = requests.Session()
             try:
                 pairing = self._device_pairing(pairing_session)
-                try:
-                    pairing.start()
-                    paired_token = self.wait_for_approval(
-                        f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
-                        pairing.poll,
-                        timeout=pairing.expires_in,
-                        interval=pairing.interval,
-                    )
-                finally:
-                    pairing.close()
+                pairing.start()
+                paired_token = self.wait_for_approval(
+                    f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
+                    pairing.poll,
+                    timeout=pairing.expires_in,
+                    interval=pairing.interval,
+                )
             finally:
                 pairing_session.close()
             self._install_token(paired_token)
@@ -459,6 +453,8 @@ class BINGE(Service):
                 self._endpoint("refresh"),
                 payload={"DeviceId": self.device_id},
                 authorized=True,
+                # One 30s try: the core's retries would overrun lease cleanup's join.
+                max_retries=0,
             )
         )
         auth = require_object(refreshed.get("AuthToken"), "renewed session")
@@ -558,13 +554,16 @@ class BINGE(Service):
         lease skips that beat instead of spending it on a bearer the peer's
         rotation may already have invalidated, and retries on its next
         interruptible interval (#215).
+
+        A token another run stored is adopted before expiry too: that run's
+        refresh invalidated this run's bearer server-side.
         """
-        if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
+        if self._session_token_stale():
             # Recheck under the lock: a thread that waited here while the
             # 401-retry path refreshed must not rotate that fresh token out
             # from under the retry's next read.
             with self._token_lock:
-                if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
+                if self._session_token_stale():
                     try:
                         refreshed = self._refresh_session_locked(lock_wait=_HEARTBEAT_LOCK_WAIT_SECONDS)
                     except _SessionFileLockError as error:
@@ -581,6 +580,15 @@ class BINGE(Service):
                         if not refreshed:
                             raise RefreshDeferred("Binge session refresh deferred; another run holds the session file")
         return self.access_token
+
+    def _session_token_stale(self) -> bool:
+        if self._token_expiry is not None and self._token_expiry <= time.time() + _TOKEN_EXPIRY_MARGIN_SECONDS:
+            return True
+        if not self._stored_token:
+            return False
+        state = read_private_json(self._session_path())
+        stored_token = state.get("token") if state is not None else None
+        return isinstance(stored_token, str) and stored_token != self._stored_token
 
     @staticmethod
     def _tiles(response: JsonObject) -> list[JsonObject]:
@@ -689,12 +697,6 @@ class BINGE(Service):
         if item.get("Id") != asset_id or not self.TITLE_ID_RE.fullmatch(asset_id):
             return None
         url = f"https://binge.com.au/title/ArticleId:{asset_id}"
-        try:
-            parsed_id, direct_episode = self._parse_title_value(url)
-        except ValueError:
-            return None
-        if direct_episode or parsed_id != asset_id:
-            return None
         description = item.get("Synopsis")
         if not isinstance(description, str) or not description:
             description = item.get("Description") if isinstance(item.get("Description"), str) else None
@@ -776,25 +778,6 @@ class BINGE(Service):
             payload={},
             authorized=True,
         )
-        details = require_list(response.get("PlaybackDetails"), "playback details")
-        if not details:
-            raise ValueError("Binge returned no playable manifest")
-        playback = require_object(details[0], "playback details")
-        manifest_url = require_string(playback.get("ManifestUrl"), "manifest URL")
-        parsed_manifest = urlsplit(manifest_url)
-        if parsed_manifest.scheme != "https" or not parsed_manifest.hostname or parsed_manifest.username:
-            raise ValueError("Binge manifest URL must use HTTPS")
-        cdn_token = playback.get("CdnToken")
-        if cdn_token is not None:
-            cdn = require_object(cdn_token, "CDN token")
-            query = parse_qsl(parsed_manifest.query, keep_blank_values=True)
-            query.append(
-                (require_string(cdn.get("Name"), "CDN token name"), require_string(cdn.get("Value"), "CDN token value"))
-            )
-            manifest_url = urlunsplit(parsed_manifest._replace(query=urlencode(query)))
-
-        title_data = require_object(title.data, "title data")
-        title_data["playback"] = playback
         lock = response.get("PlaybackLock")
         if lock is not None:
             # Heartbeats outlive the authenticate-time token, so the lease asks
@@ -812,6 +795,28 @@ class BINGE(Service):
             self._playback_finalizer = weakref.finalize(self, lease.request_close)
 
         try:
+            details = require_list(response.get("PlaybackDetails"), "playback details")
+            if not details:
+                raise ValueError("Binge returned no playable manifest")
+            playback = require_object(details[0], "playback details")
+            manifest_url = require_string(playback.get("ManifestUrl"), "manifest URL")
+            parsed_manifest = urlsplit(manifest_url)
+            if parsed_manifest.scheme != "https" or not parsed_manifest.hostname or parsed_manifest.username:
+                raise ValueError("Binge manifest URL must use HTTPS")
+            cdn_token = playback.get("CdnToken")
+            if cdn_token is not None:
+                cdn = require_object(cdn_token, "CDN token")
+                query = parse_qsl(parsed_manifest.query, keep_blank_values=True)
+                query.append(
+                    (
+                        require_string(cdn.get("Name"), "CDN token name"),
+                        require_string(cdn.get("Value"), "CDN token value"),
+                    )
+                )
+                manifest_url = urlunsplit(parsed_manifest._replace(query=urlencode(query)))
+
+            title_data = require_object(title.data, "title data")
+            title_data["playback"] = playback
             manifest = DASH.from_url(manifest_url, session=self.session, timeout=30)
             parsed_url = urlsplit(manifest.url)
             query = [

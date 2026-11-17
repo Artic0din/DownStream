@@ -117,6 +117,3 @@ class DevicePairing:
         if paired_token is None and isinstance(nested_token, dict):
             paired_token = nested_token.get("Token")
         return _string(paired_token, "paired playback token")
-
-    def close(self) -> None:
-        """The REST second-screen flow holds no connection."""

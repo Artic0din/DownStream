@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import getpass
 import json
 import os
@@ -82,7 +83,7 @@ def test_import_writes_private_session_file(tmp_path: Path, capsys: pytest.Captu
     assert result == 0
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     state = json.loads(target.read_text(encoding="utf-8"))
-    assert state == {"device_id": "captured-device", "profile": None, "token": "renewed-token"}
+    assert state == {"device_id": "captured-device", "token": "renewed-token"}
     output = capsys.readouterr().out
     assert "captured-token" not in output
     assert "renewed-token" not in output
@@ -111,12 +112,67 @@ def test_import_validates_against_the_refresh_endpoint(tmp_path: Path) -> None:
     assert kwargs["json"] == {"DeviceId": "captured-device"}
 
 
+def test_import_keeps_the_captured_token_when_the_output_is_not_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Renewal rotates the captured token server-side; it must not run unless the
+    # renewed one can be stored.
+    session = FakeSession()
+    session.add(FakeResponse(200, {"AuthToken": {"Token": "renewed-token"}}))
+    real_open = os.open
+
+    def unwritable_temporary(path: object, *args: object, **kwargs: object) -> int:
+        if isinstance(path, str) and path.startswith(".session-") and path.endswith(".tmp"):
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", unwritable_temporary)
+
+    with pytest.raises(PermissionError):
+        run_import(
+            tmp_path,
+            session,
+            "--output",
+            str(tmp_path / "session.json"),
+            answers={"Bearer": "captured-token", "device": "captured-device"},
+        )
+
+    assert session.calls == []
+
+
+def test_import_waits_for_the_adapter_session_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A running adapter may be rotating the same session file; a forced import
+    # must not renew or replace it underneath that run.
+    monkeypatch.setattr(bootstrap, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.1)
+    session = FakeSession()
+    session.add(FakeResponse(200, {"AuthToken": {"Token": "renewed-token"}}))
+    target = tmp_path / "session.json"
+    target.write_text('{"token": "existing"}', encoding="utf-8")
+    descriptor = os.open(f"{target}.session-lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit, match="Another run is using"):
+            run_import(
+                tmp_path,
+                session,
+                "--output",
+                str(target),
+                "--force",
+                answers={"Bearer": "captured-token", "device": "captured-device"},
+            )
+    finally:
+        os.close(descriptor)
+
+    assert session.calls == []
+    assert json.loads(target.read_text(encoding="utf-8")) == {"token": "existing"}
+
+
 def test_write_session_file_never_clobbers_without_force(tmp_path: Path) -> None:
     target = tmp_path / "session.json"
     target.write_text('{"token": "existing"}', encoding="utf-8")
 
     with pytest.raises(SystemExit):
-        bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+        bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "existing"}
 
@@ -136,7 +192,7 @@ def test_write_session_file_refuses_to_clobber_a_late_destination(
     monkeypatch.setattr(os, "link", racing_link)
 
     with pytest.raises(SystemExit):
-        bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+        bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "racer"}
 
@@ -149,7 +205,7 @@ def test_write_session_file_installs_without_hardlink_support(tmp_path: Path, mo
 
     monkeypatch.setattr(os, "link", no_hardlinks)
 
-    bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+    bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     assert json.loads(target.read_text(encoding="utf-8"))["token"] == "new-token"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
@@ -165,7 +221,7 @@ def test_write_session_file_fallback_still_refuses_to_clobber(tmp_path: Path, mo
     monkeypatch.setattr(os, "link", no_hardlinks)
 
     with pytest.raises(SystemExit):
-        bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+        bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "existing"}
 
@@ -189,7 +245,7 @@ def test_write_session_file_ignores_a_parent_swapped_mid_write(tmp_path: Path, m
 
     monkeypatch.setattr(os, "link", swapping_link)
 
-    bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+    bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     # The token lands in the originally validated directory (now renamed),
     # never through the swapped symlink.
@@ -229,7 +285,7 @@ def test_write_session_file_fallback_keeps_a_concurrently_replaced_destination(
     monkeypatch.setattr(os, "write", failing_write)
 
     with pytest.raises(OSError):
-        bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+        bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "other"}
 
@@ -244,10 +300,10 @@ def test_write_session_file_keeps_private_mode_under_a_restrictive_umask(
     previous_umask = os.umask(0o777)
     try:
         fallback_target = tmp_path / "fallback.json"
-        bootstrap._write_session_file(fallback_target, token="new-token", device_id="device", profile=None, force=False)
+        bootstrap._write_session_file(fallback_target, renew=lambda: "new-token", device_id="device", force=False)
         linked_target = tmp_path / "linked.json"
         monkeypatch.undo()
-        bootstrap._write_session_file(linked_target, token="new-token", device_id="device", profile=None, force=False)
+        bootstrap._write_session_file(linked_target, renew=lambda: "new-token", device_id="device", force=False)
     finally:
         os.umask(previous_umask)
 
@@ -258,7 +314,7 @@ def test_write_session_file_keeps_private_mode_under_a_restrictive_umask(
 def test_write_session_file_supports_a_near_limit_basename(tmp_path: Path) -> None:
     target = tmp_path / ("s" * 250)
 
-    bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=False)
+    bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=False)
 
     assert json.loads(target.read_text(encoding="utf-8"))["token"] == "new-token"
     assert not list(tmp_path.glob(".session-*.tmp"))
@@ -268,7 +324,7 @@ def test_write_session_file_replaces_with_force(tmp_path: Path) -> None:
     target = tmp_path / "session.json"
     target.write_text('{"token": "existing"}', encoding="utf-8")
 
-    bootstrap._write_session_file(target, token="new-token", device_id="device", profile=None, force=True)
+    bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=True)
 
     assert json.loads(target.read_text(encoding="utf-8"))["token"] == "new-token"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
@@ -416,3 +472,28 @@ def test_import_refuses_an_unwritable_existing_symlink(tmp_path: Path) -> None:
             "--force",
             answers={"Bearer": "captured-token", "device": "captured-device"},
         )
+
+
+@pytest.mark.parametrize("force", [True, False])
+def test_write_session_file_syncs_the_token_before_installing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    target = tmp_path / "session.json"
+    events: list[str] = []
+    real_fsync, real_replace, real_link = os.fsync, os.replace, os.link
+
+    def spy(name: str, real):
+        def call(*args: object, **kwargs: object):
+            events.append(name)
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(bootstrap.os, "fsync", spy("fsync", real_fsync))
+    monkeypatch.setattr(bootstrap.os, "replace", spy("install", real_replace))
+    monkeypatch.setattr(bootstrap.os, "link", spy("install", real_link))
+
+    bootstrap._write_session_file(target, renew=lambda: "new-token", device_id="device", force=force)
+
+    assert events[:2] == ["fsync", "install"]
+    assert json.loads(target.read_text())["token"] == "new-token"

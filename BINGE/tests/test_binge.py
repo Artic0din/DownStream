@@ -18,6 +18,7 @@ from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 import session_files
 from requests import HTTPError
+from rnet.exceptions import BodyError
 
 import BINGE as binge_module
 import BINGE.lease as lease_module
@@ -217,9 +218,6 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
         def poll(self) -> str:
             return paired_token
 
-        def close(self) -> None:
-            pass
-
     monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
     prompts: list[str] = []
     service.wait_for_approval = lambda prompt, poll, **_kwargs: prompts.append(prompt) or poll()
@@ -269,9 +267,6 @@ def test_authenticate_repairs_a_denied_private_session_by_pairing_again(
         def poll(self) -> str:
             return paired_token
 
-        def close(self) -> None:
-            pass
-
     monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
     service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
 
@@ -317,9 +312,6 @@ def test_authenticate_repairs_a_malformed_saved_token_by_pairing_again(
 
         def poll(self) -> str:
             return paired_token
-
-        def close(self) -> None:
-            pass
 
     monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
     service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
@@ -372,9 +364,6 @@ def test_authenticate_repairs_an_obsolete_oauth_session(
 
         def poll(self) -> str:
             return paired_token
-
-        def close(self) -> None:
-            pass
 
     monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
     service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
@@ -434,6 +423,7 @@ def test_authenticate_refreshes_the_private_session_file(
                     "x-dazn-device": "device-id",
                 },
                 "timeout": 30,
+                "max_retries": 0,
             },
         )
     ]
@@ -517,9 +507,6 @@ def test_pairing_adopts_a_session_installed_while_approval_is_pending(
 
         def poll(self) -> str:
             return paired_token
-
-        def close(self) -> None:
-            pass
 
     monkeypatch.setattr(service, "_device_pairing", lambda _session: FakePairing())
 
@@ -820,6 +807,16 @@ def test_request_json_reports_access_denial_before_parsing_html() -> None:
         service._request_json("GET", PLAYBACK_URL, authorized=True)
 
 
+def test_request_json_normalizes_a_failed_body_read() -> None:
+    # rnet raises its own body errors, not ValueError, while reading the response body.
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse(BodyError("body stream reset")))
+    service = make_service("movie-id", session)
+
+    with pytest.raises(ValueError, match="returned invalid JSON"):
+        service._request_json("POST", REFRESH_URL)
+
+
 def test_request_json_normalizes_rnet_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     session = FakeSession()
     service = make_service("movie-id", session)
@@ -1040,6 +1037,19 @@ def test_session_token_refreshes_only_inside_the_expiry_margin(tmp_path: Path) -
     assert len(session.calls) == 1
 
 
+def test_token_refresh_is_sent_once_without_core_retries(tmp_path: Path) -> None:
+    # The core retries five times by default; one 30s try must fit lease cleanup's 60s join.
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": fake_jwt(user="user-id")}}))
+    service = make_service("movie-id", session)
+    make_session_file(tmp_path, service)
+
+    service._refresh_session()
+
+    ((_method, _url, request),) = session.calls
+    assert (request["timeout"], request.get("max_retries")) == (30, 0)
+
+
 def test_weak_token_provider_does_not_retain_the_service() -> None:
     from BINGE import _weak_token_provider
 
@@ -1206,6 +1216,48 @@ def test_get_tracks_adds_the_cdn_signature_and_removes_the_manifest_filter(
     assert leases[0].closed is True
 
 
+@pytest.mark.parametrize(
+    "playback",
+    [
+        {"ManifestUrl": "http://media.example.test/manifest.mpd"},
+        {"ManifestUrl": "https://media.example.test/manifest.mpd", "CdnToken": {"Name": "cdn-token"}},
+    ],
+)
+def test_get_tracks_releases_the_new_lock_when_playback_details_are_invalid(
+    monkeypatch: pytest.MonkeyPatch, playback: dict[str, object]
+) -> None:
+    session = FakeSession()
+    session.add(
+        "POST",
+        PLAYBACK_URL,
+        FakeResponse(
+            {
+                "PlaybackDetails": [playback],
+                "PlaybackLock": {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30},
+            }
+        ),
+    )
+    service = make_service("movie-id", session)
+    closed: list[bool] = []
+
+    class FakePlaybackLease:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def request_close(self) -> None:
+            return None
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(binge_module, "PlaybackLease", FakePlaybackLease)
+
+    with pytest.raises(ValueError):
+        service.get_tracks(Movie("movie-id", BINGE, "Example", language=None, data={}))
+
+    assert closed == [True]
+
+
 def language_manifest(*audio: tuple[str, bool]) -> str:
     adaptation_sets = "".join(
         f"""
@@ -1366,6 +1418,51 @@ def test_playback_lease_refreshes_then_releases_the_lock() -> None:
         ("PUT", refresh_url),
         ("DELETE", release_url),
     ]
+
+
+def beating_lease(transport: FakeSession) -> PlaybackLease:
+    # Never stopped: the lease must end the loop by itself.
+    lease = PlaybackLease.__new__(PlaybackLease)
+    lease.endpoint = CONCURRENCY_URL
+    lease.identifier = "lock-id"
+    lease.interval = 30
+    lease.stopped = SimpleNamespace(wait=lambda _interval: False, is_set=lambda: False)
+    lease.session = transport
+    lease._token_provider = lambda: None
+    return lease
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 404])
+def test_playback_lease_stops_beating_when_the_lock_is_refused(status_code: int) -> None:
+    transport = FakeSession()
+    transport.add("PUT", f"{CONCURRENCY_URL}/refresh/lock-id", FakeResponse(status_code=status_code))
+    transport.add("DELETE", f"{CONCURRENCY_URL}/lock-id", FakeResponse(status_code=204))
+
+    beating_lease(transport)._run()
+
+    assert [method for method, _url, _kwargs in transport.calls] == ["PUT", "DELETE"]
+
+
+def test_playback_lease_stops_beating_after_three_failed_heartbeats() -> None:
+    transport = FakeSession()
+    transport.add("PUT", f"{CONCURRENCY_URL}/refresh/lock-id", *(FakeResponse(status_code=503) for _ in range(3)))
+    transport.add("DELETE", f"{CONCURRENCY_URL}/lock-id", FakeResponse(status_code=204))
+
+    beating_lease(transport)._run()
+
+    assert [method for method, _url, _kwargs in transport.calls] == ["PUT", "PUT", "PUT", "DELETE"]
+
+
+def test_playback_lease_survives_a_failed_release(caplog: pytest.LogCaptureFixture) -> None:
+    transport = FakeSession()
+    transport.add("PUT", f"{CONCURRENCY_URL}/refresh/lock-id", FakeResponse(status_code=404))
+    transport.add("DELETE", f"{CONCURRENCY_URL}/lock-id", FakeResponse(status_code=500))
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        beating_lease(transport)._run()
+
+    assert transport.closed is True
+    assert "lease release failed" in caplog.text
 
 
 def test_playback_lease_heartbeats_use_the_refreshed_access_token() -> None:
@@ -2086,6 +2183,21 @@ def test_refresh_adopts_the_stored_device_with_another_runs_token(tmp_path: Path
     service._refresh_session()
 
     assert (service.access_token, service.device_id) == (other_run_token, "new-device")
+
+
+def test_session_token_adopts_a_token_another_run_stored_before_expiry(tmp_path: Path) -> None:
+    # A new run rotates the shared token, which invalidates the running download's bearer
+    # long before it reaches its own expiry margin; the next heartbeat must use the stored one.
+    other_run_token = fake_jwt(user="user-id", exp=4_000_000_000)
+    session = FakeSession()
+    service = make_service("movie-id", session)
+    session_file = make_session_file(tmp_path, service)
+    service._stored_token = "session-token"
+    service._token_expiry = 4_000_000_000
+    session_file.write_text(json.dumps({"token": other_run_token, "device_id": "device-id", "profile": "adult"}))
+
+    assert service._session_token() == other_run_token
+    assert session.calls == []
 
 
 def test_request_json_reports_lock_contention_instead_of_an_expired_session(

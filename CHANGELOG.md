@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Kept the Netflix account password, email and login cookies out of the HTTP retry and debug log lines that printed the full login request URL when a connection failed and was retried.
 - Stopped Amazon Prime Video, HBO Max, SBS and 10 waiting up to 31 minutes on a busy session file: they now give up after 60 seconds with a clear error naming the service, and a cancelled job stops waiting at once.
 - Refused a `session_file` inside the Molt repository for Disney+, ABC iview, 9Now, 7plus, Hayu and Stan, so a login token and its lock file can no longer be created where `git add -A` would stage them.
+- Made the Binge session import wait for a running Binge download's session lock, so a forced import no longer replaces the session file while that run is rotating it.
+- Kept the captured token valid when the Binge session import cannot write its output file: the import now checks it can write before renewing the token.
+- Released Binge's new playback lock when the playback response carried an invalid manifest URL or CDN token, instead of leaving the lock held.
+- Reported a Binge response whose body could not be read as an invalid response instead of stopping the download's playback heartbeat.
+- Capped Binge's token refresh at one 30-second try, so a slow refresh no longer overruns playback lock cleanup and fails the next title.
+- Kept running Binge downloads alive when another run refreshes the shared session: the heartbeat now picks up the newly stored token instead of failing on the old one.
 - Stopped list and search requests that have no user from asking AMZN, AUBC, BINGE, DSNP, HAYU, HMAX, NINE, PMTP, SBS, SEVEN, STAN and TEN for a device pairing code they could never show, which left an unused device registration at the provider.
 - Fixed Apple TV+, Prime Video, Stan, Paramount+, HBO Max and the other providers failing in a remote session after login: status updates the core no longer accepts are now dropped, so title listing and cookie fallbacks complete, while a cancelled or failed session still stops.
 - Restored Binge, Disney+, Stan, Paramount+, 7plus, Hayu, Netflix, 9Now and ABC iview listing in the API, where the no-user bridge failed the session lock's activity check and every refresh reported "this login needs the user".
@@ -153,6 +159,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Updated the README inventory and live matrices, and added a download-capability table covering protocol, DRM, adapter max path, and verified download ceilings per service.
 - Stopped Amazon track discovery failing when the playback response names no single default audio language and every stream already carries its own.
 - Fetched the Disney+ series original language once per catalogue instead of once per episode.
+- Removed the Binge session import's unused `--profile` option; new session files no longer store a `profile` value.
 - Proved that a single-file module shared between services loads under Unshackle's real service loader, and recorded the constraints for extracting the duplicated validation helpers.
 - Recorded the 2026-11-07 authorised end-to-end download matrix and linked the open follow-up issues for Amazon licence 403, Disney+ series URLs, 9Now show pages, and the Binge post-#76 retest.
 - Removed an unreachable status branch from Stan stream-heartbeat retries.

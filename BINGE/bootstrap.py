@@ -28,6 +28,8 @@ import warnings
 from pathlib import Path
 from typing import Callable
 
+from . import _SESSION_FILE_LOCK_WAIT_SECONDS, _session_file_lock
+
 REFRESH_ENDPOINT = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
@@ -105,8 +107,7 @@ def _install_without_clobber(directory_fd: int, temporary_name: str, final_name:
         os.close(final_fd)
 
 
-def _write_session_file(path: Path, *, token: str, device_id: str, profile: str | None, force: bool) -> None:
-    state = {"device_id": device_id, "profile": profile, "token": token}
+def _write_session_file(path: Path, *, renew: Callable[[], str], device_id: str, force: bool) -> None:
     # Pin the destination directory and run every step relative to its
     # descriptor: swapping path.parent for a symlink after validation cannot
     # redirect the token into another directory (such as the repository).
@@ -121,7 +122,13 @@ def _write_session_file(path: Path, *, token: str, device_id: str, profile: str 
         try:
             os.fchmod(file_descriptor, 0o600)
             with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
+                # Renewal invalidates the captured token, so it runs only once
+                # the output is known to be writable.
+                state = {"device_id": device_id, "token": renew()}
                 json.dump(state, temporary_file)
+                # The rotated token exists nowhere else: make it durable before it is installed.
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
             if force:
                 os.replace(temporary_name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
                 installed = True
@@ -156,7 +163,6 @@ def main(
     )
     parser.add_argument("--output", required=True, help="destination session_file path, outside this repository")
     parser.add_argument("--force", action="store_true", help="replace an existing session file")
-    parser.add_argument("--profile", default=None, help="optional profile name stored unused in the session file")
     args = parser.parse_args(argv)
 
     target = Path(args.output).expanduser()
@@ -188,8 +194,19 @@ def main(
         from . import BINGE
 
         session = BINGE.get_session()
-    renewed = _renew_token(session, token, device_id)
-    _write_session_file(target, token=renewed, device_id=device_id, profile=args.profile, force=args.force)
+    # A running adapter may be rotating this session file; take its lock.
+    lock = _session_file_lock(target)
+    if not lock.acquire(timeout=_SESSION_FILE_LOCK_WAIT_SECONDS):
+        raise SystemExit(f"Another run is using {target.name}; retry when it finishes")
+    try:
+        _write_session_file(
+            target,
+            renew=lambda: _renew_token(session, token, device_id),
+            device_id=device_id,
+            force=args.force,
+        )
+    finally:
+        lock.release()
 
     mode = stat.S_IMODE(target.stat().st_mode)
     print(f"Binge session imported to {target} (mode {mode:03o}).")
