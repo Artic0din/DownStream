@@ -1385,3 +1385,26 @@ def test_second_pairing_rejection_adopts_the_latest_shared_pairing(
     assert playback_calls[1][1]["headers"] == {"Authorization": "Bearer newer-access"}
     assert playback_calls[2][1]["headers"] == {"Authorization": "Bearer newest-access"}
     assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
+
+
+def test_session_wait_check_skips_a_request_without_a_user() -> None:
+    class NoUserBridge:
+        def ensure_active(self) -> None:
+            raise RuntimeError("this login needs the user")
+
+    service = object.__new__(SEVEN)
+    service._input_bridge = NoUserBridge()
+
+    service._check_session_wait_active()
+
+
+def test_session_wait_check_still_stops_a_cancelled_run() -> None:
+    class CancelledBridge:
+        def ensure_active(self) -> None:
+            raise RuntimeError("Session was cancelled")
+
+    service = object.__new__(SEVEN)
+    service._input_bridge = CancelledBridge()
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        service._check_session_wait_active()

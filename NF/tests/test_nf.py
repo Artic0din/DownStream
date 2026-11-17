@@ -1341,3 +1341,26 @@ def test_search_result_urls_round_trip_parse_title() -> None:
     for result in service.search():
         assert result.url is not None
         assert NF.parse_title(result.url) == result.id
+
+
+def test_session_wait_check_skips_a_request_without_a_user() -> None:
+    class NoUserBridge:
+        def ensure_active(self) -> None:
+            raise RuntimeError("this login needs the user")
+
+    service = object.__new__(NF)
+    service._input_bridge = NoUserBridge()
+
+    service._check_session_wait_active()
+
+
+def test_session_wait_check_still_stops_a_cancelled_run() -> None:
+    class CancelledBridge:
+        def ensure_active(self) -> None:
+            raise RuntimeError("Session was cancelled")
+
+    service = object.__new__(NF)
+    service._input_bridge = CancelledBridge()
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        service._check_session_wait_active()

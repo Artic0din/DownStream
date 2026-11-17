@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Restored Binge, Disney+, Stan and Paramount+ listing in the API, where the no-user bridge failed the session lock's activity check and every refresh reported "this login needs the user".
+- Restored Binge, Disney+, Stan, Paramount+, 7plus, Hayu, Netflix, 9Now and ABC iview listing in the API, where the no-user bridge failed the session lock's activity check and every refresh reported "this login needs the user".
 - Selected Hayu tracks by language again: unlabelled `und`/`unk` tracks take the show's availability language, so a `-l en` download no longer fails in track selection with "en not found in video tracks and no fallback available".
 - Labelled SBS titles with the language its catalogue publishes instead of English, and let Paramount+ and Disney+ adopt the manifest's single audio language over the hardcoded or locale-derived one.
 - Fixed Paramount+ track discovery crashing on the removed `Tracks.audios` attribute.
