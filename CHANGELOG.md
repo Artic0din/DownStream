@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Saved an approved Hayu pairing before the first token request, so a failed request right after approval no longer discards the approval and asks for a new code.
 - Kept the Stan session token out of the HTTP retry log lines, which printed it when a request was retried.
 - Kept Hayu playback and licence tokens out of the HTTP retry and debug log lines that printed the full request URL when a connection failed and was retried.
 - Kept the Netflix account password, email and login cookies out of the HTTP retry and debug log lines that printed the full login request URL when a connection failed and was retried.

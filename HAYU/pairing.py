@@ -90,8 +90,7 @@ def authorize_paired_device(
     try:
         response.raise_for_status()
     except HTTPError as error:
-        status = error.response.status_code if error.response is not None else None
-        if status in {401, 403}:
+        if response.status_code in {401, 403}:
             raise PairingDeniedError("Hayu rejected the stored device pairing") from error
         raise
     payload = _object(response.json(), "paired authorization")

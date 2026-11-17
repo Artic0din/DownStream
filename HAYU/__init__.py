@@ -159,9 +159,9 @@ class HAYU(Service):
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         return require_string(endpoints.get(name), f"{name} endpoint").format(**values)
 
-    def gigya_config(self, name: str) -> object:
-        gigya = require_object(self.config.get("gigya"), "Gigya configuration")
-        return require_string(gigya.get(name), f"Gigya {name}")
+    def _token_guard_seconds(self) -> int:
+        mpx = require_object(self.config.get("mpx"), "MPX configuration")
+        return require_int(mpx.get("token_guard_seconds"), "MPX token guard")
 
     def mpx_template(self, name: str, **values: str) -> str:
         mpx = require_object(self.config.get("mpx"), "MPX configuration")
@@ -172,7 +172,8 @@ class HAYU(Service):
         self.observe_authentication(
             AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
         )
-        cookie_name = f"glt_{self.gigya_config('site_id')}"
+        gigya = require_object(self.config.get("gigya"), "Gigya configuration")
+        cookie_name = f"glt_{require_string(gigya.get('site_id'), 'Gigya site_id')}"
         source = cookies or self.session.cookies
         glt = next((cookie.value for cookie in source if cookie.name == cookie_name), None)
         gmid = next(
@@ -256,10 +257,7 @@ class HAYU(Service):
 
     def _authenticate_paired(self, state: JsonObject) -> str:
         token, expires_at = authorize_paired_device(self.session, self.endpoint("pair_authorize"), state)
-        guard = require_int(
-            require_object(self.config.get("mpx"), "MPX configuration").get("token_guard_seconds"),
-            "MPX token guard",
-        )
+        guard = self._token_guard_seconds()
         self._mpx_token = token
         self._mpx_exp = expires_at - guard
         self._mpx_auth_method = "pairing"
@@ -295,8 +293,8 @@ class HAYU(Service):
                 timeout=600,
                 interval=5,
             )
-            self._authenticate_paired(state)
             self._store_paired_state(state)
+            self._authenticate_paired(state)
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)
@@ -340,11 +338,7 @@ class HAYU(Service):
         payload = self.api_payload(response.json(), "authorize")
         self._mpx_token = require_string(payload.get("token"), "MPX token")
         duration = require_int(payload.get("duration"), "MPX token duration")
-        guard = require_int(
-            require_object(self.config.get("mpx"), "MPX configuration").get("token_guard_seconds"),
-            "MPX token guard",
-        )
-        self._mpx_exp = time.time() + duration - guard
+        self._mpx_exp = time.time() + duration - self._token_guard_seconds()
         self._mpx_auth_method = "cookies"
         self._complete_cookie_recovery()
         return self._mpx_token

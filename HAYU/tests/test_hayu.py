@@ -66,6 +66,12 @@ class PairingDeniedResponse(FakeResponse):
         raise HTTPError("400 invalid pairing secret", response=self)
 
 
+class StatusResponse(FakeResponse):
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise HTTPError(f"HTTP {self.status_code}", response=self)
+
+
 class FakeSession:
     def __init__(self, responses: dict[tuple[str, str], object]) -> None:
         self.responses = dict(responses)
@@ -351,6 +357,34 @@ def test_authenticate_pairs_without_browser_cookies(monkeypatch: pytest.MonkeyPa
         "key": "1.2345678901234567e+308",
     }
     assert session_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_authenticate_keeps_an_approved_pairing_when_the_first_token_request_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    device_id = "11111111-2222-3333-4444-555555555555"
+    session_file = tmp_path / "hayu-session.json"
+    service = make_service(
+        {
+            ("POST", f"https://api.example/device/{device_id}?platform=androidtv"): {
+                "did": "paired-device",
+                "pin": "ABC123",
+            },
+            ("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): {
+                "did": "paired-device",
+                "key": "pairing-key",
+            },
+            ("POST", "https://api.example/device/auth?platform=androidtv"): FailingResponse("HTTP 503"),
+        }
+    )
+    service.config["session_file"] = str(session_file)
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(device_id))
+    monkeypatch.setattr(service, "wait_for_approval", lambda _message, check, **_kwargs: check())
+
+    with pytest.raises(HTTPError, match="503"):
+        service.authenticate()
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"did": "paired-device", "key": "pairing-key"}
 
 
 def test_authenticate_reuses_a_stored_pairing(tmp_path: Path) -> None:
@@ -661,6 +695,50 @@ def test_paired_authorization_identifies_a_removed_device() -> None:
             ("POST", "https://api.example/device/auth?platform=androidtv"): PairingDeniedResponse(),
         }
     )
+
+    with pytest.raises(PairingDeniedError, match="rejected the stored device pairing"):
+        authorize_paired_device(
+            session,
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+            now=1_700_000_000,
+            iv=b"I" * 16,
+        )
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_paired_authorization_treats_unauthorized_and_forbidden_as_a_revoked_device(status_code: int) -> None:
+    session = FakeSession(
+        {("POST", "https://api.example/device/auth?platform=androidtv"): StatusResponse({}, status_code=status_code)}
+    )
+
+    with pytest.raises(PairingDeniedError, match="rejected the stored device pairing"):
+        authorize_paired_device(
+            session,
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+            now=1_700_000_000,
+            iv=b"I" * 16,
+        )
+
+
+def test_paired_authorization_leaves_other_http_errors_alone() -> None:
+    session = FakeSession(
+        {("POST", "https://api.example/device/auth?platform=androidtv"): StatusResponse({}, status_code=500)}
+    )
+
+    with pytest.raises(HTTPError, match="500"):
+        authorize_paired_device(
+            session,
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+            now=1_700_000_000,
+            iv=b"I" * 16,
+        )
+
+
+def test_paired_authorization_treats_an_unsuccessful_payload_as_a_revoked_device() -> None:
+    session = FakeSession({("POST", "https://api.example/device/auth?platform=androidtv"): {"success": False}})
 
     with pytest.raises(PairingDeniedError, match="rejected the stored device pairing"):
         authorize_paired_device(
