@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -19,7 +20,7 @@ import click
 from langcodes import Language
 from requests import Response
 
-from session_files import exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -36,6 +37,7 @@ from .pairing import DevicePairing, REQUEST_TIMEOUT
 
 JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
+SESSION_LOCK_TIMEOUT = 60.0
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -274,7 +276,7 @@ class HMAX(Service):
                 return False
 
         session_path = self._session_path()
-        with exclusive_session_lock(session_path):
+        with self._session_file_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
                 self.observe_authentication(
@@ -394,6 +396,23 @@ class HMAX(Service):
         if expires_at != cls._token_expiry(token):
             raise ValueError("HBO Max saved paired session expiry does not match its token")
         return token, device_id, expires_at
+
+    @contextmanager
+    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
+        try:
+            with exclusive_session_lock(
+                path,
+                timeout=SESSION_LOCK_TIMEOUT,
+                check_active=self._check_session_wait_active,
+            ):
+                yield
+        except SessionFileBusyError:
+            raise ValueError("Timed out waiting for the HBO Max session lock") from None
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _session_path(self) -> Path:
         configured_path = self.config.get("session_file")

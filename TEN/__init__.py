@@ -6,6 +6,7 @@ import stat
 import time
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit
 import click
 from requests import HTTPError, RequestException
 
-from session_files import exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -33,6 +34,7 @@ SEARCH_URL = "https://10.com.au/search"
 REQUEST_TIMEOUT = 30
 PAIRING_REQUEST_TIMEOUT = 10
 TOKEN_EXPIRY_MARGIN = 60
+SESSION_LOCK_TIMEOUT = 60.0
 
 
 class TEN(Service):
@@ -81,7 +83,7 @@ class TEN(Service):
             return
 
         session_path = self._session_path()
-        with exclusive_session_lock(session_path):
+        with self._session_file_lock(session_path):
             state = self._read_session_state(session_path)
             if state is not None:
                 self.observe_authentication(
@@ -222,6 +224,23 @@ class TEN(Service):
 
     def _install_session(self, state: dict[str, object]) -> None:
         self.access_token, self._access_token_expires_at = self._session_identity(state)
+
+    @contextmanager
+    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
+        try:
+            with exclusive_session_lock(
+                path,
+                timeout=SESSION_LOCK_TIMEOUT,
+                check_active=self._check_session_wait_active,
+            ):
+                yield
+        except SessionFileBusyError:
+            raise ValueError("Timed out waiting for the 10 session lock") from None
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _session_path(self) -> Path:
         value = self.config.get("session_file")

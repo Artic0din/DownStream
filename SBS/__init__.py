@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Generator
+from contextlib import contextmanager
 from http.cookiejar import Cookie
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -15,7 +16,7 @@ import click
 import requests
 from langcodes import Language
 
-from session_files import exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -37,6 +38,7 @@ from .pairing import (
 
 JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
+SESSION_LOCK_TIMEOUT = 60.0
 DEVICE_NAME = "Unshackle"
 
 
@@ -127,7 +129,7 @@ class SBS(Service):
         ):
             return False
         session_path = self._session_path()
-        with exclusive_session_lock(session_path):
+        with self._session_file_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
             if state is not None:
                 self.observe_authentication(
@@ -228,6 +230,23 @@ class SBS(Service):
         if parsed.hostname != AUTH_HOST or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("SBS authentication URL is invalid")
         return f"https://{AUTH_HOST}/"
+
+    @contextmanager
+    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
+        try:
+            with exclusive_session_lock(
+                path,
+                timeout=SESSION_LOCK_TIMEOUT,
+                check_active=self._check_session_wait_active,
+            ):
+                yield
+        except SessionFileBusyError:
+            raise ValueError("Timed out waiting for the SBS session lock") from None
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _session_path(self) -> Path:
         configured_path = self.config.get("session_file")

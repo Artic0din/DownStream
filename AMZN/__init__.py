@@ -12,6 +12,7 @@ import string
 import time
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -25,7 +26,7 @@ from langcodes.tag_parser import LanguageTagError
 from requests import RequestException, Response
 from requests.cookies import create_cookie
 
-from session_files import exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -42,6 +43,7 @@ from .pairing import API_BASE, DevicePairing
 
 JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
+SESSION_LOCK_TIMEOUT = 60.0
 PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
 COOKIE_EXPIRY_MARGIN_SECONDS = 60
@@ -281,7 +283,7 @@ class AMZN(Service):
 
     def _ensure_fresh_paired_session(self) -> None:
         session_path = self._session_path()
-        with exclusive_session_lock(session_path):
+        with self._session_file_lock(session_path):
             state = self._read_paired_session(session_path) if session_path.exists() else None
             if state is not None:
                 self.observe_authentication(
@@ -440,7 +442,7 @@ class AMZN(Service):
 
     def _repair_rejected_paired_session(self, rejected_refresh_token: str | None) -> None:
         session_path = self._session_path()
-        with exclusive_session_lock(session_path):
+        with self._session_file_lock(session_path):
             state = self._read_paired_session(session_path) if session_path.exists() else None
             if state is not None:
                 _, expires_at = self._paired_identity(state)
@@ -598,6 +600,23 @@ class AMZN(Service):
                 )
             )
         self._paired_authentication = True
+
+    @contextmanager
+    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
+        try:
+            with exclusive_session_lock(
+                path,
+                timeout=SESSION_LOCK_TIMEOUT,
+                check_active=self._check_session_wait_active,
+            ):
+                yield
+        except SessionFileBusyError:
+            raise ValueError("Timed out waiting for the Amazon session lock") from None
+
+    def _check_session_wait_active(self) -> None:
+        bridge = getattr(self, "_input_bridge", None)
+        if bridge is not None:
+            ensure_user_active(bridge)
 
     def _session_path(self) -> Path:
         value = self.config.get("session_file")
