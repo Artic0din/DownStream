@@ -302,7 +302,7 @@ def test_search_parser_allows_assignment_delimiter_inside_json_string() -> None:
         '[{"contentType":"clips","headline":"Missing Extra","link":"/missing/extras/clip"}]',
     ],
 )
-def test_search_rejects_no_usable_results_without_a_direct_match(results_json: str) -> None:
+def test_search_returns_nothing_without_usable_results_or_a_direct_match(results_json: str) -> None:
     session = FakeSession()
     session.add("GET", "https://10.com.au/missing", FakeResponse(status_code=404))
     session.add(
@@ -312,8 +312,7 @@ def test_search_rejects_no_usable_results_without_a_direct_match(results_json: s
     )
     service = make_service(title="Missing", session=session)
 
-    with pytest.raises(ValueError, match="did not include any usable results"):
-        list(service.search())
+    assert list(service.search()) == []
 
 
 def test_ten_is_discovered_with_the_v6_service_contract() -> None:
@@ -322,6 +321,10 @@ def test_ten_is_discovered_with_the_v6_service_contract() -> None:
     assert service.cli.name == "TEN"
     assert service.AUTH_METHODS == ("pairing",)
     assert service.GEOFENCE == ("au",)
+
+
+def test_search_does_not_require_a_sign_in() -> None:
+    assert TEN.ANONYMOUS_SEARCH is True
 
 
 def test_public_config_uses_current_tv_pairing_endpoints_without_private_signing() -> None:
@@ -555,6 +558,15 @@ def test_authenticate_rejects_a_session_owned_by_another_user(
         TEN._read_session_state(session_path)
 
 
+def test_authenticate_reports_broken_json_in_an_owner_only_session_file(tmp_path: Path) -> None:
+    session_path = tmp_path / "TEN.json"
+    session_path.write_text("{not json")
+    session_path.chmod(0o600)
+
+    with pytest.raises(ValueError, match="must contain valid JSON"):
+        TEN._read_session_state(session_path)
+
+
 def test_authenticate_keeps_an_unexpired_session_during_a_refresh_outage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -573,6 +585,45 @@ def test_authenticate_keeps_an_unexpired_session_during_a_refresh_outage(
 
     assert service.access_token == "access"
     assert [call[:2] for call in session.calls] == [("POST", REFRESH_URL)]
+
+
+@pytest.mark.parametrize("status_code", [408, 425, 429, 500, 503])
+def test_authenticate_keeps_an_unexpired_session_on_a_transient_refresh_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status_code: int
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 1_030},
+    )
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse(status_code=status_code))
+    service = make_service(session=session, session_file=session_path)
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+    monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("a transient status must not pair"))
+
+    service.authenticate()
+
+    assert service.access_token == "access"
+
+
+def test_forced_refresh_adopts_a_token_another_run_already_refreshed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "newer-access", "refreshToken": "newer-refresh", "expiresAt": 5_000},
+    )
+    service = make_service(session_file=session_path)
+    service.access_token = "rejected-access"
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+
+    service._ensure_fresh_access_token(force=True)
+
+    assert service.access_token == "newer-access"
+    assert service.session.calls == []
 
 
 def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
@@ -596,6 +647,29 @@ def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
 
     with pytest.raises(RequestException, match="temporary outage"):
         service.authenticate()
+
+
+@pytest.mark.parametrize(
+    "refresh_url",
+    ["http://10.com.au/api/token/refresh", "https://example.invalid/api/token/refresh"],
+)
+def test_authenticate_rejects_an_unsafe_refresh_url_before_sending_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refresh_url: str
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 900},
+    )
+    service = make_service(session_file=session_path)
+    service.config["endpoints"]["refresh"] = refresh_url
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+
+    with pytest.raises(ValueError, match="refresh URL must use HTTPS on 10.com.au") as error:
+        service.authenticate()
+
+    assert refresh_url not in str(error.value)
+    assert service.session.calls == []
 
 
 def test_request_error_reports_status_without_response_body() -> None:
@@ -999,6 +1073,26 @@ def test_movie_url_on_the_www_host_is_accepted() -> None:
 
     assert len(movies) == 1
     assert (movies[0].name, movies[0].year) == ("Example Movie", 2025)
+
+
+@pytest.mark.parametrize(
+    ("vod_title", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("Example Show - Part 1 - The Start", "Part 1 - The Start"),
+        ("Example Show - First Episode", "First Episode"),
+        ("First Episode", "First Episode"),
+    ],
+)
+def test_episode_name_strips_only_the_show_prefix(vod_title: str | None, expected: str | None) -> None:
+    service = make_service()
+
+    episode = service._episode_from_data(
+        {"id": "episode-1", "tvShow": "Example Show", "season": "1", "episode": "1", "vodTitle": vod_title}
+    )
+
+    assert episode.name == expected
 
 
 @pytest.mark.parametrize(

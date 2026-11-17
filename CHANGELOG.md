@@ -50,6 +50,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restored Disney+ saved sessions before device registration and stopped transient refresh failures from triggering login fallback.
 - Reported Stan TV pairing alongside browser cookies in service authentication metadata.
 - Made Hayu episode URLs list every season of their parent show instead of only the linked episode's season.
+- Reported the real reason when the saved 10 session file is unreadable (for example broken JSON), instead of always saying it must be a regular owner-only file.
+- Refused to send the 10 login tokens to a session-refresh address that is not HTTPS on 10.com.au.
+- Kept the full 10 episode name after the show title, so "Show - Part 1 - The Start" is named "Part 1 - The Start", and an episode with no title is left unnamed instead of named "None".
+- Let 10 search work without signing in or pairing, and made a search with no matches return an empty list instead of an error.
 - Reported 7plus TV pairing alongside browser cookies in service authentication metadata.
 - Prevented parallel Netflix jobs from corrupting shared title caches, and made Netflix replace an unreadable title cache with fresh metadata.
 

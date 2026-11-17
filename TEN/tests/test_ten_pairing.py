@@ -4,6 +4,7 @@ from collections import deque
 from typing import Any
 
 import pytest
+import requests
 
 import TEN.pairing as pairing_module
 from TEN.pairing import DevicePairing
@@ -154,3 +155,61 @@ def test_pairing_rejects_an_approved_response_without_renewable_tokens(
 
     with pytest.raises(ValueError, match="renewable session"):
         pairing.poll()
+
+
+def make_pairing(session: FakeSession, **overrides: str) -> DevicePairing:
+    return DevicePairing(
+        session,  # type: ignore[arg-type]
+        generate_url=overrides.get("generate_url", GENERATE_URL),
+        status_url=overrides.get("status_url", STATUS_URL),
+        device_identifier="device-id",
+        app_version="7.7.3",
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"generate_url": "https://example.invalid/api/device/code"},
+        {"generate_url": "http://10.com.au/api/device/code"},
+        {"status_url": "https://example.invalid/api/device/status"},
+        {"status_url": "http://10.com.au/api/device/status"},
+    ],
+)
+def test_pairing_rejects_a_non_https_or_foreign_endpoint(overrides: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="pairing.* URL is invalid") as error:
+        make_pairing(FakeSession([]), **overrides)
+
+    assert next(iter(overrides.values())) not in str(error.value)
+
+
+@pytest.mark.parametrize("status_code", [408, 425, 429, 500, 503])
+def test_pairing_poll_keeps_waiting_on_a_transient_status(monkeypatch: pytest.MonkeyPatch, status_code: int) -> None:
+    session = FakeSession([FakeResponse({"code": "abc12", "expiry": 2_000}), FakeResponse({}, status_code)])
+    monkeypatch.setattr(pairing_module.time, "time", lambda: 1_000)
+    pairing = make_pairing(session)
+    pairing.start()
+
+    assert pairing.poll() is None
+
+
+@pytest.mark.parametrize("error", [requests.Timeout("slow"), requests.ConnectionError("dropped")])
+def test_pairing_poll_keeps_waiting_when_the_connection_fails(
+    monkeypatch: pytest.MonkeyPatch, error: requests.RequestException
+) -> None:
+    session = FakeSession([FakeResponse({"code": "abc12", "expiry": 2_000}), error])
+    monkeypatch.setattr(pairing_module.time, "time", lambda: 1_000)
+    pairing = make_pairing(session)
+    pairing.start()
+
+    assert pairing.poll() is None
+
+
+@pytest.mark.parametrize("expiry", [1_000, 999])
+def test_pairing_rejects_a_code_that_has_already_expired(monkeypatch: pytest.MonkeyPatch, expiry: int) -> None:
+    session = FakeSession([FakeResponse({"code": "abc12", "expiry": expiry})])
+    monkeypatch.setattr(pairing_module.time, "time", lambda: 1_000)
+    pairing = make_pairing(session)
+
+    with pytest.raises(ValueError, match="expired pairing code"):
+        pairing.start()

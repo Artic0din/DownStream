@@ -49,6 +49,7 @@ SESSION_LOCK_TIMEOUT = 60.0
 class TEN(Service):
     GEOFENCE = ("au",)
     AUTH_METHODS = ("pairing",)
+    ANONYMOUS_SEARCH = True
 
     TITLE_RE = re.compile(
         r"^https://(?:www\.)?10\.com\.au/[a-z0-9-]+"
@@ -163,21 +164,16 @@ class TEN(Service):
 
     def _refresh_session(self, state: dict[str, object]) -> dict[str, object] | None:
         access_token, _ = self._session_identity(state)
-        refresh_token = state.get("refreshToken")
-        if not isinstance(refresh_token, str) or not refresh_token:
-            return None
-        try:
-            response = self.session.post(
-                self.config["endpoints"]["refresh"],
-                headers={"X-Network-Ten-Auth": auth_header()},
-                json={
-                    "accessToken": access_token,
-                    "refreshToken": refresh_token,
-                },
-                timeout=PAIRING_REQUEST_TIMEOUT,
-            )
-        except RequestException:
-            raise
+        refresh_url = self._provider_url(self.config["endpoints"]["refresh"], "refresh")
+        response = self.session.post(
+            refresh_url,
+            headers={"X-Network-Ten-Auth": auth_header()},
+            json={
+                "accessToken": access_token,
+                "refreshToken": state["refreshToken"],
+            },
+            timeout=PAIRING_REQUEST_TIMEOUT,
+        )
         if response.status_code in {400, 401, 403}:
             return None
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
@@ -276,9 +272,7 @@ class TEN(Service):
                 raise ValueError("TEN saved session is invalid") from None
             if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != 0o600:
                 raise PermissionError("TEN session file permissions must be 0600") from None
-            raise ValueError("TEN session file must be a regular owner-only file") from None
-        except OSError:
-            raise ValueError("TEN saved session is invalid") from None
+            raise
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)
@@ -369,8 +363,6 @@ class TEN(Service):
                 label=entry.get("contentType") if isinstance(entry.get("contentType"), str) else None,
                 url=url,
             )
-        if not seen_urls:
-            raise ValueError("TEN search metadata did not include any usable results")
 
     def get_tracks(self, title: Title_T) -> Tracks:
         playback_url = title.data.get("playbackApiEndpoint")
@@ -553,7 +545,8 @@ class TEN(Service):
         return self._episode_from_data(response)
 
     def _episode_from_data(self, episode: dict[str, Any]) -> Episode:
-        name = str(episode.get("vodTitle", "")).split(" - ")[-1] or None
+        vod_title = episode.get("vodTitle")
+        name = (vod_title.removeprefix(f"{episode.get('tvShow')} - ") if isinstance(vod_title, str) else "") or None
         return Episode(
             id_=episode.get("id"),
             service=self.__class__,
@@ -614,10 +607,7 @@ class TEN(Service):
                 f"TEN request failed with HTTP {response.status_code}",
                 response=response,
             )
-        try:
-            return response.json()
-        except ValueError:
-            return response.text.strip().lower() == "true"
+        return response.json()
 
     def _authenticated_get(self, url: str, **kwargs: Any) -> Any:
         url = self._provider_url(url, "provider request")
@@ -629,7 +619,6 @@ class TEN(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
             self._authentication_recovery_pending = False
         if response.status_code == 401:
-            authentication_rejected = True
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
             )
@@ -640,12 +629,12 @@ class TEN(Service):
             }
             self._authentication_recovery_pending = True
             response = self.session.request("GET", url, headers=retry_headers, **kwargs)
-            if authentication_rejected and 200 <= response.status_code < 300:
+            if 200 <= response.status_code < 300:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
                 )
                 self._authentication_recovery_pending = False
-            elif authentication_rejected and response.status_code == 401:
+            elif response.status_code == 401:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                 )
