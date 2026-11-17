@@ -67,7 +67,7 @@ def publish_observation_unless_logged_in(
 
     shortcut: the core's bridge refuses every observation once authenticate() returns, so services
     that report state while listing titles or recovering a session would crash in a remote session.
-    Drop those; the correct fix is for the pinned fork's bridge to accept post-login observations.
+    Drop those; the correct fix is for the fork's bridge to accept post-login observations.
     A cancelled or failed session still raises.
     """
     try:

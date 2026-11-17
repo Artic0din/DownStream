@@ -28,7 +28,7 @@ Keep runtime material in ignored private files and out of commits, pull requests
 ## Validation
 
 Each provider change must include focused synthetic tests for its public behaviour and external boundaries.
-Check imports, constructors, hooks, configuration, and service discovery against the pinned Unshackle version and the local documentation snapshot.
+Check imports, constructors, hooks, configuration, and service discovery against the installed Unshackle fork commit and the local documentation snapshot.
 Report static, synthetic, title-URL acceptance, live catalogue, track, licence, completed-download, and playback evidence separately.
 A successful import, authentication response, or manifest response is not complete live-provider acceptance.
 If Unshacklarr or Sonarr supplies a show/series page, say whether the adapter accepted that URL shape before classifying the failure as auth, DRM, or account state.

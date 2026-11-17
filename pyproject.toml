@@ -7,11 +7,13 @@ dependencies = []
 [dependency-groups]
 test = [
     "pytest>=8.3,<9",
-    "unshackle @ git+https://github.com/Artic0din/unshackle.git@f147c23b667c8a61c3aeb579ca1c22b00560641e",
+    "unshackle @ git+https://github.com/Artic0din/unshackle.git@dev",
 ]
 
 [tool.uv]
 package = false
+# No lockfile is committed, so wait a week before trusting a new third-party release.
+exclude-newer = "7 days"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -46,7 +46,7 @@ The service folder and class names must match exactly.
 Constraints for any future shared module:
 
 - Use a single `<name>.py` file.
-  A directory containing `__init__.py` is also importable, but the pinned loader discovers every `*/__init__.py` as a service candidate.
+  A directory containing `__init__.py` is also importable, but the Unshackle loader discovers every `*/__init__.py` as a service candidate.
   Directly loading another service does not import that candidate or record a load error; listing all services does, so shared packages remain unsupported without a core discovery change.
 - Hot reload (`reload_services`) works per service tag.
   A change to the shared file reloads nothing, and a changed service re-imports against the old shared module until restart.
@@ -58,17 +58,19 @@ Constraints for any future shared module:
 
 1. Confirm the provider issue and current provider contract.
 2. Write the smallest synthetic test that proves the next service behaviour.
-3. Implement against the pinned Unshackle service contract.
+3. Implement against the installed Unshackle service contract.
 4. Run focused tests and static import checks; use authorised local account material when live verification requires it.
 5. Perform authorised live checks separately and report their exact boundary.
 
-Install the pinned Unshackle 6 test environment and run the repository-wide suite:
+Install the Unshackle 6 test environment at the fork's latest `dev` commit and run the repository-wide suite:
 
 ```shell
-uv sync --python 3.13 --group test
+uv sync --python 3.13 --group test --upgrade-package unshackle
 uv run --group test pytest
 ```
 
+`uv.lock` is not committed, so nothing pins the fork; without `--upgrade-package unshackle`, uv keeps the commit from your last sync.
+Your local `uv.lock` names that commit: it is the hash after `#` in the `unshackle` source line.
 For a focused provider run, pass its test directory, such as `uv run --group test pytest NF/tests`.
 
 ## Live download evidence

@@ -325,11 +325,13 @@ TEN renews the saved session automatically and starts a new pairing when 10 Play
 
 ## Development
 
-Synthetic tests run against the pinned Unshackle 6 revision:
+Synthetic tests run against the latest `dev` commit of the Unshackle 6 fork:
 
 ```bash
 uv run pytest
 ```
+
+uv keeps the fork commit from your last sync; run `uv sync --group test --upgrade-package unshackle` to move to the newest one.
 
 For one provider, pass its test directory, such as `uv run pytest NF/tests`.
 

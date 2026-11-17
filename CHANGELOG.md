@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Pinned tests to the reviewed Unshackle fork commit `f147c23b667c8a61c3aeb579ca1c22b00560641e` that provides transient device approvals and redacted authentication lifecycle observations.
+- Stopped pinning the tests to one Unshackle fork commit: they now install the latest `dev` commit of `Artic0din/unshackle`, and `uv.lock` is no longer committed; third-party releases newer than seven days are skipped instead.
 - Applied the configured Ruff formatting baseline across the 17 files reported by the repository check.
 
 ### Fixed
