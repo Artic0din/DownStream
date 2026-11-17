@@ -37,6 +37,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Selected Hayu tracks by language again: unlabelled `und`/`unk` tracks take the show's availability language, so a `-l en` download no longer fails in track selection with "en not found in video tracks and no fallback available".
 - Labelled SBS titles with the language its catalogue publishes instead of English, and let Paramount+ and Disney+ adopt the manifest's single audio language over the hardcoded or locale-derived one.
 - Fixed Paramount+ track discovery crashing on the removed `Tracks.audios` attribute.
+- Fixed Amazon Prime Video `/detail/<name>/<ID>` links being read with the name as the title ID.
+- Stopped Amazon Prime Video listing failing on titles and episodes whose release year is 0 or negative; the year is now left unknown.
+- Stopped Amazon Prime Video TV pairing failing over device type and serial number fields that Amazon's approval response may omit and the service never uses.
+- Marked where an Amazon Prime Video recap ends, so the episode itself is no longer labelled "Recap" in chapters.
 - Restored unlabelled Disney+ device-pairing sessions before the configured credential fallback without weakening labelled account isolation.
 - Retried 7plus playback once after a confirmed paired-session rejection, adopting newer shared pairing state before retained browser cookies without reclassifying unrelated provider failures.
 - Preferred saved Paramount+ pairing over browser cookies and retried one rejected paired catalogue or media request through provider-scoped retained cookies.

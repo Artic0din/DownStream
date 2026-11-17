@@ -16,7 +16,7 @@ from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
 from unshackle.core.utilities import resolve_sort_langs
 
 
@@ -155,6 +155,18 @@ def test_parse_title_accepts_prime_video_ids_and_urls() -> None:
         AMZN.parse_title("https://amazon.evil.example/detail/0FQ3FRT54P5UTYEE2JNMN6KOEA")
 
 
+def test_parse_title_reads_the_id_after_a_detail_slug() -> None:
+    assert AMZN.parse_title("https://www.primevideo.com/detail/Rogue-One/0FQ3FRT54P5UTYEE2JNMN6KOEA") == (
+        "0FQ3FRT54P5UTYEE2JNMN6KOEA"
+    )
+    assert AMZN.parse_title("https://www.primevideo.com/detail/RogueOneStory/0FQ3FRT54P5UTYEE2JNMN6KOEA") == (
+        "0FQ3FRT54P5UTYEE2JNMN6KOEA"
+    )
+    assert AMZN.parse_title("https://www.primevideo.com/detail/0FQ3FRT54P5UTYEE2JNMN6KOEA/ref=atv_hm") == (
+        "0FQ3FRT54P5UTYEE2JNMN6KOEA"
+    )
+
+
 def test_get_titles_maps_movie_without_guessing_original_language() -> None:
     service = make_service(FakeResponse(movie_payload()))
 
@@ -180,6 +192,24 @@ def test_get_titles_maps_series_episode() -> None:
     assert titles[0].number == 1
     assert titles[0].name == "Just Add Opposites"
     assert titles[0].language is None
+
+
+@pytest.mark.parametrize("year", (0, -1))
+def test_get_titles_treats_a_non_positive_movie_year_as_unknown(year: int) -> None:
+    payload = movie_payload()
+    payload["widgets"]["productDetails"]["detail"]["releaseYear"] = year
+    service = make_service(FakeResponse(payload))
+
+    assert service.get_titles()[0].year is None
+
+
+@pytest.mark.parametrize("year", (0, -1))
+def test_get_titles_treats_a_non_positive_episode_year_as_unknown(year: int) -> None:
+    payload = series_payload()
+    payload["widgets"]["episodeList"]["episodes"][0]["detail"]["releaseYear"] = year
+    service = make_service(FakeResponse(payload))
+
+    assert service.get_titles()[0].year is None
 
 
 def test_get_titles_follows_episode_pagination() -> None:
@@ -221,6 +251,26 @@ def test_get_titles_follows_episode_pagination() -> None:
     ]
 
 
+def test_get_titles_lists_every_season_from_the_season_selector() -> None:
+    first = series_payload()
+    first["widgets"]["seasonSelector"] = [{"titleID": "0FQ3FRT54P5UTYEE2JNMN6KOEA"}, {"titleID": "SEASON2TITLEID"}]
+    second = series_payload()
+    second["widgets"]["productDetails"]["detail"]["seasonNumber"] = 2
+    second["widgets"]["episodeList"]["episodes"][0]["detail"]["catalogId"] = "amzn1.dv.gti.episode-season-2"
+    service = make_service(FakeResponse(first), FakeResponse(second))
+
+    titles = service.get_titles()
+
+    assert [(episode.season, episode.id) for episode in titles] == [
+        (1, "amzn1.dv.gti.episode-1234"),
+        (2, "amzn1.dv.gti.episode-season-2"),
+    ]
+    assert len(service.session.calls) == 2
+    season_call = service.session.calls[1]
+    assert ("titleID", "SEASON2TITLEID") in season_call[2]["params"]
+    assert [value for name, value in season_call[2]["params"] if name == "sections"] == ["Btf"]
+
+
 def test_get_titles_treats_null_episode_actions_as_no_pagination() -> None:
     payload = series_payload()
     payload["widgets"]["episodeList"]["actions"] = None
@@ -239,6 +289,32 @@ def test_get_titles_rejects_malformed_episode_actions() -> None:
 
     with pytest.raises(ValueError, match="Amazon returned invalid episode actions"):
         service.get_titles()
+
+
+def test_playback_body_requests_avc_sdr_by_default() -> None:
+    service = make_service()
+    service.track_request = SimpleNamespace(codecs=[Video.Codec.AVC], ranges=[Video.Range.SDR])
+
+    body = service._playback_body(SimpleNamespace(id="amzn1.dv.gti.movie-1234"), "envelope")
+
+    technology = body["vodPlaybackUrlsRequest"]["device"]["streamingTechnologies"]["DASH"]
+    assert technology["codecs"] == ["H264"]
+
+
+def test_playback_body_refuses_non_avc_video() -> None:
+    service = make_service()
+    service.track_request = SimpleNamespace(codecs=[Video.Codec.HEVC], ranges=[Video.Range.SDR])
+
+    with pytest.raises(ValueError, match="AVC video only"):
+        service._playback_body(SimpleNamespace(id="amzn1.dv.gti.movie-1234"), "envelope")
+
+
+def test_playback_body_refuses_non_sdr_video() -> None:
+    service = make_service()
+    service.track_request = SimpleNamespace(codecs=[], ranges=[Video.Range.HDR10])
+
+    with pytest.raises(ValueError, match="SDR video only"):
+        service._playback_body(SimpleNamespace(id="amzn1.dv.gti.movie-1234"), "envelope")
 
 
 def test_get_tracks_rejects_preroll_when_account_lacks_entitlement() -> None:
@@ -633,6 +709,48 @@ def test_get_chapters_maps_transition_ranges() -> None:
         ("Intro", "00:00:10.000"),
         ("Main Content", "00:01:10.000"),
         ("Credits", "02:00:00.000"),
+    ]
+
+
+def test_get_chapters_ends_the_recap_with_main_content() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_RECAP", "startTimeMs": 5_000, "endTimeMs": 30_000},
+                {"eventType": "END_CREDITS", "startTimeMs": 7_200_000},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Recap", "00:00:05.000"),
+        ("Main Content", "00:00:30.000"),
+        ("Credits", "02:00:00.000"),
+    ]
+
+
+def test_get_chapters_lets_an_intro_start_where_the_recap_ends() -> None:
+    service = make_service()
+    title = SimpleNamespace(
+        data={
+            "amzn_transitions": [
+                {"eventType": "SKIP_RECAP", "startTimeMs": 5_000, "endTimeMs": 30_000},
+                {"eventType": "SKIP_INTRO", "startTimeMs": 30_000, "endTimeMs": 70_000},
+            ]
+        }
+    )
+
+    chapters = service.get_chapters(title)
+
+    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+        (None, "00:00:00.000"),
+        ("Recap", "00:00:05.000"),
+        ("Intro", "00:00:30.000"),
+        ("Main Content", "00:01:10.000"),
     ]
 
 

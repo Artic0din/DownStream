@@ -25,7 +25,9 @@ def _string(value: object, label: str) -> str:
     return value
 
 
-def _positive_int(value: object, label: str) -> int:
+def positive_int(value: object, label: str) -> int:
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"Amazon returned invalid {label}")
     return value
@@ -63,8 +65,8 @@ class DevicePairing:
             raise ValueError("Amazon returned invalid pairing response") from None
         self.code = _string(payload.get("public_code"), "pairing code")
         self.private_code = _string(payload.get("private_code"), "private pairing code")
-        self.expires_in = _positive_int(payload.get("expires_in"), "pairing expiry")
-        self.interval = _positive_int(payload.get("polling_interval_in_seconds"), "polling interval")
+        self.expires_in = positive_int(payload.get("expires_in"), "pairing expiry")
+        self.interval = positive_int(payload.get("polling_interval_in_seconds"), "polling interval")
 
     def poll(self) -> JsonObject | None:
         user_agent = _string(self._device.get("user_agent"), "pairing user agent")

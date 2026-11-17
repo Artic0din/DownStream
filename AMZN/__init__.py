@@ -47,7 +47,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
-from .pairing import API_BASE, DevicePairing
+from .pairing import API_BASE, DevicePairing, positive_int
 
 
 JsonObject = dict[str, object]
@@ -113,6 +113,11 @@ def require_string(value: object, label: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Amazon returned invalid {label}")
     return value
+
+
+def release_year(value: object) -> int | None:
+    # The core raises on a year of 0 or less, so treat it as unknown.
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 class AMZN(Service):
@@ -182,8 +187,11 @@ class AMZN(Service):
         valid_host = valid_host or any(
             hostname == domain or hostname.endswith(f".{domain}") for domain in cls.COOKIE_DOMAINS
         )
-        match = re.search(r"/(?:detail|dp)/(?P<id>[^/?#]+)", parsed.path, re.IGNORECASE)
-        if parsed.scheme != "https" or not valid_host or not match or not cls.ID_RE.fullmatch(match.group("id")):
+        # An optional slug may precede the ID (/detail/<Slug>/<ID>); it can itself look like an ID.
+        match = re.search(
+            rf"/(?:detail|dp)/(?:[^/?#]+/)?(?P<id>{cls.ID_RE.pattern})(?=[/?#]|$)", parsed.path, re.IGNORECASE
+        )
+        if parsed.scheme != "https" or not valid_host or not match:
             raise ValueError("Expected an Amazon Prime Video title ID or URL")
         return match.group("id")
 
@@ -492,25 +500,22 @@ class AMZN(Service):
         refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
         pairing_config = require_object(self.config.get("pairing"), "pairing configuration")
         device = require_object(pairing_config.get("device"), "pairing device")
-        try:
-            response = self.session.post(
-                f"{API_BASE}/auth/token",
-                headers={
-                    "Accept-Language": "en-US",
-                    "Content-Type": "application/json",
-                    "User-Agent": require_string(device.get("user_agent"), "pairing user agent"),
-                },
-                json={
-                    "app_name": require_string(device.get("app_name"), "pairing app name"),
-                    "app_version": require_string(device.get("app_version"), "pairing app version"),
-                    "source_token": refresh_token,
-                    "source_token_type": "refresh_token",
-                    "requested_token_type": "access_token",
-                },
-                timeout=30,
-            )
-        except RequestException:
-            raise
+        response = self.session.post(
+            f"{API_BASE}/auth/token",
+            headers={
+                "Accept-Language": "en-US",
+                "Content-Type": "application/json",
+                "User-Agent": require_string(device.get("user_agent"), "pairing user agent"),
+            },
+            json={
+                "app_name": require_string(device.get("app_name"), "pairing app name"),
+                "app_version": require_string(device.get("app_version"), "pairing app version"),
+                "source_token": refresh_token,
+                "source_token_type": "refresh_token",
+                "requested_token_type": "access_token",
+            },
+            timeout=30,
+        )
         if response.status_code in {400, 401, 403}:
             return None
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
@@ -520,7 +525,7 @@ class AMZN(Service):
         try:
             payload = require_object(response.json(), "session refresh")
             access_token = require_string(payload.get("access_token"), "renewed access token")
-            expires_in = self._positive_int(payload.get("expires_in"), "renewed access token expiry")
+            expires_in = positive_int(payload.get("expires_in"), "renewed access token expiry")
         except (TypeError, ValueError):
             raise ValueError("Amazon returned invalid session refresh") from None
         return {
@@ -536,9 +541,7 @@ class AMZN(Service):
         bearer = require_object(tokens.get("bearer"), "paired bearer")
         access_token = require_string(bearer.get("access_token"), "paired access token")
         refresh_token = require_string(bearer.get("refresh_token"), "paired refresh token")
-        expires_in = AMZN._positive_int(bearer.get("expires_in"), "paired access token expiry")
-        extensions = require_object(session.get("extensions"), "paired extensions")
-        device = require_object(extensions.get("device_info"), "paired device")
+        expires_in = positive_int(bearer.get("expires_in"), "paired access token expiry")
         raw_cookies = require_list(tokens.get("website_cookies"), "paired website cookies")
         cookies: list[JsonObject] = []
         for raw_cookie in raw_cookies:
@@ -564,18 +567,8 @@ class AMZN(Service):
             "accessToken": access_token,
             "refreshToken": refresh_token,
             "expiresAt": int(time.time()) + expires_in,
-            "deviceType": require_string(device.get("device_type"), "paired device type"),
-            "deviceSerialNumber": require_string(device.get("device_serial_number"), "paired device serial number"),
             "cookies": cookies,
         }
-
-    @staticmethod
-    def _positive_int(value: object, label: str) -> int:
-        if isinstance(value, str) and value.isdecimal():
-            value = int(value)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ValueError(f"Amazon returned invalid {label}")
-        return value
 
     @staticmethod
     def _paired_identity(state: JsonObject) -> tuple[str, int]:
@@ -609,7 +602,7 @@ class AMZN(Service):
                     domain=require_string(cookie.get("domain"), "saved cookie domain"),
                     path=require_string(cookie.get("path"), "saved cookie path"),
                     secure=bool(cookie.get("secure")),
-                    expires=self._positive_int(cookie.get("expires"), "saved cookie expiry"),
+                    expires=positive_int(cookie.get("expires"), "saved cookie expiry"),
                 )
             )
         self._paired_authentication = True
@@ -710,11 +703,6 @@ class AMZN(Service):
                 # the show itself appears as its own card.
                 continue
             href = card["href"]
-            if href.startswith("//"):
-                # Protocol-relative hrefs would smuggle a foreign host past validation:
-                # prefixed with the primevideo.com origin, //evil.example/detail/<id> still
-                # parses as a primevideo /detail link.
-                continue
             try:
                 # urljoin, not a "://" sniff: a relative href can carry :// inside its
                 # own query string without being an absolute URL.
@@ -742,14 +730,13 @@ class AMZN(Service):
         page_type = require_string(page_context.get("subPageType"), "title type")
 
         if page_type in ("Movie", "Event"):
-            year = detail.get("releaseYear")
             return Movies(
                 [
                     Movie(
                         id_=require_string(detail.get("catalogId"), "catalog ID"),
                         service=self.__class__,
                         name=require_string(detail.get("title"), "title"),
-                        year=year if isinstance(year, int) and not isinstance(year, bool) else None,
+                        year=release_year(detail.get("releaseYear")),
                         language=None,
                         data=detail,
                         description=detail.get("synopsis") if isinstance(detail.get("synopsis"), str) else None,
@@ -795,7 +782,6 @@ class AMZN(Service):
                     sequence = require_object(episode.get("self"), "episode identity").get("sequenceNumber")
                     if not isinstance(sequence, int) or isinstance(sequence, bool):
                         raise ValueError("Amazon returned invalid episode number")
-                    year = episode_detail.get("releaseYear")
                     episodes.append(
                         Episode(
                             id_=episode_id,
@@ -804,7 +790,7 @@ class AMZN(Service):
                             season=season_number,
                             number=sequence,
                             name=require_string(episode_detail.get("title"), "episode title"),
-                            year=year if isinstance(year, int) and not isinstance(year, bool) else None,
+                            year=release_year(episode_detail.get("releaseYear")),
                             language=None,
                             data=episode,
                             description=(
@@ -1088,10 +1074,6 @@ class AMZN(Service):
         title_data["amzn_transitions"] = require_list(transition_result.get("events", []), "transition events")
         return tracks
 
-    def get_widevine_service_certificate(self, **_: object) -> str | None:
-        certificate = self.config.get("certificate")
-        return certificate if isinstance(certificate, str) and certificate else None
-
     def _licence_error_detail(self, response: object) -> str:
         """Surface Amazon's rejection reason without logging challenges, tokens, or keys."""
         try:
@@ -1159,7 +1141,6 @@ class AMZN(Service):
         status = getattr(response, "status_code", 200)
         if isinstance(status, int) and status >= 400:
             raise RuntimeError(f"Amazon {system} licence HTTP {status}{self._licence_error_detail(response)}")
-        response.raise_for_status()
         payload = require_object(response.json(), "licence response")
         if payload.get("errorsByResource") or payload.get("error"):
             raise RuntimeError(f"Amazon rejected the {system} licence request{self._licence_error_detail(response)}")
@@ -1195,13 +1176,11 @@ class AMZN(Service):
         markers: list[tuple[int, str]] = []
         for start, event in sorted(timed_events, key=lambda item: item[0]):
             event_type = event.get("eventType")
-            if event_type == "SKIP_INTRO":
-                markers.append((start, "Intro"))
+            if event_type in ("SKIP_INTRO", "SKIP_RECAP"):
+                markers.append((start, "Intro" if event_type == "SKIP_INTRO" else "Recap"))
                 end = timestamp_ms(event.get("endTimeMs"))
                 if end is not None:
                     markers.append((end, "Main Content"))
-            elif event_type == "SKIP_RECAP":
-                markers.append((start, "Recap"))
             elif event_type == "END_CREDITS":
                 markers.append((start, "Credits"))
         unique_markers: dict[int, str] = {}

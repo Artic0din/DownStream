@@ -66,6 +66,24 @@ def test_start_requests_a_short_lived_tv_code() -> None:
     }
 
 
+def test_start_accepts_whole_numbers_sent_as_strings() -> None:
+    session = FakeSession(
+        FakeResponse(
+            {
+                "public_code": "ABCDE",
+                "private_code": "private-code",
+                "expires_in": "600",
+                "polling_interval_in_seconds": "3",
+            }
+        )
+    )
+    pairing = DevicePairing(session, device=DEVICE)
+
+    pairing.start()
+
+    assert (pairing.expires_in, pairing.interval) == (600, 3)
+
+
 def test_poll_waits_while_the_code_is_unapproved() -> None:
     session = FakeSession(FakeResponse({"response": {"error": {"code": "Unauthorized"}}}, 400))
     pairing = DevicePairing(session, device=DEVICE)

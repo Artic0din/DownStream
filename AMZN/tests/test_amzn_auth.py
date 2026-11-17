@@ -87,8 +87,6 @@ def test_normalize_paired_session_maps_amazon_cookies_to_prime_video(monkeypatch
     assert state["accessToken"] == "access"
     assert state["refreshToken"] == "refresh"
     assert state["expiresAt"] == 1_700_003_600
-    assert state["deviceType"] == "android-tv-type"
-    assert state["deviceSerialNumber"] == "device-serial"
     assert state["cookies"] == [
         {
             "domain": ".primevideo.com",
@@ -99,6 +97,17 @@ def test_normalize_paired_session_maps_amazon_cookies_to_prime_video(monkeypatch
             "value": "cookie-value",
         }
     ]
+
+
+def test_approved_pairing_does_not_need_device_details() -> None:
+    payload = paired_payload()
+    del payload["extensions"]
+
+    state = AMZN._normalize_paired_session(payload)
+
+    assert state["accessToken"] == "access"
+    assert "deviceType" not in state
+    assert "deviceSerialNumber" not in state
 
 
 def test_valid_saved_pairing_is_installed_without_network(tmp_path: Path) -> None:
@@ -209,12 +218,107 @@ def test_refresh_preserves_refresh_token_and_website_cookies(tmp_path: Path) -> 
     assert calls[0]["json"]["source_token"] == "refresh"
 
 
-def test_refresh_denial_requires_pairing_again(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status_code", (400, 401, 403))
+def test_refresh_denial_requires_pairing_again(tmp_path: Path, status_code: int) -> None:
     service = make_service(tmp_path / "amazon.json")
-    response = SimpleNamespace(status_code=401)
+    response = SimpleNamespace(status_code=status_code)
     service.session.post = lambda *_args, **_kwargs: response  # type: ignore[method-assign]
 
     assert service._refresh_paired_session(AMZN._normalize_paired_session(paired_payload())) is None
+
+
+def write_saved_session(path: Path, state: dict[str, object]) -> None:
+    path.write_text(json.dumps(state))
+    path.chmod(0o600)
+
+
+def test_repair_adopts_a_newer_saved_session_without_pairing_again(tmp_path: Path) -> None:
+    session_file = tmp_path / "amazon.json"
+    newer = AMZN._normalize_paired_session(paired_payload(refresh="newer-refresh"))
+    write_saved_session(session_file, newer)
+    service = make_service(session_file)
+    service._pair_interactively = lambda: pytest.fail("a newer saved session must be adopted")  # type: ignore[method-assign]
+
+    service._repair_rejected_paired_session("rejected-refresh")
+
+    assert service._paired_authentication is True
+    assert service._paired_refresh_token == "newer-refresh"
+    assert json.loads(session_file.read_text()) == newer
+
+
+def test_repair_pairs_again_and_saves_when_the_saved_session_is_the_rejected_one(tmp_path: Path) -> None:
+    session_file = tmp_path / "amazon.json"
+    write_saved_session(session_file, AMZN._normalize_paired_session(paired_payload(refresh="rejected-refresh")))
+    service = make_service(session_file)
+    service._pair_interactively = lambda: paired_payload(refresh="repaired-refresh")  # type: ignore[method-assign]
+
+    service._repair_rejected_paired_session("rejected-refresh")
+
+    assert service._paired_refresh_token == "repaired-refresh"
+    assert json.loads(session_file.read_text())["refreshToken"] == "repaired-refresh"
+
+
+def test_pairing_waits_with_the_provider_timeout_and_interval(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    code_response = SimpleNamespace(
+        status_code=200,
+        json=lambda: {
+            "public_code": "ABCDE",
+            "private_code": "private-code",
+            "expires_in": 600,
+            "polling_interval_in_seconds": 3,
+        },
+    )
+    service.session.post = lambda *_args, **_kwargs: code_response  # type: ignore[method-assign]
+    calls: list[tuple[str, object, float, float]] = []
+
+    def wait_for_approval(message: str, poll: object, *, timeout: float, interval: float) -> dict[str, object]:
+        calls.append((message, poll, timeout, interval))
+        return paired_payload()
+
+    service.wait_for_approval = wait_for_approval  # type: ignore[method-assign]
+
+    assert service._pair_interactively() == paired_payload()
+    message, poll, timeout, interval = calls[0]
+    assert "ABCDE" in message
+    assert (timeout, interval) == (600, 3)
+    assert getattr(poll, "__name__", "") == "poll"
+
+
+
+def test_refresh_refusal_pairs_again_and_saves_the_new_session(tmp_path: Path) -> None:
+    session_file = tmp_path / "amazon.json"
+    state = AMZN._normalize_paired_session(paired_payload())
+    state["expiresAt"] = 0
+    write_saved_session(session_file, state)
+    service = make_service(session_file)
+    service._refresh_paired_session = lambda _state: None  # type: ignore[method-assign]
+    service._pair_interactively = lambda: paired_payload(refresh="repaired-refresh")  # type: ignore[method-assign]
+
+    service._ensure_fresh_paired_session()
+
+    assert json.loads(session_file.read_text())["refreshToken"] == "repaired-refresh"
+
+
+@pytest.mark.parametrize("status_code", (408, 425, 429, 500, 503))
+def test_refresh_temporary_http_failure_is_retryable(tmp_path: Path, status_code: int) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.session.post = lambda *_args, **_kwargs: SimpleNamespace(status_code=status_code)  # type: ignore[method-assign]
+
+    with pytest.raises(requests.RequestException):
+        service._refresh_paired_session(AMZN._normalize_paired_session(paired_payload()))
+
+
+def test_refresh_transport_failure_is_retryable(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "amazon.json")
+
+    def post(*_args: object, **_kwargs: object) -> requests.Response:
+        raise requests.ConnectionError("network unavailable")
+
+    service.session.post = post  # type: ignore[method-assign]
+
+    with pytest.raises(requests.RequestException):
+        service._refresh_paired_session(AMZN._normalize_paired_session(paired_payload()))
 
 
 def test_rejected_paired_home_repairs_and_retries_once(tmp_path: Path) -> None:
