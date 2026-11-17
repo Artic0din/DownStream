@@ -20,7 +20,14 @@ import click
 from langcodes import Language
 from requests import Response
 
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -421,9 +428,7 @@ class HMAX(Service):
         path = Path(configured_path).expanduser()
         if not path.is_absolute():
             raise ValueError("HMAX session_file must be an absolute path")
-        repository = Path(__file__).resolve().parent.parent
-        if path.resolve().is_relative_to(repository):
-            raise ValueError("HMAX session_file must be outside this repository")
+        ensure_outside_repository(path, "HMAX session_file must be outside this repository")
         return path
 
     @staticmethod

@@ -15,7 +15,14 @@ from urllib.parse import urlsplit
 import click
 from requests import HTTPError, RequestException
 
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -249,12 +256,8 @@ class TEN(Service):
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("TEN session_file must be an absolute path")
-        repository_root = Path(__file__).resolve().parents[1]
-        try:
-            path.resolve(strict=False).relative_to(repository_root)
-        except ValueError:
-            return path
-        raise ValueError("TEN session_file must be outside the service repository")
+        ensure_outside_repository(path, "TEN session_file must be outside the service repository")
+        return path
 
     @staticmethod
     def _read_session_state(session_path: Path) -> dict[str, object] | None:

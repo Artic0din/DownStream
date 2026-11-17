@@ -31,7 +31,14 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Tracks, Video
 from unshackle.core.utilities import is_close_match
 
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
 
@@ -585,9 +592,7 @@ class PMTP(Service):
         if not isinstance(value, str) or not value:
             raise ValueError("Configure services.PMTP.session_file before pairing Paramount+")
         path = Path(value).expanduser().resolve(strict=False)
-        repository_root = Path(__file__).resolve().parent.parent
-        if path == repository_root or repository_root in path.parents:
-            raise ValueError("Paramount+ session_file must be outside the service repository")
+        ensure_outside_repository(path, "Paramount+ session_file must be outside the service repository")
         return path
 
     @contextmanager

@@ -1176,3 +1176,19 @@ def test_chapters_omit_unverified_ad_timeline() -> None:
 
     assert chapters == []
     assert session.calls == []
+
+
+def test_session_file_inside_the_repository_is_rejected() -> None:
+    service = object.__new__(TEN)
+    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
+
+    with pytest.raises(ValueError, match="outside the service repository"):
+        service._session_path()
+
+
+def test_relative_session_file_is_rejected() -> None:
+    service = object.__new__(TEN)
+    service.config = {"session_file": "session.json"}
+
+    with pytest.raises(ValueError, match="absolute path"):
+        service._session_path()

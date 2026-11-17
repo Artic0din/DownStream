@@ -26,7 +26,14 @@ from langcodes.tag_parser import LanguageTagError
 from requests import RequestException, Response
 from requests.cookies import create_cookie
 
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -625,9 +632,7 @@ class AMZN(Service):
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("AMZN session_file must be an absolute path")
-        repository_root = Path(__file__).resolve().parents[1]
-        if path.resolve(strict=False).is_relative_to(repository_root):
-            raise ValueError("AMZN session_file must be outside the service repository")
+        ensure_outside_repository(path, "AMZN session_file must be outside the service repository")
         return path
 
     @staticmethod

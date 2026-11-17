@@ -1408,3 +1408,11 @@ def test_session_wait_check_still_stops_a_cancelled_run() -> None:
 
     with pytest.raises(RuntimeError, match="cancelled"):
         service._check_session_wait_active()
+
+
+def test_session_file_inside_the_repository_is_rejected() -> None:
+    service = object.__new__(SEVEN)
+    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
+
+    with pytest.raises(ValueError, match="outside this repository"):
+        service._session_path()

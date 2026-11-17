@@ -27,7 +27,14 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 
 JsonObject = dict[str, object]
@@ -155,7 +162,9 @@ class AUBC(Service):
         configured_path = self.config.get("session_file")
         if not isinstance(configured_path, str) or not configured_path:
             raise ValueError("Configure services.AUBC.session_file before pairing ABC iview")
-        return Path(configured_path).expanduser()
+        path = Path(configured_path).expanduser()
+        ensure_outside_repository(path, "AUBC session_file must be outside this repository")
+        return path
 
     @contextmanager
     def _session_file_lock(self, path: Path) -> Generator[None, None, None]:

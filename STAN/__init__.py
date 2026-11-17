@@ -36,6 +36,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 from session_files import (
+    ensure_outside_repository,
     ensure_user_active,
     SessionFileLock,
     SessionFileLockError,
@@ -428,7 +429,9 @@ class STAN(Service):
         configured = self.config.get("session_file")
         if not isinstance(configured, str) or not configured:
             return None
-        return Path(configured).expanduser()
+        path = Path(configured).expanduser()
+        ensure_outside_repository(path, "STAN session_file must be outside this repository")
+        return path
 
     def _check_session_wait_active(self) -> None:
         bridge = getattr(self, "_input_bridge", None)

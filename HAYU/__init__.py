@@ -28,7 +28,13 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
-from session_files import ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
@@ -229,7 +235,11 @@ class HAYU(Service):
 
     def _session_path(self) -> Path | None:
         value = self.config.get("session_file")
-        return Path(value).expanduser() if isinstance(value, str) and value else None
+        if not isinstance(value, str) or not value:
+            return None
+        path = Path(value).expanduser()
+        ensure_outside_repository(path, "HAYU session_file must be outside this repository")
+        return path
 
     def _read_paired_state(self) -> JsonObject | None:
         path = self._session_path()

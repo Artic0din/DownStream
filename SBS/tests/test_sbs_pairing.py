@@ -445,3 +445,11 @@ def test_authenticate_rejects_a_session_owned_by_another_user(
 
     with pytest.raises(ValueError, match="private 0600 file"):
         SBS._read_session_state(session_file)
+
+
+def test_session_file_inside_the_repository_is_rejected() -> None:
+    service = object.__new__(SBS)
+    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
+
+    with pytest.raises(ValueError, match="outside this repository"):
+        service._session_path()

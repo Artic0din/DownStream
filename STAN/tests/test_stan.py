@@ -5304,3 +5304,11 @@ def test_retry_logs_do_not_carry_the_session_token(retry_log_messages) -> None:
 
     assert any("/streams" in message for message in messages)
     assert not any("fake-stan-token" in message for message in messages)
+
+
+def test_session_file_inside_the_repository_is_rejected() -> None:
+    service = object.__new__(STAN)
+    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
+
+    with pytest.raises(ValueError, match="outside this repository"):
+        service._session_state_path()

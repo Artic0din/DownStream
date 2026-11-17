@@ -11,6 +11,7 @@ import pytest
 
 from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
+    ensure_outside_repository,
     ensure_user_active,
     exclusive_session_lock,
     read_private_json,
@@ -183,3 +184,24 @@ def test_write_private_json_does_not_close_transferred_descriptor_on_directory_s
         write_private_json(session_path, {"saved": True})
 
     assert explicit_close_calls == []
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("relative", ["session.json", "nested/session.json", "."])
+def test_ensure_outside_repository_rejects_paths_inside_the_repository(relative: str) -> None:
+    with pytest.raises(ValueError, match="keep it out"):
+        ensure_outside_repository(REPOSITORY_ROOT / relative, "keep it out")
+
+
+def test_ensure_outside_repository_rejects_a_symlink_into_the_repository(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(REPOSITORY_ROOT)
+
+    with pytest.raises(ValueError, match="keep it out"):
+        ensure_outside_repository(link / "session.json", "keep it out")
+
+
+def test_ensure_outside_repository_accepts_a_path_outside_the_repository(tmp_path: Path) -> None:
+    ensure_outside_repository(tmp_path / "session.json", "keep it out")

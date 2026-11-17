@@ -16,7 +16,14 @@ import click
 import requests
 from langcodes import Language
 
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -253,9 +260,7 @@ class SBS(Service):
         if not isinstance(configured_path, str) or not configured_path:
             raise ValueError("Configure services.SBS.session_file before pairing SBS")
         path = Path(configured_path).expanduser()
-        repository = Path(__file__).resolve().parent.parent
-        if path.resolve().is_relative_to(repository):
-            raise ValueError("SBS session_file must be outside this repository")
+        ensure_outside_repository(path, "SBS session_file must be outside this repository")
         return path
 
     @staticmethod

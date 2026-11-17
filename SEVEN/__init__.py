@@ -26,7 +26,14 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 
@@ -160,7 +167,11 @@ class SEVEN(Service):
 
     def _session_path(self) -> Path | None:
         value = self.config.get("session_file")
-        return Path(value).expanduser() if isinstance(value, str) and value else None
+        if not isinstance(value, str) or not value:
+            return None
+        path = Path(value).expanduser()
+        ensure_outside_repository(path, "SEVEN session_file must be outside this repository")
+        return path
 
     def _login_cookie(self) -> Cookie | None:
         return next(

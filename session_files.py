@@ -113,14 +113,11 @@ class SessionFileLock:
 
     def _acquire_process(self, deadline: float, check_active: Callable[[], None] | None) -> int | None:
         self._session_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(
-                self._lock_path,
-                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
-        except OSError:
-            raise
+        descriptor = os.open(
+            self._lock_path,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
         try:
             file_stat = os.fstat(descriptor)
             if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid != os.geteuid():
@@ -243,3 +240,15 @@ def write_private_json(session_path: Path, state: Mapping[str, object]) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parent
+
+
+def ensure_outside_repository(session_path: Path, message: str) -> None:
+    """Raise ValueError(message) when the session path resolves inside this repository.
+
+    A token file in the working tree is one `git add -A` away from being committed.
+    """
+    if session_path.resolve(strict=False).is_relative_to(_REPOSITORY_ROOT):
+        raise ValueError(message)

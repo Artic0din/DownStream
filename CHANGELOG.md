@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Kept Hayu playback and licence tokens out of the HTTP retry and debug log lines that printed the full request URL when a connection failed and was retried.
 - Kept the Netflix account password, email and login cookies out of the HTTP retry and debug log lines that printed the full login request URL when a connection failed and was retried.
 - Stopped Amazon Prime Video, HBO Max, SBS and 10 waiting up to 31 minutes on a busy session file: they now give up after 60 seconds with a clear error naming the service, and a cancelled job stops waiting at once.
+- Refused a `session_file` inside the Molt repository for Disney+, ABC iview, 9Now, 7plus, Hayu and Stan, so a login token and its lock file can no longer be created where `git add -A` would stage them.
 - Restored Binge, Disney+, Stan, Paramount+, 7plus, Hayu, Netflix, 9Now and ABC iview listing in the API, where the no-user bridge failed the session lock's activity check and every refresh reported "this login needs the user".
 - Selected Hayu tracks by language again: unlabelled `und`/`unk` tracks take the show's availability language, so a `-l en` download no longer fails in track selection with "en not found in video tracks and no fallback available".
 - Labelled SBS titles with the language its catalogue publishes instead of English, and let Paramount+ and Disney+ adopt the manifest's single audio language over the hardcoded or locale-derived one.

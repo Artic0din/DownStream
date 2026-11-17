@@ -25,7 +25,14 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
-from session_files import SessionFileBusyError, ensure_user_active, exclusive_session_lock, read_private_json, write_private_json
+from session_files import (
+    SessionFileBusyError,
+    ensure_outside_repository,
+    ensure_user_active,
+    exclusive_session_lock,
+    read_private_json,
+    write_private_json,
+)
 
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
 
@@ -209,7 +216,9 @@ class NINE(Service):
         configured_path = self.config.get("session_file")
         if not isinstance(configured_path, str) or not configured_path:
             raise ValueError("Configure services.NINE.session_file before pairing 9Now")
-        return Path(configured_path).expanduser()
+        path = Path(configured_path).expanduser()
+        ensure_outside_repository(path, "NINE session_file must be outside this repository")
+        return path
 
     @contextmanager
     def _session_file_lock(self, path: Path) -> Generator[None, None, None]:

@@ -219,3 +219,11 @@ def test_authenticate_repairs_a_remotely_unlinked_device(
         "repairing",
         "authenticated",
     ]
+
+
+def test_session_file_inside_the_repository_is_rejected() -> None:
+    service = object.__new__(AUBC)
+    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
+
+    with pytest.raises(ValueError, match="outside this repository"):
+        service._session_path()

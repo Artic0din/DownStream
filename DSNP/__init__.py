@@ -28,6 +28,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapter, Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 from session_files import (
+    ensure_outside_repository,
     ensure_user_active,
     SessionFileLock,
     exclusive_session_lock,
@@ -310,7 +311,9 @@ class DSNP(Service):
         configured = self.config.get("session_file")
         if not isinstance(configured, str) or not configured:
             return None
-        return Path(configured).expanduser()
+        path = Path(configured).expanduser()
+        ensure_outside_repository(path, "DSNP session_file must be outside this repository")
+        return path
 
     def _restore_session(self, client_key: str, *, account: str | None = None) -> tuple[JsonObject, str] | None:
         path = self._session_path()

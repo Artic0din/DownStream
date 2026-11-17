@@ -52,7 +52,7 @@ Constraints for any future shared module:
   A change to the shared file reloads nothing, and a changed service re-imports against the old shared module until restart.
 - The services directory is inserted ahead of the standard library and `site-packages`, so give the module a name neither uses.
 
-Nothing is extracted yet; the per-service `require_*` copies stay until a later change extracts them.
+`session_files.py` is the one extracted module; the per-service `require_*` copies stay until a later change extracts them.
 
 ## Development sequence
 

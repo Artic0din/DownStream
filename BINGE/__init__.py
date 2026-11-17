@@ -31,6 +31,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Tracks
 
 from session_files import (
+    ensure_outside_repository,
     ensure_user_active,
     SessionFileBusyError as _SessionFileBusyError,
     SessionFileLockError as _SessionFileLockError,
@@ -418,10 +419,10 @@ class BINGE(Service):
         if not isinstance(configured_path, str) or not configured_path:
             raise ValueError("Binge requires a private session_file in the user configuration")
         session_path = Path(configured_path).expanduser()
-        repository_root = Path(__file__).resolve().parents[1]
-        resolved_path = session_path.resolve()
-        if resolved_path == repository_root or repository_root in resolved_path.parents or session_path.is_symlink():
-            raise ValueError("Binge session_file must be a regular path outside this repository")
+        message = "Binge session_file must be a regular path outside this repository"
+        if session_path.is_symlink():
+            raise ValueError(message)
+        ensure_outside_repository(session_path, message)
         return session_path
 
     @staticmethod

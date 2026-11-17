@@ -1946,3 +1946,11 @@ def test_playback_retry_logs_do_not_carry_the_mpx_token(retry_log_messages) -> N
     assert any("/release" in message for message in messages)
     assert any("/wv" in message for message in messages)
     assert not any("fake-hayu-auth" in message or "fake-hayu-token" in message for message in messages)
+
+
+def test_session_file_inside_the_repository_is_rejected() -> None:
+    service = object.__new__(HAYU)
+    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
+
+    with pytest.raises(ValueError, match="outside this repository"):
+        service._session_path()
