@@ -619,15 +619,21 @@ class TestRegionOverride:
         assert service.client.headers["User-Agent"] == config_map["user_agent"]
         assert calls == []
 
-    def test_region_override_fr_uses_intl_secret_and_agent(self) -> None:
-        config_map = self.service_config()
+    def test_region_override_fr_is_refused(self) -> None:
         calls, probe = self.make_probe()
         with patch.object(requests.Session, "request", probe):
-            service = PMTP(self.make_ctx(config_map), title="landman", region="fr")
-        assert service.region == "FR"
+            with pytest.raises(EnvironmentError, match="Unknown region 'fr'"):
+                PMTP(self.make_ctx(self.service_config()), title="landman", region="fr")
+        assert calls == []
+
+    def test_detected_country_fr_maps_to_intl(self) -> None:
+        config_map = self.service_config()
+        calls, probe = self.make_probe({"region": "FR"})
+        with patch.object(requests.Session, "request", probe):
+            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
+        assert service.region == "INTL"
         assert service.app_secret == config_map["app_secret_int"]
         assert service.client.headers["User-Agent"] == config_map["user_agent_int"]
-        assert calls == []
 
     def test_region_override_intl(self) -> None:
         config_map = self.service_config()

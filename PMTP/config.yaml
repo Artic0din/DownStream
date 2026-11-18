@@ -41,19 +41,6 @@ regions:
       pr_license: 'https://cbsi.live.ott.irdeto.com/playready/rightsmanager.asmx'
       search: 'https://www.paramountplus.com/apps-api/v3.1/androidphone/contentsearch/search.json'
 
-
-  FR:
-    base_url: https://www.paramountplus.com
-    endpoints:
-      login_status: 'https://www.paramountplus.com/apps-api/v3.0/androidphone/login/status.json'
-      movie: 'https://www.paramountplus.com/apps-api/v3.0/androidphone/movies/{title_id}.json'
-      shows: 'https://www.paramountplus.com/apps-api/v3.0/androidphone/shows/slug/{title}.json'
-      menu: 'https://www.paramountplus.com/apps-api/v3.0/androidphone/shows/{show_id}/menu.json'
-      irdeto_session: 'https://www.paramountplus.com/apps-api/v3.3/androidphone/irdeto-control/session-token.json'
-      single_video: 'https://www.paramountplus.com/apps-api/v2.0/androidphone/video/cid/{content_id}.json'
-      wv_license: 'https://cbsi.live.ott.irdeto.com/widevine/getlicense'
-      pr_license: 'https://cbsi.live.ott.irdeto.com/playready/rightsmanager.asmx'
-      search: 'https://www.paramountplus.com/apps-api/v3.1/androidphone/contentsearch/search.json'
   INTL:
     base_url: https://www.intl.paramountplus.com
     endpoints:

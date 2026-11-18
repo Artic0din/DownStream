@@ -293,7 +293,7 @@ Open <https://www.paramountplus.com/activate/androidtv/>, sign in, and enter the
 Later runs reuse the saved `CBS_COM` session.
 If Paramount rejects it during login, PMTP tries exported cookies once before starting a new pairing.
 A paired catalogue or media API request rejected with HTTP 401 switches once to exported cookies and retries that request without replacing the saved pairing.
-The region is detected from your IP address; override it with `-r/--region` (`us`, `intl`, or `fr`).
+The region is detected from your IP address; override it with `-r/--region` (`us` or `intl`).
 Pass `-c/--clips` to download clips instead of full episodes.
 
 ### NINE

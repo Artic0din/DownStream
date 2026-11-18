@@ -118,7 +118,7 @@ class PMTP(Service):
     @staticmethod
     @click.command(name="PMTP", short_help="https://paramountplus.com")
     @click.argument("title", type=str, required=True)
-    @click.option("-r", "--region", default=None, help="Specify region (us, intl, fr). Auto-detects if omitted.")
+    @click.option("-r", "--region", default=None, help="Specify region (us, intl). Auto-detects if omitted.")
     @click.option("-c", "--clips", is_flag=True, default=False, help="Download clips instead of full episodes")
     @click.pass_context
     def cli(ctx, **kwargs):
@@ -193,13 +193,13 @@ class PMTP(Service):
             # Failed outside the handler: a guessed US platform would send a
             # non-US account to the wrong endpoints with the wrong secret.
             if self.country is None:
-                self._fail(" - Could not detect the Paramount+ region. Run it again with -r/--region us, intl or fr.")
+                self._fail(" - Could not detect the Paramount+ region. Run it again with -r/--region us or intl.")
             self.log.info(f" + Detected region: {self.country}")
 
             if self.country not in self.GEOFENCE:
                 self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
 
-            self._apply_region({"US": "US", "FR": "FR"}.get(self.country, "INTL"))
+            self._apply_region("US" if self.country == "US" else "INTL")
 
         self.session.headers.update({"User-Agent": self.client.headers["User-Agent"]})
 
@@ -211,8 +211,6 @@ class PMTP(Service):
 
         if self.region in regions:
             region_key = self.region
-        elif self.region == "FR":
-            region_key = "FR"
         else:
             region_key = "INTL" if "INTL" in regions else "US" if "US" in regions else list(regions.keys())[0]
 
@@ -227,7 +225,7 @@ class PMTP(Service):
         # P0: irdeto session cache (content_id → response dict)
         self._session_cache: dict = {}
 
-    _REGION_OVERRIDES = {"us": "US", "intl": "INTL", "fr": "FR"}
+    _REGION_OVERRIDES = {"us": "US", "intl": "INTL"}
 
     def _map_region_override(self, value: Optional[str]) -> Optional[str]:
         """Map a -r/--region value to a region key, or None to auto-detect."""
@@ -235,11 +233,11 @@ class PMTP(Service):
             return None
         mapped = self._REGION_OVERRIDES.get(value.strip().lower())
         if not mapped:
-            self._fail(f" - Unknown region '{value}'. Use us, intl or fr.")
+            self._fail(f" - Unknown region '{value}'. Use us or intl.")
         return mapped
 
     def _apply_region(self, region: str) -> None:
-        """Select a region's app secret and user agent (US vs the INTL/FR platform)."""
+        """Select a region's app secret and user agent (US vs the INTL platform)."""
         self.region = region
         secret_key = "app_secret_us" if region == "US" else "app_secret_int"
         self.app_secret = self.config.get(secret_key)

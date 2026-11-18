@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Removed
 
 - Removed the hourly Amazon Prime Video bearer renewal: Amazon never receives that token, the saved website cookies authenticate on their own, so an AMZN session older than an hour no longer makes a renewal request, and existing session files keep working.
+- Removed the Paramount+ France region: `-r fr` is now refused as an unknown region, and a detected country of `FR` uses the international platform like any other non-US country.
 - Removed the Binge session import (`python -m BINGE.bootstrap`); first sign-in uses the device pairing the adapter starts on the first run, and existing session files keep working.
 
 ### Fixed
