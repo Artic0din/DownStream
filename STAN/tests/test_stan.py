@@ -12,6 +12,7 @@ import time
 import weakref
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 from uuid import UUID
 
@@ -20,7 +21,8 @@ import pytest
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
-from unshackle.core.service import TrackRequest
+from unshackle.core.cdm.detect import cdm_type_stub
+from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.tracks import Tracks, Video
@@ -161,6 +163,7 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance._stream_cleanups = []
     instance._fallback_cookies = None
     instance._authentication_recovery_pending = None
+    instance.drm_system = "widevine"
     return instance
 
 
@@ -2836,6 +2839,115 @@ def test_paired_tracks_request_the_android_tv_stream_body(monkeypatch: Any, tmp_
     assert data["jwToken"] == "synthetic-playback-token"
     # The form body must override the session-level JSON content type.
     assert stream_call[2]["headers"] == {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+
+
+@pytest.mark.parametrize("paired", [True, False])
+@pytest.mark.parametrize("drm_system", ["widevine", "playready"])
+def test_stream_request_names_the_drm_system_of_the_configured_cdm(
+    monkeypatch: Any, drm_system: str, paired: bool
+) -> None:
+    program = {
+        "id": "7777",
+        "title": "Example",
+        "programType": "movie",
+        "audioTracks": [{"type": "main", "language": {"iso": "en"}}],
+    }
+    playback = {
+        "concurrency": {"lockID": "lock", "lockSequenceToken": 1, "updateInterval": 30},
+        "media": {
+            "videoUrl": "https://stream.stan.video/example/manifest.mpd",
+            "format": "dash",
+            "drm": {"licenseServerUrl": "https://license.example.test", "customData": "synthetic"},
+        },
+    }
+    instance = service("7777", [StubResponse(program), StubResponse(playback)])
+    instance._paired = paired
+    instance._paired_profile_id = "paired-profile"
+    instance._paired_device_id = "paired-device"
+    instance._device_id = "paired-client"
+    instance.drm_system = drm_system
+    instance.track_request.codecs = [Video.Codec.AVC]
+    title = Movie("7777", STAN, "Example", data={})
+
+    class DummyLease:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def request_close(self) -> None:
+            return None
+
+    class DummyManifest:
+        manifest = Element("MPD")
+
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr(stan_module, "StreamLease", DummyLease)
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: DummyManifest())
+
+    instance.get_tracks(title)
+
+    stream_call = instance.session.calls[1]
+    body = stream_call[2]["data"] if paired else stream_call[2]["params"]
+    assert body["capabilities.drm"] == drm_system
+
+
+@pytest.mark.parametrize(
+    ("cdm_type", "expected"),
+    [("playready", "playready"), ("widevine", "widevine"), (None, "widevine")],
+)
+def test_the_drm_system_follows_the_cdm_the_run_loaded(monkeypatch: Any, cdm_type: str | None, expected: str) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    cdm = cdm_type_stub(cdm_type) if cdm_type else None
+    ctx = SimpleNamespace(obj=SimpleNamespace(cdm=cdm))
+
+    assert STAN(ctx, "7777").drm_system == expected
+
+
+def test_playready_licence_posts_the_soap_challenge_with_the_provider_header() -> None:
+    licence_xml = b"<soap:Envelope>synthetic-licence</soap:Envelope>"
+    instance = service("7777", [StubResponse(None, content=licence_xml, content_type="text/xml; charset=utf-8")])
+    title = Movie(
+        "7777",
+        STAN,
+        "Example",
+        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/rights", "customData": "pr"}}},
+    )
+    track = Video(url="https://stream.example.test/video", language="en")
+
+    result = instance.get_playready_license(
+        challenge=b"<soap:Envelope>challenge</soap:Envelope>", title=title, track=track
+    )
+
+    assert result == licence_xml
+    call = instance.session.calls[0]
+    assert call[1] == "https://license.example.test/rights"
+    assert call[2]["data"] == b"<soap:Envelope>challenge</soap:Envelope>"
+    assert call[2]["headers"] == {
+        "Content-Type": "text/xml; charset=UTF-8",
+        "SOAPAction": "http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense",
+        "dt-custom-data": "pr",
+    }
+
+
+@pytest.mark.parametrize("method", ["get_widevine_license", "get_playready_license"])
+def test_a_refused_licence_names_the_http_status(method: str) -> None:
+    instance = service("7777", [StubResponse({"error": "synthetic-secret-detail"}, status_code=400)])
+    title = Movie(
+        "7777",
+        STAN,
+        "Example",
+        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/x", "customData": "secret-data"}}},
+    )
+    track = Video(url="https://stream.example.test/video", language="en")
+
+    with pytest.raises(ValueError, match=r"Stan license request failed \(HTTP 400\)") as raised:
+        getattr(instance, method)(challenge=b"challenge", title=title, track=track)
+
+    assert "secret" not in str(raised.value)
 
 
 def test_paired_stream_denial_rebuilds_its_form_after_repair(monkeypatch: Any, tmp_path: Path) -> None:
@@ -5548,7 +5660,6 @@ def test_pairing_start_reports_exhausted_retries_as_a_value_error() -> None:
     pairing._session = RetryExhaustedSession()
     with pytest.raises(ValueError, match="Stan network request failed"):
         pairing.start()
-
 
 
 def test_a_rejected_session_file_is_named_in_one_warning(

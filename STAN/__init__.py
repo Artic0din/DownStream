@@ -29,6 +29,7 @@ from pywidevine.pssh import PSSH
 
 from unshackle.core.constants import AnyTrack
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
+from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
@@ -81,6 +82,12 @@ TV_DEVICE = {
     "screenSize": "1920x1080",
     "colorSpace": "sdr",
     "timezone": "Australia/Melbourne",
+}
+
+# Stan's PlayReady licence endpoint is a SOAP service and refuses a bare challenge.
+PLAYREADY_LICENSE_HEADERS = {
+    "Content-Type": "text/xml; charset=UTF-8",
+    "SOAPAction": "http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense",
 }
 
 # Seconds a session operation waits for another run's session-file lock before
@@ -166,7 +173,7 @@ def require_int(value: object, name: str) -> int:
 
 
 class STAN(Service):
-    """Fetch Stan Australia metadata and Widevine DASH tracks.
+    """Fetch Stan Australia metadata and Widevine or PlayReady DASH tracks.
 
     Authenticates with an exported browser cookie, a stored stan.com.au/activate
     paired TV session, or a fresh activation code when neither exists.
@@ -216,6 +223,10 @@ class STAN(Service):
         self._stream_cleanups: list[weakref.finalize] = []
         self._fallback_cookies: CookieJar | None = None
         self._authentication_recovery_pending: tuple[str, int] | None = None
+        # Stan packages a stream for the one DRM system the request names,
+        # and some titles carry no Widevine packaging at all, so the request
+        # must follow the CDM this run loaded.
+        self.drm_system = "playready" if is_playready_cdm(getattr(ctx.obj, "cdm", None)) else "widevine"
         super().__init__(ctx)
 
     def observe_authentication(self, observation: AuthenticationObservation) -> None:
@@ -1436,7 +1447,7 @@ class STAN(Service):
                     "quality": "high",
                     "format": "dash",
                     "capabilities.audioCodec": TV_DEVICE["audioCodec"],
-                    "capabilities.drm": "widevine",
+                    "capabilities.drm": self.drm_system,
                     "capabilities.screenSize": TV_DEVICE["screenSize"],
                     "capabilities.videoCodec": video_codec,
                     "clientId": client_id,
@@ -1466,7 +1477,7 @@ class STAN(Service):
                     "clientId": client_id,
                     "cid": str(uuid.uuid4()),
                     "format": "dash",
-                    "capabilities.drm": "widevine",
+                    "capabilities.drm": self.drm_system,
                     "player": "html5",
                     "quality": "high",
                     "stanName": "Stan-Web",
@@ -1537,6 +1548,12 @@ class STAN(Service):
         return Chapters(parsed)
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        return self._license(challenge, title, track, {})
+
+    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        return self._license(challenge, title, track, PLAYREADY_LICENSE_HEADERS)
+
+    def _license(self, challenge: bytes, title: Title_T, track: AnyTrack, headers: Mapping[str, str]) -> bytes:
         title_data = require_object(title.data, "title data")
         track_data = require_object(track.data, "track data")
         playback = require_object(track_data.get("stan_playback", title_data.get("playback")), "playback data")
@@ -1547,7 +1564,7 @@ class STAN(Service):
             response = self.session.post(
                 license_url,
                 data=challenge,
-                headers={"dt-custom-data": custom_data},
+                headers={**headers, "dt-custom-data": custom_data},
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
@@ -1556,6 +1573,8 @@ class STAN(Service):
             payload = require_object(response.json(), "license response")
             encoded = require_string(payload.get("license"), "license response")
             return base64.b64decode(encoded, validate=True)
+        except requests.HTTPError as error:
+            raise ValueError(f"Stan license request failed (HTTP {error.response.status_code})") from None
         except (requests.RequestException, ValueError, TypeError, binascii.Error, json.JSONDecodeError):
             raise ValueError("Stan license request failed") from None
 

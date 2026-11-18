@@ -70,7 +70,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SBS` | SBS On Demand | ✗ | ✗ | ✓ | ✗ | ✗ |
 | `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✓ | ✗ |
-| `STAN` | Stan | ✓ | ✗ | ✓ | ✓ | ✗ |
+| `STAN` | Stan | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
 
 - BINGE authenticates with a private session file created by its device pairing, not with cookies or a stored password.
@@ -81,7 +81,7 @@ When developing locally, use the absolute path to your checkout instead.
 - SBS authenticates with Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - TEN authenticates with TV pairing stored in a private session file.
-- AMZN, DSNP, HMAX, NINE, and PMTP pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
+- AMZN, DSNP, HMAX, NINE, PMTP, and STAN pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
 - ATVP, AUBC, BINGE, HAYU, and NINE search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
 
