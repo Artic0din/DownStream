@@ -1119,21 +1119,36 @@ class NF(Service):
 
     def get_chapters(self, title: Title_T) -> Chapters:
         data = require_object(title.data, "title data")
-        chapters: list[Chapter] = []
+        starts: dict[int, list[str]] = {}
+        ends: set[int] = set()
         markers_value = data.get("skipMarkers", {})
         if isinstance(markers_value, dict):
             markers = require_object(markers_value, "skip markers")
-            intro_value = markers.get("intro")
-            if isinstance(intro_value, dict):
-                intro = require_object(intro_value, "intro marker")
-                start = intro.get("start")
-                end = intro.get("end")
-                if isinstance(start, (int, float)) and isinstance(end, (int, float)) and 0 <= start < end:
-                    chapters.append(Chapter(timestamp=start, name="Intro"))
-                    chapters.append(Chapter(timestamp=end, name="Main"))
+            # Netflix names the opening-titles span "credit"; start and end are integer
+            # milliseconds, which is what Chapter reads an int as.
+            for key, name in (("recap", "Recap"), ("credit", "Intro")):
+                marker = markers.get(key)
+                if not isinstance(marker, dict):
+                    continue
+                start, end = marker.get("start"), marker.get("end")
+                if not (isinstance(start, int) and isinstance(end, int) and 0 <= start < end):
+                    continue
+                starts.setdefault(start, []).append(name)
+                ends.add(end)
+        # Chapters rejects a repeated timestamp, so a shared start is one chapter named for
+        # both markers, and a start outranks another marker's end.
+        names = {timestamp: " / ".join(labels) for timestamp, labels in starts.items()}
+        for end in ends:
+            names.setdefault(end, "Main")
+        # Chapters adds its own unnamed zero chapter after the first add, then rejects an
+        # explicit one, so chapters go in time order.
+        chapters = [Chapter(timestamp=timestamp, name=names[timestamp]) for timestamp in sorted(names)]
         credits = data.get("creditsOffset")
         if isinstance(credits, (int, float)) and credits > 0:
-            chapters.append(Chapter(timestamp=float(credits), name="Credits"))
+            credits_chapter = Chapter(timestamp=float(credits), name="Credits")
+            # A chapter already at that time keeps its name: Chapters rejects a repeat.
+            if all(chapter.timestamp != credits_chapter.timestamp for chapter in chapters):
+                chapters.append(credits_chapter)
         return Chapters(chapters)
 
     def get_widevine_service_certificate(self, **_: object) -> str | None:

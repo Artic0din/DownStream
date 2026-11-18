@@ -1068,42 +1068,114 @@ def test_netflix_profile_mappers_reject_unknown_values(
         mapper("unknown-profile")
 
 
-def test_get_chapters_uses_intro_and_credits_markers() -> None:
-    service = make_service()
-    title = Movie(
-        id_=80057281,
-        service=NF,
-        name="The Movie",
-        data={
-            "skipMarkers": {"intro": {"start": 12.5, "end": 42.0}},
-            "creditsOffset": 5400,
-        },
-    )
-
-    chapters = service.get_chapters(title)
-
+def chapter_pairs(data: dict[str, object]) -> list[tuple[str | None, str]]:
+    title = Movie(id_=80057281, service=NF, name="The Movie", data=data)
+    chapters = make_service().get_chapters(title)
     assert isinstance(chapters, Chapters)
-    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+    return [(chapter.name, chapter.timestamp) for chapter in chapters]
+
+
+def test_get_chapters_reads_credit_marker_in_milliseconds() -> None:
+    # Shape captured live: skipMarkers holds integer milliseconds, creditsOffset is seconds.
+    assert chapter_pairs(
+        {
+            "skipMarkers": {"credit": {"start": 5000, "end": 23625}, "recap": {"start": 0, "end": 0}},
+            "runtime": 3462,
+            "creditsOffset": 3279,
+        }
+    ) == [
         (None, "00:00:00.000"),
-        ("Intro", "00:00:12.500"),
-        ("Main", "00:00:42.000"),
-        ("Credits", "01:30:00.000"),
+        ("Intro", "00:00:05.000"),
+        ("Main", "00:00:23.625"),
+        ("Credits", "00:54:39.000"),
     ]
 
 
-@pytest.mark.parametrize("intro", [{"start": 0, "end": 0}, {"start": 30, "end": 30}, {"start": 40, "end": 30}])
-def test_get_chapters_skips_an_empty_intro_marker(intro: dict[str, object]) -> None:
-    service = make_service()
-    title = Movie(
-        id_=80057281,
-        service=NF,
-        name="The Movie",
-        data={"skipMarkers": {"intro": intro}, "creditsOffset": 5400},
-    )
+def test_get_chapters_reads_recap_marker() -> None:
+    assert chapter_pairs(
+        {"skipMarkers": {"credit": {"start": 0, "end": 0}, "recap": {"start": 5000, "end": 136320}}, "creditsOffset": 3279}
+    ) == [
+        (None, "00:00:00.000"),
+        ("Recap", "00:00:05.000"),
+        ("Main", "00:02:16.320"),
+        ("Credits", "00:54:39.000"),
+    ]
 
-    chapters = service.get_chapters(title)
 
-    assert [(chapter.name, chapter.timestamp) for chapter in chapters] == [
+def test_get_chapters_names_both_markers_when_recap_and_credit_share_a_start() -> None:
+    assert chapter_pairs(
+        {"skipMarkers": {"credit": {"start": 5000, "end": 23625}, "recap": {"start": 5000, "end": 136320}}}
+    ) == [
+        (None, "00:00:00.000"),
+        ("Recap / Intro", "00:00:05.000"),
+        ("Main", "00:00:23.625"),
+        ("Main", "00:02:16.320"),
+    ]
+
+
+def test_get_chapters_adds_a_zero_start_marker_after_a_later_one() -> None:
+    # Chapters inserts its own unnamed zero chapter on the first add, then rejects an explicit one.
+    assert chapter_pairs(
+        {"skipMarkers": {"credit": {"start": 5000, "end": 23625}, "recap": {"start": 0, "end": 136320}}}
+    ) == [
+        ("Recap", "00:00:00.000"),
+        ("Intro", "00:00:05.000"),
+        ("Main", "00:00:23.625"),
+        ("Main", "00:02:16.320"),
+    ]
+
+
+def test_get_chapters_adds_a_zero_start_intro_before_a_later_recap() -> None:
+    assert chapter_pairs(
+        {"skipMarkers": {"credit": {"start": 0, "end": 23625}, "recap": {"start": 5000, "end": 136320}}}
+    ) == [
+        ("Intro", "00:00:00.000"),
+        ("Recap", "00:00:05.000"),
+        ("Main", "00:00:23.625"),
+        ("Main", "00:02:16.320"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("markers", "expected"),
+    [
+        ({"credit": {"start": 5000, "end": 23625}}, ("Intro", "00:00:05.000")),
+        ({"credit": {"start": 1000, "end": 5000}}, ("Main", "00:00:05.000")),
+    ],
+)
+def test_get_chapters_keeps_a_marker_chapter_that_lands_on_the_credits_offset(
+    markers: dict[str, object], expected: tuple[str, str]
+) -> None:
+    # Chapters rejects a repeated timestamp, so the existing chapter keeps its name.
+    pairs = chapter_pairs({"skipMarkers": markers, "creditsOffset": 5})
+    assert expected in pairs
+    assert [timestamp for _, timestamp in pairs].count("00:00:05.000") == 1
+
+
+def test_get_chapters_names_a_marker_start_over_another_marker_end() -> None:
+    assert chapter_pairs(
+        {"skipMarkers": {"credit": {"start": 5000, "end": 23625}, "recap": {"start": 1000, "end": 5000}}}
+    ) == [
+        (None, "00:00:00.000"),
+        ("Recap", "00:00:01.000"),
+        ("Intro", "00:00:05.000"),
+        ("Main", "00:00:23.625"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        {"credit": {"start": 0, "end": 0}, "recap": {"start": 0, "end": 0}},
+        {"credit": {"start": 30000, "end": 30000}},
+        {"credit": {"start": 40000, "end": 30000}},
+        {"credit": {"start": None, "end": None}, "recap": {"start": None, "end": None}},
+        {"intro": {"start": 12500, "end": 42000}},
+        {},
+    ],
+)
+def test_get_chapters_skips_empty_or_unknown_markers(markers: dict[str, object]) -> None:
+    assert chapter_pairs({"skipMarkers": markers, "creditsOffset": 5400}) == [
         (None, "00:00:00.000"),
         ("Credits", "01:30:00.000"),
     ]
