@@ -93,7 +93,7 @@ Highest tier the adapter path offers.
 | Tag | Name | SD (540p) | HD (720p) | FHD (1080p) | UHD (2160p) |
 | --- | --- | --- | --- | --- | --- |
 | [`AMZN`](https://github.com/Artic0din/Molt/issues/185) | Amazon Prime Video | ✓ | ✓ | ✓ | ✗ |
-| [`ATVP`](https://github.com/Artic0din/Molt/issues/186) | Apple TV+ | ✓ | ✓ | ✓ | ✗ |
+| [`ATVP`](https://github.com/Artic0din/Molt/issues/186) | Apple TV+ | ✓ | ✓ | ✓ | — |
 | [`AUBC`](https://github.com/Artic0din/Molt/issues/187) | ABC iview | ✓ | ✓ | — | ✗ |
 | [`BINGE`](https://github.com/Artic0din/Molt/issues/188) | Binge | ✓ | ✓ | ✓ | ✗ |
 | [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | ✓ | — |
