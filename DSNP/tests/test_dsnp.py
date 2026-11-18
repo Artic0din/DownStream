@@ -17,6 +17,7 @@ from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
 from DSNP import DSNP
+from session_files import SessionFileBusyError
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -989,6 +990,117 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
         "method": "pairing",
     }
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
+
+
+def expiring_session(access: str, refresh: str, expires_in: int = 14400) -> FakeResponse:
+    return FakeResponse(
+        payload={
+            "data": {"refreshToken": {"activeSession": {"sessionId": "session-1"}}},
+            "extensions": {
+                "sdk": {
+                    "token": {
+                        "accessToken": access,
+                        "accessTokenType": "Account",
+                        "expiresIn": expires_in,
+                        "refreshToken": refresh,
+                        "tokenType": "Bearer",
+                    }
+                }
+            },
+        }
+    )
+
+
+def test_auth_headers_renew_the_account_token_near_its_expiry(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                expiring_session("first-access", "first-refresh"),
+                expiring_session("second-access", "second-refresh"),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    with patch("DSNP.time.time", return_value=1000.0):
+        service.authenticate()
+    with patch("DSNP.time.time", return_value=1000.0 + 14400 - 301):
+        assert service._auth_headers()["Authorization"] == "Bearer first-access"
+    assert len(session.calls) == 2
+
+    with patch("DSNP.time.time", return_value=1000.0 + 14400 - 299):
+        assert service._auth_headers()["Authorization"] == "Bearer second-access"
+        assert service._auth_headers()["Authorization"] == "Bearer second-access"
+
+    assert len(session.calls) == 3
+    renewal = session.calls[2][2]["json"]
+    assert renewal["operationName"] == "refreshToken"
+    assert renewal["variables"] == {"input": {"refreshToken": "first-refresh"}}
+    assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "second-refresh"
+
+
+def test_auth_headers_keep_another_runs_session_file_after_renewing(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                expiring_session("first-access", "first-refresh"),
+                expiring_session("second-access", "second-refresh"),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    with patch("DSNP.time.time", return_value=1000.0):
+        service.authenticate()
+    other_run = {"refresh_token": "other-refresh", "method": "credentials", "account": "other@example.test"}
+    session_file.write_text(json.dumps(other_run), encoding="utf-8")
+
+    with patch("DSNP.time.time", return_value=1000.0 + 14400 - 299):
+        assert service._auth_headers()["Authorization"] == "Bearer second-access"
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == other_run
+
+
+def test_auth_headers_keep_renewing_when_the_session_file_is_busy(tmp_path: Path) -> None:
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession({("POST", register): [expiring_session("second-access", "second-refresh")]})
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(tmp_path / "dsnp-session.json")}
+    service._client_key = "public-test-value"
+    service._session_refresh_token = "first-refresh"
+    service._token_expires_at = 1000.0
+
+    with (
+        patch("DSNP.time.time", return_value=1000.0),
+        patch.object(DSNP, "_store_session", side_effect=SessionFileBusyError("busy")),
+    ):
+        assert service._auth_headers()["Authorization"] == "Bearer second-access"
+
+
+def test_auth_headers_report_a_failed_token_renewal() -> None:
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession({("POST", register): [FakeResponse(status_code=503)]})
+    service = service_with(session)
+    service._client_key = "public-test-value"
+    service._session_refresh_token = "first-refresh"
+    service._token_expires_at = 1000.0
+
+    with patch("DSNP.time.time", return_value=1000.0):
+        with pytest.raises(ValueError, match="could not renew"):
+            service._auth_headers()
 
 
 def test_restore_ignores_a_session_owned_by_another_user(
