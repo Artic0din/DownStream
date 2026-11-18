@@ -156,7 +156,8 @@ services:
 ```
 
 The first authenticated run displays a six-digit code to enter at <https://www.hbomax.com/signin>.
-HMAX stores the paired TV bearer with mode `0600`, reuses it until expiry, and starts a new pairing after expiry or remote rejection.
+HMAX stores the paired TV bearer with mode `0600`, reuses it until expiry, and starts a new pairing after expiry.
+After a remote rejection, or a saved expiry that does not match its token, HMAX first tries the retained `st` cookie and starts a new pairing only if that cookie does not work.
 Browser cookies remain supported when `session_file` is not configured.
 
 ### HAYU

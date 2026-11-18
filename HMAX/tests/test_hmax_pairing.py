@@ -222,11 +222,10 @@ def test_authenticate_reuses_a_private_unexpired_paired_session(
     tmp_path: Path,
     authentication_observations: list[object],
 ) -> None:
-    token = jwt(int(time.time()) + 3600)
+    expires_at = int(time.time()) + 3600
+    token = jwt(expires_at)
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "saved-device", "expires_at": int(time.time()) + 3600, "token": token})
-    )
+    session_file.write_text(json.dumps({"device_id": "saved-device", "expires_at": expires_at, "token": token}))
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
@@ -280,12 +279,11 @@ def test_authenticate_pairs_and_persists_when_saved_session_expired(
     tmp_path: Path,
     authentication_observations: list[object],
 ) -> None:
-    expired = jwt(int(time.time()) - 60, "expired")
-    renewed = jwt(int(time.time()) + 3600, "renewed")
+    now = int(time.time())
+    expired = jwt(now - 60, "expired")
+    renewed = jwt(now + 3600, "renewed")
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "old-device", "expires_at": int(time.time()) - 60, "token": expired})
-    )
+    session_file.write_text(json.dumps({"device_id": "old-device", "expires_at": now - 60, "token": expired}))
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
@@ -314,12 +312,11 @@ def test_request_reports_completion_after_proactive_paired_session_repair(
     tmp_path: Path,
     authentication_observations: list[object],
 ) -> None:
-    expired = jwt(int(time.time()) - 60, "expired")
-    renewed = jwt(int(time.time()) + 3600, "renewed")
+    now = int(time.time())
+    expired = jwt(now - 60, "expired")
+    renewed = jwt(now + 3600, "renewed")
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "old-device", "expires_at": int(time.time()) - 60, "token": expired})
-    )
+    session_file.write_text(json.dumps({"device_id": "old-device", "expires_at": now - 60, "token": expired}))
     session_file.chmod(0o600)
     session = FakeSession(
         [
@@ -331,7 +328,7 @@ def test_request_reports_completion_after_proactive_paired_session_repair(
     service.observe_authentication = authentication_observations.append
     service._paired = True
     service._paired_token = expired
-    service._paired_expires_at = int(time.time()) - 60
+    service._paired_expires_at = now - 60
     service._api_headers = {"Authorization": f"Bearer {expired}"}
 
     with patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)):
@@ -506,12 +503,11 @@ def test_proactive_cookie_transition_cannot_complete_stale_pairing_recovery(
 
 
 def test_rejected_request_adopts_a_fresh_session_saved_by_another_job(tmp_path: Path) -> None:
-    old_token = jwt(int(time.time()) + 3600, "old")
-    new_token = jwt(int(time.time()) + 3600, "new")
+    expires_at = int(time.time()) + 3600
+    old_token = jwt(expires_at, "old")
+    new_token = jwt(expires_at, "new")
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "new-device", "expires_at": int(time.time()) + 3600, "token": new_token})
-    )
+    session_file.write_text(json.dumps({"device_id": "new-device", "expires_at": expires_at, "token": new_token}))
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
@@ -528,12 +524,11 @@ def test_rejected_request_adopts_a_fresh_session_saved_by_another_job(tmp_path: 
 
 
 def test_playback_body_uses_peer_device_adopted_before_first_request(tmp_path: Path) -> None:
-    old_token = jwt(int(time.time()) + 3600, "old")
-    new_token = jwt(int(time.time()) + 3600, "new")
+    expires_at = int(time.time()) + 3600
+    old_token = jwt(expires_at, "old")
+    new_token = jwt(expires_at, "new")
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "new-device", "expires_at": int(time.time()) + 3600, "token": new_token})
-    )
+    session_file.write_text(json.dumps({"device_id": "new-device", "expires_at": expires_at, "token": new_token}))
     session_file.chmod(0o600)
     session = FakeSession(
         [
@@ -557,12 +552,11 @@ def test_playback_body_uses_peer_device_adopted_before_first_request(tmp_path: P
 
 
 def test_rejected_request_re_pairs_when_saved_session_is_the_rejected_one(tmp_path: Path) -> None:
-    old_token = jwt(int(time.time()) + 3600, "old")
-    new_token = jwt(int(time.time()) + 3600, "new")
+    expires_at = int(time.time()) + 3600
+    old_token = jwt(expires_at, "old")
+    new_token = jwt(expires_at, "new")
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "old-device", "expires_at": int(time.time()) + 3600, "token": old_token})
-    )
+    session_file.write_text(json.dumps({"device_id": "old-device", "expires_at": expires_at, "token": old_token}))
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
@@ -596,9 +590,10 @@ def test_second_authentication_rejection_is_not_retried(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("status_code", [401, 400, 403])
 def test_rejected_paired_playback_retries_once_with_cookies(tmp_path: Path, status_code: int) -> None:
-    token = jwt(int(time.time()) + 3600)
+    expires_at = int(time.time()) + 3600
+    token = jwt(expires_at)
     session_file = tmp_path / "hmax.json"
-    saved = json.dumps({"device_id": "paired-device", "expires_at": int(time.time()) + 3600, "token": token})
+    saved = json.dumps({"device_id": "paired-device", "expires_at": expires_at, "token": token})
     session_file.write_text(saved)
     session_file.chmod(0o600)
     session = FakeSession(
@@ -666,12 +661,11 @@ def test_unrelated_paired_failure_does_not_use_cookies(
 
 
 def test_rejected_cookie_counts_as_no_cookie_and_re_pairs_instead_of_failing(tmp_path: Path) -> None:
-    revoked = jwt(int(time.time()) + 3600, "revoked")
-    renewed = jwt(int(time.time()) + 7200, "renewed")
+    now = int(time.time())
+    revoked = jwt(now + 3600, "revoked")
+    renewed = jwt(now + 7200, "renewed")
     session_file = tmp_path / "hmax.json"
-    session_file.write_text(
-        json.dumps({"device_id": "saved-device", "expires_at": int(time.time()) + 3600, "token": revoked})
-    )
+    session_file.write_text(json.dumps({"device_id": "saved-device", "expires_at": now + 3600, "token": revoked}))
     session_file.chmod(0o600)
     session = FakeSession(
         [
@@ -880,15 +874,10 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
 
 
 def expired_saved_pairing(tmp_path: Path) -> Path:
+    expires_at = int(time.time()) - 60
     session_file = tmp_path / "hmax.json"
     session_file.write_text(
-        json.dumps(
-            {
-                "device_id": "saved-device",
-                "expires_at": int(time.time()) - 60,
-                "token": jwt(int(time.time()) - 60, "expired"),
-            }
-        )
+        json.dumps({"device_id": "saved-device", "expires_at": expires_at, "token": jwt(expires_at, "expired")})
     )
     session_file.chmod(0o600)
     return session_file
@@ -960,3 +949,84 @@ def test_interactive_run_pairs_before_trying_cookies(tmp_path: Path) -> None:
     pair.assert_called_once()
     assert service._paired is True
     assert [request[2]["headers"]["Authorization"] for request in session.calls] == [f"Bearer {renewed}"]
+
+
+def mismatched_saved_pairing(tmp_path: Path) -> tuple[Path, str]:
+    now = int(time.time())
+    token = jwt(now + 3600, "mismatched")
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text(json.dumps({"device_id": "saved-device", "expires_at": now + 7200, "token": token}))
+    session_file.chmod(0o600)
+    return session_file, session_file.read_text()
+
+
+def test_authenticate_falls_back_to_cookies_when_saved_expiry_does_not_match_its_token(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file, saved = mismatched_saved_pairing(tmp_path)
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "cookie-state"})])
+    cookies = RequestsCookieJar()
+    cookies.set("st", "browser-session", domain=".hbomax.com")
+    service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
+
+    with (
+        patch.object(Service, "authenticate", side_effect=lambda *_: session.cookies.update(cookies)),
+        patch.object(service, "_pair_interactively") as pair,
+    ):
+        service.authenticate(cookies)
+
+    pair.assert_not_called()
+    assert [request[2]["headers"]["Authorization"] for request in session.calls] == ["Bearer browser-session"]
+    assert service._paired is False
+    assert session_file.read_text() == saved
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "fallback",
+        "authenticated",
+    ]
+
+
+def test_authenticate_re_pairs_once_when_saved_expiry_does_not_match_and_no_cookie_works(
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    session_file, _ = mismatched_saved_pairing(tmp_path)
+    renewed = jwt(int(time.time()) + 3600, "renewed")
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
+    service = service_with(session_file, session)
+    service.observe_authentication = authentication_observations.append
+
+    with (
+        patch.object(Service, "authenticate"),
+        patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)) as pair,
+    ):
+        service.authenticate()
+
+    pair.assert_called_once()
+    saved = json.loads(session_file.read_text())
+    assert saved["token"] == renewed
+    assert saved["expires_at"] == HMAX._token_expiry(renewed)
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
+
+
+def test_authenticate_without_a_user_or_cookie_keeps_the_no_user_error_for_a_mismatched_session(
+    tmp_path: Path,
+) -> None:
+    session_file, saved = mismatched_saved_pairing(tmp_path)
+    service = service_with(session_file, FakeSession([]))
+    service._input_bridge = NoUserBridge()
+
+    with patch.object(Service, "authenticate"), pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service.authenticate()
+
+    assert session_file.read_text() == saved

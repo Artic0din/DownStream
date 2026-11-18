@@ -277,6 +277,21 @@ class HMAX(Service):
         device_id = payload.get("uuid") or payload.get("deviceId") or payload.get("id")
         return device_id if isinstance(device_id, str) and device_id else None
 
+    def _reject_saved_session(self) -> bool:
+        """Report the saved session as rejected, then answer with the retained cookies if they work."""
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
+        if not self._authenticate_cookies():
+            return False
+        self.observe_authentication(
+            AuthenticationObservation(
+                AuthenticationState.FALLBACK,
+                method="pairing",
+                next_method="cookies",
+                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+            )
+        )
+        return True
+
     def _ensure_fresh_paired_session(
         self,
         *,
@@ -296,28 +311,23 @@ class HMAX(Service):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
                 )
-                token, device_id, expires_at = self._session_identity(state)
-                another_job_repaired = force and rejected_token is not None and token != rejected_token
-                if (not force or another_job_repaired) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
-                    if self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
+                try:
+                    token, device_id, expires_at = self._session_identity(state)
+                except ValueError:
+                    # An expiry that disagrees with its token cannot be trusted: reject it like a revoked session.
+                    if self._reject_saved_session():
                         return was_paired
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                    )
-                    if self._authenticate_cookies():
+                else:
+                    another_job_repaired = force and rejected_token is not None and token != rejected_token
+                    if (not force or another_job_repaired) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
+                        if self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
+                            return was_paired
+                        if self._reject_saved_session():
+                            return was_paired
+                    elif expires_at <= time.time() + TOKEN_EXPIRY_MARGIN:
                         self.observe_authentication(
-                            AuthenticationObservation(
-                                AuthenticationState.FALLBACK,
-                                method="pairing",
-                                next_method="cookies",
-                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                            )
+                            AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
                         )
-                        return was_paired
-                elif expires_at <= time.time() + TOKEN_EXPIRY_MARGIN:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
-                    )
 
             if force and self._authenticate_cookies():
                 self.observe_authentication(
