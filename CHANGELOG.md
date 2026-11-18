@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Changed the Binge "session could not be stored" warning to say the run continues and the next run renews or re-pairs, instead of telling you to re-import the browser session.
 - Made the 10 pairing check and the SBS session refresh stop at once on a TLS or proxy error instead of treating it as a temporary outage, and removed the sign-in address from 7plus pairing, token-refresh and cookie sign-in error messages.
 - Kept the Paramount+ app token out of error messages and logs: failed show, movie, video and licence requests now report only the HTTP status, and failed section fetches no longer print the request URL.
 - Marked Apple TV+ 4K as unverified instead of "not offered" in the README availability table, because Apple's track list includes 4K-wide video that has not been downloaded yet.

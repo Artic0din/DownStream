@@ -231,7 +231,7 @@ class BINGE(Service):
                 self._refresh_session()
             except _SessionFileBusyError:
                 # Lock contention is not an expired session; say so instead
-                # of sending the user to re-import a valid one.
+                # of re-pairing a valid one.
                 raise
             except _SessionFileLockError:
                 raise
@@ -335,7 +335,7 @@ class BINGE(Service):
             # #169: the refreshed token is already in memory; a failed write
             # must not kill the run with only the old token on disk.
             logging.getLogger("BINGE").warning(
-                "Binge session could not be stored; the next login may require re-importing the browser session: %s",
+                "Binge session could not be stored; this run continues, and the next run renews the saved session or re-pairs: %s",
                 error,
             )
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))

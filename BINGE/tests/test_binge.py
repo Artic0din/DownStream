@@ -1944,6 +1944,7 @@ def test_get_titles_still_fails_closed_on_free_text() -> None:
 def test_a_failed_session_store_does_not_kill_the_refreshed_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # #169: the refreshed token is already in memory when the store runs; a
     # disk error must not kill the run with only the old token on disk.
@@ -1964,10 +1965,17 @@ def test_a_failed_session_store_does_not_kill_the_refreshed_run(
 
     monkeypatch.setattr(session_files.tempfile, "mkstemp", failing_mkstemp)
 
-    service.authenticate()
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        service.authenticate()
 
     assert service.access_token == refreshed_token
     assert service.dazn_id == "user-id"
+    # #400: the adapter re-pairs on rejection, so the warning must not send the user to re-import.
+    warnings = [record.getMessage() for record in caplog.records if record.name == "BINGE"]
+    assert warnings == [
+        "Binge session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
     # The on-disk state keeps the old token; the next login stores again.
     assert json.loads(session_file.read_text())["token"] == saved_token
 
