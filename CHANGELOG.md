@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Made Hayu episodes that key each quality separately download at 720p instead of failing with `CEKNotFound`: Hayu's licence never includes their 1080p key, so that tier is left out; episodes under a single key still download at 1080p.
 - Recovered HBO Max from a saved paired session whose expiry does not match its token: it is now reported as rejected and replaced by the retained browser cookies or a new pairing, instead of stopping the run with a ValueError.
 - Kept signed manifest and token query strings out of the HTTP retry log lines for every service: one shared filter now strips the query from each URL urllib3 logs when a request is retried.
+- Stopped SBS pairing at once with a clear error when SBS rejects the pairing code or the request, instead of waiting out the 30-minute approval window: only SBS's "authorization pending" reply now keeps it waiting.
+- Stopped SBS pairing at once with a clear error when SBS answers 400 with anything other than "authorization pending", such as an unknown or missing pairing code, instead of waiting out the 30-minute approval window.
 - Stopped Prime Video search offering titles that are not included with Prime, such as Binge Amazon Channel shows, and made a Channel title fail with the Channel's name and the service to use instead of a bare "Subscribe".
 - Made 7plus, ABC iview, Binge and Disney+ wait for the shared 31-minute session lock instead of 60 seconds, so a second job queues behind a first-run pairing instead of failing.
 - Changed the Binge "session could not be stored" warning to say the run continues and the next run renews or re-pairs, instead of telling you to re-import the browser session.

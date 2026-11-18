@@ -16,6 +16,9 @@ from SBS.pairing import DevicePairing, PairedSession
 from session_files import exclusive_session_lock
 
 
+PENDING_BODY = {"message": "authorization pending", "detail": "authorization_pending", "code": "400"}
+
+
 class FakeResponse:
     def __init__(
         self,
@@ -166,7 +169,7 @@ def test_device_pairing_starts_the_current_tv_link_flow() -> None:
 
 def test_device_pairing_treats_an_unapproved_code_as_pending() -> None:
     pairing = DevicePairing(
-        FakeSession(FakeResponse(400, {"message": "Authorization pending"})),
+        FakeSession(FakeResponse(400, PENDING_BODY)),
         api_key="tv-api-key",
         device_name="Unshackle",
     )
@@ -549,9 +552,31 @@ def test_pairing_ignores_a_refresh_cookie_from_another_domain() -> None:
         pairing_with(session).poll()
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 428, 408, 425, 429, 500, 502, 503])
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 428, 408, 425, 429, 500, 502, 503])
 def test_pairing_keeps_polling_on_a_pending_or_transient_status(status: int) -> None:
     assert pairing_with(FakeSession(FakeResponse(status, {"message": "try later"}))).poll() is None
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, {"message": "invalid input", "detail": "invalid_input", "code": "400"}),
+        (400, {"message": "missing device code", "detail": "missing_device_code"}),
+        (400, {"message": "authorization pending"}),
+    ],
+)
+def test_pairing_stops_on_a_rejected_400(status: int, body: object) -> None:
+    with pytest.raises(ValueError, match=f"HTTP {status}"):
+        pairing_with(FakeSession(FakeResponse(status, body))).poll()
+
+
+def test_pairing_stops_on_a_400_without_a_json_body() -> None:
+    class NotJson(FakeResponse):
+        def json(self) -> object:
+            raise ValueError("not json")
+
+    with pytest.raises(ValueError, match="HTTP 400"):
+        pairing_with(FakeSession(NotJson(400, None))).poll()
 
 
 class RaisingSession(FakeSession):

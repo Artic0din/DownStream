@@ -18,7 +18,9 @@ AUTH_HOST = "auth.sbs.com.au"
 AUTH_BASE_URL = f"https://{AUTH_HOST}/"
 REFRESH_COOKIE_DOMAINS = frozenset({AUTH_HOST, "sbs.com.au"})
 APPROVAL_HOSTS = {"sbs.com.au", "www.sbs.com.au", "myaccount.sbs.com.au"}
-PENDING_STATUSES = {400, 401, 403, 404, 409, 428}
+PENDING_STATUSES = {401, 403, 404, 409, 428}
+# SBS answers 400 for both an unapproved code and a rejected one; only the body's detail tells them apart.
+PENDING_DETAIL = "authorization_pending"
 
 
 def _object(value: object, name: str) -> JsonObject:
@@ -124,9 +126,13 @@ class DevicePairing:
             raise ValueError("SBS pairing request failed") from None
         except requests.RequestException:
             return None
-        if response.status_code in PENDING_STATUSES or response.status_code in {408, 425, 429}:
+        if (
+            response.status_code in PENDING_STATUSES
+            or response.status_code in {408, 425, 429}
+            or response.status_code >= 500
+        ):
             return None
-        if response.status_code >= 500:
+        if response.status_code == 400 and self._pending_detail(response):
             return None
         payload = self._response(response, "pairing status")
         cookies = refresh_cookie_states(self._session)
@@ -137,6 +143,14 @@ class DevicePairing:
             expires_in=_positive_int(payload.get("expiresIn"), "access token expiry"),
             cookies=cookies,
         )
+
+    @staticmethod
+    def _pending_detail(response: requests.Response) -> bool:
+        try:
+            body = response.json()
+        except ValueError:
+            return False
+        return isinstance(body, dict) and body.get("detail") == PENDING_DETAIL
 
     @staticmethod
     def _response(response: requests.Response, name: str) -> JsonObject:
