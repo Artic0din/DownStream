@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stopped pinning the tests to one Unshackle fork commit: they now install the latest `dev` commit of `Artic0din/unshackle`, and `uv.lock` is no longer committed; third-party releases newer than seven days are skipped instead.
 - Applied the configured Ruff formatting baseline across the 17 files reported by the repository check.
 
+### Removed
+
+- Removed the Binge session import (`python -m BINGE.bootstrap`); first sign-in uses the device pairing the adapter starts on the first run, and existing session files keep working.
+
 ### Fixed
 
 - Made Hayu episodes that key each quality separately download at 720p instead of failing with `CEKNotFound`: Hayu's licence never includes their 1080p key, so that tier is left out; episodes under a single key still download at 1080p.

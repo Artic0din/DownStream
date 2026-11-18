@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import logging
 import subprocess
@@ -2265,3 +2266,7 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively(tmp_path / "binge.json")
 
     assert provider_requests == []
+
+
+def test_device_pairing_is_the_only_session_creation_path() -> None:
+    assert importlib.util.find_spec("BINGE.bootstrap") is None

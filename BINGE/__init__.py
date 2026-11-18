@@ -341,7 +341,7 @@ class BINGE(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self, session_path: Path, replaced_token: str | None = None) -> None:
-        """Bootstrap a renewable session with Binge's TV approval flow."""
+        """Create a renewable session with Binge's TV approval flow."""
         with exclusive_session_lock(
             session_path,
             timeout=_SESSION_FILE_LOCK_WAIT_SECONDS,

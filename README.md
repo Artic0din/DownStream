@@ -73,7 +73,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `STAN` | Stan | ✓ | ✗ | ✓ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
 
-- BINGE authenticates with a private session file created by its bootstrap flow, not with cookies or a stored password.
+- BINGE authenticates with a private session file created by its device pairing, not with cookies or a stored password.
 - AUBC links an ABC Account to a private device session; current provider responses keep catalogue and media delivery public rather than authenticating playback with that link.
 - DSNP accepts a stored password, or a private session file from its bootstrap flow.
 - HMAX accepts exported HBO Max cookies, or a paired TV session stored in a private session file.
@@ -229,7 +229,7 @@ services:
 On the first BINGE run, open the Binge approval URL from the transient approval prompt and confirm the device.
 BINGE stores the approved renewable playback session with mode `0600`.
 If the provider denies a stored session, BINGE starts a fresh pairing flow.
-Existing playback session files created by `BINGE.bootstrap` remain supported; obsolete OAuth session files are repaired through the current pairing flow.
+Existing playback session files remain supported; obsolete OAuth session files are repaired through the current pairing flow.
 
 > [!WARNING]
 Keep the session file private because it contains renewable account access.
