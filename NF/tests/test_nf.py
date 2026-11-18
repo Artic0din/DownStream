@@ -456,6 +456,32 @@ def test_get_titles_maps_series_episodes() -> None:
     assert titles[0].number == 2
 
 
+def series_with_season_years(**video_fields: object) -> Series:
+    seasons = [
+        {"seq": 1, "year": 2019, "episodes": [{"episodeId": 80123456, "seq": 1, "title": "One"}]},
+        {"seq": 2, "year": 2022, "episodes": [{"episodeId": 80123457, "seq": 1, "title": "Two"}]},
+    ]
+    service = make_service(
+        FakeResponse(
+            {"video": {"id": 80057281, "type": "show", "title": "The Show", "seasons": seasons, **video_fields}}
+        )
+    )
+    return service.get_titles()
+
+
+def test_series_episodes_share_the_shows_year_not_their_seasons() -> None:
+    # Unshackle puts the year in the file name: "Show.2019.S01E01" next to "Show.2022.S02E01" breaks Sonarr matching.
+    titles = series_with_season_years(year=2019)
+
+    assert [episode.year for episode in titles] == [2019, 2019]
+
+
+def test_series_episodes_have_no_year_when_the_show_has_none() -> None:
+    titles = series_with_season_years()
+
+    assert [episode.year for episode in titles] == [None, None]
+
+
 @pytest.mark.parametrize(
     "seasons",
     [

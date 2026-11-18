@@ -571,6 +571,8 @@ class NF(Service):
     def _series(self, video: JsonObject) -> Series:
         episodes: list[Episode] = []
         series_title = require_string(video.get("title"), "series title")
+        # One year for the whole show: a per-season year puts "2019" and "2022" in the file names of one series.
+        year = video.get("year") if isinstance(video.get("year"), (int, str)) else None
         for season_value in require_list(video.get("seasons"), "seasons"):
             season = require_object(season_value, "season")
             season_number = season.get("seq")
@@ -589,7 +591,7 @@ class NF(Service):
                         season=season_number,
                         number=episode_number,
                         name=optional_string(episode.get("title")),
-                        year=season.get("year") if isinstance(season.get("year"), (int, str)) else None,
+                        year=year,
                         data=episode,
                         description=optional_string(episode.get("synopsis")),
                     )
