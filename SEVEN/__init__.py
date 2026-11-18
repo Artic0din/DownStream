@@ -38,7 +38,7 @@ from session_files import (
     write_private_json,
 )
 
-from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
+from .pairing import DevicePairing, PairingDeniedError, _post, refresh_paired_device
 
 
 JsonObject = dict[str, object]
@@ -310,15 +310,19 @@ class SEVEN(Service):
             raise ValueError("7plus requires signed-in cookies")
 
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        response = self.session.post(
+        response = _post(
+            self.session,
             require_string(endpoints.get("auth"), "authentication endpoint"),
+            "authentication",
             data={
                 "apiKey": self._auth_api_key,
                 "login_token": unquote(login_cookie.value).split("|", 1)[0],
                 "format": "json",
             },
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            # raise_for_status() puts the endpoint URL in its message.
+            raise HTTPError(f"7plus authentication failed with HTTP {response.status_code}")
         payload = require_object(response.json(), "authentication response")
         if require_int(payload.get("errorCode"), "authentication error code") != 0:
             raise ValueError("7plus authentication failed")

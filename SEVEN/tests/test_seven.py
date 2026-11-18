@@ -1694,3 +1694,87 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
 def test_pairing_poll_treats_a_non_text_error_as_a_denial(error: object) -> None:
     with pytest.raises(PairingDeniedError):
         poll(FakeSession(FakeResponse({"error": error}, status_code=400)))
+
+
+class UrlLeakingResponse(FakeResponse):
+    def raise_for_status(self) -> None:
+        raise HTTPError("500 Server Error for url: https://auth.example/token?code=private-marker")
+
+
+def test_pairing_start_error_status_does_not_carry_the_address() -> None:
+    session = FakeSession(UrlLeakingResponse({}, status_code=500))
+
+    with pytest.raises(HTTPError, match="HTTP 500") as raised:
+        DevicePairing.start(session, "https://auth.example/authorize", "tv-client-key", "device-id")
+
+    assert "private-marker" not in str(raised.value)
+    assert "auth.example" not in str(raised.value)
+
+
+def test_paired_refresh_error_status_does_not_carry_the_address() -> None:
+    session = FakeSession(UrlLeakingResponse({}, status_code=500))
+
+    with pytest.raises(HTTPError, match="HTTP 500") as raised:
+        refresh_paired_device(
+            session,
+            "https://auth.example/token",
+            "tv-client-key",
+            {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+        )
+
+    assert "private-marker" not in str(raised.value)
+    assert "auth.example" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [requests.exceptions.SSLError, requests.exceptions.ProxyError, requests.ConnectionError],
+    ids=["tls", "proxy", "connection"],
+)
+@pytest.mark.parametrize("operation", ["start", "refresh"])
+def test_pairing_transport_errors_keep_their_type_without_the_address(error: type[Exception], operation: str) -> None:
+    session = FailingSession(error("failed for https://auth.example/token?code=private-marker"))
+
+    with pytest.raises(error) as raised:
+        if operation == "start":
+            DevicePairing.start(session, "https://auth.example/authorize", "tv-client-key", "device-id")
+        else:
+            refresh_paired_device(
+                session,
+                "https://auth.example/token",
+                "tv-client-key",
+                {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+            )
+
+    assert "private-marker" not in str(raised.value)
+    assert "auth.example" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+def test_cookie_sign_in_error_status_does_not_carry_the_address() -> None:
+    service = make_service(UrlLeakingResponse({}, status_code=500))
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
+
+    with pytest.raises(HTTPError, match="HTTP 500") as raised:
+        service.authenticate(cookies=cookies)
+
+    assert "private-marker" not in str(raised.value)
+    assert "auth.example" not in str(raised.value)
+
+
+def test_cookie_sign_in_transport_error_keeps_its_type_without_the_address() -> None:
+    class RaisingSession(FakeSession):
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            raise requests.ConnectionError(f"Max retries exceeded with url: {url}?private-marker")
+
+    service = make_service()
+    service.session = RaisingSession()
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
+
+    with pytest.raises(requests.ConnectionError) as raised:
+        service.authenticate(cookies=cookies)
+
+    assert "private-marker" not in str(raised.value)
+    assert "login.example" not in str(raised.value)

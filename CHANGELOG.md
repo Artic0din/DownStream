@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made the 10 pairing check and the SBS session refresh stop at once on a TLS or proxy error instead of treating it as a temporary outage, and removed the sign-in address from 7plus pairing, token-refresh and cookie sign-in error messages.
 - Kept the Paramount+ app token out of error messages and logs: failed show, movie, video and licence requests now report only the HTTP status, and failed section fetches no longer print the request URL.
 - Reported a Paramount+ menu outage as an error naming the status instead of "no titles", rejected a licence session reply with no session value, and saved an approved Paramount+ pairing when the login check right after approval fails.
 - Gave every Netflix episode of a show the same year in its file name instead of the year of its own season.

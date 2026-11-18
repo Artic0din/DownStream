@@ -24,11 +24,23 @@ class Response(Protocol):
 
     def json(self) -> object: ...
 
-    def raise_for_status(self) -> None: ...
-
 
 class Session(Protocol):
     def post(self, url: str, **kwargs: object) -> Response: ...
+
+
+def _post(session: Session, url: str, operation: str, **kwargs: object) -> Response:
+    # Transport errors keep their type, but their text carries the request URL.
+    try:
+        return session.post(url, **kwargs)
+    except requests.RequestException as error:
+        raise type(error)(f"7plus {operation} failed ({type(error).__name__})") from None
+
+
+def _check_status(response: Response, operation: str) -> None:
+    # raise_for_status() puts the request URL in its message.
+    if response.status_code >= 400:
+        raise requests.HTTPError(f"7plus {operation} failed with HTTP {response.status_code}")
 
 
 class PairingDeniedError(ValueError):
@@ -94,8 +106,10 @@ class DevicePairing:
 
     @classmethod
     def start(cls, session: Session, url: str, api_key: str, device_id: str) -> DevicePairing:
-        response = session.post(
+        response = _post(
+            session,
             url,
+            "TV pairing request",
             headers=_headers(api_key),
             data={
                 "platformId": PLATFORM_ID,
@@ -105,7 +119,7 @@ class DevicePairing:
             },
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
+        _check_status(response, "TV pairing request")
         payload = _object(response.json(), "TV pairing response")
         return cls(
             device_id=device_id,
@@ -158,8 +172,10 @@ def refresh_paired_device(
     state: JsonObject,
 ) -> tuple[str, float, JsonObject]:
     device_id = _string(state.get("device_id"), "paired device id")
-    response = session.post(
+    response = _post(
+        session,
         url,
+        "TV token refresh",
         headers=_headers(api_key),
         data={
             "platformId": PLATFORM_ID,
@@ -171,5 +187,5 @@ def refresh_paired_device(
     )
     if response.status_code in {400, 401}:
         raise PairingDeniedError("7plus rejected the stored TV pairing")
-    response.raise_for_status()
+    _check_status(response, "TV token refresh")
     return _token_result(response.json(), device_id)

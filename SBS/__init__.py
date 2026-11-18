@@ -217,6 +217,9 @@ class SBS(Service):
                 json={"deviceName": DEVICE_NAME, "refreshTokenInBody": False},
                 timeout=10,
             )
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as error:
+            # Retrying cannot fix a TLS or proxy fault; the exception text carries the URL.
+            raise ValueError(f"SBS session refresh request failed ({type(error).__name__})") from None
         except requests.RequestException:
             raise TransientSessionError("SBS session refresh request failed") from None
         if response.status_code in {400, 401, 403}:

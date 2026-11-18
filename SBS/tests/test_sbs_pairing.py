@@ -11,7 +11,7 @@ from requests.exceptions import ProxyError, SSLError
 from requests import ConnectionError as RequestsConnectionError
 from requests.cookies import RequestsCookieJar
 
-from SBS import SBS
+from SBS import SBS, TransientSessionError
 from SBS.pairing import DevicePairing, PairedSession
 from session_files import exclusive_session_lock
 
@@ -646,3 +646,71 @@ def test_refresh_goes_to_the_sbs_auth_host_without_any_endpoint_setting(tmp_path
     assert service._refresh_paired_session() is None
 
     assert service.session.calls[0][1] == "https://auth.sbs.com.au/refresh"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SSLError("certificate verify failed for https://auth.sbs.com.au/refresh"),
+        ProxyError("proxy refused https://auth.sbs.com.au/refresh"),
+    ],
+    ids=["tls", "proxy"],
+)
+def test_refresh_surfaces_permanent_transport_failures_instead_of_a_temporary_outage(
+    tmp_path: Path, failure: Exception
+) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json")
+    service.session = RaisingSession(failure)
+    service.session.cookies.set("auth.refresh-token", "saved-refresh", domain=".sbs.com.au", path="/", secure=True)
+
+    with pytest.raises(ValueError, match="SBS session refresh request failed") as raised:
+        service._refresh_paired_session()
+
+    assert not isinstance(raised.value, TransientSessionError)
+    assert "auth.sbs.com.au" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+def test_refresh_still_treats_a_dropped_connection_as_temporary(tmp_path: Path) -> None:
+    service = service_with_session(tmp_path / "sbs-session.json")
+    service.session = RaisingSession(RequestsConnectionError("connection dropped"))
+    service.session.cookies.set("auth.refresh-token", "saved-refresh", domain=".sbs.com.au", path="/", secure=True)
+
+    with pytest.raises(TransientSessionError):
+        service._refresh_paired_session()
+
+
+def test_authenticate_fails_on_a_tls_error_even_with_an_unexpired_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A TLS or proxy fault is not a temporary outage, so the saved-token fallback does not apply.
+    session_file = tmp_path / "sbs-session.json"
+    write_session(session_file, expires_at=1_900_000_030)
+    service = service_with_session(session_file)
+    service.session = RaisingSession(SSLError("certificate verify failed for https://auth.sbs.com.au/refresh"))
+    monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+    monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("pairing should not start"))
+
+    with pytest.raises(ValueError, match="SBS session refresh request failed") as raised:
+        service.authenticate()
+
+    assert not isinstance(raised.value, TransientSessionError)
+    assert service.access_token is None
+
+
+def test_authenticate_reports_a_tls_error_once_the_token_has_expired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "sbs-session.json"
+    write_session(session_file, expires_at=1)
+    service = service_with_session(session_file)
+    service.session = RaisingSession(SSLError("certificate verify failed for https://auth.sbs.com.au/refresh"))
+    monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+    monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("pairing should not start"))
+
+    with pytest.raises(ValueError, match="SBS session refresh request failed") as raised:
+        service.authenticate()
+
+    assert not isinstance(raised.value, TransientSessionError)

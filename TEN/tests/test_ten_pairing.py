@@ -213,3 +213,23 @@ def test_pairing_rejects_a_code_that_has_already_expired(monkeypatch: pytest.Mon
 
     with pytest.raises(ValueError, match="expired pairing code"):
         pairing.start()
+
+
+@pytest.mark.parametrize(
+    "error_type", [requests.exceptions.SSLError, requests.exceptions.ProxyError], ids=["tls", "proxy"]
+)
+def test_pairing_poll_fails_at_once_on_tls_and_proxy_errors(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[requests.RequestException]
+) -> None:
+    secret_url = "https://10.com.au/api/device/status?code=private-marker"
+    session = FakeSession([FakeResponse({"code": "abc12", "expiry": 2_000}), error_type(f"failed for {secret_url}")])
+    monkeypatch.setattr(pairing_module.time, "time", lambda: 1_000)
+    pairing = make_pairing(session)
+    pairing.start()
+
+    with pytest.raises(ValueError, match="TEN pairing request failed") as raised:
+        pairing.poll()
+
+    assert "private-marker" not in str(raised.value)
+    assert "10.com.au" not in str(raised.value)
+    assert raised.value.__cause__ is None
