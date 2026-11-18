@@ -1,5 +1,4 @@
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +7,7 @@ from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 
 from NINE import NINE
-from NINE.pairing import DevicePairing, PairedSession, RefreshDeniedError, _redact_private_query_logs
+from NINE.pairing import DevicePairing, PairedSession, RefreshDeniedError
 
 
 class FakeResponse:
@@ -251,22 +250,6 @@ def test_device_pairing_transport_errors_do_not_expose_refresh_credentials() -> 
         device_pairing.refresh("private-refresh-value")
 
     assert "private-refresh-value" not in str(error.value)
-
-
-def test_device_pairing_redacts_private_query_values_from_http_logs(caplog: pytest.LogCaptureFixture) -> None:
-    logger = logging.getLogger("urllib3.connectionpool")
-    with caplog.at_level(logging.DEBUG, logger=logger.name), _redact_private_query_logs():
-        logger.debug(
-            "POST /refresh?refresh_token=%s&device_code=%s&auth_code=%s&client_id=9nowdevice",
-            "private-refresh",
-            "private-device",
-            "123456",
-        )
-
-    assert "private-refresh" not in caplog.text
-    assert "private-device" not in caplog.text
-    assert "123456" not in caplog.text
-    assert caplog.text.count("[redacted]") == 3
 
 
 def test_nine_declares_pairing_authentication() -> None:

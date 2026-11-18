@@ -27,6 +27,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
+import retry_log_filter  # noqa: F401
 from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
     SessionFileBusyError,

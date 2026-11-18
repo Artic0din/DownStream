@@ -35,6 +35,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
+import retry_log_filter  # noqa: F401
 from session_files import (
     ensure_outside_repository,
     ensure_user_active,

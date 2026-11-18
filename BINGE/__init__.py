@@ -30,6 +30,7 @@ from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, s
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
+import retry_log_filter  # noqa: F401
 from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
     ensure_outside_repository,

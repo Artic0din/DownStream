@@ -109,8 +109,8 @@ def redact_url_queries(message: str) -> str:
 class QueryRedactionFilter(logging.Filter):
     """Keep VerifyLogin credentials out of urllib3's retry and debug logs.
 
-    The loggers are process-wide, so only the login values are redacted:
-    stripping every query would also blank other services' log lines.
+    The shared retry_log_filter strips every query on these loggers;
+    this filter keeps the login-value redaction in case that filter is not loaded.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:

@@ -20,6 +20,7 @@ import click
 from langcodes import Language
 from requests import RequestException, Response
 
+import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,

@@ -52,7 +52,9 @@ Constraints for any future shared module:
   A change to the shared file reloads nothing, and a changed service re-imports against the old shared module until restart.
 - The services directory is inserted ahead of the standard library and `site-packages`, so give the module a name neither uses.
 
-`session_files.py` is the one extracted module; the per-service `require_*` copies stay until a later change extracts them.
+`session_files.py` holds the shared session-file helpers; the per-service `require_*` copies stay until a later change extracts them.
+`retry_log_filter.py` installs one process-wide filter that strips the query string from every URL urllib3 logs on a retry, so signed manifest and token URLs never reach the log.
+Every service imports it, because a run that loads one service must be covered; importing it again installs nothing new.
 
 ## Development sequence
 

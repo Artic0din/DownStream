@@ -37,6 +37,7 @@ from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
+import retry_log_filter  # noqa: F401
 from session_files import (
     ensure_user_active,
     exclusive_session_lock,

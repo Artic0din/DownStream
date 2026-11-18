@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-import re
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urljoin, urlsplit
@@ -16,28 +12,6 @@ import requests
 JsonObject = dict[str, object]
 DENIED_STATUSES = {400, 401, 403, 422}
 TRANSIENT_POLL_STATUSES = {408, 425, 429}
-PRIVATE_QUERY_FIELDS = ("auth_code", "device_code", "refresh_token")
-
-
-class _PrivateQueryFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        for field in PRIVATE_QUERY_FIELDS:
-            message = re.sub(rf"({field}=)[^&\s]+", r"\1[redacted]", message)
-        record.msg = message
-        record.args = ()
-        return True
-
-
-@contextmanager
-def _redact_private_query_logs() -> Generator[None, None, None]:
-    logger = logging.getLogger("urllib3.connectionpool")
-    query_filter = _PrivateQueryFilter()
-    logger.addFilter(query_filter)
-    try:
-        yield
-    finally:
-        logger.removeFilter(query_filter)
 
 
 class RefreshDeniedError(ValueError):
@@ -101,12 +75,11 @@ class DevicePairing:
 
     def start(self) -> None:
         try:
-            with _redact_private_query_logs():
-                response = self._session.post(
-                    urljoin(f"{self._login_url}/", "api/device/code"),
-                    params={"client_id": self._client_id},
-                    timeout=10,
-                )
+            response = self._session.post(
+                urljoin(f"{self._login_url}/", "api/device/code"),
+                params={"client_id": self._client_id},
+                timeout=10,
+            )
         except requests.RequestException:
             raise ValueError("9Now pairing request failed") from None
         payload = self._response(response, "pairing response")
@@ -119,17 +92,16 @@ class DevicePairing:
         if not self.code or not self.device_code:
             raise ValueError("9Now pairing has not started")
         try:
-            with _redact_private_query_logs():
-                response = self._session.get(
-                    urljoin(f"{self._login_url}/", "api/device/token"),
-                    params={
-                        "auth_code": self.code,
-                        "device_code": self.device_code,
-                        "client_id": self._client_id,
-                        "response_types": "id_token",
-                    },
-                    timeout=10,
-                )
+            response = self._session.get(
+                urljoin(f"{self._login_url}/", "api/device/token"),
+                params={
+                    "auth_code": self.code,
+                    "device_code": self.device_code,
+                    "client_id": self._client_id,
+                    "response_types": "id_token",
+                },
+                timeout=10,
+            )
         except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
             # Not transient: polling again cannot help, and the message carries no URL.
             raise ValueError("9Now pairing status request failed") from None
@@ -149,16 +121,15 @@ class DevicePairing:
     def refresh(self, refresh_token: str) -> PairedSession:
         saved_refresh_token = _string(refresh_token, "saved refresh token")
         try:
-            with _redact_private_query_logs():
-                response = self._session.post(
-                    urljoin(f"{self._login_url}/", "api/device/refresh-token"),
-                    params={
-                        "refresh_token": saved_refresh_token,
-                        "client_id": self._client_id,
-                        "response_types": "id_token",
-                    },
-                    timeout=10,
-                )
+            response = self._session.post(
+                urljoin(f"{self._login_url}/", "api/device/refresh-token"),
+                params={
+                    "refresh_token": saved_refresh_token,
+                    "client_id": self._client_id,
+                    "response_types": "id_token",
+                },
+                timeout=10,
+            )
         except requests.RequestException:
             raise ValueError("9Now refresh request failed") from None
         if response.status_code in DENIED_STATUSES:

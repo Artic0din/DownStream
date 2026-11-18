@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import click
 from requests import HTTPError, RequestException
 
+import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,

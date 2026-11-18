@@ -58,6 +58,8 @@ def scratch_services_dir(tmp_path: Path, *, shared_module: str | None) -> Path:
         services_dir / SERVICE_TAG,
         ignore=shutil.ignore_patterns("tests", "__pycache__"),
     )
+    # The service imports this second shared module on its own; it is not the module under test.
+    (services_dir / "retry_log_filter.py").write_text((REPO_ROOT / "retry_log_filter.py").read_text(encoding="utf-8"))
     entry = services_dir / SERVICE_TAG / "__init__.py"
     future_import = "from __future__ import annotations\n"
     shared_import = f"{future_import}\nimport {SHARED_MODULE}  # noqa: F401\n"

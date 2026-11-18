@@ -31,6 +31,7 @@ from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 from unshackle.core.utils import run_proxy
 
+import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,

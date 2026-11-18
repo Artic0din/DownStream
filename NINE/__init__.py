@@ -25,6 +25,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
+import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,

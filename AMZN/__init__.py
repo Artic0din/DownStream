@@ -26,6 +26,7 @@ from langcodes.tag_parser import LanguageTagError
 from requests import RequestException, Response
 from requests.cookies import create_cookie
 
+import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError,
     ensure_outside_repository,

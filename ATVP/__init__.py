@@ -25,6 +25,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
+import retry_log_filter  # noqa: F401
 from session_files import publish_observation_unless_logged_in
 
 
