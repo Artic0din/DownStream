@@ -28,6 +28,7 @@ from session_files import (
 )
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
@@ -50,6 +51,10 @@ JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
 SESSION_LOCK_TIMEOUT = 60.0
 DEVICE_NAME = "Unshackle"
+DRM_STREAM = "GoogleDAI_DRM_HLS"
+CLEAR_STREAM = "AES_HLS"
+LICENCE_HOST_SUFFIX = ".keyos.com"
+DAI_STREAM_URL = "https://dai.google.com/ondemand/v1/hls/content/{content_source}/vid/{video}/stream"
 
 
 class TransientSessionError(ValueError):
@@ -72,6 +77,12 @@ def require_string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"SBS returned invalid {name}")
     return value
+
+
+def _is_dai_ad_segment(segment: object) -> bool:
+    # Google DAI stitches clear ad pods from its own video CDN; content comes from SBS's origin.
+    host = urlsplit(str(getattr(segment, "absolute_uri", ""))).hostname or ""
+    return host == "googlevideo.com" or host.endswith(".googlevideo.com")
 
 
 def require_int(value: object, name: str) -> int:
@@ -108,6 +119,8 @@ class SBS(Service):
             # prefix and are still free text.
             self.title_kind, self.title_id = "query", title
         self._streams: dict[str, JsonObject] = {}
+        self._licences: dict[str, tuple[str, str, str]] = {}
+        self.cdm = ctx.obj.cdm
         self.access_token: str | None = None
         self._access_token_expires_at = 0
         super().__init__(ctx)
@@ -503,15 +516,13 @@ class SBS(Service):
 
     def get_tracks(self, title: Title_T) -> Tracks:
         stream = self._request_stream(str(title.id))
-        providers = require_list(stream.get("streamProviders"), "stream providers")
-        provider = next(
-            (
-                parsed
-                for raw_provider in providers
-                if (parsed := require_object(raw_provider, "stream provider")).get("type") == "AES_HLS"
-            ),
-            None,
-        )
+        providers = [
+            require_object(raw_provider, "stream provider")
+            for raw_provider in require_list(stream.get("streamProviders"), "stream providers")
+        ]
+        if drm_provider := next((p for p in providers if p.get("type") == DRM_STREAM), None):
+            return self._drm_tracks(title, drm_provider)
+        provider = next((p for p in providers if p.get("type") == CLEAR_STREAM), None)
         if provider is None:
             raise ValueError("SBS returned no direct HLS stream")
 
@@ -535,6 +546,57 @@ class SBS(Service):
 
         return tracks
 
+    def _drm_tracks(self, title: Title_T, provider: JsonObject) -> Tracks:
+        # #397: SBS serves this title only as a Google DAI stream with KeyOS DRM.
+        drm = require_object(provider.get("drm"), "stream DRM")
+        system = "playready" if is_playready_cdm(self.cdm) else "widevine"
+        licence_url = drm.get(f"{system}LicenseURL")
+        if not licence_url:
+            raise ValueError(f"SBS returned no {system} licence URL")
+        licence_url = self._https_url(licence_url, "licence")
+        # The licence request carries the stream's authentication XML; keep it on KeyOS.
+        if not (urlsplit(licence_url).hostname or "").endswith(LICENCE_HOST_SUFFIX):
+            raise ValueError("SBS licence URL is not a KeyOS licence server")
+        self._licences[str(title.id)] = (
+            system,
+            licence_url,
+            require_string(drm.get("authenticationXML"), "licence authentication"),
+        )
+        response = self.session.post(
+            DAI_STREAM_URL.format(
+                content_source=require_string(provider.get("contentSourceID"), "DAI content source"),
+                video=require_string(provider.get("videoID"), "DAI video ID"),
+            )
+        )
+        response.raise_for_status()
+        manifest_url = self._https_url(require_object(response.json(), "DAI stream").get("stream_manifest"), "manifest")
+        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language or "unk")
+        for track in tracks:
+            track.OnSegmentFilter = _is_dai_ad_segment
+        return tracks
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: object) -> bytes:
+        return self._licence(title, challenge, "widevine")
+
+    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: object) -> bytes:
+        return self._licence(title, challenge, "playready")
+
+    def _licence(self, title: Title_T, challenge: bytes, system: str) -> bytes:
+        negotiated, licence_url, authentication = self._licences[str(title.id)]
+        if system != negotiated:
+            raise ValueError(f"SBS returned a {negotiated} licence for this stream, not {system}")
+        response = self.session.post(licence_url, data=challenge, headers={"customdata": authentication})
+        response.raise_for_status()
+        return response.content
+
+    def _drm_request(self) -> JsonObject | None:
+        if self.cdm is None:
+            return None
+        level = getattr(self.cdm, "security_level", None)
+        if is_playready_cdm(self.cdm):
+            return {"type": "playready", "level": "SL3000" if level == 3000 else "SL2000"}
+        return {"type": "widevine", "level": "L1" if level == 1 else "L3"}
+
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
 
@@ -544,6 +606,15 @@ class SBS(Service):
 
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         playback_url = self._https_url(endpoints.get("playback"), "playback").format(id=mpx_media_id)
+        drm_request = self._drm_request()
+        body: JsonObject = {
+            "deviceClass": "web",
+            "advertising": {"headerBidding": True, "sbsTargetingOptOut": True},
+            "streamOptions": {"audio": "demuxed"},
+            "streamProviders": [DRM_STREAM, CLEAR_STREAM] if drm_request else [CLEAR_STREAM],
+        }
+        if drm_request:
+            body["drm"] = drm_request
         authentication_rejected = False
         recovery_pending = getattr(self, "_authentication_recovery_pending", False)
         for force_refresh in (False, True):
@@ -553,12 +624,7 @@ class SBS(Service):
             response = self.session.post(
                 playback_url,
                 headers={"Accept-Language": "en", "Authorization": f"Bearer {self.access_token}"},
-                json={
-                    "deviceClass": "web",
-                    "advertising": {"headerBidding": True, "sbsTargetingOptOut": True},
-                    "streamOptions": {"audio": "demuxed"},
-                    "streamProviders": ["AES_HLS"],
-                },
+                json=body,
             )
             if response.status_code == 401:
                 authentication_rejected = True

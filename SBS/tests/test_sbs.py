@@ -7,8 +7,9 @@ import requests
 from requests.adapters import HTTPAdapter
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
+from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.titles import Series
-from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks import Chapters, Tracks, Video
 
 from SBS import SBS
 
@@ -142,6 +143,8 @@ def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "
         "search_api_key": "test-api-key",
     }
     service._streams = {}
+    service._licences = {}
+    service.cdm = None
     service._access_token_expires_at = 2**63
     service.access_token = "access-token"
     return service
@@ -293,6 +296,15 @@ def test_search_stops_when_cursors_cycle() -> None:
 
     assert [result.title for result in service.search()] == ["Rogue Heroes", "Love on the Spectrum"]
     assert len(service.session.calls) == 3
+
+
+def test_constructor_keeps_the_cdm_the_stream_request_is_built_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    cdm = cdm_type_stub("playready", 3000)
+
+    service = SBS(SimpleNamespace(obj=SimpleNamespace(cdm=cdm)), "https://www.sbs.com.au/ondemand/watch/2496193091620")
+
+    assert service.cdm is cdm
 
 
 def test_constructor_keeps_an_http_prefixed_query_for_search(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -592,6 +604,170 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
     assert tracks.subtitles[0].url == "https://media.example.test/captions.vtt?signature=opaque"
     assert tracks.subtitles[0].cc is True
     assert tracks.subtitles[0].codec.name == "WebVTT"
+
+
+def drm_stream_payload() -> dict[str, object]:
+    # Live shape of 2026-11-18: SBS now refuses AES_HLS for this title and returns one
+    # GoogleDAI_DRM_HLS provider with KeyOS licence details (values replaced).
+    payload = stream_payload()
+    payload["streamProviders"] = [
+        {
+            "type": "GoogleDAI_DRM_HLS",
+            "contentSourceID": "2488267",
+            "videoID": "2496193091620D",
+            "adTagParameters": {"iu": "/4117/video.web.sbs.com.au", "cust_params": {"device": "web"}},
+            "drm": {
+                "authenticationXML": "<KeyOSAuthenticationXML>opaque</KeyOSAuthenticationXML>",
+                "playreadyLicenseURL": "https://playready.keyos.com/api/v4/getLicense",
+            },
+        }
+    ]
+    return payload
+
+
+class LicenceResponse(FakeResponse):
+    def __init__(self, content: bytes) -> None:
+        super().__init__(None)
+        self.content = content
+
+
+@pytest.mark.parametrize(
+    ("cdm", "expected"),
+    [
+        (cdm_type_stub("playready", 3000), {"type": "playready", "level": "SL3000"}),
+        (cdm_type_stub("playready", 2000), {"type": "playready", "level": "SL2000"}),
+        (cdm_type_stub("playready"), {"type": "playready", "level": "SL2000"}),
+        (cdm_type_stub("widevine", 1), {"type": "widevine", "level": "L1"}),
+        (cdm_type_stub("widevine", 3), {"type": "widevine", "level": "L3"}),
+        (cdm_type_stub("widevine"), {"type": "widevine", "level": "L3"}),
+    ],
+)
+def test_playback_asks_for_the_drm_stream_the_loaded_cdm_can_license(cdm: object, expected: dict[str, str]) -> None:
+    # #397: SBS answers a clear-only request with HTTP 400 "DRM is required for this stream".
+    service = make_service(stream_payload())
+    service.cdm = cdm
+
+    service._request_stream("2496193091620")
+
+    body = service.session.calls[0][1]["json"]
+    assert isinstance(body, dict)
+    assert body["streamProviders"] == ["GoogleDAI_DRM_HLS", "AES_HLS"]
+    assert body["drm"] == expected
+
+
+def test_playback_without_a_cdm_asks_only_for_the_clear_stream() -> None:
+    service = make_service(stream_payload())
+
+    service._request_stream("2496193091620")
+
+    body = service.session.calls[0][1]["json"]
+    assert isinstance(body, dict)
+    assert body["streamProviders"] == ["AES_HLS"]
+    assert "drm" not in body
+
+
+def test_get_tracks_reads_the_dai_drm_stream_and_drops_ad_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(
+        drm_stream_payload(),
+        {"stream_manifest": "https://sbs-vod.example.test/master.m3u8?token=opaque"},
+    )
+    service.cdm = cdm_type_stub("playready", 3000)
+    title = SimpleNamespace(id="2496193091620", language="en")
+    manifest_tracks = Tracks()
+    video = Video(url="https://sbs-vod.example.test/1080.m3u8", language="en", codec=Video.Codec.AVC)
+    manifest_tracks.add(video)
+    parsed: dict[str, object] = {}
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            parsed["language"] = language
+            return manifest_tracks
+
+    def fake_from_url(url: str, session: object) -> FakeManifest:
+        parsed["url"] = url
+        return FakeManifest()
+
+    monkeypatch.setattr("SBS.HLS.from_url", fake_from_url)
+
+    tracks = service.get_tracks(title)
+
+    assert tracks is manifest_tracks
+    assert parsed["url"] == "https://sbs-vod.example.test/master.m3u8?token=opaque"
+    dai_url, dai_kwargs = service.session.calls[1]
+    assert dai_url == "https://dai.google.com/ondemand/v1/hls/content/2488267/vid/2496193091620D/stream"
+    assert "Authorization" not in (dai_kwargs.get("headers") or {})
+    # Google stitches clear ad pods from its own video CDN between the encrypted content runs.
+    ad = SimpleNamespace(absolute_uri="https://redirector.googlevideo.com/videoplayback/id/abc/file.mp4")
+    content = SimpleNamespace(absolute_uri="https://sbs-vod.example.test/Content/HLS/seg-1.mp4")
+    assert video.OnSegmentFilter(ad) is True
+    assert video.OnSegmentFilter(content) is False
+
+
+def test_get_tracks_rejects_a_drm_stream_without_a_licence_url_for_the_cdm(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(drm_stream_payload())
+    service.cdm = cdm_type_stub("widevine", 3)
+
+    with pytest.raises(ValueError, match="SBS returned no widevine licence URL"):
+        service.get_tracks(SimpleNamespace(id="2496193091620", language="en"))
+
+    assert len(service.session.calls) == 1
+
+
+@pytest.mark.parametrize("system", ["playready", "widevine"])
+def test_licence_posts_the_challenge_with_the_stream_authentication(
+    monkeypatch: pytest.MonkeyPatch, system: str
+) -> None:
+    payload = drm_stream_payload()
+    drm = payload["streamProviders"][0]["drm"]  # type: ignore[index]
+    if system == "widevine":
+        drm["widevineLicenseURL"] = drm.pop("playreadyLicenseURL")  # type: ignore[index]
+    url = drm[f"{system}LicenseURL"]  # type: ignore[index]
+    service = make_service(
+        payload,
+        {"stream_manifest": "https://sbs-vod.example.test/master.m3u8"},
+        LicenceResponse(b"licence-bytes"),
+    )
+    service.cdm = cdm_type_stub(system, 3000 if system == "playready" else 3)
+    monkeypatch.setattr("SBS.HLS.from_url", lambda url, session: SimpleNamespace(to_tracks=lambda language: Tracks()))
+    title = SimpleNamespace(id="2496193091620", language="en")
+    service.get_tracks(title)
+
+    licence = getattr(service, f"get_{system}_license")(challenge=b"challenge", title=title, track=None)
+
+    assert licence == b"licence-bytes"
+    licence_url, kwargs = service.session.calls[2]
+    assert licence_url == url
+    assert kwargs["data"] == b"challenge"
+    assert kwargs["headers"] == {"customdata": "<KeyOSAuthenticationXML>opaque</KeyOSAuthenticationXML>"}
+
+
+def test_licence_refuses_a_challenge_for_the_drm_system_the_stream_did_not_negotiate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With --all-drm the core may license both systems the playlist lists; SBS returned one licence URL.
+    service = make_service(drm_stream_payload(), {"stream_manifest": "https://sbs-vod.example.test/master.m3u8"})
+    service.cdm = cdm_type_stub("playready", 3000)
+    monkeypatch.setattr("SBS.HLS.from_url", lambda url, session: SimpleNamespace(to_tracks=lambda language: Tracks()))
+    title = SimpleNamespace(id="2496193091620", language="en")
+    service.get_tracks(title)
+
+    with pytest.raises(ValueError, match="SBS returned a playready licence for this stream, not widevine"):
+        service.get_widevine_license(challenge=b"challenge", title=title, track=None)
+
+    assert len(service.session.calls) == 2
+
+
+def test_get_tracks_rejects_a_licence_url_outside_keyos() -> None:
+    # The licence request carries the stream's KeyOS authentication XML; never send it elsewhere.
+    payload = drm_stream_payload()
+    payload["streamProviders"][0]["drm"]["playreadyLicenseURL"] = "https://keyos.com.attacker.test/licence"  # type: ignore[index]
+    service = make_service(payload)
+    service.cdm = cdm_type_stub("playready", 3000)
+
+    with pytest.raises(ValueError, match="SBS licence URL is not a KeyOS licence server"):
+        service.get_tracks(SimpleNamespace(id="2496193091620", language="en"))
+
+    assert len(service.session.calls) == 1
 
 
 def test_get_tracks_rejects_non_https_provider_urls() -> None:

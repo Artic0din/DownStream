@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Made `unshackle search NF` work with Netflix browser cookies: the search command loads no CDM, so Netflix now skips its CDM setup for that case and still refuses to request tracks without a Widevine CDM.
 - Made Disney+ log why it ignored a session file with loose permissions or invalid JSON, instead of silently starting a new sign-in.
 - Saved an approved Hayu pairing before the first token request, so a failed request right after approval no longer discards the approval and asks for a new code.
+- Restored SBS On Demand downloads: SBS now refuses its clear stream for titles such as *Alone Australia*, so the adapter asks for the DRM stream your CDM can license, reads it through Google DAI, licenses it with the stream's KeyOS credentials, and leaves the inserted ads out of the download.
 - Kept the Stan session token out of the HTTP retry log lines, which printed it when a request was retried.
 - Kept Hayu playback and licence tokens out of the HTTP retry and debug log lines that printed the full request URL when a connection failed and was retried.
 - Stopped the Apple TV+ episode listing at the first empty page, so a short response now fails after one request and names how many episodes were found instead of requesting further empty pages.
