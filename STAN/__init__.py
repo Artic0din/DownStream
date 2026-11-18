@@ -14,7 +14,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable, Generator, Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -241,20 +241,9 @@ class STAN(Service):
         # exports and carries its own playback device. It is adopted first so
         # an expiring STAN.txt can never strand the account.
         session_path = self._session_state_path()
-        lock = (
-            exclusive_session_lock(
-                session_path,
-                timeout=_SESSION_FILE_LOCK_WAIT_SECONDS,
-                check_active=self._check_session_wait_active,
-                lock_suffix=".session-lock",
-            )
-            if session_path is not None
-            else nullcontext()
-        )
         # Serialize the restore/renew/pair sequence per session file so a
         # concurrent run cannot overwrite this session with another pairing.
-        with lock:
-            state = self._read_session_state()
+        with self._session_state_under_lock(session_path) as (state, endpoints_loaded, renewal_due):
             if state is None and session_path is not None and os.path.lexists(session_path):
                 logging.getLogger("STAN").warning(
                     "Stan ignored session file %s; it must be an owner-only (0600) regular file "
@@ -268,7 +257,9 @@ class STAN(Service):
                 # The file's content is the persisted state this instance
                 # compares future persistence against.
                 self._persisted_state = dict(state)
-            if state is not None and self._adopt_or_renew_paired_session(state):
+            if state is not None and self._adopt_or_renew_paired_session(
+                state, endpoints_loaded=endpoints_loaded, renewal_due=renewal_due
+            ):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
                 )
@@ -311,6 +302,39 @@ class STAN(Service):
                 )
             )
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+
+    @contextmanager
+    def _session_state_under_lock(
+        self, session_path: Path | None
+    ) -> Generator[tuple[JsonObject | None, bool, bool], None, None]:
+        """Hold the session-file lock and yield its state, endpoint-load flag and renewal decision.
+
+        Renewal needs the endpoint groups. When the state read under the lock
+        is due for renewal and they are not loaded, the lock is released for
+        the configuration request and the state is read again, so no
+        configuration request ever runs while the lock is held. The renewal
+        decision is made once per locked read and handed on, so adoption never
+        re-reads the clock and cannot find the token newly due while locked.
+        """
+        endpoints_loaded = False
+        while True:
+            with (
+                exclusive_session_lock(
+                    session_path,
+                    timeout=_SESSION_FILE_LOCK_WAIT_SECONDS,
+                    check_active=self._check_session_wait_active,
+                    lock_suffix=".session-lock",
+                )
+                if session_path is not None
+                else nullcontext()
+            ):
+                state = self._read_session_state()
+                renewal_due = state is not None and self._renewal_due(state)
+                if endpoints_loaded or not renewal_due:
+                    yield state, endpoints_loaded, renewal_due
+                    return
+            self._load_endpoints()
+            endpoints_loaded = True
 
     @staticmethod
     def _cookie_session_value(cookies: CookieJar | None) -> str:
@@ -494,17 +518,32 @@ class STAN(Service):
         if self._read_session_state() != state:
             raise OSError("Stan could not persist the approved session")
 
-    def _adopt_or_renew_paired_session(self, state: JsonObject) -> bool:
-        """Adopt the stored paired session, renewing it first when expired."""
+    @staticmethod
+    def _renewal_due(state: JsonObject) -> bool:
+        expiry = _jwt_expiry(require_string(state.get("jwToken"), "stored session token"))
+        return expiry is not None and expiry <= time.time() + 60
+
+    def _adopt_or_renew_paired_session(
+        self, state: JsonObject, *, endpoints_loaded: bool = False, renewal_due: bool | None = None
+    ) -> bool:
+        """Adopt the stored paired session, renewing it first when expired.
+
+        ``endpoints_loaded`` means the caller already fetched the endpoint
+        groups outside the session lock, so no configuration request is made
+        while the lock is held. ``renewal_due`` is the caller's decision for
+        this state; None decides from the clock now.
+        """
         token = require_string(state.get("jwToken"), "stored session token")
-        expiry = _jwt_expiry(token)
-        if expiry is not None and expiry <= time.time() + 60:
+        if renewal_due is None:
+            renewal_due = self._renewal_due(state)
+        if renewal_due:
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
             )
-            # The stored token is inside its refresh margin: load the endpoint
-            # groups and renew through the login service before adopting it.
-            self._load_endpoints()
+            # The stored token is inside its refresh margin: renew through the
+            # login service before adopting it.
+            if not endpoints_loaded:
+                self._load_endpoints()
             profile_id = state.get("profileId")
             if not isinstance(profile_id, str):
                 profile_id = ""
@@ -530,7 +569,7 @@ class STAN(Service):
                 self._store_session_state_required(state)
             else:
                 try:
-                    self._adopt_paired_session(state)
+                    self._adopt_paired_session(state, load_endpoints=not endpoints_loaded)
                 finally:
                     # The renewal was accepted: persist it even when adoption
                     # fails at the endpoint load, so the renewed token survives
@@ -538,7 +577,7 @@ class STAN(Service):
                     self._store_session_state_locked(state)
                 return True
         else:
-            if state.get("profileId") == "":
+            if state.get("profileId") == "" and not endpoints_loaded:
                 self._load_endpoints()
         if state.get("profileId") == "":
             try:
@@ -549,7 +588,7 @@ class STAN(Service):
                 )
                 return False
             self._store_session_state_required(state)
-        self._adopt_paired_session(state)
+        self._adopt_paired_session(state, load_endpoints=not endpoints_loaded)
         return True
 
     def _begin_session_transition(self) -> None:
@@ -562,7 +601,7 @@ class STAN(Service):
         with self._token_lock:
             self._session_generation += 1
 
-    def _adopt_paired_session(self, state: JsonObject) -> None:
+    def _adopt_paired_session(self, state: JsonObject, *, load_endpoints: bool = True) -> None:
         token = require_string(state.get("jwToken"), "paired session token")
         profile_id = state.get("profileId")
         if not isinstance(profile_id, str):
@@ -612,7 +651,8 @@ class STAN(Service):
             self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
             if identity_changed:
                 self._session_generation += 1
-        self._load_endpoints()
+        if load_endpoints:
+            self._load_endpoints()
 
     def _pair_interactively(self) -> None:
         """Bootstrap the account with the stan.com.au/activate code flow."""

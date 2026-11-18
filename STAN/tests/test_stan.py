@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import gc
 import json
 import logging
@@ -11,7 +12,7 @@ import time
 import weakref
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID
 
 import requests
@@ -1602,6 +1603,149 @@ def test_expired_paired_session_renews_through_the_login_service(
         "renewing",
         "authenticated",
     ]
+
+
+def recording_session_lock(events: list[str], on_acquire: Callable[[], None] = lambda: None) -> Any:
+    @contextlib.contextmanager
+    def lock(*_args: Any, **_kwargs: Any) -> Any:
+        on_acquire()
+        events.append("lock acquired")
+        try:
+            yield
+        finally:
+            events.append("lock released")
+
+    return lock
+
+
+def test_renewal_fetches_the_endpoint_configuration_before_taking_the_session_lock(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    expired = encoded_session(int(time.time()) - 10)
+    renewed = encoded_session(int(time.time()) + 3600)
+    write_paired_state(tmp_path / "stan-session.json", expired)
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(login_endpoints()), StubResponse({"jwToken": renewed})],
+    )
+    events: list[str] = []
+    monkeypatch.setattr(stan_module, "exclusive_session_lock", recording_session_lock(events))
+    request = instance.session.request
+    instance.session.request = lambda method, url, **kwargs: (events.append(f"request {url}"), request(method, url, **kwargs))[1]
+
+    instance.authenticate(None, None)
+
+    assert events == [
+        "lock acquired",
+        "lock released",
+        "request https://api.stan.com.au/config/web/app.json",
+        "lock acquired",
+        f"request {instance._endpoint('login', 'v1')}/sessions/app",
+        "lock released",
+    ]
+    assert instance._playback_token == renewed
+
+
+def test_a_token_that_becomes_due_while_waiting_for_the_session_lock_fetches_endpoints_outside_it(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    now = time.time()
+    clock = [now]
+    stale = encoded_session(int(now) + 61)
+    renewed = encoded_session(int(now) + 3600)
+    write_paired_state(tmp_path / "stan-session.json", stale)
+    # A spare configuration reply lets a regressing second fetch fail the
+    # lock-order assertion instead of exhausting the stub.
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(login_endpoints()), StubResponse({"jwToken": renewed}), StubResponse(login_endpoints())],
+    )
+    events: list[str] = []
+    request = instance.session.request
+    instance.session.request = lambda method, url, **kwargs: (events.append(f"request {url}"), request(method, url, **kwargs))[1]
+    # Acquiring the lock takes two seconds: the token crosses the 60-second
+    # refresh margin after any check made before the lock was held.
+    monkeypatch.setattr(stan_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(
+        stan_module,
+        "exclusive_session_lock",
+        recording_session_lock(events, on_acquire=lambda: clock.__setitem__(0, clock[0] + 2)),
+    )
+
+    instance.authenticate(None, None)
+
+    config_request = "request https://api.stan.com.au/config/web/app.json"
+    assert events.count(config_request) == 1
+    lock_depth = 0
+    for event in events:
+        if event == "lock acquired":
+            lock_depth += 1
+        elif event == "lock released":
+            lock_depth -= 1
+        elif event == config_request:
+            assert lock_depth == 0
+    assert instance._playback_token == renewed
+
+
+def test_a_token_that_crosses_the_margin_after_the_locked_read_is_not_renewed_under_the_lock(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    clock = [float(int(time.time()))]
+    # One second past the 60-second refresh margin when the state is read.
+    healthy = encoded_session(int(clock[0]) + 61)
+    renewed = encoded_session(int(clock[0]) + 3600)
+    write_paired_state(tmp_path / "stan-session.json", healthy)
+    # A regressing renewal fails the lock-order assertion instead of exhausting the stub.
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(login_endpoints()), StubResponse({"jwToken": renewed}), StubResponse(login_endpoints())],
+    )
+    events: list[str] = []
+    request = instance.session.request
+    instance.session.request = lambda method, url, **kwargs: (events.append(f"request {url}"), request(method, url, **kwargs))[1]
+    monkeypatch.setattr(stan_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(stan_module, "exclusive_session_lock", recording_session_lock(events))
+    observe = instance.observe_authentication
+
+    def advance_clock_after_the_locked_read(observation: Any) -> None:
+        # The clock moves past the margin between the locked read and adoption.
+        if observation.state.value == "session_present" and observation.method == "pairing":
+            clock[0] += 2
+        observe(observation)
+
+    instance.observe_authentication = advance_clock_after_the_locked_read
+
+    instance.authenticate(None, None)
+
+    # One renewal decision per locked read: the token was healthy when read, so
+    # it is adopted as is. Re-deciding at adoption would renew it under the
+    # lock, fetching the configuration there a second time.
+    config_request = "request https://api.stan.com.au/config/web/app.json"
+    assert events.count(config_request) == 1
+    assert not any(event.endswith("/sessions/app") for event in events)
+    assert instance._playback_token == healthy
+
+
+def test_a_renewal_completed_by_another_run_during_the_unlocked_fetch_is_adopted_not_renewed_again(
+    tmp_path: Path,
+) -> None:
+    expired = encoded_session(int(time.time()) - 10)
+    renewed = encoded_session(int(time.time()) + 3600)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, expired)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    request = instance.session.request
+
+    def fetch_while_another_run_renews(method: str, url: str, **kwargs: Any) -> StubResponse:
+        write_paired_state(session_file, renewed)
+        return request(method, url, **kwargs)
+
+    instance.session.request = fetch_while_another_run_renews
+
+    instance.authenticate(None, None)
+
+    assert [call[0] for call in instance.session.calls] == ["GET"]
+    assert instance._playback_token == renewed
 
 
 def test_provider_denial_for_unexpired_paired_session_renews_and_retries(tmp_path: Path) -> None:
@@ -4612,9 +4756,10 @@ def test_a_failed_endpoint_load_still_persists_the_paired_session(monkeypatch: A
 def test_a_failed_endpoint_load_during_restore_still_persists_the_renewed_token(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
-    # The expired-restore path renews, then adopts, then persists. An
-    # endpoint outage at adoption must not lose the just-renewed token: the
-    # login service already accepted the renewal.
+    # A caller that has not preloaded the endpoint groups (the rejected-session
+    # repair) renews, then adopts, then persists. An endpoint outage at
+    # adoption must not lose the just-renewed token: the login service already
+    # accepted the renewal.
     expired = encoded_session(int(time.time()) - 10)
     renewed = encoded_session(int(time.time()) + 7200)
     session_file = tmp_path / "stan-session.json"
@@ -4637,8 +4782,11 @@ def test_a_failed_endpoint_load_during_restore_still_persists_the_renewed_token(
 
     monkeypatch.setattr(instance, "_load_endpoints", load_endpoints)
 
+    state = instance._read_session_state()
+    assert state is not None
+    instance._persisted_state = dict(state)
     with pytest.raises(ValueError, match="configuration outage"):
-        instance.authenticate(None, None)
+        instance._adopt_or_renew_paired_session(state)
 
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == renewed
@@ -5213,16 +5361,16 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(monk
         raise FileExistsError("concurrent rotation")
 
     monkeypatch.setattr(stan_module.os, "link", link_installs_peer_rotation_first)
-    # The first read (authenticate) sees the dead session so the renewal is
-    # refused; the second read (the store's entry check) sees corruption so
-    # the pairing reaches publication; the third (the re-verify) sees the
-    # peer rotation.
+    # The first two reads (authenticate, before and after the endpoint fetch
+    # that releases the lock) see the dead session so the renewal is refused;
+    # the third (the store's entry check) sees corruption so the pairing
+    # reaches publication; the fourth (the re-verify) sees the peer rotation.
     original_read = instance._read_session_state
     reads: list[int] = []
 
     def staged_read() -> JsonObject | None:
         reads.append(1)
-        if len(reads) == 2:
+        if len(reads) == 3:
             session_file.write_text("{not json", encoding="utf-8")
             return None
         return original_read()
