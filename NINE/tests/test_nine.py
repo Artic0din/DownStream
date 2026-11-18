@@ -298,6 +298,49 @@ def season_payload(season_number: int, *episode_numbers: int) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize(
+    ("air_date", "local_date", "year"),
+    [
+        ("2026-11-17T21:00:00.000Z", "2026-11-18", 2026),
+        ("2026-05-07T14:00:00.000Z", "2026-05-08", 2026),
+        ("2025-12-31T14:00:00.000Z", "2026-01-01", 2026),
+        ("2026-11-17T11:00:00.000Z", "2026-11-17", 2026),
+        # 13:30Z is 00:30 next day in daylight time (+11) but 23:30 same day in standard time (+10).
+        ("2026-11-17T13:30:00.000Z", "2026-11-18", 2026),
+        ("2026-05-17T13:30:00.000Z", "2026-05-17", 2026),
+    ],
+)
+def test_air_date_is_the_melbourne_local_date_of_the_utc_instant(air_date: str, local_date: str, year: int) -> None:
+    payload = season_payload(2026, 1)
+    payload["episodes"]["items"][0]["airDate"] = air_date
+    show = {"seasons": [{"slug": "2026", "seasonNumber": 2026, "episodeCount": 1}]}
+    session = FakeSession(
+        {
+            SHOW_API: FakeResponse(payload=show),
+            season_api("2026"): FakeResponse(payload=payload),
+        }
+    )
+
+    titles = service_with("https://www.9now.com.au/travel-guides", session).get_titles()
+
+    assert titles[0].air_date is not None
+    assert titles[0].air_date.isoformat() == local_date
+    assert titles[0].year == year
+
+
+def test_unparseable_air_time_keeps_the_first_ten_characters() -> None:
+    payload = season_payload(2026, 1)
+    payload["episodes"]["items"][0]["airDate"] = "2026-11-18T25:00:00.000Z"
+    show = {"seasons": [{"slug": "2026", "seasonNumber": 2026, "episodeCount": 1}]}
+    session = FakeSession({SHOW_API: FakeResponse(payload=show), season_api("2026"): FakeResponse(payload=payload)})
+
+    titles = service_with("https://www.9now.com.au/travel-guides", session).get_titles()
+
+    assert titles[0].air_date is not None
+    assert titles[0].air_date.isoformat() == "2026-11-18"
+    assert titles[0].year == 2026
+
+
 def test_config_declares_the_endpoints_the_service_uses() -> None:
     config = yaml.safe_load(Path("NINE/config.yaml").read_text(encoding="utf-8"))
 

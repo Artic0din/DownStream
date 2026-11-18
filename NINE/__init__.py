@@ -7,10 +7,12 @@ import re
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 import click
 import requests
@@ -43,6 +45,7 @@ from .pairing import DevicePairing, PairedSession, RefreshDeniedError
 JsonObject = dict[str, object]
 SESSION_LOCK_TIMEOUT = 15 * 60
 ACCESS_TOKEN_GUARD = 60
+AIR_DATE_ZONE = ZoneInfo("Australia/Melbourne")
 
 
 class NINE(Service):
@@ -419,6 +422,18 @@ class NINE(Service):
             raise ValueError("9Now show has no available episodes")
         return titles
 
+    @staticmethod
+    def _melbourne_date(air_date: str) -> str:
+        # airDate is a UTC instant; early-morning and overnight shows air on the next local day.
+        try:
+            instant = datetime.fromisoformat(air_date)
+        except ValueError:
+            # An unparseable time keeps the first ten characters, as Unshackle did before.
+            return air_date[:10]
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        return instant.astimezone(AIR_DATE_ZONE).date().isoformat()
+
     def _season_episodes(self, payload: dict[str, Any]) -> list[Episode]:
         series = self._mapping(payload.get("tvSeries"), "series data")
         season = self._mapping(payload.get("season"), "season data")
@@ -447,12 +462,13 @@ class NINE(Service):
             air_date = episode.get("airDate")
             if air_date is not None and not isinstance(air_date, str):
                 raise ValueError("9Now air date is invalid")
-            year = int(air_date[:4]) if air_date and re.match(r"^\d{4}", air_date) else None
             # Unshackle names by air date whenever air_date is set. That is right for a
             # year-numbered daily season (2017) and wrong for a numbered season (S01),
             # which Sonarr expects as SxxExx. Leave year unset there too: it is the
             # episode's air year, so one show would otherwise be "2026 S09" and "2025 S08".
             dated_season = season_number >= 1900
+            # Only dated seasons use the date, so a malformed one in a numbered season stays harmless.
+            air_day = self._melbourne_date(air_date) if air_date and dated_season else None
             name = episode.get("displayName") or episode.get("name")
             if name is not None and not isinstance(name, str):
                 raise ValueError("9Now episode name is invalid")
@@ -469,11 +485,11 @@ class NINE(Service):
                     season=season_number,
                     number=episode_number,
                     name=name,
-                    year=year if dated_season else None,
+                    year=int(air_day[:4]) if air_day and re.match(r"^\d{4}", air_day) else None,
                     language=Language.get("en-AU"),
                     data={"brightcove_id": brightcove_id},
                     description=description,
-                    air_date=air_date if dated_season else None,
+                    air_date=air_day,
                 )
             )
 
