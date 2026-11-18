@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import time
@@ -46,11 +47,33 @@ from session_files import (
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
 
 _AT_QUERY = re.compile(r"([?&]at=)[^&\s'\")]+")
+_RETRY_STATUS = re.compile(r"too many (\d{3}) error responses")
+_API_HEADERS = {"Accept": "application/json, text/plain, */*", "Referer": "https://www.paramountplus.com/"}
 
 
 def _redact(value: object) -> str:
     """Text with the encrypted `at` query value removed; requests embeds full URLs in its errors."""
     return _AT_QUERY.sub(r"\1[REDACTED]", str(value))
+
+
+def _exhausted_retry_status(error: BaseException) -> Optional[str]:
+    """The HTTP status behind a RetryError, which carries no response; None for any other error."""
+    match = _RETRY_STATUS.search(str(error)) if isinstance(error, requests.exceptions.RetryError) else None
+    return match.group(1) if match else None
+
+
+class _RedactAtToken(logging.Filter):
+    """urllib3 logs the path and query of each retry; the session retries API calls, so strip the `at` token there."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _redact(record.getMessage())
+        record.args = None
+        return True
+
+
+# Logger filters do not reach child loggers, so each urllib3 logger that prints a request URL is named.
+for _urllib3_logger in ("urllib3.connectionpool", "urllib3.util.retry"):
+    logging.getLogger(_urllib3_logger).addFilter(_RedactAtToken())
 
 
 class _PartialSectionError(EnvironmentError):
@@ -162,8 +185,7 @@ class PMTP(Service):
                     "user_agent",
                     "Paramount+/17.1.1 (com.cbs.app; build:420000873; Android SDK 34; androidphone; SM-S911B) okhttp/5.5.0",
                 ),
-                "Accept": "application/json, text/plain, */*",
-                "Referer": "https://www.paramountplus.com/",
+                **_API_HEADERS,
             }
         )
         if proxy_value:
@@ -186,7 +208,12 @@ class PMTP(Service):
             self.country = None
             try:
                 self.log.info("Auto-detecting region...")
-                ip_info = self.client.get("https://www.intl.paramountplus.com/apps/user/ip.json").json()
+                ip_info = self._send(
+                    "get",
+                    "https://www.intl.paramountplus.com/apps/user/ip.json",
+                    headers={"User-Agent": self.client.headers["User-Agent"]},
+                    timeout=30,
+                ).json()
                 self.country = ip_info["region"].upper() or None
             except Exception as e:
                 self.log.debug(f" + Region detection failed: {e}")
@@ -250,10 +277,18 @@ class PMTP(Service):
         self.log.error(message)
         raise EnvironmentError(message)
 
-    def _send(self, method: str, url: str, **kwargs: object) -> requests.Response:
-        """Send through the run client; a transport error keeps its type but loses the `at` token."""
+    def _send(self, method: str, url: str, *, single_shot: bool = False, **kwargs: object) -> requests.Response:
+        """Send an API call through the core session, which retries; a transport error keeps its type but loses the `at` token.
+
+        `single_shot` sends through the run client instead, which never retries: a retried licence request can use up a licence.
+        """
+        if single_shot:
+            transport = self.client
+        else:
+            transport = self.session
+            kwargs["headers"] = {**_API_HEADERS, **kwargs.get("headers", {})}
         try:
-            return getattr(self.client, method)(url, **kwargs)
+            return getattr(transport, method)(url, **kwargs)
         except requests.RequestException as error:
             raise type(error)(_redact(error)) from None
 
@@ -656,12 +691,16 @@ class PMTP(Service):
         headers = {"Cache-Control": "no-cache", "Accept-Encoding": "gzip"}
 
         try:
-            response = self.client.get(
+            response = self._send(
+                "get",
                 status_url,
                 params=self._get_params({"locale": "en-us"}),
                 headers=headers,
             )
-        except requests.RequestException:
+        except requests.RequestException as error:
+            status = _exhausted_retry_status(error)
+            if status:
+                raise ValueError(f"Paramount+ login status failed with HTTP {status}") from None
             raise ValueError("Paramount+ login status request failed") from None
         if response.status_code in {401, 403}:
             self.log.debug(f"Login status check returned HTTP {response.status_code}")
@@ -675,7 +714,7 @@ class PMTP(Service):
         if not isinstance(data, dict):
             raise ValueError("Paramount+ returned an invalid login status response")
 
-        if not (data.get("isLoggedIn") or data.get("success")):
+        if not data.get("isLoggedIn"):
             self.log.debug("Session invalid or user not logged in.")
             return False
 
@@ -918,7 +957,8 @@ class PMTP(Service):
             else:
                 self._menu_failure = f"HTTP {resp.status_code}"
         except Exception as e:
-            self._menu_failure = type(e).__name__
+            status = _exhausted_retry_status(e)
+            self._menu_failure = f"HTTP {status}" if status else type(e).__name__
             self.log.debug(f" + Menu endpoint failed: {_redact(e)}")
         if self._menu_failure:
             self.log.warning(f" + Menu request failed ({self._menu_failure}); trying the show's own menu")
@@ -1512,7 +1552,15 @@ class PMTP(Service):
             "Authorization": f"Bearer {token}",
             "X-DEVICE-CAPS": "GAAAGA",
         }
-        return self._send("post", self.endpoints[endpoint], params=params, headers=headers, data=challenge, timeout=30)
+        return self._send(
+            "post",
+            self.endpoints[endpoint],
+            single_shot=True,
+            params=params,
+            headers=headers,
+            data=challenge,
+            timeout=30,
+        )
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> Optional[Union[bytes, str]]:
         response = self._post_license(

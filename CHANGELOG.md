@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Made the shared session reader report an unsafe session file with its own error type, so Netflix no longer repeats the file-safety checks to tell an unsafe cache file from an unreadable one.
 - Stopped pinning the tests to one Unshackle fork commit: they now install the latest `dev` commit of `Artic0din/unshackle`, and `uv.lock` is no longer committed; third-party releases newer than seven days are skipped instead.
 - Applied the configured Ruff formatting baseline across the 17 files reported by the repository check.
+- Made Paramount+ API calls and the login check use the core session, so they retry on 429 and 5xx replies like other services; licence requests are still sent once.
 
 ### Removed
 
@@ -24,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fixed HBO Max seasons of more than 100 episodes being cut at 100: the title listing now reads every page of each season other than the one the show page opens on, and stops with a clear error when the provider omits the page count.
 - Made Netflix reject a post-handshake reply whose header signature does not match the session key, instead of reading it unchecked.
 - Fixed ABC iview episodes downloaded from a video URL being numbered episode 0 (and season 0 when the title has no "Series" prefix): the season and episode numbers now come from the show catalogue, the same as for a show URL, and one-off videos keep the title-based numbers.
+- Made the Paramount+ login check require `isLoggedIn`, so a reply with only `success` set no longer counts as signed in.
 - Made Hayu episodes that key each quality separately download at 720p instead of failing with `CEKNotFound`: Hayu's licence never includes their 1080p key, so that tier is left out; episodes under a single key still download at 1080p.
 - Recovered HBO Max from a saved paired session whose expiry does not match its token: it is now reported as rejected and replaced by the retained browser cookies or a new pairing, instead of stopping the run with a ValueError.
 - Kept signed manifest and token query strings out of the HTTP retry log lines for every service: one shared filter now strips the query from each URL urllib3 logs when a request is retried.
@@ -36,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Changed the Binge "session could not be stored" warning to say the run continues and the next run renews or re-pairs, instead of telling you to re-import the browser session.
 - Made the 10 pairing check and the SBS session refresh stop at once on a TLS or proxy error instead of treating it as a temporary outage, and removed the sign-in address from 7plus pairing, token-refresh and cookie sign-in error messages.
 - Kept the Paramount+ app token out of error messages and logs: failed show, movie, video and licence requests now report only the HTTP status, and failed section fetches no longer print the request URL.
+- Kept the Paramount+ app token out of the connection retry warnings that API calls now produce.
 - Marked Apple TV+ 4K as unverified instead of "not offered" in the README availability table, because Apple's track list includes 4K-wide video that has not been downloaded yet.
 - Reported a Paramount+ menu outage as an error naming the status instead of "no titles", rejected a licence session reply with no session value, and saved an approved Paramount+ pairing when the login check right after approval fails.
 - Gave every Netflix episode of a show the same year in its file name instead of the year of its own season.

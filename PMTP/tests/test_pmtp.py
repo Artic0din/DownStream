@@ -9,6 +9,7 @@ PlayReady SL3000 CDM.
 from __future__ import annotations
 
 import base64
+import logging
 import re
 import time
 import traceback
@@ -345,7 +346,7 @@ class TestIrdetoSession:
         }
         service.endpoints = service.region_config["endpoints"]
         client = FakeClient(FakeResponse(payload))
-        service.client = client
+        service.session = client
         return service, client
 
     def test_session_token_is_returned_and_cached(self) -> None:
@@ -409,7 +410,7 @@ class TestEpisodeConstruction:
     def make_video_service(self, payload: dict) -> PMTP:
         service = make_service()
         service.endpoints = {"single_video": "https://example.test/video/{content_id}"}
-        service.client = FakeClient(FakeResponse(payload))
+        service.session = FakeClient(FakeResponse(payload))
         return service
 
     def full_episode(self, **overrides: object) -> dict:
@@ -525,7 +526,7 @@ class TestEpisodeConstruction:
     def test_movie_without_air_date_builds_with_none_year(self) -> None:
         service = make_service()
         service.endpoints = {"movie": "https://example.test/movie/{title_id}"}
-        service.client = FakeClient(
+        service.session = FakeClient(
             FakeResponse({"success": True, "movie": {"title": "Film", "movieContent": {"contentId": "mid-1"}}})
         )
         titles = service._get_movie("film")
@@ -701,6 +702,33 @@ class TestRegionOverride:
         assert service.app_secret == config_map["app_secret_int"]
         assert len(calls) == 1
 
+    def test_region_lookup_goes_through_the_retrying_session(self) -> None:
+        """#379: one 429 or 503 on the startup lookup must not leave the country unset."""
+        config_map = self.service_config()
+        client_calls: list[str] = []
+        session_calls: list[str] = []
+
+        def run_with_session(self: PMTP, ctx: click.Context) -> None:
+            self.config = config_map
+            self.log = FakeLog()
+            self.session = requests.Session()
+            self.session.request = lambda method, url, **kwargs: (
+                session_calls.append(url) or SimpleNamespace(json=lambda: {"region": "AU"})
+            )
+
+        def client_probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
+            client_calls.append(url)
+            return SimpleNamespace(json=lambda: {"region": "AU"})
+
+        with (
+            patch.object(Service, "__init__", run_with_session),
+            patch.object(requests.Session, "request", client_probe),
+        ):
+            PMTP(self.make_ctx(config_map), title="landman", region=None)
+
+        assert len(session_calls) == 1
+        assert client_calls == []
+
 
 class TestGetTracksUrlGuard:
     """#166: missing or unsupported streamingUrl must fail clearly, not crash."""
@@ -872,7 +900,7 @@ class TestSearchTermTypes:
         service.title = "landman"
         service.endpoints = {"search": "https://example.test/search"}
         service.region_config = {"base_url": "https://www.intl.paramountplus.com"}
-        service.client = FakeClient(FakeResponse({"terms": terms}))
+        service.session = FakeClient(FakeResponse({"terms": terms}))
         return service
 
     def test_leading_non_movie_non_show_term_does_not_crash(self) -> None:
@@ -918,7 +946,7 @@ class TestSearchTermTypes:
     )
     def test_error_body_fails_with_a_clear_message(self, response: FakeResponse) -> None:
         service = self.make_search_service([])
-        service.client = FakeClient(response)
+        service.session = FakeClient(response)
         with pytest.raises(EnvironmentError, match="search"):
             list(service.search())
 
@@ -941,7 +969,7 @@ class TestSectionPagination:
         service = make_service()
         service.config = {"streaming": {"rows": 2}}
         service.region_config = {"base_url": "https://example.test"}
-        service.client = FakeClient(*responses)
+        service.session = FakeClient(*responses)
         return service
 
     @staticmethod
@@ -982,7 +1010,7 @@ class TestConfigFallback:
         service = make_service()
         service.config = {"streaming": {"rows": 2}}
         service.region_config = {"base_url": "https://example.test"}
-        service.client = FakeClient(*responses)
+        service.session = FakeClient(*responses)
         return service
 
     @staticmethod
@@ -1137,7 +1165,7 @@ class TestGetSeries:
             "shows": "https://example.test/shows/{title}.json",
             "menu": "https://example.test/menu/{show_id}.json",
         }
-        service.client = FakeClient(
+        service.session = FakeClient(
             FakeResponse(
                 {
                     "success": True,
@@ -1167,7 +1195,7 @@ class TestGetSeries:
         )
         titles = service._get_series("show")
         assert [(t.season, t.number) for t in titles] == [(1, 1), (1, 2), (2, 1)]
-        assert "/menu/show-1.json" in service.client.calls[1][1]
+        assert "/menu/show-1.json" in service.session.calls[1][1]
 
     def test_snake_case_items_keep_every_episode(self) -> None:
         items = [
@@ -1190,7 +1218,7 @@ class TestGetSeasons:
         service = make_service()
         service.config = {}
         service.region_config = {"base_url": "https://example.test"}
-        service.client = FakeClient(*responses)
+        service.session = FakeClient(*responses)
         return service
 
     @staticmethod
@@ -1203,7 +1231,7 @@ class TestGetSeasons:
         service = self.make_seasons_service()
         data = {"available_video_seasons": {"itemList": [{"seasonNum": 10}, {"seasonNum": 2}]}}
         assert service._get_seasons(data, "show-1") == ["2", "10"]
-        assert service.client.calls == []
+        assert service.session.calls == []
 
     def test_non_numeric_season_sorts_after_numbers(self) -> None:
         service = self.make_seasons_service()
@@ -1213,7 +1241,7 @@ class TestGetSeasons:
     def test_missing_season_list_uses_the_availability_api(self) -> None:
         service = self.make_seasons_service(self.availability(1, 2))
         assert service._get_seasons({}, "show-1") == ["1", "2"]
-        assert "/shows/show-1/video/season/availability.json" in service.client.calls[0][1]
+        assert "/shows/show-1/video/season/availability.json" in service.session.calls[0][1]
 
     def test_empty_season_list_uses_the_availability_api(self) -> None:
         service = self.make_seasons_service(self.availability(3))
@@ -1423,7 +1451,7 @@ class TestRequestFailuresHideTheAtToken:
             "single_video": "https://example.test/video/{content_id}.json",
             "pr_license": "https://example.test/pr",
         }
-        service.client = FakeClient(response)
+        service.client = service.session = FakeClient(response)
         service._get_irdeto_session = lambda content_id: "jwt-token"
         return service
 
@@ -1468,7 +1496,7 @@ class TestRequestFailuresHideTheAtToken:
             post = get
 
         service = self.make_api_service(http_response(200))
-        service.client = Failing()
+        service.client = service.session = Failing()
 
         with pytest.raises(requests.ConnectionError) as raised:
             call(service)
@@ -1489,7 +1517,7 @@ class TestRequestFailuresHideTheAtToken:
                     raise failure
                 return super().get(url, **kwargs)
 
-        service.client = FailingSecondPage(page)
+        service.session = FailingSecondPage(page)
 
         with pytest.raises(EnvironmentError, match="page 1") as raised:
             service._fetch_items_from_section("sec-1", "show-1")
@@ -1509,7 +1537,7 @@ class TestRequestFailuresHideTheAtToken:
             def get(self, url: str, **kwargs: object) -> FakeResponse:
                 raise requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}")
 
-        service.client = Failing()
+        service.session = Failing()
 
         assert service._fetch_items_from_section("sec-1", "show-1") == []
         assert any("Error fetching section" in message for message in service.log.messages)
@@ -1525,7 +1553,7 @@ class TestMenuOutage:
             "shows": "https://example.test/shows/{title}.json",
             "menu": "https://example.test/menu/{show_id}.json",
         }
-        service.client = FakeClient(
+        service.session = FakeClient(
             FakeResponse(
                 {
                     "success": True,
@@ -1545,6 +1573,26 @@ class TestMenuOutage:
 
         assert any("503" in message for message in service.log.messages)
 
+    @pytest.mark.parametrize("status_code", [429, 503])
+    def test_menu_outage_after_retries_keeps_the_status(self, status_code: int) -> None:
+        class Exhausted(FakeClient):
+            def get(self, url: str, **kwargs: object) -> FakeResponse:
+                if self.calls:
+                    raise requests.exceptions.RetryError(
+                        f"Max retries exceeded with url: {SECRET_QUERY_URL} "
+                        f"(Caused by ResponseError('too many {status_code} error responses'))"
+                    )
+                return super().get(url, **kwargs)
+
+        service = self.make_menu_service(FakeResponse({}))
+        service.session = Exhausted(service.session.responses[0])
+
+        with pytest.raises(EnvironmentError, match=f"menu.*HTTP {status_code}") as raised:
+            service._get_series("show")
+
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert any(f"HTTP {status_code}" in message for message in service.log.messages)
+
     def test_menu_transport_failure_is_reported_without_the_url(self) -> None:
         class Failing(FakeClient):
             def get(self, url: str, **kwargs: object) -> FakeResponse:
@@ -1553,7 +1601,7 @@ class TestMenuOutage:
                 return super().get(url, **kwargs)
 
         service = self.make_menu_service(FakeResponse({}))
-        service.client = Failing(service.client.responses[0])
+        service.session = Failing(service.session.responses[0])
 
         with pytest.raises(EnvironmentError, match="menu") as raised:
             service._get_series("show")
@@ -1577,7 +1625,7 @@ class TestIrdetoSessionValidation:
             "endpoints": {"irdeto_session": "https://example.test/irdeto"},
         }
         service.endpoints = service.region_config["endpoints"]
-        service.client = FakeClient(FakeResponse(payload))
+        service.session = FakeClient(FakeResponse(payload))
         return service
 
     @pytest.mark.parametrize(
@@ -1596,3 +1644,61 @@ class TestIrdetoSessionValidation:
             service._get_irdeto_session("cid-1")
 
         assert service._session_cache == {}
+
+
+class TestApiCallsUseTheRetryingSession:
+    """#379: API calls ride the core session (retries); a licence request is sent once."""
+
+    def make_service(self) -> PMTP:
+        service = make_service()
+        service.session = FakeClient(FakeResponse({"success": True, "ls_session": "jwt-token"}))
+        service.client = FakeClient(FakeResponse(content=b"licence"))
+        service.config = {"device": {}}
+        service.region_config = {"endpoints": {"irdeto_session": "https://example.test/irdeto"}}
+        service.endpoints = {"wv_license": "https://example.test/wv"}
+        return service
+
+    def test_an_api_get_goes_through_the_session_with_the_app_headers(self) -> None:
+        service = self.make_service()
+
+        service._send("get", "https://example.test/api", headers={"Cache-Control": "no-cache"})
+
+        _, url, kwargs = service.session.calls[0]
+        assert url == "https://example.test/api"
+        assert kwargs["headers"] == {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.paramountplus.com/",
+            "Cache-Control": "no-cache",
+        }
+        assert service.client.calls == []
+
+    def test_the_irdeto_session_request_goes_through_the_session(self) -> None:
+        service = self.make_service()
+
+        assert service._get_irdeto_session("cid-1") == "jwt-token"
+
+        assert len(service.session.calls) == 1
+        assert service.client.calls == []
+
+    def test_a_licence_request_is_sent_once_on_the_client(self) -> None:
+        service = self.make_service()
+        service._get_irdeto_session = lambda content_id: "jwt-token"
+
+        service.get_widevine_license(challenge=b"c", title=SimpleNamespace(data={"contentId": "cid-1"}), track=None)
+
+        assert [call[0] for call in service.client.calls] == ["POST"]
+        assert service.session.calls == []
+
+
+@pytest.mark.parametrize("logger_name", ["urllib3.connectionpool", "urllib3.util.retry"])
+def test_the_retry_logs_of_the_session_do_not_show_the_app_token(
+    caplog: pytest.LogCaptureFixture, logger_name: str
+) -> None:
+    """#379: urllib3 logs the path and query of every retry, and the session now retries API calls."""
+    with caplog.at_level(logging.DEBUG):
+        logging.getLogger(logger_name).warning(
+            "Retrying (%r): %s", "Retry(total=4)", "/x.json?at=SECRETTOKEN&locale=en-us"
+        )
+
+    assert "SECRETTOKEN" not in caplog.text
+    assert "/x.json?at=[REDACTED]&locale=en-us" in caplog.text
