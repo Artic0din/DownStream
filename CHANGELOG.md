@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Made Stan request the DRM system of the CDM the run loaded, so a PlayReady CDM now gets a PlayReady stream and licence (some titles, such as Paw Patrol, carry no Widevine packaging), and made a refused Stan licence request report its HTTP status instead of a bare failure.
+- Updated the Paramount+ retry-log test to the shared filter, which now strips the whole query from retry logs, so the test suite passes again.
 - Fixed HBO Max seasons of more than 100 episodes being cut at 100: the title listing now reads every page of each season other than the one the show page opens on, and stops with a clear error when the provider omits the page count.
 - Made Netflix reject a post-handshake reply whose header signature does not match the session key, instead of reading it unchecked.
 - Fixed ABC iview episodes downloaded from a video URL being numbered episode 0 (and season 0 when the title has no "Series" prefix): the season and episode numbers now come from the show catalogue, the same as for a show URL, and one-off videos keep the title-based numbers.

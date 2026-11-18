@@ -1701,4 +1701,5 @@ def test_the_retry_logs_of_the_session_do_not_show_the_app_token(
         )
 
     assert "SECRETTOKEN" not in caplog.text
-    assert "/x.json?at=[REDACTED]&locale=en-us" in caplog.text
+    # The shared retry-log filter (#365) strips the whole query, which also drops the token.
+    assert "/x.json" in caplog.text
