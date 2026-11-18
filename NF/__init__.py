@@ -356,12 +356,21 @@ class NF(Service):
         self.observe_authentication(
             AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
         )
-        if not is_widevine_cdm(self.cdm):
-            raise ValueError("Netflix currently requires a Widevine CDM")
-        self._fallback_credential = None
         cookie_values = self.session.cookies.get_dict()
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
+        if self.cdm is None:
+            # #398: the core search command loads no CDM. Search needs only the
+            # browser cookies; get_tracks still refuses to run without Widevine.
+            if not netflix_id or not secure_netflix_id:
+                raise ValueError(
+                    "Netflix currently requires a Widevine CDM; "
+                    "search without one needs NetflixId and SecureNetflixId browser cookies"
+                )
+            return
+        if not is_widevine_cdm(self.cdm):
+            raise ValueError("Netflix currently requires a Widevine CDM")
+        self._fallback_credential = None
         if not (netflix_id and secure_netflix_id) and credential:
             restored = self._authenticate_android(credential)
             if restored:
@@ -729,6 +738,8 @@ class NF(Service):
         return response.text
 
     def get_tracks(self, title: Title_T) -> Tracks:
+        if not is_widevine_cdm(self.cdm):
+            raise ValueError("Netflix currently requires a Widevine CDM")
         manifest = require_object(self._request_manifest(title), "manifest")
         original_language = self._original_language(manifest)
         title.language = original_language

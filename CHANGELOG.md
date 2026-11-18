@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Marked Apple TV+ 4K as unverified instead of "not offered" in the README availability table, because Apple's track list includes 4K-wide video that has not been downloaded yet.
 - Reported a Paramount+ menu outage as an error naming the status instead of "no titles", rejected a licence session reply with no session value, and saved an approved Paramount+ pairing when the login check right after approval fails.
 - Gave every Netflix episode of a show the same year in its file name instead of the year of its own season.
+- Made `unshackle search NF` work with Netflix browser cookies: the search command loads no CDM, so Netflix now skips its CDM setup for that case and still refuses to request tracks without a Widevine CDM.
 - Made Disney+ log why it ignored a session file with loose permissions or invalid JSON, instead of silently starting a new sign-in.
 - Saved an approved Hayu pairing before the first token request, so a failed request right after approval no longer discards the approval and asks for a new code.
 - Kept the Stan session token out of the HTTP retry log lines, which printed it when a request was retried.
