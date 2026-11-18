@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -557,15 +558,89 @@ def test_get_titles_maps_a_movie(authentication_observations: list[object]) -> N
     assert [item.state.value for item in authentication_observations] == ["authenticated"]
 
 
+COOKIE_REJECTION = re.escape("ATVP: Apple TV+ rejected the session; export Apple TV+ cookies again")
+
+
 def test_get_titles_reports_cookie_rejection(authentication_observations: list[object]) -> None:
     show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
     service = service_with(FakeSession({("GET", show_url): FakeResponse(status_code=401)}))
     service.observe_authentication = authentication_observations.append
 
-    with pytest.raises(requests.HTTPError):
+    with pytest.raises(RuntimeError, match=COOKIE_REJECTION):
         service.get_titles()
 
     assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+
+
+def test_get_tracks_reports_cookie_rejection(authentication_observations: list[object]) -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    service = service_with(FakeSession({("GET", playable_url): FakeResponse(status_code=401)}))
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(RuntimeError, match=COOKIE_REJECTION):
+        service.get_tracks(SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU")))
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+
+
+def test_authenticate_reports_cookie_rejection_from_the_home_page(authentication_observations: list[object]) -> None:
+    cookies = account_cookies()
+    home_url = "https://tv.apple.com/au"
+    service = service_with(FakeSession({("GET", home_url): FakeResponse(status_code=401)}, cookies))
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(RuntimeError, match=COOKIE_REJECTION):
+        service.authenticate(cookies=cookies)
+
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+    ]
+
+
+def test_get_titles_reports_cookie_rejection_on_episode_pagination(
+    authentication_observations: list[object],
+) -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    service.observe_authentication = authentication_observations.append
+    first_page = [episode(number) for number in range(1, 11)]
+    responses = [
+        FakeResponse(payload=response_data({"content": show_payload()})),
+        FakeResponse(payload=response_data({"episodes": first_page, "totalEpisodeCount": 12})),
+        FakeResponse(status_code=401),
+    ]
+
+    with (
+        patch.object(session, "get", side_effect=responses),
+        pytest.raises(RuntimeError, match=COOKIE_REJECTION),
+    ):
+        service.get_titles()
+
+    assert [item.state.value for item in authentication_observations] == ["authenticated", "session_rejected"]
+
+
+def test_anonymous_search_keeps_the_http_error_on_401(authentication_observations: list[object]) -> None:
+    home_url = "https://tv.apple.com/au"
+    service = search_service(FakeSession({("GET", home_url): FakeResponse(status_code=401)}), configured=False)
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(requests.HTTPError):
+        list(service.search())
+
+    assert authentication_observations == []
+
+
+def test_non_401_failures_keep_the_http_error(authentication_observations: list[object]) -> None:
+    show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    service = service_with(FakeSession({("GET", show_url): FakeResponse(status_code=403)}))
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(requests.HTTPError):
+        service.get_titles()
+
+    assert authentication_observations == []
 
 
 def episode_payload() -> dict[str, Any]:

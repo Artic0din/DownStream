@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Generator
 from datetime import datetime
 from http.cookiejar import CookieJar
-from typing import TypedDict, cast
+from typing import NoReturn, TypedDict, cast
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -235,12 +235,15 @@ class ATVP(Service):
         self._user_token = self._cookie("media-user-token")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self._guard_account_token()
-        self._load_web_config(country)
+        self._load_web_config(country, cookie_session=True)
 
-    def _load_web_config(self, country: str) -> None:
+    def _load_web_config(self, country: str, *, cookie_session: bool = False) -> None:
         """Fetch the public web configuration: API base, request parameters, developer token."""
         home_url = self._endpoint("home", country=country)
         response = self.session.get(home_url)
+        # Anonymous search shares this loader, so only the cookie-authenticated call can mean a rejected session.
+        if cookie_session and response.status_code == 401:
+            self._reject_session()
         response.raise_for_status()
 
         match = self.SERVER_DATA_RE.search(response.text)
@@ -322,15 +325,17 @@ class ATVP(Service):
                     url=result_url,
                 )
 
+    def _reject_session(self) -> NoReturn:
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies"))
+        raise RuntimeError("ATVP: Apple TV+ rejected the session; export Apple TV+ cookies again")
+
     def _content(self, kind: str) -> JsonObject | None:
         url = self._endpoint(kind, api=self.api_base, id=self.title_id)
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         if response.status_code == 404:
             return None
         if response.status_code == 401:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
-            )
+            self._reject_session()
         response.raise_for_status()
         data = require_object(require_object(response.json(), f"{kind} response").get("data"), f"{kind} data")
         content = require_object(data.get("content"), f"{kind} content")
@@ -413,6 +418,8 @@ class ATVP(Service):
                 "selectedSeasonEpisodesOnly": "false",
             }
             response = self.session.get(url, headers=self._credentials(url), params=params)
+            if response.status_code == 401:
+                self._reject_session()
             response.raise_for_status()
             data = require_object(require_object(response.json(), "episodes response").get("data"), "episodes data")
             returned_total = data.get("totalEpisodeCount")
@@ -455,9 +462,7 @@ class ATVP(Service):
         url = self._endpoint("playables", api=self.api_base, id=title_id)
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         if response.status_code == 401:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
-            )
+            self._reject_session()
         response.raise_for_status()
         data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
         playables = [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
