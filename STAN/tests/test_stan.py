@@ -1756,6 +1756,32 @@ def test_catalogue_repair_completes_after_a_later_authenticated_success(
     assert instance._authentication_recovery_pending is None
 
 
+@pytest.mark.parametrize(
+    ("paired", "response", "status"),
+    [
+        (True, StubResponse({"errors": []}, status_code=403), 403),
+        (False, StubResponse({"errors": []}, status_code=503), 503),
+        (False, StubResponse({"errors": [{"code": "Streamco.Synthetic"}]}), 200),
+    ],
+)
+def test_stream_request_rejection_names_the_http_status_without_url_or_token(
+    paired: bool, response: StubResponse, status: int
+) -> None:
+    instance = service("6306086", [response])
+    instance._paired = paired
+    url = "https://api.stan.com.au/concurrency/v1/streams"
+    token = "synthetic-stream-token"
+
+    with pytest.raises(ValueError, match="check account access and title availability") as raised:
+        instance._request_json("POST", url, data={"jwToken": token})
+
+    message = str(raised.value)
+    assert f"HTTP {status}" in message
+    assert "https://" not in message
+    assert token not in message
+    assert instance._session_value not in message
+
+
 def test_stale_in_flight_request_cannot_complete_newer_catalogue_recovery(
     monkeypatch: Any,
     authentication_observations: list[object],

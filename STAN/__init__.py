@@ -1693,7 +1693,9 @@ class STAN(Service):
                     for error in errors
                 )
             if not rejected and response.status_code in {401, 403}:
-                raise ValueError("Stan request was denied; check account access and title availability")
+                raise ValueError(
+                    f"Stan request was denied (HTTP {response.status_code}); check account access and title availability"
+                )
             if rejected and paired_stream and data is not None:
                 # Rebuild the allocation as a web request instead of replaying the TV form.
                 raise _PairedStreamRejected(require_string(data.get("jwToken"), "rejected stream session"))
@@ -1732,11 +1734,15 @@ class STAN(Service):
         except (ValueError, json.JSONDecodeError):
             raise ValueError("Stan network request failed or returned invalid JSON") from None
         if response.status_code >= 400:
-            raise ValueError("Stan rejected the request; check account access and title availability")
+            raise ValueError(
+                f"Stan rejected the request (HTTP {response.status_code}); check account access and title availability"
+            )
         parsed = require_object(payload, "provider response")
         errors = parsed.get("errors")
         if isinstance(errors, list) and errors:
-            raise ValueError("Stan rejected the request; check account access and title availability")
+            raise ValueError(
+                f"Stan rejected the request (HTTP {response.status_code}); check account access and title availability"
+            )
         if isinstance(request_token, str) and request_token:
             self._complete_authentication_recovery(
                 "request",
