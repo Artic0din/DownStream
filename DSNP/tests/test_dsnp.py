@@ -1006,6 +1006,34 @@ def test_restore_ignores_a_session_owned_by_another_user(
         assert service._restore_session("client-key") is None
 
 
+@pytest.mark.parametrize(
+    ("content", "mode", "reason"),
+    [
+        ('{"refresh_token": "stored-refresh"}', 0o644, "regular owner-only file"),
+        ("not json", 0o600, "must contain valid JSON"),
+    ],
+    ids=["group-readable", "invalid-json"],
+)
+def test_restore_names_the_reason_when_it_ignores_the_session_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, content: str, mode: int, reason: str
+) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(content, encoding="utf-8")
+    session_file.chmod(mode)
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    with caplog.at_level(logging.WARNING, logger="DSNP"):
+        assert service._restore_session("client-key") is None
+
+    warning = next(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+    assert "ignored" in warning
+    assert "dsnp-session.json" in warning
+    assert reason in warning
+    assert str(tmp_path) not in warning
+    assert "stored-refresh" not in warning
+
+
 def test_authenticate_with_credentials_restores_an_unlabelled_paired_session(tmp_path: Path) -> None:
     session_file = tmp_path / "dsnp-session.json"
     session_file.write_text(

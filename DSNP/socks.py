@@ -22,6 +22,9 @@ class _NoResolver(aiohttp.abc.AbstractResolver):
         pass
 
 
+# shortcut: overrides private aiohttp methods (_wrap_create_connection, _wrap_existing_connection, _loop), and
+# Unshackle only bounds aiohttp to >=3.14,<4. test_websocket_exchanges_binary_data_through_socks5h (a fake SOCKS5h proxy) catches a
+# signature change; replace this connector if a newer aiohttp breaks that test.
 class SocksConnector(aiohttp.TCPConnector):
     def __init__(self, proxy_url: str) -> None:
         proxy = urlsplit(proxy_url)

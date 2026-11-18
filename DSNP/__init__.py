@@ -331,7 +331,13 @@ class DSNP(Service):
             stored_account = state.get("account")
             if stored_account is not None and not isinstance(stored_account, str):
                 raise ValueError("invalid stored account")
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError) as error:
+            # Ignoring the file is intended (a credential login can replace it), but silently
+            # starting a new sign-in hides a permission mistake from a run with no terminal.
+            # The error text names the full path; keep its reason but only the file name.
+            logging.getLogger("DSNP").warning(
+                "DSNP ignored the stored session file: %s", str(error).replace(str(path), path.name)
+            )
             return None
         if account is not None and (
             (method == "credentials" and stored_account is None)
