@@ -43,7 +43,6 @@ from session_files import (
     read_private_json,
     session_file_lock,
     write_private_json,
-    publish_observation_unless_logged_in,
 )
 
 from .lease import PlaybackLease, RefreshDeferred
@@ -266,9 +265,6 @@ class BINGE(Service):
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                 )
         return self._decode(response)
-
-    def observe_authentication(self, observation: AuthenticationObservation) -> None:
-        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)

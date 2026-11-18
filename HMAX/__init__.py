@@ -27,7 +27,6 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
-    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json_or_warn,
 )
@@ -156,9 +155,6 @@ class HMAX(Service):
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         template = require_string(endpoints.get(name), f"{name} endpoint")
         return self.https_url(template.format(**values), name)
-
-    def observe_authentication(self, observation: AuthenticationObservation) -> None:
-        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)

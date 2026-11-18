@@ -61,34 +61,6 @@ def ensure_user_present(bridge: _ActivityBridge | None) -> None:
         return
     if type(bridge).__name__ == "NoUserBridge":
         bridge.ensure_active()
-    elif getattr(getattr(bridge, "status", None), "name", None) == "AUTHENTICATED":
-        # After login the core's bridge refuses a new approval, so a mid-run re-pair cannot be shown.
-        raise RuntimeError("Remote session is no longer active")
-
-
-class _StatusBridge(Protocol):
-    @property
-    def status(self) -> object: ...
-
-    def ensure_active(self) -> None: ...
-
-
-def publish_observation_unless_logged_in(
-    publish: Callable[..., None], bridge: _StatusBridge | None, observation: object
-) -> None:
-    """Publish an authentication observation, dropping one the bridge refuses after login.
-
-    shortcut: the core's bridge refuses every observation once authenticate() returns, so services
-    that report state while listing titles or recovering a session would crash in a remote session.
-    Drop those; the correct fix is for the fork's bridge to accept post-login observations.
-    A cancelled or failed session still raises.
-    """
-    try:
-        publish(observation)
-    except RuntimeError:
-        if bridge is None or getattr(bridge.status, "name", None) != "AUTHENTICATED":
-            raise
-        bridge.ensure_active()
 
 
 class SessionFileLockError(OSError):

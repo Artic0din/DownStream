@@ -1,10 +1,11 @@
-"""A remote session keeps its bridge after login, and the core refuses later observations.
+"""A remote session keeps its bridge after login, and the core accepts later observations.
 
 After ``authenticate()`` returns, the core marks the bridge AUTHENTICATED and
-``InputBridge.set_authentication_observation`` raises "Remote session is no longer
-active". Services still report state while listing titles or recovering a session,
-so every such report must be dropped there, while a cancelled or failed session
-keeps raising. These tests use the core's real InputBridge.
+``InputBridge.set_authentication_observation`` still accepts a report. Services
+report state while listing titles or recovering a session, so every such report
+must reach the bridge, while a cancelled or failed session keeps raising. A
+request with no user must still stop before a provider pairing step. These tests
+use the core's real InputBridge.
 """
 
 import threading
@@ -50,13 +51,12 @@ def _service(tag: str, bridge: InputBridge) -> Any:
 
 
 @pytest.mark.parametrize("tag", OBSERVING_AFTER_LOGIN)
-def test_observation_after_login_is_dropped(tag: str) -> None:
+def test_observation_after_login_is_published(tag: str) -> None:
     bridge = _authenticated_bridge()
-    before = bridge.get_authentication_observation()
 
     _service(tag, bridge).observe_authentication(OBSERVATION)
 
-    assert bridge.get_authentication_observation() == before
+    assert bridge.get_authentication_observation() == OBSERVATION
 
 
 @pytest.mark.parametrize("tag", OBSERVING_AFTER_LOGIN)
@@ -131,11 +131,10 @@ def test_stan_cookie_fallback_completes_in_an_authenticated_remote_session() -> 
     assert adopted == ["cookie-session"]
 
 
-def test_user_presence_check_refuses_a_pairing_after_login() -> None:
+def test_user_presence_check_allows_a_pairing_after_login() -> None:
     from session_files import ensure_user_present
 
-    with pytest.raises(RuntimeError, match="no longer active"):
-        ensure_user_present(_authenticated_bridge())
+    ensure_user_present(_authenticated_bridge())
 
 
 def test_user_presence_check_allows_a_pairing_while_logging_in() -> None:
@@ -145,15 +144,16 @@ def test_user_presence_check_allows_a_pairing_while_logging_in() -> None:
 
 
 @pytest.mark.parametrize("tag", ["SBS", "STAN", "TEN"])
-def test_recovery_after_login_asks_the_provider_for_no_pairing_code(tag: str, provider_requests: list[str]) -> None:
+def test_request_without_a_user_asks_the_provider_for_no_pairing_code(tag: str, provider_requests: list[str]) -> None:
     import requests
+    from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 
-    service = _service(tag, _authenticated_bridge())
+    service = _service(tag, NoUserBridge())
     service.session = requests.Session()
     service.config = {}
     service._endpoints = {}
 
-    with pytest.raises(RuntimeError, match="no longer active"):
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
         service._pair_interactively()
 
     assert provider_requests == []

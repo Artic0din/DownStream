@@ -47,7 +47,6 @@ from session_files import (
     read_private_json,
     session_file_lock,
     write_private_json,
-    publish_observation_unless_logged_in,
 )
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, _provider_url, renew_paired_token
@@ -228,9 +227,6 @@ class STAN(Service):
         # must follow the CDM this run loaded.
         self.drm_system = "playready" if is_playready_cdm(getattr(ctx.obj, "cdm", None)) else "widevine"
         super().__init__(ctx)
-
-    def observe_authentication(self, observation: AuthenticationObservation) -> None:
-        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         self.observe_authentication(

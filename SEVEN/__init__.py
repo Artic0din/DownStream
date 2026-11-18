@@ -35,7 +35,6 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
-    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json_or_warn,
 )
@@ -116,9 +115,6 @@ class SEVEN(Service):
         self._paired_state: JsonObject | None = None
         self._cookie_fallback: Cookie | None = None
         super().__init__(ctx)
-
-    def observe_authentication(self, observation: AuthenticationObservation) -> None:
-        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)

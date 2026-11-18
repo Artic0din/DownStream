@@ -33,7 +33,6 @@ from session_files import (
     ensure_user_active,
     ensure_user_present,
     exclusive_session_lock,
-    publish_observation_unless_logged_in,
     read_private_json,
     write_private_json_or_warn,
 )
@@ -234,9 +233,6 @@ class AMZN(Service):
             or str(DASH.get_attr("mimeType", adaptation_set, representation) or "").startswith("audio/")
         }
         return languages.pop() if len(languages) == 1 else None
-
-    def observe_authentication(self, observation: AuthenticationObservation) -> None:
-        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(
         self,

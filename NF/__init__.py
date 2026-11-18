@@ -43,7 +43,6 @@ from session_files import (
     exclusive_session_lock,
     read_private_json,
     write_private_json,
-    publish_observation_unless_logged_in,
     UnsafeSessionFileError,
 )
 
@@ -344,9 +343,6 @@ class NF(Service):
                 if index < len(parts) and cls.ID_RE.fullmatch(parts[index]):
                     return parts[index]
         raise ValueError("Expected a Netflix title ID or URL")
-
-    def observe_authentication(self, observation: AuthenticationObservation) -> None:
-        publish_observation_unless_logged_in(super().observe_authentication, self._input_bridge, observation)
 
     def authenticate(
         self,

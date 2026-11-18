@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Documented in the README that `-l` also sets the video language, and that a dubbed title should be requested with `-al <lang>` so the original video is kept.
 - Made the shared session reader report an unsafe session file with its own error type, so Netflix no longer repeats the file-safety checks to tell an unsafe cache file from an unreadable one.
 - Stopped pinning the tests to one Unshackle fork commit: they now install the latest `dev` commit of `Artic0din/unshackle`, and `uv.lock` is no longer committed; third-party releases newer than seven days are skipped instead.
+- Removed the workarounds that dropped authentication status updates and refused a new pairing after login in a remote session: the fork's session bridge now accepts both and shows a new approval to the user, so providers publish status directly. List and search requests with no user still stop before any provider pairing request. Needs a NAS image built on fork `dev` with Artic0din/unshackle#19 and #20.
 - Applied the configured Ruff formatting baseline across the 17 files reported by the repository check.
 - Made Paramount+ API calls and the login check use the core session, so they retry on 429 and 5xx replies like other services; licence requests are still sent once.
 
