@@ -23,7 +23,7 @@ from urllib.parse import urljoin, urlsplit
 import click
 from langcodes import Language
 from langcodes.tag_parser import LanguageTagError
-from requests import RequestException, Response
+from requests import Response
 from requests.cookies import create_cookie
 
 import retry_log_filter  # noqa: F401
@@ -48,11 +48,10 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
-from .pairing import API_BASE, DevicePairing, positive_int
+from .pairing import DevicePairing, positive_int
 
 
 JsonObject = dict[str, object]
-TOKEN_EXPIRY_MARGIN = 60
 SESSION_LOCK_TIMEOUT = 60.0
 PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
@@ -315,27 +314,12 @@ class AMZN(Service):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
                 )
-                _, expires_at = self._paired_identity(state)
-                cookies_are_fresh = self._paired_cookies_are_fresh(state)
-                if expires_at > time.time() + TOKEN_EXPIRY_MARGIN and cookies_are_fresh:
+                if self._paired_cookies_are_fresh(state):
                     self._install_paired_session(state)
                     return
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
                 )
-                if cookies_are_fresh:
-                    try:
-                        self.observe_authentication(
-                            AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
-                        )
-                        refreshed = self._refresh_paired_session(state)
-                    except RequestException:
-                        self._install_paired_session(state)
-                        return
-                    if refreshed is not None and self._paired_cookies_are_fresh(refreshed):
-                        write_private_json(session_path, refreshed)
-                        self._install_paired_session(refreshed)
-                        return
 
             paired = self._normalize_paired_session(self._pair_interactively())
             write_private_json(session_path, paired)
@@ -471,13 +455,8 @@ class AMZN(Service):
         with self._session_file_lock(session_path):
             state = self._read_paired_session(session_path) if session_path.exists() else None
             if state is not None:
-                _, expires_at = self._paired_identity(state)
                 refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
-                if (
-                    refresh_token != rejected_refresh_token
-                    and expires_at > time.time() + TOKEN_EXPIRY_MARGIN
-                    and self._paired_cookies_are_fresh(state)
-                ):
+                if refresh_token != rejected_refresh_token and self._paired_cookies_are_fresh(state):
                     self._install_paired_session(state)
                     return
 
@@ -501,53 +480,12 @@ class AMZN(Service):
             interval=pairing.interval,
         )
 
-    def _refresh_paired_session(self, state: JsonObject) -> JsonObject | None:
-        self._paired_identity(state)
-        refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
-        pairing_config = require_object(self.config.get("pairing"), "pairing configuration")
-        device = require_object(pairing_config.get("device"), "pairing device")
-        response = self.session.post(
-            f"{API_BASE}/auth/token",
-            headers={
-                "Accept-Language": "en-US",
-                "Content-Type": "application/json",
-                "User-Agent": require_string(device.get("user_agent"), "pairing user agent"),
-            },
-            json={
-                "app_name": require_string(device.get("app_name"), "pairing app name"),
-                "app_version": require_string(device.get("app_version"), "pairing app version"),
-                "source_token": refresh_token,
-                "source_token_type": "refresh_token",
-                "requested_token_type": "access_token",
-            },
-            timeout=30,
-        )
-        if response.status_code in {400, 401, 403}:
-            return None
-        if response.status_code in {408, 425, 429} or response.status_code >= 500:
-            raise RequestException(f"Amazon session refresh temporarily failed with HTTP {response.status_code}")
-        if response.status_code != 200:
-            raise ValueError(f"Amazon session refresh failed with HTTP {response.status_code}")
-        try:
-            payload = require_object(response.json(), "session refresh")
-            access_token = require_string(payload.get("access_token"), "renewed access token")
-            expires_in = positive_int(payload.get("expires_in"), "renewed access token expiry")
-        except (TypeError, ValueError):
-            raise ValueError("Amazon returned invalid session refresh") from None
-        return {
-            **state,
-            "accessToken": access_token,
-            "expiresAt": int(time.time()) + expires_in,
-        }
-
     @staticmethod
     def _normalize_paired_session(value: object) -> JsonObject:
         session = require_object(value, "paired session")
         tokens = require_object(session.get("tokens"), "paired tokens")
         bearer = require_object(tokens.get("bearer"), "paired bearer")
-        access_token = require_string(bearer.get("access_token"), "paired access token")
         refresh_token = require_string(bearer.get("refresh_token"), "paired refresh token")
-        expires_in = positive_int(bearer.get("expires_in"), "paired access token expiry")
         raw_cookies = require_list(tokens.get("website_cookies"), "paired website cookies")
         cookies: list[JsonObject] = []
         for raw_cookie in raw_cookies:
@@ -569,33 +507,18 @@ class AMZN(Service):
             )
         if not cookies:
             raise ValueError("Amazon paired without website cookies")
-        return {
-            "accessToken": access_token,
-            "refreshToken": refresh_token,
-            "expiresAt": int(time.time()) + expires_in,
-            "cookies": cookies,
-        }
-
-    @staticmethod
-    def _paired_identity(state: JsonObject) -> tuple[str, int]:
-        access_token = require_string(state.get("accessToken"), "saved access token")
-        expires_at = state.get("expiresAt")
-        if isinstance(expires_at, bool) or not isinstance(expires_at, int):
-            raise ValueError("Amazon saved session is invalid")
-        require_string(state.get("refreshToken"), "saved refresh token")
-        return access_token, expires_at
+        return {"refreshToken": refresh_token, "cookies": cookies}
 
     @staticmethod
     def _paired_cookies_are_fresh(state: JsonObject) -> bool:
         cookies = require_list(state.get("cookies"), "saved website cookies")
-        cutoff = time.time() + TOKEN_EXPIRY_MARGIN
+        cutoff = time.time() + COOKIE_EXPIRY_MARGIN_SECONDS
         return bool(cookies) and all(
             isinstance(cookie, dict) and isinstance(cookie.get("expires"), int) and cookie["expires"] > cutoff
             for cookie in cookies
         )
 
     def _install_paired_session(self, state: JsonObject) -> None:
-        self._paired_identity(state)
         self._paired_refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
         cookies = require_list(state.get("cookies"), "saved website cookies")
         self._clear_provider_cookies()

@@ -122,7 +122,7 @@ Other services use the authentication shown in the [table above](#authentication
 
 ### AMZN
 
-AMZN prefers Amazon's TV pairing flow and stores the approved renewable session outside this repository.
+AMZN prefers Amazon's TV pairing flow and stores the approved session outside this repository.
 Configure its private owner-only session file before the first run:
 
 ```yaml
