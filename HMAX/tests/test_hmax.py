@@ -242,6 +242,7 @@ def test_get_titles_maps_only_playable_show_episodes() -> None:
         "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
     )
     season_two = {
+        "data": {"meta": {"itemsTotalPages": 1}},
         "included": [
             {
                 "id": "episode-3",
@@ -258,7 +259,7 @@ def test_get_titles_maps_only_playable_show_episodes() -> None:
                     "edit": {"data": {"id": "edit-3"}},
                 },
             }
-        ]
+        ],
     }
     session = FakeSession(
         {
@@ -284,6 +285,85 @@ def test_get_titles_maps_only_playable_show_episodes() -> None:
     ]
 
 
+def season_page(episode_ids: list[str], total_pages: object) -> dict[str, Any]:
+    # Shape of a captured collection page: the paging counters sit in
+    # data.meta, and the show-level objects repeat on every page.
+    meta = {} if total_pages is None else {"itemsTotalPages": total_pages}
+    return {
+        "data": {"meta": meta},
+        "included": [
+            {
+                "id": episode_id,
+                "type": "video",
+                "attributes": {
+                    "videoType": "EPISODE",
+                    "name": episode_id,
+                    "seasonNumber": 2,
+                    "episodeNumber": int(episode_id.rsplit("-", 1)[1]),
+                },
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": f"edit-{episode_id}"}},
+                },
+            }
+            for episode_id in episode_ids
+        ],
+    }
+
+
+def test_get_titles_reads_every_page_of_a_long_season() -> None:
+    content_url = "https://api.example.test/cms/routes/show/show-id?include=default"
+    season_url = (
+        "https://api.example.test/cms/collections/episodes-collection"
+        "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
+    )
+    session = FakeSession(
+        {
+            ("GET", content_url): FakeResponse(payload=episode_payload()),
+            ("GET", season_url): FakeResponse(payload=season_page(["episode-3", "episode-4"], 3)),
+            ("GET", f"{season_url}&page[items.number]=2"): FakeResponse(
+                payload=season_page(["episode-4", "episode-5"], 3)
+            ),
+            ("GET", f"{season_url}&page[items.number]=3"): FakeResponse(payload=season_page(["episode-6"], 3)),
+        }
+    )
+    service = service_with("show/show-id", session)
+
+    titles = service.get_titles()
+
+    assert [title.id for title in titles] == [
+        "episode-1",
+        "episode-2",
+        "episode-3",
+        "episode-4",
+        "episode-5",
+        "episode-6",
+    ]
+    assert [call[1] for call in session.calls][-2:] == [
+        f"{season_url}&page[items.number]=2",
+        f"{season_url}&page[items.number]=3",
+    ]
+
+
+@pytest.mark.parametrize("total_pages", [None, 0, -1, "2", True, 2.0])
+def test_get_titles_rejects_a_season_without_a_valid_page_count(total_pages: object) -> None:
+    content_url = "https://api.example.test/cms/routes/show/show-id?include=default"
+    season_url = (
+        "https://api.example.test/cms/collections/episodes-collection"
+        "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
+    )
+    session = FakeSession(
+        {
+            ("GET", content_url): FakeResponse(payload=episode_payload()),
+            ("GET", season_url): FakeResponse(payload=season_page(["episode-3"], total_pages)),
+        }
+    )
+    service = service_with("show/show-id", session)
+
+    with pytest.raises(ValueError, match="page count"):
+        service.get_titles()
+
+
 def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
     # Kody review on #217: an attribute-less video in a season-filtered
     # episode-collection fetch is an episode by provenance — extras carry
@@ -295,6 +375,7 @@ def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
         "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
     )
     season_two = {
+        "data": {"meta": {"itemsTotalPages": 1}},
         "included": [
             {
                 "id": "episode-broken",
@@ -304,7 +385,7 @@ def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
                     "edit": {"data": {"id": "edit-broken"}},
                 },
             }
-        ]
+        ],
     }
     session = FakeSession(
         {
@@ -329,6 +410,7 @@ def test_get_titles_skips_an_attributeless_playable_extra() -> None:
         "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
     )
     season_two = {
+        "data": {"meta": {"itemsTotalPages": 1}},
         "included": [
             {
                 "id": "episode-3",
@@ -345,7 +427,7 @@ def test_get_titles_skips_an_attributeless_playable_extra() -> None:
                     "edit": {"data": {"id": "edit-3"}},
                 },
             }
-        ]
+        ],
     }
     payload = episode_payload()
     payload["included"].append(

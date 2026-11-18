@@ -748,21 +748,33 @@ class HMAX(Service):
                 parameter = require_string(option.get("parameter"), "season parameter")
                 if not re.fullmatch(r"pf\[seasonNumber\]=\d+", parameter):
                     raise ValueError("HBO Max returned invalid season parameter")
-                response = self._authenticated_request(
-                    "GET",
-                    self.endpoint(
-                        "collection",
-                        collection_id=collection_id,
-                        content_id=self.content_id,
-                        parameter=parameter,
-                    ),
+                url = self.endpoint(
+                    "collection",
+                    collection_id=collection_id,
+                    content_id=self.content_id,
+                    parameter=parameter,
                 )
+                response = self._authenticated_request("GET", url)
                 response.raise_for_status()
                 payload = require_object(response.json(), "season response")
                 seasons.extend(
                     require_object(entry, "season item")
                     for entry in require_list(payload.get("included"), "season included")
                 )
+                # Pages past the end return 200 with no meta, so the page
+                # count read from page 1 is the only reliable stop.
+                meta = require_object(require_object(payload.get("data"), "season data").get("meta"), "season meta")
+                total_pages = require_integer(meta.get("itemsTotalPages"), "season page count")
+                if total_pages < 1:
+                    raise ValueError("HBO Max returned invalid season page count")
+                for page in range(2, total_pages + 1):
+                    response = self._authenticated_request("GET", f"{url}&page[items.number]={page}")
+                    response.raise_for_status()
+                    page_payload = require_object(response.json(), "season page response")
+                    seasons.extend(
+                        require_object(entry, "season item")
+                        for entry in require_list(page_payload.get("included"), "season page included")
+                    )
             return seasons
         return []
 
