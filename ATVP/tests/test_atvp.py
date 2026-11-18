@@ -506,6 +506,20 @@ def test_get_titles_rejects_a_season_shorter_than_its_reported_total() -> None:
         fetch_episodes([episode(1), episode(2)], total=3)
 
 
+def test_get_titles_stops_at_an_empty_page_before_the_reported_total() -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    page = FakeResponse(payload=response_data({"episodes": [], "totalEpisodeCount": 25}))
+
+    with (
+        patch.object(session, "get", return_value=page) as get,
+        pytest.raises(ValueError, match="returned 0 of 25 episodes"),
+    ):
+        service._episodes(show_payload())
+
+    assert get.call_count == 1
+
+
 def test_get_titles_rejects_an_episode_from_another_show() -> None:
     foreign = {**episode(2), "showId": "umc.cmc.other-show"}
 

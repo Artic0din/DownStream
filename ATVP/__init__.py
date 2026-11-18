@@ -418,7 +418,10 @@ class ATVP(Service):
             if not isinstance(returned_total, int) or returned_total < 1:
                 raise ValueError("Apple TV+ returned invalid episode count")
             total = returned_total
-            for raw_episode in require_list(data.get("episodes"), "episodes"):
+            page = require_list(data.get("episodes"), "episodes")
+            if not page:
+                break
+            for raw_episode in page:
                 episode = require_object(raw_episode, "episode")
                 if require_string(episode.get("showId"), "episode show identity") != self.title_id:
                     raise ValueError("Apple TV+ returned an episode from another show")
