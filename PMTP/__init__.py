@@ -84,6 +84,10 @@ class _PartialSectionError(EnvironmentError):
     an unrelated config error (legacy silent fallback)."""
 
 
+class _LoginStatusForbiddenError(ValueError):
+    """Login status answered 403, a region or proxy block rather than a verdict on the session."""
+
+
 class PMTP(Service):
     """
     Service code for Paramount+ streaming service (https://paramountplus.com).
@@ -440,6 +444,9 @@ class PMTP(Service):
             paired_jar = self._cookie_jar_from_state(paired.cookies)
             try:
                 accepted = self._install_cookie_state(paired.cookies)
+            except _LoginStatusForbiddenError:
+                # A region or proxy block says nothing about the approval; never write over the saved session.
+                raise
             except ValueError:
                 # The check itself failed (outage, bad reply), not the approval:
                 # keep the approval so the next run re-checks it instead of re-pairing.
@@ -702,11 +709,12 @@ class PMTP(Service):
             if status:
                 raise ValueError(f"Paramount+ login status failed with HTTP {status}") from None
             raise ValueError("Paramount+ login status request failed") from None
-        if response.status_code in {401, 403}:
-            self.log.debug(f"Login status check returned HTTP {response.status_code}")
+        if response.status_code == 401:
+            self.log.debug("Login status check returned HTTP 401")
             return False
         if response.status_code != 200:
-            raise ValueError(f"Paramount+ login status failed with HTTP {response.status_code}")
+            message = f"Paramount+ login status failed with HTTP {response.status_code}"
+            raise _LoginStatusForbiddenError(message) if response.status_code == 403 else ValueError(message)
         try:
             data = response.json()
         except (TypeError, ValueError):

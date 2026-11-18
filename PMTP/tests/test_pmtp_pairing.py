@@ -25,6 +25,16 @@ class FakeResponse:
             raise requests.HTTPError(f"HTTP {self.status_code}")
 
 
+class EmptyBodyResponse(FakeResponse):
+    """A reply with no body, like the captured region-block 403: reading JSON fails."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(None, status_code)
+
+    def json(self) -> object:
+        raise requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+
+
 class FakeSession:
     def __init__(self, *responses: FakeResponse | requests.RequestException) -> None:
         self.responses = list(responses)
@@ -773,10 +783,17 @@ def test_cookie_fallback_surfaces_a_login_status_outage() -> None:
         service._install_cookie_fallback(source)
 
 
-@pytest.mark.parametrize("status_code", [401, 403])
-def test_cookie_fallback_rejects_an_expired_session(status_code: int) -> None:
+@pytest.mark.parametrize(
+    "reply",
+    [
+        FakeResponse({}, status_code=401),
+        FakeResponse({"isLoggedIn": False, "success": False, "errors": "User is not logged in please log in."}),
+    ],
+    ids=["401", "200-not-logged-in"],
+)
+def test_cookie_fallback_rejects_an_expired_session(reply: FakeResponse) -> None:
     service = object.__new__(PMTP)
-    service.session = FakeSession(FakeResponse({}, status_code=status_code))
+    service.session = FakeSession(reply)
     service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
     service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
     service._get_params = lambda extra: extra
@@ -785,6 +802,33 @@ def test_cookie_fallback_rejects_an_expired_session(status_code: int) -> None:
     source.set("CBS_COM", "expired", domain=".paramountplus.com", path="/")
 
     assert service._install_cookie_fallback(source) is False
+
+
+def test_region_block_on_login_status_keeps_the_saved_session(tmp_path: Path) -> None:
+    # A real region block also answers the browser-cookie check with 403.
+    service, session_path = saved_pairing_service(
+        tmp_path, EmptyBodyResponse(status_code=403), EmptyBodyResponse(status_code=403)
+    )
+    before = session_path.read_bytes()
+
+    with pytest.raises(ValueError, match="HTTP 403"):
+        service.authenticate(browser_cookies("browser-cookie"))
+
+    assert session_path.read_bytes() == before
+
+
+def test_region_block_after_repairing_keeps_the_saved_session(tmp_path: Path) -> None:
+    not_logged_in = FakeResponse({"isLoggedIn": False, "success": False})
+    service, session_path = saved_pairing_service(
+        tmp_path, not_logged_in, not_logged_in, EmptyBodyResponse(status_code=403)
+    )
+    service._pair_interactively = lambda: SimpleNamespace(cookies=[cookie_state("newly-paired-cookie")])
+    before = session_path.read_bytes()
+
+    with pytest.raises(ValueError, match="HTTP 403"):
+        service.authenticate(browser_cookies("browser-cookie"))
+
+    assert session_path.read_bytes() == before
 
 
 def test_cookie_fallback_replaces_only_existing_paramount_cookies() -> None:

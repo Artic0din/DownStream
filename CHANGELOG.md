@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Made an Apple TV+ title or playback request that Apple rejects with 401 stop with "export Apple TV+ cookies again" instead of a bare HTTP error.
 - Made an Apple TV+ sign-in page, title, episode list or playback request that Apple rejects with 401 stop with "export Apple TV+ cookies again" instead of a bare HTTP error.
 - Made Stan fetch its endpoint configuration before taking the session-file lock when the stored token is due for renewal, so a slow configuration request no longer holds other runs out of the session file.
+- Stopped Paramount+ treating an HTTP 403 from the login check as an expired session, so a region or proxy block now fails with the HTTP status instead of re-pairing over a saved session that is still valid.
 - Stopped Prime Video search offering titles that are not included with Prime, such as Binge Amazon Channel shows, and made a Channel title fail with the Channel's name and the service to use instead of a bare "Subscribe".
 - Made 7plus, ABC iview, Binge and Disney+ wait for the shared 31-minute session lock instead of 60 seconds, so a second job queues behind a first-run pairing instead of failing.
 - Changed the Binge "session could not be stored" warning to say the run continues and the next run renews or re-pairs, instead of telling you to re-import the browser session.
