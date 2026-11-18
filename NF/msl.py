@@ -358,6 +358,7 @@ class MslClient:
             raise ValueError("Netflix MSL returned an empty response")
         self._raise_error(objects[0])
         header = objects[0]
+        self._verify_header_signature(header)
         if len(objects) == 1:
             return header, {}
         chunks: list[bytes] = []
@@ -448,6 +449,17 @@ class MslClient:
         ciphertext = base64.b64decode(require_string(parsed.get("ciphertext"), "ciphertext"))
         plaintext = AES.new(self.keys.encryption, AES.MODE_CBC, iv).decrypt(ciphertext)
         return unpad(plaintext, 16).decode()
+
+    def _verify_header_signature(self, header: JsonObject) -> None:
+        # Post-handshake replies sign the decoded headerdata with the session HMAC key
+        # (handshake replies are RSA-signed by Netflix and are read elsewhere).
+        try:
+            headerdata = base64.b64decode(require_string(header.get("headerdata"), "header data"), validate=True)
+            actual = base64.b64decode(require_string(header.get("signature"), "header signature"), validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("Netflix MSL header signature is invalid") from error
+        if not hmac.compare_digest(actual, HMAC.new(self.keys.signing, headerdata, SHA256).digest()):
+            raise ValueError("Netflix MSL header signature is invalid")
 
     def _sign(self, value: str) -> str:
         return base64.b64encode(HMAC.new(self.keys.signing, value.encode(), SHA256).digest()).decode()

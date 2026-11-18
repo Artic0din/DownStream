@@ -749,7 +749,11 @@ def test_bootstrap_runs_appboot_handshake_login_verify_chain() -> None:
             ).encode()
         ).decode()
 
-    verify_header = {"headerdata": encrypt_header({"useridtoken": useridtoken}), "signature": ""}
+    verify_headerdata = encrypt_header({"useridtoken": useridtoken})
+    verify_header = {
+        "headerdata": verify_headerdata,
+        "signature": base64.b64encode(hmac.new(b"S" * 32, base64.b64decode(verify_headerdata), sha256).digest()).decode(),
+    }
     # VerifyLogin returns its jsonGraph payload unwrapped (no "result" key).
     verify_payload_data = base64.b64encode(gzip.compress(compact_json({"jsonGraph": {}}).encode())).decode()
     envelope_str = compact_json(

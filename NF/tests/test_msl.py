@@ -11,7 +11,7 @@ from Cryptodome.Hash import HMAC, SHA256
 from Cryptodome.PublicKey import RSA
 from Cryptodome.Util.Padding import pad, unpad
 
-from NF.msl import MslClient
+from NF.msl import MslClient, MslError
 
 
 ENCRYPTION_KEY = b"0123456789ABCDEF"
@@ -70,6 +70,18 @@ def envelope(plaintext: Mapping[str, object], key_id: str) -> str:
 
 def signature(value: str) -> str:
     return base64.b64encode(HMAC.new(SIGNING_KEY, value.encode(), SHA256).digest()).decode()
+
+
+def signed_header(header_envelope: str | None = None, **extra: object) -> str:
+    if header_envelope is None:
+        header_envelope = envelope({"messageid": 1}, "NFCDIE-03-TEST_7")
+    return json.dumps(
+        {
+            "headerdata": base64.b64encode(header_envelope.encode()).decode(),
+            "signature": signature(header_envelope),
+            **extra,
+        }
+    )
 
 
 class FakeResponse:
@@ -172,7 +184,7 @@ class FakeMslSession:
             "signature": signature(terminal_envelope),
         }
         return FakeResponse(
-            json.dumps({"mastertoken": header["mastertoken"]})
+            signed_header(mastertoken=header["mastertoken"])
             + json.dumps(response_payload)
             + json.dumps(terminal_payload)
         )
@@ -229,7 +241,7 @@ def test_msl_rejects_tampered_payload_signature() -> None:
     tampered = json.dumps({"payload": base64.b64encode(payload_envelope.encode()).decode(), "signature": "invalid"})
 
     try:
-        client.parse_response_with_header("{}" + tampered)
+        client.parse_response_with_header(signed_header() + tampered)
     except ValueError as error:
         assert str(error) == "Netflix MSL payload signature is invalid"
     else:
@@ -261,7 +273,7 @@ def test_msl_joins_payload_bytes_before_decoding_utf8() -> None:
             )
         )
 
-    assert client.parse_response_with_header("{}" + "".join(payloads))[1] == {"title": "Café"}
+    assert client.parse_response_with_header(signed_header() + "".join(payloads))[1] == {"title": "Café"}
 
 
 def test_msl_header_with_only_an_empty_final_payload_returns_no_data() -> None:
@@ -275,4 +287,50 @@ def test_msl_header_with_only_an_empty_final_payload_returns_no_data() -> None:
         {"payload": base64.b64encode(payload_envelope.encode()).decode(), "signature": signature(payload_envelope)}
     )
 
-    assert client.parse_response_with_header("{}" + payload) == ({}, {})
+    assert client.parse_response_with_header(signed_header() + payload) == (json.loads(signed_header()), {})
+
+
+def flip_first_byte(value: str) -> str:
+    return chr(ord(value[0]) ^ 1) + value[1:]
+
+
+def test_msl_rejects_header_with_tampered_headerdata() -> None:
+    client = MslClient.handshake(FakeMslSession(), "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    header_envelope = envelope({"messageid": 1}, "NFCDIE-03-TEST_7")
+    header = {
+        "headerdata": base64.b64encode(flip_first_byte(header_envelope).encode()).decode(),
+        "signature": signature(header_envelope),
+    }
+
+    with pytest.raises(ValueError, match="Netflix MSL header signature is invalid"):
+        client.parse_response_with_header(json.dumps(header))
+
+
+@pytest.mark.parametrize("bad_signature", [None, "", "not base64!", "AAAA"])
+def test_msl_rejects_header_with_missing_or_wrong_signature(bad_signature: str | None) -> None:
+    client = MslClient.handshake(FakeMslSession(), "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    header_envelope = envelope({"messageid": 1}, "NFCDIE-03-TEST_7")
+    header: dict[str, object] = {"headerdata": base64.b64encode(header_envelope.encode()).decode()}
+    if bad_signature is not None:
+        header["signature"] = bad_signature
+
+    with pytest.raises(ValueError, match="Netflix MSL header signature is invalid"):
+        client.parse_response_with_header(json.dumps(header))
+
+
+def test_msl_rejects_header_signed_over_the_base64_text() -> None:
+    client = MslClient.handshake(FakeMslSession(), "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    header_envelope = envelope({"messageid": 1}, "NFCDIE-03-TEST_7")
+    encoded = base64.b64encode(header_envelope.encode()).decode()
+    header = {"headerdata": encoded, "signature": signature(encoded)}
+
+    with pytest.raises(ValueError, match="Netflix MSL header signature is invalid"):
+        client.parse_response_with_header(json.dumps(header))
+
+
+def test_msl_error_response_is_raised_before_the_header_signature_check() -> None:
+    client = MslClient.handshake(FakeMslSession(), "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    error_data = base64.b64encode(json_bytes({"errorcode": 4, "errormsg": "rejected"})).decode()
+
+    with pytest.raises(MslError, match="rejected"):
+        client.parse_response_with_header(json.dumps({"errordata": error_data, "signature": "unchecked"}))
