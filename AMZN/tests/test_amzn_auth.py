@@ -1077,3 +1077,29 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+def test_a_failed_session_store_warns_and_the_pairing_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the paired session is already in memory; a disk error must not kill the run.
+    session_file = tmp_path / "amazon.json"
+    service = make_service(session_file)
+    service._pair_interactively = lambda: paired_payload()  # type: ignore[method-assign]
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="AMZN")
+
+    service._ensure_fresh_paired_session()
+
+    assert service.session.cookies.get("at-main-av", domain=".primevideo.com") == "cookie-value"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "AMZN"]
+    assert warnings == [
+        "AMZN session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert not session_file.exists()

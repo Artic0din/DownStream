@@ -36,7 +36,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
@@ -134,6 +134,9 @@ class HAYU(Service):
     @click.pass_context
     def cli(ctx: click.Context, title: str) -> HAYU:
         return HAYU(ctx, title)
+
+    # The pairing whose save failed this run; with no file to read it is the only way to renew.
+    _unsaved_paired_state: JsonObject | None = None
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -270,7 +273,8 @@ class HAYU(Service):
         path = self._session_path()
         if path is None:
             raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
-        write_private_json(path, state)
+        stored = write_private_json_or_warn(path, state, service="HAYU")
+        self._unsaved_paired_state = None if stored else state
 
     def _authenticate_paired(self, state: JsonObject) -> str:
         token, expires_at = authorize_paired_device(self.session, self.endpoint("pair_authorize"), state)
@@ -325,7 +329,7 @@ class HAYU(Service):
             return self._mpx_token
         paired_rejected = False
         if not self._paired_state_denied:
-            paired = self._read_paired_state()
+            paired = self._unsaved_paired_state or self._read_paired_state()
             if paired is not None:
                 try:
                     return self._authenticate_paired(paired)

@@ -29,7 +29,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from unshackle.core.cdm.detect import is_playready_cdm
@@ -130,6 +130,7 @@ class HMAX(Service):
         self._paired = False
         self._paired_token: str | None = None
         self._paired_expires_at = 0
+        self._rejected_paired_tokens: set[str] = set()
         super().__init__(ctx)
 
     @classmethod
@@ -305,6 +306,9 @@ class HMAX(Service):
             if not force or self._paired_token != rejected_token:
                 return False
 
+        if force and rejected_token is not None:
+            # A failed save can leave a rejected token in the file; it must not come back as a peer's repair.
+            self._rejected_paired_tokens.add(rejected_token)
         session_path = self._session_path()
         with self._session_file_lock(session_path):
             state = self._read_session_state(session_path) if session_path.exists() else None
@@ -320,7 +324,12 @@ class HMAX(Service):
                         return was_paired
                 else:
                     another_job_repaired = force and rejected_token is not None and token != rejected_token
-                    if (not force or another_job_repaired) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
+                    already_rejected = token in self._rejected_paired_tokens
+                    if (
+                        (not force or another_job_repaired)
+                        and not already_rejected
+                        and expires_at > time.time() + TOKEN_EXPIRY_MARGIN
+                    ):
                         if self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
                             return was_paired
                         if self._reject_saved_session():
@@ -379,7 +388,7 @@ class HMAX(Service):
                     )
                     return False
                 raise ValueError("HBO Max rejected the newly paired session")
-            write_private_json(session_path, paired)
+            write_private_json_or_warn(session_path, paired, service="HMAX")
             return was_paired
 
     def _pair_interactively(self) -> JsonObject:

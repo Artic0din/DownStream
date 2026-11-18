@@ -25,7 +25,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
@@ -126,6 +126,9 @@ class SBS(Service):
         self._access_token_expires_at = 0
         super().__init__(ctx)
 
+    # The session whose save failed this run; the file still holds an older one, so renewals read this first.
+    _unsaved_session_state: JsonObject | None = None
+
     @classmethod
     def parse_title_url(cls, title: str) -> tuple[str, str]:
         parsed = urlsplit(title)
@@ -157,7 +160,9 @@ class SBS(Service):
             return False
         session_path = self._session_path()
         with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path) if session_path.exists() else None
+            state = self._unsaved_session_state or (
+                self._read_session_state(session_path) if session_path.exists() else None
+            )
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -189,7 +194,7 @@ class SBS(Service):
                     raise
                 if refreshed is not None:
                     self._install_paired_session(refreshed)
-                    write_private_json(session_path, self._paired_state(refreshed))
+                    self._store_session(session_path, refreshed)
                     return had_access_token
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
@@ -199,8 +204,13 @@ class SBS(Service):
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             self._install_paired_session(paired)
-            write_private_json(session_path, self._paired_state(paired))
+            self._store_session(session_path, paired)
             return had_access_token
+
+    def _store_session(self, session_path: Path, paired: PairedSession) -> None:
+        state = self._paired_state(paired)
+        stored = write_private_json_or_warn(session_path, state, service="SBS")
+        self._unsaved_session_state = None if stored else state
 
     def _pair_interactively(self) -> PairedSession:
         ensure_user_present(self._input_bridge)

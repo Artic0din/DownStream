@@ -739,3 +739,110 @@ def test_authenticate_reports_a_tls_error_once_the_token_has_expired(
         service.authenticate()
 
     assert not isinstance(raised.value, TransientSessionError)
+
+
+def test_a_failed_session_store_warns_and_the_refreshed_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the refreshed token is already in memory; a disk error must not kill the run.
+    session_file = tmp_path / "sbs-session.json"
+    write_session(session_file, expires_at=1)
+    before = session_file.read_text()
+    service = service_with_session(
+        session_file,
+        FakeResponse(
+            200,
+            paired_payload(),
+            refresh_cookie="rotated-refresh",
+            refresh_cookie_domain="auth.sbs.com.au",
+        ),
+    )
+    monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="SBS")
+
+    service.authenticate()
+
+    assert service.access_token == "paired-access"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "SBS"]
+    assert warnings == [
+        "SBS session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert session_file.read_text() == before
+
+
+def _fail_session_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+
+
+def _record_refresh_cookies(service: SBS) -> list[set[str]]:
+    seen: list[set[str]] = []
+    post = service.session.post
+
+    def spy(url: str, **kwargs: object) -> FakeResponse:
+        seen.append({cookie.value for cookie in service.session.cookies})
+        return post(url, **kwargs)
+
+    service.session.post = spy
+    return seen
+
+
+def test_a_rotated_refresh_cookie_that_failed_to_save_is_used_for_the_next_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #369: the file still holds the spent cookie; the next renewal must not reinstall it over the rotated one.
+    session_file = tmp_path / "sbs-session.json"
+    write_session(session_file, expires_at=1)
+    payload = {"accessToken": "first-access", "expiresIn": 100}
+    service = service_with_session(
+        session_file,
+        FakeResponse(200, payload, refresh_cookie="rotated-refresh", refresh_cookie_domain="auth.sbs.com.au"),
+        FakeResponse(200, paired_payload(), refresh_cookie="third-refresh", refresh_cookie_domain="auth.sbs.com.au"),
+    )
+    seen = _record_refresh_cookies(service)
+    now = [1_000]
+    monkeypatch.setattr("SBS.time.time", lambda: now[0])
+    _fail_session_writes(monkeypatch)
+
+    service.authenticate()
+    now[0] = 1_200
+    service._ensure_fresh_access_token()
+
+    assert seen == [{"saved-refresh"}, {"rotated-refresh"}]
+    assert service.access_token == "paired-access"
+
+
+def test_a_pairing_that_failed_to_save_is_renewed_from_the_run_cookie(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "sbs-session.json"
+    service = service_with_session(session_file, FakeResponse(200, paired_payload(), refresh_cookie="renewed-refresh"))
+    seen = _record_refresh_cookies(service)
+    paired = PairedSession(
+        access_token="first-access",
+        expires_in=100,
+        cookies=[{**saved_cookie(), "value": "paired-refresh"}],
+    )
+    now = [1_000]
+    monkeypatch.setattr("SBS.time.time", lambda: now[0])
+    monkeypatch.setattr(service, "_pair_interactively", lambda: paired)
+    _fail_session_writes(monkeypatch)
+
+    service.authenticate()
+    monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("pairing should not start"))
+    now[0] = 1_200
+    service._ensure_fresh_access_token()
+
+    assert seen == [{"paired-refresh"}]
+    assert service.access_token == "paired-access"

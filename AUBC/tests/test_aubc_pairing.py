@@ -433,3 +433,38 @@ def test_authenticate_keeps_a_saved_session_when_link_status_is_unavailable(
     assert session_file.read_text() == '{"device_id":"fake-device-id","uid":"account-id"}\n'
     assert [call[0] for call in session.calls] == ["GET"]
     assert [item.state.value for item in authentication_observations] == ["ready", "session_present"]
+
+
+def test_a_failed_session_store_warns_and_the_pairing_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the device is already linked; a disk error must not kill the run.
+    session_file = tmp_path / "aubc-session.json"
+    saved = '{"device_id":"device-id","uid":"old-account"}\n'
+    session_file.write_text(saved)
+    session_file.chmod(0o600)
+    service = object.__new__(AUBC)
+    service.config = {
+        "profile_url": "https://mylogin-api.abc.net.au/latest/",
+        "profile_api_key": "private-runtime-key",
+        "session_file": str(session_file),
+    }
+    service.session = FakeSession(FakeResponse(404, {"statusCode": 404, "error": "Not linked"}))
+    service.ctx = SimpleNamespace()
+    monkeypatch.setattr(service, "_pair_interactively", lambda pairing: LinkedAccount(uid="new-account"))
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="AUBC")
+
+    service.authenticate()
+
+    warnings = [record.getMessage() for record in caplog.records if record.name == "AUBC"]
+    assert warnings == [
+        "AUBC session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert session_file.read_text() == saved

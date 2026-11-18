@@ -516,11 +516,14 @@ class STAN(Service):
             return None
         return state
 
-    def _store_session_state_required(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
-        token = require_string(state.get("jwToken"), "paired session token")
+    @staticmethod
+    def _require_usable_paired_token(token: str) -> None:
         expiry = _jwt_expiry(token)
         if expiry is None or expiry <= time.time() + 60:
             raise ValueError("Stan returned an invalid or already expired paired session token")
+
+    def _store_session_state_required(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
+        self._require_usable_paired_token(require_string(state.get("jwToken"), "paired session token"))
         if not isinstance(state.get("profileId"), str):
             raise ValueError("Stan paired session has an invalid profile")
         require_string(state.get("clientId"), "paired client id")
@@ -545,6 +548,7 @@ class STAN(Service):
         this state; None decides from the clock now.
         """
         token = require_string(state.get("jwToken"), "stored session token")
+        renewed = False
         if renewal_due is None:
             renewal_due = self._renewal_due(state)
         if renewal_due:
@@ -576,8 +580,11 @@ class STAN(Service):
                 # A renewal the login service refuses is a dead session, not a
                 # reason to stop: fall back to cookies or a fresh pairing.
                 return False
+            renewed = True
             if state.get("profileId") == "":
-                self._store_session_state_required(state)
+                self._require_usable_paired_token(state["jwToken"])
+                # The renewed token is already in memory: a failed write warns and the run continues.
+                self._store_session_state_locked(state)
             else:
                 try:
                     self._adopt_paired_session(state, load_endpoints=not endpoints_loaded)
@@ -598,7 +605,10 @@ class STAN(Service):
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                 )
                 return False
-            self._store_session_state_required(state)
+            if renewed:
+                self._store_session_state_locked(state)
+            else:
+                self._store_session_state_required(state)
         self._adopt_paired_session(state, load_endpoints=not endpoints_loaded)
         return True
 

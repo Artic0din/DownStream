@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import session_files
 from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
     UnsafeSessionFileError,
@@ -19,6 +20,7 @@ from session_files import (
     read_private_json,
     session_file_lock,
     write_private_json,
+    write_private_json_or_warn,
 )
 
 
@@ -269,3 +271,58 @@ def test_ensure_outside_repository_rejects_a_symlink_into_the_repository(tmp_pat
 
 def test_ensure_outside_repository_accepts_a_path_outside_the_repository(tmp_path: Path) -> None:
     ensure_outside_repository(tmp_path / "session.json", "keep it out")
+
+
+def test_write_private_json_or_warn_logs_one_warning_when_the_disk_write_fails(tmp_path, monkeypatch, caplog):
+    session_path = tmp_path / "session.json"
+    session_path.write_text('{"saved": true}\n')
+    session_path.chmod(0o600)
+
+    def failing_mkstemp(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_files.tempfile, "mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="EXAMPLE")
+
+    assert write_private_json_or_warn(session_path, {"new": 1}, service="EXAMPLE") is False
+
+    assert [record.getMessage() for record in caplog.records if record.name == "EXAMPLE"] == [
+        "EXAMPLE session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert json.loads(session_path.read_text()) == {"saved": True}
+
+
+def test_write_private_json_or_warn_still_raises_for_an_unsafe_session_file(tmp_path):
+    target = tmp_path / "target.json"
+    target.write_text("{}\n")
+    session_path = tmp_path / "session.json"
+    session_path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="regular owner-only file"):
+        write_private_json_or_warn(session_path, {"new": 1}, service="EXAMPLE")
+
+
+def test_write_private_json_or_warn_stores_the_state_and_reports_success(tmp_path):
+    session_path = tmp_path / "session.json"
+
+    assert write_private_json_or_warn(session_path, {"new": 1}, service="EXAMPLE") is True
+
+    assert json.loads(session_path.read_text()) == {"new": 1}
+
+
+def test_write_private_json_or_warn_reports_success_when_only_the_directory_sync_fails(tmp_path, monkeypatch):
+    # os.replace has already published the file; the sync error must not make callers treat it as unsaved.
+    session_path = tmp_path / "session.json"
+    real_fsync = os.fsync
+
+    def fsync_failing_on_directories(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("directory sync failed")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(session_files.os, "fsync", fsync_failing_on_directories)
+
+    assert write_private_json_or_warn(session_path, {"new": 1}, service="EXAMPLE") is True
+
+    assert json.loads(session_path.read_text()) == {"new": 1}

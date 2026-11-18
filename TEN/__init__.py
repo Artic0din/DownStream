@@ -24,7 +24,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
@@ -67,6 +67,9 @@ class TEN(Service):
     def cli(ctx: click.Context, **kwargs: Any) -> TEN:
         return TEN(ctx, **kwargs)
 
+    # The session whose save failed this run; the file still holds an older one, so renewals read this first.
+    _unsaved_session_state: dict[str, object] | None = None
+
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
         self.access_token: str | None = None
@@ -101,7 +104,7 @@ class TEN(Service):
 
         session_path = self._session_path()
         with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path)
+            state = self._unsaved_session_state or self._read_session_state(session_path)
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -128,7 +131,7 @@ class TEN(Service):
                         return
                     raise
                 if refreshed is not None:
-                    write_private_json(session_path, refreshed)
+                    self._store_session(session_path, refreshed)
                     self._install_session(refreshed)
                     return
                 self.observe_authentication(
@@ -139,8 +142,12 @@ class TEN(Service):
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             paired_state = self._normalize_session(paired)
-            write_private_json(session_path, paired_state)
+            self._store_session(session_path, paired_state)
             self._install_session(paired_state)
+
+    def _store_session(self, session_path: Path, state: dict[str, object]) -> None:
+        stored = write_private_json_or_warn(session_path, state, service="TEN")
+        self._unsaved_session_state = None if stored else state
 
     def _pair_interactively(self) -> dict[str, object]:
         ensure_user_present(self._input_bridge)

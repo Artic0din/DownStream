@@ -36,7 +36,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
@@ -73,6 +73,9 @@ class NINE(Service):
     @click.pass_context
     def cli(ctx: click.Context, **kwargs: Any) -> NINE:
         return NINE(ctx, **kwargs)
+
+    # The tokens whose save failed this run; the file still holds the rejected ones, so recovery reads these.
+    _unsaved_session_state: JsonObject | None = None
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -205,7 +208,7 @@ class NINE(Service):
 
         session_path = self._session_path()
         with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path)
+            state = self._unsaved_session_state or self._read_session_state(session_path)
             another_run_refreshed = (
                 state is not None and state.get("access_token") != access_token and self._install_saved_session(state)
             )
@@ -255,9 +258,9 @@ class NINE(Service):
         except (OSError, TypeError, ValueError):
             raise ValueError("9Now session_file must be valid JSON in a private 0600 file") from None
 
-    @staticmethod
-    def _write_session_state(path: Path, state: JsonObject) -> None:
-        write_private_json(path, state)
+    def _write_session_state(self, path: Path, state: JsonObject) -> None:
+        stored = write_private_json_or_warn(path, state, service="NINE")
+        self._unsaved_session_state = None if stored else state
 
     @staticmethod
     def _mapping(value: object, label: str) -> dict[str, Any]:

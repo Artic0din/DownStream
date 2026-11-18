@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -293,6 +294,31 @@ def write_private_json(session_path: Path, state: Mapping[str, object]) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+def write_private_json_or_warn(session_path: Path, state: Mapping[str, object], *, service: str) -> bool:
+    """Store a renewed session; a failed write logs one warning and the run continues.
+
+    The renewed token is already in memory, so only a disk error (OSError) is
+    downgraded. An unsafe session file (ValueError) still raises.
+    A failure after the file was replaced (the directory sync) still reports success:
+    callers keep a state they believe is unsaved in memory and skip the file.
+    """
+    try:
+        write_private_json(session_path, state)
+    except OSError as error:
+        try:
+            if read_private_json(session_path) == dict(state):
+                return True
+        except (OSError, ValueError):
+            pass
+        logging.getLogger(service).warning(
+            "%s session could not be stored; this run continues, and the next run renews the saved session or re-pairs: %s",
+            service,
+            error,
+        )
+        return False
+    return True
 
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parent

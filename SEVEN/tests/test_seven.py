@@ -1,5 +1,7 @@
 import base64
 import json
+import os
+import stat
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -1778,3 +1780,163 @@ def test_cookie_sign_in_transport_error_keeps_its_type_without_the_address() -> 
 
     assert "private-marker" not in str(raised.value)
     assert "login.example" not in str(raised.value)
+
+
+def test_a_failed_session_store_warns_and_the_rotated_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the rotated token is already in memory; a disk error must not kill the run.
+    session_file = tmp_path / "seven-session.json"
+    saved = {"device_id": "saved-device", "refresh_token": "saved-refresh"}
+    session_file.write_text(json.dumps(saved), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service({"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"})
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="SEVEN")
+
+    service.authenticate(cookies=RequestsCookieJar())
+
+    assert service._auth_token == "paired-access"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "SEVEN"]
+    assert warnings == [
+        "SEVEN session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert json.loads(session_file.read_text(encoding="utf-8")) == saved
+
+
+def test_playback_refresh_after_a_failed_rotation_save_uses_the_run_token_not_the_stale_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #369: the file still holds the spent token; refreshing from it would be rejected.
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "first-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        {"access_token": "second-access", "expires_in": 3600, "refresh_token": "second-refresh"},
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    service.authenticate(cookies=RequestsCookieJar())
+    service._auth_token_expires_at = 0
+
+    assert service._playback_headers() == {"Authorization": "Bearer second-access"}
+    assert service.session.calls[-1][1]["data"]["refreshToken"] == "rotated-refresh"
+
+
+def test_playback_refresh_after_a_failed_first_save_uses_the_run_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "seven-session.json"
+    service = make_service({"access_token": "second-access", "expires_in": 3600, "refresh_token": "second-refresh"})
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    service._paired_state = {"device_id": "new-device", "refresh_token": "new-refresh"}
+    service._store_paired_state(service._paired_state)
+    service._auth_token_expires_at = 0
+
+    assert service._playback_headers() == {"Authorization": "Bearer second-access"}
+    assert service.session.calls[-1][1]["data"]["refreshToken"] == "new-refresh"
+
+
+def fail_directory_syncs(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_fsync = os.fsync
+
+    def fsync_failing_on_directories(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("directory sync failed")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr("session_files.os.fsync", fsync_failing_on_directories)
+
+
+def test_playback_refresh_reloads_another_runs_save_after_a_directory_sync_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The rotation reached the file before the sync failed, so a later run's save must win.
+    session_file = tmp_path / "seven-session.json"
+    session_file.write_text(json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "first-access", "expires_in": 3600, "refresh_token": "first-refresh"},
+        {"access_token": "second-access", "expires_in": 3600, "refresh_token": "second-refresh"},
+    )
+    service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+    fail_directory_syncs(monkeypatch)
+    service.authenticate(cookies=RequestsCookieJar())
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "latest-refresh"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+    service._auth_token_expires_at = 0
+
+    assert service._playback_headers() == {"Authorization": "Bearer second-access"}
+    assert service.session.calls[-1][1]["data"]["refreshToken"] == "latest-refresh"
+
+
+def test_playback_rejection_after_a_failed_rotation_save_uses_cookies_not_the_stale_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The file still holds the spent refresh token, so it is not a newer pairing to retry.
+    session_file = tmp_path / "seven-session.json"
+    saved = {"device_id": "saved-device", "refresh_token": "saved-refresh"}
+    session_file.write_text(json.dumps(saved), encoding="utf-8")
+    session_file.chmod(0o600)
+    service = make_service(
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
+        content_payload(),
+        FakeResponse({"error": "invalid_token"}, status_code=401),
+        {"errorCode": 0, "id_token": jwt()},
+        playback_payload(),
+    )
+    service.config.update({"api_key": "tv-api-key", "session_file": str(session_file)})
+    cookies = RequestsCookieJar()
+    cookies.set("glt_public-api-key", "login-token", domain=".login.7plus.com.au")
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    service.authenticate(cookies=cookies)
+    title = service.get_titles()[0]
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise OSError("unreadable session file")
+
+    # The unsaved rotation already selects the cookie fallback, so the file is never read.
+    monkeypatch.setattr("SEVEN.read_private_json", unreadable)
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    service.get_tracks(title)
+
+    playback_calls = [call for call in service.session.calls if call[0] == "https://playback.example"]
+    assert [call[1]["headers"] for call in playback_calls] == [
+        {"Authorization": "Bearer paired-access"},
+        {"Authorization": f"Bearer {jwt()}"},
+    ]
+    assert service._paired_state is None
+    assert json.loads(session_file.read_text(encoding="utf-8")) == saved

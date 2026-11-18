@@ -37,7 +37,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from .pairing import DevicePairing, PairingDeniedError, _post, refresh_paired_device
@@ -98,6 +98,9 @@ class SEVEN(Service):
     @click.pass_context
     def cli(ctx: click.Context, title: str) -> SEVEN:
         return SEVEN(ctx, title)
+
+    # The state of a save that failed this run; it is newer than the file, so playback refreshes from it.
+    _unsaved_paired_state: JsonObject | None = None
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -212,7 +215,9 @@ class SEVEN(Service):
         with self._pairing_lock():
             if self._paired_state is not rejected_state:
                 return "pairing" if self._paired_state is not None else "cookies"
-            saved_state = self._read_paired_state()
+            # An unsaved rotation leaves the spent predecessor in the file: it is not a newer pairing, and an
+            # unreadable file must not raise before the cookie fallback.
+            saved_state = self._read_paired_state() if self._unsaved_paired_state is None else None
             if saved_state is not None and saved_state != rejected_state:
                 try:
                     self._authenticate_paired(saved_state)
@@ -254,7 +259,8 @@ class SEVEN(Service):
         path = self._session_path()
         if path is None:
             raise ValueError("Configure services.SEVEN.session_file before pairing 7plus")
-        write_private_json(path, state)
+        stored = write_private_json_or_warn(path, state, service="SEVEN")
+        self._unsaved_paired_state = None if stored else state
 
     def _pairing_config(self) -> tuple[str, JsonObject]:
         api_key = require_string(self.config.get("api_key"), "TV API key configuration")
@@ -350,7 +356,7 @@ class SEVEN(Service):
         if time.time() >= self._auth_token_expires_at - JWT_REFRESH_MARGIN_SECONDS:
             if self._paired_state is not None:
                 with self._pairing_lock():
-                    paired_state = self._read_paired_state()
+                    paired_state = self._unsaved_paired_state or self._read_paired_state()
                     if paired_state is None:
                         raise ValueError("7plus saved TV pairing is missing")
                     try:

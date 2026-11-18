@@ -56,6 +56,19 @@ Constraints for any future shared module:
 `retry_log_filter.py` installs one process-wide filter that strips the query string from every URL urllib3 logs on a retry, so signed manifest and token URLs never reach the log.
 Every service imports it, because a run that loads one service must be covered; importing it again installs nothing new.
 
+## Session write failures
+
+A failed session write warns and the run continues.
+The renewed token is already in memory, so the run finishes with it.
+Services that read the file again during the run (7plus, Hayu, 9Now, 10, SBS) keep the state they failed to save and use it, so a later refresh in the same run does not act on the file's older state.
+A write error before the file is replaced leaves the previous file; a write error after it (the directory sync) leaves the new one, and the store then reports success because the file holds the state.
+Either way the next run renews the saved session or re-pairs, and Disney+ deletes the previous account's file when a fresh credential login cannot be saved, so a later unattended run cannot restore the wrong account; if that file cannot be deleted either, the login fails with an error naming the file instead of continuing.
+Services store through `write_private_json_or_warn` in `session_files.py`, which logs `<TAG> session could not be stored; this run continues, and the next run renews the saved session or re-pairs: <error>` for an `OSError` only.
+An unsafe session file (wrong owner, symlink) is not a disk error and still raises.
+Binge and Stan keep their own stores and also warn and continue, including when Stan renews a saved session that has no profile yet.
+After an unsaved 7plus rotation, a rejected playback token goes to the cookie fallback, because the file holds only the spent predecessor.
+The bootstrap commands, and Stan's approved-activation flow, still raise because their purpose is to leave a stored session.
+
 ## Development sequence
 
 1. Confirm the provider issue and current provider contract.

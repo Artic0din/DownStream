@@ -35,7 +35,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from unshackle.core.cdm.detect import is_playready_cdm
@@ -322,7 +322,7 @@ class AMZN(Service):
                 )
 
             paired = self._normalize_paired_session(self._pair_interactively())
-            write_private_json(session_path, paired)
+            write_private_json_or_warn(session_path, paired, service="AMZN")
             self._install_paired_session(paired)
 
     def _request_authenticated_home(self, home_url: str) -> Response:
@@ -461,7 +461,7 @@ class AMZN(Service):
                     return
 
             paired = self._normalize_paired_session(self._pair_interactively())
-            write_private_json(session_path, paired)
+            write_private_json_or_warn(session_path, paired, service="AMZN")
             self._install_paired_session(paired)
 
     def _pair_interactively(self) -> JsonObject:

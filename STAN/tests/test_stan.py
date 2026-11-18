@@ -7,6 +7,7 @@ import json
 import logging
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -2563,6 +2564,64 @@ def test_expired_pairing_renews_before_resolving_an_empty_profile(tmp_path: Path
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == renewed_token
     assert stored["profileId"] == PROFILE_ID
+
+
+def test_renewing_an_empty_profile_session_continues_when_the_store_fails(
+    monkeypatch: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The renewed token is already in memory, so a disk error must not abort the run.
+    expired_token = encoded_session(int(time.time()) - 10)
+    renewed_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    saved = json.dumps(
+        {"jwToken": expired_token, "profileId": "", "clientId": "paired-client", "deviceID": "paired-device"}
+    )
+    session_file.write_text(saved, encoding="utf-8")
+    session_file.chmod(0o600)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": renewed_token}),
+            StubResponse(profiles_response()),
+            StubResponse(login_endpoints()),
+        ],
+    )
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tempfile, "mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="STAN")
+
+    instance.authenticate(None, None)
+
+    assert instance._paired is True
+    assert instance._playback_token == renewed_token
+    assert instance._paired_profile_id == PROFILE_ID
+    assert "disk full" in caplog.text
+    assert session_file.read_text(encoding="utf-8") == saved
+
+
+def test_renewing_an_empty_profile_session_rejects_a_token_without_a_readable_expiry(tmp_path: Path) -> None:
+    # Persistence is best-effort; the renewed token is still validated before it is adopted or written.
+    expired_token = encoded_session(int(time.time()) - 10)
+    session_file = tmp_path / "stan-session.json"
+    saved = json.dumps(
+        {"jwToken": expired_token, "profileId": "", "clientId": "paired-client", "deviceID": "paired-device"}
+    )
+    session_file.write_text(saved, encoding="utf-8")
+    session_file.chmod(0o600)
+    instance = paired_service(
+        tmp_path,
+        [StubResponse(login_endpoints()), StubResponse({"jwToken": "not-a-jwt"})],
+    )
+
+    with pytest.raises(ValueError, match="invalid or already expired paired session token"):
+        instance.authenticate(None, None)
+
+    assert session_file.read_text(encoding="utf-8") == saved
+    assert instance._paired is False
 
 
 def test_profile_resolution_does_not_replace_an_unverifiable_peer_file(monkeypatch: Any, tmp_path: Path) -> None:

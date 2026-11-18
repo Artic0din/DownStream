@@ -113,6 +113,7 @@ def service_with(session_file: Path, session: FakeSession) -> HMAX:
     service._paired = False
     service._paired_token = None
     service._paired_expires_at = 0
+    service._rejected_paired_tokens = set()
     service._input_bridge = None
     return service
 
@@ -1030,3 +1031,98 @@ def test_authenticate_without_a_user_or_cookie_keeps_the_no_user_error_for_a_mis
         service.authenticate()
 
     assert session_file.read_text() == saved
+
+
+def test_a_failed_session_store_warns_and_the_pairing_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the paired session is already in memory; a disk error must not kill the run.
+    expired = jwt(int(time.time()) - 60, "expired")
+    renewed = jwt(int(time.time()) + 3600, "renewed")
+    session_file = tmp_path / "hmax.json"
+    saved = {"device_id": "old-device", "expires_at": int(time.time()) - 60, "token": expired}
+    session_file.write_text(json.dumps(saved))
+    session_file.chmod(0o600)
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
+    service = service_with(session_file, session)
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="HMAX")
+
+    with (
+        patch.object(Service, "authenticate"),
+        patch.object(service, "_pair_interactively", return_value=paired_payload(renewed)),
+    ):
+        service.authenticate()
+
+    warnings = [record.getMessage() for record in caplog.records if record.name == "HMAX"]
+    assert warnings == [
+        "HMAX session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert json.loads(session_file.read_text()) == saved
+
+
+def test_a_rejected_token_is_not_reinstalled_as_a_peer_repair_after_a_failed_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #369: B could not be saved, so the file still holds the rejected A; a later rejection of B must re-pair.
+    expires_at = int(time.time()) + 3600
+    token_a, token_b, token_c = (jwt(expires_at, marker) for marker in ("a", "b", "c"))
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text(json.dumps({"device_id": "device-a", "expires_at": expires_at, "token": token_a}))
+    session_file.chmod(0o600)
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"}) for _ in range(3)])
+    service = service_with(session_file, session)
+    service._paired = True
+    service._paired_token = token_a
+    service._paired_expires_at = expires_at
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+
+    with patch.object(
+        service, "_pair_interactively", side_effect=[paired_payload(token_b), paired_payload(token_c)]
+    ) as pair:
+        service._ensure_fresh_paired_session(force=True, rejected_token=token_a)
+        assert service._paired_token == token_b
+        service._ensure_fresh_paired_session(force=True, rejected_token=token_b)
+
+    assert pair.call_count == 2
+    assert service._paired_token == token_c
+
+
+def test_a_peer_update_is_still_adopted_after_a_failed_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expires_at = int(time.time()) + 3600
+    token_a, token_b, token_c = (jwt(expires_at, marker) for marker in ("a", "b", "c"))
+    session_file = tmp_path / "hmax.json"
+    session_file.write_text(json.dumps({"device_id": "device-a", "expires_at": expires_at, "token": token_a}))
+    session_file.chmod(0o600)
+    session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"}) for _ in range(2)])
+    service = service_with(session_file, session)
+    service._paired = True
+    service._paired_token = token_a
+    service._paired_expires_at = expires_at
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+
+    with patch.object(service, "_pair_interactively", return_value=paired_payload(token_b)) as pair:
+        service._ensure_fresh_paired_session(force=True, rejected_token=token_a)
+        session_file.write_text(json.dumps({"device_id": "device-c", "expires_at": expires_at, "token": token_c}))
+        service._ensure_fresh_paired_session(force=True, rejected_token=token_b)
+
+    pair.assert_called_once_with()
+    assert service._paired_token == token_c

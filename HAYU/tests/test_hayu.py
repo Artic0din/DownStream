@@ -2103,3 +2103,74 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+def test_a_failed_session_store_warns_and_the_pairing_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the paired token is already in memory; a disk error must not kill the run.
+    device_id = "11111111-2222-3333-4444-555555555555"
+    session_file = tmp_path / "hayu-session.json"
+    service = make_service(
+        {
+            ("POST", f"https://api.example/device/{device_id}?platform=androidtv"): {
+                "did": "paired-device",
+                "pin": "ABC123",
+                "pinExpiry": 4_102_444_800_000,
+            },
+            ("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): {
+                "did": "paired-device",
+                "pin": "ABC123",
+                "key": 1.2345678901234567e308,
+                "keyToString": "1234567890123456700",
+            },
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": 4_102_444_800,
+            },
+        }
+    )
+    service.config["session_file"] = str(session_file)
+
+    def approve(_message: str, check: object, **_kwargs: object) -> object:
+        assert callable(check)
+        return check()
+
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(device_id))
+    monkeypatch.setattr(service, "wait_for_approval", approve)
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    service.authenticate()
+
+    assert service._mpx_token == "paired-playback-token"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "HAYU"]
+    assert warnings == [
+        "HAYU session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert not session_file.exists()
+
+
+def test_renewal_after_a_failed_first_save_uses_the_run_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #369: with no file and no browser login, renewal must still use the pairing approved in this run.
+    service = make_service(
+        {("POST", "https://api.example/device/auth?platform=androidtv"): {"token": "renewed-token", "expire": 4_102_444_800}}
+    )
+    service.config["session_file"] = str(tmp_path / "hayu-session.json")
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    service._store_paired_state({"did": "paired-device", "key": "1234567890123456700"})
+
+    assert service.mpx_token() == "renewed-token"

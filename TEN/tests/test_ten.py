@@ -1389,3 +1389,92 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+def test_a_failed_session_store_warns_and_the_pairing_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the paired session is already in memory; a disk error must not kill the run.
+    session_path = tmp_path / "TEN.json"
+    saved = {"accessToken": "revoked-access", "refreshToken": "revoked-refresh", "expiresAt": 900}
+    write_session(session_path, saved)
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse(status_code=401))
+    service = make_service(session=session, session_file=session_path)
+    paired = {"accessToken": "paired-access", "refreshToken": "paired-refresh", "expiresIn": 3_600}
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+    monkeypatch.setattr(service, "_pair_interactively", lambda: paired)
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="TEN")
+
+    service.authenticate()
+
+    assert service.access_token == "paired-access"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "TEN"]
+    assert warnings == [
+        "TEN session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert json.loads(session_path.read_text()) == saved
+
+
+def _fail_session_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+
+
+def test_a_rotated_refresh_token_that_failed_to_save_is_used_for_the_next_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #369: the file still holds the spent refresh token; a later renewal in the same run must not submit it.
+    session_path = tmp_path / "TEN.json"
+    write_session(session_path, {"accessToken": "old-access", "refreshToken": "old-refresh", "expiresAt": 1_030})
+    session = FakeSession()
+    session.add(
+        "POST", REFRESH_URL, FakeResponse({"accessToken": "second-access", "refreshToken": "rotated-refresh", "expiresIn": 100})
+    )
+    session.add("POST", REFRESH_URL, FakeResponse({"accessToken": "third-access", "expiresIn": 3_600}))
+    service = make_service(session=session, session_file=session_path)
+    now = [1_000]
+    monkeypatch.setattr(ten_module.time, "time", lambda: now[0])
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed")
+    _fail_session_writes(monkeypatch)
+
+    service.authenticate()
+    now[0] = 1_200
+    service._ensure_fresh_access_token()
+
+    assert session.calls[-1][2]["json"] == {"accessToken": "second-access", "refreshToken": "rotated-refresh"}
+    assert service.access_token == "third-access"
+
+
+def test_a_pairing_that_failed_to_save_is_renewed_from_the_run_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"accessToken": "renewed-access", "expiresIn": 3_600}))
+    service = make_service(session=session, session_file=session_path)
+    paired = {"accessToken": "paired-access", "refreshToken": "paired-refresh", "expiresIn": 100}
+    now = [1_000]
+    monkeypatch.setattr(ten_module.time, "time", lambda: now[0])
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed")
+    monkeypatch.setattr(service, "_pair_interactively", lambda: dict(paired))
+    _fail_session_writes(monkeypatch)
+
+    service.authenticate()
+    now[0] = 1_200
+    service._ensure_fresh_access_token()
+
+    assert session.calls[-1][2]["json"] == {"accessToken": "paired-access", "refreshToken": "paired-refresh"}
+    assert service.access_token == "renewed-access"

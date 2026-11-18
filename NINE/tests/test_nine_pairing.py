@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -556,3 +558,97 @@ def test_device_pairing_poll_stops_on_a_tls_or_proxy_failure_without_the_url(err
 
     assert "fake-device-code" not in str(raised.value)
     assert raised.value.__cause__ is None
+
+
+def test_a_failed_session_store_warns_and_the_refreshed_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the refreshed token is already in memory; a disk error must not kill the run.
+    session_file = tmp_path / "nine-session.json"
+    saved = {"access_token": "old-access", "refresh_token": "saved-refresh", "expires_at": 1}
+    session_file.write_text(json.dumps(saved))
+    session_file.chmod(0o600)
+    session = FakeSession(FakeResponse(200, paired_payload()))
+    service = service_with(session_file, session)
+    monkeypatch.setattr("NINE.requests.Session", lambda: session)
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="NINE")
+
+    service.authenticate()
+
+    assert service._access_token == "access-value"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "NINE"]
+    assert warnings == [
+        "NINE session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert json.loads(session_file.read_text()) == saved
+
+
+def test_a_second_rejection_after_a_failed_recovery_save_renews_from_the_run_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #369: the file still holds the rejected token with a future expiry; it must not be reinstalled.
+    session_file = tmp_path / "nine-session.json"
+    session_file.write_text(
+        json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+    provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(401, {}), FakeResponse(401, {}), FakeResponse(200, {}))
+    second_payload = {"access_token": "second-access", "refresh_token": "second-refresh", "expires_in": 3600}
+    pairing_session = FakeSession(FakeResponse(200, paired_payload()), FakeResponse(200, second_payload))
+    service = service_with(session_file, provider_session)
+    monkeypatch.setattr("NINE.requests.Session", lambda: pairing_session)
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+    service.authenticate()
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 401
+
+    response = service._provider_get("https://tv-api.9now.com.au/example")
+
+    assert response.status_code == 200
+    assert provider_session.calls[-1][2]["headers"] == {"Authorization": "Bearer second-access"}
+    assert pairing_session.calls[-1][2]["params"]["refresh_token"] == "refresh-value"
+
+
+def test_provider_request_adopts_another_runs_save_after_a_directory_sync_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The refresh reached the file before the sync failed, so a later run's save must win.
+    session_file = tmp_path / "nine-session.json"
+    session_file.write_text(json.dumps({"access_token": "old-access", "refresh_token": "saved-refresh", "expires_at": 1}))
+    session_file.chmod(0o600)
+    provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(200, {}))
+    pairing_session = FakeSession(FakeResponse(200, paired_payload()))
+    service = service_with(session_file, provider_session)
+    monkeypatch.setattr("NINE.requests.Session", lambda: pairing_session)
+    monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+    real_fsync = os.fsync
+
+    def fsync_failing_on_directories(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("directory sync failed")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr("session_files.os.fsync", fsync_failing_on_directories)
+    service.authenticate()
+    session_file.write_text(
+        json.dumps({"access_token": "other-run-access", "refresh_token": "other-refresh", "expires_at": 4102444800})
+    )
+    session_file.chmod(0o600)
+
+    assert service._provider_get("https://tv-api.9now.com.au/example").status_code == 200
+    assert provider_session.calls[1][2]["headers"] == {"Authorization": "Bearer other-run-access"}
+    assert len(pairing_session.calls) == 1

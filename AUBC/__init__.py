@@ -37,7 +37,7 @@ from session_files import (
     ensure_user_present,
     exclusive_session_lock,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 
@@ -139,7 +139,7 @@ class AUBC(Service):
                 )
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             linked_account = self._pair_interactively(pairing)
-            write_private_json(session_path, {"device_id": device_id, "uid": linked_account.uid})
+            write_private_json_or_warn(session_path, {"device_id": device_id, "uid": linked_account.uid}, service="AUBC")
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self, pairing: DevicePairing) -> LinkedAccount:

@@ -41,7 +41,7 @@ from session_files import (
     exclusive_session_lock,
     publish_observation_unless_logged_in,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
@@ -691,7 +691,7 @@ class PMTP(Service):
 
     @staticmethod
     def _write_session_state(path: Path, state: dict[str, object]) -> None:
-        write_private_json(path, state)
+        write_private_json_or_warn(path, state, service="PMTP")
 
     def _check_login_status(self) -> bool:
         status_url = self.endpoints.get("login_status")

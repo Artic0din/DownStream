@@ -36,7 +36,7 @@ from session_files import (
     ensure_user_present,
     exclusive_session_lock,
     read_private_json,
-    write_private_json,
+    write_private_json_or_warn,
 )
 
 
@@ -307,7 +307,7 @@ class DSNP(Service):
                 keep_label=restored_session,
                 evict_on_failure=fresh_credential_login,
             )
-            self._saved_refresh_token = self._session_refresh_token
+            self._saved_refresh_token = self._file_refresh_token()
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
 
     def _session_lock(self, timeout: float = _SESSION_FILE_LOCK_WAIT_SECONDS) -> AbstractContextManager[None]:
@@ -358,7 +358,8 @@ class DSNP(Service):
                     )
                     return
                 self._store_session(renewed, method=self._session_method, keep_label=True)
-                self._saved_refresh_token = self._session_refresh_token
+                # A failed write leaves the earlier token on disk; track that, not the renewed one.
+                self._saved_refresh_token = self._file_refresh_token()
         except (OSError, ValueError) as error:
             logging.getLogger("DSNP").warning("DSNP could not save the renewed session: %s", error)
 
@@ -458,7 +459,15 @@ class DSNP(Service):
         state: JsonObject = {"refresh_token": refresh_token, "method": method}
         if account is not None:
             state["account"] = account
-        write_private_json(path, state)
+        if not write_private_json_or_warn(path, state, service="DSNP") and evict_on_failure:
+            # The failed write left the previous account's session on disk. Drop it unless the
+            # write failed after the replace, when the file already holds this login.
+            if self._stored_state(path) != state:
+                self._evict_session(path)
+
+    def _file_refresh_token(self) -> str | None:
+        path = self._session_path()
+        return None if path is None else self._stored_refresh_token(path)
 
     @staticmethod
     def _stored_refresh_token(path: Path) -> str | None:
@@ -472,15 +481,17 @@ class DSNP(Service):
         return token if isinstance(token, str) and token else None
 
     @staticmethod
-    def _stored_account(path: Path) -> str | None:
+    def _stored_state(path: Path) -> JsonObject | None:
         try:
             stored = read_private_json(path)
-            if stored is None:
-                return None
-            state = require_object(stored, "stored session")
+            return require_object(stored, "stored session") if stored is not None else None
         except (OSError, TypeError, ValueError):
             return None
-        account = state.get("account")
+
+    @classmethod
+    def _stored_account(cls, path: Path) -> str | None:
+        state = cls._stored_state(path)
+        account = state.get("account") if state is not None else None
         return account if isinstance(account, str) and account else None
 
     @staticmethod
@@ -488,8 +499,12 @@ class DSNP(Service):
         try:
             if not path.is_symlink():
                 path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as error:
+            # Leaving the file would let a later run without credentials restore the previous account.
+            raise ValueError(
+                "Disney+ could not store this login and could not remove the previous account's session "
+                f"from {path.name}; fix the session file permissions and sign in again"
+            ) from error
 
     def _set_bamsdk_headers(self, client_id: str) -> None:
         bamsdk = require_object(self.config.get("bamsdk"), "BAMSDK configuration")

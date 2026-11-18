@@ -1009,3 +1009,29 @@ def test_login_status_transport_failure_still_reports_a_failed_request() -> None
 
     with pytest.raises(ValueError, match="login status request failed"):
         service._check_login_status()
+
+
+def test_a_failed_session_store_warns_and_the_pairing_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the paired cookies are already installed; a disk error must not kill the run.
+    service, session_path = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
+    session_path.unlink()
+    service._pair_interactively = lambda: SimpleNamespace(cookies=[cookie_state("paired-cookie")])
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
+    caplog.set_level("WARNING", logger="PMTP")
+
+    service.authenticate(browser_cookies("browser-cookie"))
+
+    assert service.client.cookies.get("CBS_COM") == "paired-cookie"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "PMTP"]
+    assert warnings == [
+        "PMTP session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    assert not session_path.exists()

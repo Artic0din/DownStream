@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 import pytest
+import session_files
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
@@ -1074,6 +1075,41 @@ def test_auth_headers_keep_another_runs_session_file_after_renewing(tmp_path: Pa
     assert json.loads(session_file.read_text(encoding="utf-8")) == other_run
 
 
+def test_auth_headers_save_a_later_renewal_after_a_failed_renewal_save(tmp_path: Path) -> None:
+    """A failed renewal save must not make the next renewal treat the file as another run's."""
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                expiring_session("first-access", "first-refresh"),
+                expiring_session("second-access", "second-refresh"),
+                expiring_session("third-access", "third-refresh"),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    with patch("DSNP.time.time", return_value=1000.0):
+        service.authenticate()
+
+    with (
+        patch("DSNP.time.time", return_value=1000.0 + 14400 - 299),
+        # Patch the globals the class was defined in: other tests reload the DSNP module.
+        patch.dict(DSNP._store_session.__globals__, {"write_private_json_or_warn": lambda *_, **__: False}),
+    ):
+        assert service._auth_headers()["Authorization"] == "Bearer second-access"
+    assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "first-refresh"
+
+    with patch("DSNP.time.time", return_value=1000.0 + 2 * 14400 - 299):
+        assert service._auth_headers()["Authorization"] == "Bearer third-access"
+    assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "third-refresh"
+
+
 def test_auth_headers_keep_renewing_when_the_session_file_is_busy(tmp_path: Path) -> None:
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
     session = FakeSession({("POST", register): [expiring_session("second-access", "second-refresh")]})
@@ -1101,6 +1137,143 @@ def test_auth_headers_report_a_failed_token_renewal() -> None:
     with patch("DSNP.time.time", return_value=1000.0):
         with pytest.raises(ValueError, match="could not renew"):
             service._auth_headers()
+
+
+def test_a_failed_session_store_warns_once_and_the_run_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # #369: the renewed token is already in memory; a disk error must not kill the run.
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
+    os.chmod(session_file, 0o600)
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): [
+                FakeResponse(
+                    payload={
+                        "data": {"refreshToken": {"activeSession": {"sessionId": "session-1"}}},
+                        "extensions": {
+                            "sdk": {"token": {"accessToken": "restored-session", "refreshToken": "rotated-refresh"}}
+                        },
+                    }
+                ),
+            ],
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_files.tempfile, "mkstemp", failing_mkstemp)
+
+    with caplog.at_level(logging.WARNING, logger="DSNP"):
+        service.authenticate()
+
+    assert service._authorization == "Bearer restored-session"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "DSNP"]
+    assert warnings == [
+        "DSNP session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+    # The on-disk state keeps the old token; the next run stores again.
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {"refresh_token": "stored-refresh"}
+
+
+def credential_login_with_a_failing_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, *, eviction_blocked: bool = False
+) -> Path:
+    # A saved session for another account, then a fresh credential login whose store fails.
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "stored-refresh", "account": "other@example.test"},
+    )
+    home = "https://www.disneyplus.com"
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}
+            ),
+            ("POST", graphql): credential_login_chain(),
+        }
+    )
+    service = service_with(session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    if failure == "before_replace":
+
+        def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(session_files.tempfile, "mkstemp", failing_mkstemp)
+    else:
+        real_fsync = os.fsync
+        calls = 0
+
+        def fsync_failing_on_the_directory(descriptor: int) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("directory sync failed")
+            real_fsync(descriptor)
+
+        monkeypatch.setattr(session_files.os, "fsync", fsync_failing_on_the_directory)
+
+    if eviction_blocked:
+
+        def failing_unlink(self: Path, missing_ok: bool = False) -> None:
+            raise PermissionError(f"[Errno 13] Permission denied: '{self}'")
+
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        with pytest.raises(ValueError, match="could not remove the previous account's session") as raised:
+            service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+        assert str(tmp_path) not in str(raised.value)
+        return session_file
+
+    service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    assert service._authorization == "Bearer profile-session"
+    return session_file
+
+
+def test_a_credential_login_whose_store_fails_does_not_leave_another_accounts_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #369: a later unattended run without credentials must not restore the previous account.
+    session_file = credential_login_with_a_failing_store(tmp_path, monkeypatch, "before_replace")
+
+    assert not session_file.exists()
+
+
+def test_a_credential_login_fails_when_the_previous_accounts_session_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #369: a read-only session directory must not leave the old account restorable after a switch.
+    session_file = credential_login_with_a_failing_store(
+        tmp_path, monkeypatch, "before_replace", eviction_blocked=True
+    )
+
+    assert json.loads(session_file.read_text(encoding="utf-8"))["account"] == "other@example.test"
+
+
+def test_a_credential_login_whose_store_fails_after_the_replace_keeps_the_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_file = credential_login_with_a_failing_store(tmp_path, monkeypatch, "after_replace")
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "fresh-refresh",
+        "method": "credentials",
+        "account": "viewer@example.test",
+    }
 
 
 def test_restore_ignores_a_session_owned_by_another_user(
