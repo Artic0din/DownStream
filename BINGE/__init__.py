@@ -31,6 +31,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Tracks
 
 from session_files import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
     ensure_outside_repository,
     ensure_user_active,
     ensure_user_present,
@@ -57,9 +58,8 @@ _TOKEN_EXPIRY_MARGIN_SECONDS = 60
 _HEARTBEAT_LOCK_WAIT_SECONDS = 1.0
 
 # Seconds a session operation waits for another run's session-file lock before
-# failing, so a hung run never deadlocks another.
-_SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
-_PAIRING_TRANSACTION_TIMEOUT_SECONDS = 960.0
+# failing: the shared default, so a second job queues behind a first-run pairing.
+_SESSION_FILE_LOCK_WAIT_SECONDS = SESSION_LOCK_TIMEOUT_SECONDS
 _SESSION_FILE_LOCK_SUFFIX = ".session-lock"
 
 
@@ -344,7 +344,7 @@ class BINGE(Service):
         """Bootstrap a renewable session with Binge's TV approval flow."""
         with exclusive_session_lock(
             session_path,
-            timeout=_PAIRING_TRANSACTION_TIMEOUT_SECONDS,
+            timeout=_SESSION_FILE_LOCK_WAIT_SECONDS,
             check_active=self._check_session_wait_active,
             lock_suffix=_SESSION_FILE_LOCK_SUFFIX,
         ):

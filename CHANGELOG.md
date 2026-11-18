@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Made Hayu episodes that key each quality separately download at 720p instead of failing with `CEKNotFound`: Hayu's licence never includes their 1080p key, so that tier is left out; episodes under a single key still download at 1080p.
 - Stopped Prime Video search offering titles that are not included with Prime, such as Binge Amazon Channel shows, and made a Channel title fail with the Channel's name and the service to use instead of a bare "Subscribe".
+- Made 7plus, ABC iview, Binge and Disney+ wait for the shared 31-minute session lock instead of 60 seconds, so a second job queues behind a first-run pairing instead of failing.
 - Changed the Binge "session could not be stored" warning to say the run continues and the next run renews or re-pairs, instead of telling you to re-import the browser session.
 - Made the 10 pairing check and the SBS session refresh stop at once on a TLS or proxy error instead of treating it as a temporary outage, and removed the sign-in address from 7plus pairing, token-refresh and cookie sign-in error messages.
 - Kept the Paramount+ app token out of error messages and logs: failed show, movie, video and licence requests now report only the HTTP status, and failed section fetches no longer print the request URL.

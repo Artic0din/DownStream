@@ -28,6 +28,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapter, Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 from session_files import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
     ensure_outside_repository,
     ensure_user_active,
     ensure_user_present,
@@ -40,8 +41,8 @@ from session_files import (
 JsonObject = dict[str, object]
 
 # Seconds a session operation waits for another run's session-file lock before
-# failing, so a hung run never deadlocks another.
-_SESSION_FILE_LOCK_WAIT_SECONDS = 60.0
+# failing: the shared default, so a second job queues behind a first-run pairing.
+_SESSION_FILE_LOCK_WAIT_SECONDS = SESSION_LOCK_TIMEOUT_SECONDS
 
 
 def require_object(value: object, label: str) -> JsonObject:

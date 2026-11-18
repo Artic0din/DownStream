@@ -28,6 +28,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 from session_files import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
@@ -45,7 +46,7 @@ JsonObject = dict[str, object]
 RecoveryMethod = Literal["pairing", "cookies"]
 JWT_REFRESH_MARGIN_SECONDS = 30
 GIGYA_COOKIE_DOMAIN = "7plus.com.au"
-PAIRING_LOCK_WAIT_SECONDS = 60.0
+PAIRING_LOCK_WAIT_SECONDS = SESSION_LOCK_TIMEOUT_SECONDS
 
 
 def _is_7plus_cookie_domain(domain: str) -> bool:

@@ -28,10 +28,12 @@ import warnings
 from pathlib import Path
 from typing import Callable
 
-from . import _SESSION_FILE_LOCK_WAIT_SECONDS, _session_file_lock
+from . import _session_file_lock
 
 REFRESH_ENDPOINT = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+# The import runs by hand and prints nothing while it waits, so it stays short.
+IMPORT_LOCK_WAIT_SECONDS = 60.0
 
 
 def _renew_token(session: object, token: str, device_id: str) -> str:
@@ -196,7 +198,7 @@ def main(
         session = BINGE.get_session()
     # A running adapter may be rotating this session file; take its lock.
     lock = _session_file_lock(target)
-    if not lock.acquire(timeout=_SESSION_FILE_LOCK_WAIT_SECONDS):
+    if not lock.acquire(timeout=IMPORT_LOCK_WAIT_SECONDS):
         raise SystemExit(f"Another run is using {target.name}; retry when it finishes")
     try:
         _write_session_file(

@@ -28,6 +28,7 @@ from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
 from session_files import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
     SessionFileBusyError,
     ensure_outside_repository,
     ensure_user_active,
@@ -39,7 +40,7 @@ from session_files import (
 
 
 JsonObject = dict[str, object]
-SESSION_LOCK_TIMEOUT = 60.0
+SESSION_LOCK_TIMEOUT = SESSION_LOCK_TIMEOUT_SECONDS
 
 
 def require_object(value: object, name: str) -> JsonObject:

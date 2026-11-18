@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from session_files import session_file_lock
+from session_files import SESSION_LOCK_TIMEOUT_SECONDS, session_file_lock
 
 PATCHED_TIMEOUT_SECONDS = 5.0
 
@@ -110,8 +110,9 @@ def test_cancelled_run_stops_waiting_for_a_held_session_lock(
     held_session_file: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    module = importlib.import_module(tag)  # before the patch, so the module keeps the real default
     monkeypatch.setattr("session_files.SESSION_LOCK_TIMEOUT_SECONDS", PATCHED_TIMEOUT_SECONDS)
-    monkeypatch.setattr(importlib.import_module(tag), timeout_name, PATCHED_TIMEOUT_SECONDS)
+    monkeypatch.setattr(module, timeout_name, PATCHED_TIMEOUT_SECONDS)
     service = _service(tag, held_session_file, attributes, CancelledBridge())
 
     with pytest.raises(RuntimeError, match="cancelled"):
@@ -131,11 +132,43 @@ def test_busy_session_lock_reports_a_timeout_naming_the_service(
     held_session_file: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    module = importlib.import_module(tag)  # before the patch, so the module keeps the real default
     monkeypatch.setattr("session_files.SESSION_LOCK_TIMEOUT_SECONDS", PATCHED_TIMEOUT_SECONDS)
-    monkeypatch.setattr(importlib.import_module(tag), timeout_name, 0)
+    monkeypatch.setattr(module, timeout_name, 0)
     service = _service(tag, held_session_file, attributes, None)
 
     started = time.monotonic()
     with pytest.raises(ValueError, match=NEW_TIMEOUT_MESSAGES[tag]):
         enter(service)
     assert time.monotonic() - started < PATCHED_TIMEOUT_SECONDS / 2
+
+
+@pytest.mark.parametrize(
+    ("tag", "timeout_name"),
+    [
+        ("AUBC", "SESSION_LOCK_TIMEOUT"),
+        ("DSNP", "_SESSION_FILE_LOCK_WAIT_SECONDS"),
+        ("SEVEN", "PAIRING_LOCK_WAIT_SECONDS"),
+        ("BINGE", "_SESSION_FILE_LOCK_WAIT_SECONDS"),
+    ],
+)
+def test_pairing_services_queue_a_second_job_for_the_core_default_wait(tag: str, timeout_name: str) -> None:
+    assert getattr(importlib.import_module(tag), timeout_name) == SESSION_LOCK_TIMEOUT_SECONDS
+
+
+def test_binge_first_run_pairing_waits_the_core_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    binge = importlib.import_module("BINGE")
+    waits: list[float] = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_lock(path: Path, *, timeout: float, **_: object) -> Any:
+        waits.append(timeout)
+        raise Stop
+
+    monkeypatch.setattr(binge, "exclusive_session_lock", fake_lock)
+    service = object.__new__(binge.BINGE)
+    with pytest.raises(Stop):
+        service._pair_interactively(tmp_path / "binge-session.json")
+    assert waits == [SESSION_LOCK_TIMEOUT_SECONDS]

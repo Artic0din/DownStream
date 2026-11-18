@@ -140,10 +140,34 @@ def test_import_keeps_the_captured_token_when_the_output_is_not_writable(
     assert session.calls == []
 
 
+def test_import_keeps_a_short_lock_wait_for_the_manual_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The import is run by hand and shows nothing while it waits, so it must not
+    # inherit the 31 minute wait that unattended jobs use.
+    waits: list[float] = []
+
+    class RecordingLock:
+        def acquire(self, timeout: float) -> bool:
+            waits.append(timeout)
+            return False
+
+    monkeypatch.setattr(bootstrap, "_session_file_lock", lambda target: RecordingLock())
+
+    with pytest.raises(SystemExit, match="Another run is using"):
+        run_import(
+            tmp_path,
+            FakeSession(),
+            "--output",
+            str(tmp_path / "session.json"),
+            answers={"Bearer": "captured-token", "device": "captured-device"},
+        )
+
+    assert waits == [60.0]
+
+
 def test_import_waits_for_the_adapter_session_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # A running adapter may be rotating the same session file; a forced import
     # must not renew or replace it underneath that run.
-    monkeypatch.setattr(bootstrap, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(bootstrap, "IMPORT_LOCK_WAIT_SECONDS", 0.1)
     session = FakeSession()
     session.add(FakeResponse(200, {"AuthToken": {"Token": "renewed-token"}}))
     target = tmp_path / "session.json"
