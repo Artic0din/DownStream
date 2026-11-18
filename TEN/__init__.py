@@ -41,6 +41,9 @@ ORIGINAL_LANGUAGE = "en"
 AD_HOST = "redirector.googlevideo.com"
 SHOW_CATALOGUE_URL = "https://10.com.au/api/shows"
 SEARCH_URL = "https://10.com.au/search"
+SEASON_SLUG_RE = re.compile(r"^(?:season-)?(?P<number>\d+)")
+EPISODE_LINK_RE = re.compile(r"/episode-(?P<number>\d+)/")
+EPISODE_TITLE_RE = re.compile(r"\bEp\. (?P<number>\d+)")
 REQUEST_TIMEOUT = 30
 PAIRING_REQUEST_TIMEOUT = 10
 TOKEN_EXPIRY_MARGIN = 60
@@ -459,10 +462,16 @@ class TEN(Service):
         if not isinstance(show, dict) or not isinstance(show.get("slug"), str) or not isinstance(seasons, list):
             raise ValueError("TEN title page did not include a season list")
 
-        video_ids: list[str] = []
+        show_title = show.get("title")
+        if not isinstance(show_title, str) or not show_title:
+            raise ValueError("TEN title page did not include a show title")
+
+        episodes: dict[str, Episode] = {}
         for season in seasons:
             if not isinstance(season, dict) or not isinstance(season.get("slug"), str):
                 continue
+            season_match = SEASON_SLUG_RE.match(season["slug"])
+            season_number = season_match["number"] if season_match else None
             catalogue = self._request(
                 "GET",
                 f"{SHOW_CATALOGUE_URL}/{show['slug']}/episodes/{season['slug']}",
@@ -479,12 +488,31 @@ class TEN(Service):
                         if not isinstance(slide, dict) or slide.get("contentType") != "video":
                             continue
                         video_id = slide.get("urlCode")
-                        if isinstance(video_id, str) and video_id and video_id not in video_ids:
-                            video_ids.append(video_id)
+                        if isinstance(video_id, str) and video_id and video_id not in episodes:
+                            episodes[video_id] = self._episode_from_card(slide, video_id, show_title, season_number)
 
-        if not video_ids:
+        if not episodes:
             raise ValueError("TEN season catalogues did not include episodes")
-        return [self._episode(video_id) for video_id in video_ids]
+        return list(episodes.values())
+
+    def _episode_from_card(
+        self, card: dict[str, Any], video_id: str, show_title: str, season_number: str | None
+    ) -> Episode:
+        link = card.get("cardLink")
+        card_title = card.get("cardTitle")
+        # A few links omit the "episode-<n>" segment; the card title then carries "Ep. <n>".
+        match = EPISODE_LINK_RE.search(link) if isinstance(link, str) else None
+        match = match or (EPISODE_TITLE_RE.search(card_title) if isinstance(card_title, str) else None)
+        return Episode(
+            id_=video_id,
+            service=self.__class__,
+            title=show_title,
+            season=self._number(season_number, "season number"),
+            number=self._number(match["number"] if match else None, "episode number"),
+            name=(card_title.removeprefix(f"{show_title} - ") if isinstance(card_title, str) else "") or None,
+            language=ORIGINAL_LANGUAGE,
+            data={"id": video_id, "playbackApiEndpoint": f"{self.config['endpoints']['videos']}/playback/{video_id}"},
+        )
 
     def _series(self, show: dict[str, Any]) -> list[Episode]:
         seasons = show.get("seasons")

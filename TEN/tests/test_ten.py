@@ -894,78 +894,169 @@ def test_external_request_excludes_ten_credentials() -> None:
     assert session.headers == {}
 
 
-def test_show_catalogue_maps_episodes_and_ignores_extras() -> None:
-    title_url = "https://10.com.au/example-show"
-    session = FakeSession()
+CAPTURED_CATALOGUES: dict[str, dict[str, list[dict[str, object]]]] = json.loads(
+    (Path(__file__).parent / "fixtures" / "season_catalogues.json").read_text()
+)
+
+
+def season_catalogue(components: dict[str, list[dict[str, object]]]) -> FakeResponse:
+    return FakeResponse(
+        {"content": [{"components": [{"title": title, "slides": slides} for title, slides in components.items()]}]}
+    )
+
+
+def episode_card(url_code: str, link: str, title: str) -> dict[str, object]:
+    return {"contentType": "video", "urlCode": url_code, "cardLink": link, "cardTitle": title}
+
+
+def serve_page(
+    session: FakeSession,
+    title_url: str,
+    *seasons: tuple[str, FakeResponse],
+    slug: str = "example-show",
+    title: str = "Example Show",
+) -> None:
+    season_list = ",".join(f'{{"slug":"{season_slug}"}}' for season_slug, _ in seasons)
     session.add(
         "GET",
         title_url,
         FakeResponse(
-            text=('const showPageData = {"show":{"slug":"example-show"},"seasonList":[{"slug":"season-1"}]};')
+            text=f'const showPageData = {{"show":{{"slug":"{slug}","title":"{title}"}},"seasonList":[{season_list}]}};'
         ),
     )
-    session.add(
-        "GET",
-        "https://10.com.au/api/shows/example-show/episodes/season-1",
-        FakeResponse(
-            {
-                "content": [
-                    {
-                        "components": [
-                            {
-                                "title": "Episodes",
-                                "slides": [
-                                    {
-                                        "contentType": "video",
-                                        "urlCode": "episode-2",
-                                    }
-                                ],
-                            },
-                            {
-                                "title": "Web Extras",
-                                "slides": [
-                                    {
-                                        "contentType": "video",
-                                        "urlCode": "extra-1",
-                                    }
-                                ],
-                            },
-                        ]
-                    }
-                ]
-            }
-        ),
+    for season_slug, catalogue in seasons:
+        session.add("GET", f"{SHOWS_URL}/{slug}/episodes/{season_slug}", catalogue)
+
+
+def test_show_catalogue_replays_captured_catalogues_without_per_episode_requests() -> None:
+    # Expected tuples come from the per-episode /api/v1/videos/<id> records captured for the same ids.
+    title_url = "https://10.com.au/australian-survivor"
+    session = FakeSession()
+    serve_page(
+        session,
+        title_url,
+        ("season-12-redemption", season_catalogue(CAPTURED_CATALOGUES["survivor"])),
+        slug="australian-survivor",
+        title="Australian Survivor",
     )
-    session.add(
-        "GET",
-        f"{VIDEOS_URL}/episode-2",
-        FakeResponse(
-            {
-                "episode": "2",
-                "id": "episode-2",
-                "season": "1",
-                "tvShow": "Example Show",
-                "vodTitle": "Example Show - Second Episode",
-            }
+    service = make_service(title=title_url, session=session)
+
+    episodes = list(service.get_titles())
+
+    assert [(e.id, e.title, e.season, e.number, e.name) for e in episodes] == [
+        ("tpv260409disko", "Australian Survivor", 12, 23, "S12 Ep. 23"),
+        ("tpv260414sahym", "Australian Survivor", 12, 24, "S12 Ep. 24"),
+    ]
+    assert episodes[1].data["playbackApiEndpoint"] == f"{VIDEOS_URL}/playback/tpv260414sahym"
+    assert [url for _, url, _ in session.calls if url.startswith(VIDEOS_URL)] == []
+    assert len(session.calls) == 2
+
+
+def test_show_catalogue_reads_the_card_title_number_for_the_captured_ep_19_link() -> None:
+    title_url = "https://10.com.au/big-brother"
+    session = FakeSession()
+    serve_page(
+        session,
+        title_url,
+        ("season-2026", season_catalogue(CAPTURED_CATALOGUES["big_brother"])),
+        slug="big-brother",
+        title="Big Brother",
+    )
+    service = make_service(title=title_url, session=session)
+
+    episodes = list(service.get_titles())
+
+    assert [(e.id, e.season, e.number, e.name) for e in episodes] == [
+        ("tpv261116xoaeh", 2026, 19, "S2026 Ep. 19"),
+        ("tpv261118kiszh", 2026, 21, "S2026 Ep. 21"),
+    ]
+
+
+def test_show_catalogue_keeps_distinct_episodes_that_share_a_card_title() -> None:
+    title_url = "https://10.com.au/neighbours"
+    session = FakeSession()
+    serve_page(
+        session,
+        title_url,
+        ("season-42", season_catalogue(CAPTURED_CATALOGUES["neighbours_42"])),
+        slug="neighbours",
+        title="Neighbours",
+    )
+    service = make_service(title=title_url, session=session)
+
+    episodes = list(service.get_titles())
+
+    assert [(e.id, e.season, e.number, e.name) for e in episodes] == [
+        ("tpv251127zgvmd", 42, 9362, "Thu 11 Dec"),
+        ("tpv251127osyqp", 42, 9363, "Thu 11 Dec"),
+    ]
+
+
+def test_show_catalogue_strips_the_show_prefix_from_card_titles() -> None:
+    title_url = "https://10.com.au/example-show"
+    session = FakeSession()
+    serve_page(
+        session,
+        title_url,
+        (
+            "season-1",
+            season_catalogue(
+                {
+                    "Episodes": [
+                        episode_card(
+                            "tpv000000first",
+                            "/example-show/episodes/season-1/episode-1/tpv000000first",
+                            "Example Show - Second Episode",
+                        ),
+                    ]
+                }
+            ),
         ),
     )
     service = make_service(title=title_url, session=session)
 
     episodes = list(service.get_titles())
 
-    assert len(episodes) == 1
-    assert (
-        episodes[0].title,
-        episodes[0].season,
-        episodes[0].number,
-        episodes[0].name,
-    ) == (
-        "Example Show",
-        1,
-        2,
-        "Second Episode",
+    assert [(e.number, e.name) for e in episodes] == [(1, "Second Episode")]
+
+
+def test_show_catalogue_fails_when_no_episode_number_can_be_found() -> None:
+    title_url = "https://10.com.au/example-show"
+    session = FakeSession()
+    serve_page(
+        session,
+        title_url,
+        (
+            "season-1",
+            season_catalogue(
+                {
+                    "Episodes": [
+                        episode_card("tpv000000000d1", "/example-show/episodes/season-1/tpv000000000d1", "Thu 11 Dec")
+                    ]
+                }
+            ),
+        ),
     )
-    assert all(url != f"{VIDEOS_URL}/extra-1" for _, url, _ in session.calls)
+    service = make_service(title=title_url, session=session)
+
+    with pytest.raises(ValueError, match="TEN returned invalid episode number"):
+        service.get_titles()
+
+
+def test_show_catalogue_skips_a_captured_season_without_an_episodes_component() -> None:
+    title_url = "https://10.com.au/neighbours"
+    session = FakeSession()
+    serve_page(
+        session,
+        title_url,
+        ("season-41", season_catalogue(CAPTURED_CATALOGUES["neighbours_41"])),
+        ("season-42", season_catalogue(CAPTURED_CATALOGUES["neighbours_42"])),
+        slug="neighbours",
+        title="Neighbours",
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv251127zgvmd", "tpv251127osyqp"]
 
 
 def test_title_with_null_video_reports_missing_catalogue_metadata() -> None:
