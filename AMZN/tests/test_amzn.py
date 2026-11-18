@@ -338,6 +338,28 @@ def test_get_tracks_rejects_preroll_when_account_lacks_entitlement() -> None:
         service.get_tracks(title)
 
 
+def test_get_tracks_names_the_channel_a_title_belongs_to() -> None:
+    # Live 2026-11-18 enrichment of a Binge Amazon Channel episode.
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.movie-1234": {
+                "playbackActions": [],
+                "entitlementCues": {
+                    "entitlementType": "Unentitled",
+                    "focusMessage": {"icon": "OFFER_ICON", "message": "Subscribe"},
+                    "providerLogo": {"message": "binge"},
+                },
+                "promotedAcquisitionGroup": {"label": "Subscribe to BINGE"},
+            }
+        }
+    }
+    service = make_service(FakeResponse(metadata))
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
+
+    with pytest.raises(click.ClickException, match=r"on the BINGE Channel, not included with Prime; use BINGE"):
+        service.get_tracks(title)
+
+
 def test_get_tracks_fetches_dash_and_adds_provider_subtitles(
     authentication_observations: list[object],
 ) -> None:
@@ -838,11 +860,13 @@ ROGUE_ID = "0R89H4GSVVJRGFAKXMTBS0PSLT"
 ROGUE_ONE_ID = "0HBJS7VJ4TQW0G8M5W3QK9XYZ1"
 
 
-def search_card(title: str, entity_type: str, href: str | None, position: int = 1) -> str:
+def search_card(
+    title: str, entity_type: str, href: str | None, position: int = 1, entitlement: str = "Entitled"
+) -> str:
     link = f'<a class="card-link" href="{href}">watch</a>' if href is not None else ""
     return (
         f'<article class="card" data-card-title="{title}" data-card-entity-type="{entity_type}" '
-        f'data-card-entitlement="Unentitled" data-card-position="{position}" data-testid="card" role="listitem">'
+        f'data-card-entitlement="{entitlement}" data-card-position="{position}" data-testid="card" role="listitem">'
         f'<section class="card-section"><div><button aria-label="Rogue"></button>{link}</div></section></article>'
     )
 
@@ -907,6 +931,24 @@ def test_search_skips_episode_cards() -> None:
     )
 
     assert [result.title for result in service.search()] == ["Rogue"]
+
+
+def test_search_skips_titles_not_included_with_prime() -> None:
+    # Live 2026-11-18: a Binge Amazon Channel show and a store-only movie both carry
+    # data-card-entitlement="Unentitled"; Prime-included titles carry "Entitled".
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                search_card("Border Interceptors", "TV Show", f"/detail/{ROGUE_ID}", 1),
+                search_card(
+                    "Border Security: Australia's Front Line", "TV Show", f"/detail/{ROGUE_ONE_ID}", 2, "Unentitled"
+                ),
+            ),
+        )
+    )
+
+    assert [result.title for result in service.search()] == ["Border Interceptors"]
 
 
 def test_search_query_text_never_triggers_the_signin_guard() -> None:

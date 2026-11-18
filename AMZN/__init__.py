@@ -59,6 +59,10 @@ COOKIE_EXPIRY_MARGIN_SECONDS = 60
 AUTH_COOKIE_PREFIXES = ("at-", "sess-at-")
 
 
+# Amazon Channel brands ("Subscribe to BINGE") and the Molt service that carries each brand directly.
+CHANNEL_SERVICES = {"binge": "BINGE", "paramount+": "PMTP", "hayu": "HAYU", "apple tv+": "ATVP", "stan": "STAN"}
+
+
 class SearchCardParser(HTMLParser):
     """Collect the server-rendered result cards of the Prime Video /search page.
 
@@ -77,6 +81,7 @@ class SearchCardParser(HTMLParser):
             self._current = {
                 "title": attributes["data-card-title"],
                 "entity_type": attributes.get("data-card-entity-type", ""),
+                "entitlement": attributes.get("data-card-entitlement", ""),
                 "href": "",
             }
         elif self._current is not None and tag == "a" and not self._current["href"]:
@@ -698,6 +703,10 @@ class AMZN(Service):
 
         seen: set[str] = set()
         for card in parser.cards:
+            if card["entitlement"] == "Unentitled":
+                # Not included with Prime: an Amazon Channel (Binge, Paramount+) or a store
+                # purchase. A Channel title is downloaded from the brand's own service.
+                continue
             if card["entity_type"].strip().lower() in ("episode", "episodes"):
                 # Episode detail pages have no season structure get_titles can list;
                 # the show itself appears as its own card.
@@ -875,6 +884,15 @@ class AMZN(Service):
 
         cues = enrichment.get("entitlementCues")
         message = "the account is not entitled to this title"
+        acquisition = enrichment.get("promotedAcquisitionGroup")
+        label = acquisition.get("label") if isinstance(acquisition, dict) else None
+        if isinstance(label, str) and label.startswith("Subscribe to "):
+            brand = label.removeprefix("Subscribe to ").strip()
+            service = CHANNEL_SERVICES.get(brand.casefold(), f"{brand}'s own service")
+            raise click.ClickException(
+                f"Amazon did not provide full-title playback: this title is on the {brand} Channel, "
+                f"not included with Prime; use {service}"
+            )
         if isinstance(cues, dict):
             focus = cues.get("focusMessage")
             if isinstance(focus, dict) and isinstance(focus.get("message"), str):
