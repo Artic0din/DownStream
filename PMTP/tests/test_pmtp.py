@@ -1390,3 +1390,203 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
+
+
+SECRET_QUERY_URL = "https://example.test/api?at=SECRET-AT-TOKEN&locale=en-us"
+
+
+def http_response(status_code: int, url: str = SECRET_QUERY_URL) -> requests.Response:
+    """A real response, so `raise_for_status` would embed the request URL."""
+    response = requests.Response()
+    response.status_code = status_code
+    response.url = url
+    response._content = b"{}"
+    return response
+
+
+class TestRequestFailuresHideTheAtToken:
+    """The `at` token is a query parameter; failures must not print it."""
+
+    def make_api_service(self, response: requests.Response) -> PMTP:
+        service = make_service()
+        service.config = {"streaming": {"rows": 30}}
+        service.region_config = {"base_url": "https://example.test"}
+        service.endpoints = {
+            "shows": "https://example.test/shows/{title}.json",
+            "movie": "https://example.test/movie/{title_id}.json",
+            "single_video": "https://example.test/video/{content_id}.json",
+            "pr_license": "https://example.test/pr",
+        }
+        service.client = FakeClient(response)
+        service._get_irdeto_session = lambda content_id: "jwt-token"
+        return service
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda service: service._get_series("show"),
+            lambda service: service._get_movie("movie-1"),
+            lambda service: service._single_video("video-1"),
+            lambda service: service.get_playready_license(
+                challenge=b"c", title=SimpleNamespace(data={"contentId": "cid-1"}), track=None
+            ),
+        ],
+        ids=["series", "movie", "single-video", "playready-license"],
+    )
+    def test_http_failure_names_the_status_and_not_the_url(self, call) -> None:
+        service = self.make_api_service(http_response(500))
+
+        with pytest.raises(requests.HTTPError, match="HTTP 500") as raised:
+            call(service)
+
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert "example.test" not in str(raised.value)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda service: service._get_series("show"),
+            lambda service: service._get_movie("movie-1"),
+            lambda service: service._single_video("video-1"),
+            lambda service: service.get_playready_license(
+                challenge=b"c", title=SimpleNamespace(data={"contentId": "cid-1"}), track=None
+            ),
+        ],
+        ids=["series", "movie", "single-video", "playready-license"],
+    )
+    def test_transport_failure_keeps_its_type_and_hides_the_token(self, call) -> None:
+        class Failing(FakeClient):
+            def get(self, url: str, **kwargs: object) -> FakeResponse:
+                raise requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}")
+
+            post = get
+
+        service = self.make_api_service(http_response(200))
+        service.client = Failing()
+
+        with pytest.raises(requests.ConnectionError) as raised:
+            call(service)
+
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert raised.value.__cause__ is None
+
+    def test_section_failure_text_and_logs_hide_the_token(self) -> None:
+        service = make_service()
+        service.config = {"streaming": {"rows": 2}}
+        service.region_config = {"base_url": "https://example.test"}
+        page = FakeResponse({"itemList": [{"contentId": "a"}, {"contentId": "b"}]})
+        failure = requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}")
+
+        class FailingSecondPage(FakeClient):
+            def get(self, url: str, **kwargs: object) -> FakeResponse:
+                if self.calls:
+                    raise failure
+                return super().get(url, **kwargs)
+
+        service.client = FailingSecondPage(page)
+
+        with pytest.raises(EnvironmentError, match="page 1") as raised:
+            service._fetch_items_from_section("sec-1", "show-1")
+
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert raised.value.__cause__ is None
+        assert raised.value.__suppress_context__
+        assert service.log.messages
+        assert all("SECRET-AT-TOKEN" not in message for message in service.log.messages)
+
+    def test_first_page_failure_logs_hide_the_token(self) -> None:
+        service = make_service()
+        service.config = {"streaming": {"rows": 2}}
+        service.region_config = {"base_url": "https://example.test"}
+
+        class Failing(FakeClient):
+            def get(self, url: str, **kwargs: object) -> FakeResponse:
+                raise requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}")
+
+        service.client = Failing()
+
+        assert service._fetch_items_from_section("sec-1", "show-1") == []
+        assert any("Error fetching section" in message for message in service.log.messages)
+        assert all("SECRET-AT-TOKEN" not in message for message in service.log.messages)
+
+
+class TestMenuOutage:
+    def make_menu_service(self, menu: FakeResponse) -> PMTP:
+        service = make_service()
+        service.config = {"streaming": {"rows": 30}}
+        service.region_config = {"base_url": "https://example.test"}
+        service.endpoints = {
+            "shows": "https://example.test/shows/{title}.json",
+            "menu": "https://example.test/menu/{show_id}.json",
+        }
+        service.client = FakeClient(
+            FakeResponse(
+                {
+                    "success": True,
+                    "show": {"results": [{"type": "show", "show_id": "show-1"}]},
+                    "available_video_seasons": {"itemList": [{"seasonNum": 1}]},
+                }
+            ),
+            menu,
+        )
+        return service
+
+    def test_menu_outage_is_reported_instead_of_no_titles(self) -> None:
+        service = self.make_menu_service(FakeResponse({}, status_code=503))
+
+        with pytest.raises(EnvironmentError, match="menu.*HTTP 503"):
+            service._get_series("show")
+
+        assert any("503" in message for message in service.log.messages)
+
+    def test_menu_transport_failure_is_reported_without_the_url(self) -> None:
+        class Failing(FakeClient):
+            def get(self, url: str, **kwargs: object) -> FakeResponse:
+                if self.calls:
+                    raise requests.ConnectionError(f"failed: {SECRET_QUERY_URL}")
+                return super().get(url, **kwargs)
+
+        service = self.make_menu_service(FakeResponse({}))
+        service.client = Failing(service.client.responses[0])
+
+        with pytest.raises(EnvironmentError, match="menu") as raised:
+            service._get_series("show")
+
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert any("Menu request failed" in message for message in service.log.messages)
+        assert all("SECRET-AT-TOKEN" not in message for message in service.log.messages)
+
+    def test_a_genuinely_empty_menu_still_returns_no_titles(self) -> None:
+        service = self.make_menu_service(FakeResponse({"showMenu": []}))
+
+        assert service._get_series("show") is None
+
+
+class TestIrdetoSessionValidation:
+    def make_irdeto_service(self, payload: dict) -> PMTP:
+        service = make_service()
+        service.config = {"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}}
+        service.region_config = {
+            "base_url": "https://www.intl.paramountplus.com",
+            "endpoints": {"irdeto_session": "https://example.test/irdeto"},
+        }
+        service.endpoints = service.region_config["endpoints"]
+        service.client = FakeClient(FakeResponse(payload))
+        return service
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"success": True},
+            {"success": True, "ls_session": ""},
+            {"success": True, "ls_session": "  "},
+            {"success": True, "ls_session": 7},
+        ],
+    )
+    def test_a_reply_without_a_session_value_fails_and_is_not_cached(self, payload: dict) -> None:
+        service = self.make_irdeto_service(payload)
+
+        with pytest.raises(EnvironmentError, match="ls_session"):
+            service._get_irdeto_session("cid-1")
+
+        assert service._session_cache == {}

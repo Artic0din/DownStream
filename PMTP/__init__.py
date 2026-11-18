@@ -44,6 +44,14 @@ from session_files import (
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
 
+_AT_QUERY = re.compile(r"([?&]at=)[^&\s'\")]+")
+
+
+def _redact(value: object) -> str:
+    """Text with the encrypted `at` query value removed; requests embeds full URLs in its errors."""
+    return _AT_QUERY.sub(r"\1[REDACTED]", str(value))
+
+
 class _PartialSectionError(EnvironmentError):
     """A section listing failed after some items were already fetched.
 
@@ -243,6 +251,21 @@ class PMTP(Service):
         self.log.error(message)
         raise EnvironmentError(message)
 
+    def _send(self, method: str, url: str, **kwargs: object) -> requests.Response:
+        """Send through the run client; a transport error keeps its type but loses the `at` token."""
+        try:
+            return getattr(self.client, method)(url, **kwargs)
+        except requests.RequestException as error:
+            raise type(error)(_redact(error)) from None
+
+    @staticmethod
+    def _check_status(response: requests.Response, operation: str) -> None:
+        # raise_for_status() puts the request URL, including the `at` token, in its message.
+        if response.status_code >= 400:
+            raise requests.HTTPError(
+                f"Paramount+ {operation} failed with HTTP {response.status_code}", response=response
+            )
+
     def _generate_at_token(self) -> str:
 
         # AES-256-CBC key (32 bytes) for token generation.
@@ -379,7 +402,17 @@ class PMTP(Service):
             if state is not None:
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
-            if not self._install_cookie_state(paired.cookies):
+            # Raises for malformed cookies before anything is saved: a saved bad file would fail every later run.
+            paired_jar = self._cookie_jar_from_state(paired.cookies)
+            try:
+                accepted = self._install_cookie_state(paired.cookies)
+            except ValueError:
+                # The check itself failed (outage, bad reply), not the approval:
+                # keep the approval so the next run re-checks it instead of re-pairing.
+                if paired_jar is not None:
+                    self._write_session_state(session_path, {"cookies": paired.cookies})
+                raise
+            if not accepted:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                 )
@@ -490,7 +523,7 @@ class PMTP(Service):
         authenticated_operation: bool = False,
         **kwargs: object,
     ) -> requests.Response:
-        response = self.client.get(url, **kwargs)
+        response = self._send("get", url, **kwargs)
         if (
             getattr(self, "_authentication_recovery_pending", False)
             and authenticated_operation
@@ -512,7 +545,7 @@ class PMTP(Service):
             )
         )
         self._authentication_recovery_pending = True
-        retried = self.client.get(url, **kwargs)
+        retried = self._send("get", url, **kwargs)
         if authenticated_operation and self._authenticated_operation_succeeded(retried):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
             self._authentication_recovery_pending = False
@@ -696,7 +729,7 @@ class PMTP(Service):
         if response.status_code == 404:
             self._fail(f" - Show not found with ID: {content_id}")
 
-        response.raise_for_status()
+        self._check_status(response, "video request")
         data = response.json()
 
         if not data.get("success"):
@@ -763,7 +796,7 @@ class PMTP(Service):
         if response.status_code == 404:
             self._fail(f" - Movie not found with ID: {content_id}")
 
-        response.raise_for_status()
+        self._check_status(response, "movie request")
         metadata = response.json()
 
         if not metadata.get("success"):
@@ -804,7 +837,7 @@ class PMTP(Service):
         if response.status_code == 404:
             self._fail(f" - Show not found with ID: {content_id}")
 
-        response.raise_for_status()
+        self._check_status(response, "show request")
         data = response.json()
 
         if not data.get("success"):
@@ -855,6 +888,11 @@ class PMTP(Service):
         if not menu_configs:
             menu_configs = self._extract_configs_from_menu(data, clips_mode)
 
+        menu_failure = getattr(self, "_menu_failure", None)
+        if not menu_configs and menu_failure:
+            # An outage must not read as a show with no titles.
+            self._fail(f" - Could not load the Paramount+ menu for this show ({menu_failure}); try again later")
+
         if menu_configs:
             self.log.debug(f" + Found menu configs: {menu_configs}")
             episodes = self._fetch_from_configs(show_id, menu_configs, seasons, clips_mode)
@@ -869,6 +907,7 @@ class PMTP(Service):
         """P0: Fetch show menu from independent endpoint."""
 
         menu_url = self.endpoints["menu"].format(show_id=show_id)
+        self._menu_failure = None
 
         try:
             resp = self._authenticated_get(menu_url, authenticated_operation=True, params=self._get_params())
@@ -877,8 +916,13 @@ class PMTP(Service):
                 if data.get("showMenu"):
                     self.log.debug(f" + Got menu from independent endpoint ({len(data['showMenu'])} items)")
                     return data
+            else:
+                self._menu_failure = f"HTTP {resp.status_code}"
         except Exception as e:
-            self.log.debug(f" + Menu endpoint failed: {e}")
+            self._menu_failure = type(e).__name__
+            self.log.debug(f" + Menu endpoint failed: {_redact(e)}")
+        if self._menu_failure:
+            self.log.warning(f" + Menu request failed ({self._menu_failure}); trying the show's own menu")
 
         return None
 
@@ -942,7 +986,7 @@ class PMTP(Service):
                         season_items = season_data["video_available_season"].get("itemList", [])
                         seasons = [str(item.get("seasonNum")) for item in season_items if item.get("seasonNum")]
             except Exception as e:
-                self.log.debug(f" + Error fetching seasons from API: {e}")
+                self.log.debug(f" + Error fetching seasons from API: {_redact(e)}")
 
         if not seasons:
             self.log.warning(" + No seasons list found, will discover from content")
@@ -1110,7 +1154,7 @@ class PMTP(Service):
                     clean_empty = True
 
             except _PartialSectionError as e:
-                self.log.error(f" + Error with config {config}: {e}")
+                self.log.error(f" + Error with config {config}: {_redact(e)}")
                 # A real mid-pagination failure is preserved; if no fallback
                 # recovers, it surfaces instead of an empty listing.
                 last_error = e
@@ -1119,8 +1163,8 @@ class PMTP(Service):
                 continue
 
             except Exception as e:
-                self.log.error(f" + Error with config {config}: {e}")
-                self.log.error(traceback.format_exc())
+                self.log.error(f" + Error with config {config}: {_redact(e)}")
+                self.log.error(_redact(traceback.format_exc()))
                 # Unrelated config error (bad JSON, dead endpoint, ...): the
                 # legacy silent fallback — discard and try the next config.
                 episode_list = []
@@ -1234,18 +1278,18 @@ class PMTP(Service):
                 if items:
                     self.log.error(
                         f" - Section {section_id} page {page} failed after {len(items)} items "
-                        f"({e}); refusing to return a partial section."
+                        f"({_redact(e)}); refusing to return a partial section."
                     )
                     raise _PartialSectionError(
                         f" - Section {section_id} page {page} failed after {len(items)} items "
-                        f"({e}); refusing to return a partial section."
-                    ) from e
+                        f"({_redact(e)}); refusing to return a partial section."
+                    ) from None
                 # First-page failure: this config cannot serve the section.
                 # Flag it so the caller does not mistake the empty result for
                 # a cleanly completed (genuinely empty) config.
                 self._section_fetch_failed = True
-                self.log.error(f" + Error fetching section {section_id}: {e}")
-                self.log.debug(traceback.format_exc())
+                self.log.error(f" + Error fetching section {section_id}: {_redact(e)}")
+                self.log.debug(_redact(traceback.format_exc()))
                 break
 
         self.log.debug(f" + Returning {len(items)} items from section {section_id}")
@@ -1439,6 +1483,8 @@ class PMTP(Service):
 
         if not data.get("success"):
             self._fail(f" - irdeto session error: {data.get('message', 'Unknown error')}")
+        if not isinstance(data.get("ls_session"), str) or not data["ls_session"].strip():
+            self._fail(" - irdeto session reply has no ls_session")
 
         # Cache for reuse by license()
         self._session_cache[content_id] = data
@@ -1467,7 +1513,7 @@ class PMTP(Service):
             "Authorization": f"Bearer {token}",
             "X-DEVICE-CAPS": "GAAAGA",
         }
-        return self.client.post(self.endpoints[endpoint], params=params, headers=headers, data=challenge, timeout=30)
+        return self._send("post", self.endpoints[endpoint], params=params, headers=headers, data=challenge, timeout=30)
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> Optional[Union[bytes, str]]:
         response = self._post_license(
@@ -1487,5 +1533,5 @@ class PMTP(Service):
         self, *, challenge: bytes, title: Title_T, track: AnyTrack
     ) -> Optional[Union[bytes, str]]:
         response = self._post_license(title, "pr_license", challenge, {"Content-Type": "text/xml; charset=utf-8"})
-        response.raise_for_status()
+        self._check_status(response, "PlayReady licence request")
         return response.content

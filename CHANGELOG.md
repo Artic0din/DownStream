@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Kept the Paramount+ app token out of error messages and logs: failed show, movie, video and licence requests now report only the HTTP status, and failed section fetches no longer print the request URL.
+- Reported a Paramount+ menu outage as an error naming the status instead of "no titles", rejected a licence session reply with no session value, and saved an approved Paramount+ pairing when the login check right after approval fails.
 - Gave every Netflix episode of a show the same year in its file name instead of the year of its own season.
 - Saved an approved Hayu pairing before the first token request, so a failed request right after approval no longer discards the approval and asks for a new code.
 - Kept the Stan session token out of the HTTP retry log lines, which printed it when a request was retried.

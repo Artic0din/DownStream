@@ -76,7 +76,9 @@ def saved_pairing_service(
     }
     service.region_config = {"endpoints": {"irdeto_session": "https://www.paramountplus.com/media"}}
     service._get_params = lambda extra: extra
-    service.log = SimpleNamespace(debug=lambda *_: None, info=lambda *_: None, error=lambda *_: None)
+    service.log = SimpleNamespace(
+        debug=lambda *_: None, info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None
+    )
     service.config = {"session_file": str(session_path), "device": {}}
     service._session_cache = {}
     service._pair_interactively = lambda: pytest.fail("saved pairing fallback must not create a device")
@@ -871,3 +873,25 @@ def test_session_file_must_be_outside_the_service_repository() -> None:
 
     with pytest.raises(ValueError, match="outside the service repository"):
         service._session_path()
+
+
+def test_login_status_outage_after_approval_keeps_the_approval(tmp_path: Path) -> None:
+    service, session_path = saved_pairing_service(tmp_path, FakeResponse({}, status_code=503))
+    session_path.unlink()
+    service._pair_interactively = lambda: SimpleNamespace(cookies=[cookie_state("paired-cookie")])
+
+    with pytest.raises(ValueError, match="HTTP 503"):
+        service.authenticate(browser_cookies("browser-cookie"))
+
+    assert PMTP._read_session_state(session_path) == {"cookies": [cookie_state("paired-cookie")]}
+
+
+def test_malformed_paired_cookies_are_never_saved(tmp_path: Path) -> None:
+    service, session_path = saved_pairing_service(tmp_path)
+    session_path.unlink()
+    service._pair_interactively = lambda: SimpleNamespace(cookies=[{"name": "CBS_COM"}])
+
+    with pytest.raises(ValueError, match="saved cookie is invalid"):
+        service.authenticate(browser_cookies("browser-cookie"))
+
+    assert not session_path.exists()
