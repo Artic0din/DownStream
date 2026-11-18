@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made the shared session reader report an unsafe session file with its own error type, so Netflix no longer repeats the file-safety checks to tell an unsafe cache file from an unreadable one.
 - Stopped pinning the tests to one Unshackle fork commit: they now install the latest `dev` commit of `Artic0din/unshackle`, and `uv.lock` is no longer committed; third-party releases newer than seven days are skipped instead.
 - Applied the configured Ruff formatting baseline across the 17 files reported by the repository check.
 

@@ -11,6 +11,7 @@ import pytest
 
 from session_files import (
     SESSION_LOCK_TIMEOUT_SECONDS,
+    UnsafeSessionFileError,
     ensure_outside_repository,
     ensure_user_active,
     ensure_user_present,
@@ -122,6 +123,52 @@ def test_read_private_json_rejects_unsafe_file_types_without_touching_the_target
         read_private_json(session_path)
 
     assert target.read_text(encoding="utf-8") == '{"saved":true}\n'
+
+
+@pytest.mark.parametrize("unsafe_case", ["symlink", "directory", "fifo", "group-readable", "other-owner"])
+def test_read_private_json_raises_the_unsafe_file_error_for_each_unsafe_case(tmp_path, monkeypatch, unsafe_case):
+    session_path = tmp_path / "provider.json"
+    if unsafe_case == "symlink":
+        target = tmp_path / "target"
+        target.write_text("{}", encoding="utf-8")
+        target.chmod(0o600)
+        session_path.symlink_to(target)
+    elif unsafe_case == "directory":
+        session_path.mkdir()
+    elif unsafe_case == "fifo":
+        os.mkfifo(session_path, 0o600)
+    else:
+        session_path.write_text("{}", encoding="utf-8")
+        session_path.chmod(0o640 if unsafe_case == "group-readable" else 0o600)
+        if unsafe_case == "other-owner":
+            monkeypatch.setattr("session_files.os.geteuid", lambda: session_path.stat().st_uid + 1)
+
+    with pytest.raises(UnsafeSessionFileError, match="regular owner-only file"):
+        read_private_json(session_path)
+
+
+@pytest.mark.parametrize("contents", [b'{"saved":', b"[]", b"\xff\xfe"], ids=["truncated", "not-object", "not-utf8"])
+def test_read_private_json_raises_a_plain_value_error_for_bad_contents(tmp_path, contents):
+    session_path = tmp_path / "provider.json"
+    session_path.write_bytes(contents)
+    session_path.chmod(0o600)
+
+    with pytest.raises(ValueError) as raised:
+        read_private_json(session_path)
+
+    assert not isinstance(raised.value, UnsafeSessionFileError)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_read_private_json_treats_an_unreadable_owner_only_file_as_bad_contents(tmp_path):
+    session_path = tmp_path / "provider.json"
+    session_path.write_text("{}", encoding="utf-8")
+    session_path.chmod(0o000)
+
+    with pytest.raises(ValueError) as raised:
+        read_private_json(session_path)
+
+    assert not isinstance(raised.value, UnsafeSessionFileError)
 
 
 HOLD_SESSION_LOCK = """

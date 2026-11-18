@@ -8,7 +8,6 @@ import json
 import os
 import re
 import secrets
-import stat
 import threading
 import time
 import zlib
@@ -44,6 +43,7 @@ from session_files import (
     read_private_json,
     write_private_json,
     publish_observation_unless_logged_in,
+    UnsafeSessionFileError,
 )
 
 from .android import AndroidSession
@@ -431,18 +431,12 @@ class NF(Service):
     def _read_android_cache(cached: Cacher) -> object | None:
         try:
             state = read_private_json(cached.path)
+        except UnsafeSessionFileError:
+            raise ValueError(
+                f"Netflix Android session cache must be a regular owner-only file: {cached.path}"
+            ) from None
         except ValueError:
-            # read_private_json raises the same error for unsafe files and unreadable contents;
-            # only the unsafe file must stop the run, unreadable contents get a new login.
-            file_stat = cached.path.lstat()
-            if (
-                not stat.S_ISREG(file_stat.st_mode)
-                or file_stat.st_uid != os.geteuid()
-                or stat.S_IMODE(file_stat.st_mode) & 0o077
-            ):
-                raise ValueError(
-                    f"Netflix Android session cache must be a regular owner-only file: {cached.path}"
-                ) from None
+            # Only an unsafe file must stop the run; unreadable contents get a new login.
             return None
         if state is None:
             return None

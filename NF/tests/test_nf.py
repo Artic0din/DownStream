@@ -844,6 +844,49 @@ def test_android_session_cache_rejects_a_symlink(
         service._authenticate_android(credential)
 
 
+@pytest.mark.parametrize("unsafe_case", ["symlink", "directory", "fifo", "group-readable", "other-owner"])
+def test_android_session_cache_stops_on_an_unsafe_file(
+    unsafe_case: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    cached = Cacher("NF", "android_session_unsafe")
+    cached.path.parent.mkdir(parents=True)
+    if unsafe_case == "symlink":
+        target = tmp_path / "target.json"
+        target.write_text("{}", encoding="utf-8")
+        target.chmod(0o600)
+        cached.path.symlink_to(target)
+    elif unsafe_case == "directory":
+        cached.path.mkdir()
+    elif unsafe_case == "fifo":
+        os.mkfifo(cached.path, 0o600)
+    else:
+        cached.path.write_text("{}", encoding="utf-8")
+        cached.path.chmod(0o644 if unsafe_case == "group-readable" else 0o600)
+        if unsafe_case == "other-owner":
+            other_uid = cached.path.stat().st_uid + 1
+            monkeypatch.setattr("session_files.os.geteuid", lambda: other_uid)
+
+    with pytest.raises(ValueError, match="Netflix Android session cache must be a regular owner-only file"):
+        NF._read_android_cache(cached)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_android_session_cache_logs_in_again_when_the_owner_only_file_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    cached = Cacher("NF", "android_session_unreadable")
+    cached.path.parent.mkdir(parents=True)
+    cached.path.write_text("{}", encoding="utf-8")
+    cached.path.chmod(0o000)
+
+    assert NF._read_android_cache(cached) is None
+
+
 def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(Video.Codec, "from_netflix_profile", raising=False)
     monkeypatch.delattr(Audio.Codec, "from_netflix_profile", raising=False)

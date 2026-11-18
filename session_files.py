@@ -22,6 +22,18 @@ class SessionFileBusyError(ValueError):
     """Another process held a private session transaction past its deadline."""
 
 
+class UnsafeSessionFileError(ValueError):
+    """A private session path is a symlink, not a regular file, or not owner-only."""
+
+
+def _is_unsafe_session_stat(file_stat: os.stat_result) -> bool:
+    return (
+        not stat.S_ISREG(file_stat.st_mode)
+        or file_stat.st_uid != os.geteuid()
+        or bool(stat.S_IMODE(file_stat.st_mode) & 0o077)
+    )
+
+
 class _ActivityBridge(Protocol):
     def ensure_active(self) -> None: ...
 
@@ -220,15 +232,16 @@ def read_private_json(session_path: Path) -> dict[str, object] | None:
     except FileNotFoundError:
         return None
     except OSError as error:
-        raise ValueError(f"Private session must be a regular owner-only file: {session_path}") from error
+        # An owner-only file that cannot be opened (for example mode 000) is unreadable, not unsafe.
+        try:
+            unsafe = _is_unsafe_session_stat(os.lstat(session_path))
+        except OSError:
+            unsafe = True
+        error_type = UnsafeSessionFileError if unsafe else ValueError
+        raise error_type(f"Private session must be a regular owner-only file: {session_path}") from error
     try:
-        file_stat = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(file_stat.st_mode)
-            or file_stat.st_uid != os.geteuid()
-            or stat.S_IMODE(file_stat.st_mode) & 0o077
-        ):
-            raise ValueError(f"Private session must be a regular owner-only file: {session_path}")
+        if _is_unsafe_session_stat(os.fstat(descriptor)):
+            raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {session_path}")
         session_file = os.fdopen(descriptor, "r", encoding="utf-8")
         descriptor = -1
         with session_file:
