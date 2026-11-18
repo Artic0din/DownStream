@@ -1189,6 +1189,63 @@ def test_get_tracks_preserves_unlabelled_representations_with_the_real_dash_pars
     assert tracks.audio[0].is_original_lang is False
 
 
+def tiered_manifest(top_key: str) -> object:
+    # Live 2026-11-18 shape (The Real Housewives of London S02E11): one AdaptationSet per tier,
+    # each tier under its own key.
+    def video_set(height: int, width: int, key: str) -> str:
+        return (
+            f'<AdaptationSet contentType="video" mimeType="video/mp4">'
+            f'<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{key}"/>'
+            f'<Representation id="v{height}" bandwidth="{height * 1000}" codecs="avc1.640028" width="{width}" height="{height}">'
+            f"<BaseURL>v{height}.mp4</BaseURL></Representation></AdaptationSet>"
+        )
+
+    return hayu_module.DASH.from_text(
+        '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" mediaPresentationDuration="PT10S"><Period>'
+        + video_set(1080, 1920, top_key)
+        + video_set(720, 1280, "bbebbc45-9e18-477a-8eeb-377c0b381c16")
+        + video_set(540, 960, "98cad416-ccef-45ba-abb9-1e7527e76195")
+        + "</Period></MPD>",
+        "https://manifest.example/manifest.mpd",
+    )
+
+
+def tracks_from(manifest: object) -> object:
+    service = make_authenticated_service(
+        {
+            (
+                "GET",
+                "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+                "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine",
+            ): smil_payload(),
+        },
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    title = type(
+        "FakeTitle",
+        (),
+        {"data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"}, "language": None},
+    )()
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        return service.get_tracks(title)
+
+
+def test_get_tracks_leaves_out_a_top_tier_under_its_own_key() -> None:
+    # Hayu's licence never carries the 1080p tier's own key (CEKNotFound), so that tier is left out.
+    tracks = tracks_from(tiered_manifest("b0b652d7-aa64-4f99-8105-0543be018a49"))
+
+    assert sorted(video.height for video in tracks.videos) == [540, 720]
+
+
+def test_get_tracks_keeps_1080p_when_it_shares_a_licensed_key() -> None:
+    # 1080p under the same key as a lower tier is licensed, so it stays.
+    tracks = tracks_from(tiered_manifest("bbebbc45-9e18-477a-8eeb-377c0b381c16"))
+
+    assert sorted(video.height for video in tracks.videos) == [540, 720, 1080]
+
+
 def test_get_tracks_labels_unlabelled_tracks_with_the_title_language() -> None:
     service = make_authenticated_service(
         {

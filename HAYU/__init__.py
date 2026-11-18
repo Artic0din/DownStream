@@ -101,6 +101,17 @@ def identifier(value: object, name: str) -> str:
     return text
 
 
+def _key_id(track: object) -> str | None:
+    """The track's default_KID from its DASH Representation or AdaptationSet, normalised."""
+    dash = getattr(track, "data", {}).get("dash") or {}
+    for element in (dash.get("representation"), dash.get("adaptation_set")):
+        for protection in element.findall("ContentProtection") if element is not None else []:
+            key_id = protection.get("default_KID") or protection.get("{urn:mpeg:cenc:2013}default_KID")
+            if key_id:
+                return key_id.replace("-", "").lower()
+    return None
+
+
 class HAYU(Service):
     """Fetch Hayu title metadata, DASH tracks, and Widevine licences.
 
@@ -580,6 +591,24 @@ class HAYU(Service):
             elif relabelled and isinstance(track, Audio):
                 track.is_original_lang = True
             track.data["hayu_release_pid"] = release_pid
+        # Newer episodes key each quality tier separately, and Hayu's licence leaves out the
+        # top tier's own key for every device tried (L3 and L1, live 2026-11-18), so selecting
+        # it ends in CEKNotFound. Leave out video above 720p whose key no 720p-or-lower video
+        # shares; an episode under one key keeps its 1080p.
+        # shortcut: assumes no device gets that key; revisit if one is ever issued it.
+        videos = [track for track in tracks if isinstance(track, Video)]
+        lower_keys = {_key_id(video) for video in videos if (video.height or 0) <= 720}
+        unlicensed = [
+            video
+            for video in videos
+            if (video.height or 0) > 720 and (key_id := _key_id(video)) is not None and key_id not in lower_keys
+        ]
+        if lower_keys and unlicensed:
+            for video in unlicensed:
+                tracks.videos.remove(video)
+            logging.getLogger("HAYU").warning(
+                "Hayu keys this episode's video above 720p separately and never licenses it: 720p is the maximum"
+            )
         return tracks
 
     def _playback_smil(self, media_url: str, token: str) -> tuple[str, str]:
