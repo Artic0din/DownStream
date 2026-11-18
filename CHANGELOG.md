@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Fixed HBO Max seasons of more than 100 episodes being cut at 100: the title listing now reads every page of each season other than the one the show page opens on, and stops with a clear error when the provider omits the page count.
 - Made Netflix reject a post-handshake reply whose header signature does not match the session key, instead of reading it unchecked.
+- Fixed ABC iview episodes downloaded from a video URL being numbered episode 0 (and season 0 when the title has no "Series" prefix): the season and episode numbers now come from the show catalogue, the same as for a show URL, and one-off videos keep the title-based numbers.
 - Made Hayu episodes that key each quality separately download at 720p instead of failing with `CEKNotFound`: Hayu's licence never includes their 1080p key, so that tier is left out; episodes under a single key still download at 1080p.
 - Recovered HBO Max from a saved paired session whose expiry does not match its token: it is now reported as rejected and replaced by the retained browser cookies or a new pairing, instead of stopping the run with a ValueError.
 - Kept signed manifest and token query strings out of the HTTP retry log lines for every service: one shared filter now strips the query from each URL urllib3 logs when a request is retried.

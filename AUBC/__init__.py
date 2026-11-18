@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import re
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from html import unescape
 from http.cookiejar import CookieJar
@@ -16,6 +16,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
 
 import click
+import requests
 from langcodes import Language
 
 from unshackle.core.manifests import HLS
@@ -327,6 +328,9 @@ class AUBC(Service):
         season = int(match.group("season")) if match else 0
         number = int(match.group("number")) if match and match.group("number") else 0
         name = match.group("name") if match else episode_title
+        catalogue_entry = self.catalogue_entry(payload, returned_id)
+        if catalogue_entry is not None:
+            season, number = catalogue_entry.season, catalogue_entry.number
         return Series(
             [
                 Episode(
@@ -343,11 +347,39 @@ class AUBC(Service):
             ]
         )
 
+    def catalogue_entry(self, payload: JsonObject, house_number: str) -> Episode | None:
+        # The program payload has no season or episode number; the show catalogue does. Its href
+        # is "programs/<show id>/<house number>". A one-off video has no seasons, so the title
+        # rule stays as the fallback.
+        href = payload.get("href")
+        if not isinstance(href, str):
+            return None
+        match = re.fullmatch(rf"/?programs/(?P<show>[A-Za-z0-9_-]+)/{re.escape(house_number)}", href)
+        if match is None:
+            return None
+        # Stop at the match so a later season that fails to load cannot discard it.
+        try:
+            return next(
+                (episode for episode in self.iter_show_episodes(match.group("show")) if episode.id == house_number),
+                None,
+            )
+        except (ValueError, requests.RequestException):
+            return None
+
     def get_show_titles(self) -> Series:
+        return Series(self.show_episodes(self.title_id))
+
+    def show_episodes(self, show_id: str) -> list[Episode]:
+        episodes = list(self.iter_show_episodes(show_id))
+        if not episodes:
+            raise ValueError("ABC iview returned no episodes")
+        return episodes
+
+    def iter_show_episodes(self, show_id: str) -> Iterator[Episode]:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         show_template = require_string(endpoints.get("show"), "show endpoint")
         season_template = require_string(endpoints.get("season"), "season endpoint")
-        show_url = self.https_url(show_template.format(id=self.title_id), "show")
+        show_url = self.https_url(show_template.format(id=show_id), "show")
         response = self.session.get(
             show_url,
             params={"embed": "seriesList,selectedSeries", "include": "episodeNumber,seriesNumber"},
@@ -362,7 +394,6 @@ class AUBC(Service):
         if not season_refs:
             raise ValueError("ABC iview returned no seasons")
 
-        episodes: list[Episode] = []
         seen_episode_ids: set[str] = set()
         for raw_ref in season_refs:
             ref = require_object(raw_ref, "season reference")
@@ -375,10 +406,7 @@ class AUBC(Service):
                 episode = self.catalogue_episode(require_object(raw_episode, "episode"), show_title)
                 if episode.id not in seen_episode_ids:
                     seen_episode_ids.add(episode.id)
-                    episodes.append(episode)
-        if not episodes:
-            raise ValueError("ABC iview returned no episodes")
-        return Series(episodes)
+                    yield episode
 
     def get_season(self, ref: JsonObject, season_template: str) -> JsonObject:
         links = require_object(ref.get("_links"), "season links")
@@ -395,21 +423,20 @@ class AUBC(Service):
         response.raise_for_status()
         return require_object(response.json(), "season catalogue")
 
-    def iter_season_episodes(self, season: JsonObject, season_template: str) -> list[object]:
-        episodes: list[object] = []
+    def iter_season_episodes(self, season: JsonObject, season_template: str) -> Iterator[object]:
         seen_pages: set[str] = set()
         page = season
         while True:
             embedded = require_object(page.get("_embedded"), "season catalogue")
             episode_block = require_object(embedded.get("videoEpisodes"), "episode catalogue")
-            episodes.extend(require_list(episode_block.get("items"), "episode list"))
+            yield from require_list(episode_block.get("items"), "episode list")
             raw_links = episode_block.get("_links")
             if raw_links is None:
-                return episodes
+                return
             links = require_object(raw_links, "episode links")
             raw_next = links.get("next")
             if raw_next is None:
-                return episodes
+                return
             next_link = require_object(raw_next, "next episode link")
             href = require_string(next_link.get("href"), "next episode link")
             if href in seen_pages:

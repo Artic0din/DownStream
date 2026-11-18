@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import requests
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
@@ -43,11 +44,15 @@ class FakeSession:
 
 
 def program_payload(
-    *, movie: bool = False, manifest_url: str = "https://media.example.test/master.m3u8"
+    *,
+    movie: bool = False,
+    manifest_url: str = "https://media.example.test/master.m3u8",
+    title: str | None = "Series 1 Ep 1 Wood For The Trees",
+    href: str | None = None,
 ) -> dict[str, object]:
     video_id = "ZW4899A001S00" if movie else "CO1211V001S00"
-    return {
-        "title": None if movie else "Series 1 Ep 1 Wood For The Trees",
+    payload = {
+        "title": None if movie else title,
         "seriesTitle": "Spy Kids 3: Game Over" if movie else "Utopia",
         "episodeHouseNumber": video_id,
         "seriesHouseNumber": video_id if movie else "CO1211V",
@@ -66,6 +71,9 @@ def program_payload(
             },
         ],
     }
+    if href:
+        payload["href"] = href
+    return payload
 
 
 def catalogue_episode(video_id: str, season: int, number: int, name: str) -> dict[str, object]:
@@ -398,6 +406,151 @@ def test_get_titles_maps_episode_metadata() -> None:
     assert titles[0].description == "An episode."
     assert str(titles[0].language) == "en-AU"
     assert service.session.calls == [("https://iview.example.test/api/programs/CO1211V001S00", {})]
+
+
+def video_service_with_catalogue(title: str, *catalogue_episodes: dict[str, object]) -> AUBC:
+    # Mirrors the live 2026-11-18 capture: the program payload carries no seriesNumber or
+    # episodeNumber, only href "programs/<show id>/<house number>", while the show
+    # catalogue holds both numbers as integers.
+    return make_service(
+        "CO1211V001S00",
+        FakeResponse(payload=program_payload(title=title, href="programs/bad-company/CO1211V001S00")),
+        FakeResponse(payload=show_payload(selected=season_payload(1, *catalogue_episodes))),
+    )
+
+
+def test_get_titles_takes_video_numbers_from_the_show_catalogue() -> None:
+    service = video_service_with_catalogue(
+        "Series 1 Wood For The Trees",
+        catalogue_episode("CO1211V001S00", 1, 29, "Wood For The Trees"),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number, episode.name) == (1, 29, "Wood For The Trees")
+    assert service.session.calls[1][0] == "https://api.example.test/v3/show/bad-company"
+
+
+def test_get_titles_takes_video_season_from_the_catalogue_without_a_series_prefix() -> None:
+    service = video_service_with_catalogue("Taxi", catalogue_episode("CO1211V001S00", 1, 7, "Taxi"))
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number, episode.name) == (1, 7, "Taxi")
+
+
+def test_get_titles_keeps_a_year_numbered_series_from_the_catalogue() -> None:
+    service = video_service_with_catalogue(
+        "Series 2014 Forget Me Not",
+        catalogue_episode("CO1211V001S00", 2014, 22, "Forget Me Not"),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number) == (2014, 22)
+
+
+def test_get_titles_falls_back_to_the_title_when_the_catalogue_lacks_the_episode() -> None:
+    service = video_service_with_catalogue(
+        "Series 3 Ep 4 Another Episode",
+        catalogue_episode("OTHER001S00", 1, 9, "Other"),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number, episode.name) == (3, 4, "Another Episode")
+
+
+def test_get_titles_falls_back_to_the_title_for_a_show_without_seasons() -> None:
+    one_off = {"title": "Spy Kids", "type": "feature", "_embedded": {"highlightVideo": {}}}
+    service = make_service(
+        "CO1211V001S00",
+        FakeResponse(payload=program_payload(title="Series 1 Ep 2 One Off", href="programs/bad-company/CO1211V001S00")),
+        FakeResponse(payload=one_off),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number, episode.name) == (1, 2, "One Off")
+
+
+def test_get_titles_falls_back_to_the_title_when_the_catalogue_request_fails() -> None:
+    class FailingResponse(FakeResponse):
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Client Error")
+
+    service = make_service(
+        "CO1211V001S00",
+        FakeResponse(payload=program_payload(title="Series 1 Ep 2 One Off", href="programs/bad-company/CO1211V001S00")),
+        FailingResponse(),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number, episode.name) == (1, 2, "One Off")
+
+
+def test_get_titles_falls_back_to_the_title_when_the_catalogue_connection_fails() -> None:
+    class DroppedSession(FakeSession):
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            if len(self.calls) == 1:
+                self.calls.append((url, kwargs))
+                raise requests.ConnectionError("connection dropped")
+            return super().get(url, **kwargs)
+
+    service = make_service(
+        "CO1211V001S00",
+        FakeResponse(payload=program_payload(title="Series 1 Ep 2 One Off", href="programs/bad-company/CO1211V001S00")),
+    )
+    service.session = DroppedSession(*service.session.responses)
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number, episode.name) == (1, 2, "One Off")
+
+
+def test_get_titles_keeps_a_catalogue_match_when_a_later_season_request_fails() -> None:
+    class FailingResponse(FakeResponse):
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Client Error")
+
+    service = make_service(
+        "CO1211V001S00",
+        FakeResponse(payload=program_payload(title="Taxi", href="programs/bad-company/CO1211V001S00")),
+        FakeResponse(
+            payload=show_payload(
+                seasons=2, selected=season_payload(1, catalogue_episode("CO1211V001S00", 1, 29, "Taxi"))
+            )
+        ),
+        FailingResponse(),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number) == (1, 29)
+
+
+def test_get_titles_keeps_a_catalogue_match_when_a_later_episode_page_fails() -> None:
+    class FailingResponse(FakeResponse):
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Client Error")
+
+    service = make_service(
+        "CO1211V001S00",
+        FakeResponse(payload=program_payload(title="Taxi", href="programs/bad-company/CO1211V001S00")),
+        FakeResponse(
+            payload=show_payload(
+                selected=season_payload(
+                    1, catalogue_episode("CO1211V001S00", 1, 29, "Taxi"), next_href="/series/bad-company/1?page=2"
+                )
+            )
+        ),
+        FailingResponse(),
+    )
+
+    episode = service.get_titles()[0]
+
+    assert (episode.season, episode.number) == (1, 29)
 
 
 def test_get_titles_maps_movie_metadata() -> None:
