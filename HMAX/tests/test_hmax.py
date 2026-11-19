@@ -192,6 +192,14 @@ def test_checked_in_accept_header_has_no_literal_quotes() -> None:
             "https://www.hbomax.com/de/de/movie/80bc4915-c826-499f-9961-b422b17559b6",
             ("movie", "80bc4915-c826-499f-9961-b422b17559b6"),
         ),
+        (
+            "https://www.hbomax.com/mini-series/396999a6-3fff-4af3-802b-10c46d10deff",
+            ("show", "396999a6-3fff-4af3-802b-10c46d10deff"),
+        ),
+        (
+            "https://play.hbomax.com/mini-series/396999a6-3fff-4af3-802b-10c46d10deff",
+            ("show", "396999a6-3fff-4af3-802b-10c46d10deff"),
+        ),
     ],
 )
 def test_parse_title_accepts_current_hbo_max_paths(title: str, expected: tuple[str, str]) -> None:
@@ -1097,6 +1105,26 @@ def test_search_yields_constructor_compatible_results() -> None:
     assert search_call[1] == "https://api.example.test/cms/collections/results-collection?include=default"
     assert search_call[2]["params"] == {"pf[query]": "the last of us"}
     assert search_call[2]["headers"]["Authorization"] == "Bearer session-token"
+
+
+def test_search_keeps_mini_series_results_as_shows() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload()
+            ),
+            ("GET", "https://api.example.test/cms/collections/results-collection?include=default"): FakeResponse(
+                payload=search_results_payload(
+                    search_show_entries("c:0", TLOU_ID, "Chernobyl", f"/mini-series/{TLOU_ID}", seasons=1)
+                )
+            ),
+        }
+    )
+
+    results = list(search_service(session).search())
+
+    assert [result.url for result in results] == [f"https://www.hbomax.com/mini-series/{TLOU_ID}"]
+    assert HMAX.parse_title(results[0].url) == ("show", TLOU_ID)
 
 
 def test_search_resolves_the_results_collection_from_the_page() -> None:

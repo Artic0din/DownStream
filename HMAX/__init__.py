@@ -102,6 +102,8 @@ class HMAX(Service):
     ALIASES = ("MAX", "HBOMAX")
     AUTH_METHODS = ("pairing", "cookies")
     CONTENT_TYPES = ("show", "movie", "standalone")
+    # Limited series (e.g. Chernobyl) use /mini-series/ links; the show route serves the same ID.
+    CONTENT_TYPE_ALIASES = {"mini-series": "show"}
     HOSTS = ("hbomax.com", "www.hbomax.com", "play.hbomax.com", "max.com", "www.max.com", "play.max.com")
 
     @staticmethod
@@ -139,9 +141,10 @@ class HMAX(Service):
             if parsed.scheme != "https" or parsed.hostname not in cls.HOSTS:
                 raise ValueError("Expected an HBO Max show or movie URL")
         parts = [part for part in parsed.path.split("/") if part]
-        if len(parts) < 2 or parts[-2] not in cls.CONTENT_TYPES or not re.fullmatch(r"[A-Za-z0-9-]{4,}", parts[-1]):
+        content_type = cls.CONTENT_TYPE_ALIASES.get(parts[-2], parts[-2]) if len(parts) >= 2 else ""
+        if content_type not in cls.CONTENT_TYPES or not re.fullmatch(r"[A-Za-z0-9-]{4,}", parts[-1]):
             raise ValueError("Expected an HBO Max show or movie URL or type/ID")
-        return parts[-2], parts[-1]
+        return content_type, parts[-1]
 
     @staticmethod
     def https_url(value: object, name: str) -> str:
