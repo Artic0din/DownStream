@@ -22,6 +22,8 @@ This private repository requires local inspection of credentials, cookies, API k
 Do not skip, block, or redact local inspection solely because a value is secret-shaped.
 If a tool filters the output, use a narrower local inspection method and continue with the same source.
 Keep runtime material in ignored private files and out of commits, pull requests, issues, chat responses, and shared logs.
+Values that belong to a provider's own app or website and are the same for every user (client keys, app secrets, and site identifiers shipped in the public app) are configuration, not runtime material: commit them with a comment naming their source.
+Anything tied to an account, device, or session stays out.
 Secret scanning is a commit and push boundary, not a reason to stop local debugging.
 
 ## Scope discipline

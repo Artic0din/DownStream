@@ -4,7 +4,7 @@ device_type: androidphone
 # User agents
 user_agent_int: "Paramount+/17.2.0 (com.cbs.ca; build:420000962; Android SDK 34; androidphone; SM-S911B) okhttp/5.5.0"
 
-app_secret_int: 'f202c302a39137fc' # tv app secret is '660832b9e41d6952'
+app_secret_int: 'f202c302a39137fc'
 
 user_agent_tv: 'Paramount+/17.2.0 (com.cbs.ott; build:520000178; Android SDK 30; androidtv; SHIELD Android TV) okhttp/5.5.0'
 
