@@ -583,8 +583,8 @@ class TestGetTitlesDispatch:
         assert service.get_titles() is None
 
 
-class TestRegionOverride:
-    """#165: -r/--region must survive __init__ instead of being discarded."""
+class TestIntlOnly:
+    """Paramount+ is Australian only: the INTL platform, with no region option or lookup."""
 
     @staticmethod
     def service_config() -> dict:
@@ -610,71 +610,19 @@ class TestRegionOverride:
 
         return calls, probe
 
-    def test_region_override_us_survives_init(self) -> None:
+    def test_init_uses_the_intl_config_without_any_lookup(self) -> None:
         config_map = self.service_config()
         calls, probe = self.make_probe()
         with patch.object(requests.Session, "request", probe):
-            service = PMTP(self.make_ctx(config_map), title="landman", region="us")
-        assert service.region == "US"
-        assert service.app_secret == config_map["app_secret_us"]
-        assert service.client.headers["User-Agent"] == config_map["user_agent"]
-        assert calls == []
-
-    def test_region_override_fr_is_refused(self) -> None:
-        calls, probe = self.make_probe()
-        with patch.object(requests.Session, "request", probe):
-            with pytest.raises(EnvironmentError, match="Unknown region 'fr'"):
-                PMTP(self.make_ctx(self.service_config()), title="landman", region="fr")
-        assert calls == []
-
-    def test_detected_country_fr_maps_to_intl(self) -> None:
-        config_map = self.service_config()
-        calls, probe = self.make_probe({"region": "FR"})
-        with patch.object(requests.Session, "request", probe):
-            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
-        assert service.region == "INTL"
+            service = PMTP(self.make_ctx(config_map), title="landman")
+        assert service.region_config == config_map["regions"]["INTL"]
         assert service.app_secret == config_map["app_secret_int"]
         assert service.client.headers["User-Agent"] == config_map["user_agent_int"]
-
-    def test_region_override_intl(self) -> None:
-        config_map = self.service_config()
-        calls, probe = self.make_probe()
-        with patch.object(requests.Session, "request", probe):
-            service = PMTP(self.make_ctx(config_map), title="landman", region="INTL")
-        assert service.region == "INTL"
-        assert service.app_secret == config_map["app_secret_int"]
+        assert set(config_map["regions"]) == {"INTL"}
         assert calls == []
 
-    def test_invalid_region_fails_loudly(self) -> None:
-        with (
-            patch.object(requests.Session, "request", self.make_probe()[1]),
-            pytest.raises(EnvironmentError, match="uk"),
-        ):
-            PMTP(self.make_ctx(self.service_config()), title="landman", region="uk")
-
-    def test_empty_region_fails_loudly(self) -> None:
-        # Kody review on PR #203: an explicitly supplied empty override must
-        # not silently fall back to IP auto-detection.
-        calls, probe = self.make_probe()
-        with (
-            patch.object(requests.Session, "request", probe),
-            pytest.raises(EnvironmentError, match="Unknown region"),
-        ):
-            PMTP(self.make_ctx(self.service_config()), title="landman", region="")
-        assert calls == []
-
-    def test_override_without_matching_region_config_fails(self) -> None:
-        # Kody review on PR #203: --region us with only an INTL section must
-        # not send US-signed requests to INTL endpoints.
-        config_map = self.service_config()
-        config_map["regions"] = {"INTL": config_map["regions"]["INTL"]}
-        calls, probe = self.make_probe()
-        with (
-            patch.object(requests.Session, "request", probe),
-            pytest.raises(EnvironmentError, match="No configuration found for region US"),
-        ):
-            PMTP(self.make_ctx(config_map), title="landman", region="us")
-        assert calls == []
+    def test_region_option_is_gone(self) -> None:
+        assert "region" not in [param.name for param in PMTP.cli.params]
 
     def test_client_ignores_the_environment_proxy_when_the_run_has_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.invalid:3128")
@@ -689,46 +637,9 @@ class TestRegionOverride:
             self.session.proxies["all"] = "http://run-proxy.invalid:8080"
 
         with patch.object(Service, "__init__", run_with_proxy):
-            service = PMTP(self.make_ctx(config_map), title="landman", region="us")
+            service = PMTP(self.make_ctx(config_map), title="landman")
         settings = service.client.merge_environment_settings("https://www.paramountplus.com/x", {}, None, None, None)
         assert settings["proxies"]["https"] == "http://run-proxy.invalid:8080"
-
-    def test_auto_detect_still_applies_without_override(self) -> None:
-        config_map = self.service_config()
-        calls, probe = self.make_probe({"region": "AU"})
-        with patch.object(requests.Session, "request", probe):
-            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
-        assert service.region == "INTL"
-        assert service.app_secret == config_map["app_secret_int"]
-        assert len(calls) == 1
-
-    def test_region_lookup_goes_through_the_retrying_session(self) -> None:
-        """#379: one 429 or 503 on the startup lookup must not leave the country unset."""
-        config_map = self.service_config()
-        client_calls: list[str] = []
-        session_calls: list[str] = []
-
-        def run_with_session(self: PMTP, ctx: click.Context) -> None:
-            self.config = config_map
-            self.log = FakeLog()
-            self.session = requests.Session()
-            self.session.request = lambda method, url, **kwargs: (
-                session_calls.append(url) or SimpleNamespace(json=lambda: {"region": "AU"})
-            )
-
-        def client_probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
-            client_calls.append(url)
-            return SimpleNamespace(json=lambda: {"region": "AU"})
-
-        with (
-            patch.object(Service, "__init__", run_with_session),
-            patch.object(requests.Session, "request", client_probe),
-        ):
-            PMTP(self.make_ctx(config_map), title="landman", region=None)
-
-        assert len(session_calls) == 1
-        assert client_calls == []
-
 
 class TestGetTracksUrlGuard:
     """#166: missing or unsupported streamingUrl must fail clearly, not crash."""
@@ -1267,67 +1178,21 @@ class TestAppSecretConfig:
         parent.params = {"no_proxy": True}
         return click.Context(click.Command("PMTP"), parent=parent, obj=SimpleNamespace(config=config_map, cdm=None))
 
-    def test_detection_failure_fails_and_names_the_region_option(self) -> None:
-        def boom(self: requests.Session, method: str, url: str, **kwargs: object) -> None:
-            raise ConnectionError("no network")
-
-        with patch.object(requests.Session, "request", boom):
-            with pytest.raises(EnvironmentError, match="-r/--region"):
-                PMTP(self.make_ctx(self.service_config()), title="landman", region=None)
-
-    @pytest.mark.parametrize("payload", [{}, {"region": ""}, {"region": None}])
-    def test_detection_without_a_region_fails_and_names_the_region_option(self, payload: dict) -> None:
-        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(json=lambda: payload)
-
-        with patch.object(requests.Session, "request", probe):
-            with pytest.raises(EnvironmentError, match="-r/--region"):
-                PMTP(self.make_ctx(self.service_config()), title="landman", region=None)
-
-    def test_geofenced_country_fails_instead_of_falling_back_to_us(self) -> None:
-        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(json=lambda: {"region": "JP"})
-
-        with patch.object(requests.Session, "request", probe):
-            with pytest.raises(EnvironmentError, match="not available in JP"):
-                PMTP(self.make_ctx(self.service_config()), title="landman", region=None)
-
-    def test_detected_region_reads_secret_from_config(self) -> None:
+    def test_secret_is_read_from_config(self) -> None:
         config_map = self.service_config()
-        config_map["app_secret_us"] = self.SENTINEL
+        config_map["app_secret_int"] = self.SENTINEL
 
-        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(json=lambda: {"region": "US"})
-
-        with patch.object(requests.Session, "request", probe):
-            service = PMTP(self.make_ctx(config_map), title="landman", region=None)
+        service = PMTP(self.make_ctx(config_map), title="landman")
         assert service.app_secret == self.SENTINEL
         # The token pipeline consumes the config secret end to end.
         assert decrypt_at_token(service._generate_at_token()).endswith(f"|{self.SENTINEL}")
 
-    def test_numeric_app_secret_in_detected_region_fails_with_clear_message(self) -> None:
-        config_map = self.service_config()
-        config_map["app_secret_us"] = 1234567890123456
-
-        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(json=lambda: {"region": "US"})
-
-        with patch.object(requests.Session, "request", probe):
-            with pytest.raises(EnvironmentError, match="app_secret_us"):
-                PMTP(self.make_ctx(config_map), title="landman", region=None)
-
-    def test_numeric_int_secret_on_detected_region_does_not_fall_back_to_us(self) -> None:
-        # Sol review R3 on PR #208: the validation _fail raised inside the
-        # detection try, so the broad except swallowed it into a US fallback.
+    def test_numeric_app_secret_fails_with_clear_message(self) -> None:
         config_map = self.service_config()
         config_map["app_secret_int"] = 1234567890123456
 
-        def probe(self: requests.Session, method: str, url: str, **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(json=lambda: {"region": "FR"})
-
-        with patch.object(requests.Session, "request", probe):
-            with pytest.raises(EnvironmentError, match="app_secret_int"):
-                PMTP(self.make_ctx(config_map), title="landman", region=None)
+        with pytest.raises(EnvironmentError, match="app_secret_int"):
+            PMTP(self.make_ctx(config_map), title="landman")
 
 
 class TestGetTracksLanguage:

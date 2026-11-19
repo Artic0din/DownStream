@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed
 
+- Restricted Amazon Prime Video and Paramount+ to Australia. AMZN now refuses an account whose playback region is not the Far East stack, and no longer lists the North America or Europe stacks or other countries' Amazon cookie domains. PMTP no longer has the `-r/--region` option, the IP region lookup, the country list or the US platform settings, and always uses the international platform.
 - Removed the hourly Amazon Prime Video bearer renewal: Amazon never receives that token, the saved website cookies authenticate on their own, so an AMZN session older than an hour no longer makes a renewal request, and existing session files keep working.
 - Removed the Paramount+ France region: `-r fr` is now refused as an unknown region, and a detected country of `FR` uses the international platform like any other non-US country.
 - Removed the Binge session import (`python -m BINGE.bootstrap`); first sign-in uses the device pairing the adapter starts on the first run, and existing session files keep working.

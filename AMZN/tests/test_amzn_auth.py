@@ -304,7 +304,7 @@ def test_authenticate_tries_saved_pairing_before_retained_cookies(
                 "widevine_license": "/widevine",
                 "playready_license": "/playready",
             },
-            "stacks": {"na": "atv-ps-na.primevideo.com"},
+            "stacks": {"fe": "atv-ps-fe.primevideo.com"},
         }
     )
     calls: list[str] = []
@@ -318,7 +318,7 @@ def test_authenticate_tries_saved_pairing_before_retained_cookies(
         if url == "https://www.primevideo.test/":
             return http_response(
                 200,
-                '<a data-testid="pv-nav-sign-out">Sign out</a> atv-ps-na.primevideo.com',
+                '<a data-testid="pv-nav-sign-out">Sign out</a> atv-ps-fe.primevideo.com',
             )
         response = http_response(200)
         response._content = b'{"requestContext":{"marketplaceID":"marketplace"}}'
@@ -333,12 +333,27 @@ def test_authenticate_tries_saved_pairing_before_retained_cookies(
     assert calls == [
         "pairing",
         "https://www.primevideo.test/:cookie-value",
-        "https://atv-ps-na.primevideo.com/configuration:cookie-value",
+        "https://atv-ps-fe.primevideo.com/configuration:cookie-value",
     ]
     assert next(iter(service._fallback_cookies)).value == "browser-cookie"
     assert authentication_observations[0].available_methods == service.AUTH_METHODS
     assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
     assert service._paired_authentication is True
+
+
+@pytest.mark.parametrize("host", ["atv-ps.primevideo.com", "atv-ps-na.primevideo.com", "atv-ps-eu.primevideo.com"])
+def test_configuration_refuses_a_non_australian_playback_stack(tmp_path: Path, host: str) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.config.update(
+        {
+            "endpoints": {"home": "https://www.primevideo.test/"},
+            "stacks": {"fe": "atv-ps-fe.primevideo.com"},
+        }
+    )
+    service.session.get = lambda *_args, **_kwargs: http_response(200, host)  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="not on the Australian"):
+        service._configure_account()
 
 
 def test_paired_request_retries_once_with_service_owned_provider_cookies(tmp_path: Path) -> None:
@@ -674,7 +689,7 @@ def test_playback_rebuilds_account_context_after_paired_rejection(tmp_path: Path
     service = make_service(tmp_path / "amazon.json")
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
-    service.endpoints = {"playback": "https://atv-ps-na.primevideo.com/playback"}
+    service.endpoints = {"playback": "https://atv-ps-fe.primevideo.com/playback"}
     service.marketplace_id = "paired-marketplace"
     service.device_id = "device"
     service.config["device_type"] = "browser-device"
@@ -726,7 +741,7 @@ def test_playback_cookie_fallback_stays_pending_until_payload_validation(
     service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
-    playback_url = "https://atv-ps-na.primevideo.com/playback"
+    playback_url = "https://atv-ps-fe.primevideo.com/playback"
     service.endpoints = {"playback": playback_url}
     service.marketplace_id = "paired-marketplace"
     service.device_id = "device"
@@ -789,7 +804,7 @@ def test_playback_errors_do_not_complete_cookie_recovery(
     service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
-    service.endpoints = {"playback": "https://atv-ps-na.primevideo.com/playback"}
+    service.endpoints = {"playback": "https://atv-ps-fe.primevideo.com/playback"}
     service.marketplace_id = "paired-marketplace"
     service.device_id = "device"
     service.config["device_type"] = "browser-device"
@@ -826,7 +841,7 @@ def test_playback_does_not_fallback_for_unrelated_failures(
     service.observe_authentication = authentication_observations.append
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
-    service.endpoints = {"playback": "https://atv-ps-na.primevideo.com/playback"}
+    service.endpoints = {"playback": "https://atv-ps-fe.primevideo.com/playback"}
     service.marketplace_id = "paired-marketplace"
     service.device_id = "device"
     service.config["device_type"] = "browser-device"
@@ -855,7 +870,7 @@ def test_playback_rebuilds_context_when_metadata_switches_to_cookies(tmp_path: P
     service = make_service(tmp_path / "amazon.json")
     service._retain_cookie_fallback(browser_cookies())
     service._paired_authentication = True
-    service.endpoints = {"playback": "https://atv-ps-na.primevideo.com/playback"}
+    service.endpoints = {"playback": "https://atv-ps-fe.primevideo.com/playback"}
     service.marketplace_id = "paired-marketplace"
     service.device_id = "device"
     service.config["device_type"] = "browser-device"
@@ -965,21 +980,18 @@ def test_configuration_restarts_only_for_expected_old_region_results(
                 "widevine_license": "/widevine",
                 "playready_license": "/playready",
             },
-            "stacks": {
-                "na": "atv-ps-na.primevideo.com",
-                "eu": "atv-ps-eu.primevideo.com",
-            },
+            "stacks": {"fe": "atv-ps-fe.primevideo.com"},
         }
     )
     responses = iter(
         [
-            http_response(200, "atv-ps-na.primevideo.com"),
+            http_response(200, "atv-ps-fe.primevideo.com"),
             http_response(401),
             http_response(
                 old_region_cookie_status,
                 json.dumps({"requestContext": {"marketplaceID": "cookie-marketplace"}}),
             ),
-            http_response(200, "atv-ps-eu.primevideo.com"),
+            http_response(200, "atv-ps-fe.primevideo.com"),
             http_response(200, json.dumps({"requestContext": {"marketplaceID": "cookie-marketplace"}})),
         ]
     )
@@ -1000,20 +1012,20 @@ def test_configuration_restarts_only_for_expected_old_region_results(
     if expected_error:
         assert requests_seen == [
             "https://www.primevideo.test/",
-            "https://atv-ps-na.primevideo.com/configuration",
-            "https://atv-ps-na.primevideo.com/configuration",
+            "https://atv-ps-fe.primevideo.com/configuration",
+            "https://atv-ps-fe.primevideo.com/configuration",
         ]
         assert service._account_configuration_stale is True
         return
 
     assert requests_seen == [
         "https://www.primevideo.test/",
-        "https://atv-ps-na.primevideo.com/configuration",
-        "https://atv-ps-na.primevideo.com/configuration",
+        "https://atv-ps-fe.primevideo.com/configuration",
+        "https://atv-ps-fe.primevideo.com/configuration",
         "https://www.primevideo.test/",
-        "https://atv-ps-eu.primevideo.com/configuration",
+        "https://atv-ps-fe.primevideo.com/configuration",
     ]
-    assert service.endpoints["playback"] == "https://atv-ps-eu.primevideo.com/playback"
+    assert service.endpoints["playback"] == "https://atv-ps-fe.primevideo.com/playback"
     assert service.marketplace_id == "cookie-marketplace"
     assert service._account_configuration_stale is False
 

@@ -134,20 +134,7 @@ class AMZN(Service):
 
     ALIASES = ("Amazon", "PrimeVideo")
     AUTH_METHODS = ("pairing", "cookies")
-    COOKIE_DOMAINS = (
-        "primevideo.com",
-        "amazon.com",
-        "amazon.com.au",
-        "amazon.co.uk",
-        "amazon.de",
-        "amazon.fr",
-        "amazon.es",
-        "amazon.it",
-        "amazon.co.jp",
-        "amazon.com.br",
-        "amazon.com.mx",
-        "amazon.com.tr",
-    )
+    COOKIE_DOMAINS = ("primevideo.com", "amazon.com.au")
     ID_RE = re.compile(r"(?:[A-Z0-9]{10,32}|amzn1\.dv\.gti\.[a-z0-9-]{8,})", re.IGNORECASE)
     SEASON_SUFFIX_RE = re.compile(r"[\s:\-–—]+(?:Season|Series)\s+\d+\s*$", re.IGNORECASE)
 
@@ -261,7 +248,9 @@ class AMZN(Service):
         stack_matches = set(re.findall(r"\batv-ps(?:-(na|eu|fe))?\.primevideo\.com\b", home.text))
         if len(stack_matches) != 1:
             raise ValueError("Amazon Prime Video did not expose one playback region")
-        stack = next(iter(stack_matches)) or "na"
+        stack = next(iter(stack_matches))
+        if stack != "fe":
+            raise ValueError("Amazon Prime Video account is not on the Australian (fe) playback region")
         stacks = require_object(self.config.get("stacks"), "playback stack configuration")
         playback_host = require_string(stacks.get(stack), f"{stack} playback stack")
 

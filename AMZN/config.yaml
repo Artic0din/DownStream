@@ -20,8 +20,6 @@ pairing:
     user_agent: Dalvik/2.1.0 (Linux; U; Android 9; WV_ELPTK514KT22_541264 Build/PPR1.180610.011)
 
 stacks:
-  na: atv-ps.primevideo.com
-  eu: atv-ps-eu.primevideo.com
   fe: atv-ps-fe.primevideo.com
 
 endpoints:

@@ -103,40 +103,6 @@ class PMTP(Service):
 
     ALIASES = ("pmtp", "paramountplus", "paramount+")
     AUTH_METHODS = ("pairing", "cookies")
-    GEOFENCE = (
-        "US",
-        "GB",
-        "AU",
-        "AT",
-        "FR",
-        "DE",
-        "IT",
-        "IE",
-        "CH",
-        "CA",
-        "MX",
-        "AR",
-        "BO",
-        "BR",
-        "CL",
-        "CO",
-        "CR",
-        "DO",
-        "EC",
-        "SV",
-        "GT",
-        "HN",
-        "NI",
-        "PA",
-        "PY",
-        "PE",
-        "UY",
-        "VE",
-        "SE",
-        "FI",
-        "DK",
-        "NO",
-    )
     ANONYMOUS_SEARCH = False
 
     TITLE_RE = r"https?://(?:[a-z0-9-]+\.)*paramountplus\.com(?:/[a-z]{2})?/(?P<type>movies|shows)/(?:video/)?(?P<p1>[a-zA-Z0-9_-]+)(?:/(?P<p2>[a-zA-Z0-9_-]+))?"
@@ -144,16 +110,14 @@ class PMTP(Service):
     @staticmethod
     @click.command(name="PMTP", short_help="https://paramountplus.com")
     @click.argument("title", type=str, required=True)
-    @click.option("-r", "--region", default=None, help="Specify region (us, intl). Auto-detects if omitted.")
     @click.option("-c", "--clips", is_flag=True, default=False, help="Download clips instead of full episodes")
     @click.pass_context
     def cli(ctx, **kwargs):
         return PMTP(ctx, **kwargs)
 
-    def __init__(self, ctx, title: str, region: str = None, clips: bool = False):
+    def __init__(self, ctx, title: str, clips: bool = False):
         self.title = title
         self.clips = clips
-        self.region = region
 
         # super().__init__ wires up self.config, self.log, self.session (rnet TLS),
         # self.cache, self.title_cache, self.request_input, self.current_region,
@@ -184,10 +148,7 @@ class PMTP(Service):
         self.client = _TimedSession()
         self.client.headers.update(
             {
-                "User-Agent": self.config.get(
-                    "user_agent",
-                    "Paramount+/17.1.1 (com.cbs.app; build:420000873; Android SDK 34; androidphone; SM-S911B) okhttp/5.5.0",
-                ),
+                "User-Agent": self.config.get("user_agent_int"),
                 **_API_HEADERS,
             }
         )
@@ -195,86 +156,18 @@ class PMTP(Service):
             self.client.proxies.update({"http": proxy_value, "https": proxy_value})
             run_proxy.pin(self.client)
 
-        self.region = None
-        self.app_secret = None  # set from config by _apply_region, never hardcoded
-        region_override = self._map_region_override(region)
-        if region_override:
-            # An explicit override must be backed by its own region section;
-            # otherwise the endpoint fallback below would pair this region's
-            # secret and user agent with another region's endpoints.
-            if region_override not in self.config.get("regions", {}):
-                self._fail(f" - No configuration found for region {region_override}")
-            self.country = None
-            self.log.info(f" + Region override: {region_override}")
-            self._apply_region(region_override)
-        else:
-            self.country = None
-            try:
-                self.log.info("Auto-detecting region...")
-                ip_info = self._send(
-                    "get",
-                    "https://www.intl.paramountplus.com/apps/user/ip.json",
-                    headers={"User-Agent": self.client.headers["User-Agent"]},
-                    timeout=30,
-                ).json()
-                self.country = ip_info["region"].upper() or None
-            except Exception as e:
-                self.log.debug(f" + Region detection failed: {e}")
-            # Failed outside the handler: a guessed US platform would send a
-            # non-US account to the wrong endpoints with the wrong secret.
-            if self.country is None:
-                self._fail(" - Could not detect the Paramount+ region. Run it again with -r/--region us or intl.")
-            self.log.info(f" + Detected region: {self.country}")
-
-            if self.country not in self.GEOFENCE:
-                self._fail(f" - Paramount+ is not available in {self.country}. Run it with a specified vpn/proxy.")
-
-            self._apply_region("US" if self.country == "US" else "INTL")
+        self.app_secret = self.config.get("app_secret_int")
+        if not isinstance(self.app_secret, str):
+            self._fail(" - app_secret_int must be a string in the configuration file")
 
         self.session.headers.update({"User-Agent": self.client.headers["User-Agent"]})
 
-        # Get region config
-        regions = self.config.get("regions", {})
-
-        if "regions" not in self.config:
-            self._fail(" - No 'regions' section found in configuration file")
-
-        if self.region in regions:
-            region_key = self.region
-        else:
-            region_key = "INTL" if "INTL" in regions else "US" if "US" in regions else list(regions.keys())[0]
-
-        self.log.info(f" + Using configuration for: {region_key}")
-        self.region_config = regions[region_key]
-
-        if not self.region_config:
-            self._fail(f" - No configuration found for region {region_key}")
-
-        self.endpoints = self.region_config.get("endpoints", {})
+        # Australia is served by the INTL platform.
+        self.region_config = self.config["regions"]["INTL"]
+        self.endpoints = self.region_config["endpoints"]
 
         # P0: irdeto session cache (content_id → response dict)
         self._session_cache: dict = {}
-
-    _REGION_OVERRIDES = {"us": "US", "intl": "INTL"}
-
-    def _map_region_override(self, value: Optional[str]) -> Optional[str]:
-        """Map a -r/--region value to a region key, or None to auto-detect."""
-        if value is None:
-            return None
-        mapped = self._REGION_OVERRIDES.get(value.strip().lower())
-        if not mapped:
-            self._fail(f" - Unknown region '{value}'. Use us or intl.")
-        return mapped
-
-    def _apply_region(self, region: str) -> None:
-        """Select a region's app secret and user agent (US vs the INTL platform)."""
-        self.region = region
-        secret_key = "app_secret_us" if region == "US" else "app_secret_int"
-        self.app_secret = self.config.get(secret_key)
-        if not isinstance(self.app_secret, str):
-            self._fail(f" - {secret_key} must be a string in the configuration file")
-        if region != "US":
-            self.client.headers["User-Agent"] = self.config.get("user_agent_int")
 
     def _fail(self, message: str):
         self.log.error(message)
