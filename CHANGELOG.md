@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Made HBO Max accept limited-series (`/mini-series/`) links such as Chernobyl, which were rejected and dropped from search results (#442).
+- Made Netflix download a title that has no HD version (such as Kath and Kim): its extra HD-only request is refused as "Viewable not available" (playapi-105), which failed the whole title although the SD streams had already been returned.
 - Made Stan license a Widevine stream from the key ID in Stan's stream reply: its manifest lists only generic CENC and PlayReady protection, so every download with a Widevine CDM stopped with "Title needs a PlayReady CDM but STAN is configured with Widevine" (#462).
 - Made Stan request the DRM system of the CDM the run loaded, so a PlayReady CDM now gets a PlayReady stream and licence, and made a refused Stan licence request report its HTTP status instead of a bare failure.
 - Updated the Paramount+ retry-log test to the shared filter, which now strips the whole query from retry logs, so the test suite passes again.

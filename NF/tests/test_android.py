@@ -579,6 +579,55 @@ def test_cup_stripped_hd_manifest_is_matched_by_the_error_code() -> None:
     assert len(service._android.msl.calls) == 2
 
 
+NOT_AVAILABLE = (
+    "Netflix MSL request failed: {'code': 'FAIL', 'detail': 'manifest/playapi-105: Viewable not available - "
+    "validation error. (ref)'}"
+)
+
+
+def test_a_title_with_no_hd_version_continues_with_the_sd_manifest() -> None:
+    # Live, 2026-11-19: Netflix's metadata marks every Kath and Kim episode hd: false. The SD request returns its
+    # streams, and the HD-only request is then refused with playapi-105 "Viewable not available".
+    sd = android_manifest((960, 540), "https://netflix.test/license/sd", "video-sd")
+    service = make_android_service(sd, ValueError(NOT_AVAILABLE))
+    title = type("Title", (), {"data": {"episodeId": 81014649, "hd": False}, "language": None, "id": 81014649})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged is sd
+    assert len(service._android.msl.calls) == 2
+
+
+@pytest.mark.parametrize("data", [{"episodeId": 80123456, "hd": True}, {"episodeId": 80123456}])
+def test_the_same_refusal_still_raises_for_a_title_not_marked_as_without_hd(data: dict[str, object]) -> None:
+    # An HD title must not come back as its SD ladder without a word.
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    service = make_android_service(sd, ValueError(NOT_AVAILABLE))
+    title = type("Title", (), {"data": data, "language": None, "id": 80123456})()
+
+    with pytest.raises(ValueError, match="playapi-105"):
+        service._request_manifest_android(title)
+
+
+def test_a_longer_code_than_not_available_still_raises_for_a_title_with_no_hd() -> None:
+    sd = android_manifest((960, 540), "https://netflix.test/license/sd", "video-sd")
+    service = make_android_service(sd, ValueError(NOT_AVAILABLE.replace("playapi-105", "playapi-1050")))
+    title = type("Title", (), {"data": {"episodeId": 81014649, "hd": False}, "language": None, "id": 81014649})()
+
+    with pytest.raises(ValueError, match="playapi-1050"):
+        service._request_manifest_android(title)
+
+
+def test_a_session_error_is_not_taken_for_a_title_with_no_hd() -> None:
+    # An MSL error (the session, not the title) goes on to the caller, which signs in again, whatever its text holds.
+    sd = android_manifest((960, 540), "https://netflix.test/license/sd", "video-sd")
+    service = make_android_service(sd, MslError("user authentication data rejected (playapi-105)", response_code=7))
+    title = type("Title", (), {"data": {"episodeId": 81014649, "hd": False}, "language": None, "id": 81014649})()
+
+    with pytest.raises(MslError):
+        service._request_manifest_android(title)
+
+
 def test_a_longer_playapi_code_does_not_trigger_the_hd_fallback() -> None:
     # Kody review on #221: a substring guard for playapi-535 would also
     # swallow a different code such as playapi-5350, silently returning the

@@ -944,6 +944,14 @@ class NF(Service):
             # message must not turn the fallback back into a fatal run (#142).
             # The digit boundary keeps a longer code (playapi-5350) fatal
             # instead of silently downgrading it to the SD ladder.
+            no_hd = title_data.get("hd") is False and not isinstance(error, MslError)  # the title's refusal, not the session's
+            if no_hd and re.search(r"playapi-105(?!\d)", str(error)):
+                # Netflix's metadata says the title has no HD version, and it refuses the
+                # HD-only request for one as "Viewable not available" (playapi-105, verified
+                # live). The SD manifest holds every stream there is. A title not marked so
+                # stays fatal: an HD title must not come back as its SD ladder without a word.
+                self.log.warning("Netflix has no HD version of this title; continuing with the SD manifest")
+                return sd_manifest
             if not re.search(r"playapi-535(?!\d)", str(error)):
                 raise
             # The account's playback setting or the device class caps this title below the
