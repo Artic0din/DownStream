@@ -31,6 +31,7 @@ from unshackle.core.constants import AnyTrack
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.credential import Credential
+from unshackle.core.drm import Widevine
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
@@ -1677,10 +1678,39 @@ class STAN(Service):
         tracks = manifest.to_tracks(language=title.language or "en")
         for track in tracks:
             track.data["stan_playback"] = media
+        if self.drm_system == "widevine":
+            self._license_by_key_id(tracks, media)
         if title.language is None:
             for track in tracks:
                 track.is_original_lang = False
         return tracks
+
+    @staticmethod
+    def _license_by_key_id(tracks: Tracks, media: JsonObject) -> None:
+        """Give Widevine protection to the video and audio tracks that lack it.
+
+        Stan's manifest names generic CENC and PlayReady protection only, even
+        for a stream it authorised for Widevine, so the parsed tracks carry no
+        protection and the downloader later finds PlayReady alone. The reply
+        names the Widevine licence proxy and the key ID, from which a Widevine
+        client builds its init data (verified live). Other protection on
+        a track is replaced, not kept: the reply's licence server answers one
+        DRM system. A reply without a key ID leaves the tracks as they are.
+        """
+        drm = media.get("drm")
+        bare = [
+            track
+            for track in (*tracks.videos, *tracks.audio)
+            if not any(isinstance(held, Widevine) for held in track.drm or [])
+        ]
+        if not bare or not isinstance(drm, dict) or "keyId" not in drm:
+            return
+        try:
+            kid = uuid.UUID(hex=require_string(drm["keyId"], "DRM key ID"))
+        except ValueError:
+            raise ValueError("Stan returned no usable DRM key ID") from None
+        for track in bare:
+            track.drm = [Widevine(pssh=PSSH.new(PSSH.SystemId.Widevine, key_ids=[kid]), kid=kid)]
 
     @staticmethod
     def _unwrap_nested_widevine_pssh(manifest: _Element) -> None:

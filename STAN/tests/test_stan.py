@@ -26,7 +26,8 @@ from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
-from unshackle.core.tracks import Tracks, Video
+from unshackle.core.drm import Widevine
+from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 
 import STAN as stan_module
 from STAN import STAN, _jwt_expiry, _weak_token_provider
@@ -5859,6 +5860,85 @@ def test_tracks_take_the_title_language_from_the_main_audio_track(monkeypatch: A
     assert list(tracks) == [video]
     assert video.is_original_lang is True
     assert video.data["stan_playback"]["format"] == "dash"
+
+
+class NotWidevine:
+    """The PlayReady protection the manifest names: any DRM that a Widevine CDM cannot license."""
+
+
+def tracks_manifest(*tracks: Any) -> object:
+    class DummyManifest:
+        manifest = Element("MPD")
+
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks(*tracks)
+
+    return DummyManifest()
+
+
+def test_a_widevine_stream_the_manifest_calls_playready_is_licensed_by_the_reply_key_id(monkeypatch: Any) -> None:
+    # Live, 2026-11-19: the reply names the Widevine licence proxy and a key ID, while the manifest lists
+    # generic CENC and PlayReady protection only. The parsed tracks carry no protection; the downloader then finds
+    # PlayReady alone.
+    key_id = UUID("12345678-1234-5678-1234-567812345678")
+    video = Video(url="https://stream.stan.video/example/video.mp4", language="en")
+    audio = Audio(url="https://stream.stan.video/example/audio.mp4", language="en")
+    other = Video(url="https://stream.stan.video/example/other.mp4", language="en", drm=[NotWidevine()])
+    subtitle = Subtitle(url="https://stream.stan.video/example/en.vtt", language="en", codec=Subtitle.Codec.WebVTT)
+    monkeypatch.setattr(
+        stan_module.DASH, "from_url", lambda *args, **kwargs: tracks_manifest(video, audio, other, subtitle)
+    )
+    instance = service("7777", [])
+    media = {**stan_media(), "drm": {"licenseServerUrl": "https://lic.example.test/widevine", "keyId": key_id.hex}}
+
+    instance._load_tracks(Movie("7777", STAN, "Example", data={}), media)
+
+    for track in (video, audio, other):
+        assert [type(drm) for drm in track.drm] == [Widevine]
+        assert track.drm[0].kid == key_id
+        assert track.drm[0].pssh.system_id == PSSH.SystemId.Widevine and track.drm[0].pssh.key_ids == [key_id]
+    assert not subtitle.drm  # only video and audio are protected
+
+
+def test_a_reply_without_a_key_id_leaves_the_tracks_as_the_manifest_gave_them(monkeypatch: Any) -> None:
+    video = Video(url="https://stream.stan.video/example/video.mp4", language="en")
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: tracks_manifest(video))
+    instance = service("7777", [])
+
+    instance._load_tracks(Movie("7777", STAN, "Example", data={}), stan_media())
+    instance._load_tracks(Movie("7777", STAN, "Example", data={}), {**stan_media(), "drm": {"customData": "x"}})
+
+    assert not video.drm
+
+
+def test_protection_the_manifest_names_for_the_loaded_cdm_is_kept(monkeypatch: Any) -> None:
+    key_id = UUID("12345678-1234-5678-1234-567812345678")
+    named = Widevine(pssh=PSSH.new(PSSH.SystemId.Widevine, key_ids=[key_id]), kid=key_id)
+    widevine = Video(url="https://stream.stan.video/example/video.mp4", language="en", drm=[named])
+    playready = Video(url="https://stream.stan.video/example/other.mp4", language="en", drm=[other := NotWidevine()])
+    media = {**stan_media(), "drm": {"keyId": "ffffffffffffffffffffffffffffffff"}}
+    instance = service("7777", [])
+
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: tracks_manifest(widevine))
+    instance._load_tracks(Movie("7777", STAN, "Example", data={}), media)
+    assert widevine.drm == [named]  # the manifest's own Widevine protection stands
+    # and a key ID that is not usable is not read when no track needs it
+    instance._load_tracks(Movie("7777", STAN, "Example", data={}), {**stan_media(), "drm": {"keyId": None}})
+    assert widevine.drm == [named]
+
+    instance.drm_system = "playready"  # a PlayReady CDM: the manifest's protection is the one to license
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: tracks_manifest(playready))
+    instance._load_tracks(Movie("7777", STAN, "Example", data={}), media)
+    assert playready.drm == [other]
+
+
+@pytest.mark.parametrize("drm", [{"keyId": ""}, {"keyId": "not-a-key-id"}, {"keyId": 7}, {"keyId": None}])
+def test_a_widevine_stream_whose_key_id_is_unusable_is_refused(monkeypatch: Any, drm: JsonObject) -> None:
+    video = Video(url="https://stream.stan.video/example/video.mp4", language="en")
+    monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: tracks_manifest(video))
+
+    with pytest.raises(ValueError, match="DRM key ID"):
+        service("7777", [])._load_tracks(Movie("7777", STAN, "Example", data={}), {**stan_media(), "drm": drm})
 
 
 def test_tracks_without_a_known_language_are_not_marked_original(monkeypatch: Any) -> None:
