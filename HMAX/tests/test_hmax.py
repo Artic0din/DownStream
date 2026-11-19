@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1125,6 +1126,29 @@ def test_search_keeps_mini_series_results_as_shows() -> None:
 
     assert [result.url for result in results] == [f"https://www.hbomax.com/mini-series/{TLOU_ID}"]
     assert HMAX.parse_title(results[0].url) == ("show", TLOU_ID)
+
+
+def test_search_reads_a_recorded_reply_with_a_limited_series() -> None:
+    # A real reply to a search for "chernobyl" (AU account, 2026-11-19), cut by hand to two results
+    payload = json.loads((Path(__file__).parent / "fixtures" / "search_results_chernobyl.json").read_text())
+    collection_id = payload["data"]["id"]
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload(collection_id)
+            ),
+            ("GET", f"https://api.example.test/cms/collections/{collection_id}?include=default"): FakeResponse(
+                payload=payload
+            ),
+        }
+    )
+
+    results = list(search_service(session, "chernobyl").search())
+
+    assert [(result.title, result.url, result.label) for result in results] == [
+        ("Chernobyl", "https://www.hbomax.com/mini-series/396999a6-3fff-4af3-802b-10c46d10deff", "1 season"),
+        ("The Pitt", "https://www.hbomax.com/show/e6e7bad9-d48d-4434-b334-7c651ffc4bdf", "2 seasons"),
+    ]
 
 
 def test_search_resolves_the_results_collection_from_the_page() -> None:

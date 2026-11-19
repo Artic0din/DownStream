@@ -1,0 +1,706 @@
+{
+  "data": {
+    "attributes": {
+      "alias": "search-page-rail-results",
+      "component": {
+        "customAttributes": {
+          "grid": true,
+          "tileMetadata": "2"
+        },
+        "id": "16-9",
+        "mandatoryParams": "pf[query]=chernobyl",
+        "templateId": "medium"
+      },
+      "kind": "automatic",
+      "name": "search-page-rail-results",
+      "revision": 5
+    },
+    "id": "158344247395429224747101541838487197414",
+    "meta": {
+      "analytics": {
+        "componentId": "16-9",
+        "id": "158344247395429224747101541838487197414",
+        "type": "collection"
+      },
+      "itemsCurrentPage": 1,
+      "itemsPageSize": 25,
+      "itemsTotalPages": 1,
+      "itemsTotalResults": 17
+    },
+    "relationships": {
+      "items": {
+        "data": [
+          {
+            "id": "c:0",
+            "type": "collectionItem"
+          },
+          {
+            "id": "c:1",
+            "type": "collectionItem"
+          }
+        ]
+      }
+    },
+    "type": "collection"
+  },
+  "included": [
+    {
+      "id": "c:0",
+      "meta": {
+        "analytics": {
+          "contentId": "396999a6-3fff-4af3-802b-10c46d10deff",
+          "contentType": "show",
+          "overlays": [],
+          "type": "tile"
+        }
+      },
+      "relationships": {
+        "show": {
+          "data": {
+            "id": "396999a6-3fff-4af3-802b-10c46d10deff",
+            "type": "show"
+          }
+        }
+      },
+      "type": "collectionItem"
+    },
+    {
+      "attributes": {
+        "alternateId": "396999a6-3fff-4af3-802b-10c46d10deff",
+        "description": "Starring Jared Harris, Stellan Skarsgard, and Emily Watson, Chernobyl tells the story of the 1986 nuclear accident in this HBO Miniseries.",
+        "firstAvailableDate": "2024-11-09T13:00:00Z",
+        "hasAudioDescription": true,
+        "isFamilyContent": false,
+        "isKidsContent": false,
+        "kidsContent": false,
+        "longDescription": "Starring Jared Harris, Stellan Skarsgard, and Emily Watson, Chernobyl tells the story of the 1986 nuclear accident in this HBO Miniseries.",
+        "name": "Chernobyl",
+        "originalName": "Chernobyl",
+        "premiereDate": "2019-05-06T00:01:00Z",
+        "showType": "MINISERIES"
+      },
+      "id": "396999a6-3fff-4af3-802b-10c46d10deff",
+      "relationships": {
+        "images": {
+          "data": [
+            {
+              "id": "i:85",
+              "type": "image"
+            },
+            {
+              "id": "i:86",
+              "type": "image"
+            },
+            {
+              "id": "i:87",
+              "type": "image"
+            },
+            {
+              "id": "i:88",
+              "type": "image"
+            },
+            {
+              "id": "i:89",
+              "type": "image"
+            },
+            {
+              "id": "i:8a",
+              "type": "image"
+            },
+            {
+              "id": "i:8b",
+              "type": "image"
+            },
+            {
+              "id": "i:8c",
+              "type": "image"
+            },
+            {
+              "id": "i:8d",
+              "type": "image"
+            },
+            {
+              "id": "i:8e",
+              "type": "image"
+            },
+            {
+              "id": "i:8f",
+              "type": "image"
+            },
+            {
+              "id": "i:90",
+              "type": "image"
+            }
+          ]
+        },
+        "primaryChannel": {
+          "data": {
+            "id": "c0d1f27a-e2f8-4b3c-bf3c-ed0c4e258093",
+            "type": "channel"
+          }
+        },
+        "ratingDescriptors": {
+          "data": [
+            {
+              "id": "8da2d341-24b8-4934-a6ef-9b89810529b2",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "d8c93962-51a4-4ff5-8911-640b5b783ce4",
+              "type": "contentDescriptor"
+            }
+          ]
+        },
+        "ratings": {
+          "data": [
+            {
+              "id": "cb7726bc-b120-49e1-8f05-c0078067274d",
+              "type": "contentRating"
+            }
+          ]
+        },
+        "routes": {
+          "data": [
+            {
+              "id": "r:91",
+              "type": "route"
+            }
+          ]
+        },
+        "seasons": {
+          "data": [
+            {
+              "id": "29a6281b-e6e5-4990-8e37-efbd4a193d21",
+              "type": "season"
+            }
+          ]
+        },
+        "shortPreviewVideo": {
+          "data": {
+            "id": "short-preview:26ee366b-3f16-44ba-b660-d270ca0455a8",
+            "type": "video"
+          }
+        },
+        "trailerVideo": {
+          "data": {
+            "id": "trailer:f0a95aad-380d-40cf-8d57-da5d336812c5",
+            "type": "video"
+          }
+        },
+        "txCategory": {
+          "data": [
+            {
+              "id": "3de756dd-6d34-4242-ba05-da207c172050",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "ee24a41d-371e-437a-b8d7-bc9f01d0f516",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "9516d69e-76c0-46c8-b0d8-2ba907f72d7c",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "094dfed2-5b4f-403c-97af-9790ba13db57",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "1af3366d-5bee-459e-9266-0b280dd0d829",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "fab22ee3-6a21-47ea-a10a-9a2ab1d64ee9",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "03847203-2414-4109-bfaa-db58a63833df",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "04e6c490-68e6-4e6c-844d-65187b8f93fb",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "836e6a91-4a2c-4ea1-803c-e11173178d39",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "a1005e68-cc2f-4935-a3aa-328e29cd4583",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7bc31945-3cef-4232-901f-7476afbac6b0",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "ecf52ec8-8d93-493f-a5a5-100ff2437dd7",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "f0c83b2c-fef0-460d-bea8-4b6080f03da6",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "5045b21d-8b2a-42df-a62b-7d9a1354c40b",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "c0d29af7-e5d0-46af-b14d-82e18235d5cb",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "665ae028-1145-4a9e-91ca-df289dfc9950",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7227d44a-8ea8-42e5-ab7d-696e18dedf15",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "740671f8-ed2d-4a5d-89fe-26266f46a920",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "6c825f61-a5b8-4234-9a72-a596921e205e",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "52e6a6f1-ec86-4943-b3b7-4c23a4386f52",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7eade979-a66e-42bd-a679-1eedf4ae5be6",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "d66467d7-b7b1-4af0-a089-0c8ea92d2bae",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "cecbd5e9-64cb-4589-b72b-bcaaefb7a894",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "730add7c-2a49-42a2-9d79-c4bfc665e17e",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "0f1726cf-5660-490b-a2c8-957624672e92",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "cdc17bfd-60ce-4a5f-9de1-8db80e21dac1",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "53cd3a6a-6353-4dc8-a26f-b4679ed4759a",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "56569718-5628-4566-a495-e6a9e707b13d",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "099f0a1f-5181-4ea5-98c6-a93ed12fb8c5",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "ee0472f3-0793-435c-a696-2e12d593da1e",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "a28f4cac-9cff-46c7-bce8-0aeaf70232a0",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "53fe4a81-3e0f-4a20-b072-c015a9e94633",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "3d752a89-e392-413d-9b22-117dd5b11920",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "985c49fb-9400-4f95-9d46-83df36395bbd",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "ddda5ab1-fa3b-4c65-869e-c9dc81739c83",
+              "type": "taxonomyNode"
+            }
+          ]
+        },
+        "txCorporate-genre": {
+          "data": [
+            {
+              "id": "020dfd9c-cda6-4ea1-94a8-035597e3b4c3",
+              "type": "taxonomyNode"
+            }
+          ]
+        },
+        "txGenres": {
+          "data": [
+            {
+              "id": "cdc65854-4013-4c85-b2b5-c48290ad3b5c",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7e8662ed-c638-4fe7-9a68-340009e3812b",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "9df43ec7-cc1a-4d8f-b7f1-d024810aed66",
+              "type": "taxonomyNode"
+            }
+          ]
+        }
+      },
+      "type": "show"
+    },
+    {
+      "attributes": {
+        "canonical": true,
+        "component": {
+          "id": "show-page",
+          "templateId": "primary"
+        },
+        "url": "/mini-series/396999a6-3fff-4af3-802b-10c46d10deff"
+      },
+      "id": "r:91",
+      "type": "route"
+    },
+    {
+      "id": "c:1",
+      "meta": {
+        "analytics": {
+          "contentId": "e6e7bad9-d48d-4434-b334-7c651ffc4bdf",
+          "contentType": "show",
+          "overlays": [],
+          "type": "tile"
+        }
+      },
+      "relationships": {
+        "show": {
+          "data": {
+            "id": "e6e7bad9-d48d-4434-b334-7c651ffc4bdf",
+            "type": "show"
+          }
+        }
+      },
+      "type": "collectionItem"
+    },
+    {
+      "attributes": {
+        "alternateId": "e6e7bad9-d48d-4434-b334-7c651ffc4bdf",
+        "description": "The staff of Pittsburgh’s Trauma Medical Center work around the clock to save lives in an overcrowded and underfunded emergency department.",
+        "firstAvailableDate": "2025-02-06T13:00:00Z",
+        "hasAudioDescription": true,
+        "isFamilyContent": false,
+        "isKidsContent": false,
+        "kidsContent": false,
+        "longDescription": "The staff of Pittsburgh’s Trauma Medical Center work around the clock to save lives in an overcrowded and underfunded emergency department.",
+        "name": "The Pitt",
+        "originalName": "The Pitt",
+        "premiereDate": "2024-11-22T00:01:00Z",
+        "showType": "SERIES"
+      },
+      "id": "e6e7bad9-d48d-4434-b334-7c651ffc4bdf",
+      "relationships": {
+        "images": {
+          "data": [
+            {
+              "id": "i:b0",
+              "type": "image"
+            },
+            {
+              "id": "i:b1",
+              "type": "image"
+            },
+            {
+              "id": "i:b2",
+              "type": "image"
+            },
+            {
+              "id": "i:b3",
+              "type": "image"
+            },
+            {
+              "id": "i:b4",
+              "type": "image"
+            },
+            {
+              "id": "i:b5",
+              "type": "image"
+            },
+            {
+              "id": "i:b6",
+              "type": "image"
+            },
+            {
+              "id": "i:b7",
+              "type": "image"
+            },
+            {
+              "id": "i:b8",
+              "type": "image"
+            },
+            {
+              "id": "i:b9",
+              "type": "image"
+            },
+            {
+              "id": "i:ba",
+              "type": "image"
+            },
+            {
+              "id": "i:bb",
+              "type": "image"
+            }
+          ]
+        },
+        "primaryChannel": {
+          "data": {
+            "id": "45907530-e12a-4ab8-a1d2-3d5224a9a23f",
+            "type": "channel"
+          }
+        },
+        "ratingDescriptors": {
+          "data": [
+            {
+              "id": "226f4b81-94a2-4733-a87e-e59d985cd6c3",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "2adc1275-1c5b-4906-8e0f-340075c07568",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "2e60ec43-6c3c-4d0c-8bd3-c3efea52c2bb",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "33f16270-8764-4416-8264-34c17c98e998",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "43060395-5e32-4595-a796-e885be34fe34",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "44186298-12c9-4045-b641-fbdaecf88ea5",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "733ac149-d71d-44df-9140-cb5916b8ccce",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "8da2d341-24b8-4934-a6ef-9b89810529b2",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "8f2411fc-af72-4232-8d41-592db851dedb",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "91d222d6-715f-4756-a05d-e03dff73a9ee",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "a26cbeaf-a55d-4dd0-bfab-bb351c3546c0",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "a52275f8-1e58-40a5-b455-0b67151822aa",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "bc8ae5bb-52f4-48fa-92d6-46fc18404354",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "c782d0fa-55c6-42b5-8dac-4be0a0d55c61",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "d0c162df-6e83-4c1d-a0ec-4b33ec678c8d",
+              "type": "contentDescriptor"
+            },
+            {
+              "id": "dd9a58d4-cb85-4482-9514-b099ecfa1f0b",
+              "type": "contentDescriptor"
+            }
+          ]
+        },
+        "ratings": {
+          "data": [
+            {
+              "id": "1492e4fd-1588-48e5-ac78-8dce20ea32dd",
+              "type": "contentRating"
+            }
+          ]
+        },
+        "routes": {
+          "data": [
+            {
+              "id": "r:bc",
+              "type": "route"
+            }
+          ]
+        },
+        "seasons": {
+          "data": [
+            {
+              "id": "1ac3f54e-e7c9-4ca7-a676-3d2573251f96",
+              "type": "season"
+            },
+            {
+              "id": "465908fa-d7c0-4495-92a8-c2c9c0bd7279",
+              "type": "season"
+            }
+          ]
+        },
+        "shortPreviewVideo": {
+          "data": {
+            "id": "short-preview:85cd7b36-2013-4a8c-8f5d-e0e1706fa410",
+            "type": "video"
+          }
+        },
+        "trailerVideo": {
+          "data": {
+            "id": "trailer:9c08193a-10a5-4002-bc64-be1bb83b20fe",
+            "type": "video"
+          }
+        },
+        "txCategory": {
+          "data": [
+            {
+              "id": "3de756dd-6d34-4242-ba05-da207c172050",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "a362795e-1fd2-49d1-86c8-3975500190aa",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "464b6664-91e9-494f-a842-f2325e9b0f35",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "2fb38513-c60e-45cc-9a7c-4b825f0590fd",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7227d44a-8ea8-42e5-ab7d-696e18dedf15",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "fab22ee3-6a21-47ea-a10a-9a2ab1d64ee9",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "8546f610-fb6a-4360-8484-50a1672ea0b2",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "2f0c2a9f-cb2e-48a9-bf39-5a55a651fca3",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "3a33a221-65c6-42b0-b260-08d95092171b",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "8164e9e2-ddad-4e23-bad2-1c3f7805dcc1",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7b03f756-bd84-4b98-b1f2-5510c58f8645",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "7eade979-a66e-42bd-a679-1eedf4ae5be6",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "d19d2382-5054-4bb8-920a-45e0b744ec86",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "5045b21d-8b2a-42df-a62b-7d9a1354c40b",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "724a746c-03c4-4cbe-9825-4e6df6ca7fc1",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "cecbd5e9-64cb-4589-b72b-bcaaefb7a894",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "730add7c-2a49-42a2-9d79-c4bfc665e17e",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "56569718-5628-4566-a495-e6a9e707b13d",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "d6630166-99a2-4750-aaae-9600d50f38bb",
+              "type": "taxonomyNode"
+            },
+            {
+              "id": "985c49fb-9400-4f95-9d46-83df36395bbd",
+              "type": "taxonomyNode"
+            }
+          ]
+        },
+        "txCorporate-genre": {
+          "data": [
+            {
+              "id": "020dfd9c-cda6-4ea1-94a8-035597e3b4c3",
+              "type": "taxonomyNode"
+            }
+          ]
+        },
+        "txGenres": {
+          "data": [
+            {
+              "id": "cdc65854-4013-4c85-b2b5-c48290ad3b5c",
+              "type": "taxonomyNode"
+            }
+          ]
+        }
+      },
+      "type": "show"
+    },
+    {
+      "attributes": {
+        "canonical": true,
+        "component": {
+          "id": "show-page",
+          "templateId": "primary"
+        },
+        "url": "/show/e6e7bad9-d48d-4434-b334-7c651ffc4bdf"
+      },
+      "id": "r:bc",
+      "type": "route"
+    }
+  ],
+  "meta": {
+    "itemsCurrentPage": 1,
+    "itemsPageSize": 25,
+    "itemsTotalPages": 1,
+    "itemsTotalResults": 17,
+    "site": {
+      "attributes": {
+        "brandId": "beam",
+        "theme": "beam"
+      },
+      "id": "max_global",
+      "type": "site"
+    }
+  }
+}

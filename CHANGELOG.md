@@ -158,6 +158,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added an HBO Max search test that replays a real recorded reply for a limited series (Chernobyl), so the reply shape the code reads is the one the service sends (#449).
 - Added the shared DevKit pull request check, which rejects non-conventional titles and commit messages, agent attribution and forbidden paths such as `node_modules`.
 - Added redacted authentication lifecycle observations for every service, including saved-session health, renewal, rejection, repair, and supported automatic fallbacks in real method priority.
 - Added HBO Max TV-code authentication with owner-only bearer persistence, automatic re-pairing after expiry or remote rejection, and browser cookies as the existing fallback.
