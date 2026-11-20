@@ -140,6 +140,20 @@ class AdapterReloadConfig(BaseModel):
     clear_pycache: bool = Field(default=True)
 
 
+class SonarrConfig(BaseModel):
+    """Verified Sonarr v5/v3 client and mount-path mapping settings (secret ref only)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = Field(default=False)
+    url: str | None = Field(default=None)
+    api_key_ref: str | None = Field(default=None)
+    api_version: Literal["v5", "v3"] = Field(default="v5")
+    timeout_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
+    local_downloads_root: str = Field(default="/downloads", min_length=1)
+    remote_downloads_root: str = Field(default="/downloads", min_length=1)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -153,6 +167,7 @@ class AppConfig(BaseModel):
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
     queue: QueueConfig = Field(default_factory=QueueConfig)
     adapter_reload: AdapterReloadConfig = Field(default_factory=AdapterReloadConfig)
+    sonarr: SonarrConfig = Field(default_factory=SonarrConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
