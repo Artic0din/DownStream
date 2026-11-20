@@ -15,6 +15,7 @@ from downstream.migration import (
 from downstream.secrets_store import SecretStore
 
 VALID_WVD = b"WVD\x02" + b"\x00\x01\x02\x03" * 10
+VALID_PRD_V3 = b"PRD\x03" + b"\x04\x05\x06\x07" * 10
 VALID_COOKIE = (
     "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t1999999999\tsid\tsecret-cookie-val\n"
 )
@@ -83,7 +84,12 @@ def test_migrate_legacy_state_dry_run_and_apply_preserves_series_and_isolates_se
     unshacklarr_cfg.write_text(LEGACY_UNSHACKLARR_YAML, encoding="utf-8")
     unshackle_cfg.write_text(LEGACY_UNSHACKLE_YAML, encoding="utf-8")
     (cookies_dir / "SEVEN.txt").write_text(VALID_COOKIE, encoding="utf-8")
-    (cdms_dir / "main_wv.wvd").write_bytes(VALID_WVD)
+    (cdms_dir / "WVDs").mkdir()
+    (cdms_dir / "PRDs").mkdir()
+    (cdms_dir / "WVDs" / "main_wv.wvd").write_bytes(VALID_WVD)
+    (cdms_dir / "PRDs" / "samsung_electronics_co_ltd_samsung_internet_tv_2023pontusm_sl3000.prd").write_bytes(
+        VALID_PRD_V3
+    )
 
     target_dir = tmp_path / "downstream_config"
 
@@ -105,7 +111,10 @@ def test_migrate_legacy_state_dry_run_and_apply_preserves_series_and_isolates_se
     assert "justwatch_enabled" in dry_report.dropped_keys
     assert "unshackle_url" in dry_report.dropped_keys
     assert dry_report.cookies_found == ["SEVEN"]
-    assert dry_report.cdms_found == ["main_wv.wvd"]
+    assert set(dry_report.cdms_found) == {
+        "main_wv.wvd",
+        "samsung_electronics_co_ltd_samsung_internet_tv_2023pontusm_sl3000.prd",
+    }
     serialized = json.dumps(dry_report.to_dict())
     assert LEGACY_SONARR_KEY not in serialized
     assert LEGACY_UNSHACKLE_KEY not in serialized
@@ -154,6 +163,7 @@ def test_migrate_legacy_state_dry_run_and_apply_preserves_series_and_isolates_se
     assert "secret://credentials/sonarr_api_key" in refs
     assert "secret://cookies/SEVEN" in refs
     assert "secret://cdms/main_wv" in refs
+    assert "secret://cdms/samsung_electronics_co_ltd_samsung_internet_tv_2023pontusm_sl3000" in refs
 
 
 def test_parity_gate_requires_all_14_retained_services_and_cli_subcommands(
