@@ -106,6 +106,20 @@ class DrmConfig(BaseModel):
     key_vault_path: str = Field(default="/data/key_vault.db", min_length=1)
 
 
+class PipelineConfig(BaseModel):
+    """Retained media pipeline settings (DASH/HLS, resume, subtitles, HDR, naming, proxies)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    segment_workers: int = Field(default=8, ge=1, le=64)
+    max_retries: int = Field(default=3, ge=0, le=20)
+    subtitle_format: Literal["srt", "vtt"] = Field(default="srt")
+    container: Literal["mkv", "mp4"] = Field(default="mkv")
+    preserve_hdr_metadata: bool = Field(default=True)
+    default_proxy: str | None = Field(default=None)
+    service_proxies: dict[str, str] = Field(default_factory=dict)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -116,6 +130,7 @@ class AppConfig(BaseModel):
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     directories: DirectoriesConfig = Field(default_factory=DirectoriesConfig)
     drm: DrmConfig = Field(default_factory=DrmConfig)
+    pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
