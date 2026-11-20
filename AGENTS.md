@@ -7,14 +7,15 @@ Global engineering, Git, PR, and communication rules remain defined in the works
 
 - DownStream consolidates `Artic0din/unshackle`, `Artic0din/Unshacklarr`, and `Artic0din/Molt` into one private Docker application, using `Artic0din/unidl` and the local DRMLAB `vinetrimmer` reference as additional audit sources.
 - Preserve these agreed capabilities unless revised by Ryan's audit decisions: importable hot-reloadable service adapters, GUI-first file-backed configuration, authenticated secret management, a public application API, and both scheduled and Sonarr/Radarr-initiated grabs.
-- Runtime language selection belongs to [`#4`](https://github.com/Artic0din/DownStream/issues/4).
-  Do not commit runtime code or assume a target language before the spike completes.
+- The runtime is Pure Python 3.13 (`uv`, `asyncio`, `ruamel.yaml`, `pytest`), selected by the [`#4`](https://github.com/Artic0din/DownStream/issues/4) spike and recorded in [`docs/decisions.md`](docs/decisions.md) (ADR-001).
+  Media decryption and muxing are delegated to the native binaries ADR-001 lists; no second runtime (such as a Rust build stage) ships.
 - Upstream divergence from the legacy repositories is accepted.
   Apply YAGNI: do not add upstream compatibility layers or speculative abstractions unless explicitly required by the approved audit scope.
 
 ## Delivery gates and branch workflow
 
-- **Hard stop at [`#3`](https://github.com/Artic0din/DownStream/issues/3):** Do not start the language spike ([`#4`](https://github.com/Artic0din/DownStream/issues/4)) or any implementation phase ([`#5–#20`](https://github.com/Artic0din/DownStream/issues)) until the seven-source audit is complete and Ryan has marked every inventory row `keep`, `drop`, or `later`.
+- **Hard stop at [`#3`](https://github.com/Artic0din/DownStream/issues/3) (passed):** The seven-source audit is complete and Ryan has marked every inventory row `keep`, `drop`, or `later` ([`docs/feature-inventory.md`](docs/feature-inventory.md)).
+  Implementation phases ([`#5–#20`](https://github.com/Artic0din/DownStream/issues)) build only the scope those decisions retain.
 - Implement one issue per focused feature branch and pull request.
   Never commit directly to `main`.
 - Preserve draft PR [`#1`](https://github.com/Artic0din/DownStream/pull/1) and the local `feat/unify-apps-docker` draft worktree.

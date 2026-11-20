@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Brought `README.md`, `AGENTS.md`, and `docs/feature-inventory.md` in line with completed Phases 1–4 (`#2`–`#5`), ADR-001 (Pure Python 3.13), and the local development and `scripts/smoke_docker.sh` verification commands, naming `#6` as the next phase.
+
 ### Added
 
 - Added the Phase 4 Pure Python 3.13 Docker spine and application API skeleton (`src/downstream/`): single-architecture `linux/amd64` `Dockerfile` targeting the verified Synology NAS (`x86_64`) with SHA-256-verified media tools (`ffmpeg`, `mkvtoolnix`, `libmediainfo`, `shaka-packager` 2.6.1, Bento4 `mp4decrypt`, `dovi_tool`, `hdr10plus_tool`), `PUID`/`PGID` entrypoint, `/health` (with `strict` tool/directory checks), `/api/v1` router with separate application bearer token and `*arr` API key scopes, generated OpenAPI contract (`docs/openapi.json`), secret-free `.env.example`, local container smoke script (`scripts/smoke_docker.sh`), and fixture + `linux/amd64` container CI (`.github/workflows/ci.yml`) ([#5](https://github.com/Artic0din/DownStream/issues/5)).
