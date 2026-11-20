@@ -31,7 +31,7 @@ dev = [
 packages = ["src/downstream"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src", "tests/spike"]
+pythonpath = ["src", "tests", "tests/spike"]
 testpaths = ["tests"]
 markers = [
     "live: opt-in live provider check (requires DOWNSTREAM_LIVE_TESTS=1 and AU network)",
@@ -46,7 +46,7 @@ src = ["src", "tests", "scripts"]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["downstream", "spike_helpers"]
+known-first-party = ["downstream", "spike_helpers", "ui_helpers"]
 
 [tool.mypy]
 python_version = "3.13"
