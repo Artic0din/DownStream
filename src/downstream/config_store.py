@@ -167,6 +167,20 @@ class NumberingConfig(BaseModel):
     series_overrides: dict[str, Any] = Field(default_factory=dict)
 
 
+class RadarrConfig(BaseModel):
+    """Verified Radarr v3 client and mount-path mapping settings (secret ref only)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = Field(default=False)
+    url: str | None = Field(default=None)
+    api_key_ref: str | None = Field(default=None)
+    api_version: Literal["v3"] = Field(default="v3")
+    timeout_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
+    local_downloads_root: str = Field(default="/downloads", min_length=1)
+    remote_downloads_root: str = Field(default="/downloads", min_length=1)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -182,6 +196,7 @@ class AppConfig(BaseModel):
     adapter_reload: AdapterReloadConfig = Field(default_factory=AdapterReloadConfig)
     sonarr: SonarrConfig = Field(default_factory=SonarrConfig)
     numbering: NumberingConfig = Field(default_factory=NumberingConfig)
+    radarr: RadarrConfig = Field(default_factory=RadarrConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
