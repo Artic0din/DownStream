@@ -32,6 +32,46 @@
         "title": "ArrStatus",
         "type": "object"
       },
+      "ConfigResponse": {
+        "description": "Versioned, secret-safe configuration snapshot returned by `/api/v1/config`.",
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "config"
+        ],
+        "title": "ConfigResponse",
+        "type": "object"
+      },
+      "ConfigUpdateRequest": {
+        "description": "Optimistically locked partial update request for `PUT /api/v1/config`.",
+        "properties": {
+          "expected_version": {
+            "title": "Expected Version",
+            "type": "string"
+          },
+          "updates": {
+            "additionalProperties": true,
+            "title": "Updates",
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_version",
+          "updates"
+        ],
+        "title": "ConfigUpdateRequest",
+        "type": "object"
+      },
       "DirectoryCheck": {
         "description": "Non-sensitive existence and writability status for a mounted runtime directory.",
         "properties": {
@@ -259,6 +299,104 @@
         "summary": "Dedicated `*arr` scope probe (indexer and download-client routes arrive in later phases)",
         "tags": [
           "arr"
+        ]
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "operationId": "get_config_api_v1_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read file-backed configuration and optimistic-lock version (references only, no secrets)",
+        "tags": [
+          "config"
+        ]
+      },
+      "put": {
+        "operationId": "put_config_api_v1_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Apply validated partial configuration updates atomically with conflict detection",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/api/v1/config/schema": {
+      "get": {
+        "operationId": "get_config_schema_api_v1_config_schema_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Config Schema Api V1 Config Schema Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Return JSON Schema for typed DownStream configuration",
+        "tags": [
+          "config"
         ]
       }
     },
