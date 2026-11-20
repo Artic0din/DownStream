@@ -20,6 +20,7 @@ from downstream.config_store import (
     ConfigConflictError,
     ConfigStore,
     ConfigValidationError,
+    DownloadClientConfig,
 )
 from downstream.health import HealthReport, collect_health
 from downstream.newznab import (
@@ -30,6 +31,15 @@ from downstream.newznab import (
     render_rss_xml,
 )
 from downstream.queue import JobQueue, MediaIdentity, MediaType, RequestOrigin
+from downstream.sabnzbd import (
+    SABNZBD_EMULATED_VERSION,
+    build_get_config_payload,
+    enqueue_from_descriptor,
+    format_history_response,
+    format_queue_response,
+    parse_addfile_payload,
+    resolve_addurl_descriptor,
+)
 from downstream.secrets_store import (
     CdmFormat,
     SecretKind,
@@ -510,7 +520,7 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
             scope="arr",
             status="ready",
             indexer_enabled=True,
-            download_client_enabled=False,
+            download_client_enabled=True,
         )
 
     @arr_router.get(
@@ -595,6 +605,75 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
         return Response(
             content=render_rss_xml(items, get_base_url=base_url), media_type="application/rss+xml"
         )
+
+    async def _handle_sabnzbd(request: Request, mode: str, name: str | None) -> dict[str, Any]:
+        action = mode.lower().strip()
+        if action == "version":
+            return {"version": SABNZBD_EMULATED_VERSION}
+
+        def _dl_cfg() -> DownloadClientConfig:
+            snap = config_store.load()
+            raw = snap.config.get("download_client", {})
+            return DownloadClientConfig.model_validate(raw if isinstance(raw, dict) else {})
+
+        if action == "get_config":
+            cfg = await asyncio.to_thread(_dl_cfg)
+            return build_get_config_payload(cfg)
+
+        if action == "queue":
+            cfg = await asyncio.to_thread(_dl_cfg)
+            jobs = await asyncio.to_thread(job_queue.list_jobs)
+            return format_queue_response(jobs, cfg)
+
+        if action == "history":
+            cfg = await asyncio.to_thread(_dl_cfg)
+            jobs = await asyncio.to_thread(job_queue.list_jobs)
+            return format_history_response(jobs, cfg)
+
+        if action == "addfile":
+            raw_body = await request.body()
+            try:
+                desc = parse_addfile_payload(raw_body)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+            res = await asyncio.to_thread(enqueue_from_descriptor, desc, job_queue)
+            return {"status": True, "nzo_ids": [res.job.job_id]}
+
+        if action == "addurl":
+            if not name:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing name URL")
+            try:
+                desc = resolve_addurl_descriptor(name, release_cache)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+            except KeyError as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+            res = await asyncio.to_thread(enqueue_from_descriptor, desc, job_queue)
+            return {"status": True, "nzo_ids": [res.job.job_id]}
+
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported mode: {mode}")
+
+    @arr_router.get(
+        "/sabnzbd",
+        summary="SABnzbd download-client query endpoint (`version|get_config|addurl|queue|history`)",
+    )
+    async def sabnzbd_get(
+        request: Request,
+        mode: Annotated[str, Query(description="SABnzbd API mode")] = "version",
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        return await _handle_sabnzbd(request, mode, name)
+
+    @arr_router.post(
+        "/sabnzbd",
+        summary="SABnzbd download-client upload endpoint (`addfile`)",
+    )
+    async def sabnzbd_post(
+        request: Request,
+        mode: Annotated[str, Query(description="SABnzbd API mode")] = "addfile",
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        return await _handle_sabnzbd(request, mode, name)
 
     api_v1.include_router(arr_router)
     app.include_router(api_v1)

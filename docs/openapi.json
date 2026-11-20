@@ -1117,6 +1117,146 @@
         ]
       }
     },
+    "/api/v1/arr/sabnzbd": {
+      "get": {
+        "operationId": "sabnzbd_get_api_v1_arr_sabnzbd_get",
+        "parameters": [
+          {
+            "description": "SABnzbd API mode",
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "default": "version",
+              "description": "SABnzbd API mode",
+              "title": "Mode",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Sabnzbd Get Api V1 Arr Sabnzbd Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ArrApiKeyHeader": []
+          },
+          {
+            "ArrApiKeyQuery": []
+          }
+        ],
+        "summary": "SABnzbd download-client query endpoint (`version|get_config|addurl|queue|history`)",
+        "tags": [
+          "arr"
+        ]
+      },
+      "post": {
+        "operationId": "sabnzbd_post_api_v1_arr_sabnzbd_post",
+        "parameters": [
+          {
+            "description": "SABnzbd API mode",
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "default": "addfile",
+              "description": "SABnzbd API mode",
+              "title": "Mode",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Sabnzbd Post Api V1 Arr Sabnzbd Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ArrApiKeyHeader": []
+          },
+          {
+            "ArrApiKeyQuery": []
+          }
+        ],
+        "summary": "SABnzbd download-client upload endpoint (`addfile`)",
+        "tags": [
+          "arr"
+        ]
+      }
+    },
     "/api/v1/arr/status": {
       "get": {
         "operationId": "arr_status_api_v1_arr_status_get",

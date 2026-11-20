@@ -191,6 +191,17 @@ class IndexerConfig(BaseModel):
     rss_cache_limit: int = Field(default=200, ge=1, le=2000)
 
 
+class DownloadClientConfig(BaseModel):
+    """SABnzbd download-client emulation settings."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = Field(default=True)
+    tv_category: str = Field(default="tv", min_length=1)
+    movie_category: str = Field(default="movies", min_length=1)
+    complete_dir: str = Field(default="/downloads/complete", min_length=1)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -208,6 +219,7 @@ class AppConfig(BaseModel):
     numbering: NumberingConfig = Field(default_factory=NumberingConfig)
     radarr: RadarrConfig = Field(default_factory=RadarrConfig)
     indexer: IndexerConfig = Field(default_factory=IndexerConfig)
+    download_client: DownloadClientConfig = Field(default_factory=DownloadClientConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 

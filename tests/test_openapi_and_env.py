@@ -48,6 +48,7 @@ def test_openapi_describes_shipped_routes_and_auth_and_matches_committed_contrac
         "/api/v1/jobs/{job_id}/retry",
         "/api/v1/arr/status",
         "/api/v1/arr/newznab",
+        "/api/v1/arr/sabnzbd",
     }
 
     # Security schemes present and properly scoped
