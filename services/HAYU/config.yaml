@@ -1,0 +1,13 @@
+endpoints:
+  show: https://api.hayu.com/page/show/{show_id}?portabilityEcho=true&platform=web
+  season: https://api.hayu.com/content/season/{season_id}?portabilityEcho=true&platform=web
+  episode: https://api.hayu.com/content/episode/{episode_id}?portabilityEcho=true&platform=web
+  search: https://api.hayu.com/content/search?q={query}&portabilityEcho=true&platform=web
+  jwt: https://idp.hayu.com/accounts.getJWT
+  authorize: https://api.hayu.com/user/authorize?portabilityEcho=true&platform=web
+  pair_register: https://api.hayu.com/device/{device_id}?platform=androidtv
+  pair_poll: https://api.hayu.com/device/pairing?platform=androidtv&did={did}
+  pair_authorize: https://api.hayu.com/device/auth?platform=androidtv
+
+mpx:
+  token_guard_seconds: 100
