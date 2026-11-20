@@ -970,6 +970,153 @@
         ]
       }
     },
+    "/api/v1/arr/newznab": {
+      "get": {
+        "operationId": "newznab_endpoint_api_v1_arr_newznab_get",
+        "parameters": [
+          {
+            "description": "Newznab action: caps, tvsearch, movie, search, or get",
+            "in": "query",
+            "name": "t",
+            "required": false,
+            "schema": {
+              "default": "caps",
+              "description": "Newznab action: caps, tvsearch, movie, search, or get",
+              "title": "T",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tvdbid",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tvdbid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tmdbid",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tmdbid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "season",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Season"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ep",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ep"
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "ArrApiKeyHeader": []
+          },
+          {
+            "ArrApiKeyQuery": []
+          }
+        ],
+        "summary": "Newznab indexer endpoint (`t=caps|tvsearch|movie|search|get`) creating zero jobs",
+        "tags": [
+          "arr"
+        ]
+      }
+    },
     "/api/v1/arr/status": {
       "get": {
         "operationId": "arr_status_api_v1_arr_status_get",
@@ -993,7 +1140,7 @@
             "ArrApiKeyQuery": []
           }
         ],
-        "summary": "Dedicated `*arr` scope probe (indexer and download-client routes arrive in later phases)",
+        "summary": "Dedicated `*arr` scope probe",
         "tags": [
           "arr"
         ]

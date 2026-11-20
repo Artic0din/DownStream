@@ -197,7 +197,7 @@ def test_bearer_and_arr_key_route_separation_unauthorised_and_wrong_scope(tmp_pa
     arr_hdr = client.get("/api/v1/arr/status", headers={"X-Api-Key": ARR_KEY})
     assert arr_hdr.status_code == 200
     assert arr_hdr.json()["scope"] == "arr"
-    assert arr_hdr.json()["indexer_enabled"] is False
+    assert arr_hdr.json()["indexer_enabled"] is True
     assert arr_hdr.json()["download_client_enabled"] is False
 
     arr_qry = client.get("/api/v1/arr/status", params={"apikey": ARR_KEY})
