@@ -19,11 +19,11 @@ from pydantic import BaseModel
 SecretKind = Literal["credentials", "cookies", "cdms"]
 CdmFormat = Literal["wvd", "prd"]
 
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 _MAX_CDM_BYTES = 512 * 1024
 _MAX_COOKIE_BYTES = 512 * 1024
 _MIN_CDM_BYTES = 16
-_CDM_MAGIC: dict[CdmFormat, bytes] = {"wvd": b"WVD", "prd": b"PRDY"}
+_CDM_MAGIC: dict[CdmFormat, bytes] = {"wvd": b"WVD", "prd": b"PRD"}
 
 
 class SecretValidationError(ValueError):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 from ruamel.yaml import YAML
 
 from downstream.config_store import ConfigStore
-from downstream.secrets_store import CdmFormat, SecretStore
+from downstream.secrets_store import CdmFormat, SecretStore, SecretValidationError
 
 RETAINED_SERVICES: tuple[str, ...] = (
     "AUBC",
@@ -115,6 +116,11 @@ class ParityReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _safe_secret_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_.-")
+    return (cleaned or "item")[:96]
 
 
 def _load_yaml_dict(path: Path | None) -> dict[str, Any]:
@@ -229,20 +235,23 @@ def migrate_legacy_state(
             if num_entry:
                 updates["numbering"]["series_overrides"][series_id] = num_entry
 
-    # 5. Inventory cookies & CDMs (never log or include raw contents)
+    # 5. Inventory cookies & CDMs recursively (flat or nested Cookies/<SVC>/*.txt, WVDs/, PRDs/)
     cookie_files: list[tuple[str, Path]] = []
     if cookies_dir is not None and cookies_dir.is_dir():
-        for fp in sorted(cookies_dir.glob("*.txt")):
-            if fp.is_file() and not fp.is_symlink():
-                cookie_files.append((fp.stem, fp))
+        for fp in sorted(cookies_dir.rglob("*.txt")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            rel_parts = fp.relative_to(cookies_dir).parts
+            raw_provider = rel_parts[0] if len(rel_parts) >= 2 else fp.stem
+            cookie_files.append((_safe_secret_name(raw_provider), fp))
 
     cdm_files: list[tuple[str, CdmFormat, Path]] = []
     cdm_patterns: tuple[tuple[str, CdmFormat], ...] = (("*.wvd", "wvd"), ("*.prd", "prd"))
     if cdms_dir is not None and cdms_dir.is_dir():
         for ext, fmt in cdm_patterns:
-            for fp in sorted(cdms_dir.glob(ext)):
+            for fp in sorted(cdms_dir.rglob(ext)):
                 if fp.is_file() and not fp.is_symlink():
-                    cdm_files.append((fp.stem, fmt, fp))
+                    cdm_files.append((_safe_secret_name(fp.stem), fmt, fp))
 
     if not dry_run:
         if target_config_dir is None:
@@ -252,12 +261,18 @@ def migrate_legacy_state(
         for cred_name, cred_val in pending_credentials.items():
             secret_store.put_credential(cred_name, value=cred_val)
         for provider, fp in cookie_files:
-            meta = secret_store.put_cookies(provider, fp.read_text(encoding="utf-8"))
-            secret_refs.append(meta.ref)
+            try:
+                meta = secret_store.put_cookies(provider, fp.read_text(encoding="utf-8", errors="ignore"))
+                secret_refs.append(meta.ref)
+            except SecretValidationError as exc:
+                warnings.append(f"Skipped cookie file {fp.name} ({provider}): {exc}")
         for cdm_name, fmt, fp in cdm_files:
-            b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
-            meta = secret_store.put_cdm(cdm_name, fmt, b64)
-            secret_refs.append(meta.ref)
+            try:
+                b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+                meta = secret_store.put_cdm(cdm_name, fmt, b64)
+                secret_refs.append(meta.ref)
+            except SecretValidationError as exc:
+                warnings.append(f"Skipped CDM file {fp.name}: {exc}")
 
         # Remove empty dicts so unrelated sections remain clean
         pruned = {k: v for k, v in updates.items() if v != {}}

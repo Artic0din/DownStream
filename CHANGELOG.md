@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Accepted real PlayReady v3 (`PRD\x03`) headers and up to 96-character CDM filenames in `SecretStore`, and added recursive `Cookies/` + `WVDs/` + `PRDs/` discovery with per-file warning isolation in `migrate_legacy_state`.
+
 ### Changed
 
 - Brought `README.md`, `AGENTS.md`, and `docs/feature-inventory.md` in line with completed Phases 1–4 (`#2`–`#5`), ADR-001 (Pure Python 3.13), and the local development and `scripts/smoke_docker.sh` verification commands, naming `#6` as the next phase.
