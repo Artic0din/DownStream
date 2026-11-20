@@ -223,6 +223,7 @@ class STAN(Service):
         self._stream_cleanups: list[weakref.finalize] = []
         self._fallback_cookies: CookieJar | None = None
         self._authentication_recovery_pending: tuple[str, int] | None = None
+        self._expected_pairing_generation: int | None = None
         # Stan packages a stream for the one DRM system the request names,
         # and some titles carry no Widevine packaging at all, so the request
         # must follow the CDM this run loaded.
@@ -509,9 +510,15 @@ class STAN(Service):
             # caller falls back to cookies or a fresh pairing.
             if not isinstance(state.get("profileId"), str):
                 raise ValueError("stored session has an invalid profile")
+            if "rejected" in state and not isinstance(state.get("rejected"), bool):
+                raise ValueError("stored session has an invalid rejection flag")
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             return None
         return state
+
+    @staticmethod
+    def _is_rejected_session(state: JsonObject) -> bool:
+        return state.get("rejected") is True
 
     @staticmethod
     def _require_usable_paired_token(token: str) -> None:
@@ -519,18 +526,39 @@ class STAN(Service):
         if expiry is None or expiry <= time.time() + 60:
             raise ValueError("Stan returned an invalid or already expired paired session token")
 
-    def _store_session_state_required(self, state: JsonObject, *, replace_rejected: bool = False) -> None:
+    def _store_session_state_required(
+        self,
+        state: JsonObject,
+        *,
+        replace_rejected: bool = False,
+        expected_generation: int | None = None,
+    ) -> bool:
         self._require_usable_paired_token(require_string(state.get("jwToken"), "paired session token"))
         if not isinstance(state.get("profileId"), str):
             raise ValueError("Stan paired session has an invalid profile")
         require_string(state.get("clientId"), "paired client id")
         require_string(state.get("deviceID"), "paired device id")
-        self._store_session_state_locked(state, replace_rejected=replace_rejected)
+        if expected_generation is not None:
+            with self._token_lock:
+                if self._session_generation != expected_generation:
+                    return False
+        self._store_session_state_locked(
+            state,
+            replace_rejected=replace_rejected,
+            expected_generation=expected_generation,
+        )
         if self._read_session_state() != state:
+            if expected_generation is not None:
+                with self._token_lock:
+                    if self._session_generation != expected_generation:
+                        return False
             raise OSError("Stan could not persist the approved session")
+        return True
 
-    @staticmethod
-    def _renewal_due(state: JsonObject) -> bool:
+    @classmethod
+    def _renewal_due(cls, state: JsonObject) -> bool:
+        if cls._is_rejected_session(state):
+            return False
         expiry = _jwt_expiry(require_string(state.get("jwToken"), "stored session token"))
         return expiry is not None and expiry <= time.time() + 60
 
@@ -544,6 +572,11 @@ class STAN(Service):
         while the lock is held. ``renewal_due`` is the caller's decision for
         this state; None decides from the clock now.
         """
+        if self._is_rejected_session(state):
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
+            )
+            return False
         token = require_string(state.get("jwToken"), "stored session token")
         renewed = False
         if renewal_due is None:
@@ -574,10 +607,17 @@ class STAN(Service):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                 )
+                self._mark_stored_session_rejected(
+                    token=token,
+                    profile_id=profile_id,
+                    client_id=client_id,
+                    device_id=device_id,
+                )
                 # A renewal the login service refuses is a dead session, not a
                 # reason to stop: fall back to cookies or a fresh pairing.
                 return False
             renewed = True
+            state.pop("rejected", None)
             if state.get("profileId") == "":
                 self._require_usable_paired_token(state["jwToken"])
                 # The renewed token is already in memory: a failed write warns and the run continues.
@@ -601,6 +641,12 @@ class STAN(Service):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                 )
+                self._mark_stored_session_rejected(
+                    token=require_string(state.get("jwToken"), "stored session token"),
+                    profile_id="",
+                    client_id=require_string(state.get("clientId"), "stored client id"),
+                    device_id=require_string(state.get("deviceID"), "stored device id"),
+                )
                 return False
             if renewed:
                 self._store_session_state_locked(state)
@@ -619,7 +665,13 @@ class STAN(Service):
         with self._token_lock:
             self._session_generation += 1
 
-    def _adopt_paired_session(self, state: JsonObject, *, load_endpoints: bool = True) -> None:
+    def _adopt_paired_session(
+        self,
+        state: JsonObject,
+        *,
+        load_endpoints: bool = True,
+        expected_generation: int | None = None,
+    ) -> None:
         token = require_string(state.get("jwToken"), "paired session token")
         profile_id = state.get("profileId")
         if not isinstance(profile_id, str):
@@ -639,16 +691,16 @@ class STAN(Service):
             # interrupt this instance's active streams. The transition is
             # marked first, so an allocation registering between the registry
             # snapshot and the install is refused by its generation check.
-            self._begin_session_transition()
+            with self._token_lock:
+                if expected_generation is not None and self._session_generation != expected_generation:
+                    return
+                self._session_generation += 1
+                if expected_generation is not None:
+                    expected_generation = self._session_generation
             self.close()
-        self.session.headers.update(
-            {
-                "Content-Type": "application/json",
-                "Origin": "https://app.stan.com.au",
-                "Referer": "https://app.stan.com.au/",
-            }
-        )
         with self._token_lock:
+            if expected_generation is not None and self._session_generation != expected_generation:
+                return
             identity_changed = (
                 not self._paired
                 or client_id != self._device_id
@@ -669,6 +721,13 @@ class STAN(Service):
             self._playback_token_expiry = expiry if expiry is not None else time.time() + 30 * 60
             if identity_changed:
                 self._session_generation += 1
+        self.session.headers.update(
+            {
+                "Content-Type": "application/json",
+                "Origin": "https://app.stan.com.au",
+                "Referer": "https://app.stan.com.au/",
+            }
+        )
         if load_endpoints:
             self._load_endpoints()
 
@@ -702,11 +761,27 @@ class STAN(Service):
             "clientId": client_id,
             "deviceID": device_id,
         }
-        self._store_session_state_required(state, replace_rejected=True)
+        expected_generation = getattr(self, "_expected_pairing_generation", None)
+        if not self._store_session_state_required(
+            state,
+            replace_rejected=True,
+            expected_generation=expected_generation,
+        ):
+            return
         if not profile_id:
-            self._resolve_paired_profile(state)
-            self._store_session_state_required(state)
-        self._adopt_paired_session(state)
+            try:
+                self._resolve_paired_profile(state)
+            except SessionDeniedError:
+                self._mark_stored_session_rejected(
+                    token=jw_token,
+                    profile_id="",
+                    client_id=client_id,
+                    device_id=device_id,
+                )
+                raise
+            if not self._store_session_state_required(state, expected_generation=expected_generation):
+                return
+        self._adopt_paired_session(state, expected_generation=expected_generation)
 
     def _resolve_paired_profile(self, state: JsonObject) -> None:
         jw_token = require_string(state.get("jwToken"), "paired session token")
@@ -1006,6 +1081,7 @@ class STAN(Service):
                 and stored_token
                 and stored_token != persisted_token
                 and stored is not None
+                and not self._is_rejected_session(stored)
                 and stored.get("profileId") == self._paired_profile_id
                 and stored.get("clientId") == self._device_id
                 and stored.get("deviceID") == self._paired_device_id
@@ -1056,13 +1132,22 @@ class STAN(Service):
             client_id = self._playback_device_id()
             profile_id = self._paired_profile_id
             device_id = self._paired_device_id
-            renewed = renew_paired_token(
-                self.session,
-                self._endpoint("login", "v1"),
-                {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id},
-                token,
-                profile_id,
-            )
+            try:
+                renewed = renew_paired_token(
+                    self.session,
+                    self._endpoint("login", "v1"),
+                    {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id},
+                    token,
+                    profile_id,
+                )
+            except SessionDeniedError:
+                self._mark_stored_session_rejected(
+                    token=token,
+                    profile_id=profile_id,
+                    client_id=client_id,
+                    device_id=device_id,
+                )
+                raise
             expiry = _jwt_expiry(renewed)
             if expiry is not None and expiry <= time.time() + 60:
                 raise ValueError("Stan session renewal returned an already expired token")
@@ -1130,7 +1215,10 @@ class STAN(Service):
             with self._token_lock:
                 if self._session_value != rejected_token:
                     return
-            repair_generation = self._session_generation
+                repair_generation = self._session_generation
+                paired_profile_id = self._paired_profile_id
+                device_id = self._device_id
+                paired_device_id = self._paired_device_id
             stored = self._read_session_state()
             stored_token = stored.get("jwToken") if stored is not None else None
             persisted_token = self._persisted_state.get("jwToken") if self._persisted_state is not None else None
@@ -1140,6 +1228,16 @@ class STAN(Service):
                 and stored_token != rejected_token
                 and stored_token != persisted_token
             ):
+                if stored is not None and self._is_rejected_session(stored):
+                    with self._token_lock:
+                        if self._session_generation != repair_generation:
+                            return
+                    self._persisted_state = dict(stored)
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
+                    )
+                    self._pair_for_repair(repair_generation)
+                    return
                 previous_persisted_state = self._persisted_state
                 self._persisted_state = dict(stored)
                 try:
@@ -1153,7 +1251,22 @@ class STAN(Service):
                     if self._session_generation != repair_generation:
                         return
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-                self._pair_interactively()
+                self._pair_for_repair(repair_generation)
+                return
+            if (
+                stored is not None
+                and self._is_rejected_session(stored)
+                and stored_token == rejected_token
+                and stored.get("profileId") == paired_profile_id
+                and stored.get("clientId") == device_id
+                and stored.get("deviceID") == paired_device_id
+            ):
+                with self._token_lock:
+                    if self._session_generation != repair_generation:
+                        return
+                self._persisted_state = dict(stored)
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                self._pair_for_repair(repair_generation)
                 return
             self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             try:
@@ -1162,23 +1275,92 @@ class STAN(Service):
                 with self._token_lock:
                     if self._session_generation != repair_generation:
                         return
-                self._pair_interactively()
+                self._pair_for_repair(repair_generation)
         finally:
             if lock is not None:
                 lock.release()
 
+    def _pair_for_repair(self, expected_generation: int) -> None:
+        previous = getattr(self, "_expected_pairing_generation", None)
+        self._expected_pairing_generation = expected_generation
+        try:
+            self._pair_interactively()
+        finally:
+            self._expected_pairing_generation = previous
+
+    def _mark_stored_session_rejected(
+        self,
+        *,
+        token: str,
+        profile_id: str,
+        client_id: str,
+        device_id: str,
+    ) -> None:
+        """Record a login-service refusal on the stored session when it still matches.
+
+        A paired token carries a long expiry, so a later authenticate() — such
+        as an interactive sign-in after a non-interactive check saw the refusal
+        — would otherwise adopt the dead file without contacting Stan. Marking
+        it under the session lock lets the next run repair or fall back at
+        once, while leaving any concurrent rotation or new pairing alone.
+        """
+        path = self._session_state_path()
+        if path is None:
+            return
+        lock = _session_file_lock(path)
+        try:
+            acquired = lock.acquire(timeout=1.0)
+        except SessionFileLockError as error:
+            logging.getLogger("STAN").warning(
+                "Stan could not record the rejected session; session lock unavailable: %s", error
+            )
+            return
+        if not acquired:
+            logging.getLogger("STAN").warning(
+                "Stan could not record the rejected session; another session operation holds the session file"
+            )
+            return
+        try:
+            stored = self._read_session_state()
+            if stored is None or self._is_rejected_session(stored):
+                return
+            if (
+                stored.get("jwToken") != token
+                or stored.get("profileId") != profile_id
+                or stored.get("clientId") != client_id
+                or stored.get("deviceID") != device_id
+            ):
+                return
+            marked: JsonObject = {**stored, "rejected": True}
+            try:
+                write_private_json(path, marked)
+            except (OSError, ValueError) as error:
+                if self._read_session_state() != marked:
+                    logging.getLogger("STAN").warning(
+                        "Stan could not record the rejected session; the next run may retry it before pairing: %s",
+                        error,
+                    )
+                    return
+            persisted = self._persisted_state
+            if persisted is not None and all(
+                persisted.get(key) == stored.get(key) for key in ("jwToken", "profileId", "clientId", "deviceID")
+            ):
+                self._persisted_state = dict(marked)
+        finally:
+            lock.release()
+
     def _session_replacement_allowed(self) -> bool:
         """Report whether a fresh pairing may replace the current file.
 
-        The file is replaceable when nothing readable is on disk, or when it
-        still holds the exact session this process watched the login service
-        refuse — that refusal is why the pairing ran, so that token is dead.
-        A rotation of the same pairing installed in the meantime is a live
-        credential and wins; a different identity is another process's file
-        and wins too.
+        The file is replaceable when nothing readable is on disk, when it is
+        already marked rejected, or when it still holds the exact session this
+        process watched the login service refuse — that refusal is why the
+        pairing ran, so that token is dead. A rotation of the same pairing
+        installed in the meantime is a live credential and wins; a different
+        identity is another process's file and wins too.
         """
         stored_now = self._read_session_state()
-        if stored_now is None:
+        if stored_now is None or self._is_rejected_session(stored_now):
             return True
         baseline = self._persisted_state
         if baseline is None:
@@ -1195,6 +1377,7 @@ class STAN(Service):
         *,
         memory_guard: Callable[[], bool] | None = None,
         replace_rejected: bool = False,
+        expected_generation: int | None = None,
     ) -> None:
         """Persist the session under the per-file lock, surviving store errors.
 
@@ -1232,24 +1415,21 @@ class STAN(Service):
         try:
             persisted = self._persisted_state
             current = self._read_session_state()
-            if replace_rejected and current is None:
-                # A fresh pairing replaces the file its read rejected — that
-                # rejection is why the pairing ran — whether or not this
-                # process still holds an earlier baseline: a retained
-                # baseline must not strand the new pairing's token the way
-                # a vanished file strands a renewal. A valid file that
-                # appeared meanwhile belongs to a concurrent process and
-                # wins (the current check above).
+            if replace_rejected and (current is None or self._is_rejected_session(current)):
+                # A fresh pairing replaces a file its read rejected or one
+                # already marked rejected — that rejection is why the pairing
+                # ran — whether or not this process still holds an earlier
+                # baseline: a retained baseline must not strand the new
+                # pairing's token the way a vanished file strands a renewal.
+                # A valid live file that appeared meanwhile belongs to a
+                # concurrent process and wins (the checks below).
                 pass
             elif persisted is None:
-                if not replace_rejected:
-                    # Baseline-free renewal recovery may only create a
-                    # genuinely missing file: an existing one may belong to
-                    # another pairing, and one that cannot be verified
-                    # (unreadable, malformed, or insecure) is never
-                    # overwritten.
-                    if current is not None or path.exists():
-                        return
+                if current is not None or (not replace_rejected and path.exists()):
+                    # A live file already exists without a matching baseline,
+                    # or baseline-free renewal recovery sees an unreadable or
+                    # insecure file: never overwrite it.
+                    return
             else:
                 if current is None:
                     # The file vanished or became unreadable: skip, never
@@ -1258,7 +1438,7 @@ class STAN(Service):
                 if any(current.get(key) != persisted.get(key) for key in ("profileId", "clientId", "deviceID")):
                     # Another pairing superseded the file; never overwrite it.
                     return
-                if current.get("jwToken") != persisted.get("jwToken"):
+                if current.get("jwToken") != persisted.get("jwToken") and not self._is_rejected_session(current):
                     # A peer instance of the same pairing renewed first and stored
                     # its rotation: adopt the file as the persistence baseline so
                     # the next renewal writes again instead of being rejected
@@ -1269,6 +1449,7 @@ class STAN(Service):
                 current_expiry = _jwt_expiry(current.get("jwToken"))
                 if (
                     not replace_rejected
+                    and not self._is_rejected_session(current)
                     and new_expiry is not None
                     and current_expiry is not None
                     and current_expiry > new_expiry
@@ -1303,32 +1484,35 @@ class STAN(Service):
                             # bytes must be on disk before they are visible.
                             file.flush()
                             os.fsync(file.fileno())
-                        try:
-                            os.link(temporary_path, path)
-                        except FileExistsError:
-                            if replace_rejected and self._session_replacement_allowed():
-                                # The refused target is the file the read
-                                # rejected or the dead session the service
-                                # refused; a valid pairing installed meanwhile
-                                # still wins this re-check.
-                                os.replace(temporary_path, path)
+                        with self._token_lock if expected_generation is not None else nullcontext():
+                            if expected_generation is not None and self._session_generation != expected_generation:
+                                return
+                            try:
+                                os.link(temporary_path, path)
+                            except FileExistsError:
+                                if replace_rejected and self._session_replacement_allowed():
+                                    # The refused target is the file the read
+                                    # rejected or the dead session the service
+                                    # refused; a valid pairing installed meanwhile
+                                    # still wins this re-check.
+                                    os.replace(temporary_path, path)
+                                    published = True
+                            except OSError:
+                                # No hard-link support on this filesystem (FAT,
+                                # some SMB shares). A fresh pairing may replace
+                                # the file its read rejected or the dead session
+                                # the service refused (the re-verify guards a
+                                # pairing another process installed meanwhile)
+                                # because that replacement is its purpose.
+                                # Baseline-free recovery is best-effort: it
+                                # skips instead — os.replace is not no-clobber,
+                                # and an unverified target may be another
+                                # process's pairing published in the gap.
+                                if replace_rejected and self._session_replacement_allowed():
+                                    os.replace(temporary_path, path)
+                                    published = True
+                            else:
                                 published = True
-                        except OSError:
-                            # No hard-link support on this filesystem (FAT,
-                            # some SMB shares). A fresh pairing may replace
-                            # the file its read rejected or the dead session
-                            # the service refused (the re-verify guards a
-                            # pairing another process installed meanwhile)
-                            # because that replacement is its purpose.
-                            # Baseline-free recovery is best-effort: it
-                            # skips instead — os.replace is not no-clobber,
-                            # and an unverified target may be another
-                            # process's pairing published in the gap.
-                            if replace_rejected and self._session_replacement_allowed():
-                                os.replace(temporary_path, path)
-                                published = True
-                        else:
-                            published = True
                     finally:
                         if not ownership_taken:
                             os.close(descriptor)
@@ -1376,14 +1560,17 @@ class STAN(Service):
                     return
                 self._persisted_state = dict(state)
                 return
-            try:
-                write_private_json(path, state)
-            except OSError as error:
-                logging.getLogger("STAN").warning(
-                    "Stan paired session could not be stored; the next run restores the previous token: %s", error
-                )
-            else:
-                self._persisted_state = dict(state)
+            with self._token_lock if expected_generation is not None else nullcontext():
+                if expected_generation is not None and self._session_generation != expected_generation:
+                    return
+                try:
+                    write_private_json(path, state)
+                except OSError as error:
+                    logging.getLogger("STAN").warning(
+                        "Stan paired session could not be stored; the next run restores the previous token: %s", error
+                    )
+                else:
+                    self._persisted_state = dict(state)
         finally:
             lock.release()
 

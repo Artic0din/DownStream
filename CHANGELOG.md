@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Recorded a Stan login-service refusal on the saved paired session file, so a revoked session whose token expiry has not passed no longer reports signed in on the next sign-in attempt instead of showing a new activation code.
 - Made HBO Max accept limited-series (`/mini-series/`) links such as Chernobyl, which were rejected and dropped from search results (#442).
 - Made Netflix download a title that has no HD version (such as Kath and Kim): its extra HD-only request is refused as "Viewable not available" (playapi-105), which failed the whole title although the SD streams had already been returned.
 - Made Stan license a Widevine stream from the key ID in Stan's stream reply: its manifest lists only generic CENC and PlayReady protection, so every download with a Widevine CDM stopped with "Title needs a PlayReady CDM but STAN is configured with Widevine" (#462).

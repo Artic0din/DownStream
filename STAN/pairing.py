@@ -24,11 +24,12 @@ PROVIDER_ERROR_CODE = re.compile(r"Streamco(?:\.[A-Za-z][A-Za-z0-9_-]{0,31}){1,4
 
 
 class SessionDeniedError(ValueError):
-    """The login service denied the paired session (401/403): a permanent
-    auth failure that retrying cannot fix — the account must re-pair. A
-    distinct type so heartbeat leases can tell it apart from transient
-    renewal failures (network errors, 5xx), which are worth retrying
-    (Kody review on #219)."""
+    """The login service denied the paired session (HTTP 401 or a
+    ``Streamco.Login.*`` 403): a permanent auth failure that retrying
+    cannot fix — the account must re-pair. A distinct type so heartbeat
+    leases and rejection persistence can tell it apart from transient
+    renewal failures (network errors, 5xx, bare/region 403s), which are
+    worth retrying (Kody review on #219)."""
 
 
 def _object(value: object, name: str) -> JsonObject:
@@ -120,7 +121,9 @@ class DevicePairing:
     def poll(self) -> JsonObject | None:
         """Return the paired session once approved, or None while pending."""
         try:
-            response = self._session.request("GET", self._poll_url, allow_redirects=False, timeout=REQUEST_TIMEOUT_SECONDS)
+            response = self._session.request(
+                "GET", self._poll_url, allow_redirects=False, timeout=REQUEST_TIMEOUT_SECONDS
+            )
         except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
             # Not transient: polling again cannot help, and the message carries no URL.
             raise ValueError("Stan network request failed") from None
@@ -165,7 +168,9 @@ def renew_paired_token(
     response = _form_post(session, url, fields)
     error_code = _provider_error_code(response)
     error_detail = f"HTTP {response.status_code}" + (f", {error_code}" if error_code else "")
-    if response.status_code in {401, 403}:
+    if response.status_code == 401 or (
+        response.status_code == 403 and error_code is not None and error_code.startswith("Streamco.Login.")
+    ):
         raise SessionDeniedError(f"Stan paired session was denied ({error_detail}); re-pair the account")
     if response.status_code >= 400:
         raise ValueError(f"Stan session renewal failed ({error_detail}); check account access")
