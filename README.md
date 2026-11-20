@@ -5,8 +5,9 @@ DownStream is a private Docker application that consolidates [`Artic0din/unshack
 
 ## Current status
 
-This repository is at Phase 1 ([`#2`](https://github.com/Artic0din/DownStream/issues/2)): documentation baseline only.
-No application runtime has been introduced, and no live service settings have changed.
+Phases 1–3 are complete: the project baseline ([`#2`](https://github.com/Artic0din/DownStream/issues/2)), the seven-source feature audit ([`#3`](https://github.com/Artic0din/DownStream/issues/3), [`docs/feature-inventory.md`](docs/feature-inventory.md)), and the runtime language spike ([`#4`](https://github.com/Artic0din/DownStream/issues/4), [`docs/decisions.md`](docs/decisions.md) ADR-001).
+The next phase is the Docker spine and application API ([`#5`](https://github.com/Artic0din/DownStream/issues/5)).
+The repository holds documentation, a minimal Python 3.13 [`pyproject.toml`](pyproject.toml), and the spike verification tests in [`tests/spike/`](tests/spike/); no application runtime has been built yet, and no live service settings have changed.
 
 The existing live stack (`unshackle`, `Unshacklarr`, `Molt`, Sonarr, and Radarr) remains fully operational and untouched until a separately validated cutover phase ([`#20`](https://github.com/Artic0din/DownStream/issues/20)) proves state migration, parity, and rollback.
 
@@ -19,20 +20,31 @@ The existing live stack (`unshackle`, `Unshacklarr`, `Molt`, Sonarr, and Radarr)
 - **Public application API:** A documented HTTP API backs the web UI, automation, and external integrations ([`#5`](https://github.com/Artic0din/DownStream/issues/5)).
 - **Both grab models:** DownStream supports scheduled missing-media downloads at provider release time ([`#15`](https://github.com/Artic0din/DownStream/issues/15), [`#17`](https://github.com/Artic0din/DownStream/issues/17)) alongside Sonarr- and Radarr-initiated grabs through an indexer and download-client pair ([`#18`](https://github.com/Artic0din/DownStream/issues/18), [`#19`](https://github.com/Artic0din/DownStream/issues/19)).
   Indexer searches describe available releases without creating jobs; download-client grabs create deduplicated jobs with a single import owner ([`#11`](https://github.com/Artic0din/DownStream/issues/11)).
-- **Runtime language and upstream divergence:** Runtime language selection belongs to the spike ([`#4`](https://github.com/Artic0din/DownStream/issues/4)) using real adapter checks rather than an upfront decision.
+- **Runtime language and upstream divergence:** The runtime spike ([`#4`](https://github.com/Artic0din/DownStream/issues/4)) selected **Pure Python 3.13** (`uv`, `asyncio`, `ruamel.yaml`, `pytest`) using real adapter checks, delegating media decryption and muxing to native binaries ([`docs/decisions.md`](docs/decisions.md), ADR-001).
   Upstream divergence from the consolidated repositories is accepted.
 
 ## Delivery order and gates
 
 Work proceeds one issue per focused feature branch and pull request, tracked in [`Artic0din/DownStream` issues](https://github.com/Artic0din/DownStream/issues):
 
-1. **Phase 1 — Project initialisation ([`#2`](https://github.com/Artic0din/DownStream/issues/2)):** Establish `LICENSE`, `README.md`, `AGENTS.md`, and `CHANGELOG.md`.
-2. **Phase 2 — Full seven-source feature audit ([`#3`](https://github.com/Artic0din/DownStream/issues/3)) [Next gate — hard stop]:** Inventory `unshackle`, `Unshacklarr`, `Molt`, `unidl`, the local DRMLAB `vinetrimmer` reference, Sonarr, and Radarr, including APIs, configuration keys, secret controls, and `*arr` contracts.
-   The language spike and all implementation phases remain blocked until Ryan marks every audited feature `keep`, `drop`, or `later` and reconciles downstream issue scopes.
-3. **Phase 3 — Runtime language spike ([`#4`](https://github.com/Artic0din/DownStream/issues/4)):** Select the runtime using real adapter checks against the approved audit scope.
-4. **Phases 4–18 — Core, pipeline, UI, and `*arr` integration ([`#5–#19`](https://github.com/Artic0din/DownStream/issues)):** Build the Docker spine, file-backed configuration, secret management, adapter loading and hot reload, DRM and media pipeline, deduplicated job queue, API-backed UI, Sonarr/Radarr clients, and indexer/download-client routes.
+1. **Phase 1 — Project initialisation ([`#2`](https://github.com/Artic0din/DownStream/issues/2)) [Complete]:** Establish `LICENSE`, `README.md`, `AGENTS.md`, and `CHANGELOG.md`.
+2. **Phase 2 — Full seven-source feature audit ([`#3`](https://github.com/Artic0din/DownStream/issues/3)) [Complete — hard-stop gate passed]:** Inventory `unshackle`, `Unshacklarr`, `Molt`, `unidl`, the local DRMLAB `vinetrimmer` reference, Sonarr, and Radarr, including APIs, configuration keys, secret controls, and `*arr` contracts.
+   Ryan marked all 103 inventory rows `keep`, `drop`, or `later` and downstream issue scopes were reconciled ([`docs/feature-inventory.md`](docs/feature-inventory.md)).
+3. **Phase 3 — Runtime language spike ([`#4`](https://github.com/Artic0din/DownStream/issues/4)) [Complete]:** Selected Pure Python 3.13 using real adapter checks against the approved audit scope ([`docs/decisions.md`](docs/decisions.md), ADR-001).
+4. **Phases 4–18 — Core, pipeline, UI, and `*arr` integration ([`#5–#19`](https://github.com/Artic0din/DownStream/issues)) [Next — starts with `#5`]:** Build the Docker spine, file-backed configuration, secret management, adapter loading and hot reload, DRM and media pipeline, deduplicated job queue, API-backed UI, Sonarr/Radarr clients, and indexer/download-client routes.
    Pre-cutover testing uses verified test-only isolation and ships with the scheduler disabled.
 5. **Phase 19 — Migration and cutover ([`#20`](https://github.com/Artic0din/DownStream/issues/20)):** Migrate retained state (including complete series settings, cookies, CDMs, and numbering mappings), verify parity, switch live traffic without duplicate grabs, and keep a tested rollback path.
+
+## Development
+
+The spike tests need [`uv`](https://docs.astral.sh/uv/), which installs Python 3.13 and the dependencies from [`pyproject.toml`](pyproject.toml):
+
+```sh
+uv run pytest
+```
+
+Without extra setup, the adapter checks that need `unshackle` and a Molt checkout are skipped.
+Set `DOWNSTREAM_MOLT_DIR` to a Molt checkout (with `unshackle` installed in the environment) to run the synthetic adapter checks, and add `DOWNSTREAM_LIVE_TESTS=1` to opt into the read-only live `AUBC` check, which needs AU network access.
 
 ## Preserved drafts
 

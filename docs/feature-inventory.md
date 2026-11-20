@@ -3,7 +3,7 @@
 > **AUDIT GATE SATISFIED ([`#3`](https://github.com/Artic0din/DownStream/issues/3)) — 2026-11-20:**
 > Ryan marked all **103/103** rows (`82 keep`, `6 later`, `15 drop`; 5 overrides from recommendations: `ADPT-19`, `DRM-06`, `PIPE-10`, `AUTO-11`, and `CFG-22` moved from `later` to `drop`).
 > Later issues [`#4–#20`](https://github.com/Artic0din/DownStream/issues) have been reconciled against these decisions, and three adapter batches ([`#23`](https://github.com/Artic0din/DownStream/issues/23), [`#24`](https://github.com/Artic0din/DownStream/issues/24), [`#25`](https://github.com/Artic0din/DownStream/issues/25)) are filed and dependency-linked between [`#12`](https://github.com/Artic0din/DownStream/issues/12) (adapter hot reload) and [`#20`](https://github.com/Artic0din/DownStream/issues/20) (cutover).
-> Phase 3 ([`#4`](https://github.com/Artic0din/DownStream/issues/4) — runtime language spike) is now unblocked once `#3` merges.
+> Phase 3 ([`#4`](https://github.com/Artic0din/DownStream/issues/4) — runtime language spike) is complete and selected Pure Python 3.13 ([`decisions.md`](decisions.md), ADR-001); Phase 4 ([`#5`](https://github.com/Artic0din/DownStream/issues/5)) is next.
 
 ## 1. Pinned source identities
 
@@ -252,4 +252,4 @@ Ryan's final `keep` / `drop` / `later` decisions across all **103 rows** (`82 ke
    - [`#24`](https://github.com/Artic0din/DownStream/issues/24) — `feat(adapters): add Australian SVOD adapters (STAN, BINGE, HAYU)` (`blockedBy: #23`)
    - [`#25`](https://github.com/Artic0din/DownStream/issues/25) — `feat(adapters): add global SVOD adapters (AMZN, ATVP, DSNP, HMAX, NF, PMTP)` (`blockedBy: #24`, blocks `#20`)
 4. **Retained `unidl` capabilities:** Live recording (`PIPE-10`), live/JustWatch settings (`CFG-22`), SABR/UMP (`PIPE-11`), WebM decrypt (`DRM-07`), music transcoding (`PIPE-12`), and non-Molt services (`ADPT-21`) are dropped; durable restart-safe resume checkpoints (`PIPE-04`) are folded directly into [`#10`](https://github.com/Artic0din/DownStream/issues/10) without extra issues.
-5. **Next unblocked phase:** Phase 3 ([`#4`](https://github.com/Artic0din/DownStream/issues/4) — runtime language spike) once `#3` merges.
+5. **Next unblocked phase:** Phase 3 ([`#4`](https://github.com/Artic0din/DownStream/issues/4) — runtime language spike), since completed in [`decisions.md`](decisions.md) (ADR-001); Phase 4 ([`#5`](https://github.com/Artic0din/DownStream/issues/5)) follows.
