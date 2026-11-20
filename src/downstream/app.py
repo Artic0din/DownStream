@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import platform
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response, status
@@ -11,6 +12,7 @@ from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel
 
 from downstream import __version__
+from downstream.adapters import AdapterError, AdapterLoader, DiscoveryResult
 from downstream.auth import require_arr_api_key, require_bearer_auth
 from downstream.config_store import (
     ConfigConflictError,
@@ -68,6 +70,19 @@ class CdmUploadRequest(BaseModel):
 
     format: CdmFormat
     content_b64: str
+
+
+class AdapterListResponse(BaseModel):
+    """Available external adapter tags discovered under `directories.services`."""
+
+    adapters: list[str]
+
+
+class AdapterDiscoverRequest(BaseModel):
+    """Title/URL discovery request for `POST /api/v1/adapters/{tag}/discover`."""
+
+    title: str
+    profile: str | None = None
 
 
 class SystemInfo(BaseModel):
@@ -277,6 +292,63 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
         except SecretNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    def _adapter_loader_and_cfg(tag: str | None = None) -> tuple[AdapterLoader, dict[str, Any]]:
+        snap = config_store.load()
+        services_path = Path(str(snap.config.get("directories", {}).get("services", "/config/services")))
+        loader = AdapterLoader(services_path, secret_store=secret_store)
+        adapter_cfg = snap.config.get("adapters", {}).get(tag, {}) if tag else {}
+        return loader, adapter_cfg if isinstance(adapter_cfg, dict) else {}
+
+    @api_v1.get(
+        "/adapters",
+        response_model=AdapterListResponse,
+        tags=["adapters"],
+        summary="List importable service adapters under the configured services directory",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_adapters() -> AdapterListResponse:
+        def _run() -> list[str]:
+            loader, _ = _adapter_loader_and_cfg()
+            return loader.list_adapters()
+
+        tags = await asyncio.to_thread(_run)
+        return AdapterListResponse(adapters=tags)
+
+    @api_v1.post(
+        "/adapters/{tag}/discover",
+        response_model=DiscoveryResult,
+        tags=["adapters"],
+        summary="Load an external adapter and discover title and track metadata",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def discover_adapter(tag: str, payload: AdapterDiscoverRequest) -> DiscoveryResult:
+        error_status = {
+            "not_found": status.HTTP_404_NOT_FOUND,
+            "auth_required": status.HTTP_401_UNAUTHORIZED,
+            "geo_blocked": status.HTTP_403_FORBIDDEN,
+            "load_failed": status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "invalid_manifest": status.HTTP_502_BAD_GATEWAY,
+            "upstream_error": status.HTTP_502_BAD_GATEWAY,
+        }
+
+        def _run() -> DiscoveryResult:
+            loader, adapter_cfg = _adapter_loader_and_cfg(tag)
+            profile = payload.profile or str(adapter_cfg.get("profile", "default"))
+            cookie_ref = adapter_cfg.get("cookie_ref")
+            extra_opts = adapter_cfg.get("options")
+            return loader.discover(
+                tag,
+                payload.title,
+                profile=profile,
+                cookie_ref=str(cookie_ref) if isinstance(cookie_ref, str) else None,
+                extra_config=extra_opts if isinstance(extra_opts, dict) else None,
+            )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except AdapterError as exc:
+            raise HTTPException(status_code=error_status[exc.code], detail=str(exc)) from None
 
     arr_router = APIRouter(
         prefix="/arr",

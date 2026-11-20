@@ -1,6 +1,48 @@
 {
   "components": {
     "schemas": {
+      "AdapterDiscoverRequest": {
+        "description": "Title/URL discovery request for `POST /api/v1/adapters/{tag}/discover`.",
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "AdapterDiscoverRequest",
+        "type": "object"
+      },
+      "AdapterListResponse": {
+        "description": "Available external adapter tags discovered under `directories.services`.",
+        "properties": {
+          "adapters": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Adapters",
+            "type": "array"
+          }
+        },
+        "required": [
+          "adapters"
+        ],
+        "title": "AdapterListResponse",
+        "type": "object"
+      },
       "ArrStatus": {
         "description": "Scope-verification status returned by `GET /api/v1/arr/status`.",
         "properties": {
@@ -166,6 +208,39 @@
           "writable"
         ],
         "title": "DirectoryCheck",
+        "type": "object"
+      },
+      "DiscoveryResult": {
+        "description": "Result of loading an adapter and querying title + track metadata.",
+        "properties": {
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
+          },
+          "service": {
+            "title": "Service",
+            "type": "string"
+          },
+          "titles": {
+            "items": {
+              "$ref": "#/components/schemas/TitleInfo"
+            },
+            "title": "Titles",
+            "type": "array"
+          },
+          "tracks": {
+            "$ref": "#/components/schemas/TrackSet"
+          }
+        },
+        "required": [
+          "service",
+          "titles",
+          "tracks"
+        ],
+        "title": "DiscoveryResult",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -348,6 +423,180 @@
         "title": "SystemInfo",
         "type": "object"
       },
+      "TitleInfo": {
+        "description": "Normalized title descriptor returned by an adapter.",
+        "properties": {
+          "episode": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode"
+          },
+          "episode_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode Name"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "default": "unknown",
+            "enum": [
+              "episode",
+              "movie",
+              "unknown"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "season": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Season"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "TitleInfo",
+        "type": "object"
+      },
+      "TrackInfo": {
+        "description": "Normalized media track descriptor.",
+        "properties": {
+          "codec": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codec"
+          },
+          "drm": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drm"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "video",
+              "audio",
+              "subtitle"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "url"
+        ],
+        "title": "TrackInfo",
+        "type": "object"
+      },
+      "TrackSet": {
+        "description": "Discovered video, audio, and subtitle tracks for a title.",
+        "properties": {
+          "audio": {
+            "items": {
+              "$ref": "#/components/schemas/TrackInfo"
+            },
+            "title": "Audio",
+            "type": "array"
+          },
+          "subtitles": {
+            "items": {
+              "$ref": "#/components/schemas/TrackInfo"
+            },
+            "title": "Subtitles",
+            "type": "array"
+          },
+          "videos": {
+            "items": {
+              "$ref": "#/components/schemas/TrackInfo"
+            },
+            "title": "Videos",
+            "type": "array"
+          }
+        },
+        "title": "TrackSet",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -416,6 +665,89 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/adapters": {
+      "get": {
+        "operationId": "list_adapters_api_v1_adapters_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdapterListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List importable service adapters under the configured services directory",
+        "tags": [
+          "adapters"
+        ]
+      }
+    },
+    "/api/v1/adapters/{tag}/discover": {
+      "post": {
+        "operationId": "discover_adapter_api_v1_adapters__tag__discover_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tag",
+            "required": true,
+            "schema": {
+              "title": "Tag",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdapterDiscoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Load an external adapter and discover title and track metadata",
+        "tags": [
+          "adapters"
+        ]
+      }
+    },
     "/api/v1/arr/status": {
       "get": {
         "operationId": "arr_status_api_v1_arr_status_get",
