@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from downstream.numbering import NumberingRule
 from downstream.queue import EnqueueResult, JobQueue, MediaIdentity
 
 
@@ -22,6 +23,7 @@ class SeriesScheduleRule:
     timezone: str = "Australia/Melbourne"
     release_delay_minutes: int = 0
     enabled: bool = True
+    numbering: NumberingRule | None = None
 
 
 @dataclass(frozen=True, slots=True)
