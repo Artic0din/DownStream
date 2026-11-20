@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DownStream — Control Console</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>DownStream</h1>
+      <span id="version-badge" class="badge">Disconnected</span>
+    </div>
+    <form id="auth-form" class="auth-form" autocomplete="off">
+      <label for="api-token-input" class="sr-only">Application Bearer Token</label>
+      <input
+        id="api-token-input"
+        type="password"
+        placeholder="Bearer API token"
+        required
+        autocomplete="off"
+      />
+      <button id="auth-submit" type="submit" class="btn primary">Connect</button>
+      <button id="auth-logout" type="button" class="btn" hidden>Sign out</button>
+    </form>
+  </header>
+
+  <div class="banners">
+    <div id="status-banner" class="banner info" aria-live="polite" hidden></div>
+    <div id="error-banner" class="banner error" role="alert" hidden></div>
+  </div>
+
+  <nav class="tabs" role="tablist" aria-label="DownStream sections">
+    <button id="tab-settings" role="tab" aria-selected="true" aria-controls="panel-settings" tabindex="0">Settings</button>
+    <button id="tab-secrets" role="tab" aria-selected="false" aria-controls="panel-secrets" tabindex="-1">Secrets</button>
+    <button id="tab-adapters" role="tab" aria-selected="false" aria-controls="panel-adapters" tabindex="-1">Adapters</button>
+    <button id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" tabindex="-1">Jobs</button>
+  </nav>
+
+  <main class="container">
+    <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
+      <div class="section-head">
+        <div>
+          <h2>Configuration</h2>
+          <p class="muted">Schema-driven settings backed directly by <code>config.yaml</code>. Hand edits and comments are preserved.</p>
+        </div>
+        <div class="actions">
+          <button id="reload-config-btn" type="button" class="btn">Reload from disk</button>
+          <button id="save-config-btn" type="button" class="btn primary">Save settings</button>
+        </div>
+      </div>
+      <div id="config-loading" class="empty-state">Connect with your Bearer API token to load settings.</div>
+      <form id="config-form" class="schema-form" hidden></form>
+    </section>
+
+    <section id="panel-secrets" role="tabpanel" aria-labelledby="tab-secrets" hidden>
+      <div class="section-head">
+        <div>
+          <h2>Private Secrets</h2>
+          <p class="muted">Write-only uploads stored as <code>0600</code> files. Secret values are never displayed or returned by the API.</p>
+        </div>
+        <button id="reload-secrets-btn" type="button" class="btn">Refresh list</button>
+      </div>
+
+      <div class="grid-3">
+        <form id="cred-form" class="card" autocomplete="off">
+          <h3>Store Credential</h3>
+          <label for="cred-name">Name</label>
+          <input id="cred-name" type="text" placeholder="e.g. sbs_search_api_key" required />
+          <label for="cred-value">Secret value / API key</label>
+          <input id="cred-value" type="password" placeholder="Optional if using username/password" autocomplete="new-password" />
+          <label for="cred-username">Username (optional)</label>
+          <input id="cred-username" type="text" autocomplete="off" />
+          <label for="cred-password">Password (optional)</label>
+          <input id="cred-password" type="password" autocomplete="new-password" />
+          <button id="cred-submit" type="submit" class="btn primary">Save credential</button>
+        </form>
+
+        <form id="cookie-form" class="card" autocomplete="off">
+          <h3>Upload Netscape Cookies</h3>
+          <label for="cookie-provider">Provider tag</label>
+          <input id="cookie-provider" type="text" placeholder="e.g. SEVEN" required />
+          <label for="cookie-content">Netscape cookies.txt content</label>
+          <textarea id="cookie-content" rows="5" placeholder="# Netscape HTTP Cookie File" required></textarea>
+          <button id="cookie-submit" type="submit" class="btn primary">Save cookies</button>
+        </form>
+
+        <form id="cdm-form" class="card" autocomplete="off">
+          <h3>Upload CDM (.wvd / .prd)</h3>
+          <label for="cdm-name">CDM name</label>
+          <input id="cdm-name" type="text" placeholder="e.g. wvd_main" required />
+          <label for="cdm-format">Format</label>
+          <select id="cdm-format">
+            <option value="wvd">Widevine (.wvd)</option>
+            <option value="prd">PlayReady (.prd)</option>
+          </select>
+          <label for="cdm-file">Device file</label>
+          <input id="cdm-file" type="file" accept=".wvd,.prd" required />
+          <button id="cdm-submit" type="submit" class="btn primary">Upload CDM</button>
+        </form>
+      </div>
+
+      <h3>Stored references</h3>
+      <div id="secrets-empty" class="empty-state">No secrets stored yet.</div>
+      <table id="secrets-table" class="data-table" hidden>
+        <thead>
+          <tr><th>Kind</th><th>Name</th><th>Config Reference</th><th>Size</th><th>Action</th></tr>
+        </thead>
+        <tbody id="secrets-tbody"></tbody>
+      </table>
+    </section>
+
+    <section id="panel-adapters" role="tabpanel" aria-labelledby="tab-adapters" hidden>
+      <div class="section-head">
+        <div>
+          <h2>Service Adapters</h2>
+          <p class="muted">External Python adapters loaded from <code>directories.services</code> with same-PID hot reload.</p>
+        </div>
+        <button id="reload-adapters-btn" type="button" class="btn">Refresh adapters</button>
+      </div>
+      <div id="adapters-empty" class="empty-state">No adapters discovered yet.</div>
+      <ul id="adapters-list" class="adapter-grid" hidden></ul>
+    </section>
+
+    <section id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+      <div class="section-head">
+        <div>
+          <h2>Job Queue</h2>
+          <p class="muted">Deduplicated scheduled and *arr grabs with single import ownership.</p>
+        </div>
+        <button id="reload-jobs-btn" type="button" class="btn">Refresh jobs</button>
+      </div>
+      <div id="jobs-empty" class="empty-state">No jobs in queue.</div>
+      <table id="jobs-table" class="data-table" hidden>
+        <thead>
+          <tr><th>ID</th><th>Service</th><th>Title</th><th>Origin / Owner</th><th>State</th><th>Checkpoint</th><th>Action</th></tr>
+        </thead>
+        <tbody id="jobs-tbody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
