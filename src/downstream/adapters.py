@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib
 import re
+import shutil
 import sys
-from collections.abc import Mapping
+import threading
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -74,6 +77,82 @@ class DiscoveryResult(BaseModel):
     titles: list[TitleInfo]
     tracks: TrackSet
     headers: dict[str, str] = Field(default_factory=dict)
+
+
+class ReloadResult(BaseModel):
+    """Result of hot-reloading an external service adapter in the running process."""
+
+    service: str
+    reloaded: Literal[True] = True
+    generation: int
+    evicted_modules: list[str]
+
+
+class _ServiceFence:
+    """Reader/writer gate ensuring reloads wait for in-flight jobs on the same service tag."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self._reader_threads: dict[int, int] = {}
+        self.generation = 0
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._reader_threads.get(tid, 0) > 0:
+                self._reader_threads[tid] += 1
+            else:
+                while self._writer or self._waiting_writers > 0:
+                    self._cond.wait()
+                self._readers += 1
+                self._reader_threads[tid] = 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                depth = self._reader_threads.get(tid, 1) - 1
+                if depth <= 0:
+                    self._reader_threads.pop(tid, None)
+                    self._readers -= 1
+                    if self._readers == 0:
+                        self._cond.notify_all()
+                else:
+                    self._reader_threads[tid] = depth
+
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+_FENCES_GUARD = threading.Lock()
+_SERVICE_FENCES: dict[tuple[Path, str], _ServiceFence] = {}
+
+
+def _fence_for(root: Path, tag: str) -> _ServiceFence:
+    key = (root.resolve(), tag)
+    with _FENCES_GUARD:
+        fence = _SERVICE_FENCES.get(key)
+        if fence is None:
+            fence = _ServiceFence()
+            _SERVICE_FENCES[key] = fence
+        return fence
 
 
 def _validate_tag(tag: str) -> str:
@@ -180,6 +259,70 @@ class AdapterLoader:
     def services_dir(self) -> Path:
         return self._services_dir
 
+    @contextmanager
+    def use_adapter(self, tag: str) -> Iterator[None]:
+        """Acquire a shared in-flight lease on `tag` so reloads wait until this work finishes."""
+        safe = _validate_tag(tag)
+        fence = _fence_for(self._services_dir, safe)
+        with fence.read():
+            yield
+
+    def reload_package(
+        self,
+        tag: str,
+        *,
+        reload_shared_helpers: bool = True,
+        clear_pycache: bool = True,
+    ) -> ReloadResult:
+        """Hot-reload `<services_dir>/<tag>` in-place for the next job without restarting."""
+        safe = _validate_tag(tag)
+        root = self._services_dir.resolve()
+        pkg_dir = root / safe
+        if not (pkg_dir / "__init__.py").is_file():
+            raise AdapterError("not_found", f"Adapter {safe!r} not found under configured services directory")
+
+        fence = _fence_for(root, safe)
+        with fence.write():
+            prefix = f"{safe}."
+            to_evict: list[str] = []
+            for mod_name, mod_obj in list(sys.modules.items()):
+                if mod_name == safe or mod_name.startswith(prefix):
+                    to_evict.append(mod_name)
+                elif reload_shared_helpers and _module_is_under(mod_obj, root):
+                    mod_file = getattr(mod_obj, "__file__", None)
+                    if mod_file and Path(mod_file).resolve().parent == root:
+                        to_evict.append(mod_name)
+
+            saved = {name: sys.modules[name] for name in to_evict if name in sys.modules}
+            try:
+                if clear_pycache:
+                    for pycache in list(pkg_dir.rglob("__pycache__")):
+                        shutil.rmtree(pycache)
+                    root_pycache = root / "__pycache__"
+                    if reload_shared_helpers and root_pycache.is_dir():
+                        shutil.rmtree(root_pycache)
+
+                for mod_name in to_evict:
+                    sys.modules.pop(mod_name, None)
+
+                importlib.invalidate_caches()
+                self.load_package(safe)
+                fence.generation += 1
+                return ReloadResult(
+                    service=safe,
+                    generation=fence.generation,
+                    evicted_modules=sorted(set(to_evict)),
+                )
+            except Exception as exc:
+                # Roll back previous module references so failed reloads do not corrupt runtime state.
+                for mod_name in list(sys.modules):
+                    if mod_name == safe or mod_name.startswith(prefix):
+                        sys.modules.pop(mod_name, None)
+                sys.modules.update(saved)
+                if isinstance(exc, AdapterError):
+                    raise
+                raise AdapterError("load_failed", f"Failed to reload adapter {safe!r}: {exc}") from None
+
     def list_adapters(self) -> list[str]:
         """Return sorted adapter tags that contain an importable `__init__.py`."""
         if not self._services_dir.is_dir():
@@ -204,6 +347,13 @@ class AdapterLoader:
             prefix = f"{safe}."
             for mod_name in [n for n in list(sys.modules) if n == safe or n.startswith(prefix)]:
                 del sys.modules[mod_name]
+
+        # Also evict any root-level helper module shadowing a `.py` file in this services root.
+        for helper_py in root.glob("*.py"):
+            helper_name = helper_py.stem
+            helper_mod = sys.modules.get(helper_name)
+            if helper_mod is not None and not _module_is_under(helper_mod, root):
+                del sys.modules[helper_name]
 
         root_str = str(root)
         if root_str in sys.path:
@@ -254,65 +404,68 @@ class AdapterLoader:
         extra_config: Mapping[str, Any] | None = None,
     ) -> DiscoveryResult:
         """Load `<tag>` and discover titles and tracks for `title`."""
-        module, cfg = self.load_package(tag)
-        adapter_cls = getattr(module, tag, None)
-        if adapter_cls is None:
-            raise AdapterError("load_failed", f"Adapter module {tag!r} does not define class {tag}")
+        with self.use_adapter(tag):
+            module, cfg = self.load_package(tag)
+            adapter_cls = getattr(module, tag, None)
+            if adapter_cls is None:
+                raise AdapterError("load_failed", f"Adapter module {tag!r} does not define class {tag}")
 
-        merged_cfg = {**cfg, **(dict(extra_config) if extra_config else {})}
-        cookies = self._resolve_cookie_text(cookie_ref)
+            merged_cfg = {**cfg, **(dict(extra_config) if extra_config else {})}
+            cookies = self._resolve_cookie_text(cookie_ref)
 
-        # Path 1: DownStream native adapter protocol (`discover(query)`).
-        if hasattr(adapter_cls, "discover") and callable(adapter_cls.discover):
-            try:
-                instance = adapter_cls(config=merged_cfg, cookies=cookies)
-                raw_result = instance.discover(title)
-                titles = [TitleInfo.model_validate(item) for item in raw_result.get("titles", [])]
-                tracks = TrackSet.model_validate(raw_result.get("tracks", {}))
-            except Exception as exc:
-                raise _classify_exception(exc, tag) from None
-            if not titles:
-                raise AdapterError("not_found", f"{tag}: no titles found for {title!r}")
-            return DiscoveryResult(service=tag, titles=titles, tracks=tracks)
-
-        # Path 2: Unmodified unshackle/Molt Service subclass (`cli`, `get_titles`, `get_tracks`).
-        if hasattr(adapter_cls, "cli") and hasattr(adapter_cls, "get_titles"):
-            try:
-                import click
-
-                ctx = click.Context(adapter_cls.cli)
-                ctx.obj = SimpleNamespace(
-                    config=merged_cfg,
-                    cdm=None,
-                    proxy_providers=[],
-                    profile=profile,
-                )
-                svc = adapter_cls(ctx, title)
-                raw_titles = list(svc.get_titles())
-                if not raw_titles:
+            # Path 1: DownStream native adapter protocol (`discover(query)`).
+            if hasattr(adapter_cls, "discover") and callable(adapter_cls.discover):
+                try:
+                    instance = adapter_cls(config=merged_cfg, cookies=cookies)
+                    raw_result = instance.discover(title)
+                    titles = [TitleInfo.model_validate(item) for item in raw_result.get("titles", [])]
+                    tracks = TrackSet.model_validate(raw_result.get("tracks", {}))
+                except Exception as exc:
+                    raise _classify_exception(exc, tag) from None
+                if not titles:
                     raise AdapterError("not_found", f"{tag}: no titles found for {title!r}")
-                first_raw = raw_titles[0]
-                raw_tracks = svc.get_tracks(first_raw)
-                titles = [_normalize_unshackle_title(t) for t in raw_titles]
-                tracks = TrackSet(
-                    videos=[
-                        _normalize_unshackle_track(v, "video") for v in getattr(raw_tracks, "videos", [])
-                    ],
-                    audio=[_normalize_unshackle_track(a, "audio") for a in getattr(raw_tracks, "audio", [])],
-                    subtitles=[
-                        _normalize_unshackle_track(s, "subtitle")
-                        for s in getattr(raw_tracks, "subtitles", [])
-                    ],
-                )
-                safe_headers: dict[str, str] = {}
-                sess_headers = getattr(getattr(svc, "session", None), "headers", None)
-                if isinstance(sess_headers, Mapping):
-                    for hdr_key in ("User-Agent", "Referer", "Origin"):
-                        for k, v in sess_headers.items():
-                            if str(k).lower() == hdr_key.lower() and v:
-                                safe_headers[hdr_key] = str(v)
-                return DiscoveryResult(service=tag, titles=titles, tracks=tracks, headers=safe_headers)
-            except Exception as exc:
-                raise _classify_exception(exc, tag) from None
+                return DiscoveryResult(service=tag, titles=titles, tracks=tracks)
 
-        raise AdapterError("load_failed", f"Adapter {tag!r} does not implement a supported contract")
+            # Path 2: Unmodified unshackle/Molt Service subclass (`cli`, `get_titles`, `get_tracks`).
+            if hasattr(adapter_cls, "cli") and hasattr(adapter_cls, "get_titles"):
+                try:
+                    import click
+
+                    ctx = click.Context(adapter_cls.cli)
+                    ctx.obj = SimpleNamespace(
+                        config=merged_cfg,
+                        cdm=None,
+                        proxy_providers=[],
+                        profile=profile,
+                    )
+                    svc = adapter_cls(ctx, title)
+                    raw_titles = list(svc.get_titles())
+                    if not raw_titles:
+                        raise AdapterError("not_found", f"{tag}: no titles found for {title!r}")
+                    first_raw = raw_titles[0]
+                    raw_tracks = svc.get_tracks(first_raw)
+                    titles = [_normalize_unshackle_title(t) for t in raw_titles]
+                    tracks = TrackSet(
+                        videos=[
+                            _normalize_unshackle_track(v, "video") for v in getattr(raw_tracks, "videos", [])
+                        ],
+                        audio=[
+                            _normalize_unshackle_track(a, "audio") for a in getattr(raw_tracks, "audio", [])
+                        ],
+                        subtitles=[
+                            _normalize_unshackle_track(s, "subtitle")
+                            for s in getattr(raw_tracks, "subtitles", [])
+                        ],
+                    )
+                    safe_headers: dict[str, str] = {}
+                    sess_headers = getattr(getattr(svc, "session", None), "headers", None)
+                    if isinstance(sess_headers, Mapping):
+                        for hdr_key in ("User-Agent", "Referer", "Origin"):
+                            for k, v in sess_headers.items():
+                                if str(k).lower() == hdr_key.lower() and v:
+                                    safe_headers[hdr_key] = str(v)
+                    return DiscoveryResult(service=tag, titles=titles, tracks=tracks, headers=safe_headers)
+                except Exception as exc:
+                    raise _classify_exception(exc, tag) from None
+
+            raise AdapterError("load_failed", f"Adapter {tag!r} does not implement a supported contract")
