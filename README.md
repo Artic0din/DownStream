@@ -66,6 +66,15 @@ DOWNSTREAM_MOLT_DIR=/path/to/Molt uv run --no-sync pytest
 
 Add `DOWNSTREAM_LIVE_TESTS=1` to opt into the read-only live `AUBC` check, which needs AU network access.
 
+## Supported media pipeline paths
+
+Per the finalized Phase 2 audit (`#3`, `docs/feature-inventory.md`):
+
+- **Manifests (`PIPE-01`):** Static MPEG-DASH (`.mpd`) and HLS (`.m3u8`). Live/dynamic recording (`PIPE-10`), SABR/UMP (`PIPE-11`), and music transcoding (`PIPE-12`) are dropped; Smooth Streaming / ISM (`PIPE-02`) and post-processing hooks (`PIPE-13`) remain deferred.
+- **Downloads & resume (`PIPE-03`, `PIPE-04`, `PIPE-09`):** Bounded concurrent segment downloads with durable JSON checkpoints and per-service/global proxy routing.
+- **DRM (`DRM-01`–`DRM-05`):** Local Widevine (`.wvd`) and PlayReady (`.prd`), standard HLS `AES-128`/ClearKey, `shaka-packager` 2.6.1 / Bento4 `mp4decrypt`, and `0600` SQLite content-key vault.
+- **Subtitles, chapters, HDR, naming (`PIPE-05`–`PIPE-08`):** WebVTT/TTML/SRT normalization, FFMETADATA chapters, `dovi_tool` / `hdr10plus_tool` metadata preservation, MKV/MP4 muxing, and filesystem-safe scene-style naming.
+
 ## Preserved drafts
 
 Two earlier drafts exist and are intentionally preserved untouched rather than reset, replaced, or adopted wholesale:
