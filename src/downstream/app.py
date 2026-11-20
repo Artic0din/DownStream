@@ -9,6 +9,8 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.openapi.utils import get_openapi
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from downstream import __version__
@@ -504,6 +506,14 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
 
     api_v1.include_router(arr_router)
     app.include_router(api_v1)
+
+    static_dir = Path(__file__).resolve().parent / "static"
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+        @app.get("/", include_in_schema=False)
+        async def web_ui_index() -> FileResponse:
+            return FileResponse(static_dir / "index.html", media_type="text/html; charset=utf-8")
 
     def custom_openapi() -> dict[str, Any]:
         if app.openapi_schema is not None:
