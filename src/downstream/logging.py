@@ -11,7 +11,7 @@ from urllib.parse import unquote_plus
 from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
 SENSITIVE_QUERY_KEYS = frozenset({"apikey", "api_key", "token", "access_token"})
-_QUERY_STRING_RE = re.compile(r"\?([^\s#\"']+)")
+_QUERY_STRING_RE = re.compile(r"\?([^\s#]+)")
 
 
 def _redact_query_match(match: re.Match[str]) -> str:

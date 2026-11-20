@@ -249,6 +249,8 @@ def test_uvicorn_access_log_redacts_query_secrets() -> None:
         f"/api/v1/arr/status?apikey={ARR_KEY}&foo=bar",
         f"/api/v1/arr/status?%61pikey={ARR_KEY}&foo=bar",
         f"/api/v1/arr/status?foo=1&%41%50%49%4B%45%59={ARR_KEY}==",
+        f"/api/v1/arr/status?foo='&apikey={ARR_KEY}",
+        f'/api/v1/arr/status?foo="&apikey={ARR_KEY}',
     ):
         record = logging.LogRecord(
             name="uvicorn.access",
