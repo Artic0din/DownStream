@@ -1,0 +1,8 @@
+endpoints:
+  pair: https://auth.pr.sbsod.com/device
+  catalogue: https://catalogue.pr.sbsod.com/tv-series/{slug}
+  playback: https://playback.pr.sbsod.com/stream/{id}
+  search: https://content-search.pr.sbsod.com/catalogue
+
+# Manage the search API key via SecretStore (`secret://credentials/sbs_search_api_key`).
+search_api_key_ref: secret://credentials/sbs_search_api_key

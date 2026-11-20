@@ -1,0 +1,14 @@
+login_url: https://login.nine.com.au
+client_id: 9nowdevice
+approval_url: https://www.9now.com.au/activate
+
+brightcove:
+  account_id: "4460760524001"
+  player_id: default
+
+endpoints:
+  pair: https://login.nine.com.au/device
+  playback: https://edge.api.brightcove.com/playback/v1/accounts/{account_id}/videos/{video_id}
+  show: https://tv-api.9now.com.au/v2/pages/tv-series/{show}?device=web
+  season_episodes: https://tv-api.9now.com.au/v2/pages/tv-series/{show}/seasons/{season}/episodes?device=web&take=500
+  search: https://tv-api.9now.com.au/v2/pages/search?device=web
