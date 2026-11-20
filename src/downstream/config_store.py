@@ -120,6 +120,16 @@ class PipelineConfig(BaseModel):
     service_proxies: dict[str, str] = Field(default_factory=dict)
 
 
+class QueueConfig(BaseModel):
+    """Job queue concurrency, retry, and persistence settings."""
+
+    model_config = ConfigDict(extra="allow")
+
+    max_concurrent_jobs: int = Field(default=2, ge=1, le=16)
+    retry_limit: int = Field(default=3, ge=0, le=20)
+    db_path: str = Field(default="/data/jobs.db", min_length=1)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -131,6 +141,7 @@ class AppConfig(BaseModel):
     directories: DirectoriesConfig = Field(default_factory=DirectoriesConfig)
     drm: DrmConfig = Field(default_factory=DrmConfig)
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
+    queue: QueueConfig = Field(default_factory=QueueConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
