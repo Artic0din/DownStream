@@ -1,20 +1,55 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
 [project]
 name = "downstream"
-version = "0.0.0"
+version = "0.1.0"
 description = "Private Docker application consolidating unshackle, Unshacklarr, and Molt."
+readme = "README.md"
 requires-python = ">=3.13,<3.15"
 dependencies = [
+    "fastapi>=0.115,<1",
     "ruamel.yaml>=0.18.6,<0.19",
+    "uvicorn>=0.34,<1",
 ]
+
+[project.scripts]
+downstream = "downstream.cli:main"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28,<1",
+    "mypy>=1.15,<2",
     "pytest>=8.3,<10",
+    "ruff>=0.11,<1",
 ]
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/downstream"]
+
 [tool.pytest.ini_options]
-pythonpath = ["tests/spike"]
+pythonpath = ["src", "tests/spike"]
 testpaths = ["tests"]
 markers = [
     "live: opt-in live provider check (requires DOWNSTREAM_LIVE_TESTS=1 and AU network)",
 ]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 110
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["downstream", "spike_helpers"]
+
+[tool.mypy]
+python_version = "3.13"
+mypy_path = "src"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+packages = ["downstream"]

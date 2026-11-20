@@ -1,0 +1,60 @@
+"""Logging configuration that redacts sensitive query parameters from HTTP access logs."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+from typing import Any
+
+from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
+
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:apikey|api_key|token|access_token)=)([^&\s#]+)",
+    re.IGNORECASE,
+)
+
+
+def redact_sensitive_query_params(value: str) -> str:
+    """Replace sensitive query-parameter values (e.g. `apikey=...`) with `REDACTED`."""
+    return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", value)
+
+
+class RedactQuerySecretsFilter(logging.Filter):
+    """Logging filter that strips sensitive query values from log messages and format arguments."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_sensitive_query_params(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_sensitive_query_params(arg) if isinstance(arg, str) else arg for arg in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                k: redact_sensitive_query_params(v) if isinstance(v, str) else v
+                for k, v in record.args.items()
+            }
+        return True
+
+
+def build_uvicorn_log_config(log_level: str) -> dict[str, Any]:
+    """Build a Uvicorn logging config with query-secret redaction attached to `uvicorn.access`."""
+    config: dict[str, Any] = copy.deepcopy(UVICORN_LOGGING_CONFIG)
+    filters = config.setdefault("filters", {})
+    filters["redact_query_secrets"] = {"()": "downstream.logging.RedactQuerySecretsFilter"}
+
+    access_handler = config.get("handlers", {}).get("access")
+    if isinstance(access_handler, dict):
+        handler_filters = list(access_handler.get("filters", []))
+        if "redact_query_secrets" not in handler_filters:
+            handler_filters.append("redact_query_secrets")
+        access_handler["filters"] = handler_filters
+
+    level_name = log_level.upper()
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        logger_cfg = config.get("loggers", {}).get(logger_name)
+        if isinstance(logger_cfg, dict):
+            logger_cfg["level"] = level_name
+
+    return config

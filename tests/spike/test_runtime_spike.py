@@ -186,7 +186,9 @@ def test_same_pid_hot_reload_defeats_mtime_cache_trap_and_reloads_shared_helpers
         sys.modules.pop("spike_shared_util", None)
 
 
-@pytest.mark.skipif(not _has_unshackle() or _molt_dir() is None, reason="Requires unshackle and DOWNSTREAM_MOLT_DIR")
+@pytest.mark.skipif(
+    not _has_unshackle() or _molt_dir() is None, reason="Requires unshackle and DOWNSTREAM_MOLT_DIR"
+)
 def test_unmodified_molt_adapters_signin_licence_hot_reload_and_real_yaml(tmp_path: Path) -> None:
     import click
     import unshackle.core.service
@@ -199,7 +201,9 @@ def test_unmodified_molt_adapters_signin_licence_hot_reload_and_real_yaml(tmp_pa
     assert upstream_yaml.is_file()
     real_copy = tmp_path / "unshackle-example.yaml"
     shutil.copy(upstream_yaml, real_copy)
-    before_comments = [line for line in real_copy.read_text(encoding="utf-8").splitlines() if line.lstrip().startswith("#")]
+    before_comments = [
+        line for line in real_copy.read_text(encoding="utf-8").splitlines() if line.lstrip().startswith("#")
+    ]
     before_keys = list(YAML(typ="rt").load(real_copy.read_text(encoding="utf-8")).keys())
 
     update_yaml_preserving(real_copy, {"tag": "DSGRP", "cdm": {"default": "WVD_2"}})
