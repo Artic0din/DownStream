@@ -29,7 +29,14 @@ def test_openapi_describes_shipped_routes_and_auth_and_matches_committed_contrac
 
     # Shipped routes present
     paths = schema["paths"]
-    assert set(paths.keys()) == {"/health", "/api/v1/health", "/api/v1/system", "/api/v1/arr/status"}
+    assert set(paths.keys()) == {
+        "/health",
+        "/api/v1/health",
+        "/api/v1/system",
+        "/api/v1/config",
+        "/api/v1/config/schema",
+        "/api/v1/arr/status",
+    }
 
     # Security schemes present and properly scoped
     schemes = schema["components"]["securitySchemes"]
@@ -45,6 +52,9 @@ def test_openapi_describes_shipped_routes_and_auth_and_matches_committed_contrac
     assert "security" not in paths["/health"]["get"]
     assert paths["/api/v1/health"]["get"]["security"] == [{"BearerAuth": []}]
     assert paths["/api/v1/system"]["get"]["security"] == [{"BearerAuth": []}]
+    assert paths["/api/v1/config"]["get"]["security"] == [{"BearerAuth": []}]
+    assert paths["/api/v1/config"]["put"]["security"] == [{"BearerAuth": []}]
+    assert paths["/api/v1/config/schema"]["get"]["security"] == [{"BearerAuth": []}]
     assert paths["/api/v1/arr/status"]["get"]["security"] == [
         {"ArrApiKeyHeader": []},
         {"ArrApiKeyQuery": []},

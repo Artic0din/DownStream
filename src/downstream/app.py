@@ -6,14 +6,33 @@ import asyncio
 import platform
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, FastAPI, Query, Response, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel
 
 from downstream import __version__
 from downstream.auth import require_arr_api_key, require_bearer_auth
+from downstream.config_store import (
+    ConfigConflictError,
+    ConfigStore,
+    ConfigValidationError,
+)
 from downstream.health import HealthReport, collect_health
 from downstream.settings import RuntimeSettings
+
+
+class ConfigResponse(BaseModel):
+    """Versioned, secret-safe configuration snapshot returned by `/api/v1/config`."""
+
+    version: str
+    config: dict[str, Any]
+
+
+class ConfigUpdateRequest(BaseModel):
+    """Optimistically locked partial update request for `PUT /api/v1/config`."""
+
+    expected_version: str
+    updates: dict[str, Any]
 
 
 class SystemInfo(BaseModel):
@@ -52,6 +71,8 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
         redoc_url=None,
     )
     app.state.settings = settings
+    config_store = ConfigStore(settings.config_dir / "config.yaml")
+    app.state.config_store = config_store
 
     @app.get(
         "/health",
@@ -108,6 +129,45 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
             arr_key_configured=settings.arr_key_configured,
             scopes=["application", "arr"],
         )
+
+    @api_v1.get(
+        "/config",
+        response_model=ConfigResponse,
+        tags=["config"],
+        summary="Read file-backed configuration and optimistic-lock version (references only, no secrets)",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_config() -> ConfigResponse:
+        try:
+            snap = await asyncio.to_thread(config_store.load)
+        except ConfigValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+        return ConfigResponse(version=snap.version, config=snap.config)
+
+    @api_v1.get(
+        "/config/schema",
+        tags=["config"],
+        summary="Return JSON Schema for typed DownStream configuration",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_config_schema() -> dict[str, Any]:
+        return config_store.schema()
+
+    @api_v1.put(
+        "/config",
+        response_model=ConfigResponse,
+        tags=["config"],
+        summary="Apply validated partial configuration updates atomically with conflict detection",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def put_config(payload: ConfigUpdateRequest) -> ConfigResponse:
+        try:
+            snap = await asyncio.to_thread(config_store.update, payload.expected_version, payload.updates)
+        except ConfigConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        except ConfigValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+        return ConfigResponse(version=snap.version, config=snap.config)
 
     arr_router = APIRouter(
         prefix="/arr",
