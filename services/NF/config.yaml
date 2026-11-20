@@ -1,0 +1,2 @@
+endpoints:
+  metadata: https://netflix.example/metadata/{id}

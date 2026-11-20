@@ -1,0 +1,2 @@
+endpoints:
+  content: https://hmax.example/content/{slug}

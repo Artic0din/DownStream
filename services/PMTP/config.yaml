@@ -1,0 +1,4 @@
+platform: INTL
+endpoints:
+  shows: https://intl.paramountplus.com/shows/{slug}
+  irdeto: https://intl.paramountplus.com/irdeto/{id}

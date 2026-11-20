@@ -1,0 +1,4 @@
+region: FE
+endpoints:
+  catalog: https://atv-ps-fe.amazon.com/cdp/catalog/GetPlaybackResources
+  playback: https://atv-ps-fe.amazon.com/cdp/playback/GetPlaybackResources

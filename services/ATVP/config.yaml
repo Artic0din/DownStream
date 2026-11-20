@@ -1,0 +1,2 @@
+endpoints:
+  content: https://uts-api.itunes.apple.com/uts/v3/shows/{id}
