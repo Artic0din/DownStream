@@ -18,6 +18,14 @@ from downstream.config_store import (
     ConfigValidationError,
 )
 from downstream.health import HealthReport, collect_health
+from downstream.secrets_store import (
+    CdmFormat,
+    SecretKind,
+    SecretMetadata,
+    SecretNotFoundError,
+    SecretStore,
+    SecretValidationError,
+)
 from downstream.settings import RuntimeSettings
 
 
@@ -33,6 +41,33 @@ class ConfigUpdateRequest(BaseModel):
 
     expected_version: str
     updates: dict[str, Any]
+
+
+class SecretListResponse(BaseModel):
+    """Metadata-only listing of stored credentials, cookies, and CDMs."""
+
+    items: list[SecretMetadata]
+
+
+class CredentialUploadRequest(BaseModel):
+    """Write-only credential upload payload."""
+
+    value: str | None = None
+    username: str | None = None
+    password: str | None = None
+
+
+class CookieUploadRequest(BaseModel):
+    """Write-only Netscape cookie jar upload payload."""
+
+    content: str
+
+
+class CdmUploadRequest(BaseModel):
+    """Write-only Widevine (.wvd) or PlayReady (.prd) CDM upload payload."""
+
+    format: CdmFormat
+    content_b64: str
 
 
 class SystemInfo(BaseModel):
@@ -72,7 +107,9 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
     )
     app.state.settings = settings
     config_store = ConfigStore(settings.config_dir / "config.yaml")
+    secret_store = SecretStore(settings.config_dir / "secrets")
     app.state.config_store = config_store
+    app.state.secret_store = secret_store
 
     @app.get(
         "/health",
@@ -168,6 +205,78 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
         except ConfigValidationError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
         return ConfigResponse(version=snap.version, config=snap.config)
+
+    @api_v1.get(
+        "/secrets",
+        response_model=SecretListResponse,
+        tags=["secrets"],
+        summary="List stored credentials, cookies, and CDMs (safe metadata and references only)",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_secrets() -> SecretListResponse:
+        items = await asyncio.to_thread(secret_store.list_metadata)
+        return SecretListResponse(items=items)
+
+    @api_v1.put(
+        "/secrets/credentials/{name}",
+        response_model=SecretMetadata,
+        tags=["secrets"],
+        summary="Store or replace a private credential entry (write-only)",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def put_credential(name: str, payload: CredentialUploadRequest) -> SecretMetadata:
+        try:
+            return await asyncio.to_thread(
+                secret_store.put_credential,
+                name,
+                value=payload.value,
+                username=payload.username,
+                password=payload.password,
+            )
+        except SecretValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+
+    @api_v1.put(
+        "/secrets/cookies/{provider}",
+        response_model=SecretMetadata,
+        tags=["secrets"],
+        summary="Store or replace a provider Netscape cookie file (write-only)",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def put_cookies(provider: str, payload: CookieUploadRequest) -> SecretMetadata:
+        try:
+            return await asyncio.to_thread(secret_store.put_cookies, provider, payload.content)
+        except SecretValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+
+    @api_v1.put(
+        "/secrets/cdms/{name}",
+        response_model=SecretMetadata,
+        tags=["secrets"],
+        summary="Store or replace a Widevine (.wvd) or PlayReady (.prd) CDM file (write-only)",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def put_cdm(name: str, payload: CdmUploadRequest) -> SecretMetadata:
+        try:
+            return await asyncio.to_thread(secret_store.put_cdm, name, payload.format, payload.content_b64)
+        except SecretValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+
+    @api_v1.delete(
+        "/secrets/{kind}/{name}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        tags=["secrets"],
+        summary="Delete a stored credential, cookie file, or CDM",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_secret(kind: SecretKind, name: str) -> Response:
+        try:
+            await asyncio.to_thread(secret_store.delete, kind, name)
+        except SecretValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+        except SecretNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     arr_router = APIRouter(
         prefix="/arr",

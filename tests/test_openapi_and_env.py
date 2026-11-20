@@ -35,6 +35,11 @@ def test_openapi_describes_shipped_routes_and_auth_and_matches_committed_contrac
         "/api/v1/system",
         "/api/v1/config",
         "/api/v1/config/schema",
+        "/api/v1/secrets",
+        "/api/v1/secrets/credentials/{name}",
+        "/api/v1/secrets/cookies/{provider}",
+        "/api/v1/secrets/cdms/{name}",
+        "/api/v1/secrets/{kind}/{name}",
         "/api/v1/arr/status",
     }
 
