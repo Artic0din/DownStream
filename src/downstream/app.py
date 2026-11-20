@@ -7,7 +7,7 @@ import platform
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,6 +22,13 @@ from downstream.config_store import (
     ConfigValidationError,
 )
 from downstream.health import HealthReport, collect_health
+from downstream.newznab import (
+    ReleaseCache,
+    ReleaseDescriptor,
+    encode_stub_nzb,
+    render_caps_xml,
+    render_rss_xml,
+)
 from downstream.queue import JobQueue, MediaIdentity, MediaType, RequestOrigin
 from downstream.secrets_store import (
     CdmFormat,
@@ -155,9 +162,11 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
     config_store = ConfigStore(settings.config_dir / "config.yaml")
     secret_store = SecretStore(settings.config_dir / "secrets")
     job_queue = JobQueue(settings.data_dir / "jobs.db")
+    release_cache = ReleaseCache()
     app.state.config_store = config_store
     app.state.secret_store = secret_store
     app.state.job_queue = job_queue
+    app.state.release_cache = release_cache
 
     @app.get(
         "/health",
@@ -494,14 +503,97 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
     @arr_router.get(
         "/status",
         response_model=ArrStatus,
-        summary="Dedicated `*arr` scope probe (indexer and download-client routes arrive in later phases)",
+        summary="Dedicated `*arr` scope probe",
     )
     async def arr_status() -> ArrStatus:
         return ArrStatus(
             scope="arr",
             status="ready",
-            indexer_enabled=False,
+            indexer_enabled=True,
             download_client_enabled=False,
+        )
+
+    @arr_router.get(
+        "/newznab",
+        summary="Newznab indexer endpoint (`t=caps|tvsearch|movie|search|get`) creating zero jobs",
+    )
+    async def newznab_endpoint(
+        request: Request,
+        t: Annotated[
+            str, Query(description="Newznab action: caps, tvsearch, movie, search, or get")
+        ] = "caps",
+        q: str | None = None,
+        tvdbid: int | None = None,
+        tmdbid: int | None = None,
+        season: int | None = None,
+        ep: int | None = None,
+        id: str | None = None,
+    ) -> Response:
+        action = t.lower().strip()
+        if action == "caps":
+            return Response(content=render_caps_xml(), media_type="application/xml")
+
+        if action == "get":
+            if not id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing release id")
+            desc = release_cache.get(id)
+            if desc is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Release not found: {id}")
+            return Response(content=encode_stub_nzb(desc), media_type="application/x-nzb")
+
+        if action not in {"tvsearch", "movie", "search"}:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported action: {t}")
+
+        media_filter: Literal["episode", "movie"] | None = (
+            "episode" if action == "tvsearch" else ("movie" if action == "movie" else None)
+        )
+        is_explicit_search = any(v is not None and v != "" for v in (q, tvdbid, tmdbid))
+
+        def _resolve_items() -> list[ReleaseDescriptor]:
+            if not is_explicit_search:
+                # Timed RSS polls serve only cached releases and NEVER call live adapters.
+                return release_cache.list_by_type(media_filter)
+
+            loader, _ = _adapter_loader_and_cfg()
+            found: list[ReleaseDescriptor] = []
+            search_term = q or str(tvdbid or tmdbid or "")
+            for tag in loader.list_adapters():
+                try:
+                    disc = loader.discover(tag, search_term)
+                except AdapterError:
+                    continue
+                quality = "1080p"
+                if disc.tracks.videos and disc.tracks.videos[0].height:
+                    quality = f"{disc.tracks.videos[0].height}p"
+                for title in disc.titles:
+                    kind: Literal["episode", "movie"] = "episode" if title.kind == "episode" else "movie"
+                    if media_filter is not None and kind != media_filter:
+                        continue
+                    if season is not None and title.season is not None and title.season != season:
+                        continue
+                    if ep is not None and title.episode is not None and title.episode != ep:
+                        continue
+                    desc = ReleaseDescriptor(
+                        release_id=ReleaseDescriptor.make_id(tag, title.id, title.season, title.episode),
+                        service=tag,
+                        title_id=title.id,
+                        media_type=kind,
+                        title=title.name,
+                        season=title.season,
+                        episode=title.episode,
+                        year=title.year,
+                        tvdb_id=tvdbid,
+                        tmdb_id=tmdbid,
+                        quality=quality,
+                    )
+                    release_cache.put(desc)
+                    found.append(desc)
+            return found
+
+        items = await asyncio.to_thread(_resolve_items)
+        base_url = str(request.url.replace(query=""))
+        return Response(
+            content=render_rss_xml(items, get_base_url=base_url), media_type="application/rss+xml"
         )
 
     api_v1.include_router(arr_router)
