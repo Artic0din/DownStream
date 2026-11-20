@@ -1,0 +1,16 @@
+client:
+  app_version: "0.150.3"
+  player_id: "@dazn/peng-html5-core/web/web"
+
+auth:
+  pairing_url: "https://second-screen.ar.indazn.com/v2/subscribe/qr"
+  pairing_status_url: "https://second-screen.ar.indazn.com/v1/subscribed/"
+  approval_url: "https://binge.com.au/signin/device/{}"
+
+endpoints:
+  rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"
+  search: "https://search-binge.discovery.indazn.com/v1/search"
+  event: "https://event.discovery.indazn.com/jp/v7/Event"
+  playback: "https://api.playback.indazn.com/v5/Playback"
+  refresh: "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
+  concurrency: "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"
