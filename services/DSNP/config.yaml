@@ -1,0 +1,3 @@
+token_refresh_seconds: 14400
+endpoints:
+  content: https://disney.api.edge.bamgrid.com/content/{id}
