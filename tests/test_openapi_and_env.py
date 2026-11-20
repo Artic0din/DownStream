@@ -40,6 +40,8 @@ def test_openapi_describes_shipped_routes_and_auth_and_matches_committed_contrac
         "/api/v1/secrets/cookies/{provider}",
         "/api/v1/secrets/cdms/{name}",
         "/api/v1/secrets/{kind}/{name}",
+        "/api/v1/adapters",
+        "/api/v1/adapters/{tag}/discover",
         "/api/v1/arr/status",
     }
 

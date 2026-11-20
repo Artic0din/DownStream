@@ -82,6 +82,17 @@ class DirectoriesConfig(BaseModel):
     downloads: str = Field(default="/downloads", min_length=1)
 
 
+class AdapterConfig(BaseModel):
+    """Per-service adapter configuration (secret references only)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = Field(default=True)
+    profile: str = Field(default="default", min_length=1)
+    cookie_ref: str | None = Field(default=None)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -91,6 +102,7 @@ class AppConfig(BaseModel):
     downloads: DownloadsConfig = Field(default_factory=DownloadsConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     directories: DirectoriesConfig = Field(default_factory=DirectoriesConfig)
+    adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
 
