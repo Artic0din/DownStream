@@ -32,6 +32,29 @@
         "title": "ArrStatus",
         "type": "object"
       },
+      "CdmUploadRequest": {
+        "description": "Write-only Widevine (.wvd) or PlayReady (.prd) CDM upload payload.",
+        "properties": {
+          "content_b64": {
+            "title": "Content B64",
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "wvd",
+              "prd"
+            ],
+            "title": "Format",
+            "type": "string"
+          }
+        },
+        "required": [
+          "format",
+          "content_b64"
+        ],
+        "title": "CdmUploadRequest",
+        "type": "object"
+      },
       "ConfigResponse": {
         "description": "Versioned, secret-safe configuration snapshot returned by `/api/v1/config`.",
         "properties": {
@@ -70,6 +93,60 @@
           "updates"
         ],
         "title": "ConfigUpdateRequest",
+        "type": "object"
+      },
+      "CookieUploadRequest": {
+        "description": "Write-only Netscape cookie jar upload payload.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "title": "CookieUploadRequest",
+        "type": "object"
+      },
+      "CredentialUploadRequest": {
+        "description": "Write-only credential upload payload.",
+        "properties": {
+          "password": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "title": "CredentialUploadRequest",
         "type": "object"
       },
       "DirectoryCheck": {
@@ -151,6 +228,72 @@
           "directories"
         ],
         "title": "HealthReport",
+        "type": "object"
+      },
+      "SecretListResponse": {
+        "description": "Metadata-only listing of stored credentials, cookies, and CDMs.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SecretMetadata"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "SecretListResponse",
+        "type": "object"
+      },
+      "SecretMetadata": {
+        "description": "Safe metadata returned for stored secrets (never contains secret values).",
+        "properties": {
+          "format": {
+            "title": "Format",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "credentials",
+              "cookies",
+              "cdms"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "sha256_prefix": {
+            "title": "Sha256 Prefix",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "kind",
+          "name",
+          "format",
+          "size_bytes",
+          "sha256_prefix",
+          "updated_at"
+        ],
+        "title": "SecretMetadata",
         "type": "object"
       },
       "SystemInfo": {
@@ -423,6 +566,257 @@
         "summary": "Authenticated runtime health report",
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/api/v1/secrets": {
+      "get": {
+        "operationId": "list_secrets_api_v1_secrets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List stored credentials, cookies, and CDMs (safe metadata and references only)",
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/api/v1/secrets/cdms/{name}": {
+      "put": {
+        "operationId": "put_cdm_api_v1_secrets_cdms__name__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CdmUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretMetadata"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Store or replace a Widevine (.wvd) or PlayReady (.prd) CDM file (write-only)",
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/api/v1/secrets/cookies/{provider}": {
+      "put": {
+        "operationId": "put_cookies_api_v1_secrets_cookies__provider__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "title": "Provider",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CookieUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretMetadata"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Store or replace a provider Netscape cookie file (write-only)",
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/api/v1/secrets/credentials/{name}": {
+      "put": {
+        "operationId": "put_credential_api_v1_secrets_credentials__name__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CredentialUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretMetadata"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Store or replace a private credential entry (write-only)",
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/api/v1/secrets/{kind}/{name}": {
+      "delete": {
+        "operationId": "delete_secret_api_v1_secrets__kind___name__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "credentials",
+                "cookies",
+                "cdms"
+              ],
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delete a stored credential, cookie file, or CDM",
+        "tags": [
+          "secrets"
         ]
       }
     },
