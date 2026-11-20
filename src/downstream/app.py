@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import platform
 from typing import Annotated, Any, Literal
 
@@ -73,7 +74,7 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
             ),
         ] = False,
     ) -> HealthReport:
-        report = collect_health(settings)
+        report = await asyncio.to_thread(collect_health, settings)
         if strict and report.status != "ok":
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return report
@@ -88,7 +89,7 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
         dependencies=[Depends(require_bearer_auth)],
     )
     async def api_health() -> HealthReport:
-        return collect_health(settings)
+        return await asyncio.to_thread(collect_health, settings)
 
     @api_v1.get(
         "/system",
