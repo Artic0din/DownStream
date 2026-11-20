@@ -6,18 +6,33 @@ import copy
 import logging
 import re
 from typing import Any
+from urllib.parse import unquote_plus
 
 from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
-_SENSITIVE_QUERY_RE = re.compile(
-    r"([?&](?:apikey|api_key|token|access_token)=)([^&\s#]+)",
-    re.IGNORECASE,
-)
+SENSITIVE_QUERY_KEYS = frozenset({"apikey", "api_key", "token", "access_token"})
+_QUERY_STRING_RE = re.compile(r"\?([^\s#\"']+)")
+
+
+def _redact_query_match(match: re.Match[str]) -> str:
+    raw_query = match.group(1)
+    redacted_parts: list[str] = []
+    for part in raw_query.split("&"):
+        if "=" not in part:
+            redacted_parts.append(part)
+            continue
+        raw_key, _, _ = part.partition("=")
+        decoded_key = unquote_plus(raw_key).strip().lower()
+        if decoded_key in SENSITIVE_QUERY_KEYS:
+            redacted_parts.append(f"{raw_key}=REDACTED")
+        else:
+            redacted_parts.append(part)
+    return "?" + "&".join(redacted_parts)
 
 
 def redact_sensitive_query_params(value: str) -> str:
-    """Replace sensitive query-parameter values (e.g. `apikey=...`) with `REDACTED`."""
-    return _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", value)
+    """Replace sensitive query-parameter values (including percent-encoded names) with `REDACTED`."""
+    return _QUERY_STRING_RE.sub(_redact_query_match, value)
 
 
 class RedactQuerySecretsFilter(logging.Filter):
@@ -28,7 +43,8 @@ class RedactQuerySecretsFilter(logging.Filter):
             record.msg = redact_sensitive_query_params(record.msg)
         if isinstance(record.args, tuple):
             record.args = tuple(
-                redact_sensitive_query_params(arg) if isinstance(arg, str) else arg for arg in record.args
+                redact_sensitive_query_params(arg) if isinstance(arg, str) else arg
+                for arg in record.args
             )
         elif isinstance(record.args, dict):
             record.args = {

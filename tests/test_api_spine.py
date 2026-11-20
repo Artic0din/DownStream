@@ -245,19 +245,24 @@ def test_duplicate_keys_and_conflicting_headers_cannot_bypass_scope_checks(tmp_p
 
 def test_uvicorn_access_log_redacts_query_secrets() -> None:
     log_filter = RedactQuerySecretsFilter()
-    record = logging.LogRecord(
-        name="uvicorn.access",
-        level=logging.INFO,
-        pathname=__file__,
-        lineno=1,
-        msg='%s - "%s %s HTTP/%s" %d',
-        args=("127.0.0.1:5000", "GET", f"/api/v1/arr/status?apikey={ARR_KEY}&foo=bar", "1.1", 200),
-        exc_info=None,
-    )
-    assert log_filter.filter(record) is True
-    formatted = record.getMessage()
-    assert ARR_KEY not in formatted
-    assert "apikey=REDACTED&foo=bar" in formatted
+    for path in (
+        f"/api/v1/arr/status?apikey={ARR_KEY}&foo=bar",
+        f"/api/v1/arr/status?%61pikey={ARR_KEY}&foo=bar",
+        f"/api/v1/arr/status?foo=1&%41%50%49%4B%45%59={ARR_KEY}==",
+    ):
+        record = logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=("127.0.0.1:5000", "GET", path, "1.1", 200),
+            exc_info=None,
+        )
+        assert log_filter.filter(record) is True
+        formatted = record.getMessage()
+        assert ARR_KEY not in formatted
+        assert "=REDACTED" in formatted
 
     cfg = build_uvicorn_log_config("info")
     assert "redact_query_secrets" in cfg["handlers"]["access"]["filters"]
