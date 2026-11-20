@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from ruamel.yaml import YAML
@@ -93,6 +93,19 @@ class AdapterConfig(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class DrmConfig(BaseModel):
+    """Retained CDM, remote CDM, decryptor, and SQLite vault settings (secret refs only)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    default_cdm_ref: str | None = Field(default=None)
+    service_cdm_refs: dict[str, str] = Field(default_factory=dict)
+    remote_cdm_url: str | None = Field(default=None)
+    remote_cdm_secret_ref: str | None = Field(default=None)
+    decryptor: Literal["shaka-packager", "mp4decrypt"] = Field(default="shaka-packager")
+    key_vault_path: str = Field(default="/data/key_vault.db", min_length=1)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -102,6 +115,7 @@ class AppConfig(BaseModel):
     downloads: DownloadsConfig = Field(default_factory=DownloadsConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     directories: DirectoriesConfig = Field(default_factory=DirectoriesConfig)
+    drm: DrmConfig = Field(default_factory=DrmConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
