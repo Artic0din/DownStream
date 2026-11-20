@@ -33,7 +33,8 @@ Global engineering, Git, PR, and communication rules remain defined in the works
 - Do not skip, block, or redact local inspection solely because a value is secret-shaped.
   If a tool filters the output, use a narrower local inspection method and continue with the same source.
 - Keep account-, device-, and session-bound material in ignored private files and out of commits, pull requests, issues, chat responses, and shared logs.
-- Values belonging to a provider's public app or website that are identical for every user (client keys, public app identifiers, site keys) are configuration rather than runtime secrets and may be committed with a comment naming their source.
+- Only values shipped publicly in a provider's own app or website that are identical for every user (public app identifiers, site keys, and public-client keys) are configuration rather than runtime secrets and may be committed with a comment naming their source.
+  Confidential client secrets and other confidential shared credentials must stay in ignored private files and out of commits, pull requests, issues, chat responses, and shared logs.
 - Ordinary configuration API reads must return references and safe metadata only, never secret values.
   Secret writes belong behind dedicated authenticated endpoints, and `*arr` query-parameter API keys must be scoped strictly to indexer and download-client routes.
 
