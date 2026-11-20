@@ -12,7 +12,7 @@ from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel
 
 from downstream import __version__
-from downstream.adapters import AdapterError, AdapterLoader, DiscoveryResult
+from downstream.adapters import AdapterError, AdapterLoader, DiscoveryResult, ReloadResult
 from downstream.auth import require_arr_api_key, require_bearer_auth
 from downstream.config_store import (
     ConfigConflictError,
@@ -380,6 +380,41 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
             return await asyncio.to_thread(_run)
         except AdapterError as exc:
             raise HTTPException(status_code=error_status[exc.code], detail=str(exc)) from None
+
+    @api_v1.post(
+        "/adapters/{tag}/reload",
+        response_model=ReloadResult,
+        tags=["adapters"],
+        summary="Hot-reload an edited external adapter for the next job without restarting",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reload_adapter(tag: str) -> ReloadResult:
+        error_status = {
+            "not_found": status.HTTP_404_NOT_FOUND,
+            "load_failed": status.HTTP_422_UNPROCESSABLE_CONTENT,
+        }
+
+        def _run() -> ReloadResult:
+            snap = config_store.load()
+            reload_cfg = snap.config.get("adapter_reload", {})
+            if not isinstance(reload_cfg, dict):
+                reload_cfg = {}
+            if not reload_cfg.get("enabled", True):
+                raise AdapterError("load_failed", "Adapter hot reload is disabled in configuration")
+            loader, _ = _adapter_loader_and_cfg(tag)
+            return loader.reload_package(
+                tag,
+                reload_shared_helpers=bool(reload_cfg.get("reload_shared_helpers", True)),
+                clear_pycache=bool(reload_cfg.get("clear_pycache", True)),
+            )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except AdapterError as exc:
+            raise HTTPException(
+                status_code=error_status.get(exc.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
+                detail=str(exc),
+            ) from None
 
     @api_v1.get(
         "/jobs",

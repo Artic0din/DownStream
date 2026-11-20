@@ -130,6 +130,16 @@ class QueueConfig(BaseModel):
     db_path: str = Field(default="/data/jobs.db", min_length=1)
 
 
+class AdapterReloadConfig(BaseModel):
+    """Same-PID adapter hot-reload settings."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = Field(default=True)
+    reload_shared_helpers: bool = Field(default=True)
+    clear_pycache: bool = Field(default=True)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -142,6 +152,7 @@ class AppConfig(BaseModel):
     drm: DrmConfig = Field(default_factory=DrmConfig)
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
     queue: QueueConfig = Field(default_factory=QueueConfig)
+    adapter_reload: AdapterReloadConfig = Field(default_factory=AdapterReloadConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 

@@ -447,6 +447,39 @@
         "title": "JobResponse",
         "type": "object"
       },
+      "ReloadResult": {
+        "description": "Result of hot-reloading an external service adapter in the running process.",
+        "properties": {
+          "evicted_modules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evicted Modules",
+            "type": "array"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "reloaded": {
+            "const": true,
+            "default": true,
+            "title": "Reloaded",
+            "type": "boolean"
+          },
+          "service": {
+            "title": "Service",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "generation",
+          "evicted_modules"
+        ],
+        "title": "ReloadResult",
+        "type": "object"
+      },
       "SecretListResponse": {
         "description": "Metadata-only listing of stored credentials, cookies, and CDMs.",
         "properties": {
@@ -885,6 +918,53 @@
           }
         ],
         "summary": "Load an external adapter and discover title and track metadata",
+        "tags": [
+          "adapters"
+        ]
+      }
+    },
+    "/api/v1/adapters/{tag}/reload": {
+      "post": {
+        "operationId": "reload_adapter_api_v1_adapters__tag__reload_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tag",
+            "required": true,
+            "schema": {
+              "title": "Tag",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReloadResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Hot-reload an edited external adapter for the next job without restarting",
         "tags": [
           "adapters"
         ]
