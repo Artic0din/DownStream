@@ -20,6 +20,7 @@ from downstream.config_store import (
     ConfigValidationError,
 )
 from downstream.health import HealthReport, collect_health
+from downstream.queue import JobQueue, MediaIdentity, MediaType, RequestOrigin
 from downstream.secrets_store import (
     CdmFormat,
     SecretKind,
@@ -85,6 +86,34 @@ class AdapterDiscoverRequest(BaseModel):
     profile: str | None = None
 
 
+class JobCreateRequest(BaseModel):
+    """Request to enqueue a deduplicated download job."""
+
+    media_type: MediaType
+    title: str
+    season: int | None = None
+    episode: int | None = None
+    year: int | None = None
+    tvdb_id: int | None = None
+    tmdb_id: int | None = None
+    service: str
+    provider_title_id: str
+    request_origin: RequestOrigin = "manual"
+
+
+class JobResponse(BaseModel):
+    """Single job response wrapper."""
+
+    created: bool | None = None
+    job: dict[str, Any]
+
+
+class JobListResponse(BaseModel):
+    """Listing of queued, running, completed, and failed jobs."""
+
+    jobs: list[dict[str, Any]]
+
+
 class SystemInfo(BaseModel):
     """Application metadata returned by `GET /api/v1/system`."""
 
@@ -123,8 +152,10 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
     app.state.settings = settings
     config_store = ConfigStore(settings.config_dir / "config.yaml")
     secret_store = SecretStore(settings.config_dir / "secrets")
+    job_queue = JobQueue(settings.data_dir / "jobs.db")
     app.state.config_store = config_store
     app.state.secret_store = secret_store
+    app.state.job_queue = job_queue
 
     @app.get(
         "/health",
@@ -349,6 +380,73 @@ def create_app(settings: RuntimeSettings) -> FastAPI:
             return await asyncio.to_thread(_run)
         except AdapterError as exc:
             raise HTTPException(status_code=error_status[exc.code], detail=str(exc)) from None
+
+    @api_v1.get(
+        "/jobs",
+        response_model=JobListResponse,
+        tags=["jobs"],
+        summary="List queued, running, completed, and failed jobs",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_jobs() -> JobListResponse:
+        records = await asyncio.to_thread(job_queue.list_jobs)
+        return JobListResponse(jobs=[r.to_dict() for r in records])
+
+    @api_v1.post(
+        "/jobs",
+        response_model=JobResponse,
+        tags=["jobs"],
+        summary="Enqueue a deduplicated media job with a single import owner",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_job(payload: JobCreateRequest, response: Response) -> JobResponse:
+        identity = MediaIdentity(
+            media_type=payload.media_type,
+            title=payload.title,
+            season=payload.season,
+            episode=payload.episode,
+            year=payload.year,
+            tvdb_id=payload.tvdb_id,
+            tmdb_id=payload.tmdb_id,
+        )
+        res = await asyncio.to_thread(
+            job_queue.enqueue,
+            identity=identity,
+            service=payload.service,
+            provider_title_id=payload.provider_title_id,
+            request_origin=payload.request_origin,
+        )
+        response.status_code = status.HTTP_201_CREATED if res.created else status.HTTP_200_OK
+        return JobResponse(created=res.created, job=res.job.to_dict())
+
+    @api_v1.get(
+        "/jobs/{job_id}",
+        response_model=JobResponse,
+        tags=["jobs"],
+        summary="Read a single job and its checkpoint/import status",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_job(job_id: str) -> JobResponse:
+        record = await asyncio.to_thread(job_queue.get, job_id)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job not found: {job_id}")
+        return JobResponse(job=record.to_dict())
+
+    @api_v1.post(
+        "/jobs/{job_id}/retry",
+        response_model=JobResponse,
+        tags=["jobs"],
+        summary="Retry a failed job without duplicating its canonical identity",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def retry_job(job_id: str) -> JobResponse:
+        try:
+            record = await asyncio.to_thread(job_queue.retry, job_id)
+        except KeyError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Job not found: {job_id}"
+            ) from None
+        return JobResponse(job=record.to_dict())
 
     arr_router = APIRouter(
         prefix="/arr",
