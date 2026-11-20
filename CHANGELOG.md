@@ -9,4 +9,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Completed the Phase 2 seven-source feature, API, configuration, and `*arr` contract audit (`docs/feature-inventory.md` and `docs/audit/*.md`), pinning exact revisions for `unshackle`, `Unshacklarr`, `Molt`, `unidl`, the local DRMLAB `vinetrimmer` reference, live Sonarr 5.0.0.2997 (API v5), and live Radarr 7.0.3.10918 (API v3), confirming Newznab + SABnzbd and `AUBC` (`CH1702Q005S00`), recording all 103 finalized `keep`/`drop`/`later` decisions (`82 keep`, `6 later`, `15 drop`), and reconciling `#4–#20` plus adapter batches `#23–#25` ([#3](https://github.com/Artic0din/DownStream/issues/3)).
 - Initialised the DownStream project baseline with `LICENSE` (GPL-3.0), `README.md`, `AGENTS.md`, and `CHANGELOG.md`, documenting consolidation boundaries, live-stack preservation, preserved prior drafts, and the Phase 2 seven-source audit gate ([#2](https://github.com/Artic0din/DownStream/issues/2)).
