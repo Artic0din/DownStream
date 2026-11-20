@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Brought `README.md`, `AGENTS.md`, and `docs/feature-inventory.md` in line with the completed Phase 2 audit and Phase 3 runtime decision (Pure Python 3.13, ADR-001), marking Phases 1–3 complete, naming `#5` as the next phase, and documenting how to run the spike tests with `uv run pytest`.
+- Brought `README.md`, `AGENTS.md`, and `docs/feature-inventory.md` in line with the completed Phase 2 audit and Phase 3 runtime decision (Pure Python 3.13, ADR-001), marking Phases 1–3 complete, naming `#5` as the next phase, and documenting how to run the spike tests with `uv run --python 3.13 pytest` (and `uv run --no-sync` for the adapter checks).
 
 ### Added
 

@@ -37,14 +37,23 @@ Work proceeds one issue per focused feature branch and pull request, tracked in 
 
 ## Development
 
-The spike tests need [`uv`](https://docs.astral.sh/uv/), which installs Python 3.13 and the dependencies from [`pyproject.toml`](pyproject.toml):
+The spike tests need [`uv`](https://docs.astral.sh/uv/).
+Pin Python 3.13, the runtime [ADR-001](docs/decisions.md) selected, because [`pyproject.toml`](pyproject.toml) also allows 3.14:
 
 ```sh
-uv run pytest
+uv run --python 3.13 pytest
 ```
 
 Without extra setup, the adapter checks that need `unshackle` and a Molt checkout are skipped.
-Set `DOWNSTREAM_MOLT_DIR` to a Molt checkout (with `unshackle` installed in the environment) to run the synthetic adapter checks, and add `DOWNSTREAM_LIVE_TESTS=1` to opt into the read-only live `AUBC` check, which needs AU network access.
+To run them, install `unshackle` into the synced environment and pass `--no-sync`, because a plain `uv run` removes packages that `pyproject.toml` does not declare:
+
+```sh
+uv sync --python 3.13
+uv pip install -e /path/to/unshackle
+DOWNSTREAM_MOLT_DIR=/path/to/Molt uv run --no-sync pytest
+```
+
+Add `DOWNSTREAM_LIVE_TESTS=1` to opt into the read-only live `AUBC` check, which needs AU network access.
 
 ## Preserved drafts
 
