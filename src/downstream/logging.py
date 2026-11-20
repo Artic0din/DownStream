@@ -54,22 +54,26 @@ class RedactQuerySecretsFilter(logging.Filter):
 
 
 def build_uvicorn_log_config(log_level: str) -> dict[str, Any]:
-    """Build a Uvicorn logging config with query-secret redaction attached to `uvicorn.access`."""
+    """Build a Uvicorn logging config with query-secret redaction and `uvicorn.asgi` suppressed."""
     config: dict[str, Any] = copy.deepcopy(UVICORN_LOGGING_CONFIG)
     filters = config.setdefault("filters", {})
     filters["redact_query_secrets"] = {"()": "downstream.logging.RedactQuerySecretsFilter"}
 
-    access_handler = config.get("handlers", {}).get("access")
-    if isinstance(access_handler, dict):
-        handler_filters = list(access_handler.get("filters", []))
-        if "redact_query_secrets" not in handler_filters:
-            handler_filters.append("redact_query_secrets")
-        access_handler["filters"] = handler_filters
+    for handler_name in ("default", "access"):
+        handler = config.get("handlers", {}).get(handler_name)
+        if isinstance(handler, dict):
+            handler_filters = list(handler.get("filters", []))
+            if "redact_query_secrets" not in handler_filters:
+                handler_filters.append("redact_query_secrets")
+            handler["filters"] = handler_filters
 
     level_name = log_level.upper()
+    loggers = config.setdefault("loggers", {})
     for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
-        logger_cfg = config.get("loggers", {}).get(logger_name)
+        logger_cfg = loggers.get(logger_name)
         if isinstance(logger_cfg, dict):
             logger_cfg["level"] = level_name
+    # Never dump raw ASGI scope dicts (which contain query strings and auth headers).
+    loggers["uvicorn.asgi"] = {"handlers": ["default"], "level": "WARNING", "propagate": False}
 
     return config

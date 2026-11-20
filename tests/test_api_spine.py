@@ -65,6 +65,14 @@ def test_startup_settings_reject_missing_token_duplicate_keys_and_bad_port(tmp_p
             }
         )
 
+    with pytest.raises(StartupConfigError, match="DOWNSTREAM_LOG_LEVEL"):
+        RuntimeSettings.from_mapping(
+            {
+                "DOWNSTREAM_API_TOKEN": APP_TOKEN,
+                "DOWNSTREAM_LOG_LEVEL": "trace",
+            }
+        )
+
     not_a_dir = tmp_path / "regular-file"
     not_a_dir.write_text("x", encoding="utf-8")
     with pytest.raises(StartupConfigError, match="DOWNSTREAM_DATA_DIR"):
@@ -266,5 +274,7 @@ def test_uvicorn_access_log_redacts_query_secrets() -> None:
         assert ARR_KEY not in formatted
         assert "=REDACTED" in formatted
 
-    cfg = build_uvicorn_log_config("info")
+    cfg = build_uvicorn_log_config("debug")
     assert "redact_query_secrets" in cfg["handlers"]["access"]["filters"]
+    assert "redact_query_secrets" in cfg["handlers"]["default"]["filters"]
+    assert cfg["loggers"]["uvicorn.asgi"]["level"] == "WARNING"

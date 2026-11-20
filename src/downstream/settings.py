@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VALID_LOG_LEVELS = frozenset({"critical", "error", "warning", "info", "debug", "trace"})
+VALID_LOG_LEVELS = frozenset({"critical", "error", "warning", "info", "debug"})
 
 
 class StartupConfigError(ValueError):
