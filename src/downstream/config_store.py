@@ -71,6 +71,9 @@ class SchedulerConfig(BaseModel):
 
     enabled: bool = Field(default=False)
     sync_every_hours: int = Field(default=6, ge=1, le=168)
+    default_timezone: str = Field(default="Australia/Melbourne", min_length=1)
+    default_release_time: str = Field(default="06:00", min_length=4)
+    series_rules: dict[str, Any] = Field(default_factory=dict)
 
 
 class DirectoriesConfig(BaseModel):
