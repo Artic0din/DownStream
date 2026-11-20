@@ -157,6 +157,16 @@ class SonarrConfig(BaseModel):
     remote_downloads_root: str = Field(default="/downloads", min_length=1)
 
 
+class NumberingConfig(BaseModel):
+    """Shared episode numbering correction settings (`AUTO-06`)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = Field(default=True)
+    default_join_parts: bool = Field(default=False)
+    series_overrides: dict[str, Any] = Field(default_factory=dict)
+
+
 class AppConfig(BaseModel):
     """Typed DownStream configuration schema; unrelated keys survive edits untouched."""
 
@@ -171,6 +181,7 @@ class AppConfig(BaseModel):
     queue: QueueConfig = Field(default_factory=QueueConfig)
     adapter_reload: AdapterReloadConfig = Field(default_factory=AdapterReloadConfig)
     sonarr: SonarrConfig = Field(default_factory=SonarrConfig)
+    numbering: NumberingConfig = Field(default_factory=NumberingConfig)
     adapters: dict[str, AdapterConfig] = Field(default_factory=dict)
     secret_refs: dict[str, str] = Field(default_factory=dict)
 
