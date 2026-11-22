@@ -697,9 +697,9 @@ class BINGE(Service):
             self._endpoint("search"),
             params={"searchTerm": self.title, "langCode": "en", "country": "au", "brand": "binge"},
         )
-        categories = require_object(response.get("categories", {}), "search categories")
-        ordered_ids = require_list(categories.get("all", []), "search results")
-        metadata = require_object(response.get("metadata", {}), "search metadata")
+        categories = require_object(response.get("categories"), "search categories")
+        ordered_ids = require_list(categories.get("all"), "search results")
+        metadata = require_object(response.get("metadata"), "search metadata")
         seen: set[str] = set()
         for raw_id in ordered_ids:
             if not isinstance(raw_id, str) or not raw_id or raw_id in seen:

@@ -2042,6 +2042,22 @@ def test_search_empty_when_no_results() -> None:
     assert list(service.search()) == []
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"categories": {}, "metadata": {}}, {"categories": {"all": []}}],
+    ids=["empty-reply", "no-result-list", "no-metadata"],
+)
+def test_search_rejects_a_reply_without_its_result_keys(payload: dict[str, object]) -> None:
+    # #485: empty defaults turned such a reply into "no results", which reads as "not on Binge".
+    # A real no-hit reply still carries an empty "all" list and an empty "metadata" object.
+    session = FakeSession()
+    session.add("GET", SEARCH_URL, FakeResponse(payload))
+    service = make_service("zzqxv", session)
+
+    with pytest.raises(ValueError, match="search"):
+        list(service.search())
+
+
 def test_search_result_urls_feed_back_into_title_parsing() -> None:
     session = FakeSession()
     session.add(
