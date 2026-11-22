@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import requests
 import pytest
 import session_files
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
@@ -1126,17 +1128,52 @@ def test_auth_headers_keep_renewing_when_the_session_file_is_busy(tmp_path: Path
         assert service._auth_headers()["Authorization"] == "Bearer second-access"
 
 
-def test_auth_headers_report_a_failed_token_renewal() -> None:
+class UnreadableResponse(FakeResponse):
+    def json(self) -> dict[str, Any]:
+        raise requests.JSONDecodeError("Expecting value", "<html>", 0)
+
+
+@pytest.mark.parametrize("reply", [FakeResponse(status_code=401), UnreadableResponse()], ids=["rejected", "unreadable"])
+def test_auth_headers_report_a_failed_token_renewal(reply: FakeResponse) -> None:
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
-    session = FakeSession({("POST", register): [FakeResponse(status_code=503)]})
-    service = service_with(session)
+    service = service_with(FakeSession({("POST", register): [reply]}))
     service._client_key = "public-test-value"
     service._session_refresh_token = "first-refresh"
     service._token_expires_at = 1000.0
 
     with patch("DSNP.time.time", return_value=1000.0):
-        with pytest.raises(ValueError, match="could not renew"):
+        with pytest.raises(ValueError, match="could not renew the access token") as raised:
             service._auth_headers()
+
+    assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.ConnectionError("Max retries exceeded with url: /graph/v1/device/graphql"),
+        requests.exceptions.RetryError("too many 503 error responses"),
+        requests.HTTPError(response=SimpleNamespace(status_code=520)),
+    ],
+    ids=["connection", "retries-exhausted", "server-error"],
+)
+def test_a_renewal_outage_is_retryable_not_a_sign_in_failure(
+    error: requests.RequestException, assert_retryable_outage: Callable[..., None]
+) -> None:
+    service = service_with(FakeSession({}))
+    service._client_key = "public-test-value"
+    service._session_refresh_token = "first-refresh"
+    service._token_expires_at = 1000.0
+
+    with (
+        patch("DSNP.time.time", return_value=1000.0),
+        patch.object(service.session, "post", side_effect=error),
+        pytest.raises(ValueError, match="retry the run") as raised,
+    ):
+        service._auth_headers()
+
+    assert "graphql" not in str(raised.value)
+    assert_retryable_outage(raised.value)
 
 
 def test_a_failed_session_store_warns_once_and_the_run_continues(

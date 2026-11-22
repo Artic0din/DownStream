@@ -541,11 +541,20 @@ class AUBC(Service):
         signer_path = urlsplit(signer_url).path
         unsigned_query = urlencode({"ts": timestamp, "hn": house_number, "d": device})
         signature = hmac.new(self.SIGNING_KEY, f"{signer_path}?{unsigned_query}".encode(), hashlib.sha256).hexdigest()
-        response = self.session.get(
-            signer_url,
-            params={"ts": timestamp, "hn": house_number, "d": device, "sig": signature},
-        )
-        response.raise_for_status()
+        # The raw error texts carry the signed URL, whose "auth" path the API reads as a sign-in failure.
+        try:
+            response = self.session.get(
+                signer_url,
+                params={"ts": timestamp, "hn": house_number, "d": device, "sig": signature},
+            )
+        except requests.RequestException as error:
+            message = f"ABC iview playback signing is temporarily unavailable ({type(error).__name__})"
+            raise type(error)(message) from None
+        if response.status_code >= 500:
+            message = f"ABC iview playback signing is temporarily unavailable (HTTP {response.status_code})"
+            raise requests.HTTPError(message)
+        if response.status_code >= 400:
+            raise requests.HTTPError(f"ABC iview playback signing failed with HTTP {response.status_code}")
         token = require_string(response.text.strip(), "playback token")
 
         parsed_manifest = urlsplit(manifest_url)

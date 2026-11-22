@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
@@ -988,8 +989,10 @@ def exhausted_retries(status_code: int) -> requests.exceptions.RetryError:
     )
 
 
-@pytest.mark.parametrize("status_code", [429, 503])
-def test_login_status_keeps_the_status_after_retries_are_exhausted(status_code: int) -> None:
+@pytest.mark.parametrize("status_code", [429, 500, 503])
+def test_login_status_keeps_the_status_after_retries_are_exhausted(
+    status_code: int, assert_retryable_outage: Callable[..., None]
+) -> None:
     service = object.__new__(PMTP)
     service.session = FakeSession(exhausted_retries(status_code))
     service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
@@ -999,16 +1002,33 @@ def test_login_status_keeps_the_status_after_retries_are_exhausted(status_code: 
         service._check_login_status()
 
     assert "SECRETTOKEN" not in str(raised.value)
+    assert_retryable_outage(raised.value)
 
 
-def test_login_status_transport_failure_still_reports_a_failed_request() -> None:
+def test_login_status_server_error_reply_is_a_retryable_outage(assert_retryable_outage: Callable[..., None]) -> None:
+    service = object.__new__(PMTP)
+    service.session = FakeSession(FakeResponse({}, 520))
+    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
+    service._get_params = lambda extra: extra
+
+    with pytest.raises(ValueError, match="HTTP 520") as raised:
+        service._check_login_status()
+
+    assert_retryable_outage(raised.value)
+
+
+def test_login_status_transport_failure_still_reports_a_failed_request(
+    assert_retryable_outage: Callable[..., None],
+) -> None:
     service = object.__new__(PMTP)
     service.session = FakeSession(requests.ConnectionError("no route"))
     service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
     service._get_params = lambda extra: extra
 
-    with pytest.raises(ValueError, match="login status request failed"):
+    with pytest.raises(ValueError, match="ConnectionError") as raised:
         service._check_login_status()
+
+    assert_retryable_outage(raised.value)
 
 
 def test_a_failed_session_store_warns_and_the_pairing_run_continues(

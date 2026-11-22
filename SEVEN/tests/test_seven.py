@@ -3,6 +3,7 @@ import json
 import os
 import stat
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -1780,6 +1781,39 @@ def test_cookie_sign_in_transport_error_keeps_its_type_without_the_address() -> 
 
     assert "private-marker" not in str(raised.value)
     assert "login.example" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [requests.ConnectionError, requests.Timeout, requests.exceptions.RetryError, 520],
+    ids=["connection", "timeout", "retries-exhausted", "server-error"],
+)
+@pytest.mark.parametrize("operation", ["refresh", "cookie-sign-in"])
+def test_an_outage_during_renewal_or_sign_in_is_retryable_not_a_sign_in_failure(
+    outage: type[requests.RequestException] | int, operation: str, assert_retryable_outage: Callable[..., None]
+) -> None:
+    class OutageSession(FakeSession):
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            if isinstance(outage, int):
+                return FakeResponse({}, status_code=outage)
+            raise outage(f"Max retries exceeded with url: {url} (Caused by ResponseError('too many 503 responses'))")
+
+    with pytest.raises(requests.RequestException) as raised:
+        if operation == "refresh":
+            refresh_paired_device(
+                OutageSession(),
+                "https://auth.example/token",
+                "tv-client-key",
+                {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+            )
+        else:
+            service = make_service()
+            service.session = OutageSession()
+            cookies = RequestsCookieJar()
+            cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
+            service.authenticate(cookies=cookies)
+
+    assert_retryable_outage(raised.value)
 
 
 def test_a_failed_session_store_warns_and_the_rotated_run_continues(

@@ -317,13 +317,15 @@ class SEVEN(Service):
         response = _post(
             self.session,
             require_string(endpoints.get("auth"), "authentication endpoint"),
-            "authentication",
+            "account service",
             data={
                 "apiKey": self._auth_api_key,
                 "login_token": unquote(login_cookie.value).split("|", 1)[0],
                 "format": "json",
             },
         )
+        if response.status_code >= 500:
+            raise HTTPError(f"7plus account service is temporarily unavailable (HTTP {response.status_code})")
         if response.status_code >= 400:
             # raise_for_status() puts the endpoint URL in its message.
             raise HTTPError(f"7plus authentication failed with HTTP {response.status_code}")

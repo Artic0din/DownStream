@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import stat
 from collections import defaultdict, deque
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -626,8 +627,16 @@ def test_forced_refresh_adopts_a_token_another_run_already_refreshed(
     assert service.session.calls == []
 
 
+@pytest.mark.parametrize(
+    "outage",
+    [requests.ConnectionError, requests.exceptions.RetryError, 520],
+    ids=["connection", "retries-exhausted", "server-error"],
+)
 def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outage: type[RequestException] | int,
+    assert_retryable_outage: Callable[..., None],
 ) -> None:
     session_path = tmp_path / "TEN.json"
     write_session(
@@ -635,7 +644,16 @@ def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
         {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 900},
     )
     session = FakeSession()
-    session.add("POST", REFRESH_URL, RequestException("temporary outage"))
+    session.add(
+        "POST",
+        REFRESH_URL,
+        FakeResponse(status_code=outage)
+        if isinstance(outage, int)
+        else outage(
+            "HTTPSConnectionPool(host='10.com.au', port=443): Max retries exceeded with url: /api/token/refresh "
+            "(Caused by ResponseError('too many 503 error responses'))"
+        ),
+    )
     service = make_service(session=session, session_file=session_path)
     monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
     monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
@@ -645,8 +663,11 @@ def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
         lambda: pytest.fail("an outage must not start pairing"),
     )
 
-    with pytest.raises(RequestException, match="temporary outage"):
+    with pytest.raises(RequestException) as raised:
         service.authenticate()
+
+    assert "/api/token/refresh" not in str(raised.value)
+    assert_retryable_outage(raised.value)
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import importlib.util
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
+from unshackle.core.api.errors import categorize_exception
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
@@ -22,9 +24,10 @@ AUBC = aubc_module.AUBC
 
 
 class FakeResponse:
-    def __init__(self, *, payload: object | None = None, text: str = "") -> None:
+    def __init__(self, *, payload: object | None = None, text: str = "", status_code: int = 200) -> None:
         self.payload = payload
         self.text = text
+        self.status_code = status_code
 
     def raise_for_status(self) -> None:
         return None
@@ -637,6 +640,48 @@ def test_get_tracks_signs_the_hls_manifest_and_adds_captions() -> None:
     assert params["d"] == "android-tablet"
     path = "/auth/hls/sign?ts=1700000000&hn=CO1211V001S00&d=android-tablet"
     assert params["sig"] == hmac.new(b"android.content.res.Resources", path.encode(), hashlib.sha256).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [requests.ConnectionError, requests.exceptions.RetryError],
+    ids=["connection", "retries-exhausted"],
+)
+def test_a_signer_outage_is_retryable_not_a_sign_in_failure(
+    error: type[requests.RequestException], assert_retryable_outage: Callable[..., None]
+) -> None:
+    class RaisingSession:
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            raise error(
+                "HTTPSConnectionPool(host='iview.example.test', port=443): Max retries exceeded with url: "
+                "/auth/hls/sign?ts=1700000000&sig=private-marker (Caused by ResponseError('too many 503 error responses'))"
+            )
+
+    service = make_service("CO1211V001S00")
+    service.session = RaisingSession()
+
+    with pytest.raises(error) as raised:
+        service.sign_manifest_url("https://media.example.test/master.m3u8", "CO1211V001S00")
+
+    assert "/auth/hls/sign" not in str(raised.value)
+    assert "private-marker" not in str(raised.value)
+    assert_retryable_outage(raised.value)
+
+
+@pytest.mark.parametrize("status_code", [403, 520])
+def test_a_signer_error_status_does_not_carry_the_signed_address(
+    status_code: int, assert_retryable_outage: Callable[..., None]
+) -> None:
+    service = make_service("CO1211V001S00", FakeResponse(status_code=status_code))
+
+    with pytest.raises(requests.HTTPError, match=f"HTTP {status_code}") as raised:
+        service.sign_manifest_url("https://media.example.test/master.m3u8", "CO1211V001S00")
+
+    assert "/auth/hls/sign" not in str(raised.value)
+    if status_code >= 500:
+        assert_retryable_outage(raised.value)
+    else:
+        assert not categorize_exception(raised.value).retryable
 
 
 def test_get_tracks_loads_stream_metadata_for_a_catalogue_episode() -> None:

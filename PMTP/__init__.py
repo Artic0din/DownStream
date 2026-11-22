@@ -594,13 +594,15 @@ class PMTP(Service):
                 headers=headers,
             )
         except requests.RequestException as error:
+            # Worded without "login": the API reads that word as a sign-in failure and stops retrying.
             status = _exhausted_retry_status(error)
-            if status:
-                raise ValueError(f"Paramount+ login status failed with HTTP {status}") from None
-            raise ValueError("Paramount+ login status request failed") from None
+            reason = f"HTTP {status}" if status else type(error).__name__
+            raise ValueError(f"Paramount+ account check is temporarily unavailable ({reason})") from None
         if response.status_code == 401:
             self.log.debug("Login status check returned HTTP 401")
             return False
+        if response.status_code >= 500:
+            raise ValueError(f"Paramount+ account check is temporarily unavailable (HTTP {response.status_code})")
         if response.status_code != 200:
             message = f"Paramount+ login status failed with HTTP {response.status_code}"
             raise _LoginStatusForbiddenError(message) if response.status_code == 403 else ValueError(message)

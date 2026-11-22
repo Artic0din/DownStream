@@ -6,6 +6,7 @@ import another checkout's copy of the service they claim to test.
 """
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,7 @@ import urllib3.util.connection
 from requests import PreparedRequest
 from requests.adapters import HTTPAdapter
 
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.config import config
 from unshackle.core.authentication import AuthenticationObservation
 from unshackle.core.service import Service
@@ -71,3 +73,24 @@ def provider_requests(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr(HTTPAdapter, "send", refuse)
     return attempted
+
+
+# Unshacklarr's sign-in matcher (LOGIN in unshacklarr/sync.py): an error with one of these words asks for a new sign-in.
+_SCHEDULER_SIGN_IN_WORDS = re.compile(
+    r"\b40[13]\b|unauthori[sz]ed|forbidden|not logged|\blog ?in(?![a-z])|\bsign ?in(?![a-z])|cookie|expired|session|"
+    r"invalid token|access token|credential|authenticat",
+    re.IGNORECASE,
+)
+
+
+@pytest.fixture
+def assert_retryable_outage() -> Callable[[BaseException], None]:
+    """Check that an outage error is retried: the API and the scheduler both sort errors by their words (#471)."""
+
+    def check(error: BaseException) -> None:
+        classified = categorize_exception(error)
+        assert classified.error_code != APIErrorCode.AUTH_FAILED
+        assert classified.retryable
+        assert not _SCHEDULER_SIGN_IN_WORDS.search(str(error))
+
+    return check

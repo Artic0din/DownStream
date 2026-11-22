@@ -344,6 +344,15 @@ class DSNP(Service):
             )
             self._use_token(renewed)
         except (requests.RequestException, ValueError) as error:
+            response = getattr(error, "response", None)
+            # An unreadable reply body is a requests error too, but it is not an outage.
+            transport = isinstance(error, requests.RequestException) and not isinstance(error, requests.JSONDecodeError)
+            if transport and (response is None or response.status_code >= 500):
+                # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
+                reason = type(error).__name__ if response is None else f"HTTP {response.status_code}"
+                raise ValueError(
+                    f"Disney+ account renewal is temporarily unavailable ({reason}); retry the run"
+                ) from None
             raise ValueError("Disney+ could not renew the access token; retry the run") from error
         # Disney issues a new refresh token on every refresh; keep the file on the newest one.
         # The renewed token already works, so a busy or unwritable file only costs a warning.

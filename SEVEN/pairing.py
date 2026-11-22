@@ -31,14 +31,18 @@ class Session(Protocol):
 
 def _post(session: Session, url: str, operation: str, **kwargs: object) -> Response:
     # Transport errors keep their type, but their text carries the request URL.
+    # The API and Unshacklarr sort errors by their words: "temporarily unavailable" is retried, while "auth",
+    # "login", "token" and "session" read as a sign-in failure. Outage wording must avoid those.
     try:
         return session.post(url, **kwargs)
     except requests.RequestException as error:
-        raise type(error)(f"7plus {operation} failed ({type(error).__name__})") from None
+        raise type(error)(f"7plus {operation} is temporarily unavailable ({type(error).__name__})") from None
 
 
 def _check_status(response: Response, operation: str) -> None:
     # raise_for_status() puts the request URL in its message.
+    if response.status_code >= 500:
+        raise requests.HTTPError(f"7plus {operation} is temporarily unavailable (HTTP {response.status_code})")
     if response.status_code >= 400:
         raise requests.HTTPError(f"7plus {operation} failed with HTTP {response.status_code}")
 
@@ -175,7 +179,7 @@ def refresh_paired_device(
     response = _post(
         session,
         url,
-        "TV token refresh",
+        "TV pairing renewal",
         headers=_headers(api_key),
         data={
             "platformId": PLATFORM_ID,
@@ -187,5 +191,5 @@ def refresh_paired_device(
     )
     if response.status_code in {400, 401}:
         raise PairingDeniedError("7plus rejected the stored TV pairing")
-    _check_status(response, "TV token refresh")
+    _check_status(response, "TV pairing renewal")
     return _token_result(response.json(), device_id)

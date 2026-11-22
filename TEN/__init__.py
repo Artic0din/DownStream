@@ -172,19 +172,23 @@ class TEN(Service):
     def _refresh_session(self, state: dict[str, object]) -> dict[str, object] | None:
         access_token, _ = self._session_identity(state)
         refresh_url = self._provider_url(self.config["endpoints"]["refresh"], "refresh")
-        response = self.session.post(
-            refresh_url,
-            headers={"X-Network-Ten-Auth": auth_header()},
-            json={
-                "accessToken": access_token,
-                "refreshToken": state["refreshToken"],
-            },
-            timeout=PAIRING_REQUEST_TIMEOUT,
-        )
+        try:
+            response = self.session.post(
+                refresh_url,
+                headers={"X-Network-Ten-Auth": auth_header()},
+                json={
+                    "accessToken": access_token,
+                    "refreshToken": state["refreshToken"],
+                },
+                timeout=PAIRING_REQUEST_TIMEOUT,
+            )
+        except RequestException as error:
+            # The raw text names the refresh URL, whose "token" the API reads as a sign-in failure.
+            raise type(error)(f"TEN pairing renewal is temporarily unavailable ({type(error).__name__})") from None
         if response.status_code in {400, 401, 403}:
             return None
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
-            raise RequestException(f"TEN session refresh temporarily failed with HTTP {response.status_code}")
+            raise RequestException(f"TEN pairing renewal is temporarily unavailable (HTTP {response.status_code})")
         if response.status_code != 200:
             raise ValueError(f"TEN session refresh failed with HTTP {response.status_code}")
         try:
