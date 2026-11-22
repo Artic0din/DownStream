@@ -11,9 +11,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import requests
 import pytest
+import requests
 import session_files
+import yaml
 from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from langcodes import Language
@@ -44,11 +45,37 @@ CONFIG = {
         "license_playready": "https://disney.playback.edge.bamgrid.com/playready/v1/obtain-license.asmx",
     },
     "bamsdk": {
-        "platform": "javascript/windows/chrome",
+        "platform": "android/google/tv",
         "version": "32.6",
         "application_version": "1.1.2",
     },
 }
+
+
+def test_device_identity_matches_the_android_tv_bamsdk_configuration() -> None:
+    device = DSNP._device_input()
+    assert device == {
+        "applicationRuntime": "google",
+        "attributes": {
+            "brand": "NVIDIA",
+            "manufacturer": "NVIDIA",
+            "model": "SHIELD Android TV",
+            "operatingSystem": "Android",
+            "operatingSystemVersion": "11",
+            "osDeviceIds": [],
+        },
+        "deviceFamily": "android",
+        "deviceLanguage": "en-AU",
+        "deviceProfile": "tv",
+        "devicePlatformId": "android-tv",
+    }
+    config = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf8"))
+    assert config["bamsdk"]["platform"] == "android/google/tv"
+    assert "/android/" in config["endpoints"]["bamsdk_config"]
+    assert "/google/tv/" in config["endpoints"]["bamsdk_config"]
+    assert device["applicationRuntime"] == "google"
+    assert device["deviceFamily"] == "android"
+    assert device["deviceProfile"] == "tv"
 
 
 class FakeResponse:
@@ -2510,8 +2537,8 @@ def test_playback_chapters_and_widevine_license() -> None:
     assert session.calls[0][1].endswith("/v7/playback/ctr-regular")
 
 
-def test_playback_requests_ctr_high_ladder_for_high_security_cdm() -> None:
-    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-high"
+def test_playback_requests_uhd_ladder_for_high_security_cdm() -> None:
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/tv-drm-ctr-h265-hdr10-atmos"
     manifest_url = "https://media.example.test/master.m3u8"
     session = FakeSession(
         {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
@@ -2532,8 +2559,38 @@ def test_playback_requests_ctr_high_ladder_for_high_security_cdm() -> None:
     assert session.calls[0][1] == playback_url
     attributes = playback_payload["playback"]["attributes"]
     assert attributes["resolution"] == {"max": ["3840x2160"]}
-    assert attributes["codecs"] == {"supportsMultiCodecMaster": False, "video": ["h.264", "h.265"]}
+    assert attributes["codecs"] == {"supportsMultiCodecMaster": True, "video": ["h.264", "h.265"]}
     assert attributes["audioTypes"] == ["ATMOS", "DTS_X"]
+
+
+@pytest.mark.parametrize(
+    ("drm", "security_level"),
+    [("widevine", 1), ("widevine", 2), ("playready", 2000)],
+)
+def test_other_cdms_keep_the_licensable_regular_scenario(drm: str, security_level: int) -> None:
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
+    manifest_url = "https://media.example.test/master.m3u8"
+    session = FakeSession(
+        {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
+    )
+    service = service_with(session)
+    service._cdm = SimpleNamespace(drm=drm, security_level=security_level)
+    title = Movie(
+        id_="movie-1",
+        service=DSNP,
+        name="Example Movie",
+        year=2024,
+        data={"resource_id": "movie-resource"},
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **kwargs: Tracks())
+
+    with patch("DSNP.HLS.from_url", return_value=manifest):
+        service.get_tracks(title)
+
+    attributes = session.calls[0][2]["json"]["playback"]["attributes"]
+    assert session.calls[0][1] == playback_url
+    assert attributes["resolution"] == {"max": ["1280x720"]}
+    assert attributes["codecs"] == {"supportsMultiCodecMaster": False}
 
 
 def test_get_playready_license_posts_soap_challenge() -> None:

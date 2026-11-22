@@ -18,7 +18,7 @@ from langcodes import Language
 from requests import Response
 
 from .pairing import DevicePairing
-from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
+from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -86,20 +86,14 @@ def optional_int(value: object) -> int | None:
     return None
 
 
-def _is_high_security_cdm(cdm: object) -> bool:
-    """Whether the configured CDM qualifies for Disney+'s ``ctr-high`` playback scenario.
+def _supports_uhd_tv_scenario(cdm: object) -> bool:
+    """Whether Disney+ accepted this CDM family for its licensable UHD TV path."""
 
-    Mirrors the reference client split: PlayReady SL3000 and Widevine L1/L2 devices
-    are offered the full ladder; Widevine L3 and PlayReady SL2000/SL150 stay on
-    ``ctr-regular``.
-    """
     try:
         level = int(getattr(cdm, "security_level", None) or 0)
     except (TypeError, ValueError):
         return False
-    if is_playready_cdm(cdm):
-        return level >= 3000
-    return is_widevine_cdm(cdm) and 0 < level < 3
+    return is_playready_cdm(cdm) and level >= 3000
 
 
 def require_int(value: object, label: str) -> int:
@@ -115,9 +109,9 @@ class DSNP(Service):
     Accepts a Disney+ entity ID, browse URL, or series or movie page URL.
     Authentication uses a saved
     account, an emailed code when Disney requires one, or Disney's browser-based
-    device pairing. Playback is HLS with Widevine or PlayReady licences: a 720p
-    ladder by default, and the full ladder (up to 4K) for Widevine L1/L2 and
-    PlayReady SL3000 CDMs.
+    device pairing. Playback is HLS with Widevine or PlayReady licences: the
+    regular 720p ladder for Widevine and lower-security PlayReady devices, and
+    the UHD TV ladder for PlayReady SL3000 CDMs.
     """
 
     ALIASES = ("DisneyPlus", "Disney+")
@@ -769,18 +763,18 @@ class DSNP(Service):
     @staticmethod
     def _device_input() -> JsonObject:
         return {
-            "deviceFamily": "browser",
-            "applicationRuntime": "chrome",
-            "deviceProfile": "windows",
+            "deviceFamily": "android",
+            "applicationRuntime": "google",
+            "deviceProfile": "tv",
             "deviceLanguage": "en-AU",
-            "devicePlatformId": "browser",
+            "devicePlatformId": "android-tv",
             "attributes": {
-                "brand": "chrome",
-                "browserName": "chrome",
-                "browserVersion": "1",
-                "manufacturer": "microsoft",
-                "operatingSystem": "windows",
-                "operatingSystemVersion": "1",
+                "brand": "NVIDIA",
+                "manufacturer": "NVIDIA",
+                "model": "SHIELD Android TV",
+                "operatingSystem": "Android",
+                "operatingSystemVersion": "11",
+                "osDeviceIds": [],
             },
         }
 
@@ -1198,10 +1192,10 @@ class DSNP(Service):
             "resolution": {"max": ["1280x720"]},
         }
         scenario = "ctr-regular"
-        if _is_high_security_cdm(self._cdm):
-            scenario = "ctr-high"
+        if _supports_uhd_tv_scenario(self._cdm):
+            scenario = "tv-drm-ctr-h265-hdr10-atmos"
             attributes["resolution"] = {"max": ["3840x2160"]}
-            attributes["codecs"] = {"supportsMultiCodecMaster": False, "video": ["h.264", "h.265"]}
+            attributes["codecs"] = {"supportsMultiCodecMaster": True, "video": ["h.264", "h.265"]}
             attributes["audioTypes"] = ["ATMOS", "DTS_X"]
         payload = {
             "playbackId": resource_id,

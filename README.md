@@ -96,7 +96,7 @@ Highest tier the adapter path offers.
 | [`ATVP`](https://github.com/Artic0din/Molt/issues/186) | Apple TV+ | ✓ | ✓ | ✓ | — |
 | [`AUBC`](https://github.com/Artic0din/Molt/issues/187) | ABC iview | ✓ | ✓ | — | ✗ |
 | [`BINGE`](https://github.com/Artic0din/Molt/issues/188) | Binge | ✓ | ✓ | ✓ | ✗ |
-| [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | ✓ | — |
+| [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | ✓ | ✓ |
 | [`HAYU`](https://github.com/Artic0din/Molt/issues/229) | Hayu | ✓ | ✓ | ✓ | ✗ |
 | [`HMAX`](https://github.com/Artic0din/Molt/issues/190) | HBO Max | ✓ | ✓ | ✓ | — |
 | [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | ✗ |
@@ -112,8 +112,11 @@ Implementation and live acceptance are tracked separately.
 Current authentication work is tracked in [#258](https://github.com/Artic0din/Molt/issues/258), with running-system media acceptance in [#257](https://github.com/Artic0din/Molt/issues/257).
 
 - AMZN 1080p is verified through remote vault CDMs; Amazon gates licences by CDM family, so report the CDM type with any licence evidence.
-- DSNP offers its full ladder to PlayReady SL3000 and Widevine L1/L2 CDMs; other CDMs stay at 720p.
-  Protected 1080p download, decryption, decode, and playback are verified on merged revision `25b6bed`; UHD remains unverified.
+- DSNP requests its full ladder with PlayReady SL3000; Widevine and lower-security PlayReady CDMs stay on the regular 720p ladder.
+  Protected 1080p download, decryption, decode, and playback are verified on merged revision `25b6bed`.
+  A fresh Android-TV session returned a 3840×2160 H.265 HDR10 manifest and licensed the selected 2160p track with PlayReady SL3000.
+  Direct Widevine L1 diagnostics exposed higher ladders, but Disney refused both 720p and 1080p licences outside the regular scenario; the regular 720p path completed without a licence error.
+  The 2160p media download was skipped during this key-only verification.
 - STAN has no full live pass recorded since its playback-denial fix.
 
 ## Service setup
@@ -243,7 +246,8 @@ DSNP accepts an entity ID, a browse/entity URL, or an HTTPS `disneyplus.com` pag
 - `/series/<slug>` and `/movies/<slug>` search for one exact title, then continue the same way.
 
 If a bare slug fails, use the title's `/browse/entity-<ID>` URL.
-Playback above 720p needs a PlayReady SL3000 or Widevine L1/L2 CDM.
+Playback above 720p uses the PlayReady SL3000 path.
+Widevine stays on Disney's regular 720p scenario because the tested higher scenarios refused licences.
 
 For unattended runs DSNP needs either a stored password or a private session file.
 The session bootstrap login (device pairing or an emailed code) is interactive but happens only once:

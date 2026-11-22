@@ -12,6 +12,6 @@ endpoints:
   license: https://disney.playback.edge.bamgrid.com/widevine/v1/obtain-license
   license_playready: https://disney.playback.edge.bamgrid.com/playready/v1/obtain-license.asmx
 bamsdk:
-  platform: javascript/windows/chrome
+  platform: android/google/tv
   version: "32.6"
   application_version: "1.1.2"
