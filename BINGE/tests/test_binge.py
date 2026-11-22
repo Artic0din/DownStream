@@ -1981,6 +1981,140 @@ def test_a_failed_session_store_does_not_kill_the_refreshed_run(
     assert json.loads(session_file.read_text())["token"] == saved_token
 
 
+def pair_with_a_failing_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_session: bool, failure: Exception
+) -> tuple[BINGE, FakeSession, Path, str, dict[str, bool]]:
+    """A service about to pair while the session store fails; clear `store["fails"]` to let writes through."""
+    paired_token = fake_jwt(user="user-id", exp=4_000_000_100)
+    session = FakeSession()
+    service = make_service("asset", session)
+    session_file = tmp_path / "binge-session.json"
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    if saved_session:
+        session.add("POST", REFRESH_URL, FakeResponse(status_code=401))
+        session_file = make_session_file(tmp_path, service, token=fake_jwt(user="saved-user-id"))
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    class FakePairing:
+        code = "session-id"
+        approval_url = "https://binge.com.au/signin/device/session-id"
+        expires_in = 900
+        interval = 5
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> str:
+            return paired_token
+
+    monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
+    service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
+    store = {"fails": True}
+    write = binge_module.write_private_json
+
+    def failing_write(path: Path, state: dict[str, object]) -> None:
+        if store["fails"]:
+            raise failure
+        write(path, state)
+
+    monkeypatch.setattr(session_files, "write_private_json", failing_write)
+    monkeypatch.setattr(binge_module, "write_private_json", failing_write)
+    return service, session, session_file, paired_token, store
+
+
+@pytest.mark.parametrize("saved_session", [False, True], ids=["first-pairing", "re-pairing"])
+def test_a_failed_session_store_does_not_discard_an_approved_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    saved_session: bool,
+) -> None:
+    # #477: the approval is spent once given; a disk error must not fail the run and lose the paired token.
+    service, _session, _session_file, paired_token, _store = pair_with_a_failing_store(
+        tmp_path, monkeypatch, saved_session, OSError("disk full")
+    )
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        service.authenticate()
+
+    assert service.access_token == paired_token
+    assert [record.getMessage() for record in caplog.records if record.name == "BINGE"] == [
+        "BINGE session could not be stored; this run continues, and the next run renews the saved session "
+        "or re-pairs: disk full"
+    ]
+
+
+def test_a_pairing_written_before_the_store_error_counts_as_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A directory sync can fail after the file was replaced: the pairing is on disk, so nothing is unsaved
+    # and a token another run stores later is still adopted.
+    service, _session, session_file, paired_token, _store = pair_with_a_failing_store(
+        tmp_path, monkeypatch, False, OSError("sync failed")
+    )
+    write = binge_module.read_private_json.__globals__["write_private_json"]
+
+    def write_then_fail(path: Path, state: dict[str, object]) -> None:
+        store_was_failing = _store["fails"]
+        _store["fails"] = False
+        write(path, state)
+        _store["fails"] = store_was_failing
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(session_files, "write_private_json", write_then_fail)
+
+    with caplog.at_level(logging.WARNING, logger="BINGE"):
+        service.authenticate()
+
+    assert [record for record in caplog.records if record.name == "BINGE"] == []
+    assert service._unsaved_session_state is None
+    assert service._stored_token == paired_token
+    assert json.loads(session_file.read_text())["token"] == paired_token
+
+
+def test_an_unsafe_session_file_still_stops_a_pairing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only a disk error is downgraded.
+    service, *_ = pair_with_a_failing_store(tmp_path, monkeypatch, False, ValueError("unsafe session file"))
+
+    with pytest.raises(ValueError, match="unsafe session file"):
+        service.authenticate()
+
+
+@pytest.mark.parametrize("saved_session", [False, True], ids=["first-pairing", "re-pairing"])
+def test_a_refresh_after_an_unsaved_pairing_renews_and_saves_the_paired_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_session: bool
+) -> None:
+    # #477: the session file is missing or still holds the replaced pairing, so the refresh must use the
+    # pairing held in memory, and must save the renewed token with that pairing's device.
+    service, session, session_file, paired_token, store = pair_with_a_failing_store(
+        tmp_path, monkeypatch, saved_session, OSError("disk full")
+    )
+    service.authenticate()
+    renewed_token = fake_jwt(user="user-id", exp=4_000_000_200)
+    session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=401), FakeResponse({"ok": True}))
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": renewed_token}}))
+    store["fails"] = False
+
+    assert service._request_json("GET", PLAYBACK_URL, authorized=True) == {"ok": True}
+
+    get_calls = [call for call in session.calls if call[0] == "GET"]
+    assert [call[2]["headers"]["Authorization"] for call in get_calls] == [
+        f"Bearer {paired_token}",
+        f"Bearer {renewed_token}",
+    ]
+    assert service.device_id != "device-id"
+    # The refresh is made as the approved pairing: its bearer and its device.
+    refresh_call = [call for call in session.calls if call[:2] == ("POST", REFRESH_URL)][-1]
+    assert refresh_call[2]["headers"]["Authorization"] == f"Bearer {paired_token}"
+    assert refresh_call[2]["json"] == {"DeviceId": service.device_id}
+    assert json.loads(session_file.read_text()) == {"token": renewed_token, "device_id": service.device_id}
+    # Once saved, the file is the source again, so a token another run stores later is adopted.
+    assert service._unsaved_session_state is None
+
+
 def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

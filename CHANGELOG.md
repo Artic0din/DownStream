@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Kept an approved Binge pairing when its session file cannot be written (a read-only directory or a full disk): the run now logs one warning and continues on the paired token, as a failed write after a token refresh already did, instead of failing after the approval was given (#477).
 - Made Netflix replace a saved Android session that Netflix rejects after the browser cookies were rejected too: the cookie fallback now deletes the rejected session and signs in once with the account credentials, instead of failing and reusing the same rejected session on every later run (#474).
 - Made a Hayu show or episode link whose show page lists no episodes fail with "Hayu returned no episodes for <show>" instead of returning an empty list, which read as "no titles" and skipped the show without an error (#475).
 - Made an HBO Max show listing stop with an error naming the episode when a playable episode from a season page has no video type, instead of leaving it out so the season came back one episode short with no error (#476).
