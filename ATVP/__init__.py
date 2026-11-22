@@ -591,6 +591,8 @@ class ATVP(Service):
                 }
             },
         )
+        if response.status_code == 401:
+            self._reject_session()
         response.raise_for_status()
         payload = require_object(response.json(), "PlayReady licence response")
         streaming_response = require_object(payload.get("streaming-response"), "streaming response")

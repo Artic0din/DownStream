@@ -583,6 +583,45 @@ def test_get_tracks_reports_cookie_rejection(authentication_observations: list[o
     assert [item.state.value for item in authentication_observations] == ["session_rejected"]
 
 
+@pytest.mark.parametrize("status_code", [401, 500], ids=["rejected", "server-error"])
+def test_playready_licence_reports_cookie_rejection(
+    status_code: int, authentication_observations: list[object]
+) -> None:
+    # #484: the licence call was the only credentialed Apple request that let a 401 through as a bare HTTP error.
+    licence_url = "https://play.itunes.apple.com/fps"
+    playlist_url = "https://media.example.test/video.m3u8"
+    playlist = (
+        '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHNzaA==",'
+        'KEYFORMAT="com.microsoft.playready"\n#EXTINF:1,\nsegment.mp4\n'
+    )
+    session = FakeSession(
+        {
+            ("GET", playlist_url): FakeResponse(text=playlist, url=playlist_url),
+            ("POST", licence_url): FakeResponse(status_code=status_code),
+        }
+    )
+    service = service_with(session)
+    service.observe_authentication = authentication_observations.append
+    service._playback["umc.cmc.episode-1"] = {
+        "licence_url": licence_url,
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+    }
+
+    with pytest.raises(RuntimeError if status_code == 401 else requests.HTTPError) as raised:
+        service.get_playready_license(
+            challenge="challenge",
+            title=SimpleNamespace(id="umc.cmc.episode-1"),
+            track=SimpleNamespace(url=playlist_url),
+        )
+
+    if status_code == 401:
+        assert re.fullmatch(COOKIE_REJECTION, str(raised.value))
+        assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+    else:
+        # Any other licence status still raises as before, with no rejection.
+        assert authentication_observations == []
+
+
 def test_authenticate_reports_cookie_rejection_from_the_home_page(authentication_observations: list[object]) -> None:
     cookies = account_cookies()
     home_url = "https://tv.apple.com/au"
