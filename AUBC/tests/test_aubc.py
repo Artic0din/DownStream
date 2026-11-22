@@ -30,7 +30,8 @@ class FakeResponse:
         self.status_code = status_code
 
     def raise_for_status(self) -> None:
-        return None
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} Error", response=self)
 
     def json(self) -> object:
         return self.payload
@@ -477,15 +478,11 @@ def test_get_titles_falls_back_to_the_title_for_a_show_without_seasons() -> None
     assert (episode.season, episode.number, episode.name) == (1, 2, "One Off")
 
 
-def test_get_titles_falls_back_to_the_title_when_the_catalogue_request_fails() -> None:
-    class FailingResponse(FakeResponse):
-        def raise_for_status(self) -> None:
-            raise requests.HTTPError("404 Client Error")
-
+def test_get_titles_falls_back_to_the_title_when_the_show_has_no_catalogue() -> None:
     service = make_service(
         "CO1211V001S00",
         FakeResponse(payload=program_payload(title="Series 1 Ep 2 One Off", href="programs/bad-company/CO1211V001S00")),
-        FailingResponse(),
+        FakeResponse(status_code=404),
     )
 
     episode = service.get_titles()[0]
@@ -493,23 +490,29 @@ def test_get_titles_falls_back_to_the_title_when_the_catalogue_request_fails() -
     assert (episode.season, episode.number, episode.name) == (1, 2, "One Off")
 
 
-def test_get_titles_falls_back_to_the_title_when_the_catalogue_connection_fails() -> None:
-    class DroppedSession(FakeSession):
+@pytest.mark.parametrize("outage", [503, 429, requests.ConnectionError, requests.exceptions.RetryError])
+def test_get_titles_fails_when_the_catalogue_is_unavailable(
+    outage: type[requests.RequestException] | int, assert_retryable_outage: Callable[..., None]
+) -> None:
+    # #488: an outage on the show catalogue fell back to the title rule, which saved "Taxi" as S00E00.
+    class OutageSession(FakeSession):
         def get(self, url: str, **kwargs: object) -> FakeResponse:
-            if len(self.calls) == 1:
+            if len(self.calls) == 1 and not isinstance(outage, int):
                 self.calls.append((url, kwargs))
-                raise requests.ConnectionError("connection dropped")
+                raise outage(f"Max retries exceeded with url: {url}")
             return super().get(url, **kwargs)
 
-    service = make_service(
-        "CO1211V001S00",
-        FakeResponse(payload=program_payload(title="Series 1 Ep 2 One Off", href="programs/bad-company/CO1211V001S00")),
+    service = make_service("CO1211V001S00")
+    service.session = OutageSession(
+        FakeResponse(payload=program_payload(title="Taxi", href="programs/bad-company/CO1211V001S00")),
+        FakeResponse(status_code=outage if isinstance(outage, int) else 200),
     )
-    service.session = DroppedSession(*service.session.responses)
 
-    episode = service.get_titles()[0]
+    with pytest.raises(requests.RequestException) as raised:
+        service.get_titles()
 
-    assert (episode.season, episode.number, episode.name) == (1, 2, "One Off")
+    assert "api.example.test" not in str(raised.value)
+    assert_retryable_outage(raised.value)
 
 
 def test_get_titles_keeps_a_catalogue_match_when_a_later_season_request_fails() -> None:

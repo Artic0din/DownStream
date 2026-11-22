@@ -363,8 +363,17 @@ class AUBC(Service):
                 (episode for episode in self.iter_show_episodes(match.group("show")) if episode.id == house_number),
                 None,
             )
-        except (ValueError, requests.RequestException):
+        except ValueError:
             return None
+        except requests.RequestException as error:
+            status = getattr(error.response, "status_code", None)
+            if status is not None and 400 <= status < 500 and status != 429:
+                # A real "no such show" answer: the title rule is the fallback.
+                return None
+            # An outage must fail the job: the title rule would save the episode under the wrong number.
+            # The raw text names the request URL.
+            reason = type(error).__name__ if status is None else f"HTTP {status}"
+            raise type(error)(f"ABC iview show catalogue is temporarily unavailable ({reason})") from None
 
     def get_show_titles(self) -> Series:
         return Series(self.show_episodes(self.title_id))
