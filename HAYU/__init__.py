@@ -459,7 +459,11 @@ class HAYU(Service):
             episode = self.episode(self.content_id)
             show = require_object(episode.get("show"), "episode show")
             show_title, language, items = self.show_metadata(identifier(show.get("id"), "episode show ID"))
-        return Series([self.episode_title(item, show_title, language) for item in items if self.is_episode(item)])
+        episodes = [self.episode_title(item, show_title, language) for item in items if self.is_episode(item)]
+        if not episodes:
+            # An empty listing reads as "no titles" to the scheduler, which then skips the show without an error.
+            raise ValueError(f"Hayu returned no episodes for {show_title}")
+        return Series(episodes)
 
     def show_metadata(self, show_id: str) -> tuple[str, Language | None, list[JsonObject]]:
         payload = self.show_payload(show_id)

@@ -862,6 +862,24 @@ def test_get_titles_maps_a_show_to_every_season_episode() -> None:
     assert service.session.calls[0][2]["timeout"] == 30
 
 
+@pytest.mark.parametrize("has_seasons", [False, True], ids=["no-seasons", "only-trailers"])
+def test_get_titles_raises_for_a_show_with_no_episodes(has_seasons: bool) -> None:
+    # #475: an empty listing read as "no titles", so the scheduler skipped the show without an error.
+    payload = show_payload()
+    payload["seasons"] = payload["seasons"][:1] if has_seasons else []
+    service = make_service(
+        {
+            ("GET", "https://api.example/page/show/29518376363?portabilityEcho=true&platform=web"): payload,
+            ("GET", "https://api.example/content/season/60663336200?portabilityEcho=true&platform=web"): season_payload(
+                season_item("30034472284", 2, "Trailer", subtype="fftus", is_trailer=True)
+            ),
+        }
+    )
+
+    with pytest.raises(ValueError, match="no episodes for Below Deck"):
+        service.get_titles()
+
+
 def test_get_titles_episode_url_lists_the_whole_show() -> None:
     service = make_service(
         {

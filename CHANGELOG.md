@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Made Netflix replace a saved Android session that Netflix rejects after the browser cookies were rejected too: the cookie fallback now deletes the rejected session and signs in once with the account credentials, instead of failing and reusing the same rejected session on every later run (#474).
+- Made a Hayu show or episode link whose show page lists no episodes fail with "Hayu returned no episodes for <show>" instead of returning an empty list, which read as "no titles" and skipped the show without an error (#475).
 - Stopped a Disney+ sign-in with no user present (a scheduled search or list job) from asking Disney+ to email a sign-in code nobody could enter: the emailed-code path now fails before the code is requested, as device pairing already did (#473).
 - Stopped a provider outage during sign-in or session renewal being reported as a sign-in failure for 7plus, 10, Paramount+, Disney+ and ABC iview: a dropped connection, a timeout, exhausted retries or a server error now reads as temporarily unavailable, so the job is retried instead of asking for a new pairing, and the 10 refresh and ABC iview signer errors no longer carry the request address (#471).
 - Recorded a Stan login-service refusal on the saved paired session file, so a revoked session whose token expiry has not passed no longer reports signed in on the next sign-in attempt instead of showing a new activation code.
