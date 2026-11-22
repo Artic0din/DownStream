@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made Netflix probe the complete HEVC CENC, PRK, and PRK-DO ladder with a Widevine L1 CDM even when its separate HD request is capped, parse returned HEVC tracks, and isolate Android sessions by CDM system ID.
 - Registered Disney+ as an Android-TV device and selected its HDR10 TV scenario for PlayReady SL3000, licensing a 3840×2160 HDR10 track while keeping Widevine on the regular ladder that the configured device can license.
 - Made Stan fetch its endpoint configuration before taking the session-file lock on a normal start too, not only when the stored token is due for renewal, so a slow configuration request no longer holds other Stan jobs out of the session file (#479).
 - Recorded in `AGENTS.md` that a provider's shared app constants may be committed while account, device, and session material may not, removed an unused Paramount+ TV app secret from a config comment, and marked the public SBS search key for the secret scanner.

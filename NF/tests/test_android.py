@@ -19,11 +19,13 @@ from unittest.mock import patch
 from uuid import UUID
 
 import requests
+import yaml
 
 import pytest
 from retry_log_filter import FILTER_NAME
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
+from langcodes import Language
 from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
@@ -226,6 +228,26 @@ def android_config() -> dict[str, object]:
             "video": ["playready-h264bpl30-dash", "playready-h264hpl40-dash"],
             "video_sd": ["playready-h264bpl30-dash", "playready-h264hpl31-dash"],
             "video_hd": ["playready-h264hpl40-dash"],
+            "video_uhd": [
+                "hevc-main10-L30-dash-cenc",
+                "hevc-main10-L31-dash-cenc",
+                "hevc-main10-L40-dash-cenc",
+                "hevc-main10-L41-dash-cenc",
+                "hevc-main10-L50-dash-cenc",
+                "hevc-main10-L51-dash-cenc",
+                "hevc-main10-L30-dash-cenc-prk",
+                "hevc-main10-L31-dash-cenc-prk",
+                "hevc-main10-L40-dash-cenc-prk",
+                "hevc-main10-L41-dash-cenc-prk",
+                "hevc-main10-L50-dash-cenc-prk",
+                "hevc-main10-L51-dash-cenc-prk",
+                "hevc-main10-L30-dash-cenc-prk-do",
+                "hevc-main10-L31-dash-cenc-prk-do",
+                "hevc-main10-L40-dash-cenc-prk-do",
+                "hevc-main10-L41-dash-cenc-prk-do",
+                "hevc-main10-L50-dash-cenc-prk-do",
+                "hevc-main10-L51-dash-cenc-prk-do",
+            ],
             "audio": ["heaac-2-dash", "ddplus-5.1-dash"],
             "subtitles": ["webvtt-lssdh-ios8"],
         },
@@ -306,7 +328,7 @@ def test_authenticate_with_credentials_bootstraps_android_session(
     bootstrap.assert_called_once()
     assert bootstrap.call_args.kwargs["username"] == "user@test.com"
     assert bootstrap.call_args.kwargs["password"] == "secret"
-    assert NF._read_android_cache(Cacher("NF", f"android_session_{credential.sha1}")) == bootstrapped.cache_data()
+    assert NF._read_android_cache(Cacher("NF", f"android_session_{credential.sha1}_12063")) == bootstrapped.cache_data()
     assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
 
 
@@ -331,7 +353,7 @@ def test_authenticate_with_credentials_restores_valid_cache(
     service.observe_authentication = authentication_observations.append
     service._android = None
     service.cache = Cacher("NF")
-    NF._write_android_cache(Cacher("NF", f"android_session_{credential.sha1}"), cache_data, 3600)
+    NF._write_android_cache(Cacher("NF", f"android_session_{credential.sha1}_12063"), cache_data, 3600)
 
     with patch("NF.AndroidSession.bootstrap") as bootstrap:
         service.authenticate(None, credential)
@@ -352,6 +374,7 @@ def android_manifest(
     license_href: str,
     downloadable_id: str,
     key_id: UUID = UUID("00000000-03d2-6749-0000-000000000000"),
+    content_profile: str = "playready-h264hpl40-dash",
 ) -> dict[str, object]:
     pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[key_id])
     return {
@@ -363,7 +386,7 @@ def android_manifest(
                     {
                         "downloadable_id": downloadable_id,
                         "urls": [{"url": "https://cdn.test/video.mp4"}],
-                        "content_profile": "playready-h264hpl40-dash",
+                        "content_profile": content_profile,
                         "bitrate": 5000,
                         "res_w": resolution[0],
                         "res_h": resolution[1],
@@ -397,7 +420,7 @@ def restored_then_rejected_service(
 ) -> tuple[NF, Credential, Cacher, list[bool]]:
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     credential = Credential("user@test.com", "secret")
-    cached = Cacher("NF", f"android_session_{credential.sha1}")
+    cached = Cacher("NF", f"android_session_{credential.sha1}_12063")
     restored_msl = FakeAndroidMsl(MslError("User session rejected", response_code=4))
     restored_msl.keys.master_token = {"tokendata": "c2F2ZWQ=", "signature": "saved"}
     NF._write_android_cache(cached, {"keys": {"master_token": restored_msl.keys.master_token}}, 3600)
@@ -542,6 +565,269 @@ def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() ->
         assert "challenge" not in application_data["params"]
         assert "clientVersion" not in application_data
         assert user_auth["scheme"] == "USER_ID_TOKEN"
+
+
+def test_android_manifest_requests_and_merges_uhd_for_widevine_l1() -> None:
+    shipped_config = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf8"))
+    expected_uhd_profiles = [
+        f"hevc-main10-L{level}-dash-cenc{suffix}"
+        for suffix in ("", "-prk", "-prk-do")
+        for level in ("30", "31", "40", "41", "50", "51")
+    ]
+    assert shipped_config["profiles"]["video_uhd"] == expected_uhd_profiles
+
+    sd_kid = UUID("11111111-1111-1111-1111-111111111111")
+    hd_kid = UUID("22222222-2222-2222-2222-222222222222")
+    uhd_kid = UUID("33333333-3333-3333-3333-333333333333")
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd", key_id=sd_kid)
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd", key_id=hd_kid)
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        key_id=uhd_kid,
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    service = make_android_service(sd, hd, uhd)
+    service.config["profiles"]["video_uhd"] = shipped_config["profiles"]["video_uhd"]
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+    tracks = service._tracks_from_manifest(merged, Language.get("en"))
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080, 2160]
+    assert len(service._android.msl.calls) == 3
+    uhd_profiles = service._android.msl.calls[2][2]["params"]["profiles"]
+    assert [profile for profile in uhd_profiles if profile.startswith("hevc-")] == expected_uhd_profiles
+    assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
+    sd_pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[sd_kid]).dumps()
+    assert merged["video_tracks"][2]["drmHeader"] == {"bytes": sd_pssh}
+    assert merged["video_tracks"][2]["streams"][0]["drmHeaderId"] == uhd_kid.hex
+
+
+def test_widevine_l1_still_requests_uhd_when_the_hd_ladder_is_capped() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd_error = ValueError(
+        "Netflix MSL request failed: {'code': 'FAIL', 'detail': 'manifest/playapi-535: "
+        "All video streams were removed by CUP due to maximum video height exceeded'}"
+    )
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    service = make_android_service(sd, hd_error, uhd)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 2160]
+    assert len(service._android.msl.calls) == 3
+    assert "hevc-main10-L51-dash-cenc" in service._android.msl.calls[2][2]["params"]["profiles"]
+
+
+def test_widevine_l1_keeps_the_sd_ladder_when_uhd_is_not_available() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd_error = ValueError(
+        "Netflix MSL request failed: {'detail': 'manifest/playapi-535: maximum video height exceeded'}"
+    )
+    uhd_error = ValueError(
+        "Netflix MSL request failed: {'detail': 'manifest/playapi-105: Viewable not available'}"
+    )
+    service = make_android_service(sd, hd_error, uhd_error)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged is sd
+    assert len(service._android.msl.calls) == 3
+
+
+def test_widevine_l1_keeps_the_hd_ladder_when_uhd_is_not_available() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd_error = ValueError(
+        "Netflix MSL request failed: {'detail': 'manifest/playapi-105: Viewable not available'}"
+    )
+    service = make_android_service(sd, hd, uhd_error)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    assert len(service._android.msl.calls) == 3
+    assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
+
+
+def test_widevine_l1_re_raises_msl_errors_from_the_uhd_probe() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    rejected = MslError("manifest/playapi-535: session rejected", response_code=7)
+    service = make_android_service(sd, hd, rejected)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    with pytest.raises(MslError) as caught:
+        service._request_manifest_android(title)
+
+    assert caught.value is rejected
+
+
+def test_widevine_l1_keeps_lower_ladders_after_a_uhd_transport_failure() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    service = make_android_service(sd, hd, requests.Timeout("UHD request timed out"))
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
+
+
+def test_widevine_l1_re_raises_http_errors_from_the_uhd_probe() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    rejected = requests.HTTPError("403 Client Error")
+    service = make_android_service(sd, hd, rejected)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    with pytest.raises(requests.HTTPError) as caught:
+        service._request_manifest_android(title)
+
+    assert caught.value is rejected
+
+
+def test_widevine_l1_keeps_sd_after_hd_cap_and_uhd_timeout() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd_error = ValueError(
+        "Netflix MSL request failed: {'detail': 'manifest/playapi-535: maximum video height exceeded'}"
+    )
+    service = make_android_service(sd, hd_error, requests.Timeout("UHD request timed out"))
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged is sd
+    assert len(service._android.msl.calls) == 3
+
+
+def test_uhd_manifest_uses_hd_ancillary_tracks_before_sd_fallbacks() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    hd["audio_tracks"][0]["language"] = "fr"
+    hd["timedtexttracks"] = [{"hydrated": True, "language": "fr"}]
+    sd["timedtexttracks"] = [{"hydrated": True, "language": "en"}]
+    uhd["audio_tracks"] = []
+    uhd["timedtexttracks"] = []
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged["audio_tracks"] == hd["audio_tracks"]
+    assert merged["timedtexttracks"] == hd["timedtexttracks"]
+
+
+def test_uhd_manifest_ignores_hd_none_subtitle_placeholder() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    sd["timedtexttracks"] = [{"hydrated": True, "language": "en"}]
+    hd["timedtexttracks"] = [{"isNoneTrack": True, "language": "none"}]
+    uhd["timedtexttracks"] = []
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged["timedtexttracks"] == sd["timedtexttracks"]
+
+
+def test_uhd_manifest_ignores_uhd_none_subtitle_placeholder() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    sd["timedtexttracks"] = [{"hydrated": True, "language": "en"}]
+    hd["timedtexttracks"] = [{"hydrated": True, "language": "fr"}]
+    uhd["timedtexttracks"] = [{"isNoneTrack": True, "language": "none"}]
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged["timedtexttracks"] == hd["timedtexttracks"]
+
+
+def test_uhd_manifest_ignores_unhydrated_uhd_subtitle() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    sd["timedtexttracks"] = [{"hydrated": True, "language": "en"}]
+    hd["timedtexttracks"] = [{"hydrated": True, "language": "fr"}]
+    uhd["timedtexttracks"] = [{"hydrated": False, "language": "de"}]
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged["timedtexttracks"] == hd["timedtexttracks"]
+
+
+def test_uhd_manifest_keeps_its_own_ancillary_tracks() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest(
+        (3840, 2160),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L51-dash-cenc",
+    )
+    hd["audio_tracks"][0]["language"] = "fr"
+    hd["timedtexttracks"] = [{"hydrated": True, "language": "fr"}]
+    uhd["audio_tracks"][0]["language"] = "de"
+    uhd["timedtexttracks"] = [{"hydrated": True, "language": "de"}]
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    merged = service._request_manifest_android(title)
+
+    assert merged["audio_tracks"] == uhd["audio_tracks"]
+    assert merged["timedtexttracks"] == uhd["timedtexttracks"]
 
 
 def test_hd_tracks_challenge_with_the_sd_pssh_when_pssh_values_differ() -> None:

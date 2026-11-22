@@ -64,6 +64,7 @@ class FakeSession:
 
 class FakeCdm:
     is_playready = False
+    system_id = 12063
 
     def __init__(self) -> None:
         self.closed = False
@@ -129,6 +130,26 @@ def config() -> dict[str, object]:
                 "playready-h264bpl30-dash",
                 "playready-h264mpl30-dash",
                 "playready-h264hpl40-dash",
+            ],
+            "video_uhd": [
+                "hevc-main10-L30-dash-cenc",
+                "hevc-main10-L31-dash-cenc",
+                "hevc-main10-L40-dash-cenc",
+                "hevc-main10-L41-dash-cenc",
+                "hevc-main10-L50-dash-cenc",
+                "hevc-main10-L51-dash-cenc",
+                "hevc-main10-L30-dash-cenc-prk",
+                "hevc-main10-L31-dash-cenc-prk",
+                "hevc-main10-L40-dash-cenc-prk",
+                "hevc-main10-L41-dash-cenc-prk",
+                "hevc-main10-L50-dash-cenc-prk",
+                "hevc-main10-L51-dash-cenc-prk",
+                "hevc-main10-L30-dash-cenc-prk-do",
+                "hevc-main10-L31-dash-cenc-prk-do",
+                "hevc-main10-L40-dash-cenc-prk-do",
+                "hevc-main10-L41-dash-cenc-prk-do",
+                "hevc-main10-L50-dash-cenc-prk-do",
+                "hevc-main10-L51-dash-cenc-prk-do",
             ],
             "audio": ["heaac-2-dash", "ddplus-5.1-dash"],
             "subtitles": ["webvtt-lssdh-ios8"],
@@ -691,8 +712,26 @@ def test_android_session_cache_is_written_with_owner_only_permissions(
 
     service._authenticate_android(credential)
 
-    cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}.json"
+    cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}_12063.json"
     assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
+
+
+def test_android_session_cache_is_scoped_to_the_widevine_system_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    service = make_service()
+    service.cache = Cacher("NF")
+    credential = Credential("user@test.com", "secret")
+
+    service.cdm.system_id = 12063
+    l3_cache = service._android_cache(credential)
+    service.cdm.system_id = 8131
+    l1_cache = service._android_cache(credential)
+
+    assert l3_cache.path != l1_cache.path
+    assert l3_cache.path.name.endswith("_12063.json")
+    assert l1_cache.path.name.endswith("_8131.json")
 
 
 def test_android_session_private_cache_round_trips_realistic_key_order(
@@ -761,7 +800,7 @@ def test_android_session_restores_a_valid_legacy_cache(
     service.cache = Cacher("NF")
     service.cdm.device_type = "PIXEL_ANDROID"
     credential = Credential("person@example.invalid", "unit-test-password")
-    cache_entry = service.cache.get(f"android_session_{credential.sha1}")
+    cache_entry = service.cache.get(f"android_session_{credential.sha1}_12063")
     cache_entry.set({"legacy": True}, expiration=3600)
     cache_entry.path.chmod(0o600)
     restored = SimpleNamespace(user_auth={"scheme": "USER_ID_TOKEN"})
@@ -798,7 +837,7 @@ def test_android_session_is_cleared_when_the_private_cache_write_fails(
     with pytest.raises(OSError, match="write denied"):
         service._authenticate_android(credential)
 
-    cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}.json"
+    cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}_12063.json"
     assert not cache_file.exists()
     # A retry must bootstrap and persist again, not reuse the unpersisted session.
     assert service._android is None
@@ -826,7 +865,7 @@ def test_android_session_replaces_an_unreadable_private_cache(
     service.cache = Cacher("NF")
     service.cdm.device_type = "PIXEL_ANDROID"
     credential = Credential("person@example.invalid", "unit-test-password")
-    cache_entry = Cacher("NF", f"android_session_{credential.sha1}")
+    cache_entry = Cacher("NF", f"android_session_{credential.sha1}_12063")
     cache_entry.path.parent.mkdir(parents=True)
     contents = state if isinstance(state, bytes) else (state if isinstance(state, str) else json.dumps(state)).encode()
     cache_entry.path.write_bytes(contents)
@@ -853,7 +892,7 @@ def test_android_session_cache_rejects_a_symlink(
     service.cache = Cacher("NF")
     service.cdm.device_type = "PIXEL_ANDROID"
     credential = Credential("person@example.invalid", "unit-test-password")
-    cache_entry = service.cache.get(f"android_session_{credential.sha1}")
+    cache_entry = service.cache.get(f"android_session_{credential.sha1}_12063")
     cache_entry.set({"placeholder": True}, expiration=3600)
     target = tmp_path / "target.json"
     cache_entry.path.replace(target)
@@ -1066,6 +1105,7 @@ def test_get_tracks_rejects_subtitle_downloads_without_an_https_url(download: di
     ("mapper", "profile", "expected"),
     [
         (_video_codec, "playready-h264hpl40-dash", Video.Codec.AVC),
+        (_video_codec, "hevc-main10-L51-dash-cenc", Video.Codec.HEVC),
         (_audio_codec, "heaac-2-dash", Audio.Codec.AAC),
         (_audio_codec, "dd-5.1-dash", Audio.Codec.AC3),
         (_audio_codec, "ddplus-5.1-dash", Audio.Codec.EC3),

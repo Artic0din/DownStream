@@ -35,6 +35,25 @@ profiles:
     - playready-h264hpl31-dash
   video_hd:
     - playready-h264hpl40-dash
+  video_uhd:
+    - hevc-main10-L30-dash-cenc
+    - hevc-main10-L31-dash-cenc
+    - hevc-main10-L40-dash-cenc
+    - hevc-main10-L41-dash-cenc
+    - hevc-main10-L50-dash-cenc
+    - hevc-main10-L51-dash-cenc
+    - hevc-main10-L30-dash-cenc-prk
+    - hevc-main10-L31-dash-cenc-prk
+    - hevc-main10-L40-dash-cenc-prk
+    - hevc-main10-L41-dash-cenc-prk
+    - hevc-main10-L50-dash-cenc-prk
+    - hevc-main10-L51-dash-cenc-prk
+    - hevc-main10-L30-dash-cenc-prk-do
+    - hevc-main10-L31-dash-cenc-prk-do
+    - hevc-main10-L40-dash-cenc-prk-do
+    - hevc-main10-L41-dash-cenc-prk-do
+    - hevc-main10-L50-dash-cenc-prk-do
+    - hevc-main10-L51-dash-cenc-prk-do
   audio:
     - heaac-2-dash
     - heaac-2hq-dash

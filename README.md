@@ -99,7 +99,7 @@ Highest tier the adapter path offers.
 | [`DSNP`](https://github.com/Artic0din/Molt/issues/189) | Disney+ | ✓ | ✓ | ✓ | ✓ |
 | [`HAYU`](https://github.com/Artic0din/Molt/issues/229) | Hayu | ✓ | ✓ | ✓ | ✗ |
 | [`HMAX`](https://github.com/Artic0din/Molt/issues/190) | HBO Max | ✓ | ✓ | ✓ | — |
-| [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | ✗ |
+| [`NF`](https://github.com/Artic0din/Molt/issues/191) | Netflix | ✓ | ✓ | ✓ | — |
 | [`NINE`](https://github.com/Artic0din/Molt/issues/192) | 9Now | ✓ | ✓ | — | ✗ |
 | [`PMTP`](https://github.com/Artic0din/Molt/issues/193) | Paramount+ | ✓ | ✓ | ✓ | ✓ |
 | [`SBS`](https://github.com/Artic0din/Molt/issues/194) | SBS On Demand | ✓ | ✓ | ✓ | ✗ |
@@ -145,8 +145,9 @@ Registered-device UHD and HDR flows are outside the current implementation.
 
 ### NF
 
-NF uses browser cookies and the Widevine H.264 SDR web-player path, which caps playback at 540p.
-HD and FHD require the credentials login on an Android Widevine CDM.
+NF uses browser cookies for the Widevine H.264 SDR web-player path.
+Account credentials bootstrap the Android Widevine path, which requests separate SD and HD manifests and also probes the HEVC UHD ladder when a Widevine L1 CDM is selected.
+Fresh L1 probes reached the UHD request but Netflix capped the exported device path below HD, so 2160p availability remains unverified.
 HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
 
 ### HMAX

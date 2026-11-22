@@ -23,6 +23,7 @@ import click
 from langcodes import Language
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
+import requests
 import yaml
 
 from unshackle.core.cdm.detect import is_widevine_cdm
@@ -201,6 +202,16 @@ def require_list(value: object, label: str) -> list[object]:
     return value
 
 
+def _has_usable_subtitle_tracks(value: object, label: str) -> bool:
+    if not value:
+        return False
+    for track_value in require_list(value, f"{label} tracks"):
+        track = require_object(track_value, f"{label} track")
+        if not track.get("isNoneTrack") and track.get("hydrated") is True:
+            return True
+    return False
+
+
 def require_non_empty_list(value: object, label: str) -> list[object]:
     items = require_list(value, label)
     if not items:
@@ -231,8 +242,11 @@ def optional_string(value: object) -> str | None:
 
 
 def _video_codec(profile: str) -> Video.Codec:
-    if profile.lower().strip().startswith(("h264", "playready-h264")):
+    profile = profile.lower().strip()
+    if profile.startswith(("h264", "playready-h264")):
         return Video.Codec.AVC
+    if profile.startswith("hevc"):
+        return Video.Codec.HEVC
     raise ValueError(f"Netflix returned unsupported video profile {profile!r}")
 
 
@@ -273,10 +287,9 @@ def _subtitle_url(download: JsonObject) -> str:
 class NF(Service):
     """Netflix (https://www.netflix.com).
 
-    Accepts a Netflix title ID or URL. Browser cookies use the web-player path,
-    which Netflix caps at 540p. When Netflix explicitly rejects that user
-    authentication, configured credentials retry once through the Android-app
-    Widevine path up to 1080p (playready-h264hpl40-dash).
+    Accepts a Netflix title ID or URL. Browser cookies use the web-player path.
+    Account credentials use the Android Widevine path, which requests the UHD
+    HEVC ladder when a Widevine L1 CDM is selected.
     """
 
     ALIASES = ("Netflix",)
@@ -419,7 +432,10 @@ class NF(Service):
         return str(getattr(self.cdm, "device_type", "")).endswith("ANDROID")
 
     def _android_cache(self, credential: Credential) -> Cacher:
-        return Cacher(self.cache.service_tag, f"android_session_{credential.sha1}")
+        system_id = getattr(self.cdm, "system_id", None)
+        if not isinstance(system_id, int):
+            raise ValueError("Netflix Android session caching requires a Widevine system ID")
+        return Cacher(self.cache.service_tag, f"android_session_{credential.sha1}_{system_id}")
 
     def _restore_or_bootstrap_android(self, credential: Credential, cached_data: object | None) -> bool:
         if cached_data is not None:
@@ -859,7 +875,7 @@ class NF(Service):
             return self._request_manifest_android(title)
 
     def _request_manifest_android(self, title: Title_T) -> JsonObject:
-        """Two-request Android manifest: SD profiles, then the HD hpl40 profile.
+        """Android manifests: SD licensing, HD AVC, then UHD HEVC for Widevine L1.
 
         Netflix returns a different license URL in each response, and only the
         SD response's URL accepts the Widevine challenge (the HD one fails with
@@ -936,6 +952,7 @@ class NF(Service):
             ),
             "SD manifest",
         )
+        hd_manifest: JsonObject | None = None
         try:
             hd_manifest = require_object(
                 android.msl.request(
@@ -965,13 +982,58 @@ class NF(Service):
             # HD ladder, so Netflix strips every stream from the HD-only request (playapi-535).
             # The SD manifest already carries every track the cap allows; continue with it and
             # leave the quality decision to track selection.
-            self.log.warning("Netflix capped this title below the HD ladder; continuing with the SD manifest")
-            return sd_manifest
+            if getattr(self.cdm, "security_level", None) != 1:
+                self.log.warning("Netflix capped this title below the HD ladder; continuing with the SD manifest")
+                return sd_manifest
+            self.log.warning("Netflix capped the HD ladder; checking the separate UHD ladder")
+        enhancement_manifests = [hd_manifest] if hd_manifest is not None else []
+        if getattr(self.cdm, "security_level", None) == 1:
+            try:
+                enhancement_manifests.append(
+                    require_object(
+                        android.msl.request(
+                            self._endpoint("manifest"),
+                            params={},
+                            application_data=application_data("video_uhd"),
+                            user_auth=self._user_auth,
+                        ),
+                        "UHD manifest",
+                    )
+                )
+            except MslError:
+                raise
+            except (requests.ConnectionError, requests.Timeout):
+                if hd_manifest is None:
+                    self.log.warning("Netflix UHD request failed in transit; continuing with the SD manifest")
+                    return sd_manifest
+                self.log.warning("Netflix UHD request failed in transit; continuing with the HD manifest")
+            except ValueError as error:
+                if not re.search(r"playapi-(?:105|535)(?!\d)", str(error)):
+                    raise
+                if hd_manifest is None:
+                    self.log.warning("Netflix capped both HD and UHD ladders; continuing with the SD manifest")
+                    return sd_manifest
+                self.log.warning("Netflix did not offer a UHD ladder; continuing with the HD manifest")
+
         sd_groups = require_list(sd_manifest.get("video_tracks"), "SD video tracks")
-        hd_groups = require_list(hd_manifest.get("video_tracks"), "HD video tracks")
-        merged = dict(hd_manifest)
+        merged = dict(enhancement_manifests[-1])
+        if not _has_usable_subtitle_tracks(merged.get("timedtexttracks"), "UHD subtitle"):
+            merged["timedtexttracks"] = []
+        if hd_manifest is not None:
+            for kind in ("audio_tracks", "timedtexttracks"):
+                hd_tracks = hd_manifest.get(kind)
+                if merged.get(kind) or not hd_tracks:
+                    continue
+                if kind == "timedtexttracks" and not _has_usable_subtitle_tracks(hd_tracks, "HD subtitle"):
+                    continue
+                merged[kind] = hd_tracks
         merged["video_tracks"] = list(sd_groups)
-        if hd_groups:
+        enhancement_groups = [
+            group
+            for manifest in enhancement_manifests
+            for group in require_list(manifest.get("video_tracks"), "enhancement video tracks")
+        ]
+        if enhancement_groups:
             # Only the SD response's PSSH pairs with the SD license URL we keep below:
             # challenging with the HD PSSH is rejected with playapi-1049. HD tracks keep
             # their own per-stream KID metadata but must challenge with the SD DRM header.
@@ -979,10 +1041,10 @@ class NF(Service):
                 raise ValueError("Netflix returned no SD video tracks for the DRM header")
             sd_group = require_object(sd_groups[0], "SD video track group")
             sd_header = require_object(sd_group.get("drmHeader"), "SD DRM header")
-            for group_value in hd_groups:
-                group = require_object(group_value, "HD video track group")
-                hd_header = require_object(group.get("drmHeader"), "HD DRM header")
-                PSSH(require_string(hd_header.get("bytes"), "HD DRM header bytes"))
+            for group_value in enhancement_groups:
+                group = require_object(group_value, "enhancement video track group")
+                enhancement_header = require_object(group.get("drmHeader"), "enhancement DRM header")
+                PSSH(require_string(enhancement_header.get("bytes"), "enhancement DRM header bytes"))
                 merged["video_tracks"].append({**group, "drmHeader": sd_header})
         merged["links"] = require_object(sd_manifest.get("links"), "SD manifest links")
         if not merged.get("audio_tracks"):
