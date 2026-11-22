@@ -681,13 +681,9 @@ class HMAX(Service):
                 video_type = self._video_type(item)
                 if video_type == "EPISODE":
                     episodes.append(self._episode(item, title_name))
-                elif (
-                    video_type is None
-                    and item.get("id") in episode_ids
-                    and not isinstance(item.get("attributes"), dict)
-                    and self._edit_id(item)
-                ):
+                elif not video_type and item.get("id") in episode_ids and self._edit_id(item):
                     require_object(item.get("attributes"), "video attributes")
+                    raise ValueError(f"HBO Max returned season episode {item.get('id')} with no video type")
             if not episodes:
                 raise ValueError(f"HBO Max returned no episodes for {self.content_id}")
             return Series(episodes)

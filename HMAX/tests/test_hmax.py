@@ -373,7 +373,19 @@ def test_get_titles_rejects_a_season_without_a_valid_page_count(total_pages: obj
         service.get_titles()
 
 
-def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
+@pytest.mark.parametrize(
+    ("attributes", "message"),
+    [
+        (None, "video attributes"),
+        # #476: attributes without a video type were skipped, so the season came back one episode short.
+        ({"seasonNumber": 2, "episodeNumber": 4}, "episode-broken with no video type"),
+        ({"videoType": "", "seasonNumber": 2, "episodeNumber": 4}, "episode-broken with no video type"),
+    ],
+    ids=["no-attributes", "no-video-type", "empty-video-type"],
+)
+def test_get_titles_raises_for_a_playable_episode_that_cannot_be_typed(
+    attributes: dict[str, object] | None, message: str
+) -> None:
     # Kody review on #217: an attribute-less video in a season-filtered
     # episode-collection fetch is an episode by provenance — extras carry
     # no seasonNumber and never appear there — so broken metadata must
@@ -389,6 +401,7 @@ def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
             {
                 "id": "episode-broken",
                 "type": "video",
+                **({} if attributes is None else {"attributes": attributes}),
                 "relationships": {
                     "show": {"data": {"id": "show-id"}},
                     "edit": {"data": {"id": "edit-broken"}},
@@ -404,7 +417,7 @@ def test_get_titles_raises_for_a_playable_episode_without_attributes() -> None:
     )
     service = service_with("show/show-id", session)
 
-    with pytest.raises(ValueError, match="video attributes"):
+    with pytest.raises(ValueError, match=message):
         service.get_titles()
 
 
