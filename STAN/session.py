@@ -9,13 +9,18 @@ import threading
 from collections.abc import Callable
 
 import requests
+from unshackle.core.session import BACKOFF_FACTOR, MAX_RETRIES
 
 from .pairing import REQUEST_TIMEOUT_SECONDS, SessionDeniedError
 
 
 # A heartbeat during close() can run an exchange, an update, and the unlock
-# sequentially, so the cleanup budget must cover three request timeouts.
-CLEANUP_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS * 3 + 5
+# sequentially. The exchange goes through the core session, which can try
+# MAX_RETRIES more times with exponential backoff between tries; the update
+# and the unlock use the lease's own transport and run once. Each try can
+# spend the request timeout twice: once connecting and once reading.
+# shortcut: a Retry-After reply can stretch one retry to 60 s, which this does not cover; raise it if Stan sends one.
+CLEANUP_TIMEOUT_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS * (MAX_RETRIES + 3) + BACKOFF_FACTOR * 2**MAX_RETRIES + 5
 
 
 class QueryTokenFilter(logging.Filter):

@@ -25,6 +25,7 @@ from pywidevine.pssh import PSSH
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
+from unshackle.core.session import BACKOFF_FACTOR, MAX_RETRIES
 from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.drm import Widevine
 from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
@@ -1488,7 +1489,12 @@ def test_deferred_beats_preserve_the_heartbeat_failure_count() -> None:
 
 
 def test_stream_lease_cleanup_budget_covers_exchange_update_and_unlock() -> None:
-    assert CLEANUP_TIMEOUT_SECONDS >= REQUEST_TIMEOUT_SECONDS * 3
+    # #478: the exchange goes through the core session, which can try MAX_RETRIES more times, and requests
+    # applies its timeout to the connect and again to the read of every try.
+    slowest_request = REQUEST_TIMEOUT_SECONDS * 2
+    backoff = sum(BACKOFF_FACTOR * 2**retry for retry in range(1, MAX_RETRIES))  # urllib3 skips the first sleep
+    exchange = slowest_request * (MAX_RETRIES + 1) + backoff
+    assert CLEANUP_TIMEOUT_SECONDS >= exchange + slowest_request * 2
 
 
 def test_transport_logging_redacts_session_query_value() -> None:
