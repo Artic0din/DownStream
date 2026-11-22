@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import stat
 import time
 import uuid
 from collections.abc import Generator
@@ -274,16 +273,7 @@ class TEN(Service):
 
     @staticmethod
     def _read_session_state(session_path: Path) -> dict[str, object] | None:
-        try:
-            return read_private_json(session_path)
-        except ValueError:
-            try:
-                file_stat = session_path.lstat()
-            except OSError:
-                raise ValueError("TEN saved session is invalid") from None
-            if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != 0o600:
-                raise PermissionError("TEN session file permissions must be 0600") from None
-            raise
+        return read_private_json(session_path)
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)

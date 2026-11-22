@@ -538,7 +538,7 @@ def test_authenticate_rejects_a_session_file_with_broad_permissions(
     session_path.chmod(0o644)
     service = make_service(session_file=session_path)
 
-    with pytest.raises(PermissionError, match="permissions must be 0600"):
+    with pytest.raises(ValueError, match="owner-only"):
         service.authenticate()
 
     assert service.session.calls == []
@@ -559,10 +559,12 @@ def test_authenticate_rejects_a_session_owned_by_another_user(
         TEN._read_session_state(session_path)
 
 
-def test_authenticate_reports_broken_json_in_an_owner_only_session_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", [0o600, 0o400], ids=["0600", "0400"])
+def test_authenticate_reports_broken_json_in_an_owner_only_session_file(tmp_path: Path, mode: int) -> None:
+    # #487: an owner-only file whose mode was not exactly 0600 was blamed on permissions.
     session_path = tmp_path / "TEN.json"
     session_path.write_text("{not json")
-    session_path.chmod(0o600)
+    session_path.chmod(mode)
 
     with pytest.raises(ValueError, match="must contain valid JSON"):
         TEN._read_session_state(session_path)
