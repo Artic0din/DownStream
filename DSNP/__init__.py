@@ -544,6 +544,8 @@ class DSNP(Service):
         )
 
     def _otp_login(self, email: str, device_access: str) -> JsonObject:
+        # A request with no user cannot enter the code, so fail before asking Disney+ to email one.
+        ensure_user_present(self._input_bridge)
         requested = self._graphql(
             self._endpoint("graphql"),
             "requestOtp",

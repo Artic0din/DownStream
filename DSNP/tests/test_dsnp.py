@@ -2661,6 +2661,35 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
     assert provider_requests == []
 
 
+def test_emailed_code_sign_in_without_a_user_does_not_request_a_code() -> None:
+    # #473: nobody can enter the code, so asking Disney+ to email one only sends mail on every scheduled job.
+    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+    graphql = "https://disney.api.edge.bamgrid.com/v1/public/graphql"
+    session = FakeSession(
+        {
+            ("GET", "https://www.disneyplus.com"): FakeResponse(
+                text='{"clientId":"disney-web","clientApiKey":"public-client-value"}'
+            ),
+            ("POST", register): FakeResponse(
+                payload={"extensions": {"sdk": {"token": {"accessToken": "device-access"}}}},
+                headers={"x-bamtech-region": "us-east-1"},
+            ),
+            ("POST", graphql): [
+                FakeResponse(payload={"data": {"check": {"operations": ["otp"], "nextOperation": "otp"}}}),
+                FakeResponse(payload={"data": {"requestOtp": {"accepted": True}}}),
+            ],
+        }
+    )
+    service = service_with(session)
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service.authenticate(credential=Credential("person@example.com", "saved-value"))
+
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert operations == ["registerDevice", "Check"]
+
+
 def test_login_without_a_user_or_credential_does_not_register_a_device() -> None:
     service = service_with(FakeSession({}))
     service._input_bridge = NoUserBridge()
