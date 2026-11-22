@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import atexit
 import logging
-import re
 import threading
 from collections.abc import Callable
 
@@ -21,23 +20,6 @@ from .pairing import REQUEST_TIMEOUT_SECONDS, SessionDeniedError
 # spend the request timeout twice: once connecting and once reading.
 # shortcut: a Retry-After reply can stretch one retry to 60 s, which this does not cover; raise it if Stan sends one.
 CLEANUP_TIMEOUT_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS * (MAX_RETRIES + 3) + BACKOFF_FACTOR * 2**MAX_RETRIES + 5
-
-
-class QueryTokenFilter(logging.Filter):
-    """Redact the provider session value if HTTP debug logging is enabled."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        redacted = re.sub(r"(?i)([?&]jwToken=)[^&\s]+", r"\1[REDACTED]", message)
-        if redacted != message:
-            record.msg, record.args = redacted, ()
-        return True
-
-
-for _logger_name in ("urllib3.connectionpool", "urllib3.util.retry"):
-    _transport_log = logging.getLogger(_logger_name)
-    if not any(filter_.name == "stan-query-token" for filter_ in _transport_log.filters):
-        _transport_log.addFilter(QueryTokenFilter("stan-query-token"))
 
 
 class RenewalDeferred(ValueError):

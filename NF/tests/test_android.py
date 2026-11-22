@@ -21,6 +21,7 @@ from uuid import UUID
 import requests
 
 import pytest
+from retry_log_filter import FILTER_NAME
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
 from pywidevine.pssh import PSSH
@@ -954,7 +955,7 @@ def test_android_path_requires_android_cdm() -> None:
 
 def test_login_retry_logs_do_not_carry_the_password(retry_log_messages) -> None:
     messages = retry_log_messages(
-        "nf-url-query",
+        FILTER_NAME,
         "POST",
         "https://android.example.test/verify",
         params={

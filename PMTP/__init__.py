@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import logging
 import os
 import re
 import time
@@ -59,20 +58,6 @@ def _exhausted_retry_status(error: BaseException) -> Optional[str]:
     """The HTTP status behind a RetryError, which carries no response; None for any other error."""
     match = _RETRY_STATUS.search(str(error)) if isinstance(error, requests.exceptions.RetryError) else None
     return match.group(1) if match else None
-
-
-class _RedactAtToken(logging.Filter):
-    """urllib3 logs the path and query of each retry; the session retries API calls, so strip the `at` token there."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = _redact(record.getMessage())
-        record.args = None
-        return True
-
-
-# Logger filters do not reach child loggers, so each urllib3 logger that prints a request URL is named.
-for _urllib3_logger in ("urllib3.connectionpool", "urllib3.util.retry"):
-    logging.getLogger(_urllib3_logger).addFilter(_RedactAtToken())
 
 
 class _PartialSectionError(EnvironmentError):

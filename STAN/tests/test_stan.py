@@ -19,6 +19,7 @@ from uuid import UUID
 
 import requests
 import pytest
+from retry_log_filter import FILTER_NAME
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
@@ -36,7 +37,6 @@ from STAN.pairing import DevicePairing, JsonObject, SessionDeniedError, renew_pa
 from STAN.session import (
     CLEANUP_TIMEOUT_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
-    QueryTokenFilter,
     RenewalDeferred,
     StreamLease,
 )
@@ -1495,22 +1495,6 @@ def test_stream_lease_cleanup_budget_covers_exchange_update_and_unlock() -> None
     backoff = sum(BACKOFF_FACTOR * 2**retry for retry in range(1, MAX_RETRIES))  # urllib3 skips the first sleep
     exchange = slowest_request * (MAX_RETRIES + 1) + backoff
     assert CLEANUP_TIMEOUT_SECONDS >= exchange + slowest_request * 2
-
-
-def test_transport_logging_redacts_session_query_value() -> None:
-    record = logging.LogRecord(
-        name="urllib3.connectionpool",
-        level=logging.DEBUG,
-        pathname=__file__,
-        lineno=1,
-        msg="POST /streams?jwToken=private-value&programId=1234",
-        args=(),
-        exc_info=None,
-    )
-
-    QueryTokenFilter().filter(record)
-
-    assert record.getMessage() == "POST /streams?jwToken=[REDACTED]&programId=1234"
 
 
 def paired_service(tmp_path: Path, responses: list[StubResponse]) -> STAN:
@@ -5701,7 +5685,7 @@ def test_session_wait_check_still_stops_a_cancelled_run() -> None:
 
 def test_retry_logs_do_not_carry_the_session_token(retry_log_messages) -> None:
     messages = retry_log_messages(
-        "stan-query-token", "GET", "https://api.example.test/streams?jwToken=fake-stan-token&programId=1234"
+        FILTER_NAME, "GET", "https://api.example.test/streams?jwToken=fake-stan-token&programId=1234"
     )
 
     assert any("/streams" in message for message in messages)

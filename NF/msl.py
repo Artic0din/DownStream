@@ -5,7 +5,6 @@ import binascii
 import gzip
 import hmac
 import json
-import logging
 import re
 import secrets
 import time
@@ -104,29 +103,6 @@ def decode_urlsafe(value: str) -> bytes:
 def redact_url_queries(message: str) -> str:
     """Strip the query string from every URL embedded in an error message."""
     return re.sub(r"([^\s()'\"]+)\?[^\s()'\"]*", r"\1", message)
-
-
-class QueryRedactionFilter(logging.Filter):
-    """Keep VerifyLogin credentials out of urllib3's retry and debug logs.
-
-    The shared retry_log_filter strips every query on these loggers;
-    this filter keeps the login-value redaction in case that filter is not loaded.
-    """
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        redacted = re.sub(
-            r"(?i)([?&](?:userLoginId|password|netflixId|secureNetflixId|flwssn)=)[^&\s'\"]+", r"\1[REDACTED]", message
-        )
-        if redacted != message:
-            record.msg, record.args = redacted, ()
-        return True
-
-
-for _logger_name in ("urllib3.connectionpool", "urllib3.util.retry"):
-    _transport_log = logging.getLogger(_logger_name)
-    if not any(filter_.name == "nf-url-query" for filter_ in _transport_log.filters):
-        _transport_log.addFilter(QueryRedactionFilter("nf-url-query"))
 
 
 @dataclass(frozen=True)
