@@ -451,6 +451,29 @@ def test_rejected_saved_android_session_logs_in_again_once(monkeypatch: pytest.M
     assert NF._read_android_cache(cached)["esn"].endswith("-FRESH")
 
 
+def test_cookie_fallback_replaces_a_restored_android_session_netflix_rejects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # #474: the fallback restored the saved session, saw it rejected too, and kept the cache file for the next run.
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    service, credential, cached, saved_file_existed_at_login = restored_then_rejected_service(
+        monkeypatch, tmp_path, FakeAndroidMsl(sd, hd)
+    )
+    # Back to a run that signed in with browser cookies and keeps the credential as its fallback.
+    service._android = None
+    service._fallback_credential = credential
+    service._msl = FakeAndroidMsl(MslError("Browser session rejected", response_code=4))
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    assert saved_file_existed_at_login == [False]
+    assert service._android is not None and service._android.esn.endswith("-FRESH")
+    assert NF._read_android_cache(cached)["esn"].endswith("-FRESH")
+
+
 def test_rejected_android_session_adopts_the_session_a_peer_job_saved(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

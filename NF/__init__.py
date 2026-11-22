@@ -845,10 +845,14 @@ class NF(Service):
             )
             self._fallback_credential = None
             self.log.warning("Netflix rejected browser-cookie authentication; retrying with account credentials")
-            self._authenticate_android(credential)
+            restored = self._authenticate_android(credential)
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
             )
+            if restored:
+                # A saved session can be rejected too: keep the credential so the Android path replaces it once.
+                self._fallback_credential = credential
+                return self._request_manifest(title)
             return self._request_manifest_android(title)
 
     def _request_manifest_android(self, title: Title_T) -> JsonObject:

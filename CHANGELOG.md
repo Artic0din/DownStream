@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made Netflix replace a saved Android session that Netflix rejects after the browser cookies were rejected too: the cookie fallback now deletes the rejected session and signs in once with the account credentials, instead of failing and reusing the same rejected session on every later run (#474).
 - Stopped a Disney+ sign-in with no user present (a scheduled search or list job) from asking Disney+ to email a sign-in code nobody could enter: the emailed-code path now fails before the code is requested, as device pairing already did (#473).
 - Recorded a Stan login-service refusal on the saved paired session file, so a revoked session whose token expiry has not passed no longer reports signed in on the next sign-in attempt instead of showing a new activation code.
 - Made HBO Max accept limited-series (`/mini-series/`) links such as Chernobyl, which were rejected and dropped from search results (#442).

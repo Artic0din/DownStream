@@ -306,7 +306,7 @@ def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code
     manifest = manifest_payload()
 
     with (
-        patch.object(service, "_authenticate_android") as authenticate_android,
+        patch.object(service, "_authenticate_android", return_value=False) as authenticate_android,
         patch.object(service, "_request_manifest_android", return_value=manifest) as request_android,
     ):
         result = service._request_manifest(title)
@@ -385,7 +385,7 @@ def test_manifest_cookie_fallback_retries_only_once() -> None:
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
 
     with (
-        patch.object(service, "_authenticate_android") as authenticate_android,
+        patch.object(service, "_authenticate_android", return_value=False) as authenticate_android,
         patch.object(service, "_request_manifest_android", side_effect=retry_error) as request_android,
     ):
         with pytest.raises(MslError) as caught:
