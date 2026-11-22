@@ -1660,6 +1660,33 @@ def test_renewal_fetches_the_endpoint_configuration_before_taking_the_session_lo
     assert instance._playback_token == renewed
 
 
+def test_a_healthy_stored_session_fetches_the_endpoint_configuration_before_taking_the_session_lock(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # #479: the usual start kept the lock across the configuration request, which can take a minute with retries.
+    healthy = encoded_session(int(time.time()) + 3600)
+    write_paired_state(tmp_path / "stan-session.json", healthy)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    events: list[str] = []
+    monkeypatch.setattr(stan_module, "exclusive_session_lock", recording_session_lock(events))
+    request = instance.session.request
+    instance.session.request = lambda method, url, **kwargs: (
+        events.append(f"request {url}"),
+        request(method, url, **kwargs),
+    )[1]
+
+    instance.authenticate(None, None)
+
+    assert events == [
+        "lock acquired",
+        "lock released",
+        "request https://api.stan.com.au/config/web/app.json",
+        "lock acquired",
+        "lock released",
+    ]
+    assert instance._playback_token == healthy
+
+
 def test_a_token_that_becomes_due_while_waiting_for_the_session_lock_fetches_endpoints_outside_it(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -2526,7 +2553,6 @@ def test_pairing_resumes_profile_resolution_from_the_persisted_approval(tmp_path
         [
             StubResponse(login_endpoints()),
             StubResponse(profiles_response()),
-            StubResponse(login_endpoints()),
         ],
     )
     restored.authenticate(None, None)
@@ -2534,10 +2560,10 @@ def test_pairing_resumes_profile_resolution_from_the_persisted_approval(tmp_path
     assert restored._paired is True
     assert restored._playback_token == activation_token
     assert restored._paired_profile_id == PROFILE_ID
+    # #479: the configuration is fetched once, before the session lock, and reused for the adoption.
     assert [call[1] for call in restored.session.calls] == [
         "https://api.stan.com.au/config/web/app.json",
         "https://api.stan.com.au/accounts/v1/accounts/profiles",
-        "https://api.stan.com.au/config/web/app.json",
     ]
     stored = json.loads((tmp_path / "stan-session.json").read_text(encoding="utf-8"))
     assert stored["jwToken"] == activation_token

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made Stan fetch its endpoint configuration before taking the session-file lock on a normal start too, not only when the stored token is due for renewal, so a slow configuration request no longer holds other Stan jobs out of the session file (#479).
 - Recorded in `AGENTS.md` that a provider's shared app constants may be committed while account, device, and session material may not, removed an unused Paramount+ TV app secret from a config comment, and marked the public SBS search key for the secret scanner.
 - Made 10 list a show's episodes from the season catalogue it already fetches instead of one extra request per episode, and read the episode number from the card title when the link lacks it.
 - Documented in the README that `-l` also sets the video language, and that a dubbed title should be requested with `-al <lang>` so the original video is kept.

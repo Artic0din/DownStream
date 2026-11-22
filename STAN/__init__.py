@@ -318,12 +318,14 @@ class STAN(Service):
     ) -> Generator[tuple[JsonObject | None, bool, bool], None, None]:
         """Hold the session-file lock and yield its state, endpoint-load flag and renewal decision.
 
-        Renewal needs the endpoint groups. When the state read under the lock
-        is due for renewal and they are not loaded, the lock is released for
-        the configuration request and the state is read again, so no
-        configuration request ever runs while the lock is held. The renewal
-        decision is made once per locked read and handed on, so adoption never
-        re-reads the clock and cannot find the token newly due while locked.
+        Adopting or renewing a stored session needs the endpoint groups. When
+        the state read under the lock is usable and they are not loaded, the
+        lock is released for the configuration request and the state is read
+        again, so a stored session never waits on that request while the lock
+        is held. Only a new pairing still loads them under the lock, which it
+        keeps for the whole approval anyway. The renewal decision is made once
+        per locked read and handed on, so adoption never re-reads the clock
+        and cannot find the token newly due while locked.
         """
         endpoints_loaded = False
         while True:
@@ -339,7 +341,8 @@ class STAN(Service):
             ):
                 state = self._read_session_state()
                 renewal_due = state is not None and self._renewal_due(state)
-                if endpoints_loaded or not renewal_due:
+                usable = state is not None and not self._is_rejected_session(state)
+                if endpoints_loaded or not usable:
                     yield state, endpoints_loaded, renewal_due
                     return
             self._load_endpoints()
