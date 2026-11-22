@@ -298,6 +298,7 @@ def test_authenticate_requires_both_netflix_cookies() -> None:
 @pytest.mark.parametrize("response_code", [4, 7, 10])
 def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code: int) -> None:
     service = make_service()
+    service.cdm.device_type = "ANDROID"
     observations = []
     service.observe_authentication = observations.append  # type: ignore[method-assign]
     service._msl = FakeMsl(MslError("Browser session rejected", response_code=response_code))
@@ -330,9 +331,27 @@ def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code
     ]
 
 
+def test_manifest_reports_cookie_rejection_when_the_cdm_cannot_run_the_credential_login() -> None:
+    # #483: with a non-Android CDM the fallback raised the Android-CDM requirement and hid the rejected cookies.
+    service = make_service()
+    authentication_observations: list[object] = []
+    service.observe_authentication = authentication_observations.append
+    error = MslError("Browser session rejected", response_code=4)
+    service._msl = FakeMsl(error)
+    service._fallback_credential = Credential("username", "password")
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    with pytest.raises(MslError) as caught:
+        service._request_manifest(title)
+
+    assert caught.value is error
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+
+
 @pytest.mark.parametrize("response_code", [4, 7, 10])
 def test_manifest_reports_cookie_rejection_without_fallback_credentials(response_code: int) -> None:
     service = make_service()
+    service.cdm.device_type = "ANDROID"  # so only the missing credential stops the fallback
     authentication_observations: list[object] = []
     service.observe_authentication = authentication_observations.append
     error = MslError("Browser session rejected", response_code=response_code)
@@ -378,6 +397,7 @@ def test_manifest_does_not_fall_back_for_unrelated_failures(
 
 def test_manifest_cookie_fallback_retries_only_once() -> None:
     service = make_service()
+    service.cdm.device_type = "ANDROID"
     first_error = MslError("Browser session rejected", response_code=4)
     retry_error = MslError("Credential session rejected", response_code=4)
     service._msl = FakeMsl(first_error)

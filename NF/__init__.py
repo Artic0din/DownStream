@@ -396,8 +396,7 @@ class NF(Service):
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
     def _authenticate_android(self, credential: Credential, rejected: JsonObject | None = None) -> bool:
-        device_type = str(getattr(self.cdm, "device_type", ""))
-        if not device_type.endswith("ANDROID"):
+        if not self._has_android_cdm():
             raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
         cached = self._android_cache(credential)
         with exclusive_session_lock(cached.path, check_active=self._check_session_wait_active):
@@ -415,6 +414,9 @@ class NF(Service):
                     raise
         self._user_auth = self._android.user_auth
         return not created
+
+    def _has_android_cdm(self) -> bool:
+        return str(getattr(self.cdm, "device_type", "")).endswith("ANDROID")
 
     def _android_cache(self, credential: Credential) -> Cacher:
         return Cacher(self.cache.service_tag, f"android_session_{credential.sha1}")
@@ -833,7 +835,8 @@ class NF(Service):
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
             )
-            if credential is None:
+            if credential is None or not self._has_android_cdm():
+                # Without an Android CDM the credential login cannot run: the cookie rejection is the cause to report.
                 raise
             self.observe_authentication(
                 AuthenticationObservation(
