@@ -1,10 +1,12 @@
 import json
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 
@@ -240,18 +242,49 @@ def test_device_pairing_poll_needs_a_refresh_token_when_there_is_no_fallback() -
         device_pairing.poll()
 
 
-def test_device_pairing_transport_errors_do_not_expose_refresh_credentials() -> None:
+@pytest.mark.parametrize(
+    ("failure", "expected_code"),
+    [
+        (requests.ConnectionError, None),
+        (requests.exceptions.RetryError, None),
+        (requests.exceptions.ProxyError, APIErrorCode.INVALID_PROXY),
+    ],
+    ids=["connection", "retries-exhausted", "proxy"],
+)
+def test_device_pairing_transport_errors_keep_their_cause_without_refresh_credentials(
+    failure: type[requests.RequestException],
+    expected_code: APIErrorCode | None,
+    assert_retryable_outage: Callable[..., None],
+) -> None:
     class FailingSession(FakeSession):
         def post(self, url: str, **kwargs: object) -> FakeResponse:
             refresh_value = str(kwargs["params"])
-            raise requests.ConnectionError(f"failed request {url}?{refresh_value}")
+            raise failure(f"failed request {url}?{refresh_value}")
 
     device_pairing = pairing(FailingSession())
 
-    with pytest.raises(ValueError, match="refresh request failed") as error:
+    with pytest.raises(ValueError, match="pairing renewal") as error:
         device_pairing.refresh("private-refresh-value")
 
     assert "private-refresh-value" not in str(error.value)
+    assert "api/device/refresh-token" not in str(error.value)
+    assert str(error.value).endswith(f"({failure.__name__})")
+    # #472: a fixed "request failed" text read as invalid input, so an outage was never retried.
+    if expected_code is None:
+        assert_retryable_outage(error.value)
+    else:
+        assert categorize_exception(error.value).error_code == expected_code
+
+
+def test_device_pairing_refresh_server_error_is_a_retryable_outage(
+    assert_retryable_outage: Callable[..., None],
+) -> None:
+    device_pairing = pairing(FakeSession(FakeResponse(520, {})))
+
+    with pytest.raises(ValueError, match="HTTP 520") as error:
+        device_pairing.refresh("saved-refresh")
+
+    assert_retryable_outage(error.value)
 
 
 def test_nine_declares_pairing_authentication() -> None:

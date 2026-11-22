@@ -15,11 +15,12 @@ from types import SimpleNamespace
 from unittest.mock import ANY
 
 import pytest
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 import session_files
 from requests import HTTPError
-from rnet.exceptions import BodyError
+from rnet.exceptions import BodyError, ConnectionError as RnetConnectionError
 
 import BINGE as binge_module
 import BINGE.lease as lease_module
@@ -818,17 +819,97 @@ def test_request_json_normalizes_a_failed_body_read() -> None:
         service._request_json("POST", REFRESH_URL)
 
 
-def test_request_json_normalizes_rnet_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def exhausted_retries(status_code: int, reason: str) -> MaxRetriesError:
+    response = SimpleNamespace(status_code=status_code, reason=reason)
+    return MaxRetriesError(
+        f"GET api.example.test failed after 6 attempts: {status_code} {reason}",
+        cause=HTTPError(f"Received status code: {status_code}", response=response),
+    )
+
+
+def rnet_connect_error(detail: str, path: str = "play") -> MaxRetriesError:
+    # The shape rnet gives a failed connection, as captured from the installed transport.
+    cause = RnetConnectionError(
+        f'is_connect error: wreq::Error {{ kind: Request, url: "https://api.example.test/{path}?token=private-marker", '
+        f"source: crate::util::client::Error(Connect, {detail}) }}"
+    )
+    return MaxRetriesError("GET api.example.test failed: ConnectionError", cause=cause)
+
+
+# Each failure, the code a proxy failure must get (None means retryable), and the cause the message must keep.
+PROXY = APIErrorCode.INVALID_PROXY
+TRANSPORT_FAILURES = [
+    pytest.param(
+        rnet_connect_error('ConnectError("tcp connect error", Os { code: 61 })'),
+        None,
+        "(ConnectionError)",
+        id="rnet-connection",
+    ),
+    # A licence address can itself say "proxy"; only rnet's own diagnosis after the address counts.
+    pytest.param(
+        rnet_connect_error('ConnectError("tcp connect error", Os { code: 61 })', "widevine/proxy"),
+        None,
+        "(ConnectionError)",
+        id="rnet-connection-to-a-proxy-named-address",
+    ),
+    pytest.param(rnet_connect_error('"unsuccessful tunnel"'), PROXY, "proxy tunnel failed", id="rnet-proxy-refused"),
+    pytest.param(
+        rnet_connect_error('"proxy authentication required"'), PROXY, "proxy tunnel failed", id="rnet-proxy-sign-in"
+    ),
+    pytest.param(
+        rnet_connect_error('"unexpected eof while tunneling"'), PROXY, "proxy tunnel failed", id="rnet-proxy-dropped"
+    ),
+    pytest.param(
+        requests.ConnectionError("failed for https://api.example.test/play?token=private-marker"),
+        None,
+        "(ConnectionError)",
+        id="connection",
+    ),
+    pytest.param(
+        exhausted_retries(503, "Service Unavailable"), None, "(503 Service Unavailable)", id="retries-exhausted-503"
+    ),
+    pytest.param(
+        exhausted_retries(500, "Internal Server Error"),
+        None,
+        "(500 Internal Server Error)",
+        id="retries-exhausted-500",
+    ),
+    pytest.param(
+        requests.exceptions.ProxyError("proxy refused https://api.example.test/play?token=private-marker"),
+        PROXY,
+        "(ProxyError)",
+        id="proxy",
+    ),
+]
+
+
+@pytest.mark.parametrize(("failure", "expected_code", "cause"), TRANSPORT_FAILURES)
+def test_request_json_normalizes_rnet_transport_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    expected_code: APIErrorCode | None,
+    cause: str,
+    assert_retryable_outage: Callable[..., None],
+) -> None:
     session = FakeSession()
     service = make_service("movie-id", session)
 
     def fail(*_args: object, **_kwargs: object) -> None:
-        raise MaxRetriesError("transport failed")
+        raise failure
 
     monkeypatch.setattr(session, "request", fail)
 
-    with pytest.raises(ValueError, match="Binge request failed"):
+    with pytest.raises(ValueError, match="Binge request failed") as raised:
         service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    # #472: a fixed "request failed" text read as invalid input, so an outage was never retried.
+    assert "private-marker" not in str(raised.value)
+    assert "api.example.test" not in str(raised.value)
+    assert str(raised.value).endswith(cause)
+    if expected_code is None:
+        assert_retryable_outage(raised.value)
+    else:
+        assert categorize_exception(raised.value).error_code == expected_code
 
 
 def test_request_json_refreshes_an_expired_session_once_and_retries(
@@ -1379,7 +1460,14 @@ def test_widevine_license_is_limited_to_indazn_https() -> None:
         service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
 
 
-def test_widevine_license_normalizes_rnet_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("failure", "expected_code", "cause"), TRANSPORT_FAILURES)
+def test_widevine_license_normalizes_rnet_transport_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    expected_code: APIErrorCode | None,
+    cause: str,
+    assert_retryable_outage: Callable[..., None],
+) -> None:
     session = FakeSession()
     service = make_service("movie-id", session)
     title = Movie(
@@ -1390,12 +1478,21 @@ def test_widevine_license_normalizes_rnet_transport_failure(monkeypatch: pytest.
     )
 
     def fail(*_args: object, **_kwargs: object) -> None:
-        raise MaxRetriesError("transport failed")
+        raise failure
 
     monkeypatch.setattr(session, "post", fail)
 
-    with pytest.raises(ValueError, match="licence request failed"):
+    with pytest.raises(ValueError, match="licence request failed") as raised:
         service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
+
+    # #472: a fixed "request failed" text read as invalid input, so an outage was never retried.
+    assert "private-marker" not in str(raised.value)
+    assert "api.example.test" not in str(raised.value)
+    assert str(raised.value).endswith(cause)
+    if expected_code is None:
+        assert_retryable_outage(raised.value)
+    else:
+        assert categorize_exception(raised.value).error_code == expected_code
 
 
 def test_playback_lease_refreshes_then_releases_the_lock() -> None:

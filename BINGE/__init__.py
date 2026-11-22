@@ -26,7 +26,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
-from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, session
+from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, failure_reason, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
@@ -106,6 +106,17 @@ def require_string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Binge returned invalid {name}")
     return value
+
+
+def _transport_failure(error: BaseException) -> str:
+    """Word a transport failure without its URL, so the API and the scheduler still sort it correctly."""
+    # rnet reports a proxy that refuses or drops the tunnel as a plain connection error, and says so only in
+    # the "source" part after the request URL. The URL itself can contain "proxy", so it is left out.
+    diagnosis = str(error.__cause__ or error).partition('", source: ')[2].lower()
+    if "tunnel" in diagnosis or "proxy" in diagnosis:
+        return "proxy tunnel failed"
+    # "temporarily unavailable" is what the API and the scheduler retry.
+    return f"temporarily unavailable ({failure_reason(error)})"
 
 
 class BINGE(Service):
@@ -189,8 +200,8 @@ class BINGE(Service):
             request_args["max_retries"] = max_retries
         try:
             return self.session.request(method, endpoint, **request_args)
-        except (requests.RequestException, MaxRetriesError):
-            raise ValueError("Binge request failed or returned invalid JSON") from None
+        except (requests.RequestException, MaxRetriesError) as error:
+            raise ValueError(f"Binge request failed: {_transport_failure(error)}") from None
 
     @staticmethod
     def _decode(response: requests.Response | RnetResponse) -> JsonObject:
@@ -909,8 +920,8 @@ class BINGE(Service):
                 },
                 timeout=30,
             )
-        except (requests.RequestException, MaxRetriesError):
-            raise ValueError("Binge licence request failed") from None
+        except (requests.RequestException, MaxRetriesError) as error:
+            raise ValueError(f"Binge licence request failed: {_transport_failure(error)}") from None
         if response.status_code != 200:
             raise ValueError("Binge licence request was denied")
         return response.content

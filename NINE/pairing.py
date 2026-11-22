@@ -130,10 +130,13 @@ class DevicePairing:
                 },
                 timeout=10,
             )
-        except requests.RequestException:
-            raise ValueError("9Now refresh request failed") from None
+        except requests.RequestException as error:
+            # The cause is named without its URL: "temporarily unavailable" is retried, and a proxy failure stays visible.
+            raise ValueError(f"9Now pairing renewal is temporarily unavailable ({type(error).__name__})") from None
         if response.status_code in DENIED_STATUSES:
             raise RefreshDeniedError("9Now saved pairing was rejected")
+        if response.status_code >= 500:
+            raise ValueError(f"9Now pairing renewal is temporarily unavailable (HTTP {response.status_code})")
         if response.status_code != 200:
             raise ValueError(f"9Now session refresh failed with HTTP {response.status_code}")
         payload = self._json(response, "refresh response")
