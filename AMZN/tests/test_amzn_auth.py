@@ -1081,6 +1081,39 @@ def test_relative_session_file_is_rejected() -> None:
         service._session_path()
 
 
+def test_a_first_run_without_a_user_uses_unexpired_browser_cookies(
+    tmp_path: Path, provider_requests: list[str], authentication_observations: list[object]
+) -> None:
+    # #481: a search or list job cannot approve a pairing, and the cookies it was given were never tried.
+    session_file = tmp_path / "amazon.json"
+    service = make_service(session_file)
+    service._input_bridge = NoUserBridge()
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+
+    service._ensure_fresh_paired_session()
+
+    assert installed_cookie(service, "at-main-av") == "browser-cookie"
+    assert service._paired_authentication is False
+    assert not session_file.exists()
+    assert provider_requests == []
+    assert [(item.state.value, item.method, item.next_method) for item in authentication_observations] == [
+        ("fallback", "pairing", "cookies")
+    ]
+
+
+def test_a_first_run_without_a_user_or_browser_cookies_still_reports_no_user(
+    tmp_path: Path, provider_requests: list[str]
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service._input_bridge = NoUserBridge()
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service._ensure_fresh_paired_session()
+
+    assert provider_requests == []
+
+
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
     service = make_service(tmp_path / "amazon.json")
     service._input_bridge = NoUserBridge()

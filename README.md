@@ -134,6 +134,7 @@ services:
 The first run displays Amazon's approval URL and five-character code through the transient approval prompt.
 Browser cookies provide direct authentication when `session_file` is not configured.
 With `session_file` configured, pairing stays first and current provider cookies provide one fallback after confirmed paired-session rejection.
+A search or list job has no user to approve a pairing: when there is no usable saved pairing, it uses unexpired browser cookies instead of failing.
 Both authentication methods use the web-player DASH SDR path.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 A title with several audio languages and no usable default needs an explicit language.
@@ -290,6 +291,7 @@ services:
 ```
 
 With `session_file` configured and no saved session, the first run starts Android TV pairing; exported cookies remain the fallback after rejection.
+A search or list job has no user to approve a pairing: when there is no usable saved session, it tries the exported cookies once instead of failing.
 Open <https://www.paramountplus.com/activate/androidtv/>, sign in, and enter the displayed five-character code.
 Later runs reuse the saved `CBS_COM` session.
 If Paramount rejects it during login, PMTP tries exported cookies once before starting a new pairing.

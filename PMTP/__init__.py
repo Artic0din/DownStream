@@ -323,6 +323,24 @@ class PMTP(Service):
                         AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
                     )
                     return
+            try:
+                ensure_user_present(self._input_bridge)
+            except RuntimeError:
+                # Nobody is present to approve a pairing: try the supplied cookies once before failing the job.
+                if not self._install_retained_cookie_fallback():
+                    raise
+                self.observe_authentication(
+                    AuthenticationObservation(
+                        AuthenticationState.FALLBACK,
+                        method="pairing",
+                        next_method="cookies",
+                        failure=AuthenticationFailure.APPLICATION,
+                    )
+                )
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                )
+                return
             if state is not None:
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()

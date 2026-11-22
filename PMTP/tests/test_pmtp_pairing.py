@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from unshackle.core.session import RnetCookieAdapter
 
 from PMTP import PMTP
@@ -173,6 +174,38 @@ def test_authenticate_rejects_unsafe_session_path_even_with_browser_cookies(tmp_
         service.authenticate(browser_cookies("browser-cookie"))
 
     assert service.session.calls == []
+
+
+def no_user_first_run(tmp_path: Path, login_status: FakeResponse) -> tuple[PMTP, Path]:
+    service, session_path = saved_pairing_service(tmp_path, login_status)
+    session_path.unlink()
+    del service._pair_interactively  # the real pairing step, which stops at once when no user is present
+    service._input_bridge = NoUserBridge()
+    return service, session_path
+
+
+def test_a_first_run_without_a_user_uses_valid_browser_cookies(
+    tmp_path: Path, authentication_observations: list[object]
+) -> None:
+    # #481: a search or list job cannot approve a pairing, and the cookies it was given were never tried.
+    service, session_path = no_user_first_run(tmp_path, FakeResponse({"isLoggedIn": True}))
+    service.observe_authentication = authentication_observations.append
+
+    service.authenticate(browser_cookies("browser-cookie"))
+
+    assert service.session.cookies.get("CBS_COM") == "browser-cookie"
+    assert not session_path.exists()
+    assert [(item.state.value, item.method) for item in authentication_observations[-2:]] == [
+        ("fallback", "pairing"),
+        ("authenticated", "cookies"),
+    ]
+
+
+def test_a_first_run_without_a_user_or_valid_cookies_still_reports_no_user(tmp_path: Path) -> None:
+    service, _ = no_user_first_run(tmp_path, FakeResponse({}, 401))
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service.authenticate(browser_cookies("expired-cookie"))
 
 
 def test_configured_first_run_pairs_before_browser_cookie_fallback(tmp_path: Path) -> None:

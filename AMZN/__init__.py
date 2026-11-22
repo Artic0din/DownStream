@@ -306,6 +306,21 @@ class AMZN(Service):
                     AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
                 )
 
+            try:
+                ensure_user_present(self._input_bridge)
+            except RuntimeError:
+                # Nobody is present to approve a pairing: use unexpired browser cookies before failing the job.
+                if not self._install_cookie_fallback():
+                    raise
+                self.observe_authentication(
+                    AuthenticationObservation(
+                        AuthenticationState.FALLBACK,
+                        method="pairing",
+                        next_method="cookies",
+                        failure=AuthenticationFailure.APPLICATION,
+                    )
+                )
+                return
             paired = self._normalize_paired_session(self._pair_interactively())
             write_private_json_or_warn(session_path, paired, service="AMZN")
             self._install_paired_session(paired)
