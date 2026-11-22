@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Made an Apple TV+ licence request that Apple rejects with 401 stop with "export Apple TV+ cookies again", like the title, episode and playback requests already did, instead of a bare HTTP error (#484).
+- Stopped a Binge show listing failing with "Binge returned invalid season numbering" when a season entry has no season number: that number was never used, and every episode still needs its own season and episode numbers (#486).
 - Kept an approved Binge pairing when its session file cannot be written (a read-only directory or a full disk): the run now logs one warning and continues on the paired token, as a failed write after a token refresh already did, instead of failing after the approval was given (#477).
 - Made Stan wait long enough for a slow playback-lock cleanup: the wait now covers the retries the session makes when the login service hangs (about 91 seconds instead of 35), so the next title no longer fails with "Stan stream cleanup is still running" while a token renewal is still retrying (#478).
 - Made Stan wait long enough for a slow playback-lock cleanup: the wait now covers the retries the session makes when the login service hangs (up to about 171 seconds instead of 35), so the next title no longer fails with "Stan stream cleanup is still running" while a token renewal is still retrying (#478).

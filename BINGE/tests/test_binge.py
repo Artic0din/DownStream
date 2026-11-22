@@ -1176,6 +1176,32 @@ def test_get_titles_maps_all_show_seasons_and_episodes() -> None:
     assert [call[2]["params"]["id"] for call in session.calls] == ["Hero", "Seasons", "Episodes", "Episodes"]
 
 
+def show_listing_service(season_tile: dict[str, object], episode_tile: dict[str, object]) -> BINGE:
+    session = FakeSession()
+    session.add(
+        "GET",
+        RAIL_URL,
+        FakeResponse({"Tiles": [{"AssetId": "show-id", "Title": "See No Evil", "Type": "Show"}]}),
+        FakeResponse({"Tiles": [season_tile]}),
+        FakeResponse({"Tiles": [episode_tile]}),
+    )
+    return make_service("show-id", session)
+
+
+def test_get_titles_lists_a_season_tile_that_has_no_season_number() -> None:
+    # #486: the tile's number was required but never used; each episode carries its own season number.
+    titles = show_listing_service({"AssetId": "season-7"}, episode("episode-1", 1)).get_titles()
+
+    assert [(title.id, title.season, title.number) for title in titles] == [("episode-1", 7, 1)]
+
+
+def test_get_titles_still_rejects_an_episode_without_a_season_number() -> None:
+    service = show_listing_service({"AssetId": "season-7"}, {**episode("episode-1", 1), "Season": {}})
+
+    with pytest.raises(ValueError, match="invalid episode numbering"):
+        service.get_titles()
+
+
 def test_watch_path_segment_not_slug_decides_episode_routing() -> None:
     # A show whose slug starts with "watch" (Watchmen is on Binge) is still a
     # show page: only a literal /watch/ path segment routes to the episode

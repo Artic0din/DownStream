@@ -761,8 +761,6 @@ class BINGE(Service):
         episodes: list[Episode] = []
         for season in seasons:
             season_id = require_string(season.get("AssetId"), "season asset ID")
-            if not isinstance(season.get("SeasonNumber"), int):
-                raise ValueError("Binge returned invalid season numbering")
             season_episodes = self._tiles(
                 self._rail(
                     "Episodes",
