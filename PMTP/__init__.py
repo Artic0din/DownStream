@@ -272,12 +272,24 @@ class PMTP(Service):
         self._fallback_cookies = self._paramount_cookies(cookies)
         self._fallback_attempted = False
         self._using_paired_session = False
-        if self.config.get("session_file") is None and self._install_retained_cookie_fallback():
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
-            )
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-            return
+        if self.config.get("session_file") is None:
+            if self._install_retained_cookie_fallback():
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
+                )
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
+                )
+                return
+            if any(cookie.name == "CBS_COM" and cookie.value for cookie in self._fallback_cookies):
+                # Paramount+ refused the cookies: say so, instead of reporting that pairing is not configured.
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
+                )
+                raise ValueError(
+                    "Paramount+ rejected the login cookies; export them again, "
+                    "or configure services.PMTP.session_file to pair a device"
+                )
         session_path = self._session_path()
         with self._session_file_lock(session_path):
             state = self._read_session_state(session_path)
@@ -402,7 +414,7 @@ class PMTP(Service):
 
     def _install_cookie_fallback(self, cookies: CookieJar) -> bool:
         selected = self._paramount_cookies(cookies)
-        if not any(cookie.name == "CBS_COM" for cookie in selected):
+        if not any(cookie.name == "CBS_COM" and cookie.value for cookie in selected):
             return False
         previous_client = self._paramount_cookies(self.client.cookies)
         previous_manifest = self._paramount_cookies(self.session.cookies)

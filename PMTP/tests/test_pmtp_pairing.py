@@ -132,6 +132,39 @@ def test_authenticate_uses_cookies_without_pairing_configuration(tmp_path: Path)
     assert not session_path.exists()
 
 
+def test_rejected_cookies_without_pairing_configuration_are_reported_as_rejected(
+    tmp_path: Path, authentication_observations: list[object]
+) -> None:
+    # #482: the error named session_file, so the job reported a configuration problem instead of rejected cookies.
+    service, session_path = saved_pairing_service(tmp_path, FakeResponse({}, 401))
+    session_path.unlink()
+    service.config = {"device": {}}
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(ValueError, match="rejected the login cookies"):
+        service.authenticate(browser_cookies("expired-cookie"))
+
+    last = authentication_observations[-1]
+    assert (last.state.value, last.method) == ("session_rejected", "cookies")
+
+
+@pytest.mark.parametrize("cookies", [None, browser_cookies("")], ids=["no-cookies", "empty-login-cookie"])
+def test_no_login_cookie_and_no_pairing_configuration_still_asks_for_a_session_file(
+    tmp_path: Path, cookies: requests.cookies.RequestsCookieJar | None, authentication_observations: list[object]
+) -> None:
+    service, session_path = saved_pairing_service(tmp_path, FakeResponse({}, 401))
+    session_path.unlink()
+    service.config = {"device": {}}
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(ValueError, match="Configure services.PMTP.session_file"):
+        service.authenticate(cookies)
+
+    # An export with no login value was never offered to Paramount+, so nothing was rejected.
+    assert service.session.calls == []
+    assert [item.state.value for item in authentication_observations] == ["ready"]
+
+
 def test_authenticate_rejects_unsafe_session_path_even_with_browser_cookies(tmp_path: Path) -> None:
     service, _ = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
     service.config["session_file"] = str(Path(__file__).parents[2] / "private-session.json")
