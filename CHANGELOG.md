@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Documented the terms Molt, Unshackle, and DownStream use for provider access, media discovery, downloads, and library imports.
+
 ### Changed
 
 - Made Netflix probe the complete HEVC CENC, PRK, and PRK-DO ladder with a Widevine L1 CDM even when its separate HD request is capped, parse returned HEVC tracks, and isolate Android sessions by CDM system ID.

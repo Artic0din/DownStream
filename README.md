@@ -377,6 +377,7 @@ If a tool filters output, use a narrower local inspection method against the sam
 
 ### Further reading
 
+- [Molt domain glossary](GLOSSARY.md): provider, authentication, media, and library terms.
 - [DEVELOPMENT.md](DEVELOPMENT.md): service layout, shared modules, live evidence boundaries, and per-service provenance.
 - [CONTRIBUTING.md](CONTRIBUTING.md): service contract, validation, and pull request workflow.
 - [AGENTS.md](AGENTS.md): instructions for coding agents, including the local Unshackle documentation mirror.
