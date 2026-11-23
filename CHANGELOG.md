@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made Hayu release the one-stream playback lock its server takes for each playback request, so downloading right after listing tracks, or the next episode, no longer fails with "Hayu playback failed: Concurrency Restriction".
 - Made an Apple TV+ licence request that Apple rejects with 401 stop with "export Apple TV+ cookies again", like the title, episode and playback requests already did, instead of a bare HTTP error (#484).
 - Stopped a Binge show listing failing with "Binge returned invalid season numbering" when a season entry has no season number: that number was never used, and every episode still needs its own season and episode numbers (#486).
 - Made 10 report a broken session file as invalid JSON and a group- or world-readable one as unsafe, using the shared session reader's own errors, instead of blaming "TEN session file permissions must be 0600" on any file whose mode was not exactly 0600 (#487).

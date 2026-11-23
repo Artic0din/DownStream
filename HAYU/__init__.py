@@ -6,9 +6,12 @@ import base64
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import cast
@@ -16,9 +19,11 @@ from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
 import click
+import requests
 from langcodes import Language
 from langcodes.tag_parser import LanguageTagError
 from requests import RequestException
+from requests.adapters import HTTPAdapter
 
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -46,8 +51,36 @@ _PAIRING_TRANSACTION_TIMEOUT_SECONDS = 660.0
 _PLAYBACK_AUTH_REJECTIONS = {"invalidauthtoken", "invalidtoken"}
 
 
+class _NoRedirectSession(requests.Session):
+    """Avoid requests consuming redirect bodies while building Response.next."""
+
+    def resolve_redirects(self, resp: object, req: object, **_kwargs: object) -> Generator[object, None, None]:
+        return
+        yield
+
+
 class _PlaybackAuthRejectedError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class _ConcurrencyLock:
+    """The MPX stream lock a playback SMIL takes; Hayu allows one, so it must be released."""
+
+    service_url: str
+    lock_id: str
+    sequence_token: str
+    encrypted_lock: str
+
+
+_CONCURRENCY_LOCK_FIELDS = ("concurrencyServiceUrl", "lockId", "lockSequenceToken", "lock")
+_CONCURRENCY_UNLOCK_TIMEOUT = (2.0, 3.0)
+_CONCURRENCY_UNLOCK_DEADLINE_SECONDS = 5.0
+_CONCURRENCY_UNLOCK_MAX_BYTES = 65_536
+_CONCURRENCY_UNLOCK_MAX_WORKERS = 4
+_CONCURRENCY_UNLOCK_WORKERS = threading.BoundedSemaphore(_CONCURRENCY_UNLOCK_MAX_WORKERS)
+_THEPLATFORM_EU_HOST = re.compile(r"(?:[a-z0-9-]+\.)*theplatform\.eu")
+_CONCURRENCY_SERVICE_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)*")
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -605,7 +638,168 @@ class HAYU(Service):
             response.raise_for_status()
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
-        return self.parse_smil(response.content)
+        smil = self._read_smil(response.content)
+        lock = self._concurrency_lock(smil)
+        try:
+            return self._smil_playback(smil)
+        finally:
+            # The lock blocks the next SMIL request (Concurrency Restriction); the MPD and
+            # licence requests still succeed after it is released.
+            if lock is not None:
+                self._release_concurrency_lock(lock, token)
+
+    @staticmethod
+    def _concurrency_lock(smil: ElementTree.Element) -> _ConcurrencyLock | None:
+        meta = {
+            element.get("name"): element.get("content")
+            for head in smil
+            if head.tag.rsplit("}", 1)[-1] == "head"
+            for element in head
+            if element.tag.rsplit("}", 1)[-1] == "meta"
+        }
+        values = [meta.get(name) or "" for name in _CONCURRENCY_LOCK_FIELDS]
+        if not any(values):
+            return None
+        if not all(values):
+            logging.getLogger("HAYU").warning("Hayu returned incomplete playback concurrency lock details")
+            return None
+        return _ConcurrencyLock(*values)
+
+    @contextmanager
+    def _unlock_session(self) -> Generator[object, None, None]:
+        """Single-attempt HTTPS transport for best-effort lock cleanup (no retry stalls)."""
+        if not isinstance(self.session, requests.Session):
+            yield self.session
+            return
+        transport = _NoRedirectSession()
+        transport.mount("https://", HTTPAdapter(max_retries=0))
+        transport.headers.update(self.session.headers)
+        transport.proxies.update(self.session.proxies)
+        transport.trust_env = self.session.trust_env
+        transport.verify = self.session.verify
+        transport.cert = self.session.cert
+        try:
+            yield transport
+        finally:
+            transport.close()
+
+    def _post_concurrency_unlock(
+        self,
+        unlock_url: str,
+        form: dict[str, str],
+        *,
+        deadline: float,
+        cancelled: threading.Event,
+    ) -> str | None:
+        remaining = max(0.1, deadline - time.monotonic())
+        timeout = (
+            min(_CONCURRENCY_UNLOCK_TIMEOUT[0], remaining),
+            min(_CONCURRENCY_UNLOCK_TIMEOUT[1], remaining),
+        )
+        try:
+            with self._unlock_session() as transport:
+                response = transport.post(
+                    unlock_url,
+                    data=form,
+                    allow_redirects=False,
+                    stream=isinstance(self.session, requests.Session),
+                    timeout=timeout,
+                )
+                if isinstance(response, requests.Response):
+                    with response:
+                        if 300 <= response.status_code < 400:
+                            return "Hayu playback concurrency lock release was redirected; the stream lock was not released"
+                        response.raise_for_status()
+                        body = bytearray()
+                        for chunk in response.iter_content(chunk_size=4096):
+                            if cancelled.is_set() or time.monotonic() >= deadline:
+                                return (
+                                    "Hayu playback concurrency lock release timed out; the next playback may be refused"
+                                )
+                            body.extend(chunk)
+                            if len(body) > _CONCURRENCY_UNLOCK_MAX_BYTES:
+                                return "Hayu playback concurrency lock release failed; the next playback may be refused"
+                        payload: object = json.loads(body)
+                else:
+                    if 300 <= response.status_code < 400:
+                        return "Hayu playback concurrency lock release was redirected; the stream lock was not released"
+                    response.raise_for_status()
+                    payload = response.json()
+        except (RequestException, ValueError):
+            return "Hayu playback concurrency lock release failed; the next playback may be refused"
+        if not isinstance(payload, dict) or payload.get("isException") is True:
+            return "Hayu refused to release the playback concurrency lock; the next playback may be refused"
+        return None
+
+    def _release_concurrency_lock(self, lock: _ConcurrencyLock, token: str) -> None:
+        log = logging.getLogger("HAYU")
+        try:
+            url = urlsplit(lock.service_url)
+            port = url.port
+        except ValueError:
+            log.warning("Hayu returned an untrusted playback concurrency service; the stream lock was not released")
+            return
+        hostname = url.hostname or ""
+        path = url.path.rstrip("/")
+        if (
+            "\\" in lock.service_url
+            or url.scheme != "https"
+            or _THEPLATFORM_EU_HOST.fullmatch(hostname) is None
+            or port is not None
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or _CONCURRENCY_SERVICE_PATH.fullmatch(path) is None
+            or any(part in {".", ".."} for part in path.split("/"))
+        ):
+            # The unlock carries the MPX token, so it only goes to thePlatform.
+            log.warning("Hayu returned an untrusted playback concurrency service; the stream lock was not released")
+            return
+        unlock_url = f"https://{hostname}{path}/web/Concurrency/unlock"
+        form = {
+            "schema": "1.0",
+            "form": "json",
+            "_clientId": str(uuid.uuid4()),
+            "_id": lock.lock_id,
+            "_sequenceToken": lock.sequence_token,
+            "_encryptedLock": lock.encrypted_lock,
+            "token": token,
+        }
+        budget = _CONCURRENCY_UNLOCK_DEADLINE_SECONDS
+        deadline = time.monotonic() + budget
+        cancelled = threading.Event()
+        if not isinstance(self.session, requests.Session):
+            warning = self._post_concurrency_unlock(unlock_url, form, deadline=deadline, cancelled=cancelled)
+            if warning:
+                log.warning(warning)
+            return
+        slot = _CONCURRENCY_UNLOCK_WORKERS
+        if not slot.acquire(blocking=False):
+            log.warning("Hayu playback concurrency lock release skipped; an earlier unlock is still running")
+            return
+        result: list[str | None] = []
+
+        def run() -> None:
+            try:
+                result.append(self._post_concurrency_unlock(unlock_url, form, deadline=deadline, cancelled=cancelled))
+            finally:
+                slot.release()
+
+        worker = threading.Thread(target=run, daemon=True, name="hayu-concurrency-unlock")
+        try:
+            worker.start()
+        except RuntimeError:
+            slot.release()
+            log.warning("Hayu playback concurrency lock release failed; the next playback may be refused")
+            return
+        worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            cancelled.set()
+            log.warning("Hayu playback concurrency lock release timed out; the next playback may be refused")
+            return
+        if result and result[0]:
+            log.warning(result[0])
 
     def _retry_playback_with_cookies(self, media_url: str) -> tuple[str, str]:
         self._mpx_token = None
@@ -640,10 +834,17 @@ class HAYU(Service):
 
     @staticmethod
     def parse_smil(content: bytes) -> tuple[str, str]:
+        return HAYU._smil_playback(HAYU._read_smil(content))
+
+    @staticmethod
+    def _read_smil(content: bytes) -> ElementTree.Element:
         try:
-            smil = ElementTree.fromstring(content)
+            return ElementTree.fromstring(content)
         except ElementTree.ParseError as error:
             raise ValueError("Hayu returned an unreadable playback SMIL") from error
+
+    @staticmethod
+    def _smil_playback(smil: ElementTree.Element) -> tuple[str, str]:
         # The web player's own parse: the first <video src> is the manifest, a bare <ref src>
         # is the fallback, and a <ref title> carries the provider's error (e.g. InvalidAuthToken).
         refs = [element for element in smil.iter() if element.tag.rsplit("}", 1)[-1] in {"video", "ref"}]

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import uuid
 from http.cookiejar import CookieJar
@@ -86,6 +87,8 @@ class FakeSession:
         payload = self.responses.pop((method, url), None)
         if payload is None:
             raise AssertionError(f"Unexpected {method} {url}")
+        if isinstance(payload, Exception):
+            raise payload
         if isinstance(payload, FakeResponse):
             return payload
         return FakeResponse(payload)
@@ -1087,6 +1090,505 @@ def test_get_tracks_resolves_the_smil_and_stamps_the_release_pid() -> None:
 
     from_url.assert_called_once_with(url="https://manifest.example/below-deck/manifest.mpd", session=service.session)
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
+    # A SMIL without a concurrency lock in its head has nothing to release.
+    assert [method for method, _url, _kwargs in service.session.calls] == ["GET"]
+
+
+LOCKED_SMIL_URL = (
+    "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282?auth=mpx-token"
+    "&formats=MPEG-DASH+widevine&format=SMIL&tracking=true&assetTypes=Dash%20Video%20Widevine"
+)
+CONCURRENCY_URL = "https://concurrency.delivery.theplatform.eu/concurrency"
+UNLOCK_URL = f"{CONCURRENCY_URL}/web/Concurrency/unlock"
+
+
+def locked_smil(body: bytes, **overrides: str | None) -> bytes:
+    lock = {
+        "concurrencyServiceUrl": CONCURRENCY_URL,
+        "lockId": "fake-lock-id",
+        "lockSequenceToken": "fake-sequence-token",
+        "lock": "fake-encrypted-lock",
+    } | overrides
+    meta = "".join(f'<meta name="{name}" content="{value}"/>' for name, value in lock.items() if value is not None)
+    return body.replace(b"<body>", f"<head>{meta}</head><body>".encode(), 1)
+
+
+def locked_playback(smil: bytes, unlock: object | None = None) -> tuple[HAYU, object, object]:
+    responses: dict[tuple[str, str], object] = {("GET", LOCKED_SMIL_URL): smil}
+    if unlock is not None:
+        responses[("POST", UNLOCK_URL)] = unlock
+    service = make_authenticated_service(
+        responses,
+        title="https://www.hayu.com/show/episode/30034472282",
+        content_type="episode",
+        content_id="30034472282",
+    )
+    manifest = type(
+        "FakeManifest",
+        (),
+        {"to_tracks": lambda self, language: [type("FakeVideo", (), {"data": {}, "drm": None})()]},
+    )()
+    title = type(
+        "FakeTitle",
+        (),
+        {
+            "data": {"media_url": "https://link.theplatform.eu/s/RDXHfC/media/media-30034472282"},
+            "language": None,
+        },
+    )()
+    return service, manifest, title
+
+
+def unlock_calls(service: HAYU) -> list[dict[str, object]]:
+    session = service.session
+    assert isinstance(session, FakeSession)
+    return [kwargs for method, url, kwargs in session.calls if method == "POST"]
+
+
+def test_get_tracks_releases_the_concurrency_lock_from_the_smil_head() -> None:
+    service, manifest, title = locked_playback(locked_smil(smil_payload()), {"unlockResponse": {}})
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
+    assert service.session.calls[-1][:2] == ("POST", UNLOCK_URL)
+    [unlock] = unlock_calls(service)
+    data = unlock["data"]
+    assert isinstance(data, dict)
+    assert uuid.UUID(data.pop("_clientId"))
+    assert data == {
+        "schema": "1.0",
+        "form": "json",
+        "_id": "fake-lock-id",
+        "_sequenceToken": "fake-sequence-token",
+        "_encryptedLock": "fake-encrypted-lock",
+        "token": "mpx-token",
+    }
+    assert unlock["allow_redirects"] is False
+    assert unlock["timeout"] == (2.0, 3.0)
+
+
+def test_get_tracks_releases_the_concurrency_lock_when_the_smil_body_is_unusable() -> None:
+    smil = locked_smil(smil_payload().replace(b"|pid=pQrStUvWxYz1", b""))
+    service, manifest, title = locked_playback(smil, {"unlockResponse": {}})
+
+    with pytest.raises(ValueError, match="no releasePid"):
+        service.get_tracks(title)
+
+    assert len(unlock_calls(service)) == 1
+
+
+@pytest.mark.parametrize(
+    "service_url",
+    [
+        "http://concurrency.delivery.theplatform.eu/concurrency",
+        "https://evil.example/concurrency",
+        "https://theplatform.eu.evil.example/concurrency",
+        "https://evil.example\\.theplatform.eu/concurrency",
+        "https://concurrency.delivery.theplatform.eu/concurrency/../other",
+        "https://concurrency.delivery.theplatform.eu/concurrency/%2e%2e/other",
+        "https://user:secret@concurrency.delivery.theplatform.eu/concurrency",
+        "https://concurrency.delivery.theplatform.eu:8443/concurrency",
+        "https://concurrency.delivery.theplatform.eu:notaport/concurrency",
+        "https://[invalid/concurrency",
+        "https://concurrency.delivery.theplatform.eu/concurrency?next=evil",
+        "https://concurrency.delivery.theplatform.eu/concurrency#evil",
+    ],
+)
+def test_get_tracks_never_sends_the_token_to_an_untrusted_concurrency_service(
+    service_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    service, manifest, title = locked_playback(locked_smil(smil_payload(), concurrencyServiceUrl=service_url))
+    caplog.set_level("WARNING", logger="HAYU")
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
+    assert unlock_calls(service) == []
+    assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
+
+
+
+@pytest.mark.parametrize(
+    "unlock",
+    [
+        requests.ConnectionError("connection reset while sending mpx-token"),
+        FailingResponse("500 for fake-encrypted-lock"),
+        FakeResponse({}, status_code=307),
+        {"isException": True, "title": "ConcurrencyLimitViolation", "description": "fake-lock-id"},
+    ],
+)
+def test_get_tracks_warns_and_continues_when_the_concurrency_unlock_fails(
+    unlock: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    service, manifest, title = locked_playback(locked_smil(smil_payload()), unlock)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
+    assert len(unlock_calls(service)) == 1
+    warnings = [record.getMessage() for record in caplog.records if record.name == "HAYU"]
+    assert any("concurrency" in warning for warning in warnings)
+    for secret in ("mpx-token", "fake-lock-id", "fake-sequence-token", "fake-encrypted-lock"):
+        assert secret not in caplog.text
+
+
+def test_get_tracks_warns_without_unlocking_when_the_lock_metadata_is_incomplete(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, manifest, title = locked_playback(locked_smil(smil_payload(), lock=None))
+    caplog.set_level("WARNING", logger="HAYU")
+
+    with patch("HAYU.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
+    assert unlock_calls(service) == []
+    assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
+
+
+
+def test_concurrency_unlock_does_not_retry_and_preserves_session_transport_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.invalid:9999")
+    service = make_authenticated_service()
+    service.session = HAYU.get_session()
+    service.session.headers["User-Agent"] = "hayu-test-agent"
+    service.session.proxies["https"] = "http://proxy.internal:8080"
+    service.session.trust_env = False
+    service.session.verify = "/etc/ssl/custom-ca.pem"
+    service.session.cert = "/etc/ssl/client.pem"
+
+    seen: list[dict[str, object]] = []
+
+    def fake_send(
+        adapter: requests.adapters.HTTPAdapter,
+        request: requests.PreparedRequest,
+        **kwargs: object,
+    ) -> requests.Response:
+        seen.append(
+            {
+                "url": request.url,
+                "user_agent": request.headers.get("User-Agent"),
+                "max_retries": adapter.max_retries.total,
+                "proxies": dict(kwargs.get("proxies") or {}),
+                "verify": kwargs.get("verify"),
+                "cert": kwargs.get("cert"),
+                "timeout": kwargs.get("timeout"),
+            }
+        )
+        response = requests.Response()
+        response.status_code = 503
+        response.url = request.url or ""
+        response.raw = io.BytesIO(b"")
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    lock = hayu_module._ConcurrencyLock(
+        service_url=CONCURRENCY_URL,
+        lock_id="fake-lock-id",
+        sequence_token="fake-sequence-token",
+        encrypted_lock="fake-encrypted-lock",
+    )
+    service._release_concurrency_lock(lock, "mpx-token")
+
+    assert len(seen) == 1
+    assert seen[0] == {
+        "url": UNLOCK_URL,
+        "user_agent": "hayu-test-agent",
+        "max_retries": 0,
+        "proxies": {"https": "http://proxy.internal:8080"},
+        "verify": "/etc/ssl/custom-ca.pem",
+        "cert": "/etc/ssl/client.pem",
+        "timeout": (2.0, 3.0),
+    }
+    assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
+
+
+def test_concurrency_unlock_enforces_overall_deadline_on_trickling_response(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import http.server
+    import threading
+    import time
+
+    first_chunk_sent = threading.Event()
+    stop_server_writes = threading.Event()
+    handler_done = threading.Event()
+
+    class TrickleHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            body = b'{"unlockResponse":{}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                for idx, chunk in enumerate((body[:5], body[5:10], body[10:15], body[15:])):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    if idx == 0:
+                        first_chunk_sent.set()
+                    if stop_server_writes.wait(0.25):
+                        break
+            except OSError:
+                pass
+            finally:
+                handler_done.set()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrickleHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    original_send = requests.adapters.HTTPAdapter.send
+
+    def send_to_loopback(
+        adapter: requests.adapters.HTTPAdapter,
+        request: requests.PreparedRequest,
+        **kwargs: object,
+    ) -> requests.Response:
+        assert request.url == UNLOCK_URL
+        request.url = f"http://127.0.0.1:{port}/web/Concurrency/unlock"
+        return original_send(adapter, request, **kwargs)
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send_to_loopback)
+    monkeypatch.setattr(hayu_module, "_CONCURRENCY_UNLOCK_DEADLINE_SECONDS", 0.3, raising=False)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    service = make_authenticated_service()
+    service.session = HAYU.get_session()
+    lock = hayu_module._ConcurrencyLock(
+        service_url=CONCURRENCY_URL,
+        lock_id="fake-lock-id",
+        sequence_token="fake-sequence-token",
+        encrypted_lock="fake-encrypted-lock",
+    )
+
+    try:
+        started = time.monotonic()
+        service._release_concurrency_lock(lock, "mpx-token")
+        elapsed = time.monotonic() - started
+    finally:
+        stop_server_writes.set()
+        finished = handler_done.wait(timeout=2.0)
+        server.shutdown()
+        server.server_close()
+
+    assert first_chunk_sent.is_set()
+    assert finished
+    assert 0.25 <= elapsed < 0.55
+    assert [record.getMessage() for record in caplog.records if record.name == "HAYU"] == [
+        "Hayu playback concurrency lock release timed out; the next playback may be refused"
+    ]
+
+
+def test_concurrency_unlock_does_not_read_redirect_response_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    body_read = False
+
+    class UnreadableBody(io.BytesIO):
+        def read(self, *_args: object, **_kwargs: object) -> bytes:
+            nonlocal body_read
+            body_read = True
+            raise AssertionError("redirect response body must not be read")
+
+    def fake_send(
+        _adapter: requests.adapters.HTTPAdapter,
+        request: requests.PreparedRequest,
+        **_kwargs: object,
+    ) -> requests.Response:
+        response = requests.Response()
+        response.status_code = 307
+        response.url = request.url or ""
+        response.headers["Location"] = "https://evil.example/steal"
+        response.raw = UnreadableBody(b"redirect-body")
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    service = make_authenticated_service()
+    service.session = HAYU.get_session()
+    lock = hayu_module._ConcurrencyLock(
+        service_url=CONCURRENCY_URL,
+        lock_id="fake-lock-id",
+        sequence_token="fake-sequence-token",
+        encrypted_lock="fake-encrypted-lock",
+    )
+    service._release_concurrency_lock(lock, "mpx-token")
+
+    assert not body_read
+    assert [record.getMessage() for record in caplog.records if record.name == "HAYU"] == [
+        "Hayu playback concurrency lock release was redirected; the stream lock was not released"
+    ]
+
+
+def test_concurrency_unlock_streams_successful_real_session_response(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    payload = b'{"unlockResponse":{}}'
+    bytes_read = 0
+
+    class TrackingBody(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            nonlocal bytes_read
+            chunk = super().read(size)
+            bytes_read += len(chunk)
+            return chunk
+
+    body = TrackingBody(payload)
+    sent = 0
+
+    def fake_send(
+        _adapter: requests.adapters.HTTPAdapter,
+        request: requests.PreparedRequest,
+        **_kwargs: object,
+    ) -> requests.Response:
+        nonlocal sent
+        sent += 1
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url or ""
+        response.raw = body
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    service = make_authenticated_service()
+    service.session = HAYU.get_session()
+    lock = hayu_module._ConcurrencyLock(
+        service_url=CONCURRENCY_URL,
+        lock_id="fake-lock-id",
+        sequence_token="fake-sequence-token",
+        encrypted_lock="fake-encrypted-lock",
+    )
+    service._release_concurrency_lock(lock, "mpx-token")
+
+    assert sent == 1
+    assert bytes_read == len(payload)
+    assert [record.getMessage() for record in caplog.records if record.name == "HAYU"] == []
+
+
+def test_concurrency_unlock_stops_reading_oversized_response(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bytes_read = 0
+
+    class OversizedBody(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            nonlocal bytes_read
+            chunk = super().read(size)
+            bytes_read += len(chunk)
+            return chunk
+
+    total_size = hayu_module._CONCURRENCY_UNLOCK_MAX_BYTES * 4
+
+    def fake_send(
+        _adapter: requests.adapters.HTTPAdapter,
+        request: requests.PreparedRequest,
+        **_kwargs: object,
+    ) -> requests.Response:
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url or ""
+        response.raw = OversizedBody(b"x" * total_size)
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    service = make_authenticated_service()
+    service.session = HAYU.get_session()
+    lock = hayu_module._ConcurrencyLock(
+        service_url=CONCURRENCY_URL,
+        lock_id="fake-lock-id",
+        sequence_token="fake-sequence-token",
+        encrypted_lock="fake-encrypted-lock",
+    )
+    service._release_concurrency_lock(lock, "mpx-token")
+
+    assert bytes_read <= hayu_module._CONCURRENCY_UNLOCK_MAX_BYTES + 4096
+    assert bytes_read < total_size
+    assert [record.getMessage() for record in caplog.records if record.name == "HAYU"] == [
+        "Hayu playback concurrency lock release failed; the next playback may be refused"
+    ]
+
+
+def test_concurrency_unlock_caps_outstanding_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import threading
+
+    started = threading.Event()
+    release_first = threading.Event()
+    send_calls = 0
+
+    def fake_send(
+        _adapter: requests.adapters.HTTPAdapter,
+        request: requests.PreparedRequest,
+        **_kwargs: object,
+    ) -> requests.Response:
+        nonlocal send_calls
+        send_calls += 1
+        started.set()
+        release_first.wait(timeout=2.0)
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url or ""
+        response.raw = io.BytesIO(b'{"unlockResponse":{}}')
+        return response
+
+    slot = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(hayu_module, "_CONCURRENCY_UNLOCK_WORKERS", slot, raising=False)
+    monkeypatch.setattr(hayu_module, "_CONCURRENCY_UNLOCK_DEADLINE_SECONDS", 0.1)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    caplog.set_level("WARNING", logger="HAYU")
+
+    service = make_authenticated_service()
+    service.session = HAYU.get_session()
+    lock = hayu_module._ConcurrencyLock(
+        service_url=CONCURRENCY_URL,
+        lock_id="fake-lock-id",
+        sequence_token="fake-sequence-token",
+        encrypted_lock="fake-encrypted-lock",
+    )
+
+    try:
+        service._release_concurrency_lock(lock, "mpx-token")
+        assert started.wait(timeout=1.0)
+        service._release_concurrency_lock(lock, "mpx-token")
+    finally:
+        release_first.set()
+        assert slot.acquire(timeout=2.0)
+        slot.release()
+
+    assert send_calls == 1
+    assert [record.getMessage() for record in caplog.records if record.name == "HAYU"] == [
+        "Hayu playback concurrency lock release timed out; the next playback may be refused",
+        "Hayu playback concurrency lock release skipped; an earlier unlock is still running",
+    ]
 
 
 @pytest.mark.parametrize(
