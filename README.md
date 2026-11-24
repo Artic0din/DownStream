@@ -68,7 +68,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `NF` | Netflix | ✓ | ✗ | ✗ | ✓ | ✓ |
 | `NINE` | 9Now | ✓ | ✓ | ✓ | ✗ | ✗ |
 | `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ | ✗ |
-| `SBS` | SBS On Demand | ✗ | ✗ | ✓ | ✗ | ✗ |
+| `SBS` | SBS On Demand | ✓ | ✓ | ✓ | ✗ | ✗ |
 | `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✓ | ✗ |
 | `STAN` | Stan | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
@@ -81,8 +81,8 @@ When developing locally, use the absolute path to your checkout instead.
 - SBS authenticates with Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - TEN authenticates with TV pairing stored in a private session file.
-- AMZN, DSNP, HMAX, NINE, PMTP, and STAN pick Widevine or PlayReady from the loaded CDM. NINE needs a CDM only for DRM-protected titles.
-- ATVP, AUBC, BINGE, HAYU, and NINE search without signing in. NF search needs cookies, even when playback uses the credentials login.
+- AMZN, DSNP, HMAX, NINE, PMTP, SBS, and STAN pick Widevine or PlayReady from the loaded CDM. NINE and SBS need a CDM only for DRM-protected titles.
+- ATVP, AUBC, BINGE, HAYU, NINE, SEVEN, and TEN search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
 
 ### Availability
@@ -117,6 +117,7 @@ Current authentication work is tracked in [#258](https://github.com/Artic0din/Mo
   A fresh Android-TV session returned a 3840×2160 H.265 HDR10 manifest and licensed the selected 2160p track with PlayReady SL3000.
   Direct Widevine L1 diagnostics exposed higher ladders, but Disney refused both 720p and 1080p licences outside the regular scenario; the regular 720p path completed without a licence error.
   The 2160p media download was skipped during this key-only verification.
+- HAYU episodes that key each quality separately stop at 720p, because Hayu's licence never includes their 1080p key; episodes under a single key still reach 1080p.
 - STAN has no full live pass recorded since its playback-denial fix.
 
 ## Service setup
@@ -139,6 +140,7 @@ Browser cookies provide direct authentication when `session_file` is not configu
 With `session_file` configured, pairing stays first and current provider cookies provide one fallback after confirmed paired-session rejection.
 A search or list job has no user to approve a pairing: when there is no usable saved pairing, it uses unexpired browser cookies instead of failing.
 Both authentication methods use the web-player DASH SDR path.
+AMZN supports only accounts on Amazon's Australian (Far East) playback region and refuses any other account.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 A title with several audio languages and no usable default needs an explicit language.
 Registered-device UHD and HDR flows are outside the current implementation.

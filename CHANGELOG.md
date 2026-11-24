@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Brought the README and `CONTRIBUTING.md` in line with recent changes: SBS's DRM stream and CDM use, 7plus and 10 search without signing in, Hayu's 720p ceiling on separately keyed episodes, Amazon Prime Video's Australian-only accounts, committable shared app constants, and the pull request baseline check.
 - Imported `Generator` and `Callable` from `collections.abc` instead of their deprecated `typing` aliases in Paramount+ and the Stan tests.
 - Moved the test workflow to `actions/checkout` v7.0.1 and `astral-sh/setup-uv` v10.3.3, pinned by commit, so it no longer runs on the deprecated Node 20 action runtime.
 - Raised the test suite's pytest requirement to 9.0.3 or later, which fixes the shared `/tmp/pytest-of-{user}` directory handling (CVE-2025-71176).

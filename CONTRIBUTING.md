@@ -24,6 +24,8 @@ Provider development and live verification may require access to credentials, co
 Inspect those values locally when they are needed; do not block or redact the inspection solely because a value is secret-shaped.
 If a tool filters the output, use a narrower local inspection method against the same source rather than stopping the review.
 Keep runtime material in ignored private files and out of commits, pull requests, issues, chat responses, and shared logs.
+Values a provider ships in its public app or website and that are the same for every user (client keys, app secrets, site identifiers) are configuration: commit them with a comment naming their source.
+Anything tied to an account, device, or session stays out.
 
 ## Validation
 
@@ -41,6 +43,7 @@ Use Gitleaks as the commit and push boundary, not as a restriction on authorised
 
 - Use an issue-backed feature branch such as `feat/17-stan`.
 - Use a conventional commit and pull request title.
+  The repository baseline check rejects non-conventional titles and commit messages, coding-tool attribution trailers and footers, and changes under forbidden paths such as `node_modules`.
 - Update `CHANGELOG.md` under `[Unreleased]`.
 - Link the provider issue with `Fixes #<number>` only when the pull request completes it; otherwise use `Refs #<number>`.
 - State the documentation pages checked, validation performed, and remaining live-provider limits.
