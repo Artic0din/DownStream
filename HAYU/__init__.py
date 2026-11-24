@@ -13,7 +13,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import cast
 from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
@@ -34,20 +33,12 @@ from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
 
 JsonObject = dict[str, object]
-_PAIRING_TRANSACTION_TIMEOUT_SECONDS = 660.0
 _PLAYBACK_AUTH_REJECTIONS = {"invalidauthtoken", "invalidtoken"}
 
 
@@ -150,8 +141,7 @@ class HAYU(Service):
     def cli(ctx: click.Context, title: str) -> HAYU:
         return HAYU(ctx, title)
 
-    # The pairing whose save failed this run; with no file to read it is the only way to renew.
-    _unsaved_paired_state: JsonObject | None = None
+    _sessions = SessionStore.from_config("HAYU", required=False)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -228,7 +218,7 @@ class HAYU(Service):
                 self._mpx_exp = 0.0
                 self._mpx_auth_method = None
             self._glt = glt
-        paired = self._read_paired_state()
+        paired = self._sessions.read()
         if paired is not None:
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -266,28 +256,6 @@ class HAYU(Service):
         if paired is None:
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
-    def _session_path(self) -> Path | None:
-        value = self.config.get("session_file")
-        if not isinstance(value, str) or not value:
-            return None
-        path = Path(value).expanduser()
-        ensure_outside_repository(path, "HAYU session_file must be outside this repository")
-        return path
-
-    def _read_paired_state(self) -> JsonObject | None:
-        path = self._session_path()
-        if path is None:
-            return None
-        state = read_private_json(path)
-        return require_object(state, "paired session file") if state is not None else None
-
-    def _store_paired_state(self, state: JsonObject) -> None:
-        path = self._session_path()
-        if path is None:
-            raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
-        stored = write_private_json_or_warn(path, state, service="HAYU")
-        self._unsaved_paired_state = None if stored else state
-
     def _authenticate_paired(self, state: JsonObject) -> str:
         token, expires_at = authorize_paired_device(self.session, self.endpoint("pair_authorize"), state)
         guard = self._token_guard_seconds()
@@ -298,15 +266,10 @@ class HAYU(Service):
         return token
 
     def _pair_interactively(self) -> None:
-        session_path = self._session_path()
-        if session_path is None:
-            raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
-        with exclusive_session_lock(
-            session_path,
-            timeout=_PAIRING_TRANSACTION_TIMEOUT_SECONDS,
-            check_active=self._check_session_wait_active,
-        ):
-            saved_state = self._read_paired_state()
+        with self._sessions.lock() as session_path:
+            if session_path is None:
+                raise ValueError("Configure services.HAYU.session_file before pairing Hayu")
+            saved_state = self._sessions.read(from_disk=True)
             if saved_state is not None:
                 try:
                     self._authenticate_paired(saved_state)
@@ -327,13 +290,8 @@ class HAYU(Service):
                 timeout=600,
                 interval=5,
             )
-            self._store_paired_state(state)
+            self._sessions.write(state)
             self._authenticate_paired(state)
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
 
     def mpx_token(self) -> str:
         if self._mpx_token and time.time() < self._mpx_exp:
@@ -341,7 +299,7 @@ class HAYU(Service):
             return self._mpx_token
         paired_rejected = False
         if not self._paired_state_denied:
-            paired = self._unsaved_paired_state or self._read_paired_state()
+            paired = self._sessions.read()
             if paired is not None:
                 try:
                     return self._authenticate_paired(paired)

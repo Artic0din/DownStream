@@ -9,10 +9,8 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -21,15 +19,7 @@ from langcodes import Language
 from requests import RequestException, Response
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -46,7 +36,6 @@ from .pairing import DevicePairing, REQUEST_TIMEOUT
 
 JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
-SESSION_LOCK_TIMEOUT = 60.0
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -98,6 +87,8 @@ def playready_max_security_level(cdm: object) -> str:
 
 class HMAX(Service):
     """Fetch HBO Max metadata, DASH tracks, chapters, and DRM licences."""
+
+    _sessions = SessionStore.from_config("HMAX")
 
     ALIASES = ("MAX", "HBOMAX")
     AUTH_METHODS = ("pairing", "cookies")
@@ -308,9 +299,8 @@ class HMAX(Service):
         if force and rejected_token is not None:
             # A failed save can leave a rejected token in the file; it must not come back as a peer's repair.
             self._rejected_paired_tokens.add(rejected_token)
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path) if session_path.exists() else None
+        with self._sessions.lock():
+            state = self._sessions.read(from_disk=True)
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -387,7 +377,7 @@ class HMAX(Service):
                     )
                     return False
                 raise ValueError("HBO Max rejected the newly paired session")
-            write_private_json_or_warn(session_path, paired, service="HMAX")
+            self._sessions.write(paired)
             return was_paired
 
     def _pair_interactively(self) -> JsonObject:
@@ -446,43 +436,6 @@ class HMAX(Service):
         if expires_at != cls._token_expiry(token):
             raise ValueError("HBO Max saved paired session expiry does not match its token")
         return token, device_id, expires_at
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=SESSION_LOCK_TIMEOUT,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise ValueError("Timed out waiting for the HBO Max session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    def _session_path(self) -> Path:
-        configured_path = self.config.get("session_file")
-        if not isinstance(configured_path, str) or not configured_path:
-            raise ValueError("Configure services.HMAX.session_file before pairing HBO Max")
-        path = Path(configured_path).expanduser()
-        if not path.is_absolute():
-            raise ValueError("HMAX session_file must be an absolute path")
-        ensure_outside_repository(path, "HMAX session_file must be outside this repository")
-        return path
-
-    @staticmethod
-    def _read_session_state(path: Path) -> JsonObject:
-        try:
-            state = read_private_json(path)
-            if state is None:
-                raise ValueError
-            return require_object(state, "saved paired session")
-        except (OSError, TypeError, ValueError):
-            raise ValueError("HMAX session_file must be valid JSON in a private 0600 file") from None
 
     def _authenticated_request(
         self,

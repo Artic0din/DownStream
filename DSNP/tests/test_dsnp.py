@@ -21,7 +21,7 @@ from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
 from DSNP import DSNP
-from session_files import SessionFileBusyError
+from session_files import SessionFileBusyError, UnsafeSessionFileError
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -1128,8 +1128,7 @@ def test_auth_headers_save_a_later_renewal_after_a_failed_renewal_save(tmp_path:
 
     with (
         patch("DSNP.time.time", return_value=1000.0 + 14400 - 299),
-        # Patch the globals the class was defined in: other tests reload the DSNP module.
-        patch.dict(DSNP._store_session.__globals__, {"write_private_json_or_warn": lambda *_, **__: False}),
+        patch.object(service._sessions, "write", return_value=False),
     ):
         assert service._auth_headers()["Authorization"] == "Bearer second-access"
     assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "first-refresh"
@@ -1321,9 +1320,7 @@ def test_a_credential_login_fails_when_the_previous_accounts_session_cannot_be_r
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # #369: a read-only session directory must not leave the old account restorable after a switch.
-    session_file = credential_login_with_a_failing_store(
-        tmp_path, monkeypatch, "before_replace", eviction_blocked=True
-    )
+    session_file = credential_login_with_a_failing_store(tmp_path, monkeypatch, "before_replace", eviction_blocked=True)
 
     assert json.loads(session_file.read_text(encoding="utf-8"))["account"] == "other@example.test"
 
@@ -1340,7 +1337,7 @@ def test_a_credential_login_whose_store_fails_after_the_replace_keeps_the_new_se
     }
 
 
-def test_restore_ignores_a_session_owned_by_another_user(
+def test_restore_rejects_a_session_owned_by_another_user(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1352,23 +1349,27 @@ def test_restore_ignores_a_session_owned_by_another_user(
     monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
 
     with patch.object(service, "_graphql", side_effect=lambda *_args, **_kwargs: pytest.fail("refresh attempted")):
-        assert service._restore_session("client-key") is None
+        with pytest.raises(UnsafeSessionFileError):
+            service._restore_session("client-key")
 
 
-@pytest.mark.parametrize(
-    ("content", "mode", "reason"),
-    [
-        ('{"refresh_token": "stored-refresh"}', 0o644, "regular owner-only file"),
-        ("not json", 0o600, "must contain valid JSON"),
-    ],
-    ids=["group-readable", "invalid-json"],
-)
-def test_restore_names_the_reason_when_it_ignores_the_session_file(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, content: str, mode: int, reason: str
+def test_restore_rejects_a_group_readable_session_file(tmp_path: Path) -> None:
+    session_file = tmp_path / "dsnp-session.json"
+    session_file.write_text('{"refresh_token": "stored-refresh"}', encoding="utf-8")
+    session_file.chmod(0o644)
+    service = service_with(FakeSession({}))
+    service.config = {**CONFIG, "session_file": str(session_file)}
+
+    with pytest.raises(UnsafeSessionFileError, match="regular owner-only file"):
+        service._restore_session("client-key")
+
+
+def test_restore_names_the_reason_when_it_ignores_an_invalid_json_session_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text(content, encoding="utf-8")
-    session_file.chmod(mode)
+    session_file.write_text("not json", encoding="utf-8")
+    session_file.chmod(0o600)
     service = service_with(FakeSession({}))
     service.config = {**CONFIG, "session_file": str(session_file)}
 
@@ -1378,7 +1379,7 @@ def test_restore_names_the_reason_when_it_ignores_the_session_file(
     warning = next(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
     assert "ignored" in warning
     assert "dsnp-session.json" in warning
-    assert reason in warning
+    assert "must contain valid JSON" in warning
     assert str(tmp_path) not in warning
     assert "stored-refresh" not in warning
 
@@ -2714,35 +2715,12 @@ def test_get_tracks_keeps_the_title_language_when_the_manifest_agrees() -> None:
     assert {str(track.language) for track in tracks.videos} == {"en"}
 
 
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(DSNP)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(DSNP)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()
-
-
 def test_session_file_inside_the_repository_is_rejected() -> None:
     service = object.__new__(DSNP)
     service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
 
     with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
+        service._sessions.read()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:

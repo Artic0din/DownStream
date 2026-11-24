@@ -445,13 +445,13 @@ def test_authenticate_does_not_treat_lock_failure_as_a_persistence_failure(
     real_open = session_files.os.open
 
     def fail_lock_open(path: str | bytes | Path, flags: int, mode: int = 0o777) -> int:
-        if str(path).endswith(".session-lock"):
+        if str(path).endswith(".lock"):
             raise OSError("lock storage unavailable")
         return real_open(path, flags, mode)
 
     monkeypatch.setattr(session_files.os, "open", fail_lock_open)
 
-    with pytest.raises(session_files.SessionFileLockError, match="private session lock"):
+    with pytest.raises(session_files.SessionFileLockError, match="private lock"):
         service.authenticate()
 
 
@@ -527,7 +527,7 @@ def test_pairing_adopts_a_session_installed_while_approval_is_pending(
 
     service.wait_for_approval = approve
 
-    service._pair_interactively(session_file)
+    service._pair_interactively()
 
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "token": installed_token,
@@ -543,9 +543,11 @@ def test_session_state_read_rejects_a_symlink_without_reading_its_target(tmp_pat
     target.chmod(0o600)
     session_file = tmp_path / "session.json"
     session_file.symlink_to(target)
+    service = make_service("asset", FakeSession())
+    service.config = {**CONFIG, "session_file": str(session_file)}
 
-    with pytest.raises(ValueError, match="private 0600 file"):
-        BINGE._read_session_state(session_file)
+    with pytest.raises(session_files.UnsafeSessionFileError):
+        service._sessions.read(from_disk=True)
 
     assert json.loads(target.read_text(encoding="utf-8")) == {"token": "saved", "device_id": "device"}
 
@@ -574,10 +576,45 @@ def test_pairing_transaction_rechecks_saved_state_before_creating_a_device(
         lambda _session: pytest.fail("a competing run already saved the session"),
     )
 
-    service._pair_interactively(session_file)
+    service._pair_interactively()
 
     assert service.access_token == saved_token
     assert service.device_id == "saved-device"
+
+
+def test_authenticate_adopting_disk_pairing_clears_stale_unsaved_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale_token = fake_jwt(sub="stale-user", exp=time.time() + 3_600)
+    peer_token = fake_jwt(sub="peer-user", exp=time.time() + 3_600)
+    refreshed_token = fake_jwt(sub="peer-user", exp=time.time() + 7_200)
+    session_file = tmp_path / "binge-session.json"
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse({"AuthToken": {"Token": refreshed_token}}))
+    service = make_service("asset", session)
+    service.config = {**CONFIG, "session_file": str(session_file)}
+    monkeypatch.setattr(Service, "authenticate", lambda *_args, **_kwargs: None)
+
+    # Simulate an earlier failed write that left stale unsaved pairing state in memory.
+    service._sessions._unsaved = (session_file, {"token": stale_token, "device_id": "stale-device"})
+    assert service._sessions.has_unsaved
+
+    # A peer later writes a valid pairing to disk; authenticate() must clear the stale unsaved state.
+    session_file.write_text(
+        json.dumps({"token": peer_token, "device_id": "peer-device"}),
+        encoding="utf-8",
+    )
+    session_file.chmod(0o600)
+
+    service.authenticate()
+
+    assert not service._sessions.has_unsaved
+    assert service.device_id == "peer-device"
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "token": refreshed_token,
+        "device_id": "peer-device",
+    }
 
 
 def test_device_pairing_uses_the_configured_service_proxy() -> None:
@@ -2152,15 +2189,14 @@ def pair_with_a_failing_store(
     monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
     service.wait_for_approval = lambda _prompt, poll, **_kwargs: poll()
     store = {"fails": True}
-    write = binge_module.write_private_json
+    write = session_files._write_private_json
 
     def failing_write(path: Path, state: dict[str, object]) -> None:
         if store["fails"]:
             raise failure
         write(path, state)
 
-    monkeypatch.setattr(session_files, "write_private_json", failing_write)
-    monkeypatch.setattr(binge_module, "write_private_json", failing_write)
+    monkeypatch.setattr(session_files, "_write_private_json", failing_write)
     return service, session, session_file, paired_token, store
 
 
@@ -2191,34 +2227,33 @@ def test_a_pairing_written_before_the_store_error_counts_as_saved(
 ) -> None:
     # A directory sync can fail after the file was replaced: the pairing is on disk, so nothing is unsaved
     # and a token another run stores later is still adopted.
+    write = session_files._write_private_json
     service, _session, session_file, paired_token, _store = pair_with_a_failing_store(
         tmp_path, monkeypatch, False, OSError("sync failed")
     )
-    write = binge_module.read_private_json.__globals__["write_private_json"]
 
     def write_then_fail(path: Path, state: dict[str, object]) -> None:
-        store_was_failing = _store["fails"]
-        _store["fails"] = False
         write(path, state)
-        _store["fails"] = store_was_failing
         raise OSError("sync failed")
 
-    monkeypatch.setattr(session_files, "write_private_json", write_then_fail)
+    monkeypatch.setattr(session_files, "_write_private_json", write_then_fail)
 
     with caplog.at_level(logging.WARNING, logger="BINGE"):
         service.authenticate()
 
     assert [record for record in caplog.records if record.name == "BINGE"] == []
-    assert service._unsaved_session_state is None
+    assert not service._sessions.has_unsaved
     assert service._stored_token == paired_token
     assert json.loads(session_file.read_text())["token"] == paired_token
 
 
 def test_an_unsafe_session_file_still_stops_a_pairing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Only a disk error is downgraded.
-    service, *_ = pair_with_a_failing_store(tmp_path, monkeypatch, False, ValueError("unsafe session file"))
+    service, *_ = pair_with_a_failing_store(
+        tmp_path, monkeypatch, False, session_files.UnsafeSessionFileError("unsafe session file")
+    )
 
-    with pytest.raises(ValueError, match="unsafe session file"):
+    with pytest.raises(session_files.UnsafeSessionFileError, match="unsafe session file"):
         service.authenticate()
 
 
@@ -2251,7 +2286,7 @@ def test_a_refresh_after_an_unsaved_pairing_renews_and_saves_the_paired_session(
     assert refresh_call[2]["json"] == {"DeviceId": service.device_id}
     assert json.loads(session_file.read_text()) == {"token": renewed_token, "device_id": service.device_id}
     # Once saved, the file is the source again, so a token another run stores later is adopted.
-    assert service._unsaved_session_state is None
+    assert not service._sessions.has_unsaved
 
 
 def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
@@ -2300,63 +2335,11 @@ def test_a_failed_fchmod_does_not_leak_the_temporary_descriptor(
 HOLD_SESSION_FILE_LOCK = """
 import sys, time
 from pathlib import Path
-from BINGE import _session_file_lock
-_session_file_lock(Path(sys.argv[1])).acquire()
-print("held", flush=True)
-time.sleep(60)
+from session_files import SessionStore
+with SessionStore.for_path(Path(sys.argv[1]), provider="BINGE").lock():
+    print("held", flush=True)
+    time.sleep(60)
 """
-
-HOLD_LEGACY_SESSION_FILE_LOCK = """
-import fcntl, os, sys, time
-from pathlib import Path
-lock_path = Path(f"{sys.argv[1]}.session-lock")
-descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(descriptor, fcntl.LOCK_EX)
-print("held", flush=True)
-time.sleep(60)
-"""
-
-
-def test_session_file_lock_coordinates_with_the_previous_binge_lock_name(tmp_path: Path) -> None:
-    session_file = tmp_path / "session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_LEGACY_SESSION_FILE_LOCK, str(session_file)],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    lock = binge_module._session_file_lock(session_file)
-    acquired = False
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        acquired = lock.acquire(timeout=0.2)
-        assert acquired is False
-    finally:
-        if acquired:
-            lock.release()
-        holder.kill()
-        holder.wait()
-
-
-def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
-    # #174: overlapping CLI runs share one session file, so a thread lock alone cannot serialise
-    # their refreshes. A second process holds the lock; this process must wait for it.
-    session_file = tmp_path / "session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
-        cwd=Path(__file__).resolve().parents[2],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    lock = binge_module._session_file_lock(session_file)
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        assert lock.acquire(timeout=0.2) is False
-    finally:
-        holder.kill()
-        holder.wait()
-    # The kernel drops the killed holder's lock: a crashed run leaves no stale lock behind.
-    assert lock.acquire(timeout=5) is True
-    lock.release()
 
 
 def test_refresh_reuses_a_token_another_run_already_stored(tmp_path: Path) -> None:
@@ -2422,37 +2405,6 @@ def test_session_token_defers_the_refresh_promptly_while_another_run_holds_the_l
     assert session.calls == []
 
 
-def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Review follow-up: proceeding unlocked while another run is still signing in would race it
-    # again; a blocking wait that runs out must stop with a clear error instead.
-    monkeypatch.setattr(binge_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
-    session_file = tmp_path / "session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
-        cwd=Path(__file__).resolve().parents[2],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        with pytest.raises(ValueError, match="Another run is using"):
-            with session_files.exclusive_session_lock(
-                session_file,
-                timeout=0.2,
-                lock_suffix=binge_module._SESSION_FILE_LOCK_SUFFIX,
-            ):
-                pass
-    finally:
-        holder.kill()
-        holder.wait()
-    # The failed wait released the in-process lock too.
-    lock = binge_module._session_file_lock(session_file)
-    assert lock.acquire(timeout=5) is True
-    lock.release()
-
-
 def test_refresh_adopts_the_stored_device_with_another_runs_token(tmp_path: Path) -> None:
     # Review follow-up: a forced re-import can replace the token and its device together; the
     # adopted bearer must travel with the device it was minted for.
@@ -2487,7 +2439,7 @@ def test_request_json_reports_lock_contention_instead_of_an_expired_session(
 ) -> None:
     # Review follow-up: a 401 retry that cannot take the session lock must say so, not report an
     # expired session and send the user to re-import a valid one.
-    monkeypatch.setattr(binge_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(session_files, "SESSION_LOCK_TIMEOUT_SECONDS", 0.2)
     session = FakeSession()
     session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=401))
     service = make_service("movie-id", session)
@@ -2500,34 +2452,11 @@ def test_request_json_reports_lock_contention_instead_of_an_expired_session(
     )
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        with pytest.raises(ValueError, match="Another run is using"):
+        with pytest.raises(session_files.SessionFileBusyError, match="temporarily unavailable"):
             service._request_json("GET", PLAYBACK_URL, authorized=True)
     finally:
         holder.kill()
         holder.wait()
-
-
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(BINGE)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(BINGE)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
@@ -2536,7 +2465,7 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
     service._input_bridge = NoUserBridge()
 
     with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
-        service._pair_interactively(tmp_path / "binge.json")
+        service._pair_interactively()
 
     assert provider_requests == []
 

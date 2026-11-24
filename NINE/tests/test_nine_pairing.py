@@ -538,31 +538,8 @@ def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
     session_file.chmod(0o644)
     service = service_with(session_file, FakeSession())
 
-    with pytest.raises(ValueError, match="private 0600 file"):
+    with pytest.raises(ValueError, match="regular owner-only file"):
         service.authenticate()
-
-
-def test_authenticate_rejects_a_session_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "nine-session.json"
-    session_file.write_text(
-        json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
-    )
-    session_file.chmod(0o600)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="private 0600 file"):
-        NINE._read_session_state(session_file)
-
-
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(NINE)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
@@ -607,6 +584,7 @@ def test_a_failed_session_store_warns_and_the_refreshed_run_continues(
     service = service_with(session_file, session)
     monkeypatch.setattr("NINE.requests.Session", lambda: session)
     monkeypatch.setattr("NINE.time.time", lambda: 1_800_000_000)
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 
@@ -634,7 +612,9 @@ def test_a_second_rejection_after_a_failed_recovery_save_renews_from_the_run_tok
         json.dumps({"access_token": "saved-access", "refresh_token": "saved-refresh", "expires_at": 4102444800})
     )
     session_file.chmod(0o600)
-    provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(401, {}), FakeResponse(401, {}), FakeResponse(200, {}))
+    provider_session = FakeSession(
+        FakeResponse(401, {}), FakeResponse(401, {}), FakeResponse(401, {}), FakeResponse(200, {})
+    )
     second_payload = {"access_token": "second-access", "refresh_token": "second-refresh", "expires_in": 3600}
     pairing_session = FakeSession(FakeResponse(200, paired_payload()), FakeResponse(200, second_payload))
     service = service_with(session_file, provider_session)
@@ -661,7 +641,9 @@ def test_provider_request_adopts_another_runs_save_after_a_directory_sync_failur
 ) -> None:
     # The refresh reached the file before the sync failed, so a later run's save must win.
     session_file = tmp_path / "nine-session.json"
-    session_file.write_text(json.dumps({"access_token": "old-access", "refresh_token": "saved-refresh", "expires_at": 1}))
+    session_file.write_text(
+        json.dumps({"access_token": "old-access", "refresh_token": "saved-refresh", "expires_at": 1})
+    )
     session_file.chmod(0o600)
     provider_session = FakeSession(FakeResponse(401, {}), FakeResponse(200, {}))
     pairing_session = FakeSession(FakeResponse(200, paired_payload()))

@@ -24,9 +24,8 @@ import sys
 import uuid
 from pathlib import Path
 
-from session_files import SessionFileBusyError, exclusive_session_lock, read_private_json, write_private_json
+from session_files import SessionFileBusyError, SessionStore
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 # Bounded so a stuck lock holder cannot stall a finished pairing for the shared 31-minute default.
 PUBLISH_LOCK_WAIT_SECONDS = 60.0
 
@@ -62,32 +61,36 @@ def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
     parser.add_argument("--force", action="store_true", help="replace an existing session file")
     args = parser.parse_args(argv)
 
-    target = Path(args.output).expanduser()
-    if REPOSITORY_ROOT in target.resolve().parents or target.resolve() == REPOSITORY_ROOT:
-        raise SystemExit("The session file must live outside this repository")
+    expanded = Path(args.output).expanduser()
+    target = expanded if expanded.is_absolute() else Path.cwd() / expanded
+    try:
+        target_store = SessionStore.for_path(target, provider="DSNP")
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     if target.is_symlink():
         raise SystemExit("Refusing to write through a symbolic link")
 
-    _run_bootstrap(target, args.force, runner)
+    _run_bootstrap(target, target_store, args.force, runner)
 
     print(f"Disney+ session stored at {target} (mode 0600).")
     print("Point services.DSNP.session_file at this path in your private unshackle configuration.")
     return 0
 
 
-def _run_bootstrap(target: Path, force: bool, runner) -> None:
+def _run_bootstrap(target: Path, target_store: SessionStore, force: bool, runner) -> None:
     """Pair against a temporary sibling, then publish it under the shared path lock."""
     try:
         # Checked before pairing so a refused run wastes no approval, and again
         # under the lock below because another run may create the file meanwhile.
         if target.exists() and not force:
             raise SystemExit("The session file already exists; pass --force to replace it")
+        target_store.validate_existing()
 
         # Pair against a private temporary sibling: a forced bootstrap must not
         # refresh the existing session, and the old session stays usable until a
         # new one is fully stored. The destination is replaced atomically.
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-        temporary_lock = temporary.with_name(f"{temporary.name}.session-lock")
+        temporary_lock = temporary.with_name(f"{temporary.name}.lock")
         try:
             # Progress such as "Waiting for device approval" is logged at INFO;
             # the root logger defaults to WARNING, so make INFO visible.
@@ -106,10 +109,10 @@ def _run_bootstrap(target: Path, force: bool, runner) -> None:
             if state is None:
                 raise SystemExit("Pairing finished without storing a valid session; keeping the existing one")
             try:
-                with exclusive_session_lock(target, timeout=PUBLISH_LOCK_WAIT_SECONDS, lock_suffix=".session-lock"):
+                with target_store.lock(timeout=PUBLISH_LOCK_WAIT_SECONDS):
                     if target.exists() and not force:
                         raise SystemExit("The session file already exists; pass --force to replace it")
-                    write_private_json(target, state)
+                    target_store.write(state, strict=True)
             except SessionFileBusyError:
                 raise SystemExit(f"Another bootstrap holds {target}; retry when it finishes") from None
         finally:
@@ -121,7 +124,7 @@ def _run_bootstrap(target: Path, force: bool, runner) -> None:
 
 def _read_valid_session(path: Path) -> dict[str, object] | None:
     try:
-        state = read_private_json(path)
+        state = SessionStore.for_path(path, provider="DSNP").read(from_disk=True)
     except (OSError, ValueError):
         return None
     if state is not None and isinstance(state.get("refresh_token"), str) and state["refresh_token"]:

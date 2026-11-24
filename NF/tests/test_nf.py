@@ -23,6 +23,7 @@ from requests.cookies import RequestsCookieJar
 from NF import NF, _audio_codec, _subtitle_codec, _video_codec
 from NF.android import AndroidSession
 from NF.msl import MslError
+from session_files import UnsafeSessionFileError
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationState
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
@@ -928,7 +929,7 @@ def test_android_session_cache_stops_on_an_unsafe_file(
             other_uid = cached.path.stat().st_uid + 1
             monkeypatch.setattr("session_files.os.geteuid", lambda: other_uid)
 
-    with pytest.raises(ValueError, match="Netflix Android session cache must be a regular owner-only file"):
+    with pytest.raises(UnsafeSessionFileError, match="regular owner-only file"):
         NF._read_android_cache(cached)
 
 
@@ -1153,7 +1154,10 @@ def test_get_chapters_reads_credit_marker_in_milliseconds() -> None:
 
 def test_get_chapters_reads_recap_marker() -> None:
     assert chapter_pairs(
-        {"skipMarkers": {"credit": {"start": 0, "end": 0}, "recap": {"start": 5000, "end": 136320}}, "creditsOffset": 3279}
+        {
+            "skipMarkers": {"credit": {"start": 0, "end": 0}, "recap": {"start": 5000, "end": 136320}},
+            "creditsOffset": 3279,
+        }
     ) == [
         (None, "00:00:00.000"),
         ("Recap", "00:00:05.000"),
@@ -1685,26 +1689,3 @@ def test_search_result_urls_round_trip_parse_title() -> None:
     for result in service.search():
         assert result.url is not None
         assert NF.parse_title(result.url) == result.id
-
-
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(NF)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(NF)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()

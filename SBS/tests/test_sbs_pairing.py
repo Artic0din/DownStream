@@ -13,7 +13,7 @@ from requests.cookies import RequestsCookieJar
 
 from SBS import SBS, TransientSessionError
 from SBS.pairing import DevicePairing, PairedSession
-from session_files import exclusive_session_lock
+from session_files import SessionStore
 
 
 PENDING_BODY = {"message": "authorization pending", "detail": "authorization_pending", "code": "400"}
@@ -242,6 +242,7 @@ def test_authenticate_reuses_an_unexpired_private_session(
 
 def test_session_lock_waits_for_the_active_pairing_owner(tmp_path: Path) -> None:
     session_file = tmp_path / "sbs-session.json"
+    store = SessionStore.for_path(session_file, provider="SBS")
     started = Event()
     acquired = Event()
     errors: list[BaseException] = []
@@ -249,12 +250,12 @@ def test_session_lock_waits_for_the_active_pairing_owner(tmp_path: Path) -> None
     def wait_for_lock() -> None:
         started.set()
         try:
-            with exclusive_session_lock(session_file):
+            with store.lock():
                 acquired.set()
         except BaseException as error:
             errors.append(error)
 
-    with exclusive_session_lock(session_file):
+    with store.lock():
         waiter = Thread(target=wait_for_lock)
         waiter.start()
         assert started.wait(timeout=1)
@@ -445,28 +446,8 @@ def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
     session_file.chmod(0o644)
     service = service_with_session(session_file)
 
-    with pytest.raises(ValueError, match="private 0600 file"):
+    with pytest.raises(ValueError, match="regular owner-only file"):
         service.authenticate()
-
-
-def test_authenticate_rejects_a_session_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "sbs-session.json"
-    write_session(session_file, expires_at=2_000_000_000)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="private 0600 file"):
-        SBS._read_session_state(session_file)
-
-
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(SBS)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
@@ -760,6 +741,7 @@ def test_a_failed_session_store_warns_and_the_refreshed_run_continues(
         ),
     )
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 

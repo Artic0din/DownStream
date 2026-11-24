@@ -8,7 +8,6 @@ import requests
 
 from AUBC import AUBC
 from AUBC.pairing import DevicePairing, LinkedAccount
-from session_files import SessionFileBusyError
 
 
 class FakeResponse:
@@ -239,29 +238,6 @@ def test_aubc_declares_pairing_authentication() -> None:
     assert AUBC.AUTH_METHODS == ("pairing",)
 
 
-def test_session_lock_times_out_instead_of_waiting_forever(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    class BusyLock:
-        def __enter__(self) -> None:
-            raise SessionFileBusyError("busy")
-
-        def __exit__(self, *_exc_info: object) -> None:
-            return None
-
-    monkeypatch.setitem(
-        AUBC._session_file_lock.__wrapped__.__globals__,
-        "exclusive_session_lock",
-        lambda *_args, **_kwargs: BusyLock(),
-    )
-    service = object.__new__(AUBC)
-
-    with pytest.raises(ValueError, match="Timed out waiting for the ABC iview session lock"):
-        with service._session_file_lock(tmp_path / "session.json"):
-            pass
-
-
 def test_authenticate_reuses_a_still_linked_private_session(tmp_path: Path) -> None:
     session_file = tmp_path / "aubc-session.json"
     session_file.write_text('{"device_id":"device-id","uid":"account-id"}\n')
@@ -293,21 +269,8 @@ def test_authenticate_rejects_an_insecure_session_file(tmp_path: Path) -> None:
     service.session = FakeSession()
     service.ctx = SimpleNamespace()
 
-    with pytest.raises(ValueError, match="private 0600 file"):
+    with pytest.raises(ValueError, match="regular owner-only file"):
         service.authenticate()
-
-
-def test_authenticate_rejects_a_session_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "aubc-session.json"
-    session_file.write_text('{"device_id":"device-id","uid":"account-id"}\n')
-    session_file.chmod(0o600)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="private 0600 file"):
-        AUBC._read_session_state(session_file)
 
 
 def test_authenticate_repairs_a_remotely_unlinked_device(
@@ -345,14 +308,6 @@ def test_authenticate_repairs_a_remotely_unlinked_device(
         "repairing",
         "authenticated",
     ]
-
-
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(AUBC)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
@@ -454,6 +409,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
     service.session = FakeSession(FakeResponse(404, {"statusCode": 404, "error": "Not linked"}))
     service.ctx = SimpleNamespace()
     monkeypatch.setattr(service, "_pair_interactively", lambda pairing: LinkedAccount(uid="new-account"))
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 

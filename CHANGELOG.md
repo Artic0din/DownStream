@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Consolidated session-file path validation, locking, atomic `0600` persistence, and unsaved in-memory fallback behind `SessionStore` in `session_files.py` across all 13 session-file providers and `DSNP.bootstrap`, unifying lock files on `<session_file>.lock` and foreground lock waits on the shared 31-minute default.
 - Made Netflix probe the complete HEVC CENC, PRK, and PRK-DO ladder with a Widevine L1 CDM even when its separate HD request is capped, parse returned HEVC tracks, and isolate Android sessions by CDM system ID.
 - Registered Disney+ as an Android-TV device and selected its HDR10 TV scenario for PlayReady SL3000, licensing a 3840×2160 HDR10 track while keeping Widevine on the regular ladder that the configured device can license.
 - Made Stan fetch its endpoint configuration before taking the session-file lock on a normal start too, not only when the stored token is due for renewal, so a slow configuration request no longer holds other Stan jobs out of the session file (#479).
@@ -33,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed Paramount+ following a leaf symlink in `session_file`, stopped Disney+ and Stan from silently ignoring unsafe (`0644`, symlink, or wrong-owner) session files, refused overwriting an existing non-private session file across all providers, and made `SessionFileBusyError` a retryable timeout so lock contention retries instead of tripping sign-in detection.
 - Made Hayu release the one-stream playback lock its server takes for each playback request, so downloading right after listing tracks, or the next episode, no longer fails with "Hayu playback failed: Concurrency Restriction".
 - Made an Apple TV+ licence request that Apple rejects with 401 stop with "export Apple TV+ cookies again", like the title, episode and playback requests already did, instead of a bare HTTP error (#484).
 - Stopped a Binge show listing failing with "Binge returned invalid season numbering" when a season entry has no season number: that number was never used, and every episode still needs its own season and episode numbers (#486).

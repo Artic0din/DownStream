@@ -39,13 +39,7 @@ from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 import retry_log_filter  # noqa: F401
-from session_files import (
-    ensure_user_active,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json,
-    UnsafeSessionFileError,
-)
+from session_files import SessionStore
 
 from .android import AndroidSession
 from .msl import MslClient, MslError, require_https
@@ -412,11 +406,18 @@ class NF(Service):
         if not self._has_android_cdm():
             raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
         cached = self._android_cache(credential)
-        with exclusive_session_lock(cached.path, check_active=self._check_session_wait_active):
+        store = SessionStore.for_path(
+            cached.path,
+            provider="NF",
+            bridge=getattr(self, "_input_bridge", None),
+            recover_corrupt=True,
+        )
+        with store.lock() as path:
+            assert path is not None
             cached_data = self._read_android_cache(cached)
             # A different master token means a peer job already replaced the rejected session.
             if rejected is not None and _android_master_token(cached_data) == _android_master_token(rejected):
-                cached.path.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
                 cached_data = None
             created = self._restore_or_bootstrap_android(credential, cached_data)
             if created:
@@ -453,15 +454,7 @@ class NF(Service):
 
     @staticmethod
     def _read_android_cache(cached: Cacher) -> object | None:
-        try:
-            state = read_private_json(cached.path)
-        except UnsafeSessionFileError:
-            raise ValueError(
-                f"Netflix Android session cache must be a regular owner-only file: {cached.path}"
-            ) from None
-        except ValueError:
-            # Only an unsafe file must stop the run; unreadable contents get a new login.
-            return None
+        state = SessionStore.for_path(cached.path, provider="NF", recover_corrupt=True).read(from_disk=True)
         if state is None:
             return None
         version = state.get("version")
@@ -518,6 +511,7 @@ class NF(Service):
 
     @staticmethod
     def _write_android_cache(cached: Cacher, data: object, expiration: object) -> None:
+        session_store = SessionStore.for_path(cached.path, provider="NF", recover_corrupt=True)
         expires = cached.resolve_datetime(expiration)
         payload: JsonObject = {
             "data": data,
@@ -526,14 +520,9 @@ class NF(Service):
             "version": cached.version,
         }
         payload["crc32"] = _android_cache_checksum(payload)
-        write_private_json(cached.path, payload)
+        session_store.write(payload, strict=True)
         cached.data = data
         cached.expiration = expires
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
 
     def _create_manifest_challenge(self) -> str:
         pssh = PSSH.new(system_id=Cdm.uuid, init_data=MANIFEST_PSSH_DATA)
@@ -968,7 +957,9 @@ class NF(Service):
             # message must not turn the fallback back into a fatal run (#142).
             # The digit boundary keeps a longer code (playapi-5350) fatal
             # instead of silently downgrading it to the SD ladder.
-            no_hd = title_data.get("hd") is False and not isinstance(error, MslError)  # the title's refusal, not the session's
+            no_hd = title_data.get("hd") is False and not isinstance(
+                error, MslError
+            )  # the title's refusal, not the session's
             if no_hd and re.search(r"playapi-105(?!\d)", str(error)):
                 # Netflix's metadata says the title has no HD version, and it refuses the
                 # HD-only request for one as "Viewable not available" (playapi-105, verified

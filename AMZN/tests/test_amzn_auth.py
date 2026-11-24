@@ -166,21 +166,8 @@ def test_saved_pairing_must_be_owner_only(tmp_path: Path) -> None:
     session_file.chmod(0o644)
     service = make_service(session_file)
 
-    with pytest.raises(ValueError, match="private 0600"):
+    with pytest.raises(ValueError, match="regular owner-only file"):
         service._ensure_fresh_paired_session()
-
-
-def test_saved_pairing_rejects_a_session_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "amazon.json"
-    session_file.write_text(json.dumps(AMZN._normalize_paired_session(paired_payload())))
-    session_file.chmod(0o600)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="private 0600"):
-        AMZN._read_paired_session(session_file)
 
 
 def write_saved_session(path: Path, state: dict[str, object]) -> None:
@@ -239,7 +226,6 @@ def test_pairing_waits_with_the_provider_timeout_and_interval(tmp_path: Path) ->
     assert "ABCDE" in message
     assert (timeout, interval) == (600, 3)
     assert getattr(poll, "__name__", "") == "poll"
-
 
 
 def test_rejected_paired_home_repairs_and_retries_once(tmp_path: Path) -> None:
@@ -1065,22 +1051,6 @@ def test_licence_rejection_does_not_use_cookie_fallback(
     }
 
 
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(AMZN)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside the service repository"):
-        service._session_path()
-
-
-def test_relative_session_file_is_rejected() -> None:
-    service = object.__new__(AMZN)
-    service.config = {"session_file": "session.json"}
-
-    with pytest.raises(ValueError, match="absolute path"):
-        service._session_path()
-
-
 def test_a_first_run_without_a_user_uses_unexpired_browser_cookies(
     tmp_path: Path, provider_requests: list[str], authentication_observations: list[object]
 ) -> None:
@@ -1133,6 +1103,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
     session_file = tmp_path / "amazon.json"
     service = make_service(session_file)
     service._pair_interactively = lambda: paired_payload()  # type: ignore[method-assign]
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 

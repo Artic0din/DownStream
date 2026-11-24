@@ -6,11 +6,8 @@ import re
 import time
 import traceback
 import uuid
-from collections.abc import Generator as GeneratorABC
-from contextlib import contextmanager
 from copy import copy
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import Generator, Optional, Union
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -32,15 +29,7 @@ from unshackle.core.utilities import is_close_match
 from unshackle.core.utils import run_proxy
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
 
@@ -85,6 +74,8 @@ class PMTP(Service):
 
     Use the url from web page for Movies, Tv Show, Single Episode and Sports Playback.
     """
+
+    _sessions = SessionStore.from_config("PMTP")
 
     ALIASES = ("pmtp", "paramountplus", "paramount+")
     AUTH_METHODS = ("pairing", "cookies")
@@ -257,7 +248,7 @@ class PMTP(Service):
         self._fallback_cookies = self._paramount_cookies(cookies)
         self._fallback_attempted = False
         self._using_paired_session = False
-        if self.config.get("session_file") is None:
+        if not self._sessions.is_configured:
             if self._install_retained_cookie_fallback():
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
@@ -275,9 +266,8 @@ class PMTP(Service):
                     "Paramount+ rejected the login cookies; export them again, "
                     "or configure services.PMTP.session_file to pair a device"
                 )
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path)
+        with self._sessions.lock():
+            state = self._sessions.read()
             if state is not None:
                 cookie_state = state.get("cookies")
                 saved_cookies = self._cookie_jar_from_state(cookie_state)
@@ -355,7 +345,7 @@ class PMTP(Service):
                 # The check itself failed (outage, bad reply), not the approval:
                 # keep the approval so the next run re-checks it instead of re-pairing.
                 if paired_jar is not None:
-                    self._write_session_state(session_path, {"cookies": paired.cookies})
+                    self._sessions.write({"cookies": paired.cookies})
                 raise
             if not accepted:
                 self.observe_authentication(
@@ -375,7 +365,7 @@ class PMTP(Service):
                     )
                     return
                 raise ValueError("Paramount+ paired session was not accepted")
-            self._write_session_state(session_path, {"cookies": paired.cookies})
+            self._sessions.write({"cookies": paired.cookies})
             self._using_paired_session = True
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
@@ -555,47 +545,6 @@ class PMTP(Service):
     def _install_cookie_state(self, value: object) -> bool:
         jar = self._cookie_jar_from_state(value)
         return jar is not None and self._install_cookie_fallback(jar)
-
-    def _session_path(self) -> Path:
-        value = self.config.get("session_file")
-        if not isinstance(value, str) or not value:
-            raise ValueError("Configure services.PMTP.session_file before pairing Paramount+")
-        path = Path(value).expanduser().resolve(strict=False)
-        ensure_outside_repository(path, "Paramount+ session_file must be outside the service repository")
-        return path
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> GeneratorABC[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=35 * 60,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise TimeoutError("Timed out waiting for the Paramount+ session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    @staticmethod
-    def _read_session_state(path: Path) -> dict[str, object] | None:
-        try:
-            value = read_private_json(path)
-        except (OSError, ValueError):
-            raise ValueError("Paramount+ session_file must be valid JSON in a private 0600 file") from None
-        if value is None:
-            return None
-        if not isinstance(value, dict):
-            raise ValueError("Paramount+ session_file must contain a JSON object")
-        return value
-
-    @staticmethod
-    def _write_session_state(path: Path, state: dict[str, object]) -> None:
-        write_private_json_or_warn(path, state, service="PMTP")
 
     def _check_login_status(self) -> bool:
         status_url = self.endpoints.get("login_status")

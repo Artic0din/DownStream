@@ -5,10 +5,8 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
 from http.cookiejar import Cookie
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -17,15 +15,7 @@ import requests
 from langcodes import Language
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.cdm.detect import is_playready_cdm
@@ -49,7 +39,6 @@ from .pairing import (
 
 JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
-SESSION_LOCK_TIMEOUT = 60.0
 DEVICE_NAME = "Unshackle"
 DRM_STREAM = "GoogleDAI_DRM_HLS"
 CLEAR_STREAM = "AES_HLS"
@@ -125,8 +114,7 @@ class SBS(Service):
         self._access_token_expires_at = 0
         super().__init__(ctx)
 
-    # The session whose save failed this run; the file still holds an older one, so renewals read this first.
-    _unsaved_session_state: JsonObject | None = None
+    _sessions = SessionStore.from_config("SBS")
 
     @classmethod
     def parse_title_url(cls, title: str) -> tuple[str, str]:
@@ -154,11 +142,8 @@ class SBS(Service):
             and self._access_token_expires_at > time.time() + TOKEN_EXPIRY_MARGIN
         ):
             return False
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._unsaved_session_state or (
-                self._read_session_state(session_path) if session_path.exists() else None
-            )
+        with self._sessions.lock():
+            state = self._sessions.read()
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -190,7 +175,7 @@ class SBS(Service):
                     raise
                 if refreshed is not None:
                     self._install_paired_session(refreshed)
-                    self._store_session(session_path, refreshed)
+                    self._sessions.write(self._paired_state(refreshed))
                     return had_access_token
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
@@ -200,13 +185,8 @@ class SBS(Service):
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             self._install_paired_session(paired)
-            self._store_session(session_path, paired)
+            self._sessions.write(self._paired_state(paired))
             return had_access_token
-
-    def _store_session(self, session_path: Path, paired: PairedSession) -> None:
-        state = self._paired_state(paired)
-        stored = write_private_json_or_warn(session_path, state, service="SBS")
-        self._unsaved_session_state = None if stored else state
 
     def _pair_interactively(self) -> PairedSession:
         ensure_user_present(self._input_bridge)
@@ -263,41 +243,6 @@ class SBS(Service):
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("Configure services.SBS.auth_api_key before pairing SBS")
         return api_key
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=SESSION_LOCK_TIMEOUT,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise ValueError("Timed out waiting for the SBS session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    def _session_path(self) -> Path:
-        configured_path = self.config.get("session_file")
-        if not isinstance(configured_path, str) or not configured_path:
-            raise ValueError("Configure services.SBS.session_file before pairing SBS")
-        path = Path(configured_path).expanduser()
-        ensure_outside_repository(path, "SBS session_file must be outside this repository")
-        return path
-
-    @staticmethod
-    def _read_session_state(path: Path) -> JsonObject:
-        try:
-            state = read_private_json(path)
-            if state is None:
-                raise ValueError
-            return require_object(state, "session file")
-        except (OSError, TypeError, ValueError):
-            raise ValueError("SBS session_file must be valid JSON in a private 0600 file") from None
 
     def _install_paired_session(self, paired: PairedSession) -> None:
         self._install_cookies(cast(list[object], paired.cookies))

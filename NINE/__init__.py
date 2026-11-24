@@ -6,10 +6,8 @@ import json
 import re
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -28,21 +26,12 @@ from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
 
 
 JsonObject = dict[str, object]
-SESSION_LOCK_TIMEOUT = 15 * 60
 ACCESS_TOKEN_GUARD = 60
 AIR_DATE_ZONE = ZoneInfo("Australia/Melbourne")
 
@@ -73,8 +62,7 @@ class NINE(Service):
     def cli(ctx: click.Context, **kwargs: Any) -> NINE:
         return NINE(ctx, **kwargs)
 
-    # The tokens whose save failed this run; the file still holds the rejected ones, so recovery reads these.
-    _unsaved_session_state: JsonObject | None = None
+    _sessions = SessionStore.from_config("NINE")
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -92,9 +80,8 @@ class NINE(Service):
         self.observe_authentication(
             AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
         )
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path)
+        with self._sessions.lock():
+            state = self._sessions.read()
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -107,10 +94,10 @@ class NINE(Service):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
                 )
-            self._renew_session(session_path, state)
+            self._renew_session(state)
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
-    def _renew_session(self, session_path: Path, state: JsonObject | None) -> None:
+    def _renew_session(self, state: JsonObject | None) -> None:
         pairing_session = requests.Session()
         try:
             pairing = self._device_pairing(pairing_session)
@@ -133,13 +120,12 @@ class NINE(Service):
         finally:
             pairing_session.close()
         self._install_paired_session(paired_session)
-        self._write_session_state(
-            session_path,
+        self._sessions.write(
             {
                 "access_token": paired_session.access_token,
                 "expires_at": int(time.time()) + paired_session.expires_in,
                 "refresh_token": paired_session.refresh_token,
-            },
+            }
         )
 
     def _pair_interactively(self, pairing: DevicePairing) -> PairedSession:
@@ -202,14 +188,13 @@ class NINE(Service):
                 self._authentication_recovery_pending = False
             return response
 
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._unsaved_session_state or self._read_session_state(session_path)
+        with self._sessions.lock():
+            state = self._sessions.read()
             another_run_refreshed = (
                 state is not None and state.get("access_token") != access_token and self._install_saved_session(state)
             )
             if not another_run_refreshed:
-                self._renew_session(session_path, state)
+                self._renew_session(state)
         self._authentication_recovery_pending = True
         headers = kwargs["headers"]
         if not isinstance(headers, dict):
@@ -220,43 +205,6 @@ class NINE(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
             self._authentication_recovery_pending = False
         return response
-
-    def _session_path(self) -> Path:
-        configured_path = self.config.get("session_file")
-        if not isinstance(configured_path, str) or not configured_path:
-            raise ValueError("Configure services.NINE.session_file before pairing 9Now")
-        path = Path(configured_path).expanduser()
-        ensure_outside_repository(path, "NINE session_file must be outside this repository")
-        return path
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=SESSION_LOCK_TIMEOUT,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise ValueError("Timed out waiting for the 9Now session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    @staticmethod
-    def _read_session_state(path: Path) -> JsonObject | None:
-        try:
-            state = read_private_json(path)
-            return NINE._mapping(state, "session file") if state is not None else None
-        except (OSError, TypeError, ValueError):
-            raise ValueError("9Now session_file must be valid JSON in a private 0600 file") from None
-
-    def _write_session_state(self, path: Path, state: JsonObject) -> None:
-        stored = write_private_json_or_warn(path, state, service="NINE")
-        self._unsaved_session_state = None if stored else state
 
     @staticmethod
     def _mapping(value: object, label: str) -> dict[str, Any]:

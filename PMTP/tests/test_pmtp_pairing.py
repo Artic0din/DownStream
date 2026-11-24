@@ -77,8 +77,10 @@ def saved_pairing_service(
     tmp_path: Path,
     *responses: FakeResponse | requests.RequestException,
 ) -> tuple[PMTP, Path]:
+    from session_files import SessionStore
+
     session_path = tmp_path / "pmtp-session.json"
-    PMTP._write_session_state(session_path, {"cookies": [cookie_state("paired-cookie")]})
+    SessionStore.for_path(session_path, provider="PMTP").write({"cookies": [cookie_state("paired-cookie")]})
     service = object.__new__(PMTP)
     service.session = FakeSession(*responses)
     service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
@@ -170,7 +172,19 @@ def test_authenticate_rejects_unsafe_session_path_even_with_browser_cookies(tmp_
     service, _ = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
     service.config["session_file"] = str(Path(__file__).parents[2] / "private-session.json")
 
-    with pytest.raises(ValueError, match="outside the service repository"):
+    with pytest.raises(ValueError, match="outside this repository"):
+        service.authenticate(browser_cookies("browser-cookie"))
+
+    assert service.session.calls == []
+
+
+def test_authenticate_rejects_external_leaf_symlink_without_falling_back_to_cookies(tmp_path: Path) -> None:
+    service, real_file = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
+    link_path = tmp_path / "linked-session.json"
+    link_path.symlink_to(real_file)
+    service.config["session_file"] = str(link_path)
+
+    with pytest.raises(ValueError, match="regular owner-only file"):
         service.authenticate(browser_cookies("browser-cookie"))
 
     assert service.session.calls == []
@@ -222,7 +236,7 @@ def test_configured_first_run_pairs_before_browser_cookie_fallback(tmp_path: Pat
 
     assert pairings == ["started"]
     assert service.session.cookies.get("CBS_COM") == "paired-cookie"
-    assert PMTP._read_session_state(session_path) == {"cookies": [cookie_state("paired-cookie")]}
+    assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
 
 
 def test_rejected_first_pairing_falls_back_to_browser_cookies(tmp_path: Path) -> None:
@@ -260,7 +274,7 @@ def test_rejected_saved_pairing_falls_back_to_cookies_during_bootstrap(
     service.authenticate(browser_cookies("browser-cookie"))
 
     assert service.session.cookies.get("CBS_COM") == "browser-cookie"
-    assert PMTP._read_session_state(session_path) == {"cookies": [cookie_state("paired-cookie")]}
+    assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
     assert [url for url, _ in service.session.calls] == [
         "https://www.paramountplus.com/status",
         "https://www.paramountplus.com/status",
@@ -289,7 +303,7 @@ def test_incomplete_saved_state_uses_retained_cookies_without_provider_rejection
     authentication_observations: list[object],
 ) -> None:
     service, session_path = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
-    PMTP._write_session_state(session_path, state)
+    service._sessions.write(state)
     service.observe_authentication = authentication_observations.append
     service._pair_interactively = lambda: pytest.fail("retained cookies must avoid creating a device")
 
@@ -399,7 +413,7 @@ def test_optional_menu_outage_keeps_cookie_fallback_available(tmp_path: Path) ->
     assert service.session.cookies.get("CBS_COM") == "browser-cookie"
     assert service._using_paired_session is False
     assert service._fallback_attempted is True
-    assert PMTP._read_session_state(session_path) == {"cookies": [cookie_state("paired-cookie")]}
+    assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
 
 
 def test_rejected_paired_media_request_falls_back_and_retries_once(tmp_path: Path) -> None:
@@ -585,7 +599,7 @@ def test_rejected_cookie_fallback_restores_the_paired_session(tmp_path: Path) ->
 
     assert service.session.cookies.get("CBS_COM") == "paired-cookie"
     assert service.client.cookies.get("CBS_COM") == "paired-cookie"
-    assert PMTP._read_session_state(session_path) == {"cookies": [cookie_state("paired-cookie")]}
+    assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
 
 
 def test_start_requests_android_tv_pairing_code() -> None:
@@ -916,28 +930,6 @@ def test_cookie_fallback_replaces_only_existing_paramount_cookies() -> None:
     assert service.client.cookies.get("other", domain="example.com") == "keep"
 
 
-def test_saved_session_round_trips_in_an_owner_only_file(tmp_path: Path) -> None:
-    path = tmp_path / "pmtp-session.json"
-    state = {
-        "cookies": [
-            {
-                "name": "CBS_COM",
-                "value": "paired-cookie",
-                "domain": ".paramountplus.com",
-                "path": "/",
-                "expires": None,
-                "secure": True,
-                "domain_specified": True,
-            }
-        ]
-    }
-
-    PMTP._write_session_state(path, state)
-
-    assert PMTP._read_session_state(path) == state
-    assert path.stat().st_mode & 0o777 == 0o600
-
-
 def test_saved_session_rejects_non_paramount_cookie_domains() -> None:
     service = object.__new__(PMTP)
     with pytest.raises(ValueError, match="saved cookie"):
@@ -956,36 +948,6 @@ def test_saved_session_rejects_non_paramount_cookie_domains() -> None:
         )
 
 
-def test_saved_session_rejects_group_readable_files(tmp_path: Path) -> None:
-    path = tmp_path / "pmtp-session.json"
-    path.write_text('{"cookies": []}\n')
-    path.chmod(0o640)
-
-    with pytest.raises(ValueError, match="0600"):
-        PMTP._read_session_state(path)
-
-
-def test_saved_session_rejects_a_file_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = tmp_path / "pmtp-session.json"
-    path.write_text('{"cookies": []}\n')
-    path.chmod(0o600)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: path.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="private 0600 file"):
-        PMTP._read_session_state(path)
-
-
-def test_session_file_must_be_outside_the_service_repository() -> None:
-    service = object.__new__(PMTP)
-    service.config = {"session_file": str(Path(__file__).parents[2] / "private-session.json")}
-
-    with pytest.raises(ValueError, match="outside the service repository"):
-        service._session_path()
-
-
 def test_login_status_outage_after_approval_keeps_the_approval(tmp_path: Path) -> None:
     service, session_path = saved_pairing_service(tmp_path, FakeResponse({}, status_code=503))
     session_path.unlink()
@@ -994,7 +956,7 @@ def test_login_status_outage_after_approval_keeps_the_approval(tmp_path: Path) -
     with pytest.raises(ValueError, match="HTTP 503"):
         service.authenticate(browser_cookies("browser-cookie"))
 
-    assert PMTP._read_session_state(session_path) == {"cookies": [cookie_state("paired-cookie")]}
+    assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
 
 
 def test_malformed_paired_cookies_are_never_saved(tmp_path: Path) -> None:
@@ -1106,6 +1068,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
     service, session_path = saved_pairing_service(tmp_path, FakeResponse({"isLoggedIn": True}))
     session_path.unlink()
     service._pair_interactively = lambda: SimpleNamespace(cookies=[cookie_state("paired-cookie")])
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 

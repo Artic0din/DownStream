@@ -12,11 +12,10 @@ import string
 import time
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import cast
 from urllib.parse import urljoin, urlsplit
 
@@ -27,15 +26,7 @@ from requests import Response
 from requests.cookies import create_cookie
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.constants import AnyTrack
@@ -51,7 +42,6 @@ from .pairing import DevicePairing, positive_int
 
 
 JsonObject = dict[str, object]
-SESSION_LOCK_TIMEOUT = 60.0
 PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
 COOKIE_EXPIRY_MARGIN_SECONDS = 60
@@ -131,6 +121,8 @@ class AMZN(Service):
     Authentication uses Android TV pairing or browser cookies. This web-player
     integration supports DASH SDR playback; UHD and HDR flows are not included.
     """
+
+    _sessions = SessionStore.from_config("AMZN")
 
     ALIASES = ("Amazon", "PrimeVideo")
     AUTH_METHODS = ("pairing", "cookies")
@@ -292,9 +284,8 @@ class AMZN(Service):
         self._account_configuration_stale = False
 
     def _ensure_fresh_paired_session(self) -> None:
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._read_paired_session(session_path) if session_path.exists() else None
+        with self._sessions.lock():
+            state = self._sessions.read(from_disk=True)
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -322,7 +313,7 @@ class AMZN(Service):
                 )
                 return
             paired = self._normalize_paired_session(self._pair_interactively())
-            write_private_json_or_warn(session_path, paired, service="AMZN")
+            self._sessions.write(paired)
             self._install_paired_session(paired)
 
     def _request_authenticated_home(self, home_url: str) -> Response:
@@ -451,9 +442,8 @@ class AMZN(Service):
         return response
 
     def _repair_rejected_paired_session(self, rejected_refresh_token: str | None) -> None:
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._read_paired_session(session_path) if session_path.exists() else None
+        with self._sessions.lock():
+            state = self._sessions.read(from_disk=True)
             if state is not None:
                 refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
                 if refresh_token != rejected_refresh_token and self._paired_cookies_are_fresh(state):
@@ -461,7 +451,7 @@ class AMZN(Service):
                     return
 
             paired = self._normalize_paired_session(self._pair_interactively())
-            write_private_json_or_warn(session_path, paired, service="AMZN")
+            self._sessions.write(paired)
             self._install_paired_session(paired)
 
     def _pair_interactively(self) -> JsonObject:
@@ -535,43 +525,6 @@ class AMZN(Service):
                 )
             )
         self._paired_authentication = True
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=SESSION_LOCK_TIMEOUT,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise ValueError("Timed out waiting for the Amazon session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    def _session_path(self) -> Path:
-        value = self.config.get("session_file")
-        if not isinstance(value, str) or not value:
-            raise ValueError("Configure services.AMZN.session_file before pairing Amazon")
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            raise ValueError("AMZN session_file must be an absolute path")
-        ensure_outside_repository(path, "AMZN session_file must be outside the service repository")
-        return path
-
-    @staticmethod
-    def _read_paired_session(path: Path) -> JsonObject:
-        try:
-            state = read_private_json(path)
-            if state is None:
-                raise ValueError
-            return require_object(state, "session file")
-        except (OSError, TypeError, ValueError):
-            raise ValueError("AMZN session_file must be valid JSON in a private 0600 file") from None
 
     @staticmethod
     def _https_url(value: object, label: str) -> str:

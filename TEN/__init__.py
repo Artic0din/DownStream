@@ -5,9 +5,7 @@ import re
 import time
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,15 +13,7 @@ import click
 from requests import HTTPError, RequestException
 
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
@@ -45,7 +35,6 @@ EPISODE_TITLE_RE = re.compile(r"\bEp\. (?P<number>\d+)")
 REQUEST_TIMEOUT = 30
 PAIRING_REQUEST_TIMEOUT = 10
 TOKEN_EXPIRY_MARGIN = 60
-SESSION_LOCK_TIMEOUT = 60.0
 
 
 class TEN(Service):
@@ -65,8 +54,7 @@ class TEN(Service):
     def cli(ctx: click.Context, **kwargs: Any) -> TEN:
         return TEN(ctx, **kwargs)
 
-    # The session whose save failed this run; the file still holds an older one, so renewals read this first.
-    _unsaved_session_state: dict[str, object] | None = None
+    _sessions = SessionStore.from_config("TEN")
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -97,9 +85,8 @@ class TEN(Service):
         if not force and self.access_token is not None and self._access_token_expires_at > now + TOKEN_EXPIRY_MARGIN:
             return
 
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._unsaved_session_state or self._read_session_state(session_path)
+        with self._sessions.lock():
+            state = self._sessions.read()
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -126,7 +113,7 @@ class TEN(Service):
                         return
                     raise
                 if refreshed is not None:
-                    self._store_session(session_path, refreshed)
+                    self._sessions.write(refreshed)
                     self._install_session(refreshed)
                     return
                 self.observe_authentication(
@@ -137,12 +124,8 @@ class TEN(Service):
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             paired = self._pair_interactively()
             paired_state = self._normalize_session(paired)
-            self._store_session(session_path, paired_state)
+            self._sessions.write(paired_state)
             self._install_session(paired_state)
-
-    def _store_session(self, session_path: Path, state: dict[str, object]) -> None:
-        stored = write_private_json_or_warn(session_path, state, service="TEN")
-        self._unsaved_session_state = None if stored else state
 
     def _pair_interactively(self) -> dict[str, object]:
         ensure_user_present(self._input_bridge)
@@ -243,37 +226,6 @@ class TEN(Service):
 
     def _install_session(self, state: dict[str, object]) -> None:
         self.access_token, self._access_token_expires_at = self._session_identity(state)
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=SESSION_LOCK_TIMEOUT,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise ValueError("Timed out waiting for the 10 session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    def _session_path(self) -> Path:
-        value = self.config.get("session_file")
-        if not isinstance(value, str) or not value:
-            raise ValueError("Configure services.TEN.session_file before pairing 10")
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            raise ValueError("TEN session_file must be an absolute path")
-        ensure_outside_repository(path, "TEN session_file must be outside the service repository")
-        return path
-
-    @staticmethod
-    def _read_session_state(session_path: Path) -> dict[str, object] | None:
-        return read_private_json(session_path)
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)

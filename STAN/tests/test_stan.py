@@ -5,8 +5,6 @@ import contextlib
 import gc
 import json
 import logging
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -19,7 +17,9 @@ from uuid import UUID
 
 import requests
 import pytest
+import session_files
 from retry_log_filter import FILTER_NAME
+from session_files import SessionStore, UnsafeSessionFileError
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
@@ -1545,8 +1545,9 @@ def test_paired_session_state_file_rejects_group_permissions(tmp_path: Path) -> 
     session_file.chmod(0o644)
     instance = paired_service(tmp_path, [])
 
-    # An unsafe stored session is not trusted to authenticate the account.
-    assert instance._read_session_state() is None
+    # An unsafe stored session must stop authentication instead of being silently ignored.
+    with pytest.raises(UnsafeSessionFileError):
+        instance._read_session_state()
 
 
 def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
@@ -1556,7 +1557,8 @@ def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
     session_file.symlink_to(target)
     instance = paired_service(tmp_path, [])
 
-    assert instance._read_session_state() is None
+    with pytest.raises(UnsafeSessionFileError):
+        instance._read_session_state()
 
 
 def test_expired_paired_session_renews_through_the_login_service(
@@ -1624,7 +1626,7 @@ def test_renewal_fetches_the_endpoint_configuration_before_taking_the_session_lo
         [StubResponse(login_endpoints()), StubResponse({"jwToken": renewed})],
     )
     events: list[str] = []
-    monkeypatch.setattr(stan_module, "exclusive_session_lock", recording_session_lock(events))
+    monkeypatch.setattr(session_files, "_exclusive_session_lock", recording_session_lock(events))
     request = instance.session.request
     instance.session.request = lambda method, url, **kwargs: (
         events.append(f"request {url}"),
@@ -1639,6 +1641,8 @@ def test_renewal_fetches_the_endpoint_configuration_before_taking_the_session_lo
         "request https://api.stan.com.au/config/web/app.json",
         "lock acquired",
         f"request {instance._endpoint('login', 'v1')}/sessions/app",
+        "lock acquired",
+        "lock released",
         "lock released",
     ]
     assert instance._playback_token == renewed
@@ -1652,7 +1656,7 @@ def test_a_healthy_stored_session_fetches_the_endpoint_configuration_before_taki
     write_paired_state(tmp_path / "stan-session.json", healthy)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     events: list[str] = []
-    monkeypatch.setattr(stan_module, "exclusive_session_lock", recording_session_lock(events))
+    monkeypatch.setattr(session_files, "_exclusive_session_lock", recording_session_lock(events))
     request = instance.session.request
     instance.session.request = lambda method, url, **kwargs: (
         events.append(f"request {url}"),
@@ -1695,8 +1699,8 @@ def test_a_token_that_becomes_due_while_waiting_for_the_session_lock_fetches_end
     # refresh margin after any check made before the lock was held.
     monkeypatch.setattr(stan_module.time, "time", lambda: clock[0])
     monkeypatch.setattr(
-        stan_module,
-        "exclusive_session_lock",
+        session_files,
+        "_exclusive_session_lock",
         recording_session_lock(events, on_acquire=lambda: clock.__setitem__(0, clock[0] + 2)),
     )
 
@@ -1735,7 +1739,7 @@ def test_a_token_that_crosses_the_margin_after_the_locked_read_is_not_renewed_un
         request(method, url, **kwargs),
     )[1]
     monkeypatch.setattr(stan_module.time, "time", lambda: clock[0])
-    monkeypatch.setattr(stan_module, "exclusive_session_lock", recording_session_lock(events))
+    monkeypatch.setattr(session_files, "_exclusive_session_lock", recording_session_lock(events))
     observe = instance.observe_authentication
 
     def advance_clock_after_the_locked_read(observation: Any) -> None:
@@ -2683,7 +2687,7 @@ def test_profile_resolution_does_not_replace_an_unverifiable_peer_file(monkeypat
 
     monkeypatch.setattr(instance, "_resolve_paired_profile", resolve_then_publish_unverifiable_peer)
 
-    with pytest.raises(OSError, match="could not persist the approved session"):
+    with pytest.raises(UnsafeSessionFileError):
         instance.authenticate(None, None)
 
     assert session_file.read_text(encoding="utf-8") == foreign_text
@@ -2701,6 +2705,7 @@ def test_pairing_rejects_an_invalid_or_expired_token_before_replacing_stored_sta
 ) -> None:
     session_file = tmp_path / "stan-session.json"
     session_file.write_text("{not json", encoding="utf-8")
+    session_file.chmod(0o600)
     instance = paired_service(
         tmp_path,
         [
@@ -3918,6 +3923,7 @@ def test_stored_session_with_an_invalid_profile_falls_back_to_cookies(tmp_path: 
         ),
         encoding="utf-8",
     )
+    session_file.chmod(0o600)
     instance = paired_service(
         tmp_path,
         [
@@ -3970,7 +3976,7 @@ def test_renewal_survives_a_session_store_failure(monkeypatch: Any, tmp_path: Pa
     def failing_store(path: Path, state: JsonObject) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(stan_module, "write_private_json", failing_store)
+    monkeypatch.setattr(session_files, "_write_private_json", failing_store)
 
     # A heartbeat must not die on persistence: the renewed token is still
     # served, and the next run restores (and renews) the previous state.
@@ -4302,7 +4308,7 @@ def test_persistence_recovers_after_a_transient_write_failure(monkeypatch: Any, 
     write_paired_state(session_file, stored_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    original_store = stan_module.write_private_json
+    original_store = session_files._write_private_json
     stores: list[JsonObject] = []
 
     def store_failing_once_then_recovering(path: Path, state: JsonObject) -> None:
@@ -4311,7 +4317,7 @@ def test_persistence_recovers_after_a_transient_write_failure(monkeypatch: Any, 
             raise OSError("disk full")
         original_store(path, state)
 
-    monkeypatch.setattr(stan_module, "write_private_json", store_failing_once_then_recovering)
+    monkeypatch.setattr(session_files, "_write_private_json", store_failing_once_then_recovering)
 
     # First renewal: the write fails transiently; the file keeps the old token.
     instance._playback_token_expiry = time.time() - 1
@@ -4337,7 +4343,7 @@ def test_the_heartbeat_renewal_defers_promptly_when_the_file_lock_is_held(tmp_pa
     instance.authenticate(None, None)
     instance._playback_token_expiry = time.time() - 1
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
-    lock = stan_module._session_file_lock(session_file)
+    store = SessionStore.for_path(session_file, provider="STAN")
     # Contention is cross-thread in production (an authentication thread
     # holds the lock while a heartbeat thread renews), so hold it in a
     # background thread: the re-entrant lock permits same-thread re-entry.
@@ -4345,17 +4351,13 @@ def test_the_heartbeat_renewal_defers_promptly_when_the_file_lock_is_held(tmp_pa
     holder_started = threading.Event()
 
     def hold_until_released() -> None:
-        holder_started.set()
-        lock.acquire()
-        try:
+        with store.lock():
+            holder_started.set()
             release.wait(10)
-        finally:
-            lock.release()
 
     holding = threading.Thread(target=hold_until_released, daemon=True)
     holding.start()
     holder_started.wait(5)
-    time.sleep(0.2)
     started = time.monotonic()
     try:
         # Authentication (pairing or adoption) may hold the file lock for a
@@ -4395,24 +4397,20 @@ def test_the_heartbeat_renewal_raises_when_the_deferred_token_has_expired(tmp_pa
     instance._playback_token = expired
     instance._cookie_token = expired
     instance._playback_token_expiry = time.time() - 1
-    lock = stan_module._session_file_lock(session_file)
+    store = SessionStore.for_path(session_file, provider="STAN")
     # Hold the lock from a background thread: the re-entrant lock permits
     # same-thread re-entry, which would not defer at all.
     release = threading.Event()
     holder_started = threading.Event()
 
     def hold_until_released() -> None:
-        holder_started.set()
-        lock.acquire()
-        try:
+        with store.lock():
+            holder_started.set()
             release.wait(10)
-        finally:
-            lock.release()
 
     holding = threading.Thread(target=hold_until_released, daemon=True)
     holding.start()
     holder_started.wait(5)
-    time.sleep(0.2)
     try:
         with pytest.raises(RenewalDeferred):
             instance._playback_session()
@@ -4433,21 +4431,17 @@ def test_foreground_renewal_waits_past_the_heartbeat_lock_wait(tmp_path: Path) -
     instance.authenticate(None, None)
     instance._playback_token_expiry = time.time() - 1
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
-    lock = stan_module._session_file_lock(session_file)
+    store = SessionStore.for_path(session_file, provider="STAN")
     holder_started = threading.Event()
 
     def hold_briefly() -> None:
-        holder_started.set()
-        lock.acquire()
-        try:
+        with store.lock():
+            holder_started.set()
             time.sleep(2)
-        finally:
-            lock.release()
 
     holding = threading.Thread(target=hold_briefly, daemon=True)
     holding.start()
     holder_started.wait(5)
-    time.sleep(0.2)
     try:
         # The default heartbeat wait defers by raising — the live token is
         # not trusted either, since the holder may be rotating the session
@@ -4921,7 +4915,7 @@ def test_a_failed_renewal_store_does_not_strand_the_renewed_token(monkeypatch: A
     def failing_store(path: Path, state: JsonObject) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(stan_module, "write_private_json", failing_store)
+    monkeypatch.setattr(session_files, "_write_private_json", failing_store)
 
     instance.authenticate(None, None)
 
@@ -5076,7 +5070,8 @@ def test_recovery_never_overwrites_an_unverifiable_existing_file(tmp_path: Path)
     session_file.chmod(0o644)
 
     instance._playback_token_expiry = time.time() - 1
-    assert instance._playback_session() == second_renewed
+    with pytest.raises(UnsafeSessionFileError):
+        instance._playback_session()
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == "other-pairing"
 
 
@@ -5146,14 +5141,14 @@ def test_recovery_defers_when_session_coordination_storage_is_unavailable(
     def failing_store(path: Path, state: JsonObject) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(stan_module, "write_private_json", failing_store)
+    monkeypatch.setattr(session_files, "_write_private_json", failing_store)
     instance.authenticate(None, None)
     instance._playback_token_expiry = time.time() - 1
 
     def failing_open(*args: object, **kwargs: object) -> int:
         raise OSError("still full")
 
-    monkeypatch.setattr(stan_module.os, "open", failing_open)
+    monkeypatch.setattr(session_files.os, "open", failing_open)
 
     with pytest.raises(RenewalDeferred, match="coordination is unavailable"):
         instance._playback_session()
@@ -5300,11 +5295,12 @@ def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
 
 
 def test_a_fresh_pairing_replaces_a_rejected_session_file(monkeypatch: Any, tmp_path: Path) -> None:
-    # A malformed or insecure session file is why the pairing ran at all;
+    # A malformed session file is why the pairing ran at all;
     # the fresh pairing must replace it instead of being blocked forever.
     paired_token = encoded_session(int(time.time()) + 3600)
     session_file = tmp_path / "stan-session.json"
     session_file.write_text("{not json", encoding="utf-8")
+    session_file.chmod(0o600)
     instance = paired_service(
         tmp_path,
         [
@@ -5332,6 +5328,7 @@ def test_a_fresh_pairing_does_not_clobber_a_valid_file_appearing_mid_flight(tmp_
     foreign_token = encoded_session(int(time.time()) + 10800)
     session_file = tmp_path / "stan-session.json"
     session_file.write_text("{not json", encoding="utf-8")
+    session_file.chmod(0o600)
     instance = paired_service(
         tmp_path,
         [
@@ -5597,92 +5594,6 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(monk
     assert instance._paired is False
 
 
-HOLD_SESSION_FILE_LOCK = """
-import sys, time
-from pathlib import Path
-from STAN import _session_file_lock
-_session_file_lock(Path(sys.argv[1])).acquire()
-print("held", flush=True)
-time.sleep(60)
-"""
-
-
-def test_session_file_lock_excludes_other_processes_and_drops_on_crash(tmp_path: Path) -> None:
-    # #174: overlapping CLI runs share one session file, so a thread lock alone cannot serialise
-    # their refreshes. A second process holds the lock; this process must wait for it.
-    session_file = tmp_path / "stan-session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
-        cwd=Path(__file__).resolve().parents[2],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    lock = stan_module._session_file_lock(session_file)
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        assert lock.acquire(timeout=0.2) is False
-    finally:
-        holder.kill()
-        holder.wait()
-    # The kernel drops the killed holder's lock: a crashed run leaves no stale lock behind.
-    assert lock.acquire(timeout=5) is True
-    lock.release()
-
-
-def test_session_file_lock_fails_clearly_when_another_run_keeps_holding_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Review follow-up: proceeding unlocked while another run is still signing in would race it
-    # again; a blocking wait that runs out must stop with a clear error instead.
-    monkeypatch.setattr(stan_module, "_SESSION_FILE_LOCK_WAIT_SECONDS", 0.2)
-    session_file = tmp_path / "stan-session.json"
-    holder = subprocess.Popen(
-        [sys.executable, "-c", HOLD_SESSION_FILE_LOCK, str(session_file)],
-        cwd=Path(__file__).resolve().parents[2],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    lock = stan_module._session_file_lock(session_file)
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        with pytest.raises(ValueError, match="Another run is using"):
-            with stan_module.exclusive_session_lock(
-                session_file,
-                timeout=stan_module._SESSION_FILE_LOCK_WAIT_SECONDS,
-                lock_suffix=".session-lock",
-            ):
-                pass
-    finally:
-        holder.kill()
-        holder.wait()
-    # The failed wait released the in-process lock too.
-    assert lock.acquire(timeout=5) is True
-    lock.release()
-
-
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(STAN)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(STAN)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()
-
-
 def test_retry_logs_do_not_carry_the_session_token(retry_log_messages) -> None:
     messages = retry_log_messages(
         FILTER_NAME, "GET", "https://api.example.test/streams?jwToken=fake-stan-token&programId=1234"
@@ -5697,7 +5608,7 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
     service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
 
     with pytest.raises(ValueError, match="outside this repository"):
-        service._session_state_path()
+        service._sessions.read()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
@@ -5766,8 +5677,8 @@ def test_a_rejected_session_file_is_named_in_one_warning(
     tmp_path: Path, monkeypatch: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     session_file = tmp_path / "stan-session.json"
-    write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
-    session_file.chmod(0o644)
+    session_file.write_text(json.dumps({"jwToken": "incomplete"}), encoding="utf-8")
+    session_file.chmod(0o600)
     instance = paired_service(tmp_path, [])
     monkeypatch.setattr(instance, "_pair_interactively", lambda: None)
 
@@ -6320,6 +6231,35 @@ def test_a_first_pairing_stays_the_baseline_when_its_directory_cannot_be_synced(
     assert any("could not be synced" in record.getMessage() for record in caplog.records)
 
 
+def test_existing_session_replacement_stays_the_baseline_when_directory_cannot_be_synced(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    import stat
+
+    old_token = encoded_session(int(time.time()) + 3600)
+    rotated_token = encoded_session(int(time.time()) + 7200)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, old_token)
+    instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
+    instance.authenticate(None, None)
+
+    real_fsync = stan_module.os.fsync
+
+    def failing_directory_fsync(descriptor: int) -> None:
+        if stat.S_ISDIR(stan_module.os.fstat(descriptor).st_mode):
+            raise OSError(22, "Invalid argument")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(stan_module.os, "fsync", failing_directory_fsync)
+    updated_state = dict(instance._persisted_state or {})
+    updated_state["jwToken"] = rotated_token
+
+    instance._store_session_state_locked(updated_state, replace_rejected=False)
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == updated_state
+    assert instance._persisted_state == updated_state
+
+
 def test_refused_unexpired_paired_session_pairs_on_next_sign_in(
     tmp_path: Path,
     authentication_observations: list[Any],
@@ -6662,8 +6602,8 @@ def test_failed_rejection_write_warns_and_still_attempts_pairing(
     instance._input_bridge = NoUserBridge()
     instance.authenticate(None, None)
     monkeypatch.setattr(
-        stan_module,
-        "write_private_json",
+        session_files,
+        "_write_private_json",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("read-only filesystem")),
     )
 

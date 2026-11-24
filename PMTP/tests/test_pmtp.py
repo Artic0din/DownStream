@@ -641,6 +641,7 @@ class TestIntlOnly:
         settings = service.client.merge_environment_settings("https://www.paramountplus.com/x", {}, None, None, None)
         assert settings["proxies"]["https"] == "http://run-proxy.invalid:8080"
 
+
 class TestGetTracksUrlGuard:
     """#166: missing or unsupported streamingUrl must fail clearly, not crash."""
 
@@ -1249,29 +1250,6 @@ class TestGetTracksLanguage:
 
         assert str(title.language) == "fr"
         assert {str(track.language) for track in tracks.videos} == {"fr"}
-
-
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(PMTP)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(PMTP)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:

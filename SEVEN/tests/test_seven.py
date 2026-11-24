@@ -2,7 +2,6 @@ import base64
 import json
 import os
 import stat
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -20,7 +19,6 @@ from unshackle.core.tracks import Tracks
 
 from SEVEN import SEVEN
 from SEVEN.pairing import DevicePairing, PairingDeniedError, refresh_paired_device
-from session_files import session_file_lock
 
 
 class FakeResponse:
@@ -295,35 +293,6 @@ def test_paired_refresh_reloads_the_latest_saved_token(tmp_path: Path) -> None:
     }
 
 
-def test_reading_a_session_rejects_a_file_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "seven-session.json"
-    session_file.write_text(
-        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}),
-        encoding="utf-8",
-    )
-    session_file.chmod(0o600)
-    service = make_service()
-    service.config["session_file"] = str(session_file)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="owner-only"):
-        service._read_paired_state()
-
-
-def test_reading_an_owner_only_session_with_broken_json_reports_the_json(tmp_path: Path) -> None:
-    session_file = tmp_path / "seven-session.json"
-    session_file.write_text("{not json", encoding="utf-8")
-    session_file.chmod(0o600)
-    service = make_service()
-    service.config["session_file"] = str(session_file)
-
-    with pytest.raises(ValueError, match="valid JSON"):
-        service._read_paired_state()
-
-
 def pairing_start_payload(verification_uri: str = "https://7plus.com.au/connect") -> dict[str, object]:
     return {
         "device_code": "device-code",
@@ -475,33 +444,6 @@ def test_playback_headers_report_a_missing_saved_pairing(tmp_path: Path) -> None
 
     with pytest.raises(ValueError, match="saved TV pairing is missing"):
         service._playback_headers()
-
-
-def test_pairing_lock_times_out_instead_of_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    service = make_service()
-    session_file = tmp_path / "seven-session.json"
-    service.config["session_file"] = str(session_file)
-    lock = session_file_lock(session_file)
-    started = threading.Event()
-    release = threading.Event()
-
-    def hold_lock() -> None:
-        lock.acquire()
-        started.set()
-        release.wait()
-        lock.release()
-
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
-    assert started.wait(5)
-    monkeypatch.setattr("SEVEN.PAIRING_LOCK_WAIT_SECONDS", 0)
-    try:
-        with pytest.raises(TimeoutError, match="Another 7plus process"):
-            with service._pairing_lock():
-                pass
-    finally:
-        release.set()
-        holder.join()
 
 
 def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
@@ -1650,37 +1592,6 @@ def test_second_pairing_rejection_adopts_the_latest_shared_pairing(
     assert all(call[0] != "https://login.example/accounts.getJWT" for call in service.session.calls)
 
 
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(SEVEN)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(SEVEN)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()
-
-
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(SEVEN)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
-
-
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
     service = make_service()
     service.config.update({"api_key": "tv-client-key", "session_file": str(tmp_path / "seven.json")})
@@ -1828,6 +1739,7 @@ def test_a_failed_session_store_warns_and_the_rotated_run_continues(
     session_file.chmod(0o600)
     service = make_service({"access_token": "paired-access", "expires_in": 3600, "refresh_token": "rotated-refresh"})
     service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 
@@ -1851,7 +1763,9 @@ def test_playback_refresh_after_a_failed_rotation_save_uses_the_run_token_not_th
 ) -> None:
     # #369: the file still holds the spent token; refreshing from it would be rejected.
     session_file = tmp_path / "seven-session.json"
-    session_file.write_text(json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}), encoding="utf-8")
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}), encoding="utf-8"
+    )
     session_file.chmod(0o600)
     service = make_service(
         {"access_token": "first-access", "expires_in": 3600, "refresh_token": "rotated-refresh"},
@@ -1883,7 +1797,7 @@ def test_playback_refresh_after_a_failed_first_save_uses_the_run_pairing(
 
     monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
     service._paired_state = {"device_id": "new-device", "refresh_token": "new-refresh"}
-    service._store_paired_state(service._paired_state)
+    service._sessions.write(service._paired_state)
     service._auth_token_expires_at = 0
 
     assert service._playback_headers() == {"Authorization": "Bearer second-access"}
@@ -1907,7 +1821,9 @@ def test_playback_refresh_reloads_another_runs_save_after_a_directory_sync_failu
 ) -> None:
     # The rotation reached the file before the sync failed, so a later run's save must win.
     session_file = tmp_path / "seven-session.json"
-    session_file.write_text(json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}), encoding="utf-8")
+    session_file.write_text(
+        json.dumps({"device_id": "saved-device", "refresh_token": "saved-refresh"}), encoding="utf-8"
+    )
     session_file.chmod(0o600)
     service = make_service(
         {"access_token": "first-access", "expires_in": 3600, "refresh_token": "first-refresh"},
@@ -1958,7 +1874,7 @@ def test_playback_rejection_after_a_failed_rotation_save_uses_cookies_not_the_st
         raise OSError("unreadable session file")
 
     # The unsaved rotation already selects the cookie fallback, so the file is never read.
-    monkeypatch.setattr("SEVEN.read_private_json", unreadable)
+    monkeypatch.setattr("session_files._read_private_json", unreadable)
 
     class FakeManifest:
         def to_tracks(self, language: object) -> Tracks:

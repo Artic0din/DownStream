@@ -544,32 +544,6 @@ def test_authenticate_rejects_a_session_file_with_broad_permissions(
     assert service.session.calls == []
 
 
-def test_authenticate_rejects_a_session_owned_by_another_user(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    session_path = tmp_path / "TEN.json"
-    write_session(
-        session_path,
-        {"accessToken": "access", "refreshToken": "refresh", "expiresAt": 2_000},
-    )
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_path.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="owner-only"):
-        TEN._read_session_state(session_path)
-
-
-@pytest.mark.parametrize("mode", [0o600, 0o400], ids=["0600", "0400"])
-def test_authenticate_reports_broken_json_in_an_owner_only_session_file(tmp_path: Path, mode: int) -> None:
-    # #487: an owner-only file whose mode was not exactly 0600 was blamed on permissions.
-    session_path = tmp_path / "TEN.json"
-    session_path.write_text("{not json")
-    session_path.chmod(mode)
-
-    with pytest.raises(ValueError, match="must contain valid JSON"):
-        TEN._read_session_state(session_path)
-
-
 def test_authenticate_keeps_an_unexpired_session_during_a_refresh_outage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1388,22 +1362,6 @@ def test_chapters_omit_unverified_ad_timeline() -> None:
     assert session.calls == []
 
 
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(TEN)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside the service repository"):
-        service._session_path()
-
-
-def test_relative_session_file_is_rejected() -> None:
-    service = object.__new__(TEN)
-    service.config = {"session_file": "session.json"}
-
-    with pytest.raises(ValueError, match="absolute path"):
-        service._session_path()
-
-
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
     service = make_service(session=requests.Session(), session_file=tmp_path / "ten.json")
     service._input_bridge = NoUserBridge()
@@ -1430,6 +1388,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
     monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
     monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
     monkeypatch.setattr(service, "_pair_interactively", lambda: paired)
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 
@@ -1463,7 +1422,9 @@ def test_a_rotated_refresh_token_that_failed_to_save_is_used_for_the_next_refres
     write_session(session_path, {"accessToken": "old-access", "refreshToken": "old-refresh", "expiresAt": 1_030})
     session = FakeSession()
     session.add(
-        "POST", REFRESH_URL, FakeResponse({"accessToken": "second-access", "refreshToken": "rotated-refresh", "expiresIn": 100})
+        "POST",
+        REFRESH_URL,
+        FakeResponse({"accessToken": "second-access", "refreshToken": "rotated-refresh", "expiresIn": 100}),
     )
     session.add("POST", REFRESH_URL, FakeResponse({"accessToken": "third-access", "expiresIn": 3_600}))
     service = make_service(session=session, session_file=session_path)

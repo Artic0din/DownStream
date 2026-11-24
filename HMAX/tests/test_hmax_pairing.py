@@ -827,35 +827,6 @@ def test_unclassified_bootstrap_forbidden_does_not_trigger_authentication_fallba
         service._install_authentication("session-value", "device-id", paired=True)
 
 
-def test_saved_session_must_be_owner_only(tmp_path: Path) -> None:
-    session_file = tmp_path / "hmax.json"
-    session_file.write_text("{}")
-    session_file.chmod(0o644)
-
-    with pytest.raises(ValueError, match="private 0600"):
-        HMAX._read_session_state(session_file)
-
-
-def test_saved_session_rejects_a_file_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "hmax.json"
-    session_file.write_text("{}")
-    session_file.chmod(0o600)
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with pytest.raises(ValueError, match="private 0600"):
-        HMAX._read_session_state(session_file)
-
-
-def test_session_file_must_be_outside_the_repository() -> None:
-    service = service_with(Path(__file__).resolve().parent / "hmax.json", FakeSession([]))
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
-
-
 def test_invalid_utf8_in_paired_token_is_rejected_cleanly() -> None:
     token = f"header.{base64.urlsafe_b64encode(bytes([0xFF])).decode().rstrip('=')}.signature"
 
@@ -1047,6 +1018,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
     session_file.chmod(0o600)
     session = FakeSession([FakeResponse(headers={"x-wbd-session-state": "state"})])
     service = service_with(session_file, session)
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 

@@ -51,8 +51,12 @@ A paired session is one established through device pairing.
 _Avoid_: Provider account, Unshackle API session.
 
 **Session file**:
-A private saved copy of a provider session that a compatible adapter can restore on a later run.
-_Avoid_: Cookie file, CDM file.
+A private, owner-only (`0600`) saved copy of a provider session stored outside this repository that a compatible adapter can restore on a later run.
+_Avoid_: Cookie file, CDM file, token file, auth cache.
+
+**Session Store**:
+The shared module (`session_files.py`) responsible for validating a Session file's path, serializing concurrent access across threads and processes, enforcing file-safety checks, reading and atomically writing state, and retaining unsaved state in memory when a disk write fails.
+_Avoid_: Session helper, file wrapper, lock manager.
 
 **Session renewal**:
 The provider's exchange of existing session state for fresh session state.

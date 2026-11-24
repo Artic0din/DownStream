@@ -16,7 +16,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from DSNP import bootstrap  # noqa: E402
-from session_files import exclusive_session_lock, session_file_lock, write_private_json  # noqa: E402
+from session_files import SessionFileBusyError, SessionStore  # noqa: E402
 from unshackle.core.service import TimeoutSession  # noqa: E402
 
 
@@ -39,7 +39,7 @@ def test_bootstrap_pairs_to_a_temporary_path_then_replaces_the_output(tmp_path: 
     assert temporary.name != target.name
     assert not temporary.exists()
     assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "account-refresh"}
-    assert not (tmp_path / "dsnp-session.json.lock").exists()
+    assert stat.S_IMODE((tmp_path / "dsnp-session.json.lock").stat().st_mode) == 0o600
 
 
 def test_bootstrap_creates_a_missing_output_directory(tmp_path: Path) -> None:
@@ -49,13 +49,15 @@ def test_bootstrap_creates_a_missing_output_directory(tmp_path: Path) -> None:
 
     def runner(config: dict) -> None:
         # The adapter creates the directory when it stores the session.
-        write_private_json(Path(config["session_file"]), {"refresh_token": "account-refresh"})
+        SessionStore.for_path(Path(config["session_file"]), provider="DSNP").write(
+            {"refresh_token": "account-refresh"}, strict=True
+        )
 
     result = bootstrap.main(["--output", str(target)], runner=runner)
 
     assert result == 0
     assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "account-refresh"}
-    assert not (target.parent / "dsnp-session.json.lock").exists()
+    assert stat.S_IMODE((target.parent / "dsnp-session.json.lock").stat().st_mode) == 0o600
 
 
 def test_bootstrap_refuses_a_path_inside_the_repository(tmp_path: Path) -> None:
@@ -85,6 +87,7 @@ def test_bootstrap_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
 def test_bootstrap_allows_overwrite_with_force(tmp_path: Path) -> None:
     target = tmp_path / "dsnp-session.json"
     target.write_text('{"refresh_token": "existing"}', encoding="utf-8")
+    target.chmod(0o600)
 
     def runner(config: dict) -> None:
         Path(config["session_file"]).write_text('{"refresh_token": "new"}', encoding="utf-8")
@@ -93,12 +96,44 @@ def test_bootstrap_allows_overwrite_with_force(tmp_path: Path) -> None:
     assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "new"}
 
 
+def test_bootstrap_force_refuses_an_unsafe_existing_file(tmp_path: Path) -> None:
+    target = tmp_path / "dsnp-session.json"
+    target.write_text('{"refresh_token": "existing"}', encoding="utf-8")
+    target.chmod(0o644)
+    called = False
+
+    def runner(config: dict) -> None:
+        nonlocal called
+        called = True
+        Path(config["session_file"]).write_text('{"refresh_token": "new"}', encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="regular owner-only file"):
+        bootstrap.main(["--output", str(target), "--force"], runner=runner)
+    assert not called
+    assert json.loads(target.read_text(encoding="utf-8")) == {"refresh_token": "existing"}
+
+
+def test_bootstrap_accepts_a_relative_output_path_outside_the_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def runner(config: dict) -> None:
+        Path(config["session_file"]).write_text('{"refresh_token": "account-refresh"}', encoding="utf-8")
+
+    assert bootstrap.main(["--output", "dsnp-session.json"], runner=runner) == 0
+    assert json.loads((tmp_path / "dsnp-session.json").read_text(encoding="utf-8")) == {
+        "refresh_token": "account-refresh"
+    }
+
+
 def test_bootstrap_force_keeps_the_existing_session_until_replacement(tmp_path: Path) -> None:
     # A forced bootstrap must pair against an isolated path: the old session stays
     # usable until the new one is fully stored, and the adapter never sees it
     # (it would refresh the old account instead of pairing a new one).
     target = tmp_path / "dsnp-session.json"
     target.write_text('{"refresh_token": "existing"}', encoding="utf-8")
+    target.chmod(0o600)
     observed: list[tuple[bool, str]] = []
 
     def runner(config: dict) -> None:
@@ -114,6 +149,7 @@ def test_bootstrap_force_keeps_the_existing_session_until_replacement(tmp_path: 
 def test_bootstrap_force_keeps_the_existing_session_when_pairing_fails(tmp_path: Path) -> None:
     target = tmp_path / "dsnp-session.json"
     target.write_text('{"refresh_token": "existing"}', encoding="utf-8")
+    target.chmod(0o600)
 
     def runner(config: dict) -> None:
         Path(config["session_file"]).write_text('{"refresh_token": "partial"}', encoding="utf-8")
@@ -129,6 +165,7 @@ def test_bootstrap_force_keeps_the_existing_session_when_pairing_fails(tmp_path:
 def test_bootstrap_force_keeps_the_existing_session_when_pairing_stores_nothing(tmp_path: Path) -> None:
     target = tmp_path / "dsnp-session.json"
     target.write_text('{"refresh_token": "existing"}', encoding="utf-8")
+    target.chmod(0o600)
 
     with pytest.raises(SystemExit):
         bootstrap.main(["--output", str(target), "--force"], runner=lambda config: None)
@@ -208,11 +245,12 @@ def test_bootstrap_does_not_hold_the_target_lock_while_pairing(tmp_path: Path) -
     other_run_got_the_lock: list[bool] = []
 
     def other_run() -> None:
-        lock = session_file_lock(target, lock_suffix=".session-lock")
-        acquired = lock.acquire(timeout=0)
-        if acquired:
-            lock.release()
-        other_run_got_the_lock.append(acquired)
+        store = SessionStore.for_path(target, provider="DSNP")
+        try:
+            with store.lock(timeout=0):
+                other_run_got_the_lock.append(True)
+        except SessionFileBusyError:
+            other_run_got_the_lock.append(False)
 
     def runner(config: dict) -> None:
         # The lock is re-entrant per thread, so probe it from another thread.
@@ -234,13 +272,12 @@ def test_bootstrap_refuses_to_publish_while_another_run_holds_the_lock(
     called = False
     started = threading.Event()
     release = threading.Event()
-    lock = session_file_lock(target, lock_suffix=".session-lock")
+    store = SessionStore.for_path(target, provider="DSNP")
 
     def hold_lock() -> None:
-        lock.acquire()
-        started.set()
-        release.wait()
-        lock.release()
+        with store.lock():
+            started.set()
+            release.wait()
 
     holder = threading.Thread(target=hold_lock)
     holder.start()
@@ -280,25 +317,25 @@ def test_bootstrap_leaves_no_temporary_lock_file(tmp_path: Path) -> None:
 
     def runner(config: dict) -> None:
         session_file = Path(config["session_file"])
-        with exclusive_session_lock(session_file, timeout=0, lock_suffix=".session-lock"):
+        with SessionStore.for_path(session_file, provider="DSNP").lock(timeout=0):
             session_file.write_text(json.dumps({"refresh_token": "account-refresh"}), encoding="utf-8")
 
     assert bootstrap.main(["--output", str(target)], runner=runner) == 0
 
-    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp.session-lock")] == []
+    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp.lock")] == []
 
 
 def test_bootstrap_removes_the_temporary_lock_file_when_pairing_fails(tmp_path: Path) -> None:
     target = tmp_path / "dsnp-session.json"
 
     def runner(config: dict) -> None:
-        with exclusive_session_lock(Path(config["session_file"]), timeout=0, lock_suffix=".session-lock"):
+        with SessionStore.for_path(Path(config["session_file"]), provider="DSNP").lock(timeout=0):
             raise RuntimeError("pairing failed")
 
     with pytest.raises(RuntimeError):
         bootstrap.main(["--output", str(target)], runner=runner)
 
-    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp.session-lock")] == []
+    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp.lock")] == []
 
 
 def test_run_pairing_uses_the_service_session_with_its_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

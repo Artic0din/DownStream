@@ -425,7 +425,7 @@ def test_paired_state_read_rejects_a_symlink_without_reading_its_target(tmp_path
     service.config["session_file"] = str(session_file)
 
     with pytest.raises(ValueError, match="regular owner-only file"):
-        service._read_paired_state()
+        service.authenticate()
 
     assert json.loads(target.read_text(encoding="utf-8")) == {
         "did": "paired-device",
@@ -1210,7 +1210,6 @@ def test_get_tracks_never_sends_the_token_to_an_untrusted_concurrency_service(
     assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
 
 
-
 @pytest.mark.parametrize(
     "unlock",
     [
@@ -1249,7 +1248,6 @@ def test_get_tracks_warns_without_unlocking_when_the_lock_metadata_is_incomplete
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
     assert unlock_calls(service) == []
     assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
-
 
 
 def test_concurrency_unlock_does_not_retry_and_preserves_session_transport_settings(
@@ -2570,29 +2568,6 @@ def test_get_tracks_clears_a_parser_fallback_original_flag_for_inferred_language
     assert tracks.audio[0].is_original_lang is False
 
 
-def test_session_wait_check_skips_a_request_without_a_user() -> None:
-    class NoUserBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("this login needs the user")
-
-    service = object.__new__(HAYU)
-    service._input_bridge = NoUserBridge()
-
-    service._check_session_wait_active()
-
-
-def test_session_wait_check_still_stops_a_cancelled_run() -> None:
-    class CancelledBridge:
-        def ensure_active(self) -> None:
-            raise RuntimeError("Session was cancelled")
-
-    service = object.__new__(HAYU)
-    service._input_bridge = CancelledBridge()
-
-    with pytest.raises(RuntimeError, match="cancelled"):
-        service._check_session_wait_active()
-
-
 def test_playback_retry_logs_do_not_carry_the_mpx_token(retry_log_messages) -> None:
     messages = retry_log_messages(
         FILTER_NAME, "GET", "https://media.example.test/release?auth=fake-hayu-auth&format=SMIL"
@@ -2604,14 +2579,6 @@ def test_playback_retry_logs_do_not_carry_the_mpx_token(retry_log_messages) -> N
     assert any("/release" in message for message in messages)
     assert any("/wv" in message for message in messages)
     assert not any("fake-hayu-auth" in message or "fake-hayu-token" in message for message in messages)
-
-
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(HAYU)
-    service.config = {"session_file": str(Path(__file__).resolve().parents[2] / "session.json")}
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._session_path()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
@@ -2661,6 +2628,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
 
     monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(device_id))
     monkeypatch.setattr(service, "wait_for_approval", approve)
+
     def failing_mkstemp(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 
@@ -2684,7 +2652,12 @@ def test_renewal_after_a_failed_first_save_uses_the_run_pairing(
 ) -> None:
     # #369: with no file and no browser login, renewal must still use the pairing approved in this run.
     service = make_service(
-        {("POST", "https://api.example/device/auth?platform=androidtv"): {"token": "renewed-token", "expire": 4_102_444_800}}
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "renewed-token",
+                "expire": 4_102_444_800,
+            }
+        }
     )
     service.config["session_file"] = str(tmp_path / "hayu-session.json")
 
@@ -2692,6 +2665,6 @@ def test_renewal_after_a_failed_first_save_uses_the_run_pairing(
         raise OSError("disk full")
 
     monkeypatch.setattr("session_files.tempfile.mkstemp", failing_mkstemp)
-    service._store_paired_state({"did": "paired-device", "key": "1234567890123456700"})
+    service._sessions.write({"did": "paired-device", "key": "1234567890123456700"})
 
     assert service.mpx_token() == "renewed-token"

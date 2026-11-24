@@ -10,9 +10,7 @@ import re
 import time
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
 from http.cookiejar import Cookie, CookieJar
-from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
@@ -28,16 +26,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SESSION_LOCK_TIMEOUT_SECONDS,
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairingDeniedError, _post, refresh_paired_device
 
@@ -46,7 +35,6 @@ JsonObject = dict[str, object]
 RecoveryMethod = Literal["pairing", "cookies"]
 JWT_REFRESH_MARGIN_SECONDS = 30
 GIGYA_COOKIE_DOMAIN = "7plus.com.au"
-PAIRING_LOCK_WAIT_SECONDS = SESSION_LOCK_TIMEOUT_SECONDS
 
 
 def _is_7plus_cookie_domain(domain: str) -> bool:
@@ -98,8 +86,7 @@ class SEVEN(Service):
     def cli(ctx: click.Context, title: str) -> SEVEN:
         return SEVEN(ctx, title)
 
-    # The state of a save that failed this run; it is newer than the file, so playback refreshes from it.
-    _unsaved_paired_state: JsonObject | None = None
+    _sessions = SessionStore.from_config("SEVEN", required=False)
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -129,8 +116,8 @@ class SEVEN(Service):
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
             )
-        with self._pairing_lock():
-            paired_state = self._read_paired_state()
+        with self._sessions.lock() as session_path:
+            paired_state = self._sessions.read()
             if paired_state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -146,7 +133,7 @@ class SEVEN(Service):
                     self.observe_authentication(
                         AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
                     )
-            if login_cookie is None and self.config.get("api_key") and self._session_path() is not None:
+            if login_cookie is None and self.config.get("api_key") and session_path is not None:
                 if paired_state is not None:
                     self.observe_authentication(
                         AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
@@ -171,14 +158,6 @@ class SEVEN(Service):
                 )
             )
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-
-    def _session_path(self) -> Path | None:
-        value = self.config.get("session_file")
-        if not isinstance(value, str) or not value:
-            return None
-        path = Path(value).expanduser()
-        ensure_outside_repository(path, "SEVEN session_file must be outside this repository")
-        return path
 
     def _login_cookie(self) -> Cookie | None:
         return next(
@@ -208,12 +187,12 @@ class SEVEN(Service):
         return True
 
     def _recover_rejected_pairing(self, rejected_state: JsonObject) -> RecoveryMethod | None:
-        with self._pairing_lock():
+        with self._sessions.lock():
             if self._paired_state is not rejected_state:
                 return "pairing" if self._paired_state is not None else "cookies"
             # An unsaved rotation leaves the spent predecessor in the file: it is not a newer pairing, and an
             # unreadable file must not raise before the cookie fallback.
-            saved_state = self._read_paired_state() if self._unsaved_paired_state is None else None
+            saved_state = None if self._sessions.has_unsaved else self._sessions.read(from_disk=True)
             if saved_state is not None and saved_state != rejected_state:
                 try:
                     self._authenticate_paired(saved_state)
@@ -222,41 +201,6 @@ class SEVEN(Service):
                 else:
                     return "pairing"
             return "cookies" if self._activate_cookie_fallback() else None
-
-    @contextmanager
-    def _pairing_lock(self) -> Generator[None, None, None]:
-        path = self._session_path()
-        if path is None:
-            yield
-            return
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=PAIRING_LOCK_WAIT_SECONDS,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise TimeoutError(f"Another 7plus process is using {path.name}; retry when it finishes") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    def _read_paired_state(self) -> JsonObject | None:
-        path = self._session_path()
-        if path is None:
-            return None
-        state = read_private_json(path)
-        return require_object(state, "paired session file") if state is not None else None
-
-    def _store_paired_state(self, state: JsonObject) -> None:
-        path = self._session_path()
-        if path is None:
-            raise ValueError("Configure services.SEVEN.session_file before pairing 7plus")
-        stored = write_private_json_or_warn(path, state, service="SEVEN")
-        self._unsaved_paired_state = None if stored else state
 
     def _pairing_config(self) -> tuple[str, JsonObject]:
         api_key = require_string(self.config.get("api_key"), "TV API key configuration")
@@ -274,7 +218,7 @@ class SEVEN(Service):
         self._auth_token = token
         self._auth_token_expires_at = expires_at
         self._paired_state = rotated_state
-        self._store_paired_state(rotated_state)
+        self._sessions.write(rotated_state)
         self._authentication_recovery_pending = "pairing"
 
     def _pair_interactively(self) -> None:
@@ -294,7 +238,7 @@ class SEVEN(Service):
             interval=pairing.interval,
         )
         self._auth_token, self._auth_token_expires_at, self._paired_state = result
-        self._store_paired_state(self._paired_state)
+        self._sessions.write(self._paired_state)
 
     def _refresh_auth_token(self) -> None:
         if not self._auth_api_key:
@@ -353,8 +297,8 @@ class SEVEN(Service):
     def _playback_headers(self) -> dict[str, str]:
         if time.time() >= self._auth_token_expires_at - JWT_REFRESH_MARGIN_SECONDS:
             if self._paired_state is not None:
-                with self._pairing_lock():
-                    paired_state = self._unsaved_paired_state or self._read_paired_state()
+                with self._sessions.lock():
+                    paired_state = self._sessions.read()
                     if paired_state is None:
                         raise ValueError("7plus saved TV pairing is missing")
                     try:

@@ -7,10 +7,8 @@ import hmac
 import re
 import time
 from collections.abc import Generator, Iterator
-from contextlib import contextmanager
 from html import unescape
 from http.cookiejar import CookieJar
-from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
@@ -29,20 +27,10 @@ from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
 import retry_log_filter  # noqa: F401
-from session_files import (
-    SESSION_LOCK_TIMEOUT_SECONDS,
-    SessionFileBusyError,
-    ensure_outside_repository,
-    ensure_user_active,
-    ensure_user_present,
-    exclusive_session_lock,
-    read_private_json,
-    write_private_json_or_warn,
-)
+from session_files import SessionStore, ensure_user_present
 
 
 JsonObject = dict[str, object]
-SESSION_LOCK_TIMEOUT = SESSION_LOCK_TIMEOUT_SECONDS
 
 
 def require_object(value: object, name: str) -> JsonObject:
@@ -80,6 +68,7 @@ class AUBC(Service):
     AUTH_METHODS = ("pairing",)
     ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
+    _sessions = SessionStore.from_config("AUBC")
     SIGNING_KEY = b"android.content.res.Resources"
     EPISODE_TITLE_RE = re.compile(
         r"^(?:Series\s+|S)(?P<season>\d+)(?:\s+(?:Ep(?:isode)?|E)\s*(?P<number>\d+))?(?:\s+(?P<name>.+))?$",
@@ -115,9 +104,8 @@ class AUBC(Service):
         self.observe_authentication(
             AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
         )
-        session_path = self._session_path()
-        with self._session_file_lock(session_path):
-            state = self._read_session_state(session_path)
+        with self._sessions.lock():
+            state = self._sessions.read()
             if state is not None:
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
@@ -139,7 +127,7 @@ class AUBC(Service):
                 )
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
             linked_account = self._pair_interactively(pairing)
-            write_private_json_or_warn(session_path, {"device_id": device_id, "uid": linked_account.uid}, service="AUBC")
+            self._sessions.write({"device_id": device_id, "uid": linked_account.uid})
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _pair_interactively(self, pairing: DevicePairing) -> LinkedAccount:
@@ -159,39 +147,6 @@ class AUBC(Service):
             api_key=require_string(self.config.get("profile_api_key"), "profile API key"),
             device_id=device_id,
         )
-
-    def _session_path(self) -> Path:
-        configured_path = self.config.get("session_file")
-        if not isinstance(configured_path, str) or not configured_path:
-            raise ValueError("Configure services.AUBC.session_file before pairing ABC iview")
-        path = Path(configured_path).expanduser()
-        ensure_outside_repository(path, "AUBC session_file must be outside this repository")
-        return path
-
-    @contextmanager
-    def _session_file_lock(self, path: Path) -> Generator[None, None, None]:
-        try:
-            with exclusive_session_lock(
-                path,
-                timeout=SESSION_LOCK_TIMEOUT,
-                check_active=self._check_session_wait_active,
-            ):
-                yield
-        except SessionFileBusyError:
-            raise ValueError("Timed out waiting for the ABC iview session lock") from None
-
-    def _check_session_wait_active(self) -> None:
-        bridge = getattr(self, "_input_bridge", None)
-        if bridge is not None:
-            ensure_user_active(bridge)
-
-    @staticmethod
-    def _read_session_state(path: Path) -> JsonObject | None:
-        try:
-            state = read_private_json(path)
-            return require_object(state, "session file") if state is not None else None
-        except (OSError, TypeError, ValueError):
-            raise ValueError("ABC iview session_file must be valid JSON in a private 0600 file") from None
 
     @staticmethod
     def parse_title_url(title: str) -> tuple[str, str]:

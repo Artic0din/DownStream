@@ -52,7 +52,8 @@ Constraints for any future shared module:
   A change to the shared file reloads nothing, and a changed service re-imports against the old shared module until restart.
 - The services directory is inserted ahead of the standard library and `site-packages`, so give the module a name neither uses.
 
-`session_files.py` holds the shared session-file helpers; the per-service `require_*` copies stay until a later change extracts them.
+`session_files.py` exposes `SessionStore` (the shared Session Store for path validation, re-entrant `.lock` coordination with bridge cancellation, atomic `0600` persistence, and unsaved in-memory fallback) and `ensure_user_present`.
+See `GLOSSARY.md` and `docs/adr/0001-keep-volatile-provider-protocols-out-of-root-modules.md` for what belongs in shared root modules versus provider folders; per-service `require_*` helpers stay local until a later change extracts them.
 `retry_log_filter.py` installs one process-wide filter that strips the query string from every URL urllib3 logs on a retry, so signed manifest and token URLs never reach the log.
 Every service imports it, because a run that loads one service must be covered; importing it again installs nothing new.
 
@@ -60,14 +61,15 @@ Every service imports it, because a run that loads one service must be covered; 
 
 A failed session write warns and the run continues.
 The renewed token is already in memory, so the run finishes with it.
-Services that read the file again during the run (7plus, Hayu, 9Now, 10, SBS) keep the state they failed to save and use it, so a later refresh in the same run does not act on the file's older state.
+Services that store through `SessionStore.write(...)` (with `strict=False`, the default) keep the state they failed to save in memory inside the store so a later refresh in the same run does not act on the file's older state; `SessionStore.read(from_disk=True)` bypasses that cache when checking for peer writes.
 A write error before the file is replaced leaves the previous file; a write error after it (the directory sync) leaves the new one, and the store then reports success because the file holds the state.
 Either way the next run renews the saved session or re-pairs, and Disney+ deletes the previous account's file when a fresh credential login cannot be saved, so a later unattended run cannot restore the wrong account; if that file cannot be deleted either, the login fails with an error naming the file instead of continuing.
-Services store through `write_private_json_or_warn` in `session_files.py`, which logs `<TAG> session could not be stored; this run continues, and the next run renews the saved session or re-pairs: <error>` for an `OSError` only.
-An unsafe session file (wrong owner, symlink) is not a disk error and still raises.
-Binge and Stan keep their own stores and also warn and continue, including when Stan renews a saved session that has no profile yet.
+`SessionStore.write(...)` logs `<TAG> session could not be stored; this run continues, and the next run renews the saved session or re-pairs: <error>` for an `OSError` only.
+An unsafe session file (symlink, non-regular file, wrong owner, or group/world-accessible permissions) raises `UnsafeSessionFileError` on both reads and writes across every provider.
+Services that tolerate corrupt JSON in an otherwise private `0600` file (`DSNP`, `NF`, `STAN`) opt in via `recover_corrupt=True`, which logs one warning naming only the file basename and returns `None`.
+Binge's refresh path retries `SessionStore.write(..., strict=True)` and warns on failure, and Stan keeps its local hard-link no-clobber publish alongside `SessionStore` locking.
 After an unsaved 7plus rotation, a rejected playback token goes to the cookie fallback, because the file holds only the spent predecessor.
-The bootstrap commands, and Stan's approved-activation flow, still raise because their purpose is to leave a stored session.
+The bootstrap command (`DSNP.bootstrap`), Netflix Android cache writes, and Stan's approved-activation flow pass `strict=True` (or fail closed) because their purpose is to leave a stored session.
 
 ## Development sequence
 
