@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Deepened Stan's session state, compare-and-swap file persistence, renewal, and cookie fallback into `STAN/auth.py` (`StanSession` and `SessionSnapshot`), and added an injectable `transport`/`autostart` seam to `StreamLease` in `STAN/session.py`, shrinking `STAN/__init__.py` to a thin Unshackle adapter with no external behaviour change.
 - Extracted Disney+ authentication, device-pairing orchestration, proactive token renewal, and account-eviction session persistence into a Click-free `DSNP/auth.py` module (`DsnpAuth`) and drove `DSNP.bootstrap` directly through it without bypassing `Service.__init__`.
 - Consolidated JSON type guards, strict HTTPS/trusted-host URL validation, and 3-segment JWT claim and `exp` decoding into one zero-I/O root `payloads.py` module across all 14 providers and pairing/transport helpers while keeping title-URL path parsers and provider-specific field rules inside each provider folder.
 - Consolidated URL-redacting HTTP transport error classification, pairing-poll transient retry handling, `5xx` outage checks, and auxiliary session cloning behind `provider_http.py` across all pairing modules, playback leases, and foreground outage wrappers while keeping provider-specific `4xx` and JSON rules inside each provider folder.

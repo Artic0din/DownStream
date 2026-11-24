@@ -8,7 +8,6 @@ request with no user must still stop before a provider pairing step. These tests
 use the core's real InputBridge.
 """
 
-import threading
 from pathlib import Path
 from typing import Any
 from types import SimpleNamespace
@@ -116,18 +115,19 @@ def test_atvp_title_lookup_succeeds_in_an_authenticated_remote_session() -> None
 
 def test_stan_cookie_fallback_completes_in_an_authenticated_remote_session() -> None:
     service = _service("STAN", _authenticated_bridge())
+    service.config = {}
+    service._endpoints = {}
+    service._stream_leases = []
+    service._stream_cleanups = []
+    auth = service._build_auth()
     cookies = object()
-    service._token_lock = threading.RLock()
-    service._paired = True
-    service._session_value = "rejected"
-    service._fallback_cookies = cookies
-    service._session_transitioning = False
-    service._session_generation = 0
-    service._cookie_session_value = lambda _cookies: "cookie-session"
+    auth.replace_snapshot(paired=True, session_value="rejected")
+    auth.set_fallback_cookies(cookies)  # type: ignore[arg-type]
+    auth.cookie_session_value = lambda _cookies: "cookie-session"  # type: ignore[method-assign]
     adopted: list[str] = []
-    service._authenticate_cookies = lambda _cookies, value: adopted.append(value)
+    auth.authenticate_cookies = lambda _cookies, value: adopted.append(value)  # type: ignore[method-assign]
 
-    assert service._fallback_to_cookies("rejected") is True
+    assert auth.fallback_to_cookies("rejected") is True
     assert adopted == ["cookie-session"]
 
 
@@ -154,6 +154,9 @@ def test_request_without_a_user_asks_the_provider_for_no_pairing_code(tag: str, 
     service._endpoints = {}
 
     with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
-        service._pair_interactively()
+        if tag == "STAN":
+            service._build_auth().pair_interactively()
+        else:
+            service._pair_interactively()
 
     assert provider_requests == []

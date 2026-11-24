@@ -42,11 +42,13 @@ class StreamLease:
         token_provider: Callable[[], str | None],
         client_id: str,
         metadata: dict[str, object],
-        source: requests.Session,
+        source: requests.Session | None = None,
         *,
         initial_token: str,
         app_name: str | None = None,
         common_access_token: str | None = None,
+        transport: requests.Session | None = None,
+        autostart: bool = True,
     ) -> None:
         lock_id = metadata.get("lockID")
         sequence = metadata.get("lockSequenceToken")
@@ -57,6 +59,8 @@ class StreamLease:
             raise ValueError("Stan returned invalid stream sequence")
         if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
             raise ValueError("Stan returned invalid stream update interval")
+        if transport is None and source is None:
+            raise ValueError("Stan stream lease requires a session or transport")
 
         self._base_url = base_url.rstrip("/")
         # Heartbeats outlive the token minted at /streams time, so the lease
@@ -85,10 +89,27 @@ class StreamLease:
         self._headers = {"common-access-token": common_access_token} if common_access_token else {}
         self._interval = max(1.0, float(interval))
         self._stopped = threading.Event()
-        self._transport = clone_session(source, headers=source.headers)
-        self._thread = threading.Thread(target=self._run, daemon=True, name="stan-stream-lease")
-        atexit.register(self.close)
-        self._thread.start()
+        self._lifecycle_lock = threading.Lock()
+        self._release_lock = threading.Lock()
+        self._released = False
+        self._transport = transport if transport is not None else clone_session(source, headers=source.headers)
+        self._thread: threading.Thread | None = None
+        if autostart:
+            self.start()
+
+    def start(self) -> None:
+        """Start the background heartbeat thread if it has not been started yet."""
+        with self._lifecycle_lock:
+            if self._thread is not None or self._stopped.is_set():
+                return
+            thread = threading.Thread(target=self._run, daemon=True, name="stan-stream-lease")
+            atexit.register(self.close)
+            try:
+                thread.start()
+            except BaseException:
+                atexit.unregister(self.close)
+                raise
+            self._thread = thread
 
     def _run(self) -> None:
         failures = 0
@@ -192,12 +213,21 @@ class StreamLease:
 
     def close(self) -> None:
         self.request_close()
-        if threading.current_thread() is not self._thread:
-            self._thread.join(timeout=CLEANUP_TIMEOUT_SECONDS)
-            if self._thread.is_alive():
+        with self._lifecycle_lock:
+            thread = self._thread
+        if thread is None:
+            self._release()
+            return
+        if threading.current_thread() is not thread:
+            thread.join(timeout=CLEANUP_TIMEOUT_SECONDS)
+            if thread.is_alive():
                 raise ValueError("Stan stream cleanup is still running")
 
     def _release(self) -> None:
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
         try:
             response = self._transport.delete(
                 f"{self._base_url}/unlock",

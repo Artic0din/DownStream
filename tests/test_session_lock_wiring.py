@@ -54,7 +54,7 @@ def _enter_session_lock(service: Any) -> None:
 
 
 def _enter_stan_session_state(service: Any) -> None:
-    with service._session_state_under_lock():
+    with service._build_auth()._session_state_under_lock():
         pass
 
 

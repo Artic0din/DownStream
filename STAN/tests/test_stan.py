@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import gc
 import json
 import logging
 import tempfile
@@ -27,20 +26,16 @@ from pywidevine.pssh import PSSH
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
-from unshackle.core.session import BACKOFF_FACTOR, MAX_RETRIES
 from unshackle.core.titles import Movie, Movies, Series
 from unshackle.core.drm import Widevine
 from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 
 import STAN as stan_module
-from STAN import STAN, _jwt_expiry, _weak_token_provider
+import STAN.auth as auth_module
+from STAN import STAN
+from STAN.auth import SessionSnapshot, _jwt_expiry
 from STAN.pairing import DevicePairing, JsonObject, SessionDeniedError, renew_paired_token
-from STAN.session import (
-    CLEANUP_TIMEOUT_SECONDS,
-    REQUEST_TIMEOUT_SECONDS,
-    RenewalDeferred,
-    StreamLease,
-)
+from STAN.session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred
 
 
 class StubResponse:
@@ -141,32 +136,24 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
     instance.config = {"endpoints": {"config": "https://api.stan.com.au/config/web/app.json"}}
     instance.session = StubSession(responses)
     instance.track_request = TrackRequest()
-    instance._session_value = "synthetic-cookie-token"
-    instance._cookie_token = "synthetic-cookie-token"
-    instance._cookie_device_id = ""
-    instance._cookie_profile_id = ""
-    instance._device_id = ""
-    instance._user_id = USER_ID
-    instance._profile_id = PROFILE_ID
-    instance._playback_token = "synthetic-playback-token"
-    instance._playback_token_expiry = time.time() + 3600
-    instance._paired = False
-    instance._paired_profile_id = ""
-    instance._paired_device_id = ""
-    instance._session_generation = 0
-    instance._session_transitioning = False
-    instance._persisted_state = None
     instance._endpoints = {
         "cat": {"v12": "https://api.stan.com.au/programs/v1/legacy"},
         "search": {"v12": "https://api.stan.com.au/search/v12"},
         "concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"},
         "accounts": {"v1": "https://api.stan.com.au/accounts/v1"},
     }
-    instance._token_lock = threading.RLock()
     instance._stream_leases = []
     instance._stream_cleanups = []
-    instance._fallback_cookies = None
-    instance._authentication_recovery_pending = None
+    instance._auth = instance._build_auth(
+        SessionSnapshot(
+            session_value="synthetic-cookie-token",
+            cookie_token="synthetic-cookie-token",
+            user_id=USER_ID,
+            profile_id=PROFILE_ID,
+            playback_token="synthetic-playback-token",
+            playback_token_expiry=time.time() + 3600,
+        )
+    )
     instance.drm_system = "widevine"
     return instance
 
@@ -199,15 +186,15 @@ def test_authentication_accepts_current_cookie_and_loads_live_endpoints() -> Non
             StubResponse({"jwToken": playback_value}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
 
     instance.authenticate(cookie_jar(cookie_value), None)
 
     # The cookie is exchanged while fresh, so a cookie expiring during browsing
     # cannot strand playback later.
-    assert instance._playback_token == playback_value
-    assert instance._session_value == playback_value
+    assert instance._auth.snapshot.playback_token == playback_value
+    assert instance._auth.snapshot.session_value == playback_value
     # Config fetch + profile lookup + eager exchange, and the web session
     # cookies ride on the HTTP session like a browser.
     assert len(instance.session.calls) == 3
@@ -239,13 +226,13 @@ def test_authentication_defers_the_exchange_when_the_login_service_is_down() -> 
             StubResponse(program),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
 
     # A login-service outage must not block catalogue operations.
     instance.authenticate(cookie_jar(cookie_value), None)
 
-    assert instance._playback_token == ""
+    assert instance._auth.snapshot.playback_token == ""
     titles = instance.get_titles()
     assert isinstance(titles, Movies)
     assert instance.session.calls[-1][1].endswith("/programs/51543.json")
@@ -269,8 +256,8 @@ def test_playback_session_is_cached_until_expiry() -> None:
             StubResponse({"jwToken": playback_value, "userId": "user-id"}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
     instance.authenticate(cookie_jar(cookie_value), None)
 
     token = instance._playback_session()
@@ -294,13 +281,13 @@ def test_playback_session_is_re_exchanged_when_the_cached_token_expires() -> Non
             StubResponse({"jwToken": second_value}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
     instance.authenticate(cookie_jar(cookie_value), None)
 
     assert instance._playback_session() == first_value
     # The first token is inside the refresh margin almost immediately.
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     assert instance._playback_session() == second_value
     assert len(instance.session.calls) == 4
     assert instance.session.calls[3][2]["data"]["jwToken"] == cookie_value
@@ -319,37 +306,37 @@ def test_playback_profile_prefers_the_exported_profile_cookie() -> None:
         ],
     )
     # A new export may carry the account's non-primary profile selection.
-    instance._cookie_profile_id = "secondary-profile"
-    instance._user_id = ""
-    instance._profile_id = ""
+    instance._auth.replace_snapshot(cookie_profile_id="secondary-profile")
+    instance._auth.replace_snapshot(user_id="")
+    instance._auth.replace_snapshot(profile_id="")
 
-    assert instance._playback_profile() == ("secondary-user", "secondary-profile")
+    assert instance._auth.playback_profile() == ("secondary-user", "secondary-profile")
 
 
 def test_playback_profile_discards_a_lookup_that_crosses_reauthentication() -> None:
     instance = service("51543", [StubResponse(profiles_response())])
-    instance._cookie_token = "first-cookie-token"
-    instance._user_id = ""
-    instance._profile_id = ""
+    instance._auth.replace_snapshot(cookie_token="first-cookie-token")
+    instance._auth.replace_snapshot(user_id="")
+    instance._auth.replace_snapshot(profile_id="")
     original_request = instance.session.request
 
     def request_then_reauthenticate(method: str, url: str, **kwargs: Any) -> StubResponse:
         response = original_request(method, url, **kwargs)
         # The account changes while the profile lookup is in flight.
-        with instance._token_lock:
-            instance._cookie_token = "different-cookie-token"
-            instance._user_id = "fresh-user-id"
-            instance._profile_id = "fresh-profile-id"
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(cookie_token="different-cookie-token")
+            instance._auth.replace_snapshot(user_id="fresh-user-id")
+            instance._auth.replace_snapshot(profile_id="fresh-profile-id")
         return response
 
     instance.session.request = request_then_reauthenticate
 
     with pytest.raises(ValueError, match="session changed"):
-        instance._playback_profile()
+        instance._auth.playback_profile()
 
     # The previous account's identifiers must not be cached for the new one.
-    assert instance._user_id == "fresh-user-id"
-    assert instance._profile_id == "fresh-profile-id"
+    assert instance._auth.snapshot.user_id == "fresh-user-id"
+    assert instance._auth.snapshot.profile_id == "fresh-profile-id"
 
 
 def test_reauthentication_without_a_device_cookie_keeps_the_fallback_id_for_leases() -> None:
@@ -363,11 +350,11 @@ def test_reauthentication_without_a_device_cookie_keeps_the_fallback_id_for_leas
             StubResponse({"jwToken": encoded_session(future)}),
         ],
     )
-    instance._cookie_token = same_cookie
+    instance._auth.replace_snapshot(cookie_token=same_cookie)
     # A cookie export without the device cookie left a pinned fallback id.
-    instance._cookie_device_id = ""
-    instance._cookie_profile_id = PROFILE_ID
-    instance._device_id = "pinned-fallback-id"
+    instance._auth.replace_snapshot(cookie_device_id="")
+    instance._auth.replace_snapshot(cookie_profile_id=PROFILE_ID)
+    instance._auth.replace_snapshot(device_id="pinned-fallback-id")
     closed: list[str] = []
 
     class FakeLease:
@@ -387,7 +374,7 @@ def test_reauthentication_without_a_device_cookie_keeps_the_fallback_id_for_leas
     # fallback id their locks were granted under.
     assert closed == []
     assert len(instance._stream_leases) == 1
-    assert instance._playback_device_id() == "pinned-fallback-id"
+    assert instance._auth.playback_device_id() == "pinned-fallback-id"
 
 
 def test_playback_session_denial_surfaces_at_playback_not_at_login() -> None:
@@ -401,8 +388,8 @@ def test_playback_session_denial_surfaces_at_playback_not_at_login() -> None:
         ],
     )
 
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
     with pytest.raises(ValueError, match="cookies"):
         instance._playback_session()
@@ -419,8 +406,8 @@ def test_playback_session_requires_the_exchanged_token_field() -> None:
         ],
     )
 
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
     with pytest.raises(ValueError, match="session"):
         instance._playback_session()
@@ -442,17 +429,17 @@ def test_authentication_discards_the_previous_accounts_playback_token() -> None:
             StubResponse({"jwToken": second_value}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
 
     instance.authenticate(cookie_jar(first_cookie), None)
-    assert instance._playback_token == first_value
+    assert instance._auth.snapshot.playback_token == first_value
 
     instance.authenticate(cookie_jar(second_cookie), None)
 
     # The new cookie must be exchanged for its own playback token; the previous
     # account's cached token (still valid) must not be served for it.
-    assert instance._playback_token == second_value
+    assert instance._auth.snapshot.playback_token == second_value
     exchanges = [call for call in instance.session.calls if call[1].endswith("/sessions/web/app")]
     assert [call[2]["data"]["jwToken"] for call in exchanges] == [first_cookie, second_cookie]
 
@@ -495,9 +482,9 @@ def test_authentication_with_the_same_cookie_keeps_stream_leases() -> None:
             StubResponse({"jwToken": encoded_session(future)}),
         ],
     )
-    instance._cookie_token = same_cookie
-    instance._cookie_device_id = DEVICE_ID
-    instance._cookie_profile_id = PROFILE_ID
+    instance._auth.replace_snapshot(cookie_token=same_cookie)
+    instance._auth.replace_snapshot(cookie_device_id=DEVICE_ID)
+    instance._auth.replace_snapshot(cookie_profile_id=PROFILE_ID)
     closed: list[str] = []
 
     class FakeLease:
@@ -526,10 +513,10 @@ def test_authentication_releases_leases_when_the_playback_identity_changes() -> 
             StubResponse({"jwToken": encoded_session(future)}),
         ],
     )
-    instance._cookie_token = same_cookie
+    instance._auth.replace_snapshot(cookie_token=same_cookie)
     # A re-export kept the session cookie but carried a different device.
-    instance._cookie_device_id = "previous-device-id"
-    instance._cookie_profile_id = PROFILE_ID
+    instance._auth.replace_snapshot(cookie_device_id="previous-device-id")
+    instance._auth.replace_snapshot(cookie_profile_id=PROFILE_ID)
     closed: list[str] = []
 
     class FakeLease:
@@ -557,8 +544,8 @@ def test_failed_reauthentication_leaves_the_installed_session_untouched() -> Non
             StubResponse({"jwToken": encoded_session(future)}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
 
     instance.authenticate(cookie_jar(encoded_session(future)), None)
     installed = {cookie.value for cookie in instance.session.cookies if cookie.name == "streamco_token"}
@@ -569,7 +556,7 @@ def test_failed_reauthentication_leaves_the_installed_session_untouched() -> Non
     # The rejected cookie is validated before installation, so the HTTP
     # session keeps the cookie jar the previous token was minted against.
     assert {cookie.value for cookie in instance.session.cookies if cookie.name == "streamco_token"} == installed
-    assert instance._cookie_token == encoded_session(future)
+    assert instance._auth.snapshot.cookie_token == encoded_session(future)
 
 
 def test_playback_session_discards_an_exchange_that_crosses_reauthentication() -> None:
@@ -578,17 +565,17 @@ def test_playback_session_discards_an_exchange_that_crosses_reauthentication() -
         [StubResponse({"jwToken": encoded_session(int(time.time()) + 3600)})],
     )
     instance._endpoints["login"] = {"v1": "https://api.stan.com.au/login/v1"}
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
     original_post = instance.session.post
 
     def post_then_reauthenticate(url: str, **kwargs: Any) -> StubResponse:
         response = original_post(url, **kwargs)
         # The account changes while the exchange is in flight.
-        with instance._token_lock:
-            instance._cookie_token = "different-cookie-token"
-            instance._playback_token = "fresh-account-token"
-            instance._playback_token_expiry = time.time() + 3600
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(cookie_token="different-cookie-token")
+            instance._auth.replace_snapshot(playback_token="fresh-account-token")
+            instance._auth.replace_snapshot(playback_token_expiry=time.time() + 3600)
         return response
 
     instance.session.post = post_then_reauthenticate
@@ -597,7 +584,7 @@ def test_playback_session_discards_an_exchange_that_crosses_reauthentication() -
         instance._playback_session()
 
     # The stale exchange result must not overwrite the new session's token.
-    assert instance._playback_token == "fresh-account-token"
+    assert instance._auth.snapshot.playback_token == "fresh-account-token"
 
 
 def test_playback_session_applies_the_fallback_ttl_only_when_exp_is_missing() -> None:
@@ -611,13 +598,13 @@ def test_playback_session_applies_the_fallback_ttl_only_when_exp_is_missing() ->
             StubResponse({"jwToken": no_exp}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
     # No exp claim: the conservative 30-minute fallback applies.
-    assert instance._playback_token == no_exp
-    assert 0 < instance._playback_token_expiry - time.time() <= 30 * 60
+    assert instance._auth.snapshot.playback_token == no_exp
+    assert 0 < instance._auth.snapshot.playback_token_expiry - time.time() <= 30 * 60
 
 
 def test_playback_session_treats_a_zero_expiry_as_expired() -> None:
@@ -630,13 +617,13 @@ def test_playback_session_treats_a_zero_expiry_as_expired() -> None:
             StubResponse({"jwToken": encoded_session(0)}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
     # The dead token is not cached: playback cannot reuse it for 30 minutes.
-    assert instance._playback_token == ""
+    assert instance._auth.snapshot.playback_token == ""
     # ...and the rejection surfaces when playback retries the exchange.
     with pytest.raises(ValueError, match="expired"):
         instance._playback_session()
@@ -652,12 +639,12 @@ def test_playback_session_rejects_a_near_expiry_exchanged_token() -> None:
             StubResponse({"jwToken": encoded_session(int(time.time()) + 10)}),
         ],
     )
-    instance._playback_token = ""
-    instance._playback_token_expiry = 0.0
+    instance._auth.replace_snapshot(playback_token="")
+    instance._auth.replace_snapshot(playback_token_expiry=0.0)
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
-    assert instance._playback_token == ""
+    assert instance._auth.snapshot.playback_token == ""
     with pytest.raises(ValueError, match="expired"):
         instance._playback_session()
 
@@ -1009,498 +996,6 @@ def test_nested_widevine_metadata_is_unwrapped() -> None:
     assert PSSH(pssh.text).key_ids == [key_id]
 
 
-def test_stream_lease_updates_sequence_then_releases() -> None:
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, str, dict[str, Any]]] = []
-            self.closed = False
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.calls.append(("PUT", url, kwargs))
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-        def delete(self, url: str, **kwargs: Any) -> StubResponse:
-            self.calls.append(("DELETE", url, kwargs))
-            return StubResponse({})
-
-        def close(self) -> None:
-            self.closed = True
-
-    transport = LeaseTransport()
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "stale-token"}
-    lease._token_provider = lambda: "fresh-token"
-    lease._transport = transport
-    lease._headers = {}
-
-    assert lease._heartbeat_once() == 200
-    lease._release()
-
-    assert lease._params["_sequenceToken"] == "2"
-    assert [call[0] for call in transport.calls] == ["PUT", "DELETE"]
-    assert transport.calls[0][2]["params"]["jwToken"] == "fresh-token"
-    assert transport.closed is True
-
-
-def test_stream_lease_heartbeats_use_the_refreshed_playback_token() -> None:
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-    tokens = iter(["token-second-beat", "token-third-beat"])
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-first-beat"}
-    lease._token_provider = lambda: next(tokens)
-    lease._transport = transport
-    lease._headers = {}
-
-    lease._heartbeat_once()
-    lease._heartbeat_once()
-
-    # A download outliving its initial token keeps the provider lock because
-    # every heartbeat carries the current playback token, not the captured one.
-    assert transport.tokens == ["token-second-beat", "token-third-beat"]
-
-
-def test_stream_lease_close_allows_heartbeat_and_release_timeouts() -> None:
-    class StopEvent:
-        stopped = False
-
-        def set(self) -> None:
-            self.stopped = True
-
-    class PendingThread:
-        joined_for = 0.0
-
-        def join(self, timeout: float) -> None:
-            self.joined_for = timeout
-
-        def is_alive(self) -> bool:
-            return self.joined_for < 20
-
-    lease = object.__new__(StreamLease)
-    lease._stopped = StopEvent()
-    lease._thread = PendingThread()
-
-    lease.close()
-
-    assert lease._stopped.stopped is True
-    assert lease._thread.joined_for >= 20
-
-
-def test_stream_lease_seeds_with_the_allocating_token(monkeypatch: Any) -> None:
-    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
-    provider_calls: list[str] = []
-
-    def provider() -> str:
-        provider_calls.append("called")
-        return "refreshed-token"
-
-    lease = StreamLease(
-        "https://api.stan.com.au/concurrency/v1",
-        provider,
-        "client-1",
-        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
-        requests.Session(),
-        initial_token="allocating-token",
-    )
-    lease.request_close()
-
-    # No second exchange at construction: a refresh failing right after
-    # /streams would otherwise strand the provider's brand-new lock.
-    assert provider_calls == []
-    assert lease._params["jwToken"] == "allocating-token"
-
-
-def test_stream_lease_token_provider_does_not_retain_its_owner(monkeypatch: Any) -> None:
-    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
-
-    class Provider:
-        def token(self) -> str:
-            return "token"
-
-    provider = Provider()
-    lease = StreamLease(
-        "https://api.stan.com.au/concurrency/v1",
-        _weak_token_provider(provider.token),
-        "client-1",
-        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
-        requests.Session(),
-        initial_token="allocating-token",
-    )
-    reference = weakref.ref(provider)
-
-    del provider
-
-    assert reference() is None
-    assert lease._token_provider() is None
-    lease.request_close()
-
-
-def test_stream_lease_keeps_the_last_token_when_a_refresh_fails() -> None:
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-    outcomes: list[str | ValueError | None] = ["token-beat-two", ValueError("exchange down"), None, "token-beat-five"]
-
-    def provider() -> str | None:
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, ValueError):
-            raise outcome
-        return outcome
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-
-    lease._heartbeat_once()
-    lease._heartbeat_once()  # refresh raises: beat with the last token
-    lease._heartbeat_once()  # provider gone (None): beat with the last token
-    lease._heartbeat_once()
-
-    assert transport.tokens == ["token-beat-two", "token-beat-two", "token-beat-two", "token-beat-five"]
-
-
-def test_stream_lease_retries_a_deferred_renewal_within_the_beat() -> None:
-    # Kody review on #219: skipping a deferred beat outright waits a full
-    # heartbeat interval; a peer holding the session file through an
-    # interactive pairing could suppress every update until the stream lock
-    # expires. The beat retries the provider on a short schedule instead,
-    # without ever sending the untrusted token.
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-    outcomes: list[str | ValueError | None] = [
-        RenewalDeferred("deferred"),
-        RenewalDeferred("deferred"),
-        "token-beat-three",
-    ]
-
-    def provider() -> str | None:
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, ValueError):
-            raise outcome
-        return outcome
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.02
-
-    lease._heartbeat_once()  # two deferrals, then the renewal lands
-
-    assert transport.tokens == ["token-beat-three"]
-
-
-def test_stream_lease_stays_deferred_through_a_transient_renewal_error() -> None:
-    # Codex review on #219: after a deferral the cached credential is
-    # specifically untrusted (a peer may be rotating the session), so a
-    # transient renewal error must keep the beat deferred — clearing the
-    # deferral spends the pre-rotation credential on /update, and repeated
-    # deferral/error pairs could burn all three heartbeat failures and
-    # release an active stream.
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-    outcomes: list[str | ValueError | None] = [
-        RenewalDeferred("deferred"),
-        ValueError("exchange down"),
-        "token-beat-three",
-    ]
-
-    def provider() -> str | None:
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, ValueError):
-            raise outcome
-        return outcome
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.02
-
-    lease._heartbeat_once()  # deferral, transient error, then the renewal lands
-
-    # The only update carried the post-deferral token — never the untrusted
-    # pre-rotation credential.
-    assert transport.tokens == ["token-beat-three"]
-
-
-def test_a_permanently_failing_renewal_ends_the_lease_after_a_deferral() -> None:
-    # Kody review on #219: a permanent renewal rejection (the login
-    # service's 401/403, surfaced as SessionDeniedError) must not trap the
-    # lease in the deferred retry forever — the stream would expire while
-    # the failure counter never advances and the transport is never
-    # released. Three denials end the lease; the untrusted credential is
-    # never sent.
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-    outcomes: list[str | Exception | None] = [
-        RenewalDeferred("deferred"),
-        SessionDeniedError("renewal denied"),
-        SessionDeniedError("renewal denied"),
-        SessionDeniedError("renewal denied"),
-        SessionDeniedError("renewal denied"),  # a fourth retry must never happen
-    ]
-
-    def provider() -> str | None:
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.02
-
-    assert lease._heartbeat_once() is None
-
-    # Three renewal errors ended the lease: the stop event is set so _run
-    # exits and releases the transport, no update spent the untrusted
-    # credential, and the provider saw no fourth retry.
-    assert lease._stopped.is_set()
-    assert transport.tokens == []
-    assert len(outcomes) == 1
-
-
-def test_transient_renewal_errors_do_not_stop_the_lease_after_a_deferral() -> None:
-    # Kody review on #219: only a permanent auth denial (the login
-    # service's 401/403) may stop the lease — transient request errors and
-    # 5xx responses must keep the deferred retry cycling within the
-    # stream's remaining lifetime, or a login-service blip releases an
-    # active stream while the account is fine.
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-    outcomes: list[str | Exception | None] = [
-        RenewalDeferred("deferred"),
-        requests.ConnectionError("login service unreachable"),
-        ProviderUnavailableError("Stan session renewal is temporarily unavailable (HTTP 503)"),
-        ValueError("Stan session renewal failed; check account access"),  # a 5xx
-        requests.ConnectionError("login service unreachable"),
-        "token-recovered",
-    ]
-
-    def provider() -> str | None:
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.02
-
-    lease._heartbeat_once()
-
-    # Three transient errors neither stopped the lease nor sent the
-    # untrusted credential: the retry recovered the renewed token and the
-    # update carried it.
-    assert not lease._stopped.is_set()
-    assert transport.tokens == ["token-recovered"]
-
-
-def test_stream_lease_stops_a_deferred_retry_promptly_on_close() -> None:
-    # A persistently deferring peer must not trap the heartbeat: the retry
-    # loop waits on the stop event so close() interrupts it, and no update
-    # is sent with the untrusted token.
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    transport = LeaseTransport()
-
-    def provider() -> str | None:
-        raise RenewalDeferred("deferred")
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.02
-
-    threading.Timer(0.1, lease._stopped.set).start()
-    assert lease._heartbeat_once() is None
-    assert transport.tokens == []
-
-
-def test_a_deferred_retry_releases_the_service_reference() -> None:
-    # Kody review on #219: waiting out the retry inside the except suite
-    # keeps the RenewalDeferred traceback — and the service frames in it —
-    # alive, defeating the weak provider reference: the service's
-    # finalizers would never run while a peer holds the file lock. The
-    # retry must run with the exception cleared.
-    class LeaseTransport:
-        def __init__(self) -> None:
-            self.tokens: list[str] = []
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.tokens.append(kwargs["params"]["jwToken"])
-            return StubResponse({"updateResponse": {"lockSequenceToken": 2}})
-
-    class Owner:
-        def provider(self) -> str:
-            raise RenewalDeferred("deferred")
-
-    transport = LeaseTransport()
-    owner = Owner()
-    reference = weakref.ref(owner)
-    finalized = threading.Event()
-    weakref.finalize(owner, finalized.set)
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-beat-one"}
-    lease._token_provider = _weak_token_provider(owner.provider)
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.02
-
-    thread = threading.Thread(target=lease._heartbeat_once, daemon=True)
-    thread.start()
-    time.sleep(0.1)  # let the first deferral land inside the retry loop
-    del owner
-    for _ in range(100):
-        gc.collect()
-        if finalized.is_set():
-            break
-        time.sleep(0.02)
-    try:
-        # The owner is collectable despite the in-flight retry; the dead
-        # provider then ends the beat with the last token.
-        assert finalized.is_set()
-        assert reference() is None
-        thread.join(5)
-        assert not thread.is_alive()
-        assert transport.tokens == ["token-beat-one"]
-    finally:
-        lease._stopped.set()
-        thread.join(5)
-
-
-def test_deferred_beats_preserve_the_heartbeat_failure_count() -> None:
-    # Kody review on #219: a deferred beat must not reset the failure
-    # counter — alternating failed updates and deferrals would otherwise
-    # keep a failed lease running indefinitely instead of releasing it
-    # after three failures.
-    class FailingTransport:
-        def __init__(self) -> None:
-            self.puts = 0
-
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            self.puts += 1
-            raise requests.ConnectionError("concurrency service down")
-
-    transport = FailingTransport()
-    beats = 0
-
-    def provider() -> str | None:
-        # Alternating failures and deferrals, forever: a counter that
-        # resets on deferral never reaches the give-up threshold.
-        nonlocal beats
-        beats += 1
-        if beats % 2 == 0:
-            raise RenewalDeferred("deferred")
-        return f"token-{beats}"
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token-zero"}
-    lease._token_provider = provider
-    lease._transport = transport
-    lease._headers = {}
-    lease._stopped = threading.Event()
-    lease._interval = 0.01
-    lease._release = lambda: None  # type: ignore[method-assign]
-
-    thread = threading.Thread(target=lease._run, daemon=True)
-    thread.start()
-    thread.join(5)
-    try:
-        # Three PUT failures with deferrals in between still give up.
-        assert not thread.is_alive()
-        assert transport.puts == 3
-    finally:
-        lease._stopped.set()
-        thread.join(5)
-
-
-def test_stream_lease_cleanup_budget_covers_exchange_update_and_unlock() -> None:
-    # #478: the exchange goes through the core session, which can try MAX_RETRIES more times, and requests
-    # applies its timeout to the connect and again to the read of every try.
-    slowest_request = REQUEST_TIMEOUT_SECONDS * 2
-    backoff = sum(BACKOFF_FACTOR * 2**retry for retry in range(1, MAX_RETRIES))  # urllib3 skips the first sleep
-    exchange = slowest_request * (MAX_RETRIES + 1) + backoff
-    assert CLEANUP_TIMEOUT_SECONDS >= exchange + slowest_request * 2
-
-
 def paired_service(tmp_path: Path, responses: list[StubResponse]) -> STAN:
     instance = service("6306086", responses)
     instance.config = {
@@ -1535,11 +1030,11 @@ def test_paired_session_restores_without_cookies(tmp_path: Path) -> None:
 
     # The stored TV session is adopted directly: no cookie validation, no
     # exchange, and no pairing round trip.
-    assert instance._paired is True
-    assert instance._playback_token == token
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == token
     assert instance._playback_session() == token
-    assert instance._playback_device_id() == "paired-client"
-    assert instance._paired_profile_id == "paired-profile"
+    assert instance._auth.playback_device_id() == "paired-client"
+    assert instance._auth.snapshot.paired_profile_id == "paired-profile"
     assert len(instance.session.calls) == 1  # only the endpoint configuration
 
 
@@ -1551,7 +1046,7 @@ def test_paired_session_state_file_rejects_group_permissions(tmp_path: Path) -> 
 
     # An unsafe stored session must stop authentication instead of being silently ignored.
     with pytest.raises(UnsafeSessionFileError):
-        instance._read_session_state()
+        instance._auth.read_session_state()
 
 
 def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
@@ -1562,7 +1057,7 @@ def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
     instance = paired_service(tmp_path, [])
 
     with pytest.raises(UnsafeSessionFileError):
-        instance._read_session_state()
+        instance._auth.read_session_state()
 
 
 def test_expired_paired_session_renews_through_the_login_service(
@@ -1587,8 +1082,8 @@ def test_expired_paired_session_renews_through_the_login_service(
 
     # The expired token is renewed before adoption, and the renewed token is
     # persisted for the next run.
-    assert instance._paired is True
-    assert instance._playback_token == renewed
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == renewed
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == renewed
     renew_call = instance.session.calls[1]
@@ -1649,7 +1144,7 @@ def test_renewal_fetches_the_endpoint_configuration_before_taking_the_session_lo
         "lock released",
         "lock released",
     ]
-    assert instance._playback_token == renewed
+    assert instance._auth.snapshot.playback_token == renewed
 
 
 def test_a_healthy_stored_session_fetches_the_endpoint_configuration_before_taking_the_session_lock(
@@ -1676,7 +1171,7 @@ def test_a_healthy_stored_session_fetches_the_endpoint_configuration_before_taki
         "lock acquired",
         "lock released",
     ]
-    assert instance._playback_token == healthy
+    assert instance._auth.snapshot.playback_token == healthy
 
 
 def test_a_token_that_becomes_due_while_waiting_for_the_session_lock_fetches_endpoints_outside_it(
@@ -1701,7 +1196,7 @@ def test_a_token_that_becomes_due_while_waiting_for_the_session_lock_fetches_end
     )[1]
     # Acquiring the lock takes two seconds: the token crosses the 60-second
     # refresh margin after any check made before the lock was held.
-    monkeypatch.setattr(stan_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(auth_module.time, "time", lambda: clock[0])
     monkeypatch.setattr(
         session_files,
         "_exclusive_session_lock",
@@ -1720,7 +1215,7 @@ def test_a_token_that_becomes_due_while_waiting_for_the_session_lock_fetches_end
             lock_depth -= 1
         elif event == config_request:
             assert lock_depth == 0
-    assert instance._playback_token == renewed
+    assert instance._auth.snapshot.playback_token == renewed
 
 
 def test_a_token_that_crosses_the_margin_after_the_locked_read_is_not_renewed_under_the_lock(
@@ -1742,7 +1237,7 @@ def test_a_token_that_crosses_the_margin_after_the_locked_read_is_not_renewed_un
         events.append(f"request {url}"),
         request(method, url, **kwargs),
     )[1]
-    monkeypatch.setattr(stan_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(auth_module.time, "time", lambda: clock[0])
     monkeypatch.setattr(session_files, "_exclusive_session_lock", recording_session_lock(events))
     observe = instance.observe_authentication
 
@@ -1762,7 +1257,7 @@ def test_a_token_that_crosses_the_margin_after_the_locked_read_is_not_renewed_un
     config_request = "request https://api.stan.com.au/config/web/app.json"
     assert events.count(config_request) == 1
     assert not any(event.endswith("/sessions/app") for event in events)
-    assert instance._playback_token == healthy
+    assert instance._auth.snapshot.playback_token == healthy
 
 
 def test_a_renewal_completed_by_another_run_during_the_unlocked_fetch_is_adopted_not_renewed_again(
@@ -1784,7 +1279,7 @@ def test_a_renewal_completed_by_another_run_during_the_unlocked_fetch_is_adopted
     instance.authenticate(None, None)
 
     assert [call[0] for call in instance.session.calls] == ["GET"]
-    assert instance._playback_token == renewed
+    assert instance._auth.snapshot.playback_token == renewed
 
 
 def test_provider_denial_for_unexpired_paired_session_renews_and_retries(tmp_path: Path) -> None:
@@ -1834,9 +1329,9 @@ def test_provider_denial_does_not_adopt_the_stale_persistence_baseline(tmp_path:
         ],
     )
     instance.authenticate(None, None)
-    instance._session_value = rejected
-    instance._cookie_token = rejected
-    instance._playback_token = rejected
+    instance._auth.replace_snapshot(session_value=rejected)
+    instance._auth.replace_snapshot(cookie_token=rejected)
+    instance._auth.replace_snapshot(playback_token=rejected)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
@@ -1870,10 +1365,10 @@ def test_provider_denial_retries_a_concurrent_in_memory_rotation_without_renewin
         response = original_request(method, url, **kwargs)
         if url.endswith("/programs/6306086.json") and catalogue_calls == 0:
             catalogue_calls += 1
-            with instance._token_lock:
-                instance._session_value = rotated
-                instance._cookie_token = rotated
-                instance._playback_token = rotated
+            with instance._auth.lock:
+                instance._auth.replace_snapshot(session_value=rotated)
+                instance._auth.replace_snapshot(cookie_token=rotated)
+                instance._auth.replace_snapshot(playback_token=rotated)
         return response
 
     monkeypatch.setattr(instance.session, "request", rotate_while_catalogue_request_is_in_flight)
@@ -1905,8 +1400,8 @@ def test_catalogue_repair_completes_after_a_later_authenticated_success(
     replacement = encoded_session(int(time.time()) + 7200)
     program = {"id": "6306086", "title": "Example", "programType": "movie"}
     instance = service("6306086", [])
-    instance._paired = True
-    instance._session_value = rejected
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(session_value=rejected)
     instance.observe_authentication = authentication_observations.append
     outcomes = iter((StubResponse({"errors": []}, status_code=401), retry_failure, StubResponse(program)))
 
@@ -1921,10 +1416,10 @@ def test_catalogue_repair_completes_after_a_later_authenticated_success(
 
     def repair(rejected_token: str) -> None:
         repairs.append(rejected_token)
-        instance._session_value = replacement
+        instance._auth.replace_snapshot(session_value=replacement)
 
     monkeypatch.setattr(instance.session, "request", request)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", repair)
     url = "https://api.stan.com.au/cat/v12/programs/6306086.json"
 
     with pytest.raises(ValueError, match=failure_message):
@@ -1936,7 +1431,7 @@ def test_catalogue_repair_completes_after_a_later_authenticated_success(
     assert instance._request_json("GET", url) == program
     assert [item.state.value for item in authentication_observations].count("authenticated") == 1
     assert authentication_observations[-1].method == "pairing"
-    assert instance._authentication_recovery_pending is None
+    assert instance._auth.recovery_pending is None
 
 
 @pytest.mark.parametrize(
@@ -1951,7 +1446,7 @@ def test_stream_request_rejection_names_the_http_status_without_url_or_token(
     paired: bool, response: StubResponse, status: int
 ) -> None:
     instance = service("6306086", [response])
-    instance._paired = paired
+    instance._auth.replace_snapshot(paired=paired)
     url = "https://api.stan.com.au/concurrency/v1/streams"
     token = "synthetic-stream-token"
 
@@ -1962,7 +1457,7 @@ def test_stream_request_rejection_names_the_http_status_without_url_or_token(
     assert f"HTTP {status}" in message
     assert "https://" not in message
     assert token not in message
-    assert instance._session_value not in message
+    assert instance._auth.snapshot.session_value not in message
 
 
 def test_stale_in_flight_request_cannot_complete_newer_catalogue_recovery(
@@ -1974,8 +1469,8 @@ def test_stale_in_flight_request_cannot_complete_newer_catalogue_recovery(
     old_started = threading.Event()
     release_old = threading.Event()
     instance = service("6306086", [])
-    instance._paired = True
-    instance._session_value = rejected
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(session_value=rejected)
     instance.observe_authentication = authentication_observations.append
     old_calls = 0
     replacement_calls = 0
@@ -1999,12 +1494,12 @@ def test_stale_in_flight_request_cannot_complete_newer_catalogue_recovery(
 
     def repair(rejected_token: str) -> None:
         assert rejected_token == rejected
-        with instance._token_lock:
-            instance._session_value = replacement
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(session_value=replacement)
+            instance._auth._generation += 1
 
     monkeypatch.setattr(instance.session, "request", request)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", repair)
     url = "https://api.stan.com.au/cat/v12/programs/6306086.json"
     old_results: list[dict[str, object]] = []
 
@@ -2025,7 +1520,7 @@ def test_stale_in_flight_request_cannot_complete_newer_catalogue_recovery(
     assert instance._request_json("GET", url) == {"id": "replacement-response"}
     assert [item.state.value for item in authentication_observations].count("authenticated") == 1
     assert authentication_observations[-1].method == "pairing"
-    assert instance._authentication_recovery_pending is None
+    assert instance._auth.recovery_pending is None
 
 
 def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
@@ -2034,9 +1529,9 @@ def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
     current = encoded_session(int(time.time()) + 3600)
     replacement = encoded_session(int(time.time()) + 7200)
     instance = service("6306086", [])
-    instance._paired = True
-    instance._session_value = current
-    instance._authentication_recovery_pending = ("request", instance._session_generation)
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(session_value=current)
+    instance._auth._authentication_recovery_pending = ("request", instance._auth.generation)
     completion_entered = threading.Event()
     release_completion = threading.Event()
     transition_started = threading.Event()
@@ -2045,8 +1540,8 @@ def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
 
     def observe(observation: object) -> None:
         if observation.state.value == "authenticated" and observation.method == "pairing":
-            with instance._token_lock:
-                reentrant_generations.append(instance._session_generation)
+            with instance._auth.lock:
+                reentrant_generations.append(instance._auth.generation)
             completion_entered.set()
             assert release_completion.wait(timeout=2)
         authentication_observations.append(observation)
@@ -2054,10 +1549,10 @@ def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
     instance.observe_authentication = observe
 
     completion = threading.Thread(
-        target=lambda: instance._complete_authentication_recovery(
+        target=lambda: instance._auth.complete_authentication_recovery(
             "request",
             method="pairing",
-            generation=instance._session_generation,
+            generation=instance._auth.generation,
             session_value=current,
         )
     )
@@ -2066,25 +1561,25 @@ def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
 
     def replace_session() -> None:
         transition_started.set()
-        with instance._token_lock:
-            instance._session_value = replacement
-            instance._session_generation += 1
-            instance._authentication_recovery_pending = None
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(session_value=replacement)
+            instance._auth._generation += 1
+            instance._auth._authentication_recovery_pending = None
             instance.observe_authentication(
-                stan_module.AuthenticationObservation(
-                    stan_module.AuthenticationState.SESSION_REJECTED, method="pairing"
+                auth_module.AuthenticationObservation(
+                    auth_module.AuthenticationState.SESSION_REJECTED, method="pairing"
                 )
             )
             instance.observe_authentication(
-                stan_module.AuthenticationObservation(
-                    stan_module.AuthenticationState.FALLBACK,
+                auth_module.AuthenticationObservation(
+                    auth_module.AuthenticationState.FALLBACK,
                     method="pairing",
                     next_method="cookies",
-                    failure=stan_module.AuthenticationFailure.AUTHENTICATION_REJECTED,
+                    failure=auth_module.AuthenticationFailure.AUTHENTICATION_REJECTED,
                 )
             )
             instance.observe_authentication(
-                stan_module.AuthenticationObservation(stan_module.AuthenticationState.AUTHENTICATED, method="cookies")
+                auth_module.AuthenticationObservation(auth_module.AuthenticationState.AUTHENTICATED, method="cookies")
             )
         transition_finished.set()
 
@@ -2129,7 +1624,7 @@ def test_provider_denial_propagates_a_transient_peer_rotation_failure(tmp_path: 
         nonlocal pairing_calls
         pairing_calls += 1
 
-    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
 
     with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
@@ -2168,10 +1663,10 @@ def test_provider_denial_repairs_with_pairing_when_forced_renewal_is_denied(tmp_
             "clientId": "paired-client",
             "deviceID": "paired-device",
         }
-        instance._adopt_paired_session(state)
-        instance._store_session_state_locked(state, replace_rejected=True)
+        instance._auth.adopt_paired_session(state)
+        instance._auth.store_session_state_locked(state, replace_rejected=True)
 
-    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
@@ -2199,7 +1694,7 @@ def test_provider_denial_does_not_pair_during_a_transient_renewal_failure(tmp_pa
         nonlocal pairing_calls
         pairing_calls += 1
 
-    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
 
     with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
@@ -2230,11 +1725,11 @@ def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
     instance.observe_authentication = authentication_observations.append
 
     def reauthenticate_then_deny(*args: Any, **kwargs: Any) -> str:
-        with instance._token_lock:
-            instance._session_value = replacement
-            instance._cookie_token = replacement
-            instance._paired = False
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(session_value=replacement)
+            instance._auth.replace_snapshot(cookie_token=replacement)
+            instance._auth.replace_snapshot(paired=False)
+            instance._auth._generation += 1
         raise SessionDeniedError("renewal denied")
 
     pairing_calls = 0
@@ -2243,21 +1738,21 @@ def test_provider_denial_does_not_pair_after_concurrent_cookie_reauthentication(
         nonlocal pairing_calls
         pairing_calls += 1
 
-    monkeypatch.setattr(instance, "_renew_playback_session", reauthenticate_then_deny)
-    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+    monkeypatch.setattr(instance._auth, "renew_playback_session", reauthenticate_then_deny)
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert result == program
     assert pairing_calls == 0
-    assert instance._session_value == replacement
+    assert instance._auth.snapshot.session_value == replacement
     assert [item.state.value for item in authentication_observations] == [
         "session_rejected",
         "repairing",
         "authenticated",
     ]
     assert authentication_observations[-1].method == "cookies"
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_provider_denial_keeps_paired_identity_when_repair_pairing_fails(tmp_path: Path, monkeypatch: Any) -> None:
@@ -2274,22 +1769,26 @@ def test_provider_denial_keeps_paired_identity_when_repair_pairing_fails(tmp_pat
     )
     instance.authenticate(None, None)
     original_identity = (
-        instance._paired_profile_id,
-        instance._paired_device_id,
-        instance._device_id,
+        instance._auth.snapshot.paired_profile_id,
+        instance._auth.snapshot.paired_device_id,
+        instance._auth.snapshot.device_id,
     )
     monkeypatch.setattr(
-        instance,
-        "_pair_interactively",
+        instance._auth,
+        "pair_interactively",
         lambda: (_ for _ in ()).throw(ValueError("pairing failed")),
     )
 
     with pytest.raises(ValueError, match="pairing failed"):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
-    assert instance._paired is True
-    assert instance._session_value == rejected
-    assert (instance._paired_profile_id, instance._paired_device_id, instance._device_id) == original_identity
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == rejected
+    assert (
+        instance._auth.snapshot.paired_profile_id,
+        instance._auth.snapshot.paired_device_id,
+        instance._auth.snapshot.device_id,
+    ) == original_identity
 
 
 def test_provider_denial_retries_only_once_after_repair(tmp_path: Path) -> None:
@@ -2319,11 +1818,11 @@ def test_endpoint_configuration_denial_does_not_reenter_session_repair(monkeypat
         "6306086",
         [StubResponse({"errors": []}, status_code=401), StubResponse({"errors": []}, status_code=401)],
     )
-    instance._paired = True
+    instance._auth.replace_snapshot(paired=True)
     repair_calls: list[str] = []
     monkeypatch.setattr(
-        instance,
-        "_repair_rejected_paired_session",
+        instance._auth,
+        "repair_rejected_paired_session",
         lambda rejected_token: repair_calls.append(rejected_token),
     )
 
@@ -2349,21 +1848,21 @@ def test_dead_paired_session_falls_back_to_cookies(tmp_path: Path) -> None:
             StubResponse({"jwToken": exchanged}),
         ],
     )
-    instance._cookie_token = "previous-web-token"
+    instance._auth.replace_snapshot(cookie_token="previous-web-token")
     # A previously paired instance must fully return to the web identity.
-    instance._paired = True
-    instance._paired_profile_id = "paired-profile"
-    instance._paired_device_id = "paired-device"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(paired_profile_id="paired-profile")
+    instance._auth.replace_snapshot(paired_device_id="paired-device")
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
     # A renewal the login service refuses is a dead session: the cookie path
     # takes over instead of stranding the account, and the TV identity is
     # cleared so renewals and streams speak web again.
-    assert instance._paired is False
-    assert instance._paired_profile_id == ""
-    assert instance._paired_device_id == ""
-    assert instance._playback_token == exchanged
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.paired_profile_id == ""
+    assert instance._auth.snapshot.paired_device_id == ""
+    assert instance._auth.snapshot.playback_token == exchanged
 
 
 def test_dead_paired_session_repairs_with_pairing_without_cookies(
@@ -2382,7 +1881,7 @@ def test_dead_paired_session_repairs_with_pairing_without_cookies(
     )
     instance.observe_authentication = authentication_observations.append
     pairings: list[str] = []
-    monkeypatch.setattr(instance, "_pair_interactively", lambda: pairings.append("started"))
+    monkeypatch.setattr(instance._auth, "pair_interactively", lambda: pairings.append("started"))
 
     instance.authenticate(None, None)
 
@@ -2427,8 +1926,8 @@ def test_pairing_bootstraps_without_any_stored_credentials(tmp_path: Path) -> No
     assert "https://stan.com.au/activate" in notices[0]
     assert "1356989" in notices[0]
     # The approved session is stored with safe permissions and adopted.
-    assert instance._paired is True
-    assert instance._playback_token == paired_token
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == paired_token
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == paired_token
     assert stored["profileId"] == "approved-profile"
@@ -2510,7 +2009,7 @@ def test_pairing_stops_before_adoption_when_profile_lookup_is_denied(tmp_path: P
         instance.authenticate(None, None)
 
     assert len(instance.session.calls) == 4
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
     stored = json.loads((tmp_path / "stan-session.json").read_text(encoding="utf-8"))
     assert stored["jwToken"] == activation_token
     assert stored["profileId"] == ""
@@ -2549,9 +2048,9 @@ def test_pairing_resumes_profile_resolution_from_the_persisted_approval(tmp_path
     )
     restored.authenticate(None, None)
 
-    assert restored._paired is True
-    assert restored._playback_token == activation_token
-    assert restored._paired_profile_id == PROFILE_ID
+    assert restored._auth.snapshot.paired is True
+    assert restored._auth.snapshot.playback_token == activation_token
+    assert restored._auth.snapshot.paired_profile_id == PROFILE_ID
     # #479: the configuration is fetched once, before the session lock, and reused for the adoption.
     assert [call[1] for call in restored.session.calls] == [
         "https://api.stan.com.au/config/web/app.json",
@@ -2590,8 +2089,8 @@ def test_expired_pairing_renews_before_resolving_an_empty_profile(tmp_path: Path
 
     instance.authenticate(None, None)
 
-    assert instance._paired is True
-    assert instance._playback_token == renewed_token
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == renewed_token
     profile_call = instance.session.calls[2]
     assert profile_call[1].endswith("/accounts/profiles")
     assert profile_call[2]["params"] == {"jwToken": renewed_token}
@@ -2630,9 +2129,9 @@ def test_renewing_an_empty_profile_session_continues_when_the_store_fails(
 
     instance.authenticate(None, None)
 
-    assert instance._paired is True
-    assert instance._playback_token == renewed_token
-    assert instance._paired_profile_id == PROFILE_ID
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == renewed_token
+    assert instance._auth.snapshot.paired_profile_id == PROFILE_ID
     assert "disk full" in caplog.text
     assert session_file.read_text(encoding="utf-8") == saved
 
@@ -2655,7 +2154,7 @@ def test_renewing_an_empty_profile_session_rejects_a_token_without_a_readable_ex
         instance.authenticate(None, None)
 
     assert session_file.read_text(encoding="utf-8") == saved
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_profile_resolution_does_not_replace_an_unverifiable_peer_file(monkeypatch: Any, tmp_path: Path) -> None:
@@ -2681,7 +2180,7 @@ def test_profile_resolution_does_not_replace_an_unverifiable_peer_file(monkeypat
             StubResponse(login_endpoints()),
         ],
     )
-    original_resolve = instance._resolve_paired_profile
+    original_resolve = instance._auth._resolve_paired_profile
     foreign_text = json.dumps({"jwToken": "other-pairing", "profileId": "p", "clientId": "c", "deviceID": "d"})
 
     def resolve_then_publish_unverifiable_peer(state: JsonObject) -> None:
@@ -2689,14 +2188,14 @@ def test_profile_resolution_does_not_replace_an_unverifiable_peer_file(monkeypat
         session_file.write_text(foreign_text, encoding="utf-8")
         session_file.chmod(0o644)
 
-    monkeypatch.setattr(instance, "_resolve_paired_profile", resolve_then_publish_unverifiable_peer)
+    monkeypatch.setattr(instance._auth, "_resolve_paired_profile", resolve_then_publish_unverifiable_peer)
 
     with pytest.raises(UnsafeSessionFileError):
         instance.authenticate(None, None)
 
     assert session_file.read_text(encoding="utf-8") == foreign_text
     assert session_file.stat().st_mode & 0o777 == 0o644
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 @pytest.mark.parametrize(
@@ -2732,7 +2231,7 @@ def test_pairing_rejects_an_invalid_or_expired_token_before_replacing_stored_sta
         instance.authenticate(None, None)
 
     assert session_file.read_text(encoding="utf-8") == "{not json"
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_rejected_stored_empty_profile_recovers_without_a_json_body(tmp_path: Path) -> None:
@@ -2763,8 +2262,8 @@ def test_rejected_stored_empty_profile_recovers_without_a_json_body(tmp_path: Pa
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
-    assert instance._paired is False
-    assert instance._playback_token == exchanged
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token == exchanged
 
 
 def test_forbidden_stored_empty_profile_does_not_repair_the_session(tmp_path: Path) -> None:
@@ -2793,7 +2292,7 @@ def test_forbidden_stored_empty_profile_does_not_repair_the_session(tmp_path: Pa
         instance.authenticate(None, None)
 
     assert len(instance.session.calls) == 2
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_denied_stored_empty_profile_falls_back_to_cookies(
@@ -2828,8 +2327,8 @@ def test_denied_stored_empty_profile_falls_back_to_cookies(
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
-    assert instance._paired is False
-    assert instance._playback_token == exchanged
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token == exchanged
     states = [item.state.value for item in authentication_observations]
     assert "session_rejected" in states
     assert "fallback" in states
@@ -2873,8 +2372,8 @@ def test_denied_stored_empty_profile_repairs_with_fresh_pairing(tmp_path: Path) 
 
     instance.authenticate(None, None)
 
-    assert instance._paired is True
-    assert instance._playback_token == replacement_token
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == replacement_token
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == replacement_token
 
 
@@ -2894,10 +2393,10 @@ def test_paired_tracks_request_the_android_tv_stream_body(monkeypatch: Any, tmp_
         },
     }
     instance = service("7777", [StubResponse(program), StubResponse(playback)])
-    instance._paired = True
-    instance._paired_profile_id = "paired-profile"
-    instance._paired_device_id = "paired-device"
-    instance._device_id = "paired-client"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(paired_profile_id="paired-profile")
+    instance._auth.replace_snapshot(paired_device_id="paired-device")
+    instance._auth.replace_snapshot(device_id="paired-client")
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("7777", STAN, "Example", data={})
 
@@ -2955,10 +2454,10 @@ def test_stream_request_names_the_drm_system_of_the_configured_cdm(
         },
     }
     instance = service("7777", [StubResponse(program), StubResponse(playback)])
-    instance._paired = paired
-    instance._paired_profile_id = "paired-profile"
-    instance._paired_device_id = "paired-device"
-    instance._device_id = "paired-client"
+    instance._auth.replace_snapshot(paired=paired)
+    instance._auth.replace_snapshot(paired_profile_id="paired-profile")
+    instance._auth.replace_snapshot(paired_device_id="paired-device")
+    instance._auth.replace_snapshot(device_id="paired-client")
     instance.drm_system = drm_system
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("7777", STAN, "Example", data={})
@@ -3055,19 +2554,19 @@ def test_paired_stream_denial_rebuilds_its_form_after_repair(monkeypatch: Any, t
         "6306086",
         [StubResponse(program), StubResponse({"errors": []}, status_code=401), StubResponse({}, status_code=401)],
     )
-    instance._paired = True
-    instance._paired_profile_id = "paired-profile"
-    instance._paired_device_id = "paired-device"
-    instance._device_id = "paired-client"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(paired_profile_id="paired-profile")
+    instance._auth.replace_snapshot(paired_device_id="paired-device")
+    instance._auth.replace_snapshot(device_id="paired-client")
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("6306086", STAN, "Example", data={})
     repair_calls: list[str] = []
 
     def repair(rejected_token: str) -> None:
         repair_calls.append(rejected_token)
-        instance._playback_token = "repaired-playback"
+        instance._auth.replace_snapshot(playback_token="repaired-playback")
 
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", repair)
 
     with pytest.raises(ValueError, match="session expired or access was denied"):
         instance.get_tracks(title)
@@ -3113,7 +2612,7 @@ def test_paired_stream_rejection_falls_back_to_cookies_once(
         ],
     )
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
-    assert instance._paired is True
+    assert instance._auth.snapshot.paired is True
     assert list(instance.session.cookies) == []
 
     class NewLease:
@@ -3127,7 +2626,7 @@ def test_paired_stream_rejection_falls_back_to_cookies_once(
             pass
 
     monkeypatch.setattr(
-        instance, "_pair_interactively", lambda: pytest.fail("cookie fallback must not create a device")
+        instance._auth, "pair_interactively", lambda: pytest.fail("cookie fallback must not create a device")
     )
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
     monkeypatch.setattr(stan_module, "StreamLease", NewLease)
@@ -3147,7 +2646,7 @@ def test_paired_stream_rejection_falls_back_to_cookies_once(
     assert stream_calls[1][2]["data"] is None
     assert stream_calls[1][2]["params"]["appName"] == "Stan-Web"
     assert stream_calls[1][2]["params"]["jwToken"] == exchanged
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == paired
     instance.close()
 
@@ -3174,17 +2673,17 @@ def test_paired_catalogue_rejection_retries_through_cookies(
     )
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
     instance.observe_authentication = authentication_observations.append
-    instance._authentication_recovery_pending = ("tracks", instance._session_generation)
+    instance._auth._authentication_recovery_pending = ("tracks", instance._auth.generation)
 
     assert instance._program("7777") == program
     catalogue_calls = [call for call in instance.session.calls if call[1].endswith("/programs/7777.json")]
     assert len(catalogue_calls) == 2
     assert catalogue_calls[0][2]["params"] == {"jwToken": paired}
     assert catalogue_calls[1][2]["params"] is None
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == paired
     assert [item.method for item in authentication_observations if item.state.value == "authenticated"] == ["cookies"]
-    assert instance._authentication_recovery_pending is None
+    assert instance._auth.recovery_pending is None
 
     monkeypatch.setattr(instance, "_program", lambda _identifier: program)
     monkeypatch.setattr(
@@ -3220,7 +2719,7 @@ def test_successful_catalogue_authentication_rejection_retries_through_cookies(t
     assert len(catalogue_calls) == 2
     assert catalogue_calls[0][2]["params"] == {"jwToken": paired}
     assert catalogue_calls[1][2]["params"] is None
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_cookie_fallback_restarts_every_requested_variant(monkeypatch: Any) -> None:
@@ -3230,7 +2729,7 @@ def test_cookie_fallback_restarts_every_requested_variant(monkeypatch: Any) -> N
     instance.track_request.ranges = [Video.Range.SDR]
     instance.track_request.best_available = True
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
-    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: True)
+    monkeypatch.setattr(instance._auth, "fallback_to_cookies", lambda _rejected: True)
     calls: list[Video.Codec | None] = []
 
     def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
@@ -3257,7 +2756,7 @@ def test_paired_repair_releases_discarded_variant_leases_before_restart(
     instance.track_request.codecs = [Video.Codec.AVC, Video.Codec.HEVC]
     instance.track_request.ranges = [Video.Range.SDR]
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
-    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance._auth, "fallback_to_cookies", lambda _rejected: False)
     released: list[bool] = []
     calls = 0
 
@@ -3278,7 +2777,7 @@ def test_paired_repair_releases_discarded_variant_leases_before_restart(
         assert released == [True]
 
     monkeypatch.setattr(instance, "_get_tracks_variant", fetch_once)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", repair)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", repair)
 
     instance.get_tracks(Movie("7777", STAN, "Example", data={}))
 
@@ -3299,8 +2798,8 @@ def test_paired_repair_does_not_report_completion_when_best_available_retry_fail
     instance.track_request.ranges = [Video.Range.SDR]
     instance.track_request.best_available = True
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
-    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    monkeypatch.setattr(instance._auth, "fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", lambda _rejected: None)
     calls = 0
 
     def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
@@ -3324,15 +2823,15 @@ def test_stream_repair_waits_for_nonempty_tracks_after_an_authenticated_retry(
 ) -> None:
     instance = service("7777", [StubResponse({"id": "7777"})])
     instance.log = logging.getLogger("STAN-test")
-    instance._paired = True
-    instance._session_value = encoded_session(int(time.time()) + 3600)
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(session_value=encoded_session(int(time.time()) + 3600))
     instance.observe_authentication = authentication_observations.append
     instance.track_request.codecs = [Video.Codec.AVC]
     instance.track_request.ranges = [Video.Range.SDR]
     instance.track_request.best_available = True
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
-    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    monkeypatch.setattr(instance._auth, "fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", lambda _rejected: None)
     calls = 0
 
     def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
@@ -3350,12 +2849,12 @@ def test_stream_repair_waits_for_nonempty_tracks_after_an_authenticated_retry(
 
     assert not instance.get_tracks(title)
     assert authentication_observations == []
-    assert instance._authentication_recovery_pending == ("tracks", instance._session_generation)
+    assert instance._auth.recovery_pending == ("tracks", instance._auth.generation)
 
     assert instance.get_tracks(title)
     assert [item.state.value for item in authentication_observations] == ["authenticated"]
     assert authentication_observations[0].method == "pairing"
-    assert instance._authentication_recovery_pending is None
+    assert instance._auth.recovery_pending is None
 
 
 def test_paired_repair_completes_after_a_later_nonempty_track_collection(
@@ -3369,8 +2868,8 @@ def test_paired_repair_completes_after_a_later_nonempty_track_collection(
     instance.track_request.ranges = [Video.Range.SDR]
     instance.track_request.best_available = True
     monkeypatch.setattr(instance, "_program", lambda _identifier: {})
-    monkeypatch.setattr(instance, "_fallback_to_cookies", lambda _rejected: False)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    monkeypatch.setattr(instance._auth, "fallback_to_cookies", lambda _rejected: False)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", lambda _rejected: None)
     calls = 0
 
     def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
@@ -3414,15 +2913,15 @@ def test_cookie_fallback_replaces_pending_pairing_completion(
         used_cookies = next(fallbacks)
         if used_cookies:
             instance.observe_authentication(
-                stan_module.AuthenticationObservation(
-                    stan_module.AuthenticationState.AUTHENTICATED,
+                auth_module.AuthenticationObservation(
+                    auth_module.AuthenticationState.AUTHENTICATED,
                     method="cookies",
                 )
             )
         return used_cookies
 
-    monkeypatch.setattr(instance, "_fallback_to_cookies", fallback)
-    monkeypatch.setattr(instance, "_repair_rejected_paired_session", lambda _rejected: None)
+    monkeypatch.setattr(instance._auth, "fallback_to_cookies", fallback)
+    monkeypatch.setattr(instance._auth, "repair_rejected_paired_session", lambda _rejected: None)
     calls = 0
 
     def fetch_once(_title: Any, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
@@ -3461,16 +2960,16 @@ def test_pairing_only_non_authentication_403_does_not_repair(
     instance.authenticate(None, None)
     instance.observe_authentication = authentication_observations.append
     monkeypatch.setattr(
-        instance,
-        "_repair_rejected_paired_session",
+        instance._auth,
+        "repair_rejected_paired_session",
         lambda _rejected: pytest.fail("entitlement denial must not repair authentication"),
     )
 
     with pytest.raises(ValueError, match="denied"):
         instance._program("7777")
 
-    assert instance._paired is True
-    assert instance._session_value == paired
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == paired
     assert not {"session_rejected", "repairing", "fallback"} & {
         item.state.value for item in authentication_observations
     }
@@ -3490,7 +2989,7 @@ def test_retained_fallback_cookies_are_provider_scoped_copies(tmp_path: Path) ->
     for cookie in cookies:
         cookie.value = "changed-by-caller"
 
-    retained = list(instance._fallback_cookies or [])
+    retained = list(instance._auth.fallback_cookies or [])
     assert len(retained) == 3
     assert {cookie.domain for cookie in retained} == {".stan.com.au"}
     assert {cookie.name for cookie in retained} == {"streamco_token", "streamco_device_id", "streamco_profileid"}
@@ -3515,14 +3014,14 @@ def test_cookie_fallback_validates_once_across_the_expiry_boundary(tmp_path: Pat
     )
     instance.authenticate(cookie_jar(cookie_value), None)
     clock = iter([expiry - 1, expiry + 1])
-    monkeypatch.setattr(stan_module.time, "time", lambda: next(clock, expiry + 1))
+    monkeypatch.setattr(auth_module.time, "time", lambda: next(clock, expiry + 1))
 
-    assert instance._fallback_to_cookies(paired) is True
-    assert instance._paired is False
-    assert instance._cookie_token == cookie_value
-    assert instance._session_value == exchanged
-    assert instance._playback_token == exchanged
-    assert instance._fallback_cookies is None
+    assert instance._auth.fallback_to_cookies(paired) is True
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.cookie_token == cookie_value
+    assert instance._auth.snapshot.session_value == exchanged
+    assert instance._auth.snapshot.playback_token == exchanged
+    assert instance._auth.fallback_cookies is None
 
 
 def test_successful_catalogue_authentication_rejection_repairs_pairing_without_cookies(tmp_path: Path) -> None:
@@ -3542,8 +3041,8 @@ def test_successful_catalogue_authentication_rejection_repairs_pairing_without_c
     instance.authenticate(None, None)
 
     assert instance._program("7777") == program
-    assert instance._paired is True
-    assert instance._session_value == renewed
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == renewed
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["catalogue", "stream"])
@@ -3564,9 +3063,9 @@ def test_old_rejection_keeps_a_concurrently_rotated_paired_session(
     def rotate(method: str, url: str, **kwargs: Any) -> StubResponse:
         response = original_request(method, url, **kwargs)
         if response.status_code == 401:
-            with instance._token_lock:
-                instance._session_value = instance._playback_token = rotated
-                instance._session_generation += 1
+            with instance._auth.lock:
+                instance._auth.replace_snapshot(session_value=rotated, playback_token=rotated)
+                instance._auth._generation += 1
         return response
 
     monkeypatch.setattr(instance.session, "request", rotate)
@@ -3579,7 +3078,7 @@ def test_old_rejection_keeps_a_concurrently_rotated_paired_session(
         monkeypatch.setattr(instance, "_program", lambda _identifier: {})
 
         def allocate(title: Any, codec: Any, range_: Any) -> Tracks:
-            attempts.append(instance._session_value)
+            attempts.append(instance._auth.snapshot.session_value)
             return original_allocate(title, codec, range_) if len(attempts) == 1 else tracks
 
         monkeypatch.setattr(instance, "_get_tracks_variant", allocate)
@@ -3587,8 +3086,8 @@ def test_old_rejection_keeps_a_concurrently_rotated_paired_session(
         assert attempts == [paired, rotated]
     else:
         assert instance._program("7777") == program
-    assert instance._paired is True
-    assert instance._session_value == rotated
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == rotated
     assert list(instance.session.cookies) == []
 
 
@@ -3598,23 +3097,23 @@ def test_cookie_validation_keeps_a_concurrently_rotated_paired_session(tmp_path:
     write_paired_state(tmp_path / "stan-session.json", paired)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
-    validate = instance._cookie_session_value
+    validate = instance._auth.cookie_session_value
 
     def validate_after_rotation(cookies: CookieJar | None) -> str:
         value = validate(cookies)
-        with instance._token_lock:
-            instance._session_value = rotated
-            instance._playback_token = rotated
-            instance._cookie_token = rotated
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(session_value=rotated)
+            instance._auth.replace_snapshot(playback_token=rotated)
+            instance._auth.replace_snapshot(cookie_token=rotated)
+            instance._auth._generation += 1
         return value
 
-    monkeypatch.setattr(instance, "_cookie_session_value", validate_after_rotation)
+    monkeypatch.setattr(instance._auth, "cookie_session_value", validate_after_rotation)
 
-    assert instance._fallback_to_cookies(paired) is False
-    assert instance._paired is True
-    assert instance._session_value == rotated
-    assert instance._fallback_cookies is not None
+    assert instance._auth.fallback_to_cookies(paired) is False
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == rotated
+    assert instance._auth.fallback_cookies is not None
     assert list(instance.session.cookies) == []
 
 
@@ -3626,18 +3125,18 @@ def test_cookie_transition_blocks_an_inflight_paired_renewal(tmp_path: Path, mon
     instance.authenticate(None, None)
 
     def renew_during_transition(*_args: object, **_kwargs: object) -> str:
-        with instance._token_lock:
-            instance._session_transitioning = True
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth._transitioning = True
+            instance._auth._generation += 1
         return renewed
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", renew_during_transition)
+    monkeypatch.setattr(auth_module, "renew_paired_token", renew_during_transition)
 
     with pytest.raises(ValueError, match="session changed during renewal"):
-        instance._renew_playback_session()
+        instance._auth.renew_playback_session()
 
-    assert instance._session_value == paired
-    assert instance._playback_token == paired
+    assert instance._auth.snapshot.session_value == paired
+    assert instance._auth.snapshot.playback_token == paired
 
 
 def test_unusable_cookies_preserve_paired_stream_repair(tmp_path: Path, monkeypatch: Any) -> None:
@@ -3655,7 +3154,7 @@ def test_unusable_cookies_preserve_paired_stream_repair(tmp_path: Path, monkeypa
     tracks = Tracks()
 
     def allocate(title: Any, codec: Any, range_: Any) -> Tracks:
-        attempts.append(instance._session_value)
+        attempts.append(instance._auth.snapshot.session_value)
         if len(attempts) == 1:
             return original(title, codec, range_)
         return tracks
@@ -3667,7 +3166,7 @@ def test_unusable_cookies_preserve_paired_stream_repair(tmp_path: Path, monkeypa
 
     assert isinstance(instance.get_tracks(Movie("7777", STAN, "Example")), Tracks)
     assert attempts == [paired, renewed]
-    assert instance._paired is True
+    assert instance._auth.snapshot.paired is True
     assert list(instance.session.cookies) == []
 
 
@@ -3680,10 +3179,10 @@ def test_renewal_failure_cannot_trigger_cookie_fallback(tmp_path: Path, monkeypa
     def renew(*_args: object, **_kwargs: object) -> str:
         raise failure
 
-    monkeypatch.setattr(instance, "_playback_session", renew)
+    monkeypatch.setattr(instance._auth, "playback_session", renew)
     with pytest.raises(type(failure), match=str(failure)):
         instance._get_tracks_variant(Movie("7777", STAN, "Example"), Video.Codec.AVC, Video.Range.SDR)
-    assert instance._paired is True
+    assert instance._auth.snapshot.paired is True
     assert list(instance.session.cookies) == []
     assert len(instance.session.calls) == 1
 
@@ -3716,8 +3215,8 @@ def test_unusable_cookies_do_not_block_paired_catalogue_repair(
     instance.authenticate(cookie_jar(cookie_value), None)
 
     assert instance._program("7777") == program
-    assert instance._paired is True
-    assert instance._session_value == renewed
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == renewed
     assert list(instance.session.cookies) == []
 
 
@@ -3743,9 +3242,9 @@ def test_paired_non_authentication_denial_does_not_use_cookies(tmp_path: Path, r
     with pytest.raises(ValueError):
         instance._program("7777")
 
-    assert instance._paired is True
-    assert instance._fallback_cookies is not cookies
-    assert len(list(instance._fallback_cookies or [])) == 3
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.fallback_cookies is not cookies
+    assert len(list(instance._auth.fallback_cookies or [])) == 3
     assert len(instance.session.calls) == 2
     assert list(instance.session.cookies) == []
 
@@ -3756,7 +3255,7 @@ def test_paired_playback_session_renews_near_expiry_and_persists(tmp_path: Path)
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
 
     token = instance._playback_session()
@@ -3945,8 +3444,8 @@ def test_stored_session_with_an_invalid_profile_falls_back_to_cookies(tmp_path: 
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
-    assert instance._paired is False
-    assert instance._playback_token == exchanged
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token == exchanged
 
 
 def test_adopting_a_different_paired_identity_releases_leases(tmp_path: Path) -> None:
@@ -3954,9 +3453,9 @@ def test_adopting_a_different_paired_identity_releases_leases(tmp_path: Path) ->
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     # The running instance is paired as another identity with a live stream.
-    instance._paired = True
-    instance._cookie_token = "previous-paired-token"
-    instance._device_id = "previous-client-id"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(cookie_token="previous-paired-token")
+    instance._auth.replace_snapshot(device_id="previous-client-id")
     closed: list[str] = []
 
     class FakeLease:
@@ -3980,7 +3479,7 @@ def test_renewal_survives_a_session_store_failure(monkeypatch: Any, tmp_path: Pa
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
 
     def failing_store(path: Path, state: JsonObject) -> None:
@@ -4010,21 +3509,21 @@ def test_stream_request_follows_the_post_mint_identity_snapshot(monkeypatch: Any
     }
     instance = service("7777", [StubResponse(program), StubResponse(playback)])
     # A paired instance whose token mint crosses a cookie re-authentication.
-    instance._paired = True
+    instance._auth.replace_snapshot(paired=True)
     mints: list[str] = []
 
     def minting_then_reauthenticated(**_: object) -> str:
         mints.append("mint")
         if len(mints) == 1:
-            with instance._token_lock:
-                instance._paired = False
-                instance._cookie_device_id = ""
-                instance._device_id = ""
-                instance._playback_token = "web-exchanged-token"
-                instance._session_generation += 1
+            with instance._auth.lock:
+                instance._auth.replace_snapshot(paired=False)
+                instance._auth.replace_snapshot(cookie_device_id="")
+                instance._auth.replace_snapshot(device_id="")
+                instance._auth.replace_snapshot(playback_token="web-exchanged-token")
+                instance._auth._generation += 1
         return "web-exchanged-token"
 
-    instance._playback_session = minting_then_reauthenticated  # type: ignore[method-assign]
+    instance._auth.playback_session = minting_then_reauthenticated  # type: ignore[method-assign]
     # The lease's weak provider cannot wrap a plain function; this test
     # exercises the identity snapshot, not weak-reference mechanics.
     monkeypatch.setattr(stan_module, "_weak_token_provider", lambda method: lambda: method())
@@ -4070,18 +3569,18 @@ def test_a_persistent_identity_change_fails_the_allocation_loudly(monkeypatch: A
         "audioTracks": [{"type": "main", "language": {"iso": "en"}}],
     }
     instance = service("7777", [StubResponse(program)])
-    instance._paired = True
+    instance._auth.replace_snapshot(paired=True)
 
     def always_reauthenticating(**_: object) -> str:
-        with instance._token_lock:
-            instance._paired = False
-            instance._cookie_device_id = ""
-            instance._device_id = ""
-            instance._playback_token = "web-exchanged-token"
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(paired=False)
+            instance._auth.replace_snapshot(cookie_device_id="")
+            instance._auth.replace_snapshot(device_id="")
+            instance._auth.replace_snapshot(playback_token="web-exchanged-token")
+            instance._auth._generation += 1
         return "web-exchanged-token"
 
-    instance._playback_session = always_reauthenticating  # type: ignore[method-assign]
+    instance._auth.playback_session = always_reauthenticating  # type: ignore[method-assign]
     title = Movie("7777", STAN, "Example", data={})
 
     # An identity that never settles must not send a mixed request.
@@ -4109,9 +3608,9 @@ def test_a_renewal_does_not_overwrite_a_newer_pairing(monkeypatch: Any, tmp_path
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": "renewed-token"})])
-    original_renew = stan_module.renew_paired_token
+    original_renew = auth_module.renew_paired_token
 
     def renew_then_concurrent_pairing(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
         result = original_renew(session, url, device, jw_token, profile_id)
@@ -4119,7 +3618,7 @@ def test_a_renewal_does_not_overwrite_a_newer_pairing(monkeypatch: Any, tmp_path
         write_paired_state(session_file, newer_pairing_token)
         return result
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_concurrent_pairing)
+    monkeypatch.setattr(auth_module, "renew_paired_token", renew_then_concurrent_pairing)
 
     # The in-memory renewal is served, but the file keeps the newer pairing.
     assert instance._playback_session() == "renewed-token"
@@ -4134,12 +3633,12 @@ def test_a_renewed_token_for_the_same_identity_keeps_active_leases(tmp_path: Pat
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     # The running instance is the same paired identity with a live stream,
     # holding an older rotation of the same session's token.
-    instance._paired = True
-    instance._cookie_token = "older-rotation-of-the-same-session"
-    instance._playback_token = "older-rotation-of-the-same-session"
-    instance._device_id = "paired-client"
-    instance._paired_profile_id = "paired-profile"
-    instance._paired_device_id = "paired-device"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(cookie_token="older-rotation-of-the-same-session")
+    instance._auth.replace_snapshot(playback_token="older-rotation-of-the-same-session")
+    instance._auth.replace_snapshot(device_id="paired-client")
+    instance._auth.replace_snapshot(paired_profile_id="paired-profile")
+    instance._auth.replace_snapshot(paired_device_id="paired-device")
     closed: list[str] = []
 
     class FakeLease:
@@ -4162,11 +3661,11 @@ def test_a_changed_paired_device_releases_leases(tmp_path: Path) -> None:
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     # The same client id and profile, but a different login device id.
-    instance._paired = True
-    instance._cookie_token = "same-rotation-token"
-    instance._device_id = "paired-client"
-    instance._paired_profile_id = "paired-profile"
-    instance._paired_device_id = "previous-login-device"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(cookie_token="same-rotation-token")
+    instance._auth.replace_snapshot(device_id="paired-client")
+    instance._auth.replace_snapshot(paired_profile_id="paired-profile")
+    instance._auth.replace_snapshot(paired_device_id="previous-login-device")
     closed: list[str] = []
 
     class FakeLease:
@@ -4200,8 +3699,8 @@ def test_a_session_switch_during_lease_registration_releases_the_new_lease(monke
     class DummyLease:
         def __init__(self, *args: object, **kwargs: object) -> None:
             # A re-authentication lands while the lease is being registered.
-            with instance._token_lock:
-                instance._session_generation += 1
+            with instance._auth.lock:
+                instance._auth._generation += 1
 
         def close(self) -> None:
             closed.append("closed")
@@ -4233,22 +3732,22 @@ def test_a_renewal_whose_identity_switches_is_not_persisted(monkeypatch: Any, tm
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": "renewed-token"})])
-    original_renew = stan_module.renew_paired_token
+    original_renew = auth_module.renew_paired_token
 
     def renew_then_reauthentication(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
         result = original_renew(session, url, device, jw_token, profile_id)
         # A cookie re-authentication switches the in-memory identity while
         # the renewal response is in flight.
-        with instance._token_lock:
-            instance._paired = False
-            instance._paired_profile_id = ""
-            instance._paired_device_id = ""
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(paired=False)
+            instance._auth.replace_snapshot(paired_profile_id="")
+            instance._auth.replace_snapshot(paired_device_id="")
+            instance._auth._generation += 1
         return result
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_reauthentication)
+    monkeypatch.setattr(auth_module, "renew_paired_token", renew_then_reauthentication)
 
     # The renewal is discarded rather than grafted onto the new session.
     with pytest.raises(ValueError, match="session changed during renewal"):
@@ -4262,18 +3761,18 @@ def test_a_renewal_discards_a_client_id_change(monkeypatch: Any, tmp_path: Path)
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": "renewed-token"})])
-    original_renew = stan_module.renew_paired_token
+    original_renew = auth_module.renew_paired_token
 
     def renew_then_client_change(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
         result = original_renew(session, url, device, jw_token, profile_id)
         # Only the playback device id changes, as a re-pair could.
-        with instance._token_lock:
-            instance._device_id = "different-client-id"
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(device_id="different-client-id")
         return result
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_client_change)
+    monkeypatch.setattr(auth_module, "renew_paired_token", renew_then_client_change)
 
     with pytest.raises(ValueError, match="session changed during renewal"):
         instance._playback_session()
@@ -4287,25 +3786,25 @@ def test_a_reauthentication_before_persistence_keeps_the_file(monkeypatch: Any, 
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": "renewed-token"})])
-    original_read = instance._read_session_state
+    original_read = instance._auth.read_session_state
 
     def read_then_reauthenticate() -> JsonObject | None:
         state = original_read()
         # A concurrent authentication restores the same stored session in the
         # gap between the token install and the persistence write.
-        with instance._token_lock:
-            instance._playback_token = original_token
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(playback_token=original_token)
         return state
 
-    instance._read_session_state = read_then_reauthenticate  # type: ignore[method-assign]
+    instance._auth.read_session_state = read_then_reauthenticate  # type: ignore[method-assign]
 
     # The renewal is served to its caller, but the interposed re-authentication
     # holds the restored token in memory, so the renewal is not this session's
     # to persist: the file keeps the stored session.
     assert instance._playback_session() == "renewed-token"
-    assert instance._playback_token == original_token
+    assert instance._auth.snapshot.playback_token == original_token
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == original_token
 
@@ -4330,14 +3829,14 @@ def test_persistence_recovers_after_a_transient_write_failure(monkeypatch: Any, 
     monkeypatch.setattr(session_files, "_write_private_json", store_failing_once_then_recovering)
 
     # First renewal: the write fails transiently; the file keeps the old token.
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": first_renewed})])
     assert instance._playback_session() == first_renewed
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] != first_renewed
 
     # Second renewal: the comparison is against the last successfully
     # persisted state, so the write resumes once the filesystem recovers.
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": second_renewed})])
     assert instance._playback_session() == second_renewed
     stored = json.loads(session_file.read_text(encoding="utf-8"))
@@ -4351,7 +3850,7 @@ def test_the_heartbeat_renewal_defers_promptly_when_the_file_lock_is_held(tmp_pa
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
     store = SessionStore.for_path(session_file, provider="STAN")
     # Contention is cross-thread in production (an authentication thread
@@ -4380,14 +3879,14 @@ def test_the_heartbeat_renewal_defers_promptly_when_the_file_lock_is_held(tmp_pa
         with pytest.raises(RenewalDeferred):
             instance._playback_session()
         assert time.monotonic() - started < 30
-        assert instance._playback_token == original_token
+        assert instance._auth.snapshot.playback_token == original_token
         assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == original_token
     finally:
         release.set()
         holding.join(10)
 
     # Once the lock frees, the next renewal persists again.
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": encoded_session(int(time.time()) + 7200)})])
     instance._playback_session()
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] != original_token
@@ -4404,9 +3903,9 @@ def test_the_heartbeat_renewal_raises_when_the_deferred_token_has_expired(tmp_pa
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
     expired = encoded_session(int(time.time()) - 60)
-    instance._playback_token = expired
-    instance._cookie_token = expired
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token=expired)
+    instance._auth.replace_snapshot(cookie_token=expired)
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     store = SessionStore.for_path(session_file, provider="STAN")
     # Hold the lock from a background thread: the re-entrant lock permits
     # same-thread re-entry, which would not defer at all.
@@ -4439,7 +3938,7 @@ def test_foreground_renewal_waits_past_the_heartbeat_lock_wait(tmp_path: Path) -
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
     store = SessionStore.for_path(session_file, provider="STAN")
     holder_started = threading.Event()
@@ -4458,7 +3957,7 @@ def test_foreground_renewal_waits_past_the_heartbeat_lock_wait(tmp_path: Path) -
         # (Kody review on #219); the renewal response stays queued.
         with pytest.raises(RenewalDeferred):
             instance._playback_session()
-        instance._playback_token_expiry = time.time() - 1
+        instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
         # The foreground wait outlasts the holder and renews.
         assert instance._playback_session(lock_wait=10) == renewed
     finally:
@@ -4476,7 +3975,7 @@ def test_the_renewal_adopts_the_peers_stored_rotation(tmp_path: Path) -> None:
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     # The peer rotates the stored session before the renewal runs; no renewal
     # response is queued, so any renewal request fails the test.
     write_paired_state(session_file, peer_token)
@@ -4484,8 +3983,8 @@ def test_the_renewal_adopts_the_peers_stored_rotation(tmp_path: Path) -> None:
     token = instance._playback_session()
 
     assert token == peer_token
-    assert instance._playback_token == peer_token
-    assert instance._cookie_token == peer_token
+    assert instance._auth.snapshot.playback_token == peer_token
+    assert instance._auth.snapshot.cookie_token == peer_token
     # The file keeps the peer's session: adoption performs no store-back.
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == peer_token
 
@@ -4501,7 +4000,7 @@ def test_the_adoption_revalidates_the_identity_under_the_token_lock(tmp_path: Pa
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     write_paired_state(session_file, peer_token)
     # No renewal response is queued: on the identity mismatch the adoption
     # must abort before any renewal request — renewing the pre-change token
@@ -4509,7 +4008,7 @@ def test_the_adoption_revalidates_the_identity_under_the_token_lock(tmp_path: Pa
     # the result (Kody review on #219) — so a request attempt fails here.
     instance.session.responses = iter([])
 
-    real_jwt_expiry = stan_module._jwt_expiry
+    real_jwt_expiry = auth_module._jwt_expiry
     reauthenticated = False
 
     def reauthenticating_expiry(token: str) -> float | None:
@@ -4518,20 +4017,20 @@ def test_the_adoption_revalidates_the_identity_under_the_token_lock(tmp_path: Pa
             reauthenticated = True
             # A re-authentication lands mid-adoption: the in-memory identity
             # moves to a new session before the token install.
-            with instance._token_lock:
-                instance._paired_profile_id = "new-profile"
-                instance._cookie_token = "new-cookie-token"
-                instance._playback_token = "new-cookie-token"
-                instance._session_generation += 1
+            with instance._auth.lock:
+                instance._auth.replace_snapshot(paired_profile_id="new-profile")
+                instance._auth.replace_snapshot(cookie_token="new-cookie-token")
+                instance._auth.replace_snapshot(playback_token="new-cookie-token")
+                instance._auth._generation += 1
         return real_jwt_expiry(token)
 
-    monkeypatch.setattr(stan_module, "_jwt_expiry", reauthenticating_expiry)
+    monkeypatch.setattr(auth_module, "_jwt_expiry", reauthenticating_expiry)
 
     with pytest.raises(ValueError, match="session changed during renewal"):
         instance._playback_session()
 
     # The peer's old-identity token never overwrites the new session.
-    assert instance._playback_token == "new-cookie-token"
+    assert instance._auth.snapshot.playback_token == "new-cookie-token"
 
 
 def test_the_adoption_revalidates_the_generation_under_the_token_lock(tmp_path: Path, monkeypatch: Any) -> None:
@@ -4545,13 +4044,13 @@ def test_the_adoption_revalidates_the_generation_under_the_token_lock(tmp_path: 
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     write_paired_state(session_file, peer_token)
     # No renewal response is queued: the adoption must abort before any
     # renewal request, so a request attempt fails the test.
     instance.session.responses = iter([])
 
-    real_jwt_expiry = stan_module._jwt_expiry
+    real_jwt_expiry = auth_module._jwt_expiry
     reauthenticated = False
 
     def reauthenticating_expiry(token: str) -> float | None:
@@ -4560,19 +4059,19 @@ def test_the_adoption_revalidates_the_generation_under_the_token_lock(tmp_path: 
             reauthenticated = True
             # A same-identity re-authentication lands mid-adoption: fresh
             # credentials and a generation bump, identity fields unchanged.
-            with instance._token_lock:
-                instance._cookie_token = "refreshed-token"
-                instance._playback_token = "refreshed-token"
-                instance._session_generation += 1
+            with instance._auth.lock:
+                instance._auth.replace_snapshot(cookie_token="refreshed-token")
+                instance._auth.replace_snapshot(playback_token="refreshed-token")
+                instance._auth._generation += 1
         return real_jwt_expiry(token)
 
-    monkeypatch.setattr(stan_module, "_jwt_expiry", reauthenticating_expiry)
+    monkeypatch.setattr(auth_module, "_jwt_expiry", reauthenticating_expiry)
 
     with pytest.raises(ValueError, match="session changed during renewal"):
         instance._playback_session()
 
     # The peer's token never overwrites the refreshed credentials.
-    assert instance._playback_token == "refreshed-token"
+    assert instance._auth.snapshot.playback_token == "refreshed-token"
 
 
 def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp_path: Path, monkeypatch: Any) -> None:
@@ -4588,7 +4087,7 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
     write_paired_state(session_file, original_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
 
     requested: list[str] = []
 
@@ -4596,26 +4095,26 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
         requested.append(token)
         return renewed_token
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", capturing_renew)
+    monkeypatch.setattr(auth_module, "renew_paired_token", capturing_renew)
 
     state_read = threading.Event()
-    original_read = instance._read_session_state
+    original_read = instance._auth.read_session_state
 
     def observing_read():
         state_read.set()
         return original_read()
 
-    instance._read_session_state = observing_read  # type: ignore[method-assign]
+    instance._auth.read_session_state = observing_read  # type: ignore[method-assign]
 
     outcome: list[object] = []
 
     def renew() -> None:
         try:
-            outcome.append(instance._renew_playback_session())
+            outcome.append(instance._auth.renew_playback_session())
         except Exception as exc:  # the assertion below decides
             outcome.append(exc)
 
-    instance._token_lock.acquire()
+    instance._auth.lock.acquire()
     worker = threading.Thread(target=renew)
     worker.start()
     try:
@@ -4624,11 +4123,11 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
         assert not state_read.wait(timeout=2)
         # A same-identity re-authentication completes before the snapshot:
         # fresh credentials and a generation bump under the lock.
-        instance._playback_token = refreshed_token
-        instance._cookie_token = refreshed_token
-        instance._session_generation += 1
+        instance._auth.replace_snapshot(playback_token=refreshed_token)
+        instance._auth.replace_snapshot(cookie_token=refreshed_token)
+        instance._auth._generation += 1
     finally:
-        instance._token_lock.release()
+        instance._auth.lock.release()
     worker.join(timeout=5)
 
     assert not worker.is_alive()
@@ -4645,14 +4144,14 @@ def test_same_identity_peer_rotation_preserves_the_stream_generation(tmp_path: P
         [StubResponse(login_endpoints()), StubResponse(login_endpoints())],
     )
     instance.authenticate(None, None)
-    peer_state = instance._read_session_state()
+    peer_state = instance._auth.read_session_state()
     assert peer_state is not None
     peer_state["jwToken"] = encoded_session(int(time.time()) + 7200)
-    before = instance._session_generation
+    before = instance._auth.generation
 
-    instance._adopt_paired_session(peer_state)
+    instance._auth.adopt_paired_session(peer_state)
 
-    assert instance._session_generation == before
+    assert instance._auth.generation == before
 
 
 def test_the_identity_transition_is_marked_before_releasing_leases(tmp_path: Path) -> None:
@@ -4660,20 +4159,20 @@ def test_the_identity_transition_is_marked_before_releasing_leases(tmp_path: Pat
     write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     # The running instance is a different paired identity with a live stream.
-    instance._paired = True
-    instance._cookie_token = "previous-paired-token"
-    instance._device_id = "previous-client-id"
-    instance._paired_profile_id = "previous-profile"
-    instance._paired_device_id = "previous-login-device"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(cookie_token="previous-paired-token")
+    instance._auth.replace_snapshot(device_id="previous-client-id")
+    instance._auth.replace_snapshot(paired_profile_id="previous-profile")
+    instance._auth.replace_snapshot(paired_device_id="previous-login-device")
     generations_at_close: list[int] = []
 
     class ObservingLease:
         def close(self) -> None:
-            generations_at_close.append(instance._session_generation)
+            generations_at_close.append(instance._auth.generation)
 
     instance._stream_leases.append(ObservingLease())
     instance._stream_cleanups.append(weakref.finalize(instance, lambda: None))
-    before = instance._session_generation
+    before = instance._auth.generation
 
     instance.authenticate(None, None)
 
@@ -4681,7 +4180,7 @@ def test_the_identity_transition_is_marked_before_releasing_leases(tmp_path: Pat
     # lease, so an allocation registering during the cleanup is refused, and
     # the install bumps once more for the adopted session.
     assert generations_at_close == [before + 1]
-    assert instance._session_generation == before + 2
+    assert instance._auth.generation == before + 2
 
 
 def test_persistence_recovers_after_a_peer_instance_renews_the_same_session(tmp_path: Path) -> None:
@@ -4695,7 +4194,7 @@ def test_persistence_recovers_after_a_peer_instance_renews_the_same_session(tmp_
     instance.authenticate(None, None)
 
     def renew_to(token: str) -> None:
-        instance._playback_token_expiry = time.time() - 1
+        instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
         instance.session.responses = iter([StubResponse({"jwToken": token})])
         instance._playback_session()
 
@@ -4740,44 +4239,6 @@ def test_the_licence_request_carries_a_timeout() -> None:
     assert instance.session.calls[0][2]["timeout"] == REQUEST_TIMEOUT_SECONDS
 
 
-def test_the_tv_lease_carries_the_app_name_and_common_access_token(monkeypatch: Any) -> None:
-    # #173: the Android TV contract requires the appName query param and the
-    # concurrency service's common-access-token response header (captured at
-    # /streams time) on every heartbeat and unlock.
-    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
-    lease = StreamLease(
-        "https://api.stan.com.au/concurrency/v1",
-        lambda: "token",
-        "client-1",
-        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
-        requests.Session(),
-        initial_token="allocating-token",
-        app_name="Stan-AndroidTV",
-        common_access_token="cat-token",
-    )
-    lease.request_close()
-
-    assert lease._params["appName"] == "Stan-AndroidTV"
-    assert lease._headers == {"common-access-token": "cat-token"}
-
-
-def test_the_lease_without_a_tv_profile_sends_no_app_name_or_header(monkeypatch: Any) -> None:
-    # The web capture shows the web player sends neither; keep it unchanged.
-    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
-    lease = StreamLease(
-        "https://api.stan.com.au/concurrency/v1",
-        lambda: "token",
-        "client-1",
-        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
-        requests.Session(),
-        initial_token="allocating-token",
-    )
-    lease.request_close()
-
-    assert "appName" not in lease._params
-    assert lease._headers == {}
-
-
 def test_the_tv_stream_lease_receives_the_captured_common_access_token(monkeypatch: Any) -> None:
     program = {
         "id": "7777",
@@ -4796,8 +4257,8 @@ def test_the_tv_stream_lease_receives_the_captured_common_access_token(monkeypat
             StubResponse(playback, headers={"common-access-token": "captured-cat"}),
         ],
     )
-    instance._paired = True
-    instance._device_id = "paired-client"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(device_id="paired-client")
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("7777", STAN, "Example", data={})
     lease_kwargs: list[dict[str, object]] = []
@@ -4849,8 +4310,8 @@ def test_the_common_access_token_lookup_survives_mixed_case_header_names(monkeyp
             StubResponse(playback, headers={"Common-Access-Token": "mixed-case-cat"}),
         ],
     )
-    instance._paired = True
-    instance._device_id = "paired-client"
+    instance._auth.replace_snapshot(paired=True)
+    instance._auth.replace_snapshot(device_id="paired-client")
     instance.track_request.codecs = [Video.Codec.AVC]
     title = Movie("7777", STAN, "Example", data={})
     lease_kwargs: list[dict[str, object]] = []
@@ -4897,13 +4358,13 @@ def test_a_failed_pairing_store_rejects_adoption(monkeypatch: Any, tmp_path: Pat
     def failing_mkstemp(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(stan_module.tempfile, "mkstemp", failing_mkstemp)
+    monkeypatch.setattr(auth_module.tempfile, "mkstemp", failing_mkstemp)
 
     with pytest.raises(OSError, match="could not persist the approved session"):
         instance.authenticate(None, None)
 
-    assert instance._paired is False
-    assert instance._playback_token != paired_token
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token != paired_token
 
 
 def test_a_failed_renewal_store_does_not_strand_the_renewed_token(monkeypatch: Any, tmp_path: Path) -> None:
@@ -4929,8 +4390,8 @@ def test_a_failed_renewal_store_does_not_strand_the_renewed_token(monkeypatch: A
 
     instance.authenticate(None, None)
 
-    assert instance._paired is True
-    assert instance._playback_token == renewed
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == renewed
 
 
 def test_a_failed_endpoint_load_still_persists_the_paired_session(monkeypatch: Any, tmp_path: Path) -> None:
@@ -4997,11 +4458,11 @@ def test_a_failed_endpoint_load_during_restore_still_persists_the_renewed_token(
 
     monkeypatch.setattr(instance, "_load_endpoints", load_endpoints)
 
-    state = instance._read_session_state()
+    state = instance._auth.read_session_state()
     assert state is not None
-    instance._persisted_state = dict(state)
+    instance._auth.persisted_state = dict(state)
     with pytest.raises(ValueError, match="configuration outage"):
-        instance._adopt_or_renew_paired_session(state)
+        instance._auth.adopt_or_renew_paired_session(state)
 
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == renewed
@@ -5026,9 +4487,9 @@ def test_renewal_persistence_recovers_without_a_baseline(tmp_path: Path) -> None
     )
     instance.authenticate(None, None)
     session_file.unlink()
-    instance._persisted_state = None
+    instance._auth.persisted_state = None
 
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     assert instance._playback_session() == second_renewed
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == second_renewed
@@ -5046,7 +4507,7 @@ def test_a_missing_session_file_after_a_baseline_skips_persistence_without_crash
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
     session_file.unlink()
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": renewed})])
 
     # Before the fix this raised AttributeError from current.get on None.
@@ -5073,13 +4534,13 @@ def test_recovery_never_overwrites_an_unverifiable_existing_file(tmp_path: Path)
         lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
     )
     instance.authenticate(None, None)
-    instance._persisted_state = None
+    instance._auth.persisted_state = None
     session_file.write_text(
         json.dumps({"jwToken": "other-pairing", "profileId": "p", "clientId": "c", "deviceID": "d"})
     )
     session_file.chmod(0o644)
 
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     with pytest.raises(UnsafeSessionFileError):
         instance._playback_session()
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == "other-pairing"
@@ -5107,18 +4568,18 @@ def test_recovery_honours_the_in_memory_identity_guard(monkeypatch: Any, tmp_pat
 
     instance.authenticate(None, None)
     session_file.unlink()
-    instance._persisted_state = None
-    instance._playback_token_expiry = time.time() - 1
-    original_renew = stan_module.renew_paired_token
+    instance._auth.persisted_state = None
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
+    original_renew = auth_module.renew_paired_token
 
     def renew_then_reauthenticate(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
         result = original_renew(session, url, device, jw_token, profile_id)
-        with instance._token_lock:
-            instance._paired = False
-            instance._playback_token = "web-exchanged-token"
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(paired=False)
+            instance._auth.replace_snapshot(playback_token="web-exchanged-token")
         return result
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_reauthenticate)
+    monkeypatch.setattr(auth_module, "renew_paired_token", renew_then_reauthenticate)
     # The identity switch aborts the stale renewal before any store; the
     # recovery write is never reached either.
     with pytest.raises(ValueError, match="session changed during renewal"):
@@ -5153,7 +4614,7 @@ def test_recovery_defers_when_session_coordination_storage_is_unavailable(
 
     monkeypatch.setattr(session_files, "_write_private_json", failing_store)
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
 
     def failing_open(*args: object, **kwargs: object) -> int:
         raise OSError("still full")
@@ -5186,13 +4647,13 @@ def test_a_crashed_recovery_write_leaves_no_truncated_file(monkeypatch: Any, tmp
 
     instance.authenticate(None, None)
     session_file.unlink()
-    instance._persisted_state = None
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.persisted_state = None
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
 
     def exploding_dump(*args: object, **kwargs: object) -> None:
         raise OSError("device out of space")
 
-    monkeypatch.setattr(stan_module.json, "dump", exploding_dump)
+    monkeypatch.setattr(auth_module.json, "dump", exploding_dump)
     assert instance._playback_session() == second_renewed
     # No truncated file may remain at the final path: the temporary is
     # unlinked and the final path is only ever linked from a complete write.
@@ -5214,7 +4675,7 @@ def test_a_renewal_does_not_clobber_a_newer_pairing_written_mid_flight(monkeypat
             StubResponse(login_endpoints()),
         ],
     )
-    original_renew = stan_module.renew_paired_token
+    original_renew = auth_module.renew_paired_token
 
     def renew_then_foreign_pairing(session: Any, url: str, device: Any, jw_token: str, profile_id: str) -> str:
         result = original_renew(session, url, device, jw_token, profile_id)
@@ -5223,11 +4684,11 @@ def test_a_renewal_does_not_clobber_a_newer_pairing_written_mid_flight(monkeypat
         session_file.write_text(state_text, encoding="utf-8")
         return result
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", renew_then_foreign_pairing)
+    monkeypatch.setattr(auth_module, "renew_paired_token", renew_then_foreign_pairing)
 
     # The foreign pairing written mid-renewal stays on disk.
     instance.authenticate(None, None)
-    assert instance._paired is True
+    assert instance._auth.snapshot.paired is True
     assert json.loads(session_file.read_text(encoding="utf-8"))["clientId"] == "foreign-client"
 
 
@@ -5247,7 +4708,7 @@ def test_a_failed_session_store_does_not_leak_the_descriptor(monkeypatch: Any, t
         ],
     )
     captured_fds: list[int] = []
-    real_mkstemp = stan_module.tempfile.mkstemp
+    real_mkstemp = auth_module.tempfile.mkstemp
 
     def capturing_mkstemp(*args: object, **kwargs: object) -> tuple[int, object]:
         fd, path = real_mkstemp(*args, **kwargs)  # type: ignore[arg-types]
@@ -5257,8 +4718,8 @@ def test_a_failed_session_store_does_not_leak_the_descriptor(monkeypatch: Any, t
     def failing_fchmod(*_args: object, **_kwargs: object) -> None:
         raise OSError("fchmod denied")
 
-    monkeypatch.setattr(stan_module.tempfile, "mkstemp", capturing_mkstemp)
-    monkeypatch.setattr(stan_module.os, "fchmod", failing_fchmod)
+    monkeypatch.setattr(auth_module.tempfile, "mkstemp", capturing_mkstemp)
+    monkeypatch.setattr(auth_module.os, "fchmod", failing_fchmod)
 
     instance.authenticate(None, None)
 
@@ -5292,7 +4753,7 @@ def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
     def failing_mkstemp(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(stan_module.tempfile, "mkstemp", failing_mkstemp)
+    monkeypatch.setattr(auth_module.tempfile, "mkstemp", failing_mkstemp)
 
     import logging as logging_module
 
@@ -5301,7 +4762,7 @@ def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
             instance.authenticate(None, None)
 
     assert "re-pair" in caplog.text or "re-pairs" in caplog.text
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_a_fresh_pairing_replaces_a_rejected_session_file(monkeypatch: Any, tmp_path: Path) -> None:
@@ -5362,7 +4823,7 @@ def test_a_fresh_pairing_does_not_clobber_a_valid_file_appearing_mid_flight(tmp_
     foreign = json.loads(session_file.read_text(encoding="utf-8"))
     assert foreign["clientId"] == "paired-client"
     assert foreign["jwToken"] == foreign_token
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_the_first_pairing_persists_without_hard_link_support(monkeypatch: Any, tmp_path: Path) -> None:
@@ -5386,7 +4847,7 @@ def test_the_first_pairing_persists_without_hard_link_support(monkeypatch: Any, 
     def unsupported_link(*args: object, **kwargs: object) -> None:
         raise OSError("Operation not supported")
 
-    monkeypatch.setattr(stan_module.os, "link", unsupported_link)
+    monkeypatch.setattr(auth_module.os, "link", unsupported_link)
 
     instance.authenticate(None, None)
 
@@ -5421,7 +4882,7 @@ def test_a_foreign_pairing_that_wins_the_link_is_preserved(monkeypatch: Any, tmp
         session_file.chmod(0o600)
         raise FileExistsError("concurrent publish")
 
-    monkeypatch.setattr(stan_module.os, "link", link_publishes_foreign_first)
+    monkeypatch.setattr(auth_module.os, "link", link_publishes_foreign_first)
 
     with pytest.raises(OSError, match="could not persist the approved session"):
         instance.authenticate(None, None)
@@ -5429,7 +4890,7 @@ def test_a_foreign_pairing_that_wins_the_link_is_preserved(monkeypatch: Any, tmp
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["clientId"] == "foreign-client"
     assert stored["jwToken"] == foreign_token
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_recovery_skips_persistence_without_hard_link_support(monkeypatch: Any, tmp_path: Path) -> None:
@@ -5457,12 +4918,12 @@ def test_recovery_skips_persistence_without_hard_link_support(monkeypatch: Any, 
     def unsupported_link(*args: object, **kwargs: object) -> None:
         raise OSError("Operation not supported")
 
-    monkeypatch.setattr(stan_module.os, "link", unsupported_link)
+    monkeypatch.setattr(auth_module.os, "link", unsupported_link)
 
     instance.authenticate(None, None)
     session_file.unlink()
-    instance._persisted_state = None
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.persisted_state = None
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
 
     # The renewal plays on the in-memory token; persistence skips because
     # no no-clobber publication exists on this filesystem.
@@ -5482,7 +4943,7 @@ def test_a_repair_pairing_persists_over_a_rejected_file_with_a_retained_baseline
     write_paired_state(session_file, first_token)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    assert instance._playback_token == first_token
+    assert instance._auth.snapshot.playback_token == first_token
     # The session file corrupts between runs.
     session_file.write_text("{not json", encoding="utf-8")
 
@@ -5498,7 +4959,7 @@ def test_a_repair_pairing_persists_over_a_rejected_file_with_a_retained_baseline
     repair.wait_for_approval = (  # type: ignore[method-assign]
         lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
     )
-    repair._persisted_state = dict(instance._persisted_state or {"baseline": "retained"})
+    repair._auth.persisted_state = dict(instance._auth.persisted_state or {"baseline": "retained"})
 
     repair.authenticate(None, None)
 
@@ -5578,13 +5039,13 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(monk
         session_file.chmod(0o600)
         raise FileExistsError("concurrent rotation")
 
-    monkeypatch.setattr(stan_module.os, "link", link_installs_peer_rotation_first)
+    monkeypatch.setattr(auth_module.os, "link", link_installs_peer_rotation_first)
     # The first two reads (authenticate, before and after the endpoint fetch
     # that releases the lock) see the dead session so the renewal is refused;
     # the third marks the dead session rejected on disk; the fourth (the
     # store's entry check) sees corruption so the pairing reaches publication;
     # the fifth (the re-verify) sees the peer rotation.
-    original_read = instance._read_session_state
+    original_read = instance._auth.read_session_state
     reads: list[int] = []
 
     def staged_read() -> JsonObject | None:
@@ -5594,14 +5055,14 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(monk
             return None
         return original_read()
 
-    instance._read_session_state = staged_read  # type: ignore[method-assign]
+    instance._auth.read_session_state = staged_read  # type: ignore[method-assign]
 
     with pytest.raises(OSError, match="could not persist the approved session"):
         instance.authenticate(None, None)
 
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == peer_rotation
-    assert instance._paired is False
+    assert instance._auth.snapshot.paired is False
 
 
 def test_retry_logs_do_not_carry_the_session_token(retry_log_messages) -> None:
@@ -5627,7 +5088,7 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
     instance._input_bridge = NoUserBridge()
 
     with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
-        instance._pair_interactively()
+        instance._auth.pair_interactively()
 
     assert provider_requests == []
 
@@ -5635,7 +5096,7 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
 def test_an_expired_cookie_export_pairs_when_a_session_file_is_configured(tmp_path: Path, monkeypatch: Any) -> None:
     instance = paired_service(tmp_path, [])
     pairings: list[str] = []
-    monkeypatch.setattr(instance, "_pair_interactively", lambda: pairings.append("started"))
+    monkeypatch.setattr(instance._auth, "pair_interactively", lambda: pairings.append("started"))
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) - 1)), None)
 
@@ -5646,7 +5107,7 @@ def test_an_expired_cookie_export_pairs_when_a_session_file_is_configured(tmp_pa
 def test_pairing_without_a_session_file_stops_before_any_request(monkeypatch: Any) -> None:
     instance = service("51543", [])
     pairings: list[str] = []
-    monkeypatch.setattr(instance, "_pair_interactively", lambda: pairings.append("started"))
+    monkeypatch.setattr(instance._auth, "pair_interactively", lambda: pairings.append("started"))
 
     with pytest.raises(ValueError, match=r"services\.STAN\.session_file"):
         instance.authenticate(None, None)
@@ -5690,7 +5151,7 @@ def test_a_rejected_session_file_is_named_in_one_warning(
     session_file.write_text(json.dumps({"jwToken": "incomplete"}), encoding="utf-8")
     session_file.chmod(0o600)
     instance = paired_service(tmp_path, [])
-    monkeypatch.setattr(instance, "_pair_interactively", lambda: None)
+    monkeypatch.setattr(instance._auth, "pair_interactively", lambda: None)
 
     with caplog.at_level(logging.WARNING, logger="STAN"):
         instance.authenticate(None, None)
@@ -5704,7 +5165,7 @@ def test_a_missing_session_file_logs_no_warning(
     tmp_path: Path, monkeypatch: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     instance = paired_service(tmp_path, [])
-    monkeypatch.setattr(instance, "_pair_interactively", lambda: None)
+    monkeypatch.setattr(instance._auth, "pair_interactively", lambda: None)
 
     with caplog.at_level(logging.WARNING, logger="STAN"):
         instance.authenticate(None, None)
@@ -5716,18 +5177,18 @@ def test_a_first_pairing_is_flushed_to_disk_before_it_is_linked_into_place(monke
     session_file = tmp_path / "stan-session.json"
     instance = paired_service(tmp_path, [])
     events: list[tuple[str, int]] = []
-    real_fsync, real_link = stan_module.os.fsync, stan_module.os.link
+    real_fsync, real_link = auth_module.os.fsync, auth_module.os.link
 
     def recording_fsync(descriptor: int) -> None:
-        events.append(("fsync", stan_module.os.fstat(descriptor).st_size))
+        events.append(("fsync", auth_module.os.fstat(descriptor).st_size))
         real_fsync(descriptor)
 
     def recording_link(source: str, destination: object) -> None:
         events.append(("link", Path(source).stat().st_size))
         real_link(source, destination)
 
-    monkeypatch.setattr(stan_module.os, "fsync", recording_fsync)
-    monkeypatch.setattr(stan_module.os, "link", recording_link)
+    monkeypatch.setattr(auth_module.os, "fsync", recording_fsync)
+    monkeypatch.setattr(auth_module.os, "link", recording_link)
     state: JsonObject = {
         "jwToken": encoded_session(int(time.time()) + 3600),
         "profileId": "approved-profile",
@@ -5735,7 +5196,7 @@ def test_a_first_pairing_is_flushed_to_disk_before_it_is_linked_into_place(monke
         "deviceID": "paired-device",
     }
 
-    instance._store_session_state_locked(state, replace_rejected=True)
+    instance._auth.store_session_state_locked(state, replace_rejected=True)
 
     written = session_file.stat().st_size
     assert events[:2] == [("fsync", written), ("link", written)]
@@ -5930,29 +5391,6 @@ def test_a_raw_licence_response_is_returned_unchanged() -> None:
     assert instance.get_widevine_license(challenge=b"challenge", title=title, track=track) == b"raw-licence-bytes"
 
 
-def test_the_lease_transport_copies_the_service_proxies_and_headers(monkeypatch: Any) -> None:
-    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
-    source = requests.Session()
-    source.proxies = {"https": "http://proxy.example.test:3128"}
-    source.headers["User-Agent"] = "synthetic-agent"
-    source.trust_env = False
-
-    lease = StreamLease(
-        "https://api.stan.com.au/concurrency/v1",
-        lambda: None,
-        "client-1",
-        {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": 30},
-        source,
-        initial_token="allocating-token",
-    )
-    lease.request_close()
-
-    assert lease._transport is not source
-    assert lease._transport.proxies == {"https": "http://proxy.example.test:3128"}
-    assert lease._transport.headers["User-Agent"] == "synthetic-agent"
-    assert lease._transport.trust_env is False
-
-
 @pytest.mark.parametrize(
     "url",
     [
@@ -6061,10 +5499,10 @@ def test_profile_selection_falls_back_to_the_first_profile_without_a_primary() -
         {"id": "second-profile", "userId": "second-user"},
     ]
 
-    assert stan_module._select_account_profile(profiles) == ("first-user", "first-profile")
-    assert stan_module._select_account_profile(profiles, "second-profile") == ("second-user", "second-profile")
+    assert auth_module._select_account_profile(profiles) == ("first-user", "first-profile")
+    assert auth_module._select_account_profile(profiles, "second-profile") == ("second-user", "second-profile")
     with pytest.raises(ValueError, match="no account profiles"):
-        stan_module._select_account_profile([])
+        auth_module._select_account_profile([])
 
 
 def test_paired_renewal_rejects_an_already_expired_renewed_token(tmp_path: Path) -> None:
@@ -6073,47 +5511,14 @@ def test_paired_renewal_rejects_an_already_expired_renewed_token(tmp_path: Path)
     write_paired_state(session_file, stored)
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
-    instance._playback_token_expiry = time.time() - 1
+    instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
     instance.session.responses = iter([StubResponse({"jwToken": encoded_session(int(time.time()) + 30)})])
 
     with pytest.raises(ValueError, match="renewal returned an already expired token"):
         instance._playback_session()
 
-    assert instance._playback_token == stored
+    assert instance._auth.snapshot.playback_token == stored
     assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == stored
-
-
-@pytest.mark.parametrize("interval", [0, -5, True, "30", None])
-def test_stream_lease_rejects_an_invalid_update_interval(monkeypatch: Any, interval: object) -> None:
-    monkeypatch.setattr(StreamLease, "_run", lambda self: None)
-
-    with pytest.raises(ValueError, match="invalid stream update interval"):
-        StreamLease(
-            "https://api.stan.com.au/concurrency/v1",
-            lambda: None,
-            "client-1",
-            {"lockID": "lock-1", "lockSequenceToken": 1, "updateInterval": interval},
-            requests.Session(),
-            initial_token="allocating-token",
-        )
-
-
-@pytest.mark.parametrize("sequence", ["", True, None, 1.5])
-def test_stream_heartbeat_rejects_an_invalid_sequence(sequence: object) -> None:
-    class LeaseTransport:
-        def put(self, url: str, **kwargs: Any) -> StubResponse:
-            return StubResponse({"updateResponse": {"lockSequenceToken": sequence}})
-
-    lease = object.__new__(StreamLease)
-    lease._base_url = "https://api.stan.com.au/concurrency/v1"
-    lease._params = {"_sequenceToken": "1", "jwToken": "token"}
-    lease._token_provider = lambda: "token"
-    lease._transport = LeaseTransport()
-    lease._headers = {}
-
-    with pytest.raises(ValueError, match="invalid stream heartbeat sequence"):
-        lease._heartbeat_once()
-    assert lease._params["_sequenceToken"] == "1"
 
 
 def test_tracks_reject_a_non_dash_manifest() -> None:
@@ -6187,18 +5592,18 @@ def test_a_first_pairing_syncs_its_directory_after_it_is_linked(monkeypatch: Any
 
     instance = paired_service(tmp_path, [])
     events: list[str] = []
-    real_fsync, real_link = stan_module.os.fsync, stan_module.os.link
+    real_fsync, real_link = auth_module.os.fsync, auth_module.os.link
 
     def recording_fsync(descriptor: int) -> None:
-        events.append("directory" if stat.S_ISDIR(stan_module.os.fstat(descriptor).st_mode) else "file")
+        events.append("directory" if stat.S_ISDIR(auth_module.os.fstat(descriptor).st_mode) else "file")
         real_fsync(descriptor)
 
     def recording_link(source: str, destination: object) -> None:
         events.append("link")
         real_link(source, destination)
 
-    monkeypatch.setattr(stan_module.os, "fsync", recording_fsync)
-    monkeypatch.setattr(stan_module.os, "link", recording_link)
+    monkeypatch.setattr(auth_module.os, "fsync", recording_fsync)
+    monkeypatch.setattr(auth_module.os, "link", recording_link)
     state: JsonObject = {
         "jwToken": encoded_session(int(time.time()) + 3600),
         "profileId": "approved-profile",
@@ -6206,7 +5611,7 @@ def test_a_first_pairing_syncs_its_directory_after_it_is_linked(monkeypatch: Any
         "deviceID": "paired-device",
     }
 
-    instance._store_session_state_locked(state, replace_rejected=True)
+    instance._auth.store_session_state_locked(state, replace_rejected=True)
 
     assert events == ["file", "link", "directory"]
 
@@ -6218,14 +5623,14 @@ def test_a_first_pairing_stays_the_baseline_when_its_directory_cannot_be_synced(
 
     session_file = tmp_path / "stan-session.json"
     instance = paired_service(tmp_path, [])
-    real_fsync = stan_module.os.fsync
+    real_fsync = auth_module.os.fsync
 
     def failing_directory_fsync(descriptor: int) -> None:
-        if stat.S_ISDIR(stan_module.os.fstat(descriptor).st_mode):
+        if stat.S_ISDIR(auth_module.os.fstat(descriptor).st_mode):
             raise OSError(22, "Invalid argument")
         real_fsync(descriptor)
 
-    monkeypatch.setattr(stan_module.os, "fsync", failing_directory_fsync)
+    monkeypatch.setattr(auth_module.os, "fsync", failing_directory_fsync)
     state: JsonObject = {
         "jwToken": encoded_session(int(time.time()) + 3600),
         "profileId": "approved-profile",
@@ -6234,10 +5639,10 @@ def test_a_first_pairing_stays_the_baseline_when_its_directory_cannot_be_synced(
     }
 
     with caplog.at_level(logging.WARNING, logger="STAN"):
-        instance._store_session_state_locked(state, replace_rejected=True)
+        instance._auth.store_session_state_locked(state, replace_rejected=True)
 
     assert json.loads(session_file.read_text()) == state
-    assert instance._persisted_state == state
+    assert instance._auth.persisted_state == state
     assert any("could not be synced" in record.getMessage() for record in caplog.records)
 
 
@@ -6253,21 +5658,21 @@ def test_existing_session_replacement_stays_the_baseline_when_directory_cannot_b
     instance = paired_service(tmp_path, [StubResponse(login_endpoints())])
     instance.authenticate(None, None)
 
-    real_fsync = stan_module.os.fsync
+    real_fsync = auth_module.os.fsync
 
     def failing_directory_fsync(descriptor: int) -> None:
-        if stat.S_ISDIR(stan_module.os.fstat(descriptor).st_mode):
+        if stat.S_ISDIR(auth_module.os.fstat(descriptor).st_mode):
             raise OSError(22, "Invalid argument")
         real_fsync(descriptor)
 
-    monkeypatch.setattr(stan_module.os, "fsync", failing_directory_fsync)
-    updated_state = dict(instance._persisted_state or {})
+    monkeypatch.setattr(auth_module.os, "fsync", failing_directory_fsync)
+    updated_state = dict(instance._auth.persisted_state or {})
     updated_state["jwToken"] = rotated_token
 
-    instance._store_session_state_locked(updated_state, replace_rejected=False)
+    instance._auth.store_session_state_locked(updated_state, replace_rejected=False)
 
     assert json.loads(session_file.read_text(encoding="utf-8")) == updated_state
-    assert instance._persisted_state == updated_state
+    assert instance._auth.persisted_state == updated_state
 
 
 def test_refused_unexpired_paired_session_pairs_on_next_sign_in(
@@ -6321,8 +5726,8 @@ def test_refused_unexpired_paired_session_pairs_on_next_sign_in(
 
     assert len(approval_messages) == 1
     assert "1356989" in approval_messages[0]
-    assert sign_in._paired is True
-    assert sign_in._playback_token == replacement
+    assert sign_in._auth.snapshot.paired is True
+    assert sign_in._auth.snapshot.playback_token == replacement
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == replacement
     assert stored["profileId"] == "approved-profile"
@@ -6395,8 +5800,8 @@ def test_marked_rejected_session_falls_back_to_cookies(
 
     instance.authenticate(cookie_jar(encoded_session(int(time.time()) + 3600)), None)
 
-    assert instance._paired is False
-    assert instance._playback_token == exchanged
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token == exchanged
     assert not any(call[1].endswith("/sessions/app") for call in instance.session.calls)
     assert [item.state.value for item in authentication_observations] == [
         "ready",
@@ -6441,7 +5846,7 @@ def test_refused_renewal_does_not_mark_a_peers_newer_session_rejected(
         session_file.chmod(0o600)
         raise SessionDeniedError("Stan paired session was denied (HTTP 403, Streamco.Login.InvalidLogin)")
 
-    monkeypatch.setattr(stan_module, "renew_paired_token", peer_replaces_then_denies)
+    monkeypatch.setattr(auth_module, "renew_paired_token", peer_replaces_then_denies)
 
     with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
@@ -6479,7 +5884,7 @@ def test_renewal_does_not_adopt_a_peers_rejected_session(tmp_path: Path) -> None
     )
     session_file.chmod(0o600)
 
-    result = instance._renew_playback_session()
+    result = instance._auth.renew_playback_session()
 
     assert result == renewed
     assert any(call[1].endswith("/sessions/app") for call in instance.session.calls)
@@ -6528,10 +5933,10 @@ def test_repair_skips_renewal_when_stored_session_is_already_marked_rejected(
             "clientId": "paired-client",
             "deviceID": "paired-device",
         }
-        instance._adopt_paired_session(state)
-        instance._store_session_state_locked(state, replace_rejected=True)
+        instance._auth.adopt_paired_session(state)
+        instance._auth.store_session_state_locked(state, replace_rejected=True)
 
-    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
@@ -6559,7 +5964,7 @@ def test_session_state_rejects_non_boolean_rejected_flag(tmp_path: Path) -> None
     session_file.chmod(0o600)
     instance = paired_service(tmp_path, [])
 
-    assert instance._read_session_state() is None
+    assert instance._auth.read_session_state() is None
 
 
 def test_refused_expired_session_is_marked_rejected_for_later_runs(
@@ -6667,10 +6072,10 @@ def test_repair_with_peers_already_rejected_session_does_not_duplicate_rejected_
             "clientId": "paired-client",
             "deviceID": "paired-device",
         }
-        instance._adopt_paired_session(state)
-        instance._store_session_state_locked(state, replace_rejected=True)
+        instance._auth.adopt_paired_session(state)
+        instance._auth.store_session_state_locked(state, replace_rejected=True)
 
-    monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
@@ -6709,8 +6114,8 @@ def test_explicit_false_rejected_flag_is_treated_as_live_and_clears_on_renewal(t
 
     instance.authenticate(None, None)
 
-    assert instance._paired is True
-    assert instance._playback_token == renewed
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.playback_token == renewed
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == renewed
     assert "rejected" not in stored
@@ -6772,7 +6177,7 @@ def test_marking_rejected_does_not_recreate_a_deleted_session_file(tmp_path: Pat
     session_file.unlink()
 
     with pytest.raises(SessionDeniedError):
-        instance._renew_playback_session()
+        instance._auth.renew_playback_session()
 
     assert not session_file.exists()
 
@@ -6791,7 +6196,7 @@ def test_direct_renewal_denial_marks_the_stored_session_rejected(tmp_path: Path)
     instance.authenticate(None, None)
 
     with pytest.raises(SessionDeniedError):
-        instance._renew_playback_session()
+        instance._auth.renew_playback_session()
 
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == token
@@ -6822,7 +6227,7 @@ def test_transient_or_non_login_403_renewal_does_not_mark_session_rejected(
     instance.authenticate(None, None)
 
     with pytest.raises(ValueError, match="renewal failed") as error:
-        instance._renew_playback_session()
+        instance._auth.renew_playback_session()
 
     assert not isinstance(error.value, SessionDeniedError)
     stored = json.loads(session_file.read_text(encoding="utf-8"))
@@ -6866,7 +6271,7 @@ def test_http_401_renewal_denial_marks_session_rejected(tmp_path: Path) -> None:
     instance.authenticate(None, None)
 
     with pytest.raises(SessionDeniedError):
-        instance._renew_playback_session()
+        instance._auth.renew_playback_session()
 
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == token
@@ -6948,7 +6353,7 @@ def test_mark_rejected_checks_each_identity_field_even_with_matching_token(
     session_file.write_text(json.dumps(peer_state), encoding="utf-8")
     session_file.chmod(0o600)
 
-    instance._mark_stored_session_rejected(
+    instance._auth.mark_stored_session_rejected(
         token=token,
         profile_id="paired-profile",
         client_id="paired-client",
@@ -7027,14 +6432,14 @@ def test_repair_pairing_does_not_overwrite_concurrent_cookie_reauthentication_du
     instance.authenticate(None, None)
 
     def approve_after_cookie_switch(*_args: object, **_kwargs: object) -> JsonObject:
-        with instance._token_lock:
-            instance._session_value = cookie_token
-            instance._cookie_token = cookie_token
-            instance._playback_token = cookie_token
-            instance._paired = False
-            instance._paired_profile_id = ""
-            instance._paired_device_id = ""
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(session_value=cookie_token)
+            instance._auth.replace_snapshot(cookie_token=cookie_token)
+            instance._auth.replace_snapshot(playback_token=cookie_token)
+            instance._auth.replace_snapshot(paired=False)
+            instance._auth.replace_snapshot(paired_profile_id="")
+            instance._auth.replace_snapshot(paired_device_id="")
+            instance._auth._generation += 1
         return {"jwToken": approved_token, "profileId": "approved-profile"}
 
     instance.wait_for_approval = approve_after_cookie_switch  # type: ignore[method-assign]
@@ -7042,8 +6447,8 @@ def test_repair_pairing_does_not_overwrite_concurrent_cookie_reauthentication_du
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert result == program
-    assert instance._paired is False
-    assert instance._session_value == cookie_token
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.session_value == cookie_token
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == rejected
     assert stored["rejected"] is True
@@ -7079,22 +6484,22 @@ def test_repair_pairing_does_not_overwrite_concurrent_cookie_reauthentication_du
 
     def resolve_after_cookie_switch(state: JsonObject) -> None:
         state["profileId"] = "resolved-profile"
-        with instance._token_lock:
-            instance._session_value = cookie_token
-            instance._cookie_token = cookie_token
-            instance._playback_token = cookie_token
-            instance._paired = False
-            instance._paired_profile_id = ""
-            instance._paired_device_id = ""
-            instance._session_generation += 1
+        with instance._auth.lock:
+            instance._auth.replace_snapshot(session_value=cookie_token)
+            instance._auth.replace_snapshot(cookie_token=cookie_token)
+            instance._auth.replace_snapshot(playback_token=cookie_token)
+            instance._auth.replace_snapshot(paired=False)
+            instance._auth.replace_snapshot(paired_profile_id="")
+            instance._auth.replace_snapshot(paired_device_id="")
+            instance._auth._generation += 1
 
-    monkeypatch.setattr(instance, "_resolve_paired_profile", resolve_after_cookie_switch)
+    monkeypatch.setattr(instance._auth, "_resolve_paired_profile", resolve_after_cookie_switch)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert result == program
-    assert instance._paired is False
-    assert instance._session_value == cookie_token
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.session_value == cookie_token
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["profileId"] == ""
 
@@ -7129,7 +6534,7 @@ def test_repair_pairing_checks_generation_atomically_inside_store(
 
     # Simulate a cookie re-authentication landing after wait_for_approval and
     # after the outer generation check, right before store publication.
-    real_read = instance._read_session_state
+    real_read = instance._auth.read_session_state
     switched = False
 
     def switch_before_publish() -> JsonObject | None:
@@ -7137,23 +6542,23 @@ def test_repair_pairing_checks_generation_atomically_inside_store(
         result = real_read()
         if not switched and result is not None and result.get("rejected") is True:
             switched = True
-            with instance._token_lock:
-                instance._session_value = cookie_token
-                instance._cookie_token = cookie_token
-                instance._playback_token = cookie_token
-                instance._paired = False
-                instance._paired_profile_id = ""
-                instance._paired_device_id = ""
-                instance._session_generation += 1
+            with instance._auth.lock:
+                instance._auth.replace_snapshot(session_value=cookie_token)
+                instance._auth.replace_snapshot(cookie_token=cookie_token)
+                instance._auth.replace_snapshot(playback_token=cookie_token)
+                instance._auth.replace_snapshot(paired=False)
+                instance._auth.replace_snapshot(paired_profile_id="")
+                instance._auth.replace_snapshot(paired_device_id="")
+                instance._auth._generation += 1
         return result
 
-    monkeypatch.setattr(instance, "_read_session_state", switch_before_publish)
+    monkeypatch.setattr(instance._auth, "read_session_state", switch_before_publish)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert result == program
-    assert instance._paired is False
-    assert instance._session_value == cookie_token
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.session_value == cookie_token
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == rejected
     assert stored["rejected"] is True
@@ -7197,9 +6602,9 @@ def test_repair_pairing_holds_token_lock_across_both_store_publications(
 
         def probe() -> None:
             nonlocal acquired
-            acquired = instance._token_lock.acquire(blocking=False)
+            acquired = instance._auth.lock.acquire(blocking=False)
             if acquired:
-                instance._token_lock.release()
+                instance._auth.lock.release()
 
         thread = threading.Thread(target=probe)
         thread.start()
@@ -7208,8 +6613,8 @@ def test_repair_pairing_holds_token_lock_across_both_store_publications(
         return acquired
 
     published: list[tuple[str, bool]] = []
-    real_link = stan_module.os.link
-    real_replace = stan_module.os.replace
+    real_link = auth_module.os.link
+    real_replace = auth_module.os.replace
 
     def observing_link(source: object, destination: object) -> None:
         entry = (
@@ -7230,8 +6635,8 @@ def test_repair_pairing_holds_token_lock_across_both_store_publications(
             published.append((state["profileId"], another_thread_can_acquire_token_lock()))
         real_replace(source, destination)
 
-    monkeypatch.setattr(stan_module.os, "link", observing_link)
-    monkeypatch.setattr(stan_module.os, "replace", observing_replace)
+    monkeypatch.setattr(auth_module.os, "link", observing_link)
+    monkeypatch.setattr(auth_module.os, "replace", observing_replace)
 
     result = instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
