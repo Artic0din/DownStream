@@ -14,8 +14,11 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVICE_TAG = "SEVEN"
+SHARED_MODULES = ("session_files", "provider_http", "payloads")
 SHARED_MODULE = "session_files"
 
 # Runs inside the clean interpreter: configure the services directory the way conftest.py does,
@@ -47,10 +50,13 @@ LOADER_SCRIPT = textwrap.dedent(
     """
 )
 
-SHARED_SOURCE = (REPO_ROOT / f"{SHARED_MODULE}.py").read_text(encoding="utf-8")
 
-
-def scratch_services_dir(tmp_path: Path, *, shared_module: str | None) -> Path:
+def scratch_services_dir(
+    tmp_path: Path,
+    *,
+    shared_module: str | None,
+    module_name: str = SHARED_MODULE,
+) -> Path:
     """Copy the real service into a temp services dir and make it import the shared module."""
     services_dir = tmp_path / "services"
     shutil.copytree(
@@ -59,27 +65,30 @@ def scratch_services_dir(tmp_path: Path, *, shared_module: str | None) -> Path:
         ignore=shutil.ignore_patterns("tests", "__pycache__"),
     )
     # The service imports these other shared modules on its own; they are not the module under test.
-    for helper_module in ("retry_log_filter.py", "provider_http.py"):
+    for helper_module in ("retry_log_filter.py", "session_files.py", "provider_http.py", "payloads.py"):
+        if helper_module == f"{module_name}.py":
+            continue
         (services_dir / helper_module).write_text((REPO_ROOT / helper_module).read_text(encoding="utf-8"))
     entry = services_dir / SERVICE_TAG / "__init__.py"
     future_import = "from __future__ import annotations\n"
-    shared_import = f"{future_import}\nimport {SHARED_MODULE}  # noqa: F401\n"
+    shared_import = f"{future_import}\nimport {module_name}  # noqa: F401\n"
     entry.write_text(entry.read_text().replace(future_import, shared_import, 1))
     if shared_module is not None:
+        source = (REPO_ROOT / f"{module_name}.py").read_text(encoding="utf-8")
         target = services_dir / shared_module
         if shared_module.endswith(".py"):
-            target.write_text(SHARED_SOURCE)
+            target.write_text(source)
         else:
             target.mkdir()
-            (target / "__init__.py").write_text(SHARED_SOURCE)
+            (target / "__init__.py").write_text(source)
     return services_dir
 
 
-def run_loader(tmp_path: Path, services_dir: Path) -> dict:
+def run_loader(tmp_path: Path, services_dir: Path, *, module_name: str = SHARED_MODULE) -> dict:
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", LOADER_SCRIPT, str(services_dir), SERVICE_TAG, SHARED_MODULE],
+        [sys.executable, "-I", "-c", LOADER_SCRIPT, str(services_dir), SERVICE_TAG, module_name],
         cwd=outside,
         capture_output=True,
         text=True,
@@ -89,14 +98,15 @@ def run_loader(tmp_path: Path, services_dir: Path) -> dict:
     return json.loads(completed.stdout.strip().splitlines()[-1])
 
 
-def test_single_file_shared_module_loads_with_repo_root_absent(tmp_path: Path) -> None:
-    services_dir = scratch_services_dir(tmp_path, shared_module=f"{SHARED_MODULE}.py")
+@pytest.mark.parametrize("module_name", SHARED_MODULES)
+def test_single_file_shared_module_loads_with_repo_root_absent(tmp_path: Path, module_name: str) -> None:
+    services_dir = scratch_services_dir(tmp_path, shared_module=f"{module_name}.py", module_name=module_name)
 
-    result = run_loader(tmp_path, services_dir)
+    result = run_loader(tmp_path, services_dir, module_name=module_name)
 
     assert result["on_path_before"] is False
     assert result["loaded"] == SERVICE_TAG
-    assert result["shared_file"] == str(services_dir / f"{SHARED_MODULE}.py")
+    assert result["shared_file"] == str(services_dir / f"{module_name}.py")
     assert result["load_errors"] == []
 
 

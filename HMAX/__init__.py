@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import json
 import re
 import time
@@ -18,6 +17,7 @@ import click
 from langcodes import Language
 from requests import RequestException, Response
 
+from payloads import JsonObject, PayloadValidator
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -34,32 +34,15 @@ from unshackle.core.tracks import Chapter, Chapters, Tracks
 from .pairing import DevicePairing, REQUEST_TIMEOUT
 
 
-JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
-
-
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("HBO Max")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 
 
 def require_integer(value: object, name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return value
+    return _PAYLOAD.integer(value, name, minimum=0)
 
 
 def playready_max_security_level(cdm: object) -> str:
@@ -139,11 +122,7 @@ class HMAX(Service):
 
     @staticmethod
     def https_url(value: object, name: str) -> str:
-        url = require_string(value, f"{name} URL")
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError(f"HBO Max {name} URL must use HTTPS")
-        return url
+        return _PAYLOAD.https_url(value, name)
 
     def endpoint(self, name: str, **values: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
@@ -411,21 +390,14 @@ class HMAX(Service):
 
     @staticmethod
     def _token_expiry(token: str) -> int:
+        claims = _PAYLOAD.jwt_claims(
+            token,
+            "paired session token",
+            message="HBO Max returned an invalid paired session token",
+        )
         try:
-            payload = token.split(".")[1]
-            payload += "=" * (-len(payload) % 4)
-            claims = require_object(json.loads(base64.urlsafe_b64decode(payload)), "paired session token")
-            expires_at = claims.get("exp")
-            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
-                raise ValueError
-            if isinstance(expires_at, float):
-                if not expires_at.is_integer():
-                    raise ValueError
-                expires_at = int(expires_at)
-            if expires_at < 1:
-                raise ValueError
-            return expires_at
-        except (IndexError, TypeError, ValueError, binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
+            return _PAYLOAD.positive_int(claims.get("exp"), "paired session token", allow_whole_float=True)
+        except ValueError:
             raise ValueError("HBO Max returned an invalid paired session token") from None
 
     @classmethod

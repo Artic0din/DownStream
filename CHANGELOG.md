@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Consolidated JSON type guards, strict HTTPS/trusted-host URL validation, and 3-segment JWT claim and `exp` decoding into one zero-I/O root `payloads.py` module across all 14 providers and pairing/transport helpers while keeping title-URL path parsers and provider-specific field rules inside each provider folder.
 - Consolidated URL-redacting HTTP transport error classification, pairing-poll transient retry handling, `5xx` outage checks, and auxiliary session cloning behind `provider_http.py` across all pairing modules, playback leases, and foreground outage wrappers while keeping provider-specific `4xx` and JSON rules inside each provider folder.
 - Consolidated session-file path validation, locking, atomic `0600` persistence, and unsaved in-memory fallback behind `SessionStore` in `session_files.py` across all 13 session-file providers and `DSNP.bootstrap`, unifying lock files on `<session_file>.lock` and foreground lock waits on the shared 31-minute default.
 - Made Netflix probe the complete HEVC CENC, PRK, and PRK-DO ladder with a Widevine L1 CDM even when its separate HD request is capped, parse returned HEVC tracks, and isolate Android sessions by CDM system ID.
@@ -35,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Closed URL and JWT validation drift across providers by rejecting userinfo, whitespace, backslashes, control characters, empty hosts, and malformed ports uniformly in `payloads.py` without chaining raw URLs or tokens in tracebacks, fixing Hayu crashing on non-object JWT payloads or non-finite numbers and Stan accepting `NaN`/`Infinity` as JWT expiry timestamps.
 - Stopped Disney+ saved-session refresh outages, Stan `5xx` pairing renewals, and SBS `5xx` account renewals from reporting sign-in wording that tripped `LOGIN` detection instead of retrying; unified Binge `rnet` proxy-tunnel failures on `ProxyError` so proxy rotation triggers consistently; and made Amazon Prime Video, Hayu, and Stan pairing polls fail fast on TLS/proxy faults without leaking request URLs while continuing to wait through transient `5xx` replies.
 - Fixed Paramount+ following a leaf symlink in `session_file`, stopped Disney+ and Stan from silently ignoring unsafe (`0644`, symlink, or wrong-owner) session files, refused overwriting an existing non-private session file across all providers, and made `SessionFileBusyError` a retryable timeout so lock contention retries instead of tripping sign-in detection.
 - Made Hayu release the one-stream playback lock its server takes for each playback request, so downloading right after listing tracks, or the next episode, no longer fails with "Hayu playback failed: Concurrency Restriction".

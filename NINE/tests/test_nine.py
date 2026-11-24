@@ -676,3 +676,16 @@ def test_get_chapters_returns_an_empty_collection() -> None:
     service = service_with("https://www.9now.com.au/chances/season-1/episode-1", FakeSession({}))
 
     assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://",
+        "https://:pass@cdn.example/master.mpd",
+        "https://evil.example\\@cdn.example/master.mpd",
+    ],
+)
+def test_https_url_rejects_empty_host_userinfo_and_backslash(bad_url: str) -> None:
+    with pytest.raises(ValueError, match="9Now manifest URL must use HTTPS"):
+        NINE._https_url(bad_url, "manifest")

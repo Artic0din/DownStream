@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import re
@@ -13,7 +12,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
-from typing import cast
 from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
@@ -32,13 +30,17 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
+from payloads import JsonObject, PayloadValidator, parse_secure_url
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
 
-JsonObject = dict[str, object]
+_PAYLOAD = PayloadValidator("Hayu")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 _PLAYBACK_AUTH_REJECTIONS = {"invalidauthtoken", "invalidtoken"}
 
 
@@ -70,32 +72,11 @@ _CONCURRENCY_UNLOCK_DEADLINE_SECONDS = 5.0
 _CONCURRENCY_UNLOCK_MAX_BYTES = 65_536
 _CONCURRENCY_UNLOCK_MAX_WORKERS = 4
 _CONCURRENCY_UNLOCK_WORKERS = threading.BoundedSemaphore(_CONCURRENCY_UNLOCK_MAX_WORKERS)
-_THEPLATFORM_EU_HOST = re.compile(r"(?:[a-z0-9-]+\.)*theplatform\.eu")
 _CONCURRENCY_SERVICE_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)*")
 
 
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Hayu returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Hayu returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Hayu returned invalid {name}")
-    return value
-
-
 def require_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
-        raise ValueError(f"Hayu returned invalid {name}")
-    return int(value)
+    return _PAYLOAD.integer(value, name, allow_whole_float=True)
 
 
 def identifier(value: object, name: str) -> str:
@@ -378,13 +359,8 @@ class HAYU(Service):
     @staticmethod
     def jwt_expiration(token: str) -> int:
         """Read the exp claim without verifying; the token goes back to its issuer anyway."""
-        try:
-            segment = token.split(".")[1]
-            padded = segment + "=" * (-len(segment) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(padded))
-        except (IndexError, ValueError) as error:
-            raise ValueError("Hayu returned an unreadable Gigya JWT") from error
-        return require_int(payload.get("exp"), "Gigya JWT expiry")
+        claims = _PAYLOAD.jwt_claims(token, "Gigya JWT", message="Hayu returned an unreadable Gigya JWT")
+        return require_int(claims.get("exp"), "Gigya JWT expiry")
 
     @staticmethod
     def api_payload(value: object, name: str) -> JsonObject:
@@ -525,15 +501,12 @@ class HAYU(Service):
 
     def get_tracks(self, title: Title_T) -> Tracks:
         title_data = require_object(title.data, "title data")
-        media_url = require_string(title_data.get("media_url"), "episode media URL")
-        parsed_media_url = urlsplit(media_url)
-        if (
-            parsed_media_url.scheme != "https"
-            or parsed_media_url.hostname != "link.theplatform.eu"
-            or parsed_media_url.username
-            or parsed_media_url.password
-        ):
-            raise ValueError("Hayu episode media URL must use HTTPS on link.theplatform.eu")
+        media_url = _PAYLOAD.https_url(
+            require_string(title_data.get("media_url"), "episode media URL"),
+            "episode media",
+            hosts=("link.theplatform.eu",),
+            message="Hayu episode media URL must use HTTPS on link.theplatform.eu",
+        )
         try:
             token = self.mpx_token()
             manifest_url, release_pid = self._playback_smil(media_url, token)
@@ -691,23 +664,17 @@ class HAYU(Service):
 
     def _release_concurrency_lock(self, lock: _ConcurrencyLock, token: str) -> None:
         log = logging.getLogger("HAYU")
-        try:
-            url = urlsplit(lock.service_url)
-            port = url.port
-        except ValueError:
-            log.warning("Hayu returned an untrusted playback concurrency service; the stream lock was not released")
-            return
-        hostname = url.hostname or ""
-        path = url.path.rstrip("/")
+        url = parse_secure_url(
+            lock.service_url,
+            domains=("theplatform.eu",),
+            allow_port=False,
+            allow_query=False,
+            allow_fragment=False,
+        )
+        hostname = (url.hostname or "") if url is not None else ""
+        path = url.path.rstrip("/") if url is not None else ""
         if (
-            "\\" in lock.service_url
-            or url.scheme != "https"
-            or _THEPLATFORM_EU_HOST.fullmatch(hostname) is None
-            or port is not None
-            or url.username
-            or url.password
-            or url.query
-            or url.fragment
+            url is None
             or _CONCURRENCY_SERVICE_PATH.fullmatch(path) is None
             or any(part in {".", ".."} for part in path.split("/"))
         ):

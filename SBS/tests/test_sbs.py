@@ -788,3 +788,16 @@ def test_get_chapters_returns_an_empty_collection() -> None:
     service = make_service()
 
     assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https:///missing-host.m3u8",
+        "https://user:pass@cdn.example/master.m3u8",
+        "https://evil.example\\@cdn.example/master.m3u8",
+    ],
+)
+def test_https_url_rejects_hostless_credentialed_and_backslash_urls(bad_url: str) -> None:
+    with pytest.raises(ValueError, match="SBS manifest URL must use HTTPS"):
+        SBS._https_url(bad_url, "manifest")

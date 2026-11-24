@@ -9,7 +9,6 @@ import time
 from collections.abc import Generator, Iterator
 from html import unescape
 from http.cookiejar import CookieJar
-from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
 
@@ -26,41 +25,18 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
+from payloads import JsonObject, PayloadValidator
 from provider_http import classify_error, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
 
-JsonObject = dict[str, object]
-
-
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"ABC iview returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"ABC iview returned invalid {name}")
-    return value
-
-
-def optional_object(value: object, name: str) -> JsonObject:
-    """Read an optional object the provider may send as null instead of omitting."""
-    return require_object({} if value is None else value, name)
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"ABC iview returned invalid {name}")
-    return value
-
-
-def require_positive_int(value: object, name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ValueError(f"ABC iview returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("ABC iview")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+optional_object = _PAYLOAD.optional_object
+require_string = _PAYLOAD.string
+require_positive_int = _PAYLOAD.positive_int
 
 
 class AUBC(Service):
@@ -164,11 +140,7 @@ class AUBC(Service):
 
     @staticmethod
     def https_url(value: object, name: str) -> str:
-        url = require_string(value, f"{name} URL")
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError(f"ABC iview {name} URL must use HTTPS")
-        return url
+        return _PAYLOAD.https_url(value, name)
 
     @staticmethod
     def program(payload: JsonObject) -> JsonObject:

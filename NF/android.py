@@ -18,10 +18,12 @@ import random
 import time
 from dataclasses import dataclass
 from typing import Protocol, cast
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import unpad
+
+from payloads import PayloadValidator
 
 from .msl import (
     JsonObject,
@@ -308,12 +310,17 @@ class AndroidSession:
         )
 
 
+_PAYLOAD = PayloadValidator("Netflix")
+
+
 def _require_netflix_host(endpoint: str, name: str) -> str:
     # These endpoints receive the account password and cookies.
-    hostname = urlsplit(endpoint).hostname or ""
-    if hostname != "netflix.com" and not hostname.endswith(".netflix.com"):
-        raise ValueError(f"Netflix {name} endpoint must be on netflix.com")
-    return endpoint
+    return _PAYLOAD.https_url(
+        endpoint,
+        name,
+        domains=("netflix.com",),
+        message=f"Netflix {name} endpoint must be on netflix.com",
+    )
 
 
 def _cookie_value(session: HttpSession, name: str) -> str:

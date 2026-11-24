@@ -1093,6 +1093,9 @@ def test_get_tracks_falls_back_to_mapped_subtitle_urls() -> None:
         {},
         {"urls": []},
         {"urls": [{"url": "http://cdn.test/subtitle.vtt"}]},
+        {"urls": [{"url": "https://user:secret@cdn.test/subtitle.vtt"}]},
+        {"urls": [{"url": "https://cdn.test\\evil.test/subtitle.vtt"}]},
+        {"urls": [{"url": "https://cdn.test:badport/subtitle.vtt"}]},
         {"urls": [{"url": "not a URL"}]},
         {"downloadUrls": {"main": ""}},
     ],
@@ -1100,6 +1103,19 @@ def test_get_tracks_falls_back_to_mapped_subtitle_urls() -> None:
 def test_get_tracks_rejects_subtitle_downloads_without_an_https_url(download: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="invalid subtitle URLs"):
         tracks_with_subtitle_download(download)
+
+
+def test_get_tracks_skips_unsafe_https_subtitle_url_for_safe_fallback() -> None:
+    tracks = tracks_with_subtitle_download(
+        {
+            "urls": [
+                {"url": "https://user:secret@cdn.test/subtitle.vtt"},
+                {"url": "https://cdn.test/safe-subtitle.vtt"},
+            ]
+        }
+    )
+
+    assert tracks.subtitles[0].url == "https://cdn.test/safe-subtitle.vtt"
 
 
 @pytest.mark.parametrize(

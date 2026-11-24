@@ -2,50 +2,24 @@
 
 from __future__ import annotations
 
-from typing import cast
-from urllib.parse import urlsplit
-
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, request
 
 
-JsonObject = dict[str, object]
 PAIRING_TIMEOUT = 600
 POLL_INTERVAL = 5
 REQUEST_TIMEOUT = 30
-
-
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return value
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"HBO Max returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("HBO Max")
+_object = _PAYLOAD.object
+_list = _PAYLOAD.list
+_string = _PAYLOAD.string
 
 
 def _provider_url(value: object, name: str, domains: tuple[str, ...]) -> str:
     url = _string(value, f"{name} URL")
-    parsed = urlsplit(url)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname is None
-        or not any(parsed.hostname == domain or parsed.hostname.endswith(f".{domain}") for domain in domains)
-        or parsed.username
-        or parsed.password
-    ):
-        raise ValueError(f"HBO Max {name} URL is invalid")
-    return url
+    return _PAYLOAD.https_url(url, name, domains=domains, message=f"HBO Max {name} URL is invalid")
 
 
 class DevicePairing:

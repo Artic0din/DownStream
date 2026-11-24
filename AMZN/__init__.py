@@ -25,6 +25,7 @@ from langcodes.tag_parser import LanguageTagError
 from requests import Response
 from requests.cookies import create_cookie
 
+from payloads import JsonObject, PayloadValidator, optional_int
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -41,11 +42,15 @@ from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 from .pairing import DevicePairing, positive_int
 
 
-JsonObject = dict[str, object]
 PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
 COOKIE_EXPIRY_MARGIN_SECONDS = 60
 AUTH_COOKIE_PREFIXES = ("at-", "sess-at-")
+_PAYLOAD = PayloadValidator("Amazon")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+optional_object = _PAYLOAD.optional_object
+require_string = _PAYLOAD.string
 
 
 # Amazon Channel brands ("Subscribe to BINGE") and the Molt service that carries each brand directly.
@@ -86,32 +91,9 @@ class SearchCardParser(HTMLParser):
             self._current = None
 
 
-def require_object(value: object, label: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Amazon returned invalid {label}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, label: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Amazon returned invalid {label}")
-    return value
-
-
-def optional_object(value: object, label: str) -> JsonObject:
-    """Read an optional object the provider may send as null instead of omitting."""
-    return require_object({} if value is None else value, label)
-
-
-def require_string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Amazon returned invalid {label}")
-    return value
-
-
 def release_year(value: object) -> int | None:
     # The core raises on a year of 0 or less, so treat it as unknown.
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    return optional_int(value, minimum=1)
 
 
 class AMZN(Service):
@@ -528,11 +510,7 @@ class AMZN(Service):
 
     @staticmethod
     def _https_url(value: object, label: str) -> str:
-        url = require_string(value, f"{label} URL")
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError(f"Amazon {label} URL must use HTTPS")
-        return url
+        return _PAYLOAD.https_url(value, label)
 
     def _details(self, title_id: str, sections: tuple[str, ...]) -> JsonObject:
         response = self._authenticated_request(

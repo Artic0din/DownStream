@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import click
 from langcodes import Language
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import ProviderUnavailableError, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -37,47 +38,27 @@ from .pairing import (
 )
 
 
-JsonObject = dict[str, object]
 TOKEN_EXPIRY_MARGIN = 60
 DEVICE_NAME = "Unshackle"
 DRM_STREAM = "GoogleDAI_DRM_HLS"
 CLEAR_STREAM = "AES_HLS"
 LICENCE_HOST_SUFFIX = ".keyos.com"
 DAI_STREAM_URL = "https://dai.google.com/ondemand/v1/hls/content/{content_source}/vid/{video}/stream"
+_PAYLOAD = PayloadValidator("SBS")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
+require_int = _PAYLOAD.integer
 
 
 class TransientSessionError(ProviderUnavailableError):
     """The saved session could not be refreshed because SBS is temporarily unavailable."""
 
 
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"SBS returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"SBS returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"SBS returned invalid {name}")
-    return value
-
-
 def _is_dai_ad_segment(segment: object) -> bool:
     # Google DAI stitches clear ad pods from its own video CDN; content comes from SBS's origin.
     host = urlsplit(str(getattr(segment, "absolute_uri", ""))).hostname or ""
     return host == "googlevideo.com" or host.endswith(".googlevideo.com")
-
-
-def require_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"SBS returned invalid {name}")
-    return value
 
 
 class SBS(Service):
@@ -508,8 +489,12 @@ class SBS(Service):
             raise ValueError(f"SBS returned no {system} licence URL")
         licence_url = self._https_url(licence_url, "licence")
         # The licence request carries the stream's authentication XML; keep it on KeyOS.
-        if not (urlsplit(licence_url).hostname or "").endswith(LICENCE_HOST_SUFFIX):
-            raise ValueError("SBS licence URL is not a KeyOS licence server")
+        licence_url = _PAYLOAD.https_url(
+            licence_url,
+            "licence",
+            domains=(LICENCE_HOST_SUFFIX,),
+            message="SBS licence URL is not a KeyOS licence server",
+        )
         self._licences[str(title.id)] = (
             system,
             licence_url,
@@ -598,7 +583,4 @@ class SBS(Service):
 
     @staticmethod
     def _https_url(value: object, name: str) -> str:
-        url = require_string(value, f"{name} URL")
-        if urlsplit(url).scheme != "https":
-            raise ValueError(f"SBS {name} URL must use HTTPS")
-        return url
+        return _PAYLOAD.https_url(value, name)

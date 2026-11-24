@@ -2,38 +2,29 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
-
 import requests
 
+from payloads import PayloadValidator
 from provider_http import poll_request, request
 
-
-JsonObject = dict[str, object]
 
 PAIRING_HOST = "second-screen.ar.indazn.com"
 APPROVAL_HOST = "binge.com.au"
 PAIRING_TIMEOUT_SECONDS = 600
 PAIRING_INTERVAL_SECONDS = 5
-
-
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Binge returned invalid {name}")
-    return value
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Binge returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("Binge")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
 
 
 def _trusted_url(value: object, host: str, name: str) -> str:
     url = _string(value, name)
-    parsed = urlsplit(url.replace("{}", "pairing-id"))
-    if parsed.scheme != "https" or parsed.hostname != host or parsed.username or parsed.password:
-        raise ValueError(f"Binge returned invalid {name}")
+    _PAYLOAD.https_url(
+        url.replace("{}", "pairing-id"),
+        name,
+        hosts=(host,),
+        message=f"Binge returned invalid {name}",
+    )
     return url
 
 

@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Protocol, cast
-from urllib.parse import urlsplit
+from typing import Protocol
 
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, raise_if_outage, request
 
 
-JsonObject = dict[str, object]
 PLATFORM_ID = "androidtv"
 REGISTRATION_SOURCE = "7plus"
 REQUEST_TIMEOUT_SECONDS = 30
 SIGN_IN_HOST = "7plus.com.au"
 PENDING_ERRORS = {"authorization_pending", "slow_down"}
+_PAYLOAD = PayloadValidator("7plus")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
+_positive_int = _PAYLOAD.positive_int
 
 
 class Response(Protocol):
@@ -41,38 +44,8 @@ class PairingDeniedError(ValueError):
     """7plus rejected a stored or pending device pairing."""
 
 
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"7plus returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"7plus returned invalid {name}")
-    return value
-
-
 def _sign_in_url(value: object, name: str) -> str:
-    url = _string(value, name)
-    parsed = urlsplit(url)
-    host = parsed.hostname or ""
-    if (
-        # Browsers read a backslash as a slash and drop tabs, so the host shown is not the host opened.
-        any(character.isspace() or character == "\\" for character in url)
-        or parsed.scheme != "https"
-        or parsed.username
-        or parsed.password
-        or not (host == SIGN_IN_HOST or host.endswith(f".{SIGN_IN_HOST}"))
-    ):
-        raise ValueError(f"7plus returned invalid {name}")
-    return url
-
-
-def _positive_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"7plus returned invalid {name}")
-    return value
+    return _PAYLOAD.https_url(value, name, domains=(SIGN_IN_HOST,), message=f"7plus returned invalid {name}")
 
 
 def _headers(api_key: str) -> dict[str, str]:

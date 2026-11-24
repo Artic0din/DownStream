@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import logging
 import re
 import threading
@@ -29,6 +27,7 @@ from unshackle.core.session import RnetResponse, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
+from payloads import JsonObject, PayloadValidator, jwt_expiry
 from provider_http import ProviderRequestError, clone_session, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import (
@@ -43,7 +42,10 @@ from .lease import PlaybackLease, RefreshDeferred
 from .pairing import DevicePairing
 
 
-JsonObject = dict[str, object]
+_PAYLOAD = PayloadValidator("Binge")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 
 # Seconds before a token's expiry at which it is refreshed.
 _TOKEN_EXPIRY_MARGIN_SECONDS = 60
@@ -71,24 +73,6 @@ def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
         return resolved() if resolved is not None else None
 
     return provider
-
-
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Binge returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Binge returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Binge returned invalid {name}")
-    return value
 
 
 class BINGE(Service):
@@ -130,10 +114,7 @@ class BINGE(Service):
     def _endpoint(self, name: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         endpoint = require_string(endpoints.get(name), f"{name} endpoint")
-        parsed = urlsplit(endpoint)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username:
-            raise ValueError(f"Binge {name} endpoint must use HTTPS")
-        return endpoint
+        return _PAYLOAD.https_url(endpoint, name, message=f"Binge {name} endpoint must use HTTPS")
 
     @staticmethod
     def _authorized_headers(access_token: str, device_id: str, dazn_id: str = "") -> dict[str, str]:
@@ -476,23 +457,20 @@ class BINGE(Service):
             return False
 
     def _install_token(self, token: str) -> None:
+        claims = _PAYLOAD.jwt_claims(
+            token,
+            "renewed session token",
+            message="Binge returned an invalid renewed session token",
+        )
         try:
-            payload = token.split(".")[1]
-            claims = require_object(
-                json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))),
-                "renewed session token",
-            )
             dazn_id = require_string(claims.get("user") or claims.get("sub"), "renewed session user")
-        except (IndexError, UnicodeError, ValueError):
+        except ValueError:
             raise ValueError("Binge returned an invalid renewed session token") from None
-        expiry = claims.get("exp")
         # Assign only after the token is fully validated: a malformed
         # minted token must not replace the still-usable previous one.
         self.access_token = token
         self.dazn_id = dazn_id
-        self._token_expiry = (
-            float(expiry) if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) else None
-        )
+        self._token_expiry = jwt_expiry(token)
 
     def _write_session_state(self, state: JsonObject) -> None:
         # The minted token is already live in memory, so a transient
@@ -766,10 +744,8 @@ class BINGE(Service):
             if not details:
                 raise ValueError("Binge returned no playable manifest")
             playback = require_object(details[0], "playback details")
-            manifest_url = require_string(playback.get("ManifestUrl"), "manifest URL")
+            manifest_url = _PAYLOAD.https_url(playback.get("ManifestUrl"), "manifest")
             parsed_manifest = urlsplit(manifest_url)
-            if parsed_manifest.scheme != "https" or not parsed_manifest.hostname or parsed_manifest.username:
-                raise ValueError("Binge manifest URL must use HTTPS")
             cdn_token = playback.get("CdnToken")
             if cdn_token is not None:
                 cdn = require_object(cdn_token, "CDN token")
@@ -843,16 +819,12 @@ class BINGE(Service):
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
         title_data = require_object(title.data, "title data")
         playback = require_object(title_data.get("playback"), "playback details")
-        licence_url = require_string(playback.get("LaUrl"), "licence endpoint")
-        parsed = urlsplit(licence_url)
-        hostname = parsed.hostname
-        if (
-            parsed.scheme != "https"
-            or not hostname
-            or parsed.username
-            or (hostname != "indazn.com" and not hostname.endswith(".indazn.com"))
-        ):
-            raise ValueError("Binge returned an unsupported licence endpoint")
+        licence_url = _PAYLOAD.https_url(
+            require_string(playback.get("LaUrl"), "licence endpoint"),
+            "licence",
+            domains=("indazn.com",),
+            message="Binge returned an unsupported licence endpoint",
+        )
         response = provider_request(
             self.session,
             "POST",

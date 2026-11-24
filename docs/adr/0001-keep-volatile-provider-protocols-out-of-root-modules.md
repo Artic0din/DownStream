@@ -18,5 +18,5 @@ Shared root modules hold only provider-agnostic, low-churn OS and Unshackle inva
 ## Consequences
 
 - `STAN/session.py` and `BINGE/lease.py` remain separate provider-local modules; bug fixes discovered in one are ported deliberately rather than coupled behind a shared root lease.
-- Each provider's `pairing.py` owns its own provider-specific pending and denial status codes and response schemas, while generic HTTP transport redaction and transient outage handling (`408`/`425`/`429`/`5xx`, proxy, TLS) live in root `provider_http.py`.
+- Each provider's `pairing.py` owns its own provider-specific pending and denial status codes and response schemas, while generic HTTP transport redaction and transient outage handling (`408`/`425`/`429`/`5xx`, proxy, TLS) live in root `provider_http.py`, and RFC-level JSON type guards, strict HTTPS/trusted-host URL checks, and 3-segment JWT claim/`exp` parsing live in root `payloads.py`.
 - Future architecture reviews should only propose root shared modules for provider-agnostic invariants whose change cadence is independent of upstream streaming platforms.

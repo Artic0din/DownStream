@@ -7,32 +7,22 @@ import hashlib
 import json
 import os
 import time
-from typing import cast
 
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
 from requests import HTTPError, Session
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, raise_if_outage, request
-
-
-JsonObject = dict[str, object]
 
 
 class PairingDeniedError(ValueError):
     """Hayu rejected a stored device pairing."""
 
 
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Hayu returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Hayu returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("Hayu")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
 
 
 class DevicePairing:

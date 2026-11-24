@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import copy
-import json
 import re
 import time
 import uuid
 from collections.abc import Generator
 from http.cookiejar import Cookie, CookieJar
-from typing import Literal, cast
+from typing import Literal
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import click
@@ -25,6 +22,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
+from payloads import JsonObject, PayloadValidator
 from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -32,10 +30,13 @@ from session_files import SessionStore, ensure_user_present
 from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 
 
-JsonObject = dict[str, object]
 RecoveryMethod = Literal["pairing", "cookies"]
 JWT_REFRESH_MARGIN_SECONDS = 30
 GIGYA_COOKIE_DOMAIN = "7plus.com.au"
+_PAYLOAD = PayloadValidator("7plus")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 
 
 def _is_7plus_cookie_domain(domain: str) -> bool:
@@ -43,32 +44,8 @@ def _is_7plus_cookie_domain(domain: str) -> bool:
     return normalized_domain == GIGYA_COOKIE_DOMAIN or normalized_domain.endswith(f".{GIGYA_COOKIE_DOMAIN}")
 
 
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"7plus returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"7plus returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"7plus returned invalid {name}")
-    return value
-
-
 def require_int(value: object, name: str) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"7plus returned invalid {name}")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    raise ValueError(f"7plus returned invalid {name}")
+    return _PAYLOAD.integer(value, name, allow_str=True)
 
 
 class SEVEN(Service):
@@ -283,18 +260,8 @@ class SEVEN(Service):
 
     @staticmethod
     def _token_expiration(token: str) -> int:
-        parts = token.split(".")
-        if len(parts) != 3:
-            raise ValueError("7plus returned invalid authentication token")
-        try:
-            encoded_payload = parts[1] + "=" * (-len(parts[1]) % 4)
-            payload = require_object(
-                json.loads(base64.urlsafe_b64decode(encoded_payload)),
-                "authentication token",
-            )
-            return require_int(payload.get("exp"), "authentication token expiry")
-        except (binascii.Error, json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise ValueError("7plus returned invalid authentication token") from error
+        claims = _PAYLOAD.jwt_claims(token, "authentication token")
+        return require_int(claims.get("exp"), "authentication token expiry")
 
     def _playback_headers(self) -> dict[str, str]:
         if time.time() >= self._auth_token_expires_at - JWT_REFRESH_MARGIN_SECONDS:

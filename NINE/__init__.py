@@ -25,6 +25,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
+from payloads import JsonObject, PayloadValidator
 import retry_log_filter  # noqa: F401
 from provider_http import clone_session
 from session_files import SessionStore, ensure_user_present
@@ -32,9 +33,9 @@ from session_files import SessionStore, ensure_user_present
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
 
 
-JsonObject = dict[str, object]
 ACCESS_TOKEN_GUARD = 60
 AIR_DATE_ZONE = ZoneInfo("Australia/Melbourne")
+_PAYLOAD = PayloadValidator("9Now")
 
 
 class NINE(Service):
@@ -209,7 +210,7 @@ class NINE(Service):
 
     @staticmethod
     def _mapping(value: object, label: str) -> dict[str, Any]:
-        if not isinstance(value, dict):
+        if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
             raise ValueError(f"9Now {label} is missing or invalid")
         return value
 
@@ -268,10 +269,7 @@ class NINE(Service):
 
     @staticmethod
     def _https_url(value: object, label: str) -> str:
-        url = NINE._text(value, f"{label} URL")
-        if not url.startswith("https://"):
-            raise ValueError(f"9Now {label} URL must use HTTPS")
-        return url
+        return _PAYLOAD.https_url(value, label)
 
     def _brightcove_config(self) -> tuple[str, str, dict[str, Any]]:
         brightcove = self._mapping(self.config.get("brightcove"), "Brightcove configuration")

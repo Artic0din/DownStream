@@ -9,8 +9,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Protocol, cast
-from urllib.parse import urlsplit
+from typing import Protocol
 
 from Cryptodome.Cipher import AES, PKCS1_OAEP
 from Cryptodome.Hash import HMAC, SHA256
@@ -20,8 +19,10 @@ from Cryptodome.Util.Padding import pad, unpad
 from pywidevine.pssh import PSSH
 import requests
 
+from payloads import JsonObject, PayloadValidator
 
-JsonObject = dict[str, object]
+
+_PAYLOAD = PayloadValidator("Netflix MSL")
 
 
 class MslError(ValueError):
@@ -59,23 +60,12 @@ class WidevineCdm(Protocol):
     def close(self, session_id: bytes) -> None: ...
 
 
-def require_object(value: object, label: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Netflix MSL returned invalid {label}")
-    return cast(JsonObject, value)
-
-
-def require_string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Netflix MSL returned invalid {label}")
-    return value
+require_object = _PAYLOAD.object
+require_string = _PAYLOAD.string
 
 
 def require_https(endpoint: str, name: str) -> str:
-    parsed = urlsplit(endpoint)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError(f"Netflix {name} endpoint must use HTTPS")
-    return endpoint
+    return _PAYLOAD.https_url(endpoint, name, message=f"Netflix {name} endpoint must use HTTPS")
 
 
 def compact_json(value: object) -> str:

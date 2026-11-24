@@ -54,8 +54,9 @@ Constraints for any future shared module:
 
 `session_files.py` exposes `SessionStore` (the shared Session Store for path validation, re-entrant `.lock` coordination with bridge cancellation, atomic `0600` persistence, and unsaved in-memory fallback) and `ensure_user_present`.
 `provider_http.py` exposes the shared URL-redacting transport and outage helpers (`request`, `poll_request`, `raise_if_outage`, `classify_error`, and `clone_session`) and the `ProviderRequestError` hierarchy (`ProviderUnavailableError` for retryable network/5xx outages, `ProviderTransportError` for fail-fast proxy, TLS, and malformed-URL faults).
-Provider-specific `4xx` rules, auth-denial semantics, pending poll payloads, and JSON decoding remain inside each provider folder.
-See `GLOSSARY.md` and `docs/adr/0001-keep-volatile-provider-protocols-out-of-root-modules.md` for what belongs in shared root modules versus provider folders; per-service `require_*` helpers stay local until a later change extracts them.
+`payloads.py` exposes the shared pure payload validator (`PayloadValidator`, `JsonObject`, `optional_string`, `optional_int`, `parse_secure_url`, `decode_jwt_claims`, and `jwt_expiry`) for JSON type guards, strict HTTPS/trusted-host URL validation (rejecting userinfo, whitespace, backslashes, control characters, and malformed ports without chaining raw URLs), and 3-segment JWT claim and `exp` decoding.
+Provider-specific `4xx` rules, auth-denial semantics, pending poll payloads, title-URL path parsers, and one-off provider field rules remain inside each provider folder.
+See `GLOSSARY.md` and `docs/adr/0001-keep-volatile-provider-protocols-out-of-root-modules.md` for what belongs in shared root modules versus provider folders.
 `retry_log_filter.py` installs one process-wide filter that strips the query string from every URL urllib3 logs on a retry, so signed manifest and token URLs never reach the log.
 Every service imports it, because a run that loads one service must be covered; importing it again installs nothing new.
 

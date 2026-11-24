@@ -11,18 +11,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import re
-from urllib.parse import urlsplit
 
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, raise_if_outage, request
-
-JsonObject = dict[str, object]
 
 ACTIVATION_APPROVAL_URL = "https://stan.com.au/activate"
 FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
 REQUEST_TIMEOUT_SECONDS = 10
 PROVIDER_ERROR_CODE = re.compile(r"Streamco(?:\.[A-Za-z][A-Za-z0-9_-]{0,31}){1,4}\Z")
+_PAYLOAD = PayloadValidator("Stan")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
 
 
 class SessionDeniedError(ValueError):
@@ -32,18 +33,6 @@ class SessionDeniedError(ValueError):
     leases and rejection persistence can tell it apart from transient
     renewal failures (network errors, 5xx, bare/region 403s), which are
     worth retrying (Kody review on #219)."""
-
-
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Stan returned invalid {name}")
-    return value
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Stan returned invalid {name}")
-    return value
 
 
 def _form_post(
@@ -82,11 +71,7 @@ def _provider_error_code(response: requests.Response) -> str | None:
 
 
 def _provider_url(value: object, name: str) -> str:
-    url = _string(value, name)
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname != "api.stan.com.au" or parsed.username or parsed.password:
-        raise ValueError(f"Stan returned invalid {name}")
-    return url
+    return _PAYLOAD.https_url(value, name, hosts=("api.stan.com.au",), message=f"Stan returned invalid {name}")
 
 
 def _login_url(value: object) -> str:

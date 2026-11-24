@@ -434,10 +434,12 @@ def test_api_requests_refuse_to_send_tokens_off_apple_hosts(api_base: str) -> No
     service = service_with(session)
     service.api_base = api_base
 
-    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials|must use HTTPS"):
         service.get_titles()
-    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials|must use HTTPS"):
         service.get_tracks(SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU")))
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+        service._credentials(api_base)
 
     assert session.calls == []
 

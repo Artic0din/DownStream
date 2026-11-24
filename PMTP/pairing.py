@@ -4,50 +4,35 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import ProviderUnavailableError, poll_request, request
 
 
-JsonObject = dict[str, object]
 CookieState = dict[str, object]
 PAIRING_PATH = "/apps-api/v3.0/androidtv/ott/auth/code.json"
 STATUS_PATH = "/apps-api/v3.0/androidtv/ott/devices/auth/status.json"
-
-
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Paramount+ returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Paramount+ returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("Paramount+")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
 
 
 def _milliseconds(value: object, name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1000:
-        raise ValueError(f"Paramount+ returned invalid {name}")
-    return max(1, value // 1000)
+    return _PAYLOAD.integer(value, name, minimum=1000) // 1000
 
 
 def _service_url(value: str, name: str) -> str:
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in {"www.paramountplus.com", "www.intl.paramountplus.com"}
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(f"Paramount+ {name} is invalid")
-    return value.rstrip("/")
+    return _PAYLOAD.https_url(
+        value,
+        name,
+        hosts=("www.paramountplus.com", "www.intl.paramountplus.com"),
+        allow_query=False,
+        allow_fragment=False,
+        message=f"Paramount+ {name} is invalid",
+    ).rstrip("/")
 
 
 def is_paramount_domain(domain: str) -> bool:

@@ -25,34 +25,20 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
+from payloads import JsonObject, PayloadValidator, parse_secure_url
 import retry_log_filter  # noqa: F401
 
 
-JsonObject = dict[str, object]
 MELBOURNE = ZoneInfo("Australia/Melbourne")
+_PAYLOAD = PayloadValidator("Apple TV+")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 
 
 class PlaybackData(TypedDict):
     licence_url: str
     key_parameters: JsonObject
-
-
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Apple TV+ returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Apple TV+ returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Apple TV+ returned invalid {name}")
-    return value
 
 
 class ATVP(Service):
@@ -116,20 +102,10 @@ class ATVP(Service):
 
     @staticmethod
     def https_url(value: object, name: str) -> str:
-        url = require_string(value, f"{name} URL")
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError(f"Apple TV+ {name} URL must use HTTPS")
-        return url
+        return _PAYLOAD.https_url(value, name)
 
     def _credentials(self, url: str) -> dict[str, str]:
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme != "https"
-            or parsed.username
-            or parsed.password
-            or not self.APPLE_HOST_RE.fullmatch(parsed.hostname or "")
-        ):
+        if parse_secure_url(url, domains=("apple.com",)) is None:
             raise ValueError("Apple TV+ credentials are only sent over HTTPS to apple.com hosts")
         return {"Authorization": f"Bearer {self._developer_token}", "media-user-token": self._user_token}
 
@@ -149,8 +125,7 @@ class ATVP(Service):
         return values[0]
 
     def _apple_https(self, url: str) -> bool:
-        parsed = urlsplit(url)
-        return parsed.scheme == "https" and bool(self.APPLE_HOST_RE.fullmatch(parsed.hostname or ""))
+        return parse_secure_url(url, domains=("apple.com",)) is not None
 
     def _hold_account_header(self, headers: object, name: str, expected: str) -> str | None:
         """Remove one ATVP credential from a request that is not HTTPS to apple.com."""

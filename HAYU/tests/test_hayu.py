@@ -2669,3 +2669,13 @@ def test_renewal_after_a_failed_first_save_uses_the_run_pairing(
     service._sessions.write({"did": "paired-device", "key": "1234567890123456700"})
 
     assert service.mpx_token() == "renewed-token"
+
+
+def test_jwt_expiration_rejects_non_object_payload_and_non_finite_exp() -> None:
+    list_payload = base64.urlsafe_b64encode(b"[1, 2, 3]").decode("ascii").rstrip("=")
+    nan_payload = base64.urlsafe_b64encode(b'{"exp": NaN}').decode("ascii").rstrip("=")
+
+    with pytest.raises(ValueError, match="unreadable Gigya JWT"):
+        HAYU.jwt_expiration(f"header.{list_payload}.signature")
+    with pytest.raises(ValueError, match="invalid Gigya JWT expiry"):
+        HAYU.jwt_expiration(f"header.{nan_payload}.signature")

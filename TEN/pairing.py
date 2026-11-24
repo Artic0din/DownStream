@@ -5,18 +5,19 @@ from __future__ import annotations
 import base64
 import time
 from datetime import datetime, timezone
-from typing import cast
-from urllib.parse import urlsplit
 
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, request
 
 
-JsonObject = dict[str, object]
 APPROVAL_URL = "https://10.com.au/activate"
 POLL_INTERVAL = 5
 REQUEST_TIMEOUT = 10
+_PAYLOAD = PayloadValidator("TEN")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
 
 
 def auth_header() -> str:
@@ -25,37 +26,18 @@ def auth_header() -> str:
 
 
 def _provider_url(value: str, name: str) -> str:
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname != "10.com.au"
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(f"TEN {name} URL is invalid")
-    return value
-
-
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"TEN returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"TEN returned invalid {name}")
-    return value
+    return _PAYLOAD.https_url(
+        value,
+        name,
+        hosts=("10.com.au",),
+        allow_query=False,
+        allow_fragment=False,
+        message=f"TEN {name} URL is invalid",
+    )
 
 
 def _positive_int(value: object, name: str) -> int:
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"TEN returned invalid {name}")
-    return value
+    return _PAYLOAD.positive_int(value, name, allow_whole_float=True)
 
 
 class DevicePairing:

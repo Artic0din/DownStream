@@ -14,10 +14,12 @@ from urllib.parse import urlencode, urlsplit
 import aiohttp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from payloads import JsonObject, PayloadValidator
+
 from .socks import SocksConnector
 
 
-JsonObject = dict[str, object]
+_PAYLOAD = PayloadValidator("Disney+")
 
 
 class DevicePairing:
@@ -119,11 +121,11 @@ class DevicePairing:
             )
             async with websocket:
                 hello = self._decode(await self._receive_bytes(websocket))
-                data = self._object(hello.get("data"), "pairing challenge")
+                data = _PAYLOAD.object(hello.get("data"), "pairing challenge")
                 if data.get("verification") != self.verification:
                     raise ValueError("Disney+ device-pairing verification did not match")
 
-                challenge = self._string(data.get("challengeCode"), "pairing challenge code")
+                challenge = _PAYLOAD.string(data.get("challengeCode"), "pairing challenge code")
                 await websocket.send_bytes(self._encode(self._challenge_event(challenge)))
                 authenticated = self._decode(await self._receive_bytes(websocket))
                 if authenticated.get("type") != "urn:dss:transport:edge:event:authenticated":
@@ -135,9 +137,9 @@ class DevicePairing:
                     except TimeoutError:
                         continue
                     event = self._decode(message)
-                    event_type = self._string(event.get("type"), "device-pairing event type")
+                    event_type = _PAYLOAD.string(event.get("type"), "device-pairing event type")
                     if "urn:dss:event:offdevicelogin:refresh" in event_type.lower():
-                        self._result = self._object(event.get("data"), "device-pairing result")
+                        self._result = _PAYLOAD.object(event.get("data"), "device-pairing result")
                         return
 
     @staticmethod
@@ -164,7 +166,7 @@ class DevicePairing:
         iv, ciphertext = signed[8:24], signed[24:]
         decryptor = Cipher(algorithms.AES(self._aes_key), modes.CFB(iv)).decryptor()
         payload = json.loads((decryptor.update(ciphertext) + decryptor.finalize()).decode("utf-8"))
-        return self._object(payload, "device-pairing frame")
+        return _PAYLOAD.object(payload, "device-pairing frame")
 
     def _encode(self, payload: JsonObject) -> bytes:
         self._send_sequence += 1
@@ -189,15 +191,3 @@ class DevicePairing:
             "datacontenttype": "application/json; charset=utf-8",
             "subject": f"sessionId={self.session_id}",
         }
-
-    @staticmethod
-    def _object(value: object, label: str) -> JsonObject:
-        if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-            raise ValueError(f"Disney+ returned invalid {label}")
-        return value
-
-    @staticmethod
-    def _string(value: object, label: str) -> str:
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"Disney+ returned invalid {label}")
-        return value

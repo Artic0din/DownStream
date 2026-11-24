@@ -16,7 +16,6 @@ from collections.abc import Generator
 from http.cookiejar import CookieJar
 from itertools import chain
 from pathlib import Path
-from typing import cast
 from urllib.parse import urlsplit
 
 import click
@@ -38,14 +37,18 @@ from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
+from payloads import JsonObject, PayloadValidator, optional_string, parse_secure_url
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore
 
 from .android import AndroidSession
 from .msl import MslClient, MslError, require_https
 
+_PAYLOAD = PayloadValidator("Netflix")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 
-JsonObject = dict[str, object]
 Number = int | float
 MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
 
@@ -184,18 +187,6 @@ def _search_variables(term: str, session_id: str) -> JsonObject:
     }
 
 
-def require_object(value: object, label: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Netflix returned invalid {label}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, label: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Netflix returned invalid {label}")
-    return value
-
-
 def _has_usable_subtitle_tracks(value: object, label: str) -> bool:
     if not value:
         return False
@@ -213,12 +204,6 @@ def require_non_empty_list(value: object, label: str) -> list[object]:
     return items
 
 
-def require_string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Netflix returned invalid {label}")
-    return value
-
-
 def require_number(value: object, label: str) -> Number:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValueError(f"Netflix returned invalid {label}")
@@ -229,10 +214,6 @@ def require_channels(value: object) -> str | Number:
     if isinstance(value, str) and value:
         return value
     return require_number(value, "audio channels")
-
-
-def optional_string(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
 
 
 def _video_codec(profile: str) -> Video.Codec:
@@ -271,10 +252,8 @@ def _subtitle_url(download: JsonObject) -> str:
         candidates.extend(download_urls.values())
 
     for candidate in candidates:
-        if isinstance(candidate, str):
-            parsed = urlsplit(candidate)
-            if parsed.scheme == "https" and parsed.netloc:
-                return candidate
+        if isinstance(candidate, str) and parse_secure_url(candidate) is not None:
+            return candidate
     raise ValueError("Netflix returned invalid subtitle URLs")
 
 

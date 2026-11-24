@@ -7,11 +7,11 @@ import uuid
 from collections.abc import Generator
 from http.cookiejar import CookieJar
 from typing import Any
-from urllib.parse import urlsplit
 
 import click
 from requests import HTTPError, RequestException
 
+from payloads import PayloadValidator
 from provider_http import ProviderUnavailableError, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -36,6 +36,7 @@ EPISODE_TITLE_RE = re.compile(r"\bEp\. (?P<number>\d+)")
 REQUEST_TIMEOUT = 30
 PAIRING_REQUEST_TIMEOUT = 10
 TOKEN_EXPIRY_MARGIN = 60
+_PAYLOAD = PayloadValidator("TEN")
 
 
 class TEN(Service):
@@ -543,24 +544,16 @@ class TEN(Service):
     @staticmethod
     def _number(value: object, name: str) -> int:
         # Bad catalogue data must fail loudly here, not silently become S00/E00.
-        if isinstance(value, bool):
-            raise ValueError(f"TEN returned invalid {name}")
-        if isinstance(value, int):
-            # Negative ints must fail like the equivalent strings (isdigit
-            # rejects "-1"): they produce invalid S-1/E-1 identifiers.
-            if value < 0:
-                raise ValueError(f"TEN returned invalid {name}")
-            return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
-        raise ValueError(f"TEN returned invalid {name}")
+        return _PAYLOAD.integer(value, name, minimum=0, allow_str=True)
 
     @staticmethod
     def _provider_url(url: str, name: str) -> str:
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or parsed.hostname != "10.com.au" or parsed.username or parsed.password:
-            raise ValueError(f"TEN {name} URL must use HTTPS on 10.com.au")
-        return url
+        return _PAYLOAD.https_url(
+            url,
+            name,
+            hosts=("10.com.au",),
+            message=f"TEN {name} URL must use HTTPS on 10.com.au",
+        )
 
     @staticmethod
     def _is_ad_segment(segment: Any) -> bool:

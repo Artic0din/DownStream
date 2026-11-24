@@ -2,36 +2,21 @@
 
 from __future__ import annotations
 
-from typing import cast
-
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, request
 
 
-JsonObject = dict[str, object]
 API_BASE = "https://api.amazon.com"
 APPROVAL_URL = "https://www.amazon.com/code"
-
-
-def _object(value: object, label: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Amazon returned invalid {label}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Amazon returned invalid {label}")
-    return value
+_PAYLOAD = PayloadValidator("Amazon")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
 
 
 def positive_int(value: object, label: str) -> int:
-    if isinstance(value, str) and value.isdecimal():
-        value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"Amazon returned invalid {label}")
-    return value
+    return _PAYLOAD.positive_int(value, label, allow_str=True)
 
 
 class DevicePairing:

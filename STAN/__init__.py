@@ -18,8 +18,6 @@ from contextlib import contextmanager, nullcontext
 from copy import copy
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import cast
-from urllib.parse import urlsplit
 
 import click
 import requests
@@ -37,6 +35,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
+from payloads import JsonObject, PayloadValidator, jwt_expiry
 import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError,
@@ -48,9 +47,6 @@ from session_files import (
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, _provider_url, renew_paired_token
 from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred, StreamLease
-
-
-JsonObject = dict[str, object]
 
 
 class _PairedStreamRejected(RuntimeError):
@@ -104,38 +100,12 @@ def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
     return provider
 
 
-def _jwt_expiry(token: str) -> float | None:
-    """Return the JWT exp claim as a POSIX timestamp, or None when unreadable."""
-    try:
-        payload_segment = token.split(".")[1]
-        payload_segment += "=" * (-len(payload_segment) % 4)
-        claims = json.loads(base64.urlsafe_b64decode(payload_segment))
-        if not isinstance(claims, dict):
-            return None
-        expiry = claims.get("exp")
-        if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
-            return None
-        return float(expiry)
-    except (IndexError, TypeError, UnicodeDecodeError, OverflowError, binascii.Error, json.JSONDecodeError):
-        return None
-
-
-def require_object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Stan returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, name: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Stan returned invalid {name}")
-    return value
-
-
-def require_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Stan returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("Stan")
+_jwt_expiry = jwt_expiry
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
+require_int = _PAYLOAD.integer
 
 
 def _select_account_profile(payload: object, preferred_profile_id: str = "") -> tuple[str, str]:
@@ -151,12 +121,6 @@ def _select_account_profile(payload: object, preferred_profile_id: str = "") -> 
     if selected is None:
         raise ValueError("Stan returned no account profiles")
     return require_string(selected.get("userId"), "profile user ID"), require_string(selected.get("id"), "profile ID")
-
-
-def require_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Stan returned invalid {name}")
-    return value
 
 
 class STAN(Service):
@@ -1995,7 +1959,4 @@ class STAN(Service):
     @staticmethod
     def _secure_url(value: object, name: str) -> str:
         url = require_string(value, f"{name} URL")
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError(f"Stan returned invalid {name} URL")
-        return url
+        return _PAYLOAD.https_url(url, name, message=f"Stan returned invalid {name} URL")

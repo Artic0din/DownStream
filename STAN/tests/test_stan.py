@@ -667,10 +667,12 @@ def test_jwt_expiry_tolerates_malformed_payloads() -> None:
         segment = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         return f"header.{segment}.signature"
 
-    # Non-UTF-8 payloads and out-of-range exp values fall back instead of
-    # aborting playback.
+    # Non-UTF-8 payloads and out-of-range or non-finite exp values fall back
+    # instead of aborting playback.
     assert _jwt_expiry(token_with(b"\xff\xfe\xfd")) is None
     assert _jwt_expiry(token_with(json.dumps({"exp": 10**400}).encode())) is None
+    assert _jwt_expiry(token_with(b'{"exp": NaN}')) is None
+    assert _jwt_expiry(token_with(b'{"exp": Infinity}')) is None
     assert _jwt_expiry(token_with(json.dumps({"exp": "soon"}).encode())) is None
     assert _jwt_expiry(token_with(json.dumps({"exp": 123}).encode())) == 123.0
 

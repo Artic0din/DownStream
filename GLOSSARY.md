@@ -66,6 +66,10 @@ _Avoid_: Login failure, generic ValueError.
 A non-retryable transport failure (`ProxyError`, TLS/SSL error, or malformed URL) reported as `ProviderTransportError` without leaking request URLs so dead proxies trigger rotation and broken TLS fails fast instead of waiting out pairing or retry loops.
 _Avoid_: Transient error, temporary outage.
 
+**Payload validator**:
+The shared zero-I/O module (`payloads.py`) that validates untrusted JSON types, strict HTTPS and trusted-host URLs without userinfo, whitespace, backslashes, or malformed ports, and 3-segment JWT claims and finite `exp` timestamps.
+_Avoid_: Schema helper, parser utils, dict guard.
+
 **Session renewal**:
 The provider's exchange of existing session state for fresh session state.
 _Avoid_: Re-pairing, password sign-in.

@@ -8,7 +8,6 @@ import time
 from collections.abc import Generator
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import cast
 from urllib.parse import SplitResult, quote, urlsplit
 
 import click
@@ -27,12 +26,22 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
 from unshackle.core.utilities import is_close_match
+from payloads import (
+    JsonObject,
+    PayloadValidator,
+    optional_int as _optional_int,
+    optional_string,
+    parse_secure_url,
+)
 from provider_http import classify_error
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, UnsafeSessionFileError, ensure_user_present
 
 
-JsonObject = dict[str, object]
+_PAYLOAD = PayloadValidator("Disney+")
+require_object = _PAYLOAD.object
+require_list = _PAYLOAD.list
+require_string = _PAYLOAD.string
 
 # Disney+ account tokens live `expiresIn` seconds (14400 in live captures); renew this long
 # before expiry so a request already in flight never carries a token that lapses mid-way.
@@ -42,36 +51,8 @@ _TOKEN_RENEWAL_MARGIN_SECONDS = 300
 _RENEWED_SESSION_SAVE_WAIT_SECONDS = 5.0
 
 
-def require_object(value: object, label: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Disney+ returned invalid {label}")
-    return cast(JsonObject, value)
-
-
-def require_list(value: object, label: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"Disney+ returned invalid {label}")
-    return value
-
-
-def require_string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Disney+ returned invalid {label}")
-    return value
-
-
-def optional_string(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
 def optional_int(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return None
+    return _optional_int(value, allow_str=True)
 
 
 def _supports_uhd_tv_scenario(cdm: object) -> bool:
@@ -85,10 +66,7 @@ def _supports_uhd_tv_scenario(cdm: object) -> bool:
 
 
 def require_int(value: object, label: str) -> int:
-    parsed = optional_int(value)
-    if parsed is None:
-        raise ValueError(f"Disney+ returned invalid {label}")
-    return parsed
+    return _PAYLOAD.integer(value, label, allow_str=True)
 
 
 class DSNP(Service):
@@ -184,8 +162,8 @@ class DSNP(Service):
         if entity:
             return entity.group("id").lower()
 
-        parsed = urlsplit(value)
-        if cls._is_disney_url(parsed):
+        parsed = cls._disney_url(value)
+        if parsed is not None:
             entity = cls.ENTITY_RE.search(parsed.path)
             if entity:
                 return entity.group("id").lower()
@@ -194,9 +172,8 @@ class DSNP(Service):
         raise ValueError("Expected a Disney+ entity ID, browse URL, or series or movie page URL")
 
     @staticmethod
-    def _is_disney_url(parsed: SplitResult) -> bool:
-        hostname = (parsed.hostname or "").lower()
-        return parsed.scheme == "https" and (hostname == "disneyplus.com" or hostname.endswith(".disneyplus.com"))
+    def _disney_url(value: str) -> SplitResult | None:
+        return parse_secure_url(value, domains=("disneyplus.com",))
 
     def authenticate(
         self,
@@ -710,11 +687,13 @@ class DSNP(Service):
         endpoints = require_object(client.get("endpoints"), f"{service} endpoints")
         value = require_object(endpoints.get(endpoint), f"{service} endpoint")
         url = require_string(value.get("href"), f"{service} endpoint URL")
-        parsed = urlsplit(url)
-        hostname = (parsed.hostname or "").lower()
-        if parsed.scheme != scheme or not (hostname == "bamgrid.com" or hostname.endswith(".bamgrid.com")):
-            raise ValueError(f"Disney+ returned invalid {service} endpoint URL")
-        return url
+        return _PAYLOAD.https_url(
+            url,
+            f"{service} endpoint",
+            scheme=scheme,
+            domains=("bamgrid.com",),
+            message=f"Disney+ returned invalid {service} endpoint URL",
+        )
 
     @staticmethod
     def _bamsdk_client(config: JsonObject, service: str) -> JsonObject:
@@ -825,10 +804,10 @@ class DSNP(Service):
         raise EnvironmentError("Disney+ has no unlocked profile available")
 
     def _resolve_title_url(self, url: str) -> str:
-        parsed = urlsplit(url)
-        path = self.TITLE_PATH_RE.fullmatch(parsed.path)
+        parsed = self._disney_url(url)
+        path = self.TITLE_PATH_RE.fullmatch(parsed.path) if parsed is not None else None
         # Free text kept for search can carry a title path without a Disney+ host; never resolve it.
-        if path is None or not self._is_disney_url(parsed):
+        if parsed is None or path is None:
             raise ValueError(f"Disney+ URL did not resolve to a title: {url}")
         if path.group("encoded_id"):
             return self._redirect_entity(url)
@@ -854,9 +833,9 @@ class DSNP(Service):
                 break
             response = self.session.get(url)
         response.raise_for_status()
-        final = urlsplit(response.url)
-        entity = self.ENTITY_RE.search(final.path)
-        if not self._is_disney_url(final) or not entity:
+        final = self._disney_url(response.url)
+        entity = self.ENTITY_RE.search(final.path) if final is not None else None
+        if final is None or not entity:
             raise ValueError(f"Disney+ URL did not resolve to a title: {url}")
         return entity.group("id").lower()
 
@@ -1188,10 +1167,11 @@ class DSNP(Service):
             next(iter(require_list(stream.get("sources"), "playback sources")), None), "playback source"
         )
         complete = require_object(source.get("complete"), "complete playback source")
-        manifest_url = require_string(complete.get("url"), "manifest URL")
-        manifest = urlsplit(manifest_url)
-        if manifest.scheme != "https" or not manifest.hostname:
-            raise ValueError("Disney+ returned invalid manifest URL")
+        manifest_url = _PAYLOAD.https_url(
+            require_string(complete.get("url"), "manifest URL"),
+            "manifest",
+            message="Disney+ returned invalid manifest URL",
+        )
         self._playback[str(title.id)] = playback
         tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language)
         self._align_title_language(title, tracks)
@@ -1297,7 +1277,4 @@ class DSNP(Service):
     def _endpoint(self, name: str, **values: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         endpoint = require_string(endpoints.get(name), f"{name} endpoint").format(**values)
-        parsed = urlsplit(endpoint)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError(f"Disney+ returned invalid {name} endpoint")
-        return endpoint
+        return _PAYLOAD.https_url(endpoint, name, message=f"Disney+ returned invalid {name} endpoint")

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import requests
 
+from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, request
 
 
-JsonObject = dict[str, object]
 CookieState = dict[str, object]
 PAIRING_PATH = "device/link"
 POLLING_PATH = "device/poll"
@@ -23,33 +22,16 @@ APPROVAL_HOSTS = {"sbs.com.au", "www.sbs.com.au", "myaccount.sbs.com.au"}
 PENDING_STATUSES = {401, 403, 404, 409, 428}
 # SBS answers 400 for both an unapproved code and a rejected one; only the body's detail tells them apart.
 PENDING_DETAIL = "authorization_pending"
-
-
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"SBS returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"SBS returned invalid {name}")
-    return value
-
-
-def _positive_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"SBS returned invalid {name}")
-    return value
+_PAYLOAD = PayloadValidator("SBS")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
+_positive_int = _PAYLOAD.positive_int
 
 
 def _approval_url(value: object) -> str:
     raw_url = _string(value, "approval URL")
     url = raw_url if "://" in raw_url else f"https://{raw_url}"
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname not in APPROVAL_HOSTS or parsed.username or parsed.password:
-        raise ValueError("SBS approval URL is invalid")
-    return url
+    return _PAYLOAD.https_url(url, "approval", hosts=APPROVAL_HOSTS, message="SBS approval URL is invalid")
 
 
 def refresh_cookie_states(session: requests.Session) -> list[CookieState]:

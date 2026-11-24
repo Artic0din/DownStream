@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import requests
 
+from payloads import JsonObject, PayloadValidator, parse_secure_url
 from provider_http import poll_request, raise_if_outage, request
 
 
-JsonObject = dict[str, object]
 DENIED_STATUSES = {400, 401, 403, 422}
+_PAYLOAD = PayloadValidator("9Now")
+_object = _PAYLOAD.object
+_string = _PAYLOAD.string
+_positive_int = _PAYLOAD.positive_int
 
 
 class RefreshDeniedError(ValueError):
@@ -26,27 +29,9 @@ class PairedSession:
     expires_in: int
 
 
-def _object(value: object, name: str) -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"9Now returned invalid {name}")
-    return cast(JsonObject, value)
-
-
-def _string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"9Now returned invalid {name}")
-    return value
-
-
-def _positive_int(value: object, name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ValueError(f"9Now returned invalid {name}")
-    return value
-
-
 def _service_url(value: str, host: str, path: str, name: str) -> str:
-    parsed = urlsplit(value)
-    if parsed.scheme != "https" or parsed.hostname != host or parsed.username or parsed.password or parsed.path != path:
+    parsed = parse_secure_url(value, hosts=(host,))
+    if parsed is None or parsed.path != path:
         raise ValueError(f"9Now {name} is invalid")
     return value
 

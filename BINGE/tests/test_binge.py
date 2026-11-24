@@ -2500,3 +2500,20 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
 
 def test_device_pairing_is_the_only_session_creation_path() -> None:
     assert importlib.util.find_spec("BINGE.bootstrap") is None
+
+
+def test_endpoint_rejects_password_only_userinfo_and_backslashes() -> None:
+    service = make_service("title", requests.Session())
+    service.config = {
+        **CONFIG,
+        "endpoints": {
+            **CONFIG["endpoints"],
+            "playback": "https://:secret@playback.example.test/v1",
+            "search": "https://evil.example\\@search.example.test/v1",
+        },
+    }
+
+    with pytest.raises(ValueError, match="Binge playback endpoint must use HTTPS"):
+        service._endpoint("playback")
+    with pytest.raises(ValueError, match="Binge search endpoint must use HTTPS"):
+        service._endpoint("search")

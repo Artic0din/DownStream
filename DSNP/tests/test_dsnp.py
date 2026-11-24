@@ -2850,3 +2850,21 @@ def test_get_tracks_rejects_empty_playback_sources() -> None:
 
     with pytest.raises(ValueError, match="Disney\\+ returned invalid playback source"):
         service.get_tracks(title)
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "https://user:secret@disney.api.edge.bamgrid.com/v1/public/graphql",
+        "https://disney.api.edge.bamgrid.com\\evil.test/v1/public/graphql",
+        "https://disney.api.edge.bamgrid.com:badport/v1/public/graphql",
+    ],
+)
+def test_endpoint_rejects_unsafe_configured_urls(unsafe_url: str) -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    service.config = {"endpoints": {"graphql": unsafe_url}}
+
+    with pytest.raises(ValueError, match="Disney\\+ returned invalid graphql endpoint"):
+        service._endpoint("graphql")
+    assert session.calls == []

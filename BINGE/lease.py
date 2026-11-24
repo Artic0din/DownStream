@@ -7,12 +7,14 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
-from urllib.parse import urlsplit
 
 import requests
 from unshackle.core.session import RnetSession
 
+from payloads import PayloadValidator, optional_int
 from provider_http import ProviderRequestError, clone_session
+
+_PAYLOAD = PayloadValidator("Binge")
 
 
 class RefreshDeferred(Exception):
@@ -31,14 +33,16 @@ class PlaybackLease:
         *,
         initial_token: str,
     ) -> None:
-        parsed = urlsplit(endpoint)
+        endpoint = _PAYLOAD.https_url(
+            endpoint,
+            "concurrency",
+            message="Binge concurrency endpoint must use HTTPS",
+        )
         identifier = lock.get("LockId")
-        interval = lock.get("UpdateLockIntervalSeconds")
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username:
-            raise ValueError("Binge concurrency endpoint must use HTTPS")
+        interval = optional_int(lock.get("UpdateLockIntervalSeconds"), minimum=1)
         if not isinstance(identifier, str) or not identifier or "/" in identifier:
             raise ValueError("Binge returned an invalid playback lock ID")
-        if not isinstance(interval, int) or isinstance(interval, bool) or interval < 1:
+        if interval is None:
             raise ValueError("Binge returned an invalid playback lock interval")
 
         self.endpoint = endpoint.rstrip("/")
