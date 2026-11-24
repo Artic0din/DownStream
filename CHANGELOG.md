@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Raised the test suite's pytest requirement to 9.0.3 or later, which fixes the shared `/tmp/pytest-of-{user}` directory handling (CVE-2025-71176).
 - Added a shared `StubHTTPAdapter` (`requests.adapters.BaseAdapter`) test transport in `conftest.py` and removed Hayu's four test-only `isinstance(self.session, requests.Session)` / `isinstance(response, requests.Response)` branches so Hayu concurrency-unlock tests run against a real `requests.Session` and `requests.Response`.
 - Deepened Paramount+'s transport redaction, `at`-token signing, single-jar cookie management, and explicit menu/section pagination into `PMTP/client.py` and `PMTP/catalogue.py`, and enforced `parse_secure_url` on `streamingUrl` before probing or fetching manifests.
 - Unified Netflix's web and Android Widevine playback behind a two-adapter seam in `NF/playback.py` (`WebPlayback` and `AndroidPlayback`), moved Android session cache persistence into `NF/android.py` reusing `NF/msl.py` AES-CBC decryption, and replaced Netflix's custom title-cache lock with `SessionStore`.

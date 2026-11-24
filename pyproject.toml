@@ -6,7 +6,7 @@ dependencies = []
 
 [dependency-groups]
 test = [
-    "pytest>=8.3,<9",
+    "pytest>=9.0.3,<10",
     "unshackle @ git+https://github.com/Artic0din/unshackle.git@dev",
 ]
 
