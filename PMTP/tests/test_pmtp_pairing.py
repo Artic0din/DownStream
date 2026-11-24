@@ -11,6 +11,7 @@ from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from unshackle.core.session import RnetCookieAdapter
 
 from PMTP import PMTP
+from PMTP.client import ParamountClient, cookie_jar_from_state
 from PMTP.pairing import DevicePairing
 from provider_http import ProviderTransportError, ProviderUnavailableError
 
@@ -90,10 +91,11 @@ def saved_pairing_service(
         "movie": "https://www.paramountplus.com/movies/{title_id}",
     }
     service.region_config = {"endpoints": {"irdeto_session": "https://www.paramountplus.com/media"}}
-    service._get_params = lambda extra: extra
     service.log = SimpleNamespace(
         debug=lambda *_: None, info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None
     )
+    service._api = ParamountClient(service.session, service.client, app_secret="f202c302a39137fc", log=service.log)
+    service._api.params = lambda extra=None: dict(extra) if extra else {}
     service.config = {"session_file": str(session_path), "device": {}}
     service._session_cache = {}
     service._pair_interactively = lambda: pytest.fail("saved pairing fallback must not create a device")
@@ -122,7 +124,7 @@ def test_authenticate_prefers_a_saved_paired_session_over_browser_cookies(tmp_pa
     service.authenticate(browser_cookies("browser-cookie"))
 
     assert service.session.cookies.get("CBS_COM") == "paired-cookie"
-    assert service.client.cookies.get("CBS_COM") == "paired-cookie"
+    assert list(service.client.cookies) == []
 
 
 def test_authenticate_uses_cookies_without_pairing_configuration(tmp_path: Path) -> None:
@@ -376,7 +378,7 @@ def test_rejected_paired_catalogue_request_falls_back_and_retries_once(tmp_path:
     assert service.session.cookie_snapshots[2] == {"CBS_COM": "browser-cookie"}
     assert service.session.cookie_snapshots[3] == {"CBS_COM": "browser-cookie"}
     assert service.session.calls[1] == service.session.calls[3]
-    assert service.client.cookies.get("other", domain="example.com") is None
+    assert service.session.cookies.get("other", domain="example.com") is None
 
 
 def test_optional_menu_outage_keeps_cookie_fallback_available(tmp_path: Path) -> None:
@@ -397,12 +399,10 @@ def test_optional_menu_outage_keeps_cookie_fallback_available(tmp_path: Path) ->
         FakeResponse(movie),
     )
     service.endpoints["menu"] = "https://www.paramountplus.com/menu/{show_id}"
-    service._get_params = lambda extra=None: extra or {}
     service.authenticate(browser_cookies("browser-cookie"))
 
-    assert service._fetch_menu("show-1") is None
+    assert service._fetch_menu("show-1").data is None
     assert service.session.cookies.get("CBS_COM") == "paired-cookie"
-    assert service.client.cookies.get("CBS_COM") == "paired-cookie"
     assert service._using_paired_session is True
     assert service._fallback_attempted is False
 
@@ -599,7 +599,6 @@ def test_rejected_cookie_fallback_restores_the_paired_session(tmp_path: Path) ->
         service._get_movie("movie-1")
 
     assert service.session.cookies.get("CBS_COM") == "paired-cookie"
-    assert service.client.cookies.get("CBS_COM") == "paired-cookie"
     assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
 
 
@@ -776,13 +775,18 @@ def test_pairing_preserves_host_only_cookie_scope() -> None:
     assert paired.cookies[0]["domain_specified"] is False
 
 
-def test_saved_session_restores_host_only_cookie_scope() -> None:
-    service = object.__new__(PMTP)
-    service.session = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service._check_login_status = lambda: True
+def _client_for_session(session: object, single: object | None = None) -> ParamountClient:
+    log = SimpleNamespace(debug=lambda *_: None, info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None)
+    client = ParamountClient(session, single or SimpleNamespace(), app_secret="f202c302a39137fc", log=log)
+    client.params = lambda extra=None: dict(extra) if extra else {}
+    return client
 
-    assert service._install_cookie_state(
+
+def test_saved_session_restores_host_only_cookie_scope() -> None:
+    session = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
+    client = _client_for_session(session)
+    client.check_login_status = lambda _url: True
+    jar = cookie_jar_from_state(
         [
             {
                 "name": "CBS_COM",
@@ -795,7 +799,9 @@ def test_saved_session_restores_host_only_cookie_scope() -> None:
             }
         ]
     )
-    restored = next(iter(service.session.cookies))
+    assert jar is not None
+    assert client.install_cookies(jar, status_url="https://www.paramountplus.com/status")
+    restored = next(iter(session.cookies))
     assert restored.domain_specified is False
 
 
@@ -820,10 +826,9 @@ def test_poll_rejects_approval_without_a_paramount_session_cookie() -> None:
 
 
 def test_cookie_fallback_accepts_only_a_logged_in_paramount_session() -> None:
-    service = object.__new__(PMTP)
-    service.session = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service._check_login_status = lambda: True
+    session = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
+    client = _client_for_session(session)
+    client.check_login_status = lambda _url: True
     source: CookieJar = requests.cookies.RequestsCookieJar()
     source.set_cookie(
         requests.cookies.create_cookie(
@@ -834,35 +839,25 @@ def test_cookie_fallback_accepts_only_a_logged_in_paramount_session() -> None:
         )
     )
 
-    assert service._install_cookie_fallback(source) is True
-    assert service.session.cookies.get("CBS_COM") == "browser-cookie"
+    assert client.install_cookies(source, status_url="https://www.paramountplus.com/status") is True
+    assert session.cookies.get("CBS_COM") == "browser-cookie"
 
 
 def test_cookie_fallback_rejects_a_logged_out_paramount_session() -> None:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(FakeResponse({"isLoggedIn": False}))
-    service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
-    service.log = SimpleNamespace(debug=lambda *_: None, info=lambda *_: None)
+    client = _client_for_session(FakeSession(FakeResponse({"isLoggedIn": False})))
     source = requests.cookies.RequestsCookieJar()
     source.set("CBS_COM", "browser-cookie", domain=".paramountplus.com", path="/")
 
-    assert service._install_cookie_fallback(source) is False
+    assert client.install_cookies(source, status_url="https://www.paramountplus.com/status") is False
 
 
 def test_cookie_fallback_surfaces_a_login_status_outage() -> None:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(FakeResponse({}, status_code=503))
-    service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
-    service.log = SimpleNamespace(debug=lambda *_: None, info=lambda *_: None)
+    client = _client_for_session(FakeSession(FakeResponse({}, status_code=503)))
     source = requests.cookies.RequestsCookieJar()
     source.set("CBS_COM", "browser-cookie", domain=".paramountplus.com", path="/")
 
     with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
-        service._install_cookie_fallback(source)
+        client.install_cookies(source, status_url="https://www.paramountplus.com/status")
 
 
 @pytest.mark.parametrize(
@@ -874,16 +869,11 @@ def test_cookie_fallback_surfaces_a_login_status_outage() -> None:
     ids=["401", "200-not-logged-in"],
 )
 def test_cookie_fallback_rejects_an_expired_session(reply: FakeResponse) -> None:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(reply)
-    service.client = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
-    service.log = SimpleNamespace(debug=lambda *_: None, info=lambda *_: None)
+    client = _client_for_session(FakeSession(reply))
     source = requests.cookies.RequestsCookieJar()
     source.set("CBS_COM", "expired", domain=".paramountplus.com", path="/")
 
-    assert service._install_cookie_fallback(source) is False
+    assert client.install_cookies(source, status_url="https://www.paramountplus.com/status") is False
 
 
 def test_region_block_on_login_status_keeps_the_saved_session(tmp_path: Path) -> None:
@@ -914,27 +904,25 @@ def test_region_block_after_repairing_keeps_the_saved_session(tmp_path: Path) ->
 
 
 def test_cookie_fallback_replaces_only_existing_paramount_cookies() -> None:
-    service = object.__new__(PMTP)
-    service.session = SimpleNamespace(cookies=requests.cookies.RequestsCookieJar())
-    service.client = SimpleNamespace(cookies=RnetCookieAdapter(None))
-    service._check_login_status = lambda: True
+    session = SimpleNamespace(cookies=RnetCookieAdapter(None))
+    client = _client_for_session(session)
+    client.check_login_status = lambda _url: True
     existing = requests.cookies.RequestsCookieJar()
     existing.set("CBS_COM", "stale", domain="www.paramountplus.com", path="/")
     existing.set("other", "keep", domain="example.com", path="/")
-    service.client.cookies.update(existing)
+    session.cookies.update(existing)
     source = requests.cookies.RequestsCookieJar()
     source.set("CBS_COM", "current", domain=".paramountplus.com", path="/")
 
-    assert service._install_cookie_fallback(source) is True
-    paramount = [cookie.value for cookie in service.client.cookies.jar if "paramountplus.com" in cookie.domain]
+    assert client.install_cookies(source, status_url="https://www.paramountplus.com/status") is True
+    paramount = [cookie.value for cookie in session.cookies.jar if "paramountplus.com" in cookie.domain]
     assert paramount == ["current"]
-    assert service.client.cookies.get("other", domain="example.com") == "keep"
+    assert session.cookies.get("other", domain="example.com") == "keep"
 
 
 def test_saved_session_rejects_non_paramount_cookie_domains() -> None:
-    service = object.__new__(PMTP)
     with pytest.raises(ValueError, match="saved cookie"):
-        service._install_cookie_state(
+        cookie_jar_from_state(
             [
                 {
                     "name": "CBS_COM",
@@ -971,14 +959,10 @@ def test_malformed_paired_cookies_are_never_saved(tmp_path: Path) -> None:
     assert not session_path.exists()
 
 
-def login_status_service(payload: object) -> PMTP:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(FakeResponse(payload))
-    service.client = FakeSession(FakeResponse(payload))
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
-    service.log = SimpleNamespace(debug=lambda *_: None, info=lambda *_: None)
-    return service
+def login_status_client(payload: object) -> tuple[ParamountClient, FakeSession, FakeSession]:
+    retrying = FakeSession(FakeResponse(payload))
+    single = FakeSession(FakeResponse(payload))
+    return _client_for_session(retrying, single), retrying, single
 
 
 # Shapes from the 2026-11-18 live capture; values are synthetic.
@@ -992,22 +976,23 @@ def login_status_service(payload: object) -> PMTP:
     ids=["captured-logged-out", "success-without-login", "no-login-flag"],
 )
 def test_login_status_requires_isloggedin(payload: dict[str, object]) -> None:
-    assert login_status_service(payload)._check_login_status() is False
+    client, _, _ = login_status_client(payload)
+    assert client.check_login_status("https://www.paramountplus.com/status") is False
 
 
 def test_login_status_accepts_a_captured_valid_session() -> None:
-    service = login_status_service({"isLoggedIn": True, "success": True, "cbsPackageInfo": [{"planType": "ads"}]})
+    client, _, _ = login_status_client({"isLoggedIn": True, "success": True, "cbsPackageInfo": [{"planType": "ads"}]})
 
-    assert service._check_login_status() is True
+    assert client.check_login_status("https://www.paramountplus.com/status") is True
 
 
 def test_login_status_check_goes_through_the_retrying_session() -> None:
-    service = login_status_service({"isLoggedIn": True})
+    client, retrying, single = login_status_client({"isLoggedIn": True})
 
-    service._check_login_status()
+    client.check_login_status("https://www.paramountplus.com/status")
 
-    assert len(service.session.calls) == 1
-    assert service.client.calls == []
+    assert len(retrying.calls) == 1
+    assert single.calls == []
 
 
 def exhausted_retries(status_code: int) -> requests.exceptions.RetryError:
@@ -1022,26 +1007,20 @@ def exhausted_retries(status_code: int) -> requests.exceptions.RetryError:
 def test_login_status_keeps_the_status_after_retries_are_exhausted(
     status_code: int, assert_retryable_outage: Callable[..., None]
 ) -> None:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(exhausted_retries(status_code))
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
+    client = _client_for_session(FakeSession(exhausted_retries(status_code)))
 
     with pytest.raises(ProviderUnavailableError, match=f"HTTP {status_code}") as raised:
-        service._check_login_status()
+        client.check_login_status("https://www.paramountplus.com/status")
 
     assert "SECRETTOKEN" not in str(raised.value)
     assert_retryable_outage(raised.value)
 
 
 def test_login_status_server_error_reply_is_a_retryable_outage(assert_retryable_outage: Callable[..., None]) -> None:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(FakeResponse({}, 520))
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
+    client = _client_for_session(FakeSession(FakeResponse({}, 520)))
 
     with pytest.raises(ProviderUnavailableError, match="HTTP 520") as raised:
-        service._check_login_status()
+        client.check_login_status("https://www.paramountplus.com/status")
 
     assert_retryable_outage(raised.value)
 
@@ -1049,13 +1028,10 @@ def test_login_status_server_error_reply_is_a_retryable_outage(assert_retryable_
 def test_login_status_transport_failure_still_reports_a_failed_request(
     assert_retryable_outage: Callable[..., None],
 ) -> None:
-    service = object.__new__(PMTP)
-    service.session = FakeSession(requests.ConnectionError("no route"))
-    service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
-    service._get_params = lambda extra: extra
+    client = _client_for_session(FakeSession(requests.ConnectionError("no route")))
 
     with pytest.raises(ProviderUnavailableError, match="ConnectionError") as raised:
-        service._check_login_status()
+        client.check_login_status("https://www.paramountplus.com/status")
 
     assert_retryable_outage(raised.value)
 
@@ -1078,7 +1054,7 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
 
     service.authenticate(browser_cookies("browser-cookie"))
 
-    assert service.client.cookies.get("CBS_COM") == "paired-cookie"
+    assert service.session.cookies.get("CBS_COM") == "paired-cookie"
     warnings = [record.getMessage() for record in caplog.records if record.name == "PMTP"]
     assert warnings == [
         "PMTP session could not be stored; this run continues, and the next run renews the saved session "

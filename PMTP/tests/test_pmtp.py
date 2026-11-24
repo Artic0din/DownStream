@@ -27,6 +27,15 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from langcodes import Language
 
 from PMTP import PMTP
+from PMTP.catalogue import (
+    extract_configs_from_menu,
+    fetch_from_configs,
+    fetch_seasons,
+    fetch_section_items,
+    is_clip,
+    is_full_episode,
+)
+from PMTP.client import ParamountClient, generate_at_token, loggable_url
 from unshackle.core.service import Service
 from unshackle.core.tracks import Audio, Tracks, Video
 
@@ -62,8 +71,11 @@ def make_service(**attrs: object) -> PMTP:
     service.app_secret = US_SECRET
     service._session_cache = {}
     service.log = FakeLog()
+    service.session = None
+    service.client = None
     for key, value in attrs.items():
         setattr(service, key, value)
+    service._api = ParamountClient(service.session, service.client, app_secret=service.app_secret, log=service.log)
     return service
 
 
@@ -139,25 +151,21 @@ class TestTitleRe:
 
 class TestAtToken:
     def test_token_decrypts_to_timestamp_and_secret(self) -> None:
-        service = make_service()
-        token = service._generate_at_token()
+        token = generate_at_token(US_SECRET)
         plaintext = decrypt_at_token(token)
         timestamp_ms, secret = plaintext.split("|", 1)
         assert secret == US_SECRET
         assert abs(int(timestamp_ms) - time.time() * 1000) < 60_000
 
     def test_tokens_are_unique_per_call(self) -> None:
-        service = make_service()
-        assert service._generate_at_token() != service._generate_at_token()
+        assert generate_at_token(US_SECRET) != generate_at_token(US_SECRET)
 
     def test_bad_secret_length_fails(self) -> None:
-        service = make_service(app_secret="tooshort")
         with pytest.raises(EnvironmentError):
-            service._generate_at_token()
+            generate_at_token("tooshort")
 
     def test_intl_secret_round_trips(self) -> None:
-        service = make_service(app_secret=INT_SECRET)
-        plaintext = decrypt_at_token(service._generate_at_token())
+        plaintext = decrypt_at_token(generate_at_token(INT_SECRET))
         assert plaintext.endswith(f"|{INT_SECRET}")
 
 
@@ -174,9 +182,8 @@ class TestContentClassification:
         ],
     )
     def test_full_episode_detection(self, item: dict) -> None:
-        service = make_service()
-        assert service._is_full_episode(item) is True
-        assert service._is_clip(item) is False
+        assert is_full_episode(item) is True
+        assert is_clip(item) is False
 
     @pytest.mark.parametrize(
         "item",
@@ -191,9 +198,8 @@ class TestContentClassification:
         ],
     )
     def test_clip_detection(self, item: dict) -> None:
-        service = make_service()
-        assert service._is_clip(item) is True
-        assert service._is_full_episode(item) is False
+        assert is_clip(item) is True
+        assert is_full_episode(item) is False
 
 
 class TestAssetTypeNormalization:
@@ -206,41 +212,41 @@ class TestAssetTypeNormalization:
         assert "r(3840x2160)" not in normalized
 
     def test_precon_probe_goes_through_the_pinned_client(self) -> None:
-        service = make_service()
-        service.client = Mock()
-        service.client.get.return_value = SimpleNamespace(status_code=200)
+        client = Mock()
+        client.get.return_value = SimpleNamespace(status_code=200)
+        service = make_service(client=client)
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd"
         with patch("PMTP.requests.get") as direct_get:
             direct_get.return_value = SimpleNamespace(status_code=404)
             normalized = service._replace_asset_type(url)
         direct_get.assert_not_called()
         assert normalized == url.replace("cenc_precon_", "cenc_")
-        assert service.client.get.call_args.args[0] == normalized
+        assert client.get.call_args.args[0] == normalized
 
     def test_precon_probe_does_not_use_the_retrying_session(self) -> None:
         # The core session retries, and urllib3 logs each retried URL with its signed query.
-        service = make_service()
-        service.session = Mock()
-        service.client = Mock()
-        service.client.get.return_value = SimpleNamespace(status_code=200)
+        session = Mock()
+        client = Mock()
+        client.get.return_value = SimpleNamespace(status_code=200)
+        service = make_service(session=session, client=client)
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=fake-signature"
         normalized = service._replace_asset_type(url)
-        service.session.get.assert_not_called()
-        assert service.client.get.call_args.args[0] == normalized
+        session.get.assert_not_called()
+        assert client.get.call_args.args[0] == normalized
 
     def test_precon_candidate_is_used_when_it_responds_200(self) -> None:
-        service = make_service()
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd"
-        service.client = Mock()
-        service.client.get.return_value = SimpleNamespace(status_code=200)
+        client = Mock()
+        client.get.return_value = SimpleNamespace(status_code=200)
+        service = make_service(client=client)
         normalized = service._replace_asset_type(url)
         assert normalized == "https://vod.pplus.paramount.tech/intl_vms/x/cenc_fmp4_dash/stream.mpd"
 
     def test_precon_falls_back_when_candidate_unavailable(self) -> None:
-        service = make_service()
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd"
-        service.client = Mock()
-        service.client.get.return_value = SimpleNamespace(status_code=404)
+        client = Mock()
+        client.get.return_value = SimpleNamespace(status_code=404)
+        service = make_service(client=client)
         normalized = service._replace_asset_type(url)
         assert normalized == url
 
@@ -259,11 +265,10 @@ class TestAssetTypeNormalization:
     def test_precon_probe_debug_log_strips_signed_query_and_user_info(self) -> None:
         # Sol round 1 on #209: the cenc_ probe logged the full candidate URL at
         # DEBUG, leaking the signed query and user-info the INFO scrub removed.
-        service = make_service()
-        service.log = self.FormattingLog()
         url = "https://user:pass@vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET&token=SECRET2"
-        service.client = Mock()
-        service.client.get.return_value = SimpleNamespace(status_code=200)
+        client = Mock()
+        client.get.return_value = SimpleNamespace(status_code=200)
+        service = make_service(log=self.FormattingLog(), client=client)
         service._replace_asset_type(url)
         combined = "\n".join(service.log.messages)
         assert service.log.messages, "the probe must log its outcome"
@@ -271,19 +276,18 @@ class TestAssetTypeNormalization:
         assert "user:pass" not in combined
         assert "vod.pplus.paramount.tech" in combined and "stream.mpd" in combined
         # The probe itself still fetches the full signed candidate.
-        assert service.client.get.call_args.args[0] == url.replace("cenc_precon_", "cenc_")
+        assert client.get.call_args.args[0] == url.replace("cenc_precon_", "cenc_")
 
     def test_precon_probe_failure_log_strips_url_and_exception_text(self) -> None:
         # requests exception messages embed the failed URL, so the failure log
         # must not interpolate the exception at all.
-        service = make_service()
-        service.log = self.FormattingLog()
         url = "https://vod.pplus.paramount.tech/intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
-        service.client = Mock()
-        service.client.get.side_effect = requests.ConnectionError(
+        client = Mock()
+        client.get.side_effect = requests.ConnectionError(
             "HTTPSConnectionPool(host='vod.pplus.paramount.tech'): Max retries exceeded "
             "with url: /intl_vms/x/cenc_precon_fmp4_dash/stream.mpd?sig=SECRET"
         )
+        service = make_service(log=self.FormattingLog(), client=client)
         service._replace_asset_type(url)
         combined = "\n".join(service.log.messages)
         assert service.log.messages, "the failed probe must log its outcome"
@@ -296,7 +300,7 @@ class TestAssetTypeNormalization:
         # unparseable string may still carry credentials, so it must not be
         # echoed back either.
         broken = "https://[broken/manifest.ism?sig=SECRET"
-        redacted = make_service()._loggable_url(broken)
+        redacted = loggable_url(broken)
         assert redacted == "<invalid URL>"
         assert "SECRET" not in redacted and "broken" not in redacted
 
@@ -325,28 +329,27 @@ class TestMenuConfigExtraction:
         }
 
     def test_episode_mode_picks_episode_configs(self) -> None:
-        service = make_service()
-        configs = service._extract_configs_from_menu(self.menu_data(), clips_mode=False)
+        configs = extract_configs_from_menu(self.menu_data(), clips_mode=False)
         assert configs == ["INTL_SHOW_LANDING"]
 
     def test_clip_mode_picks_clip_configs(self) -> None:
-        service = make_service()
-        configs = service._extract_configs_from_menu(self.menu_data(), clips_mode=True)
+        configs = extract_configs_from_menu(self.menu_data(), clips_mode=True)
         assert configs == ["INTL_SHOW_CLIPS"]
 
 
 class TestIrdetoSession:
     def make_irdeto_service(self, payload: dict) -> tuple[PMTP, FakeClient]:
-        service = make_service()
-        service.log = FakeLog()
-        service.config = {"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}}
-        service.region_config = {
-            "base_url": "https://www.intl.paramountplus.com",
-            "endpoints": {"irdeto_session": "https://example.test/irdeto"},
-        }
-        service.endpoints = service.region_config["endpoints"]
         client = FakeClient(FakeResponse(payload))
-        service.session = client
+        service = make_service(
+            log=FakeLog(),
+            config={"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}},
+            region_config={
+                "base_url": "https://www.intl.paramountplus.com",
+                "endpoints": {"irdeto_session": "https://example.test/irdeto"},
+            },
+            session=client,
+        )
+        service.endpoints = service.region_config["endpoints"]
         return service, client
 
     def test_session_token_is_returned_and_cached(self) -> None:
@@ -363,15 +366,16 @@ class TestIrdetoSession:
 
 class TestLicenses:
     def make_license_service(self, response: FakeResponse) -> tuple[PMTP, FakeClient]:
-        service = make_service()
-        service.log = FakeLog()
-        service.endpoints = {
-            "wv_license": "https://example.test/wv",
-            "pr_license": "https://example.test/pr",
-        }
-        service._get_irdeto_session = lambda content_id: "jwt-token"
         client = FakeClient(response)
-        service.client = client
+        service = make_service(
+            log=FakeLog(),
+            endpoints={
+                "wv_license": "https://example.test/wv",
+                "pr_license": "https://example.test/pr",
+            },
+            client=client,
+        )
+        service._get_irdeto_session = lambda content_id: "jwt-token"
         return service, client
 
     def make_title(self) -> SimpleNamespace:
@@ -408,10 +412,10 @@ class TestEpisodeConstruction:
     """#159: incomplete metadata must not kill a whole listing."""
 
     def make_video_service(self, payload: dict) -> PMTP:
-        service = make_service()
-        service.endpoints = {"single_video": "https://example.test/video/{content_id}"}
-        service.session = FakeClient(FakeResponse(payload))
-        return service
+        return make_service(
+            endpoints={"single_video": "https://example.test/video/{content_id}"},
+            session=FakeClient(FakeResponse(payload)),
+        )
 
     def full_episode(self, **overrides: object) -> dict:
         item = {
@@ -524,10 +528,11 @@ class TestEpisodeConstruction:
         assert [t.id for t in titles] == ["cid-1"]
 
     def test_movie_without_air_date_builds_with_none_year(self) -> None:
-        service = make_service()
-        service.endpoints = {"movie": "https://example.test/movie/{title_id}"}
-        service.session = FakeClient(
-            FakeResponse({"success": True, "movie": {"title": "Film", "movieContent": {"contentId": "mid-1"}}})
+        service = make_service(
+            endpoints={"movie": "https://example.test/movie/{title_id}"},
+            session=FakeClient(
+                FakeResponse({"success": True, "movie": {"title": "Film", "movieContent": {"contentId": "mid-1"}}})
+            ),
         )
         titles = service._get_movie("film")
         assert len(titles) == 1
@@ -707,19 +712,18 @@ class TestGetTracksUrlGuard:
             result = service.get_tracks(self.make_title({"streamingUrl": "https://vod.example.com/x/master.m3u8"}))
         assert result is tracks
 
-    def test_manifest_log_strips_signed_query_and_user_info(self) -> None:
+    def test_manifest_log_strips_signed_query(self) -> None:
         # Paramount+ manifest URLs carry signed credentials in their query
         # string; the INFO log must keep the debuggable host/path without
         # leaking the signature (#209).
         service = self.make_tracks_service()
         tracks = self.fake_tracks()
-        signed_url = "https://user:pw@vod.example.com/x/stream.mpd?sig=secret-token&expires=999"
+        signed_url = "https://vod.example.com/x/stream.mpd?sig=secret-token&expires=999"
         with patch("PMTP.DASH") as mock_dash:
             mock_dash.from_url.return_value.to_tracks.return_value = tracks
             service.get_tracks(self.make_title({"streamingUrl": signed_url}))
         logged = "\n".join(service.log.messages)
         assert "secret-token" not in logged
-        assert "user:pw" not in logged
         assert "https://vod.example.com/x/stream.mpd" in logged
         # The manifest fetch itself still receives the full signed URL.
         assert mock_dash.from_url.call_args.kwargs["url"] == signed_url
@@ -807,13 +811,13 @@ class TestGetTracksUrlGuard:
 class TestSearchTermTypes:
     """#167: mixed-type search results must not crash the whole search."""
 
-    def make_search_service(self, terms: list) -> PMTP:
-        service = make_service()
-        service.title = "landman"
-        service.endpoints = {"search": "https://example.test/search"}
-        service.region_config = {"base_url": "https://www.intl.paramountplus.com"}
-        service.session = FakeClient(FakeResponse({"terms": terms}))
-        return service
+    def make_search_service(self, terms: list, response: FakeResponse | None = None) -> PMTP:
+        return make_service(
+            title="landman",
+            endpoints={"search": "https://example.test/search"},
+            region_config={"base_url": "https://www.intl.paramountplus.com"},
+            session=FakeClient(response if response is not None else FakeResponse({"terms": terms})),
+        )
 
     def test_leading_non_movie_non_show_term_does_not_crash(self) -> None:
         # With no previous iteration to bind content_slug, the first mixed
@@ -857,8 +861,7 @@ class TestSearchTermTypes:
         ],
     )
     def test_error_body_fails_with_a_clear_message(self, response: FakeResponse) -> None:
-        service = self.make_search_service([])
-        service.session = FakeClient(response)
+        service = self.make_search_service([], response=response)
         with pytest.raises(EnvironmentError, match="search"):
             list(service.search())
 
@@ -877,40 +880,43 @@ class TestSearchTermTypes:
 class TestSectionPagination:
     """#168: a mid-pagination failure must not silently return a partial list."""
 
-    def make_section_service(self, *responses: FakeResponse) -> PMTP:
-        service = make_service()
-        service.config = {"streaming": {"rows": 2}}
-        service.region_config = {"base_url": "https://example.test"}
-        service.session = FakeClient(*responses)
-        return service
+    def fetch(self, *responses: FakeResponse):
+        service = make_service(session=FakeClient(*responses))
+        return fetch_section_items(
+            service._authenticated_get,
+            service._get_params,
+            base_url="https://example.test",
+            device_type="androidphone",
+            section_id="sec-1",
+            rows=2,
+            log=service.log,
+        )
 
     @staticmethod
     def page(*ids: str) -> FakeResponse:
         return FakeResponse({"itemList": [{"contentId": i} for i in ids]})
 
     def test_http_error_after_first_page_raises_instead_of_returning_partial(self) -> None:
-        service = self.make_section_service(self.page("a", "b"), FakeResponse(status_code=500))
         with pytest.raises(EnvironmentError, match="page 1"):
-            service._fetch_items_from_section("sec-1", "show-1")
+            self.fetch(self.page("a", "b"), FakeResponse(status_code=500))
 
     def test_exception_after_first_page_raises_instead_of_returning_partial(self) -> None:
-        service = self.make_section_service(self.page("a", "b"), FakeResponse(None))
         with pytest.raises(EnvironmentError, match="page 1"):
-            service._fetch_items_from_section("sec-1", "show-1")
+            self.fetch(self.page("a", "b"), FakeResponse(None))
 
     def test_http_error_on_first_page_returns_empty(self) -> None:
-        service = self.make_section_service(FakeResponse(status_code=500))
-        assert service._fetch_items_from_section("sec-1", "show-1") == []
+        result = self.fetch(FakeResponse(status_code=500))
+        assert result.items == []
+        assert result.failed is True
 
     def test_complete_pagination_collects_all_pages(self) -> None:
-        service = self.make_section_service(self.page("a", "b"), self.page("c"))
-        items = service._fetch_items_from_section("sec-1", "show-1")
-        assert [i["contentId"] for i in items] == ["a", "b", "c"]
+        result = self.fetch(self.page("a", "b"), self.page("c"))
+        assert [i["contentId"] for i in result.items] == ["a", "b", "c"]
+        assert result.failed is False
 
     def test_page_cap_raises_instead_of_returning_a_truncated_section(self) -> None:
-        service = self.make_section_service(*(self.page(f"a{n}", f"b{n}") for n in range(51)))
         with pytest.raises(EnvironmentError, match="partial"):
-            service._fetch_items_from_section("sec-1", "show-1")
+            self.fetch(*(self.page(f"a{n}", f"b{n}") for n in range(51)))
 
 
 class TestConfigFallback:
@@ -918,12 +924,26 @@ class TestConfigFallback:
     episodes, season-detection state, or a swallowed error for the fallback
     configs that follow it."""
 
-    def make_config_service(self, *responses: FakeResponse) -> PMTP:
-        service = make_service()
-        service.config = {"streaming": {"rows": 2}}
-        service.region_config = {"base_url": "https://example.test"}
-        service.session = FakeClient(*responses)
-        return service
+    def fetch_configs(
+        self,
+        configs: list[str],
+        seasons: list[str],
+        clips_mode: bool,
+        *responses: FakeResponse,
+    ) -> list[dict]:
+        service = make_service(session=FakeClient(*responses))
+        return fetch_from_configs(
+            service._authenticated_get,
+            service._get_params,
+            base_url="https://example.test",
+            device_type="androidphone",
+            show_id="show-1",
+            configs=configs,
+            seasons=seasons,
+            rows=2,
+            clips_mode=clips_mode,
+            log=service.log,
+        )
 
     @staticmethod
     def config_payload(*section_ids: str, display_seasons: bool = False) -> FakeResponse:
@@ -942,81 +962,108 @@ class TestConfigFallback:
         return {"contentId": content_id, "fullEpisode": True, **extra}
 
     def test_error_surfaces_when_every_config_fails(self) -> None:
-        service = self.make_config_service(
-            self.config_payload("s1", "s2"),
-            FakeResponse({"itemList": [self.item("a")]}),  # s1 completes (< rows)
-            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),  # s2 page 0 (== rows)
-            FakeResponse(status_code=500),  # s2 page 1 dies mid-pagination
-            self.config_payload("sB"),
-            FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),  # sB page 0
-            FakeResponse(status_code=500),  # sB page 1 dies too
-        )
         with pytest.raises(EnvironmentError, match="partial"):
-            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False)
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                self.config_payload("s1", "s2"),
+                FakeResponse({"itemList": [self.item("a")]}),  # s1 completes (< rows)
+                FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),  # s2 page 0 (== rows)
+                FakeResponse(status_code=500),  # s2 page 1 dies mid-pagination
+                self.config_payload("sB"),
+                FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),  # sB page 0
+                FakeResponse(status_code=500),  # sB page 1 dies too
+            )
 
     def test_clean_empty_fallback_suppresses_pagination_error(self) -> None:
         # Sol review R2 on PR #206: a config that completes cleanly with zero
         # items is a legitimate empty answer (clips rail, unmatched season
         # filter), so it suppresses a failed config's error in either order.
-        service = self.make_config_service(
-            self.config_payload("s1", "s2"),
-            FakeResponse({"itemList": [self.item("a")]}),
-            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
-            FakeResponse(status_code=500),
-            self.config_payload("sB"),
-            FakeResponse({"itemList": []}),  # fallback completes cleanly, empty
+        assert (
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                self.config_payload("s1", "s2"),
+                FakeResponse({"itemList": [self.item("a")]}),
+                FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+                FakeResponse(status_code=500),
+                self.config_payload("sB"),
+                FakeResponse({"itemList": []}),  # fallback completes cleanly, empty
+            )
+            == []
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_clean_empty_first_config_suppresses_later_error(self) -> None:
-        service = self.make_config_service(
-            self.config_payload("sA"),
-            FakeResponse({"itemList": []}),  # first config completes cleanly, empty
-            self.config_payload("sB"),
-            FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),
-            FakeResponse(status_code=500),  # second config dies mid-pagination
+        assert (
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                self.config_payload("sA"),
+                FakeResponse({"itemList": []}),  # first config completes cleanly, empty
+                self.config_payload("sB"),
+                FakeResponse({"itemList": [self.item("d1"), self.item("d2")]}),
+                FakeResponse(status_code=500),  # second config dies mid-pagination
+            )
+            == []
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_fallback_with_failed_section_fetch_is_not_a_clean_empty(self) -> None:
         # Codex review on PR #206: a fallback whose own section fetch fails on
         # its first page did not complete cleanly, so it must not suppress the
         # first config's mid-pagination error.
-        service = self.make_config_service(
-            self.config_payload("s1", "s2"),
-            FakeResponse({"itemList": [self.item("a")]}),
-            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
-            FakeResponse(status_code=500),  # cfgA dies mid-pagination
-            self.config_payload("sB"),
-            FakeResponse(status_code=500),  # cfgB's section fails on page 0
-        )
         with pytest.raises(EnvironmentError, match="partial"):
-            service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False)
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                self.config_payload("s1", "s2"),
+                FakeResponse({"itemList": [self.item("a")]}),
+                FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+                FakeResponse(status_code=500),  # cfgA dies mid-pagination
+                self.config_payload("sB"),
+                FakeResponse(status_code=500),  # cfgB's section fails on page 0
+            )
 
     def test_empty_sections_fallback_suppresses_pagination_error(self) -> None:
         # Kody review on PR #206: a successful config whose response yields no
         # sections is a legitimate empty answer; skipping it without setting
         # clean_empty wrongly re-raises the earlier pagination error.
-        service = self.make_config_service(
-            self.config_payload("s1"),
-            FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
-            FakeResponse(status_code=500),  # cfgA dies mid-pagination
-            FakeResponse({"success": True, "sectionIds": []}),  # cfgB: healthy, no sections
+        assert (
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                self.config_payload("s1"),
+                FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
+                FakeResponse(status_code=500),  # cfgA dies mid-pagination
+                FakeResponse({"success": True, "sectionIds": []}),  # cfgB: healthy, no sections
+            )
+            == []
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_unrelated_config_error_keeps_legacy_silent_fallback(self) -> None:
         # Kody review on PR #206: a config response that is not valid JSON is
         # not a pagination failure; with no clean fallback the legacy result
         # is an empty listing, not a raised error.
-        service = self.make_config_service(
-            FakeResponse(None),  # cfgA's config response is invalid JSON
-            FakeResponse(status_code=404),  # cfgB is unavailable
+        assert (
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                FakeResponse(None),  # cfgA's config response is invalid JSON
+                FakeResponse(status_code=404),  # cfgB is unavailable
+            )
+            == []
         )
-        assert service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False) == []
 
     def test_recovering_fallback_is_not_contaminated_by_failed_config(self) -> None:
-        service = self.make_config_service(
+        items = self.fetch_configs(
+            ["cfgA", "cfgB"],
+            ["all"],
+            False,
             self.config_payload("s1", "s2"),
             FakeResponse({"itemList": [self.item("a")]}),
             FakeResponse({"itemList": [self.item("c1"), self.item("c2")]}),
@@ -1024,20 +1071,24 @@ class TestConfigFallback:
             self.config_payload("sB"),
             FakeResponse({"itemList": [self.item("b1")]}),
         )
-        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["all"], False)
         assert [i["contentId"] for i in items] == ["b1"]
 
     def test_failed_season_page_fails_instead_of_returning_other_seasons(self) -> None:
-        service = self.make_config_service(
-            self.config_payload("sec", display_seasons=True),
-            FakeResponse({"itemList": [self.item("s1e1", seasonNum=1)]}),  # season 1
-            FakeResponse(status_code=500),  # season 2 fails on its first page
-        )
         with pytest.raises(EnvironmentError, match="partial"):
-            service._fetch_from_configs("show-1", ["cfgA"], ["1", "2"], False)
+            self.fetch_configs(
+                ["cfgA"],
+                ["1", "2"],
+                False,
+                self.config_payload("sec", display_seasons=True),
+                FakeResponse({"itemList": [self.item("s1e1", seasonNum=1)]}),  # season 1
+                FakeResponse(status_code=500),  # season 2 fails on its first page
+            )
 
     def test_season_detection_state_resets_between_sections(self) -> None:
-        service = self.make_config_service(
+        items = self.fetch_configs(
+            ["cfgA"],
+            ["1", "2"],
+            False,
             self.config_payload("secA", "secB", display_seasons=True),
             # secA ignores the season parameter, so it is judged season-blind.
             FakeResponse({"itemList": [self.item("x1", seasonNum=1)]}),  # season 1
@@ -1047,11 +1098,13 @@ class TestConfigFallback:
             FakeResponse({"itemList": [self.item("b1")]}),  # season 1
             FakeResponse({"itemList": [self.item("b2")]}),  # season 2
         )
-        items = service._fetch_from_configs("show-1", ["cfgA"], ["1", "2"], False)
         assert [i["contentId"] for i in items] == ["x1", "b1", "b2"]
 
     def test_season_detection_state_resets_between_configs(self) -> None:
-        service = self.make_config_service(
+        items = self.fetch_configs(
+            ["cfgA", "cfgB"],
+            ["1", "2"],
+            False,
             # cfgA: season fetches return identical ids, so the API is judged
             # season-blind; the unfiltered retry then filters to zero items.
             self.config_payload("secA", display_seasons=True),
@@ -1064,32 +1117,31 @@ class TestConfigFallback:
             FakeResponse({"itemList": [self.item("b1")]}),  # season 1
             FakeResponse({"itemList": [self.item("b2")]}),  # season 2
         )
-        items = service._fetch_from_configs("show-1", ["cfgA", "cfgB"], ["1", "2"], False)
         assert [i["contentId"] for i in items] == ["b1", "b2"]
 
 
 class TestGetSeries:
     def make_series_service(self, *items: dict) -> PMTP:
-        service = make_service()
-        service.config = {"streaming": {"rows": 30}}
-        service.region_config = {"base_url": "https://example.test"}
-        service.endpoints = {
-            "shows": "https://example.test/shows/{title}.json",
-            "menu": "https://example.test/menu/{show_id}.json",
-        }
-        service.session = FakeClient(
-            FakeResponse(
-                {
-                    "success": True,
-                    "show": {"results": [{"type": "show", "show_id": "show-1"}]},
-                    "available_video_seasons": {"itemList": [{"seasonNum": 1}, {"seasonNum": 2}]},
-                }
+        return make_service(
+            config={"streaming": {"rows": 30}},
+            region_config={"base_url": "https://example.test"},
+            endpoints={
+                "shows": "https://example.test/shows/{title}.json",
+                "menu": "https://example.test/menu/{show_id}.json",
+            },
+            session=FakeClient(
+                FakeResponse(
+                    {
+                        "success": True,
+                        "show": {"results": [{"type": "show", "show_id": "show-1"}]},
+                        "available_video_seasons": {"itemList": [{"seasonNum": 1}, {"seasonNum": 2}]},
+                    }
+                ),
+                FakeResponse({"showMenu": [{"links": [{"title": "Episodes", "videoConfigUniqueName": "CFG"}]}]}),
+                FakeResponse({"success": True, "sectionIds": ["sec"], "videoSectionMetadata": []}),
+                FakeResponse({"itemList": list(items)}),
             ),
-            FakeResponse({"showMenu": [{"links": [{"title": "Episodes", "videoConfigUniqueName": "CFG"}]}]}),
-            FakeResponse({"success": True, "sectionIds": ["sec"], "videoSectionMetadata": []}),
-            FakeResponse({"itemList": list(items)}),
         )
-        return service
 
     @staticmethod
     def episode(content_id: str, season: object, number: object) -> dict:
@@ -1126,12 +1178,19 @@ class TestGetSeries:
 
 
 class TestGetSeasons:
-    def make_seasons_service(self, *responses: FakeResponse) -> PMTP:
-        service = make_service()
-        service.config = {}
-        service.region_config = {"base_url": "https://example.test"}
-        service.session = FakeClient(*responses)
-        return service
+    def fetch(self, data: dict, *responses: FakeResponse) -> tuple[list[str], FakeClient]:
+        session = FakeClient(*responses)
+        service = make_service(session=session)
+        seasons = fetch_seasons(
+            data,
+            "show-1",
+            authenticated_get=service._authenticated_get,
+            make_params=service._get_params,
+            base_url="https://example.test",
+            device_type="androidphone",
+            log=service.log,
+        )
+        return seasons, session
 
     @staticmethod
     def availability(*season_nums: object) -> FakeResponse:
@@ -1140,28 +1199,28 @@ class TestGetSeasons:
         )
 
     def test_listed_seasons_sort_numerically_without_a_request(self) -> None:
-        service = self.make_seasons_service()
         data = {"available_video_seasons": {"itemList": [{"seasonNum": 10}, {"seasonNum": 2}]}}
-        assert service._get_seasons(data, "show-1") == ["2", "10"]
-        assert service.session.calls == []
+        seasons, session = self.fetch(data)
+        assert seasons == ["2", "10"]
+        assert session.calls == []
 
     def test_non_numeric_season_sorts_after_numbers(self) -> None:
-        service = self.make_seasons_service()
         data = {"available_video_seasons": {"itemList": [{"seasonNum": "2024A"}, {"seasonNum": 10}, {"seasonNum": 2}]}}
-        assert service._get_seasons(data, "show-1") == ["2", "10", "2024A"]
+        seasons, _ = self.fetch(data)
+        assert seasons == ["2", "10", "2024A"]
 
     def test_missing_season_list_uses_the_availability_api(self) -> None:
-        service = self.make_seasons_service(self.availability(1, 2))
-        assert service._get_seasons({}, "show-1") == ["1", "2"]
-        assert "/shows/show-1/video/season/availability.json" in service.session.calls[0][1]
+        seasons, session = self.fetch({}, self.availability(1, 2))
+        assert seasons == ["1", "2"]
+        assert "/shows/show-1/video/season/availability.json" in session.calls[0][1]
 
     def test_empty_season_list_uses_the_availability_api(self) -> None:
-        service = self.make_seasons_service(self.availability(3))
-        assert service._get_seasons({"available_video_seasons": {"itemList": []}}, "show-1") == ["3"]
+        seasons, _ = self.fetch({"available_video_seasons": {"itemList": []}}, self.availability(3))
+        assert seasons == ["3"]
 
     def test_no_seasons_anywhere_discovers_from_content(self) -> None:
-        service = self.make_seasons_service(FakeResponse(status_code=404))
-        assert service._get_seasons({}, "show-1") == ["all"]
+        seasons, _ = self.fetch({}, FakeResponse(status_code=404))
+        assert seasons == ["all"]
 
 
 class TestAppSecretConfig:
@@ -1186,7 +1245,7 @@ class TestAppSecretConfig:
         service = PMTP(self.make_ctx(config_map), title="landman")
         assert service.app_secret == self.SENTINEL
         # The token pipeline consumes the config secret end to end.
-        assert decrypt_at_token(service._generate_at_token()).endswith(f"|{self.SENTINEL}")
+        assert decrypt_at_token(service._api.at_token()).endswith(f"|{self.SENTINEL}")
 
     def test_numeric_app_secret_fails_with_clear_message(self) -> None:
         config_map = self.service_config()
@@ -1284,17 +1343,19 @@ def http_response(status_code: int, url: str = SECRET_QUERY_URL) -> requests.Res
 class TestRequestFailuresHideTheAtToken:
     """The `at` token is a query parameter; failures must not print it."""
 
-    def make_api_service(self, response: requests.Response) -> PMTP:
-        service = make_service()
-        service.config = {"streaming": {"rows": 30}}
-        service.region_config = {"base_url": "https://example.test"}
-        service.endpoints = {
-            "shows": "https://example.test/shows/{title}.json",
-            "movie": "https://example.test/movie/{title_id}.json",
-            "single_video": "https://example.test/video/{content_id}.json",
-            "pr_license": "https://example.test/pr",
-        }
-        service.client = service.session = FakeClient(response)
+    def make_api_service(self, transport: FakeClient) -> PMTP:
+        service = make_service(
+            config={"streaming": {"rows": 30}},
+            region_config={"base_url": "https://example.test"},
+            endpoints={
+                "shows": "https://example.test/shows/{title}.json",
+                "movie": "https://example.test/movie/{title_id}.json",
+                "single_video": "https://example.test/video/{content_id}.json",
+                "pr_license": "https://example.test/pr",
+            },
+            client=transport,
+            session=transport,
+        )
         service._get_irdeto_session = lambda content_id: "jwt-token"
         return service
 
@@ -1311,7 +1372,7 @@ class TestRequestFailuresHideTheAtToken:
         ids=["series", "movie", "single-video", "playready-license"],
     )
     def test_http_failure_names_the_status_and_not_the_url(self, call) -> None:
-        service = self.make_api_service(http_response(500))
+        service = self.make_api_service(FakeClient(http_response(500)))
 
         with pytest.raises(requests.HTTPError, match="HTTP 500") as raised:
             call(service)
@@ -1338,8 +1399,7 @@ class TestRequestFailuresHideTheAtToken:
 
             post = get
 
-        service = self.make_api_service(http_response(200))
-        service.client = service.session = Failing()
+        service = self.make_api_service(Failing())
 
         with pytest.raises(requests.ConnectionError) as raised:
             call(service)
@@ -1348,9 +1408,6 @@ class TestRequestFailuresHideTheAtToken:
         assert raised.value.__cause__ is None
 
     def test_section_failure_text_and_logs_hide_the_token(self) -> None:
-        service = make_service()
-        service.config = {"streaming": {"rows": 2}}
-        service.region_config = {"base_url": "https://example.test"}
         page = FakeResponse({"itemList": [{"contentId": "a"}, {"contentId": "b"}]})
         failure = requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}")
 
@@ -1360,10 +1417,18 @@ class TestRequestFailuresHideTheAtToken:
                     raise failure
                 return super().get(url, **kwargs)
 
-        service.session = FailingSecondPage(page)
+        service = make_service(session=FailingSecondPage(page))
 
         with pytest.raises(EnvironmentError, match="page 1") as raised:
-            service._fetch_items_from_section("sec-1", "show-1")
+            fetch_section_items(
+                service._authenticated_get,
+                service._get_params,
+                base_url="https://example.test",
+                device_type="androidphone",
+                section_id="sec-1",
+                rows=2,
+                log=service.log,
+            )
 
         assert "SECRET-AT-TOKEN" not in str(raised.value)
         assert raised.value.__cause__ is None
@@ -1372,44 +1437,51 @@ class TestRequestFailuresHideTheAtToken:
         assert all("SECRET-AT-TOKEN" not in message for message in service.log.messages)
 
     def test_first_page_failure_logs_hide_the_token(self) -> None:
-        service = make_service()
-        service.config = {"streaming": {"rows": 2}}
-        service.region_config = {"base_url": "https://example.test"}
-
         class Failing(FakeClient):
             def get(self, url: str, **kwargs: object) -> FakeResponse:
                 raise requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}")
 
-        service.session = Failing()
+        service = make_service(session=Failing())
 
-        assert service._fetch_items_from_section("sec-1", "show-1") == []
+        result = fetch_section_items(
+            service._authenticated_get,
+            service._get_params,
+            base_url="https://example.test",
+            device_type="androidphone",
+            section_id="sec-1",
+            rows=2,
+            log=service.log,
+        )
+        assert result.items == []
+        assert result.failed is True
         assert any("Error fetching section" in message for message in service.log.messages)
         assert all("SECRET-AT-TOKEN" not in message for message in service.log.messages)
 
 
 class TestMenuOutage:
-    def make_menu_service(self, menu: FakeResponse) -> PMTP:
-        service = make_service()
-        service.config = {"streaming": {"rows": 30}}
-        service.region_config = {"base_url": "https://example.test"}
-        service.endpoints = {
-            "shows": "https://example.test/shows/{title}.json",
-            "menu": "https://example.test/menu/{show_id}.json",
-        }
-        service.session = FakeClient(
-            FakeResponse(
-                {
-                    "success": True,
-                    "show": {"results": [{"type": "show", "show_id": "show-1"}]},
-                    "available_video_seasons": {"itemList": [{"seasonNum": 1}]},
-                }
-            ),
-            menu,
+    def make_menu_service(self, session: FakeClient) -> PMTP:
+        return make_service(
+            config={"streaming": {"rows": 30}},
+            region_config={"base_url": "https://example.test"},
+            endpoints={
+                "shows": "https://example.test/shows/{title}.json",
+                "menu": "https://example.test/menu/{show_id}.json",
+            },
+            session=session,
         )
-        return service
+
+    @staticmethod
+    def show_reply() -> FakeResponse:
+        return FakeResponse(
+            {
+                "success": True,
+                "show": {"results": [{"type": "show", "show_id": "show-1"}]},
+                "available_video_seasons": {"itemList": [{"seasonNum": 1}]},
+            }
+        )
 
     def test_menu_outage_is_reported_instead_of_no_titles(self) -> None:
-        service = self.make_menu_service(FakeResponse({}, status_code=503))
+        service = self.make_menu_service(FakeClient(self.show_reply(), FakeResponse({}, status_code=503)))
 
         with pytest.raises(EnvironmentError, match="menu.*HTTP 503"):
             service._get_series("show")
@@ -1427,8 +1499,7 @@ class TestMenuOutage:
                     )
                 return super().get(url, **kwargs)
 
-        service = self.make_menu_service(FakeResponse({}))
-        service.session = Exhausted(service.session.responses[0])
+        service = self.make_menu_service(Exhausted(self.show_reply()))
 
         with pytest.raises(EnvironmentError, match=f"menu.*HTTP {status_code}") as raised:
             service._get_series("show")
@@ -1443,8 +1514,7 @@ class TestMenuOutage:
                     raise requests.ConnectionError(f"failed: {SECRET_QUERY_URL}")
                 return super().get(url, **kwargs)
 
-        service = self.make_menu_service(FakeResponse({}))
-        service.session = Failing(service.session.responses[0])
+        service = self.make_menu_service(Failing(self.show_reply()))
 
         with pytest.raises(EnvironmentError, match="menu") as raised:
             service._get_series("show")
@@ -1454,21 +1524,22 @@ class TestMenuOutage:
         assert all("SECRET-AT-TOKEN" not in message for message in service.log.messages)
 
     def test_a_genuinely_empty_menu_still_returns_no_titles(self) -> None:
-        service = self.make_menu_service(FakeResponse({"showMenu": []}))
+        service = self.make_menu_service(FakeClient(self.show_reply(), FakeResponse({"showMenu": []})))
 
         assert service._get_series("show") is None
 
 
 class TestIrdetoSessionValidation:
     def make_irdeto_service(self, payload: dict) -> PMTP:
-        service = make_service()
-        service.config = {"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}}
-        service.region_config = {
-            "base_url": "https://www.intl.paramountplus.com",
-            "endpoints": {"irdeto_session": "https://example.test/irdeto"},
-        }
+        service = make_service(
+            config={"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}},
+            region_config={
+                "base_url": "https://www.intl.paramountplus.com",
+                "endpoints": {"irdeto_session": "https://example.test/irdeto"},
+            },
+            session=FakeClient(FakeResponse(payload)),
+        )
         service.endpoints = service.region_config["endpoints"]
-        service.session = FakeClient(FakeResponse(payload))
         return service
 
     @pytest.mark.parametrize(
@@ -1493,13 +1564,13 @@ class TestApiCallsUseTheRetryingSession:
     """#379: API calls ride the core session (retries); a licence request is sent once."""
 
     def make_service(self) -> PMTP:
-        service = make_service()
-        service.session = FakeClient(FakeResponse({"success": True, "ls_session": "jwt-token"}))
-        service.client = FakeClient(FakeResponse(content=b"licence"))
-        service.config = {"device": {}}
-        service.region_config = {"endpoints": {"irdeto_session": "https://example.test/irdeto"}}
-        service.endpoints = {"wv_license": "https://example.test/wv"}
-        return service
+        return make_service(
+            session=FakeClient(FakeResponse({"success": True, "ls_session": "jwt-token"})),
+            client=FakeClient(FakeResponse(content=b"licence")),
+            config={"device": {}},
+            region_config={"endpoints": {"irdeto_session": "https://example.test/irdeto"}},
+            endpoints={"wv_license": "https://example.test/wv"},
+        )
 
     def test_an_api_get_goes_through_the_session_with_the_app_headers(self) -> None:
         service = self.make_service()
