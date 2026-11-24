@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Generator
 from http.cookiejar import CookieJar
-from typing import Generator, Optional, Union
+from typing import Optional, Union
 from urllib.parse import urljoin
 
 import click

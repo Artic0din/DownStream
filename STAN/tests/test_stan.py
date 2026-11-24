@@ -8,10 +8,11 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 from uuid import UUID
 
 import requests
