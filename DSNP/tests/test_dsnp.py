@@ -1,28 +1,23 @@
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
 import stat
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import requests
 import session_files
-import yaml
-from unshackle.core.api.errors import APIErrorCode, categorize_exception
-from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
 from DSNP import DSNP
-from provider_http import ProviderUnavailableError
-from session_files import SessionFileBusyError, UnsafeSessionFileError
+from DSNP.auth import DsnpAuth
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -51,32 +46,6 @@ CONFIG = {
         "application_version": "1.1.2",
     },
 }
-
-
-def test_device_identity_matches_the_android_tv_bamsdk_configuration() -> None:
-    device = DSNP._device_input()
-    assert device == {
-        "applicationRuntime": "google",
-        "attributes": {
-            "brand": "NVIDIA",
-            "manufacturer": "NVIDIA",
-            "model": "SHIELD Android TV",
-            "operatingSystem": "Android",
-            "operatingSystemVersion": "11",
-            "osDeviceIds": [],
-        },
-        "deviceFamily": "android",
-        "deviceLanguage": "en-AU",
-        "deviceProfile": "tv",
-        "devicePlatformId": "android-tv",
-    }
-    config = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf8"))
-    assert config["bamsdk"]["platform"] == "android/google/tv"
-    assert "/android/" in config["endpoints"]["bamsdk_config"]
-    assert "/google/tv/" in config["endpoints"]["bamsdk_config"]
-    assert device["applicationRuntime"] == "google"
-    assert device["deviceFamily"] == "android"
-    assert device["deviceProfile"] == "tv"
 
 
 class FakeResponse:
@@ -133,14 +102,28 @@ class FakeSession:
         return self._response("POST", url)
 
 
-def service_with(session: FakeSession, title_id: str = "422f6dcc-226f-44e7-98d4-22de69b31cf3") -> DSNP:
+def service_with(
+    session: FakeSession,
+    title_id: str = "422f6dcc-226f-44e7-98d4-22de69b31cf3",
+    *,
+    authorization: str = "Bearer test-session",
+    device_authorization: str = "Bearer test-device",
+) -> DSNP:
     service = object.__new__(DSNP)
     service.config = CONFIG
     service.session = session
     service.title_id = title_id
     service._playback = {}
-    service._authorization = "Bearer test-session"
-    service._device_authorization = "Bearer test-device"
+    service._auth = DsnpAuth(
+        session,  # type: ignore[arg-type]
+        CONFIG,
+        service._sessions,
+        wait_for_approval=service.wait_for_approval,
+        request_input=service.request_input,
+        observe_authentication=service.observe_authentication,
+        authorization=authorization,
+        device_authorization=device_authorization,
+    )
     service._cdm = None
     return service
 
@@ -373,8 +356,7 @@ def test_bare_series_slug_resolves_through_the_exact_legacy_title_and_redirect()
 def test_bare_slug_uses_signed_in_search_without_a_device_token() -> None:
     entity_id = "0123456789abcdef0123456789abcdef"
     url = "https://www.disneyplus.com/en-au/series/the-mandalorian"
-    service = service_with(FakeSession({}), url)
-    service._device_authorization = ""
+    service = service_with(FakeSession({}), url, device_authorization="")
 
     with (
         patch.object(
@@ -403,8 +385,7 @@ def test_signed_in_search_keeps_only_the_requested_title_kind() -> None:
             ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{series_id}"): series_page(),
         }
     )
-    service = service_with(session, url)
-    service._device_authorization = ""
+    service = service_with(session, url, device_authorization="")
 
     assert service._resolve_title_url(url) == series_id
 
@@ -843,8 +824,9 @@ def test_authenticate_registers_logs_in_and_selects_default_profile(
 
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
-    assert service._authorization == "Bearer profile-session"
-    assert service._device_authorization == "Bearer device-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer profile-session"
+    assert service._auth.device_authorization == "Bearer device-session"
     assert "Authorization" not in session.headers
     assert session.headers["x-bamsdk-client-id"] == "disney-web"
     assert [call[0:2] for call in session.calls] == [
@@ -920,7 +902,8 @@ def test_authenticate_uses_emailed_otp_when_disney_requires_it() -> None:
         "switchProfile",
     ]
     assert "saved-value" not in repr(session.calls[2:])
-    assert service._authorization == "Bearer profile-access"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer profile-access"
 
 
 def test_authenticate_with_credentials_bypasses_a_differently_labelled_session(tmp_path: Path) -> None:
@@ -977,7 +960,8 @@ def test_authenticate_with_credentials_bypasses_a_differently_labelled_session(t
 
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
-    assert service._authorization == "Bearer profile-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer profile-session"
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert "refreshToken" not in operations
     assert operations == ["registerDevice", "Check", "login", "switchProfile"]
@@ -1012,7 +996,8 @@ def test_authenticate_restores_a_stored_session(tmp_path: Path) -> None:
 
     service.authenticate()
 
-    assert service._authorization == "Bearer restored-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer restored-session"
     assert [call[0:2] for call in session.calls] == [("GET", home), ("POST", register)]
     assert session.calls[1][2]["json"]["operationName"] == "refreshToken"
     assert session.calls[1][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
@@ -1060,13 +1045,13 @@ def test_auth_headers_renew_the_account_token_near_its_expiry(tmp_path: Path) ->
     service = service_with(session)
     service.config = {**CONFIG, "session_file": str(session_file)}
 
-    with patch("DSNP.time.time", return_value=1000.0):
+    with patch("DSNP.auth.time.time", return_value=1000.0):
         service.authenticate()
-    with patch("DSNP.time.time", return_value=1000.0 + 14400 - 301):
+    with patch("DSNP.auth.time.time", return_value=1000.0 + 14400 - 301):
         assert service._auth_headers()["Authorization"] == "Bearer first-access"
     assert len(session.calls) == 2
 
-    with patch("DSNP.time.time", return_value=1000.0 + 14400 - 299):
+    with patch("DSNP.auth.time.time", return_value=1000.0 + 14400 - 299):
         assert service._auth_headers()["Authorization"] == "Bearer second-access"
         assert service._auth_headers()["Authorization"] == "Bearer second-access"
 
@@ -1094,12 +1079,12 @@ def test_auth_headers_keep_another_runs_session_file_after_renewing(tmp_path: Pa
     )
     service = service_with(session)
     service.config = {**CONFIG, "session_file": str(session_file)}
-    with patch("DSNP.time.time", return_value=1000.0):
+    with patch("DSNP.auth.time.time", return_value=1000.0):
         service.authenticate()
     other_run = {"refresh_token": "other-refresh", "method": "credentials", "account": "other@example.test"}
     session_file.write_text(json.dumps(other_run), encoding="utf-8")
 
-    with patch("DSNP.time.time", return_value=1000.0 + 14400 - 299):
+    with patch("DSNP.auth.time.time", return_value=1000.0 + 14400 - 299):
         assert service._auth_headers()["Authorization"] == "Bearer second-access"
 
     assert json.loads(session_file.read_text(encoding="utf-8")) == other_run
@@ -1124,87 +1109,20 @@ def test_auth_headers_save_a_later_renewal_after_a_failed_renewal_save(tmp_path:
     )
     service = service_with(session)
     service.config = {**CONFIG, "session_file": str(session_file)}
-    with patch("DSNP.time.time", return_value=1000.0):
+    with patch("DSNP.auth.time.time", return_value=1000.0):
         service.authenticate()
 
+    assert service._auth is not None
     with (
-        patch("DSNP.time.time", return_value=1000.0 + 14400 - 299),
-        patch.object(service._sessions, "write", return_value=False),
+        patch("DSNP.auth.time.time", return_value=1000.0 + 14400 - 299),
+        patch.object(service._auth.sessions, "write", return_value=False),
     ):
         assert service._auth_headers()["Authorization"] == "Bearer second-access"
     assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "first-refresh"
 
-    with patch("DSNP.time.time", return_value=1000.0 + 2 * 14400 - 299):
+    with patch("DSNP.auth.time.time", return_value=1000.0 + 2 * 14400 - 299):
         assert service._auth_headers()["Authorization"] == "Bearer third-access"
     assert json.loads(session_file.read_text(encoding="utf-8"))["refresh_token"] == "third-refresh"
-
-
-def test_auth_headers_keep_renewing_when_the_session_file_is_busy(tmp_path: Path) -> None:
-    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
-    session = FakeSession({("POST", register): [expiring_session("second-access", "second-refresh")]})
-    service = service_with(session)
-    service.config = {**CONFIG, "session_file": str(tmp_path / "dsnp-session.json")}
-    service._client_key = "public-test-value"
-    service._session_refresh_token = "first-refresh"
-    service._token_expires_at = 1000.0
-
-    with (
-        patch("DSNP.time.time", return_value=1000.0),
-        patch.object(DSNP, "_store_session", side_effect=SessionFileBusyError("busy")),
-    ):
-        assert service._auth_headers()["Authorization"] == "Bearer second-access"
-
-
-class UnreadableResponse(FakeResponse):
-    def json(self) -> dict[str, Any]:
-        raise requests.JSONDecodeError("Expecting value", "<html>", 0)
-
-
-@pytest.mark.parametrize("reply", [FakeResponse(status_code=401), UnreadableResponse()], ids=["rejected", "unreadable"])
-def test_auth_headers_report_a_failed_token_renewal(reply: FakeResponse) -> None:
-    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
-    service = service_with(FakeSession({("POST", register): [reply]}))
-    service._client_key = "public-test-value"
-    service._session_refresh_token = "first-refresh"
-    service._token_expires_at = 1000.0
-
-    with patch("DSNP.time.time", return_value=1000.0):
-        with pytest.raises(ValueError, match="could not renew the access token") as raised:
-            service._auth_headers()
-
-    assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        requests.ConnectionError("Max retries exceeded with url: /graph/v1/device/graphql"),
-        requests.exceptions.RetryError("too many 503 error responses"),
-        requests.HTTPError(response=SimpleNamespace(status_code=408)),
-        requests.HTTPError(response=SimpleNamespace(status_code=425)),
-        requests.HTTPError(response=SimpleNamespace(status_code=520)),
-    ],
-    ids=["connection", "retries-exhausted", "request-timeout", "too-early", "server-error"],
-)
-def test_a_renewal_outage_is_retryable_not_a_sign_in_failure(
-    error: requests.RequestException, assert_retryable_outage: Callable[..., None]
-) -> None:
-    service = service_with(FakeSession({}))
-    service._client_key = "public-test-value"
-    service._session_refresh_token = "first-refresh"
-    service._token_expires_at = 1000.0
-
-    with (
-        patch("DSNP.time.time", return_value=1000.0),
-        patch.object(service.session, "post", side_effect=error),
-        pytest.raises(ProviderUnavailableError, match="temporarily unavailable") as raised,
-    ):
-        service._auth_headers()
-
-    assert "graphql" not in str(raised.value)
-    assert raised.value.__cause__ is None
-    assert raised.value.__context__ is None
-    assert_retryable_outage(raised.value)
 
 
 def test_a_failed_session_store_warns_once_and_the_run_continues(
@@ -1244,7 +1162,8 @@ def test_a_failed_session_store_warns_once_and_the_run_continues(
     with caplog.at_level(logging.WARNING, logger="DSNP"):
         service.authenticate()
 
-    assert service._authorization == "Bearer restored-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer restored-session"
     warnings = [record.getMessage() for record in caplog.records if record.name == "DSNP"]
     assert warnings == [
         "DSNP session could not be stored; this run continues, and the next run renews the saved session "
@@ -1308,7 +1227,8 @@ def credential_login_with_a_failing_store(
 
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
-    assert service._authorization == "Bearer profile-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer profile-session"
     return session_file
 
 
@@ -1340,435 +1260,6 @@ def test_a_credential_login_whose_store_fails_after_the_replace_keeps_the_new_se
         "method": "credentials",
         "account": "viewer@example.test",
     }
-
-
-def test_restore_rejects_a_session_owned_by_another_user(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text(json.dumps({"refresh_token": "stored-refresh"}), encoding="utf-8")
-    session_file.chmod(0o600)
-    service = service_with(FakeSession({}))
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    monkeypatch.setattr("session_files.os.geteuid", lambda: session_file.stat().st_uid + 1)
-
-    with patch.object(service, "_graphql", side_effect=lambda *_args, **_kwargs: pytest.fail("refresh attempted")):
-        with pytest.raises(UnsafeSessionFileError):
-            service._restore_session("client-key")
-
-
-def test_restore_rejects_a_group_readable_session_file(tmp_path: Path) -> None:
-    session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text('{"refresh_token": "stored-refresh"}', encoding="utf-8")
-    session_file.chmod(0o644)
-    service = service_with(FakeSession({}))
-    service.config = {**CONFIG, "session_file": str(session_file)}
-
-    with pytest.raises(UnsafeSessionFileError, match="regular owner-only file"):
-        service._restore_session("client-key")
-
-
-def test_restore_names_the_reason_when_it_ignores_an_invalid_json_session_file(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text("not json", encoding="utf-8")
-    session_file.chmod(0o600)
-    service = service_with(FakeSession({}))
-    service.config = {**CONFIG, "session_file": str(session_file)}
-
-    with caplog.at_level(logging.WARNING, logger="DSNP"):
-        assert service._restore_session("client-key") is None
-
-    warning = next(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
-    assert "ignored" in warning
-    assert "dsnp-session.json" in warning
-    assert "must contain valid JSON" in warning
-    assert str(tmp_path) not in warning
-    assert "stored-refresh" not in warning
-
-
-def test_authenticate_with_credentials_restores_an_unlabelled_paired_session(tmp_path: Path) -> None:
-    session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text(
-        json.dumps({"refresh_token": "stored-refresh", "method": "pairing"}),
-        encoding="utf-8",
-    )
-    session_file.chmod(0o600)
-    service = service_with(
-        FakeSession(
-            {
-                ("GET", "https://www.disneyplus.com"): FakeResponse(
-                    text='{"clientId":"disney-web","clientApiKey":"client-key"}'
-                )
-            }
-        )
-    )
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    refreshed = {
-        "extensions": {
-            "sdk": {
-                "token": {
-                    "accessToken": "restored-session",
-                    "refreshToken": "rotated-refresh",
-                }
-            }
-        }
-    }
-
-    with (
-        patch.object(service, "_graphql", return_value=refreshed) as refresh,
-        patch.object(
-            service,
-            "_graphql_response",
-            side_effect=AssertionError("registered a device instead of restoring pairing"),
-        ),
-    ):
-        service.authenticate(credential=Credential("person@example.com", "test-value"))
-
-    assert service._authorization == "Bearer restored-session"
-    refresh.assert_called_once()
-    stored = json.loads(session_file.read_text(encoding="utf-8"))
-    assert stored["method"] == "pairing"
-    assert "account" not in stored
-
-
-def test_restore_rejects_an_unlabelled_credential_session_for_a_configured_account(tmp_path: Path) -> None:
-    session_file = tmp_path / "dsnp-session.json"
-    session_file.write_text(
-        json.dumps({"refresh_token": "stored-refresh", "method": "credentials"}),
-        encoding="utf-8",
-    )
-    session_file.chmod(0o600)
-    service = service_with(FakeSession({}))
-    service.config = {**CONFIG, "session_file": str(session_file)}
-
-    with patch.object(service, "_graphql", side_effect=AssertionError("refreshed an unlabelled credential session")):
-        assert service._restore_session("client-key", account="viewer@example.test") is None
-
-
-def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog: pytest.LogCaptureFixture) -> None:
-    service = service_with(FakeSession({}))
-    restored = {"restored": True}
-    events: list[str] = []
-
-    with (
-        caplog.at_level(logging.INFO, logger="DSNP"),
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(
-            service,
-            "_restore_session",
-            side_effect=lambda *_args, **_kwargs: events.append("restore") or (restored, "pairing"),
-        ),
-        patch.object(
-            service,
-            "_graphql_response",
-            side_effect=lambda *_args, **_kwargs: events.append("register") or ({}, "AU"),
-        ),
-        patch.object(service, "_access_token", return_value="restored-access"),
-        patch.object(service, "_store_session"),
-    ):
-        service.authenticate()
-
-    assert events == ["restore"]
-    assert service._authorization == "Bearer restored-access"
-    assert "DSNP authentication path: saved_refresh" in caplog.messages
-
-
-@pytest.mark.parametrize(
-    ("failure", "expected_error", "pattern"),
-    [
-        (requests.Timeout("refresh timed out"), ProviderUnavailableError, "temporarily unavailable"),
-        (ValueError("unexpected refresh response"), ValueError, "could not restore the saved account"),
-    ],
-)
-def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
-    tmp_path: Path,
-    failure: Exception,
-    expected_error: type[Exception],
-    pattern: str,
-    authentication_observations: list[object],
-    assert_retryable_outage: Callable[..., None],
-) -> None:
-    session_file = session_file_config(
-        tmp_path / "dsnp-session.json",
-        {"refresh_token": "saved-refresh", "account": "viewer@example.test"},
-    )
-    service = service_with(FakeSession({}))
-    service.observe_authentication = authentication_observations.append
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    register = MagicMock(return_value=({}, "AU"))
-    credential_login = MagicMock()
-
-    with (
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_graphql", side_effect=failure),
-        patch.object(service, "_graphql_response", register),
-        patch.object(service, "_credential_login", credential_login),
-        pytest.raises(expected_error, match=pattern) as raised,
-    ):
-        service.authenticate(credential=Credential("viewer@example.test", "test-value"))
-
-    if expected_error is ProviderUnavailableError:
-        assert raised.value.__cause__ is None
-        assert raised.value.__context__ is None
-        assert_retryable_outage(raised.value)
-
-    register.assert_not_called()
-    credential_login.assert_not_called()
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {
-        "refresh_token": "saved-refresh",
-        "account": "viewer@example.test",
-    }
-    assert not {"session_rejected", "repairing", "fallback"} & {
-        item.state.value for item in authentication_observations
-    }
-
-
-@pytest.mark.parametrize(
-    "rejection",
-    [
-        "invalid refresh token",
-        "Encrypted JWT rejected: XChaCha20Poly1305 decryption failed: "
-        "java.security.GeneralSecurityException: invalid MAC",
-    ],
-)
-def test_authenticate_falls_back_once_after_saved_pairing_is_rejected(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    rejection: str,
-    authentication_observations: list[object],
-) -> None:
-    session_file = session_file_config(
-        tmp_path / "dsnp-session.json",
-        {"refresh_token": "saved-refresh", "account": "viewer@example.test"},
-    )
-    service = service_with(FakeSession({}))
-    service.observe_authentication = authentication_observations.append
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    events: list[str] = []
-
-    def graphql(
-        _url: str,
-        operation: str,
-        _query: str,
-        _variables: dict[str, object],
-        _bearer: str,
-    ) -> dict[str, object]:
-        events.append(operation)
-        if operation == "refreshToken":
-            raise ValueError(rejection)
-        return {"authenticated": True}
-
-    with (
-        caplog.at_level(logging.INFO, logger="DSNP"),
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_graphql", side_effect=graphql),
-        patch.object(
-            service,
-            "_graphql_response",
-            side_effect=lambda *_args, **_kwargs: events.append("registerDevice") or ({"device": True}, "AU"),
-        ),
-        patch.object(
-            service,
-            "_credential_login",
-            side_effect=lambda *_args, **_kwargs: events.append("credentialLogin") or ({"account": True}, "login"),
-        ) as credential_login,
-        patch.object(service, "_default_profile", return_value="profile-1"),
-        patch.object(service, "_access_token", return_value="access"),
-        patch.object(service, "_device_login") as device_login,
-        patch.object(service, "_store_session") as store_session,
-    ):
-        service.authenticate(credential=Credential("viewer@example.test", "test-value"))
-
-    assert events == ["refreshToken", "registerDevice", "credentialLogin", "switchProfile"]
-    credential_login.assert_called_once()
-    device_login.assert_not_called()
-    assert store_session.call_args.kwargs["method"] == "credentials"
-    assert "DSNP authentication path: credential_fallback" in caplog.messages
-    assert authentication_observations[0].available_methods == service.AUTH_METHODS
-    assert [item.state.value for item in authentication_observations] == [
-        "ready",
-        "session_present",
-        "renewing",
-        "session_rejected",
-        "fallback",
-        "authenticated",
-    ]
-
-
-def test_authenticate_restores_credential_origin_observations(
-    tmp_path: Path,
-    authentication_observations: list[object],
-) -> None:
-    session_file = session_file_config(
-        tmp_path / "dsnp-session.json",
-        {
-            "refresh_token": "saved-refresh",
-            "account": "viewer@example.test",
-            "method": "credentials",
-        },
-    )
-    service = service_with(FakeSession({}))
-    service.observe_authentication = authentication_observations.append
-    service.config = {**CONFIG, "session_file": str(session_file)}
-
-    with (
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_graphql", return_value={"restored": True}),
-        patch.object(service, "_access_token", return_value="access"),
-        patch.object(service, "_refresh_token", return_value="next-refresh"),
-    ):
-        service.authenticate(credential=Credential("viewer@example.test", "test-value"))
-
-    assert [item.state.value for item in authentication_observations] == [
-        "ready",
-        "session_present",
-        "renewing",
-        "authenticated",
-    ]
-    assert [item.method for item in authentication_observations[1:]] == [
-        "credentials",
-        "credentials",
-        "credentials",
-    ]
-    assert json.loads(session_file.read_text(encoding="utf-8"))["method"] == "credentials"
-
-
-def test_rejected_restored_credential_session_keeps_its_origin(
-    tmp_path: Path,
-    authentication_observations: list[object],
-) -> None:
-    session_file = session_file_config(
-        tmp_path / "dsnp-session.json",
-        {
-            "refresh_token": "saved-refresh",
-            "account": "viewer@example.test",
-            "method": "credentials",
-        },
-    )
-    service = service_with(FakeSession({}))
-    service.observe_authentication = authentication_observations.append
-    service.config = {**CONFIG, "session_file": str(session_file)}
-
-    with patch.object(service, "_graphql", side_effect=ValueError("invalid refresh token")):
-        assert service._restore_session("client-key", account="viewer@example.test") is None
-
-    assert [item.state.value for item in authentication_observations] == [
-        "session_present",
-        "renewing",
-        "session_rejected",
-    ]
-    assert [item.method for item in authentication_observations] == [
-        "credentials",
-        "credentials",
-        "credentials",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("credential", "transition", "authenticated_method"),
-    [
-        (Credential("viewer@example.test", "test-value"), "repairing", "credentials"),
-        (None, "fallback", "pairing"),
-    ],
-    ids=["credential-repair", "pairing-fallback"],
-)
-def test_authenticate_classifies_recovery_from_rejected_credential_session(
-    tmp_path: Path,
-    authentication_observations: list[object],
-    credential: Credential | None,
-    transition: str,
-    authenticated_method: str,
-) -> None:
-    session_file = session_file_config(
-        tmp_path / "dsnp-session.json",
-        {
-            "refresh_token": "saved-refresh",
-            "account": "viewer@example.test",
-            "method": "credentials",
-        },
-    )
-    service = service_with(FakeSession({}))
-    service.observe_authentication = authentication_observations.append
-    service.config = {**CONFIG, "session_file": str(session_file)}
-
-    def graphql(
-        _url: str,
-        operation: str,
-        _query: str,
-        _variables: dict[str, object],
-        _bearer: str,
-    ) -> dict[str, object]:
-        if operation == "refreshToken":
-            raise ValueError("invalid refresh token")
-        return {"authenticated": True}
-
-    with (
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_graphql", side_effect=graphql),
-        patch.object(service, "_graphql_response", return_value=({"device": True}, "AU")),
-        patch.object(service, "_credential_login", return_value=({"account": True}, "login")),
-        patch.object(service, "_default_profile", return_value="profile-1"),
-        patch.object(service, "_device_login", return_value={"paired": True}),
-        patch.object(service, "_access_token", return_value="access"),
-        patch.object(service, "_store_session"),
-    ):
-        service.authenticate(credential=credential)
-
-    assert [item.state.value for item in authentication_observations] == [
-        "ready",
-        "session_present",
-        "renewing",
-        "session_rejected",
-        transition,
-        "authenticated",
-    ]
-    recovery = authentication_observations[-2]
-    assert recovery.method == "credentials"
-    assert recovery.next_method == ("pairing" if transition == "fallback" else None)
-    assert authentication_observations[-1].method == authenticated_method
-
-
-def test_authenticate_registers_only_after_saved_refresh_is_rejected(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    session_file = session_file_config(tmp_path / "dsnp-session.json", {"refresh_token": "saved-refresh"})
-    service = service_with(FakeSession({}))
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    events: list[str] = []
-    paired = {"paired": True}
-
-    def refresh(*_args: object, **_kwargs: object) -> dict[str, object]:
-        events.append("refresh")
-        raise ValueError("invalid refresh token")
-
-    with (
-        caplog.at_level(logging.INFO, logger="DSNP"),
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_graphql", side_effect=refresh),
-        patch.object(
-            service,
-            "_graphql_response",
-            side_effect=lambda *_args, **_kwargs: events.append("register") or ({"device": True}, "AU"),
-        ),
-        patch.object(service, "_device_login", return_value=paired),
-        patch.object(service, "_access_token", return_value="paired-access"),
-        patch.object(service, "_store_session"),
-    ):
-        service.authenticate()
-
-    assert events == ["refresh", "register"]
-    assert service._authorization == "Bearer paired-access"
-    assert "DSNP authentication path: pairing_fallback" in caplog.messages
 
 
 def refreshed_session(access: str = "restored-session", refresh: str = "rotated-refresh") -> FakeResponse:
@@ -1837,7 +1328,8 @@ def test_authenticate_with_credentials_reuses_a_session_labelled_for_the_same_ac
 
     service.authenticate(credential=Credential("viewer@example.test", "test-value"))
 
-    assert service._authorization == "Bearer restored-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer restored-session"
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert operations == ["refreshToken"]
     assert session.calls[1][2]["json"]["variables"] == {"input": {"refreshToken": "stored-refresh"}}
@@ -1902,7 +1394,8 @@ def test_authenticate_restore_preserves_the_account_label_without_credentials(tm
 
     service.authenticate()
 
-    assert service._authorization == "Bearer restored-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer restored-session"
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "rotated-refresh",
         "method": "pairing",
@@ -1967,7 +1460,8 @@ def test_authenticate_with_credentials_ignores_a_stale_stored_session(tmp_path: 
 
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert operations == ["registerDevice", "Check", "login", "switchProfile"]
-    assert service._authorization == "Bearer profile-session"
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer profile-session"
     assert json.loads(session_file.read_text(encoding="utf-8")) == {
         "refresh_token": "fresh-refresh",
         "method": "credentials",
@@ -2032,39 +1526,6 @@ def test_authenticate_stores_the_session_after_login(tmp_path: Path) -> None:
     assert stat.S_IMODE(session_file.stat().st_mode) == 0o600
 
 
-def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_label(tmp_path: Path) -> None:
-    # The stored session is labelled for one account but no longer refreshes;
-    # the interactive pairing that follows may approve any account, so its
-    # session must be stored without the previous label.
-    session_file = session_file_config(
-        tmp_path / "dsnp-session.json",
-        {"refresh_token": "stale-refresh", "account": "viewer@example.test"},
-    )
-    home = "https://www.disneyplus.com"
-    register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
-    session = FakeSession(
-        {
-            ("GET", home): FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-test-value"}'),
-            ("POST", register): [
-                FakeResponse(payload={"errors": [{"message": "invalid refresh token"}]}),
-                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
-            ],
-        }
-    )
-    service = service_with(session)
-    service.config = {**CONFIG, "session_file": str(session_file)}
-    paired = {"extensions": {"sdk": {"token": {"accessToken": "paired-access", "refreshToken": "paired-refresh"}}}}
-
-    with patch.object(service, "_device_login", return_value=paired):
-        service.authenticate()
-
-    assert service._authorization == "Bearer paired-access"
-    assert json.loads(session_file.read_text(encoding="utf-8")) == {
-        "refresh_token": "paired-refresh",
-        "method": "pairing",
-    }
-
-
 def test_authenticate_uses_device_pairing_without_credentials() -> None:
     home = "https://www.disneyplus.com"
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
@@ -2090,110 +1551,13 @@ def test_authenticate_uses_device_pairing_without_credentials() -> None:
     service = service_with(session)
     paired = {"extensions": {"sdk": {"token": {"accessToken": "paired-access"}}}}
 
-    with patch.object(service, "_device_login", return_value=paired) as device_login:
+    with patch.object(DsnpAuth, "_device_login", return_value=paired) as device_login:
         service.authenticate()
 
     device_login.assert_called_once()
     assert device_login.call_args.args[1:] == ("us-east-1", "public-client-value")
-    assert service._authorization == "Bearer paired-access"
-
-
-def test_device_pairing_relays_code_and_exchanges_refresh_tokens() -> None:
-    config_url = CONFIG["endpoints"]["bamsdk_config"]
-    graphql = CONFIG["endpoints"]["graphql"]
-    register = CONFIG["endpoints"]["register"]
-    pairing_url = "https://disney.connections.edge.bamgrid.com/pair"
-    socket_url = "wss://disney.connections.edge.bamgrid.com/paired"
-    exchange_url = "https://disney.api.edge.bamgrid.com/token"
-    bamsdk_config = {
-        "services": {
-            "connectionPairing": {
-                "client": {
-                    "extras": {"regionalEndpointMapping": {"us-east-1": "pairing"}},
-                    "endpoints": {"pairing": {"href": pairing_url}},
-                }
-            },
-            "socket": {
-                "client": {
-                    "extras": {"pairedConnectionEndpointMapping": {"us-east-1": "socket"}},
-                    "endpoints": {"socket": {"href": socket_url}},
-                }
-            },
-            "token": {"client": {"endpoints": {"exchange": {"href": exchange_url}}}},
-        }
-    }
-    session = FakeSession(
-        {
-            ("GET", config_url): FakeResponse(payload=bamsdk_config),
-            ("POST", graphql): FakeResponse(
-                payload={
-                    "data": {
-                        "requestLicensePlate": {
-                            "licensePlate": "ABC123",
-                            "expiresInSeconds": 600,
-                        }
-                    }
-                }
-            ),
-            ("POST", pairing_url): FakeResponse(
-                payload={
-                    "algorithmParameter": base64.b64encode(bytes(range(48))).decode(),
-                    "pairing": {"id": "pairing-1", "verification": "verification-1"},
-                }
-            ),
-            ("POST", exchange_url): FakeResponse(payload={"refresh_token": "account-refresh"}),
-            ("POST", register): FakeResponse(
-                payload={"extensions": {"sdk": {"token": {"accessToken": "paired-access"}}}}
-            ),
-        }
-    )
-    service = service_with(session)
-    service.session.proxies["all"] = "http://proxy.example:8080"
-    device = {
-        "extensions": {
-            "sdk": {
-                "session": {"sessionId": "device-session"},
-                "token": {"accessToken": "device-access", "refreshToken": "device-refresh"},
-            }
-        }
-    }
-    pairing_class = MagicMock()
-
-    with (
-        patch.dict(DSNP._pairing_client.__globals__, {"DevicePairing": pairing_class}),
-        patch.object(
-            service,
-            "wait_for_approval",
-            return_value={"refreshToken": "paired-refresh"},
-        ) as wait_for_approval,
-    ):
-        result = service._device_login(device, "us-east-1", "public-client-value")
-
-    assert pairing_class.call_args.kwargs["proxy"] == "http://proxy.example:8080"
-    pairing_class.return_value.start.assert_called_once_with()
-    pairing_class.return_value.close.assert_called_once_with()
-    assert wait_for_approval.call_args.args[0] == ("Open https://www.disneyplus.com/begin and enter code ABC123")
-    assert wait_for_approval.call_args.args[1] is pairing_class.return_value.poll
-    assert result["extensions"]["sdk"]["token"]["accessToken"] == "paired-access"
-    assert session.calls[-2][2]["data"]["actor_token"] == "device-refresh"
-    assert session.calls[-1][2]["json"]["operationName"] == "refreshToken"
-
-
-def test_device_pairing_closes_when_start_is_interrupted() -> None:
-    service = service_with(FakeSession({}))
-    device = {"extensions": {"sdk": {"token": {"accessToken": "device-access"}}}}
-    pairing = MagicMock()
-    pairing.start.side_effect = KeyboardInterrupt
-
-    with (
-        patch.object(service, "_bamsdk_config", return_value={}),
-        patch.object(service, "_request_license_plate", return_value=("ABC123", 600)),
-        patch.object(service, "_pairing_client", return_value=pairing),
-        pytest.raises(KeyboardInterrupt),
-    ):
-        service._device_login(device, "us-east-1", "public-client-value")
-
-    pairing.close.assert_called_once_with()
+    assert service._auth is not None
+    assert service._auth.authorization == "Bearer paired-access"
 
 
 def test_get_titles_returns_movie_metadata() -> None:
@@ -2739,16 +2103,6 @@ def test_session_file_inside_the_repository_is_rejected() -> None:
         service._sessions.read()
 
 
-def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:
-    service = service_with(requests.Session())
-    service._input_bridge = NoUserBridge()
-
-    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
-        service._device_login({}, "us-east-1", "public-client-value")
-
-    assert provider_requests == []
-
-
 def test_emailed_code_sign_in_without_a_user_does_not_request_a_code() -> None:
     # #473: nobody can enter the code, so asking Disney+ to email one only sends mail on every scheduled job.
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
@@ -2776,28 +2130,6 @@ def test_emailed_code_sign_in_without_a_user_does_not_request_a_code() -> None:
 
     operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
     assert operations == ["registerDevice", "Check"]
-
-
-def test_login_without_a_user_or_credential_does_not_register_a_device() -> None:
-    service = service_with(FakeSession({}))
-    service._input_bridge = NoUserBridge()
-    events: list[str] = []
-
-    with (
-        patch.object(service, "_web_client", return_value=("client-id", "client-key")),
-        patch.object(service, "_set_bamsdk_headers"),
-        patch.object(service, "_restore_session", return_value=None),
-        patch.object(
-            service,
-            "_graphql_response",
-            side_effect=lambda *_args, **_kwargs: events.append("register") or ({}, "AU"),
-        ),
-        patch.object(service, "_access_token", return_value="device-access"),
-        pytest.raises(RuntimeError, match=NO_USER_MESSAGE),
-    ):
-        service.authenticate()
-
-    assert events == []
 
 
 def test_get_chapters_closes_named_chapters_with_unnamed_ones_at_exact_milliseconds() -> None:

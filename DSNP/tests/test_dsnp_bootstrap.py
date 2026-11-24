@@ -173,37 +173,81 @@ def test_bootstrap_force_keeps_the_existing_session_when_pairing_stores_nothing(
     assert target.read_text(encoding="utf-8") == '{"refresh_token": "existing"}'
 
 
-def test_run_pairing_wires_the_attributes_wait_for_approval_needs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_run_pairing_wires_approval_waiter_through_dsnp_auth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """run_pairing bypasses Service.__init__ with object.__new__; the instance
-    must still carry the attributes the pairing path touches. Regression: the
-    real device-pairing run crashed in wait_for_approval on self.log (and
-    self._input_bridge was next)."""
-    from DSNP import DSNP as DSNPService
+    """run_pairing drives DsnpAuth directly and wires a terminal approval waiter
+    that shows and clears ApprovalNotice while logging progress under DSNP."""
+    from DSNP.auth import DsnpAuth
 
     seen: dict[str, object] = {}
 
-    def fake_authenticate(self) -> None:
-        seen["log_name"] = self.log.name
-        seen["approval"] = self.wait_for_approval("approve", lambda: "paired", timeout=5, interval=0)
+    def fake_authenticate(self: DsnpAuth) -> None:
+        assert self._wait_for_approval is not None
+        seen["approval"] = self._wait_for_approval("approve", lambda: "paired", timeout=5, interval=0)
 
-    monkeypatch.setattr(DSNPService, "authenticate", fake_authenticate)
+    monkeypatch.setattr(DsnpAuth, "authenticate", fake_authenticate)
 
     from unshackle.core.console import set_approval_handler
 
     approvals = []
     set_approval_handler(approvals.append)
     try:
-        bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
+        with caplog.at_level(logging.INFO, logger="DSNP"):
+            bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
     finally:
         set_approval_handler(None)
 
-    assert seen == {"log_name": "DSNP", "approval": "paired"}
+    assert seen == {"approval": "paired"}
+    assert "Waiting for device approval" in caplog.messages
     assert len(approvals) == 2
     assert approvals[0] is not None
     assert approvals[0].message == "approve"
     assert approvals[1] is None
+
+
+def test_wait_for_approval_retries_then_clears_notice_on_approval_timeout_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unshackle.core.console import set_approval_handler
+
+    approvals: list[object] = []
+    sleeps: list[float] = []
+    now = [100.0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(bootstrap.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(bootstrap.time, "sleep", fake_sleep)
+    set_approval_handler(approvals.append)
+    try:
+        # Pending check sleeps once, then returns the approved value and clears the notice.
+        checks = iter([None, "approved"])
+        assert bootstrap._wait_for_approval("enter code", lambda: next(checks), timeout=5, interval=1) == "approved"
+        assert sleeps == [1]
+        assert len(approvals) == 2 and approvals[0] is not None and approvals[1] is None
+
+        # Deadline exhaustion raises TimeoutError and still clears the notice.
+        approvals.clear()
+        sleeps.clear()
+        with pytest.raises(TimeoutError, match="No approval within 2s"):
+            bootstrap._wait_for_approval("enter code", lambda: None, timeout=2, interval=1)
+        assert sleeps == [1]
+        assert len(approvals) == 2 and approvals[0] is not None and approvals[1] is None
+
+        # An error inside check() propagates and still clears the notice.
+        approvals.clear()
+
+        def failing_check() -> None:
+            raise RuntimeError("socket dropped")
+
+        with pytest.raises(RuntimeError, match="socket dropped"):
+            bootstrap._wait_for_approval("enter code", failing_check, timeout=5, interval=1)
+        assert len(approvals) == 2 and approvals[0] is not None and approvals[1] is None
+    finally:
+        set_approval_handler(None)
 
 
 def test_bootstrap_makes_the_pairing_log_visible(tmp_path: Path) -> None:
@@ -339,15 +383,139 @@ def test_bootstrap_removes_the_temporary_lock_file_when_pairing_fails(tmp_path: 
 
 
 def test_run_pairing_uses_the_service_session_with_its_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from DSNP import DSNP as DSNPService
+    from DSNP.auth import DsnpAuth
 
     seen: list[object] = []
-    monkeypatch.setattr(DSNPService, "authenticate", lambda self: seen.append(self.session))
+    monkeypatch.setattr(DsnpAuth, "authenticate", lambda self: seen.append(self.session))
 
     bootstrap.run_pairing({"session_file": str(tmp_path / "dsnp-session.json")})
 
     (session,) = seen
     assert isinstance(session, TimeoutSession)
+
+
+def test_bootstrap_runs_real_dsnp_auth_and_publishes_the_paired_refresh_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end wiring check: bootstrap.main -> run_pairing -> DsnpAuth.authenticate
+    writes the refresh token to the temporary session_file and publishes it to --output."""
+    import base64
+    from types import SimpleNamespace
+
+    from unshackle.core.console import set_approval_handler
+    from unshackle.core.service import Service
+
+    from DSNP import auth as dsnp_auth
+
+    pairing_url = "https://disney.connections.edge.bamgrid.com/pair"
+    socket_url = "wss://disney.connections.edge.bamgrid.com/paired"
+    exchange_url = "https://disney.api.edge.bamgrid.com/token"
+    bamsdk_config = {
+        "services": {
+            "connectionPairing": {
+                "client": {
+                    "extras": {"regionalEndpointMapping": {"us-east-1": "pairing"}},
+                    "endpoints": {"pairing": {"href": pairing_url}},
+                }
+            },
+            "socket": {
+                "client": {
+                    "extras": {"pairedConnectionEndpointMapping": {"us-east-1": "socket"}},
+                    "endpoints": {"socket": {"href": socket_url}},
+                }
+            },
+            "token": {"client": {"endpoints": {"exchange": {"href": exchange_url}}}},
+        }
+    }
+
+    class FakeResponse:
+        def __init__(self, *, payload: object = None, text: str = "", headers: dict[str, str] | None = None) -> None:
+            self._payload = payload
+            self.text = text
+            self.headers = headers or {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> object:
+            return self._payload
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.proxies: dict[str, str] = {}
+            self.closed = False
+            self.register_replies = [
+                FakeResponse(
+                    payload={
+                        "extensions": {
+                            "sdk": {
+                                "session": {"sessionId": "device-session"},
+                                "token": {"accessToken": "device-access", "refreshToken": "device-refresh"},
+                            }
+                        }
+                    },
+                    headers={"x-bamtech-region": "us-east-1"},
+                ),
+                FakeResponse(
+                    payload={
+                        "extensions": {
+                            "sdk": {"token": {"accessToken": "paired-access", "refreshToken": "paired-account-refresh"}}
+                        }
+                    }
+                ),
+            ]
+
+        def get(self, url: str, **_kwargs: object) -> FakeResponse:
+            if url.endswith("prod.json"):
+                return FakeResponse(payload=bamsdk_config)
+            return FakeResponse(text='{"clientId":"disney-web","clientApiKey":"public-client-value"}')
+
+        def post(self, url: str, **_kwargs: object) -> FakeResponse:
+            if url.endswith("/device/graphql"):
+                return self.register_replies.pop(0)
+            if url.endswith("/public/graphql"):
+                return FakeResponse(
+                    payload={"data": {"requestLicensePlate": {"licensePlate": "XYZ789", "expiresInSeconds": 60}}}
+                )
+            if url == pairing_url:
+                return FakeResponse(
+                    payload={
+                        "algorithmParameter": base64.b64encode(bytes(range(48))).decode(),
+                        "pairing": {"id": "pairing-1", "verification": "verification-1"},
+                    }
+                )
+            if url == exchange_url:
+                return FakeResponse(payload={"refresh_token": "exchanged-refresh"})
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_session = FakeSession()
+    fake_pairing = SimpleNamespace(
+        start=lambda: None,
+        poll=lambda: {"refreshToken": "paired-socket-refresh"},
+        close=lambda: None,
+    )
+    monkeypatch.setattr(Service, "get_session", staticmethod(lambda: fake_session))
+    monkeypatch.setattr(dsnp_auth, "DevicePairing", lambda **_kwargs: fake_pairing)
+
+    approvals: list[object] = []
+    set_approval_handler(approvals.append)
+    target = tmp_path / "dsnp-session.json"
+    try:
+        assert bootstrap.main(["--output", str(target)]) == 0
+    finally:
+        set_approval_handler(None)
+
+    assert fake_session.closed is True
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "refresh_token": "paired-account-refresh",
+        "method": "pairing",
+    }
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert len(approvals) == 2 and approvals[0] is not None and approvals[1] is None
 
 
 def test_bootstrap_stores_the_output_with_private_permissions(tmp_path: Path) -> None:

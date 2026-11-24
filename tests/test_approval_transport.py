@@ -55,8 +55,12 @@ def test_durable_log_guard_recognizes_disney_license_plate() -> None:
 
 @pytest.mark.parametrize("service", PAIRING_SERVICES)
 def test_pairing_approval_uses_only_the_transient_core_channel(service: str) -> None:
-    tree = ast.parse((ROOT / service / "__init__.py").read_text(encoding="utf-8"))
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    calls = [
+        node
+        for path in sorted((ROOT / service).glob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+    ]
 
     assert sum(_called_name(call) == "wait_for_approval" for call in calls) == 1
     assert not [call for call in calls if _called_name(call) in DURABLE_SINKS and _reads_approval_secret(call)]

@@ -21,35 +21,68 @@ import logging
 import os
 import stat
 import sys
+import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 from session_files import SessionFileBusyError, SessionStore
 
+from .auth import DsnpAuth
+
 # Bounded so a stuck lock holder cannot stall a finished pairing for the shared 31-minute default.
 PUBLISH_LOCK_WAIT_SECONDS = 60.0
+T = TypeVar("T")
+
+
+def _wait_for_approval(
+    message: str,
+    check: Callable[[], T | None],
+    *,
+    timeout: float,
+    interval: float = 3.0,
+) -> T:
+    """Display a transient approval notice in the terminal and poll until approved or timed out."""
+    from unshackle.core.approval import ApprovalNotice
+    from unshackle.core.console import show_approval
+
+    logging.getLogger("DSNP").info("Waiting for device approval")
+    show_approval(ApprovalNotice(message))
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            result = check()
+            if result is not None:
+                return result
+            if time.monotonic() + interval >= deadline:
+                raise TimeoutError(f"No approval within {timeout:.0f}s")
+            time.sleep(interval)
+    finally:
+        show_approval(None)
 
 
 def run_pairing(config: dict) -> None:
-    """Drive the real adapter through device pairing; it stores the session."""
+    """Drive Disney+ device pairing directly through DsnpAuth; it stores the session."""
     import yaml
-
-    from . import DSNP
+    from unshackle.core.service import Service
 
     config_path = Path(__file__).with_name("config.yaml")
     merged = {**yaml.safe_load(config_path.read_text(encoding="utf-8")), **config}
-    instance = object.__new__(DSNP)
-    instance.config = merged
-    instance.session = DSNP.get_session()
-    instance._playback = {}
-    instance._authorization = ""
-    instance._device_authorization = ""
-    # Service.__init__ is bypassed above, so provide the attributes it would
-    # set that the pairing path touches: wait_for_approval reads self.log and
-    # self._input_bridge.
-    instance.log = logging.getLogger(DSNP.__name__)
-    instance._input_bridge = None
-    instance.authenticate()
+    session_file = merged.get("session_file")
+    if not isinstance(session_file, (str, Path)) or not session_file:
+        raise ValueError("Configure services.DSNP.session_file before pairing DSNP")
+    session = Service.get_session()
+    try:
+        auth = DsnpAuth(
+            session,
+            merged,
+            SessionStore.for_path(session_file, provider="DSNP", recover_corrupt=True),
+            wait_for_approval=_wait_for_approval,
+        )
+        auth.authenticate()
+    finally:
+        session.close()
 
 
 def main(argv: list[str] | None = None, *, runner=run_pairing) -> int:
