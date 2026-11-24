@@ -25,10 +25,11 @@ from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
-from unshackle.core.session import MaxRetriesError, RnetResponse, RnetSession, failure_reason, session
+from unshackle.core.session import RnetResponse, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
+from provider_http import ProviderRequestError, clone_session, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError as _SessionFileBusyError,
@@ -88,17 +89,6 @@ def require_string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Binge returned invalid {name}")
     return value
-
-
-def _transport_failure(error: BaseException) -> str:
-    """Word a transport failure without its URL, so the API and the scheduler still sort it correctly."""
-    # rnet reports a proxy that refuses or drops the tunnel as a plain connection error, and says so only in
-    # the "source" part after the request URL. The URL itself can contain "proxy", so it is left out.
-    diagnosis = str(error.__cause__ or error).partition('", source: ')[2].lower()
-    if "tunnel" in diagnosis or "proxy" in diagnosis:
-        return "proxy tunnel failed"
-    # "temporarily unavailable" is what the API and the scheduler retry.
-    return f"temporarily unavailable ({failure_reason(error)})"
 
 
 class BINGE(Service):
@@ -179,10 +169,15 @@ class BINGE(Service):
             request_args["json"] = payload
         if max_retries is not None:
             request_args["max_retries"] = max_retries
-        try:
-            return self.session.request(method, endpoint, **request_args)
-        except (requests.RequestException, MaxRetriesError) as error:
-            raise ValueError(f"Binge request failed: {_transport_failure(error)}") from None
+        return provider_request(
+            self.session,
+            method,
+            endpoint,
+            service="Binge",
+            operation="request",
+            raise_on_outage=True,
+            **request_args,
+        )
 
     @staticmethod
     def _decode(response: requests.Response | RnetResponse) -> JsonObject:
@@ -333,7 +328,7 @@ class BINGE(Service):
             raise
         except _SessionFileLockError:
             raise
-        except (ValueError, requests.RequestException):
+        except (ValueError, requests.RequestException, ProviderRequestError):
             raise
         except OSError as error:
             # #169: the refreshed token is already in memory; a failed write
@@ -351,7 +346,7 @@ class BINGE(Service):
                 return
             ensure_user_present(self._input_bridge)
             self.device_id = str(uuid.uuid4())
-            pairing_session = requests.Session()
+            pairing_session = self._pairing_session()
             try:
                 pairing = self._device_pairing(pairing_session)
                 pairing.start()
@@ -385,16 +380,17 @@ class BINGE(Service):
         self._sessions.clear_unsaved()
         return True
 
-    def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
-        pairing_session.proxies.update(self.session.proxies)
-        pairing_session.trust_env = bool(getattr(self.session, "trust_env", False))
+    def _pairing_session(self) -> requests.Session:
         client = require_object(self.config.get("client"), "client configuration")
-        pairing_session.headers.update(
-            {
+        return clone_session(
+            self.session,
+            headers={
                 "User-Agent": require_string(client.get("user_agent"), "user agent"),
                 "X-BRAND": "binge",
-            }
+            },
         )
+
+    def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
         auth = require_object(self.config.get("auth"), "authentication configuration")
         return DevicePairing(
             pairing_session,
@@ -857,18 +853,20 @@ class BINGE(Service):
             or (hostname != "indazn.com" and not hostname.endswith(".indazn.com"))
         ):
             raise ValueError("Binge returned an unsupported licence endpoint")
-        try:
-            response = self.session.post(
-                licence_url,
-                data=challenge,
-                headers={
-                    "X-BRAND": "binge",
-                    "X-DAZNID": require_string(self.dazn_id, "session user"),
-                },
-                timeout=30,
-            )
-        except (requests.RequestException, MaxRetriesError) as error:
-            raise ValueError(f"Binge licence request failed: {_transport_failure(error)}") from None
+        response = provider_request(
+            self.session,
+            "POST",
+            licence_url,
+            service="Binge",
+            operation="licence request",
+            raise_on_outage=True,
+            data=challenge,
+            headers={
+                "X-BRAND": "binge",
+                "X-DAZNID": require_string(self.dazn_id, "session user"),
+            },
+            timeout=30,
+        )
         if response.status_code != 200:
             raise ValueError("Binge licence request was denied")
         return response.content

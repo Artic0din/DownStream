@@ -8,10 +8,11 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from provider_http import poll_request, raise_if_outage, request
+
 
 JsonObject = dict[str, object]
 DENIED_STATUSES = {400, 401, 403, 422}
-TRANSIENT_POLL_STATUSES = {408, 425, 429}
 
 
 class RefreshDeniedError(ValueError):
@@ -74,14 +75,16 @@ class DevicePairing:
         self.interval = 0
 
     def start(self) -> None:
-        try:
-            response = self._session.post(
-                urljoin(f"{self._login_url}/", "api/device/code"),
-                params={"client_id": self._client_id},
-                timeout=10,
-            )
-        except requests.RequestException:
-            raise ValueError("9Now pairing request failed") from None
+        response = request(
+            self._session,
+            "POST",
+            urljoin(f"{self._login_url}/", "api/device/code"),
+            service="9Now",
+            operation="pairing request",
+            raise_on_outage=True,
+            params={"client_id": self._client_id},
+            timeout=10,
+        )
         payload = self._response(response, "pairing response")
         self.code = _string(payload.get("auth_code"), "approval code")
         self.device_code = _string(payload.get("device_code"), "device code")
@@ -91,23 +94,21 @@ class DevicePairing:
     def poll(self) -> PairedSession | None:
         if not self.code or not self.device_code:
             raise ValueError("9Now pairing has not started")
-        try:
-            response = self._session.get(
-                urljoin(f"{self._login_url}/", "api/device/token"),
-                params={
-                    "auth_code": self.code,
-                    "device_code": self.device_code,
-                    "client_id": self._client_id,
-                    "response_types": "id_token",
-                },
-                timeout=10,
-            )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
-            # Not transient: polling again cannot help, and the message carries no URL.
-            raise ValueError("9Now pairing status request failed") from None
-        except requests.RequestException:
-            return None
-        if response.status_code in TRANSIENT_POLL_STATUSES or response.status_code >= 500:
+        response = poll_request(
+            self._session,
+            "GET",
+            urljoin(f"{self._login_url}/", "api/device/token"),
+            service="9Now",
+            operation="pairing status",
+            params={
+                "auth_code": self.code,
+                "device_code": self.device_code,
+                "client_id": self._client_id,
+                "response_types": "id_token",
+            },
+            timeout=10,
+        )
+        if response is None:
             return None
         if response.status_code in DENIED_STATUSES:
             raise ValueError("9Now pairing was denied or expired")
@@ -120,23 +121,22 @@ class DevicePairing:
 
     def refresh(self, refresh_token: str) -> PairedSession:
         saved_refresh_token = _string(refresh_token, "saved refresh token")
-        try:
-            response = self._session.post(
-                urljoin(f"{self._login_url}/", "api/device/refresh-token"),
-                params={
-                    "refresh_token": saved_refresh_token,
-                    "client_id": self._client_id,
-                    "response_types": "id_token",
-                },
-                timeout=10,
-            )
-        except requests.RequestException as error:
-            # The cause is named without its URL: "temporarily unavailable" is retried, and a proxy failure stays visible.
-            raise ValueError(f"9Now pairing renewal is temporarily unavailable ({type(error).__name__})") from None
+        response = request(
+            self._session,
+            "POST",
+            urljoin(f"{self._login_url}/", "api/device/refresh-token"),
+            service="9Now",
+            operation="pairing renewal",
+            params={
+                "refresh_token": saved_refresh_token,
+                "client_id": self._client_id,
+                "response_types": "id_token",
+            },
+            timeout=10,
+        )
         if response.status_code in DENIED_STATUSES:
             raise RefreshDeniedError("9Now saved pairing was rejected")
-        if response.status_code >= 500:
-            raise ValueError(f"9Now pairing renewal is temporarily unavailable (HTTP {response.status_code})")
+        raise_if_outage(response, service="9Now", operation="pairing renewal")
         if response.status_code != 200:
             raise ValueError(f"9Now session refresh failed with HTTP {response.status_code}")
         payload = self._json(response, "refresh response")

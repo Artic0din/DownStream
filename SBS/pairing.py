@@ -8,6 +8,8 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from provider_http import poll_request, request
+
 
 JsonObject = dict[str, object]
 CookieState = dict[str, object]
@@ -95,15 +97,17 @@ class DevicePairing:
         self.expires_in = 0
 
     def start(self) -> None:
-        try:
-            response = self._session.post(
-                urljoin(AUTH_BASE_URL, PAIRING_PATH),
-                headers=self._headers,
-                json={"deviceName": self._device_name},
-                timeout=10,
-            )
-        except requests.RequestException:
-            raise ValueError("SBS pairing request failed") from None
+        response = request(
+            self._session,
+            "POST",
+            urljoin(AUTH_BASE_URL, PAIRING_PATH),
+            service="SBS",
+            operation="pairing request",
+            raise_on_outage=True,
+            headers=self._headers,
+            json={"deviceName": self._device_name},
+            timeout=10,
+        )
         payload = self._response(response, "pairing response")
         self.device_code = _string(payload.get("deviceCode"), "device code")
         self.code = _string(payload.get("userCode"), "approval code")
@@ -114,23 +118,17 @@ class DevicePairing:
     def poll(self) -> PairedSession | None:
         if not self.device_code:
             raise ValueError("SBS pairing has not started")
-        try:
-            response = self._session.post(
-                urljoin(AUTH_BASE_URL, POLLING_PATH),
-                headers=self._headers,
-                json={"deviceCode": self.device_code, "refreshTokenInBody": False},
-                timeout=10,
-            )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
-            # Retrying cannot fix a TLS or proxy fault; the exception text carries the URL.
-            raise ValueError("SBS pairing request failed") from None
-        except requests.RequestException:
-            return None
-        if (
-            response.status_code in PENDING_STATUSES
-            or response.status_code in {408, 425, 429}
-            or response.status_code >= 500
-        ):
+        response = poll_request(
+            self._session,
+            "POST",
+            urljoin(AUTH_BASE_URL, POLLING_PATH),
+            service="SBS",
+            operation="pairing request",
+            headers=self._headers,
+            json={"deviceCode": self.device_code, "refreshTokenInBody": False},
+            timeout=10,
+        )
+        if response is None or response.status_code in PENDING_STATUSES:
             return None
         if response.status_code == 400 and self._pending_detail(response):
             return None

@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from provider_http import poll_request, request
+
 
 JsonObject = dict[str, object]
 PAIRING_TIMEOUT = 600
@@ -100,19 +102,17 @@ class DevicePairing:
     def poll(self) -> JsonObject | None:
         if not self.code or not self._login_url:
             raise ValueError("HBO Max pairing has not started")
-        try:
-            response = self._session.post(
-                self._login_url,
-                headers=self._headers,
-                json={},
-                timeout=REQUEST_TIMEOUT,
-            )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
-            # Retrying cannot fix a TLS or proxy fault; the exception text carries the URL.
-            raise ValueError("HBO Max pairing request failed") from None
-        except requests.RequestException:
-            return None
-        if response.status_code == 204 or response.status_code in {408, 425, 429} or response.status_code >= 500:
+        response = poll_request(
+            self._session,
+            "POST",
+            self._login_url,
+            service="HBO Max",
+            operation="pairing request",
+            headers=self._headers,
+            json={},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if response is None or response.status_code == 204:
             return None
         if response.status_code != 200:
             raise ValueError(f"HBO Max pairing status failed with HTTP {response.status_code}")
@@ -127,10 +127,16 @@ class DevicePairing:
         return payload
 
     def _request(self, method: str, url: str, **kwargs: object) -> JsonObject:
-        try:
-            response = self._session.request(method, url, timeout=REQUEST_TIMEOUT, **kwargs)
-        except requests.RequestException:
-            raise ValueError("HBO Max pairing request failed") from None
+        response = request(
+            self._session,
+            method,
+            url,
+            service="HBO Max",
+            operation="pairing request",
+            raise_on_outage=True,
+            timeout=REQUEST_TIMEOUT,
+            **kwargs,
+        )
         if response.status_code != 200:
             raise ValueError(f"HBO Max pairing request failed with HTTP {response.status_code}")
         try:

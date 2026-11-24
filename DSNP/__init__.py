@@ -27,6 +27,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
 from unshackle.core.utilities import is_close_match
+from provider_http import classify_error
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, UnsafeSessionFileError, ensure_user_present
 
@@ -305,6 +306,7 @@ class DSNP(Service):
     def _renew_token(self) -> None:
         if not self._session_refresh_token:
             return
+        classified: BaseException | None = None
         try:
             renewed = self._graphql(
                 self._endpoint("register"),
@@ -314,17 +316,20 @@ class DSNP(Service):
                 self._client_key,
             )
             self._use_token(renewed)
-        except (requests.RequestException, ValueError) as error:
-            response = getattr(error, "response", None)
-            # An unreadable reply body is a requests error too, but it is not an outage.
-            transport = isinstance(error, requests.RequestException) and not isinstance(error, requests.JSONDecodeError)
-            if transport and (response is None or response.status_code >= 500):
-                # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
-                reason = type(error).__name__ if response is None else f"HTTP {response.status_code}"
-                raise ValueError(
-                    f"Disney+ account renewal is temporarily unavailable ({reason}); retry the run"
-                ) from None
+        except requests.JSONDecodeError as error:
             raise ValueError("Disney+ could not renew the access token; retry the run") from error
+        except requests.RequestException as error:
+            response = getattr(error, "response", None)
+            if response is None or response.status_code in (408, 425, 429) or response.status_code >= 500:
+                # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
+                # Raise outside except so __context__ does not retain the raw request URL.
+                classified = classify_error(error, service="Disney+", operation="account renewal")
+            else:
+                raise ValueError("Disney+ could not renew the access token; retry the run") from error
+        except ValueError as error:
+            raise ValueError("Disney+ could not renew the access token; retry the run") from error
+        if classified is not None:
+            raise classified
         # Disney issues a new refresh token on every refresh; keep the file on the newest one.
         # The renewed token already works, so a busy or unwritable file only costs a warning.
         try:
@@ -368,6 +373,7 @@ class DSNP(Service):
             # Credential sessions require a matching account label. Pairing
             # predates labels, but a known mismatch must still be rejected.
             return None
+        classified: BaseException | None = None
         try:
             self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method=method))
             refreshed = self._graphql(
@@ -378,8 +384,12 @@ class DSNP(Service):
                 client_key,
             )
             return refreshed, method
+        except requests.JSONDecodeError as error:
+            raise ValueError("Disney+ could not restore the saved account; retry the run") from error
         except requests.RequestException as error:
-            raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
+            # Worded without "session"/"sign in": outages must retry and dead proxies must rotate.
+            # Raise outside except so __context__ does not retain the raw request URL.
+            classified = classify_error(error, service="Disney+", operation="account renewal")
         except ValueError as error:
             message = str(error).strip().casefold()
             if message == "invalid refresh token" or (
@@ -390,7 +400,10 @@ class DSNP(Service):
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method=method)
                 )
                 return None
-            raise ValueError("Disney+ could not refresh saved session; retry before signing in again") from error
+            raise ValueError("Disney+ could not restore the saved account; retry the run") from error
+        if classified is not None:
+            raise classified
+        return None
 
     def _store_session(
         self,

@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from provider_http import poll_request, request
+
 
 JsonObject = dict[str, object]
 APPROVAL_URL = "https://10.com.au/activate"
@@ -78,23 +80,25 @@ class DevicePairing:
         self.approval_url = APPROVAL_URL
 
     def start(self) -> None:
-        try:
-            response = self._session.post(
-                self._generate_url,
-                headers={"X-Network-Ten-Auth": auth_header()},
-                json={
-                    "deviceIdentifier": self._device_identifier,
-                    "machine": "tv",
-                    "system": "Android",
-                    "systemVersion": "12",
-                    "platform": "android",
-                    "appVersion": self._app_version,
-                    "ipAddress": "string",
-                },
-                timeout=REQUEST_TIMEOUT,
-            )
-        except requests.RequestException:
-            raise ValueError("TEN pairing request failed") from None
+        response = request(
+            self._session,
+            "POST",
+            self._generate_url,
+            service="TEN",
+            operation="pairing request",
+            raise_on_outage=True,
+            headers={"X-Network-Ten-Auth": auth_header()},
+            json={
+                "deviceIdentifier": self._device_identifier,
+                "machine": "tv",
+                "system": "Android",
+                "systemVersion": "12",
+                "platform": "android",
+                "appVersion": self._app_version,
+                "ipAddress": "string",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
         payload = self._response(response, "pairing response")
         self.code = _string(payload.get("code"), "approval code")
         self.expiry = _positive_int(payload.get("expiry"), "pairing expiry")
@@ -105,23 +109,21 @@ class DevicePairing:
     def poll(self) -> JsonObject | None:
         if not self.code or not self.expiry:
             raise ValueError("TEN pairing has not started")
-        try:
-            response = self._session.post(
-                self._status_url,
-                headers={"X-Network-Ten-Auth": auth_header()},
-                json={
-                    "code": self.code,
-                    "deviceIdentifier": self._device_identifier,
-                    "expiry": self.expiry,
-                },
-                timeout=REQUEST_TIMEOUT,
-            )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as error:
-            # Polling again cannot fix a TLS or proxy fault, and the exception text carries the URL.
-            raise ValueError(f"TEN pairing request failed ({type(error).__name__})") from None
-        except requests.RequestException:
-            return None
-        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+        response = poll_request(
+            self._session,
+            "POST",
+            self._status_url,
+            service="TEN",
+            operation="pairing request",
+            headers={"X-Network-Ten-Auth": auth_header()},
+            json={
+                "code": self.code,
+                "deviceIdentifier": self._device_identifier,
+                "expiry": self.expiry,
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        if response is None:
             return None
         payload = self._response(response, "pairing status")
         if payload.get("success") is False:

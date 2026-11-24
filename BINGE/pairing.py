@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from provider_http import poll_request, request
+
 
 JsonObject = dict[str, object]
 
@@ -61,8 +63,13 @@ class DevicePairing:
         self.interval = PAIRING_INTERVAL_SECONDS
 
     def start(self) -> None:
-        response = self._session.post(
+        response = request(
+            self._session,
+            "POST",
             self._start_url,
+            service="Binge",
+            operation="device pairing",
+            raise_on_outage=True,
             json={
                 "brand": "binge",
                 "signIn": True,
@@ -96,15 +103,15 @@ class DevicePairing:
     def poll(self) -> str | None:
         if not self._session_id:
             raise ValueError("Binge device pairing has not started")
-        try:
-            response = self._session.get(f"{self._status_url}{self._session_id}", timeout=10)
-        except requests.exceptions.SSLError:
-            raise ValueError("Binge device pairing polling failed") from None
-        except (requests.Timeout, requests.ConnectionError):
-            return None
-        except requests.RequestException:
-            raise ValueError("Binge device pairing polling failed") from None
-        if response.status_code in (202, 204, 404):
+        response = poll_request(
+            self._session,
+            "GET",
+            f"{self._status_url}{self._session_id}",
+            service="Binge",
+            operation="device pairing polling",
+            timeout=10,
+        )
+        if response is None or response.status_code in (202, 204, 404):
             return None
         if response.status_code != 200:
             raise ValueError("Binge device pairing was denied or expired")

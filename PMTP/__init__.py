@@ -29,6 +29,7 @@ from unshackle.core.utilities import is_close_match
 from unshackle.core.utils import run_proxy
 
 import retry_log_filter  # noqa: F401
+from provider_http import ProviderRequestError, clone_session, raise_if_outage, request as provider_request
 from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairedSession, is_paramount_domain
@@ -341,7 +342,7 @@ class PMTP(Service):
             except _LoginStatusForbiddenError:
                 # A region or proxy block says nothing about the approval; never write over the saved session.
                 raise
-            except ValueError:
+            except (ValueError, ProviderRequestError):
                 # The check itself failed (outage, bad reply), not the approval:
                 # keep the approval so the next run re-checks it instead of re-pairing.
                 if paired_jar is not None:
@@ -371,10 +372,7 @@ class PMTP(Service):
 
     def _pair_interactively(self) -> PairedSession:
         ensure_user_present(self._input_bridge)
-        pairing_session = requests.Session()
-        pairing_session.headers["User-Agent"] = self.config["user_agent_tv"]
-        pairing_session.proxies.update(getattr(self.session, "proxies", {}))
-        pairing_session.trust_env = bool(getattr(self.session, "trust_env", False))
+        pairing_session = clone_session(self.session, headers={"User-Agent": self.config["user_agent_tv"]})
         try:
             pairing = self._device_pairing(pairing_session)
             pairing.start()
@@ -550,23 +548,20 @@ class PMTP(Service):
         status_url = self.endpoints.get("login_status")
         headers = {"Cache-Control": "no-cache", "Accept-Encoding": "gzip"}
 
-        try:
-            response = self._send(
-                "get",
-                status_url,
-                params=self._get_params({"locale": "en-us"}),
-                headers=headers,
-            )
-        except requests.RequestException as error:
-            # Worded without "login": the API reads that word as a sign-in failure and stops retrying.
-            status = _exhausted_retry_status(error)
-            reason = f"HTTP {status}" if status else type(error).__name__
-            raise ValueError(f"Paramount+ account check is temporarily unavailable ({reason})") from None
+        # Worded without "login": the API reads that word as a sign-in failure and stops retrying.
+        response = provider_request(
+            self.session,
+            "GET",
+            status_url,
+            service="Paramount+",
+            operation="account check",
+            params=self._get_params({"locale": "en-us"}),
+            headers={**_API_HEADERS, **headers},
+        )
         if response.status_code == 401:
             self.log.debug("Login status check returned HTTP 401")
             return False
-        if response.status_code >= 500:
-            raise ValueError(f"Paramount+ account check is temporarily unavailable (HTTP {response.status_code})")
+        raise_if_outage(response, service="Paramount+", operation="account check")
         if response.status_code != 200:
             message = f"Paramount+ login status failed with HTTP {response.status_code}"
             raise _LoginStatusForbiddenError(message) if response.status_code == 403 else ValueError(message)

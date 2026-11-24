@@ -11,9 +11,9 @@ from typing import cast
 from urllib.parse import urlsplit
 
 import click
-import requests
 from langcodes import Language
 
+from provider_http import ProviderUnavailableError, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -46,7 +46,7 @@ LICENCE_HOST_SUFFIX = ".keyos.com"
 DAI_STREAM_URL = "https://dai.google.com/ondemand/v1/hls/content/{content_source}/vid/{video}/stream"
 
 
-class TransientSessionError(ValueError):
+class TransientSessionError(ProviderUnavailableError):
     """The saved session could not be refreshed because SBS is temporarily unavailable."""
 
 
@@ -211,21 +211,22 @@ class SBS(Service):
             "x-api-key": self._auth_api_key(),
         }
         try:
-            response = self.session.post(
+            response = provider_request(
+                self.session,
+                "POST",
                 f"{AUTH_BASE_URL}refresh",
+                service="SBS",
+                operation="account renewal",
                 headers=headers,
                 json={"deviceName": DEVICE_NAME, "refreshTokenInBody": False},
                 timeout=10,
             )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError) as error:
-            # Retrying cannot fix a TLS or proxy fault; the exception text carries the URL.
-            raise ValueError(f"SBS session refresh request failed ({type(error).__name__})") from None
-        except requests.RequestException:
-            raise TransientSessionError("SBS session refresh request failed") from None
+        except ProviderUnavailableError as error:
+            raise TransientSessionError(str(error)) from None
         if response.status_code in {400, 401, 403}:
             return None
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
-            raise TransientSessionError(f"SBS session refresh temporarily failed with HTTP {response.status_code}")
+            raise TransientSessionError(f"SBS account renewal is temporarily unavailable (HTTP {response.status_code})")
         if response.status_code != 200:
             raise ValueError(f"SBS session refresh failed with HTTP {response.status_code}")
         payload = require_object(response.json(), "session refresh")

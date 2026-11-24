@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from retry_log_filter import FILTER_NAME
+from provider_http import ProviderUnavailableError
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 import HAYU as hayu_module
@@ -387,7 +388,7 @@ def test_authenticate_keeps_an_approved_pairing_when_the_first_token_request_fai
     monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(device_id))
     monkeypatch.setattr(service, "wait_for_approval", lambda _message, check, **_kwargs: check())
 
-    with pytest.raises(HTTPError, match="503"):
+    with pytest.raises(ProviderUnavailableError, match="temporarily unavailable"):
         service.authenticate()
 
     assert json.loads(session_file.read_text(encoding="utf-8")) == {"did": "paired-device", "key": "pairing-key"}
@@ -733,7 +734,7 @@ def test_paired_authorization_leaves_other_http_errors_alone() -> None:
         {("POST", "https://api.example/device/auth?platform=androidtv"): StatusResponse({}, status_code=500)}
     )
 
-    with pytest.raises(HTTPError, match="500"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 500"):
         authorize_paired_device(
             session,
             "https://api.example/device/auth?platform=androidtv",

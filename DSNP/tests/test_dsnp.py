@@ -21,6 +21,7 @@ from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
 from DSNP import DSNP
+from provider_http import ProviderUnavailableError
 from session_files import SessionFileBusyError, UnsafeSessionFileError
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
@@ -1179,9 +1180,11 @@ def test_auth_headers_report_a_failed_token_renewal(reply: FakeResponse) -> None
     [
         requests.ConnectionError("Max retries exceeded with url: /graph/v1/device/graphql"),
         requests.exceptions.RetryError("too many 503 error responses"),
+        requests.HTTPError(response=SimpleNamespace(status_code=408)),
+        requests.HTTPError(response=SimpleNamespace(status_code=425)),
         requests.HTTPError(response=SimpleNamespace(status_code=520)),
     ],
-    ids=["connection", "retries-exhausted", "server-error"],
+    ids=["connection", "retries-exhausted", "request-timeout", "too-early", "server-error"],
 )
 def test_a_renewal_outage_is_retryable_not_a_sign_in_failure(
     error: requests.RequestException, assert_retryable_outage: Callable[..., None]
@@ -1194,11 +1197,13 @@ def test_a_renewal_outage_is_retryable_not_a_sign_in_failure(
     with (
         patch("DSNP.time.time", return_value=1000.0),
         patch.object(service.session, "post", side_effect=error),
-        pytest.raises(ValueError, match="retry the run") as raised,
+        pytest.raises(ProviderUnavailableError, match="temporarily unavailable") as raised,
     ):
         service._auth_headers()
 
     assert "graphql" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
     assert_retryable_outage(raised.value)
 
 
@@ -1473,13 +1478,19 @@ def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog:
 
 
 @pytest.mark.parametrize(
-    "failure",
-    [requests.Timeout("refresh timed out"), ValueError("unexpected refresh response")],
+    ("failure", "expected_error", "pattern"),
+    [
+        (requests.Timeout("refresh timed out"), ProviderUnavailableError, "temporarily unavailable"),
+        (ValueError("unexpected refresh response"), ValueError, "could not restore the saved account"),
+    ],
 )
 def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
     tmp_path: Path,
     failure: Exception,
+    expected_error: type[Exception],
+    pattern: str,
     authentication_observations: list[object],
+    assert_retryable_outage: Callable[..., None],
 ) -> None:
     session_file = session_file_config(
         tmp_path / "dsnp-session.json",
@@ -1497,9 +1508,14 @@ def test_authenticate_does_not_fall_back_when_saved_refresh_is_inconclusive(
         patch.object(service, "_graphql", side_effect=failure),
         patch.object(service, "_graphql_response", register),
         patch.object(service, "_credential_login", credential_login),
-        pytest.raises(ValueError, match="could not refresh saved session"),
+        pytest.raises(expected_error, match=pattern) as raised,
     ):
         service.authenticate(credential=Credential("viewer@example.test", "test-value"))
+
+    if expected_error is ProviderUnavailableError:
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        assert_retryable_outage(raised.value)
 
     register.assert_not_called()
     credential_login.assert_not_called()

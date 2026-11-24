@@ -26,6 +26,7 @@ from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 import retry_log_filter  # noqa: F401
+from provider_http import clone_session
 from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
@@ -98,7 +99,7 @@ class NINE(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
 
     def _renew_session(self, state: JsonObject | None) -> None:
-        pairing_session = requests.Session()
+        pairing_session = clone_session(self.session)
         try:
             pairing = self._device_pairing(pairing_session)
             if state is not None:

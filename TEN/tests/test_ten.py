@@ -19,6 +19,7 @@ from unshackle.core.tracks import Tracks, Video
 
 import TEN as ten_module
 from TEN import TEN
+from provider_http import ProviderUnavailableError
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 AUTH_URL = "https://10.com.au/api/user/auth"
@@ -639,7 +640,7 @@ def test_authenticate_does_not_keep_an_expired_session_during_a_refresh_outage(
         lambda: pytest.fail("an outage must not start pairing"),
     )
 
-    with pytest.raises(RequestException) as raised:
+    with pytest.raises(ProviderUnavailableError) as raised:
         service.authenticate()
 
     assert "/api/token/refresh" not in str(raised.value)

@@ -8,6 +8,7 @@ import requests
 
 import TEN.pairing as pairing_module
 from TEN.pairing import DevicePairing
+from provider_http import ProviderTransportError
 
 
 GENERATE_URL = "https://10.com.au/api/device/code"
@@ -227,7 +228,7 @@ def test_pairing_poll_fails_at_once_on_tls_and_proxy_errors(
     pairing = make_pairing(session)
     pairing.start()
 
-    with pytest.raises(ValueError, match="TEN pairing request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="TEN pairing request failed") as raised:
         pairing.poll()
 
     assert "private-marker" not in str(raised.value)

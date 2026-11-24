@@ -18,6 +18,7 @@ from uuid import UUID
 import requests
 import pytest
 import session_files
+from provider_http import ProviderTransportError, ProviderUnavailableError
 from retry_log_filter import FILTER_NAME
 from session_files import SessionStore, UnsafeSessionFileError
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
@@ -1326,6 +1327,7 @@ def test_transient_renewal_errors_do_not_stop_the_lease_after_a_deferral() -> No
     outcomes: list[str | Exception | None] = [
         RenewalDeferred("deferred"),
         requests.ConnectionError("login service unreachable"),
+        ProviderUnavailableError("Stan session renewal is temporarily unavailable (HTTP 503)"),
         ValueError("Stan session renewal failed; check account access"),  # a 5xx
         requests.ConnectionError("login service unreachable"),
         "token-recovered",
@@ -2127,7 +2129,7 @@ def test_provider_denial_propagates_a_transient_peer_rotation_failure(tmp_path: 
 
     monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
 
-    with pytest.raises(ValueError, match="renewal failed"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert pairing_calls == 0
@@ -2197,7 +2199,7 @@ def test_provider_denial_does_not_pair_during_a_transient_renewal_failure(tmp_pa
 
     monkeypatch.setattr(instance, "_pair_interactively", fake_pair)
 
-    with pytest.raises(ValueError, match="renewal failed"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         instance._request_json("GET", "https://api.stan.com.au/cat/v12/programs/6306086.json")
 
     assert pairing_calls == 0
@@ -3778,7 +3780,13 @@ def test_pairing_rejects_an_activation_response_without_a_code() -> None:
 def test_pairing_rejects_a_failed_activation_poll() -> None:
     pairing = DevicePairing(requests.Session(), "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"})
     pairing._poll_url = "https://api.stan.com.au/login/v1/activation-codes/?code=x"
-    pairing._session = StubSession([StubResponse({"errors": []}, status_code=500)])
+    pairing._session = StubSession(
+        [
+            StubResponse({"errors": []}, status_code=500),
+            StubResponse({"errors": []}, status_code=400),
+        ]
+    )
+    assert pairing.poll() is None
     with pytest.raises(ValueError, match="activation request failed"):
         pairing.poll()
 
@@ -5655,7 +5663,7 @@ class RetryExhaustedSession(StubSession):
 
 
 def test_paired_renewal_reports_exhausted_retries_as_a_transient_failure() -> None:
-    with pytest.raises(ValueError, match="Stan network request failed") as error:
+    with pytest.raises(ProviderUnavailableError, match="temporarily unavailable") as error:
         renew_paired_token(
             RetryExhaustedSession(),
             "https://api.stan.com.au/login/v1",
@@ -5669,7 +5677,7 @@ def test_paired_renewal_reports_exhausted_retries_as_a_transient_failure() -> No
 def test_pairing_start_reports_exhausted_retries_as_a_value_error() -> None:
     pairing = DevicePairing(requests.Session(), "https://api.stan.com.au/login/v1", {"appName": "Stan-AndroidTV"})
     pairing._session = RetryExhaustedSession()
-    with pytest.raises(ValueError, match="Stan network request failed"):
+    with pytest.raises(ProviderUnavailableError, match="temporarily unavailable"):
         pairing.start()
 
 
@@ -6165,7 +6173,7 @@ def test_pairing_poll_stops_on_a_tls_or_proxy_failure_without_the_url(error_type
     pairing._session = FailingSession(error_type("failed for /activation-codes/?code=fake-code"))
     pairing._poll_url = "https://api.stan.com.au/login/v1/activation-codes/?code=fake-code"
 
-    with pytest.raises(ValueError, match="Stan network request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="Stan network request failed") as raised:
         pairing.poll()
 
     assert "fake-code" not in str(raised.value)

@@ -26,6 +26,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
+from provider_http import classify_error, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -313,6 +314,7 @@ class AUBC(Service):
         if match is None:
             return None
         # Stop at the match so a later season that fails to load cannot discard it.
+        classified: BaseException | None = None
         try:
             return next(
                 (episode for episode in self.iter_show_episodes(match.group("show")) if episode.id == house_number),
@@ -326,9 +328,10 @@ class AUBC(Service):
                 # A real "no such show" answer: the title rule is the fallback.
                 return None
             # An outage must fail the job: the title rule would save the episode under the wrong number.
-            # The raw text names the request URL.
-            reason = type(error).__name__ if status is None else f"HTTP {status}"
-            raise type(error)(f"ABC iview show catalogue is temporarily unavailable ({reason})") from None
+            # The raw text names the request URL; raise outside except so __context__ drops it too.
+            classified = classify_error(error, service="ABC iview", operation="show catalogue")
+        if classified is not None:
+            raise classified
 
     def get_show_titles(self) -> Series:
         return Series(self.show_episodes(self.title_id))
@@ -506,17 +509,15 @@ class AUBC(Service):
         unsigned_query = urlencode({"ts": timestamp, "hn": house_number, "d": device})
         signature = hmac.new(self.SIGNING_KEY, f"{signer_path}?{unsigned_query}".encode(), hashlib.sha256).hexdigest()
         # The raw error texts carry the signed URL, whose "auth" path the API reads as a sign-in failure.
-        try:
-            response = self.session.get(
-                signer_url,
-                params={"ts": timestamp, "hn": house_number, "d": device, "sig": signature},
-            )
-        except requests.RequestException as error:
-            message = f"ABC iview playback signing is temporarily unavailable ({type(error).__name__})"
-            raise type(error)(message) from None
-        if response.status_code >= 500:
-            message = f"ABC iview playback signing is temporarily unavailable (HTTP {response.status_code})"
-            raise requests.HTTPError(message)
+        response = provider_request(
+            self.session,
+            "GET",
+            signer_url,
+            service="ABC iview",
+            operation="playback signing",
+            raise_on_outage=True,
+            params={"ts": timestamp, "hn": house_number, "d": device, "sig": signature},
+        )
         if response.status_code >= 400:
             raise requests.HTTPError(f"ABC iview playback signing failed with HTTP {response.status_code}")
         token = require_string(response.text.strip(), "playback token")

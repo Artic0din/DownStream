@@ -13,6 +13,8 @@ from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
 from requests import HTTPError, Session
 
+from provider_http import poll_request, raise_if_outage, request
+
 
 JsonObject = dict[str, object]
 
@@ -42,17 +44,35 @@ class DevicePairing:
         self.pin = ""
 
     def start(self) -> None:
-        response = self.session.post(self.register_url, json={"type": "Android TV (Unshackle)"})
-        response.raise_for_status()
+        response = request(
+            self.session,
+            "POST",
+            self.register_url,
+            service="Hayu",
+            operation="pairing registration",
+            raise_on_outage=True,
+            json={"type": "Android TV (Unshackle)"},
+        )
+        if response.status_code >= 400:
+            # raise_for_status() puts the request URL in its message.
+            raise HTTPError(f"Hayu pairing registration failed with HTTP {response.status_code}")
         payload = _object(response.json(), "pairing registration")
         self.did = _string(payload.get("did"), "pairing device id")
         self.pin = _string(payload.get("pin"), "pairing code")
 
     def poll(self) -> JsonObject | None:
-        response = self.session.get(self.poll_url.format(did=self.did), allow_redirects=False)
-        if response.status_code == 404:
+        response = poll_request(
+            self.session,
+            "GET",
+            self.poll_url.format(did=self.did),
+            service="Hayu",
+            operation="pairing status",
+            allow_redirects=False,
+        )
+        if response is None or response.status_code == 404:
             return None
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise HTTPError(f"Hayu pairing status failed with HTTP {response.status_code}")
         payload = _object(json.loads(response.text, parse_float=str, parse_int=str), "pairing status")
         key = payload.get("key")
         if key is None or key == "":
@@ -79,20 +99,23 @@ def authorize_paired_device(
     plaintext = f"{did}|{timestamp}".encode()
     ciphertext = AES.new(encryption_key, AES.MODE_CBC, initialization_vector).encrypt(pad(plaintext, AES.block_size))
     proof = f"{initialization_vector.hex().upper()}|{base64.encodebytes(ciphertext).decode()}"
-    response = session.post(
+    response = request(
+        session,
+        "POST",
         url,
+        service="Hayu",
+        operation="pairing renewal",
         json={"did": did, "secret": proof, "cipherMode": "cryptojs"},
     )
     if response.status_code == 400:
         error_payload = _object(response.json(), "paired authorization error")
         if error_payload.get("errorCode") == "5003_0000_0003":
             raise PairingDeniedError("Hayu rejected the stored device pairing")
-    try:
-        response.raise_for_status()
-    except HTTPError as error:
-        if response.status_code in {401, 403}:
-            raise PairingDeniedError("Hayu rejected the stored device pairing") from error
-        raise
+    raise_if_outage(response, service="Hayu", operation="pairing renewal")
+    if response.status_code in {401, 403}:
+        raise PairingDeniedError("Hayu rejected the stored device pairing")
+    if response.status_code >= 400:
+        raise HTTPError(f"Hayu pairing renewal failed with HTTP {response.status_code}")
     payload = _object(response.json(), "paired authorization")
     if payload.get("success") is False:
         raise PairingDeniedError("Hayu rejected the stored device pairing")

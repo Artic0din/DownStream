@@ -6,6 +6,7 @@ import pytest
 import requests
 
 from BINGE.pairing import DevicePairing
+from provider_http import ProviderTransportError
 
 
 START_URL = "https://second-screen.ar.indazn.com/v2/subscribe/qr"
@@ -155,7 +156,7 @@ def test_device_pairing_sanitizes_fatal_polling_failures(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(session, "get", fail)
 
-    with pytest.raises(ValueError, match="Binge device pairing polling failed") as caught:
+    with pytest.raises(ProviderTransportError, match="Binge device pairing polling failed") as caught:
         device_pairing.poll()
 
     assert caught.value.__cause__ is None

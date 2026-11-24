@@ -19,6 +19,7 @@ from unshackle.core.tracks import Tracks
 
 from SEVEN import SEVEN
 from SEVEN.pairing import DevicePairing, PairingDeniedError, refresh_paired_device
+from provider_http import ProviderTransportError, ProviderUnavailableError
 
 
 class FakeResponse:
@@ -397,13 +398,13 @@ def test_pairing_poll_keeps_waiting_after_a_network_hiccup(error: Exception) -> 
 def test_pairing_poll_fails_at_once_on_tls_and_proxy_errors_without_the_address(error: type[Exception]) -> None:
     secret_url = "https://auth.example/token?code=private-marker"
 
-    with pytest.raises(ValueError) as raised:
+    with pytest.raises(ProviderTransportError) as raised:
         poll(FailingSession(error(f"failed for {secret_url}")))
 
     assert "private-marker" not in str(raised.value)
     assert "auth.example" not in str(raised.value)
     assert raised.value.__cause__ is None
-    assert raised.value.__suppress_context__
+    assert raised.value.__context__ is None
 
 
 def test_pairing_poll_error_status_does_not_carry_the_address() -> None:
@@ -1618,7 +1619,7 @@ class UrlLeakingResponse(FakeResponse):
 def test_pairing_start_error_status_does_not_carry_the_address() -> None:
     session = FakeSession(UrlLeakingResponse({}, status_code=500))
 
-    with pytest.raises(HTTPError, match="HTTP 500") as raised:
+    with pytest.raises(ProviderUnavailableError, match="HTTP 500") as raised:
         DevicePairing.start(session, "https://auth.example/authorize", "tv-client-key", "device-id")
 
     assert "private-marker" not in str(raised.value)
@@ -1628,7 +1629,7 @@ def test_pairing_start_error_status_does_not_carry_the_address() -> None:
 def test_paired_refresh_error_status_does_not_carry_the_address() -> None:
     session = FakeSession(UrlLeakingResponse({}, status_code=500))
 
-    with pytest.raises(HTTPError, match="HTTP 500") as raised:
+    with pytest.raises(ProviderUnavailableError, match="HTTP 500") as raised:
         refresh_paired_device(
             session,
             "https://auth.example/token",
@@ -1641,15 +1642,21 @@ def test_paired_refresh_error_status_does_not_carry_the_address() -> None:
 
 
 @pytest.mark.parametrize(
-    "error",
-    [requests.exceptions.SSLError, requests.exceptions.ProxyError, requests.ConnectionError],
+    ("error", "expected_error"),
+    [
+        (requests.exceptions.SSLError, ProviderTransportError),
+        (requests.exceptions.ProxyError, ProviderTransportError),
+        (requests.ConnectionError, ProviderUnavailableError),
+    ],
     ids=["tls", "proxy", "connection"],
 )
 @pytest.mark.parametrize("operation", ["start", "refresh"])
-def test_pairing_transport_errors_keep_their_type_without_the_address(error: type[Exception], operation: str) -> None:
+def test_pairing_transport_errors_keep_their_type_without_the_address(
+    error: type[Exception], expected_error: type[Exception], operation: str
+) -> None:
     session = FailingSession(error("failed for https://auth.example/token?code=private-marker"))
 
-    with pytest.raises(error) as raised:
+    with pytest.raises(expected_error, match=error.__name__) as raised:
         if operation == "start":
             DevicePairing.start(session, "https://auth.example/authorize", "tv-client-key", "device-id")
         else:
@@ -1663,6 +1670,7 @@ def test_pairing_transport_errors_keep_their_type_without_the_address(error: typ
     assert "private-marker" not in str(raised.value)
     assert "auth.example" not in str(raised.value)
     assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 def test_cookie_sign_in_error_status_does_not_carry_the_address() -> None:
@@ -1670,7 +1678,7 @@ def test_cookie_sign_in_error_status_does_not_carry_the_address() -> None:
     cookies = RequestsCookieJar()
     cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
 
-    with pytest.raises(HTTPError, match="HTTP 500") as raised:
+    with pytest.raises(ProviderUnavailableError, match="HTTP 500") as raised:
         service.authenticate(cookies=cookies)
 
     assert "private-marker" not in str(raised.value)
@@ -1687,7 +1695,7 @@ def test_cookie_sign_in_transport_error_keeps_its_type_without_the_address() -> 
     cookies = RequestsCookieJar()
     cookies.set("glt_public-api-key", "login-token", domain=".7plus.com.au")
 
-    with pytest.raises(requests.ConnectionError) as raised:
+    with pytest.raises(ProviderUnavailableError, match="ConnectionError") as raised:
         service.authenticate(cookies=cookies)
 
     assert "private-marker" not in str(raised.value)
@@ -1709,7 +1717,7 @@ def test_an_outage_during_renewal_or_sign_in_is_retryable_not_a_sign_in_failure(
                 return FakeResponse({}, status_code=outage)
             raise outage(f"Max retries exceeded with url: {url} (Caused by ResponseError('too many 503 responses'))")
 
-    with pytest.raises(requests.RequestException) as raised:
+    with pytest.raises(ProviderUnavailableError) as raised:
         if operation == "refresh":
             refresh_paired_device(
                 OutageSession(),

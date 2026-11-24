@@ -26,6 +26,7 @@ import BINGE as binge_module
 import BINGE.lease as lease_module
 from BINGE import BINGE
 from BINGE.lease import PlaybackLease, RefreshDeferred
+from provider_http import ProviderRequestError, ProviderUnavailableError
 from langcodes import Language
 from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
@@ -621,9 +622,8 @@ def test_device_pairing_uses_the_configured_service_proxy() -> None:
     service = make_service("asset", FakeSession())
     service.session.proxies["https"] = "https://proxy.example.test:443"
     service.session.trust_env = False
-    auth_session = binge_module.requests.Session()
+    auth_session = service._pairing_session()
     try:
-        service._device_pairing(auth_session)
         assert auth_session.proxies["https"] == "https://proxy.example.test:443"
         assert not auth_session.trust_env
     finally:
@@ -632,9 +632,8 @@ def test_device_pairing_uses_the_configured_service_proxy() -> None:
 
 def test_device_pairing_uses_the_android_tv_identity() -> None:
     service = make_service("asset", FakeSession())
-    auth_session = binge_module.requests.Session()
+    auth_session = service._pairing_session()
     try:
-        service._device_pairing(auth_session)
         assert auth_session.headers["User-Agent"] == CONFIG["client"]["user_agent"]
         assert auth_session.headers["X-BRAND"] == "binge"
     finally:
@@ -678,9 +677,8 @@ def test_device_pairing_accepts_fingerprinted_transport_without_trust_env() -> N
     service = make_service("asset", FakeSession())
     service.session = core_session("Chrome131")
     service.session.proxies.update({"https": "https://proxy.example.test:443"})
-    auth_session = binge_module.requests.Session()
+    auth_session = service._pairing_session()
     try:
-        service._device_pairing(auth_session)
         assert auth_session.proxies["https"] == "https://proxy.example.test:443"
         assert not auth_session.trust_env
     finally:
@@ -889,12 +887,10 @@ TRANSPORT_FAILURES = [
         "(ConnectionError)",
         id="rnet-connection-to-a-proxy-named-address",
     ),
-    pytest.param(rnet_connect_error('"unsuccessful tunnel"'), PROXY, "proxy tunnel failed", id="rnet-proxy-refused"),
+    pytest.param(rnet_connect_error('"unsuccessful tunnel"'), PROXY, "(ProxyError)", id="rnet-proxy-refused"),
+    pytest.param(rnet_connect_error('"proxy authentication required"'), PROXY, "(ProxyError)", id="rnet-proxy-sign-in"),
     pytest.param(
-        rnet_connect_error('"proxy authentication required"'), PROXY, "proxy tunnel failed", id="rnet-proxy-sign-in"
-    ),
-    pytest.param(
-        rnet_connect_error('"unexpected eof while tunneling"'), PROXY, "proxy tunnel failed", id="rnet-proxy-dropped"
+        rnet_connect_error('"unexpected eof while tunneling"'), PROXY, "(ProxyError)", id="rnet-proxy-dropped"
     ),
     pytest.param(
         requests.ConnectionError("failed for https://api.example.test/play?token=private-marker"),
@@ -936,7 +932,7 @@ def test_request_json_normalizes_rnet_transport_failure(
 
     monkeypatch.setattr(session, "request", fail)
 
-    with pytest.raises(ValueError, match="Binge request failed") as raised:
+    with pytest.raises(ProviderRequestError, match="Binge request") as raised:
         service._request_json("GET", PLAYBACK_URL, authorized=True)
 
     # #472: a fixed "request failed" text read as invalid input, so an outage was never retried.
@@ -947,6 +943,21 @@ def test_request_json_normalizes_rnet_transport_failure(
         assert_retryable_outage(raised.value)
     else:
         assert categorize_exception(raised.value).error_code == expected_code
+
+
+@pytest.mark.parametrize("status_code", [429, 503, 520])
+def test_request_json_reports_outage_status_as_retryable(
+    status_code: int,
+    assert_retryable_outage: Callable[..., None],
+) -> None:
+    session = FakeSession()
+    session.add("GET", PLAYBACK_URL, FakeResponse({}, status_code=status_code))
+    service = make_service("movie-id", session)
+
+    with pytest.raises(ProviderUnavailableError, match=f"HTTP {status_code}") as raised:
+        service._request_json("GET", PLAYBACK_URL, authorized=True)
+
+    assert_retryable_outage(raised.value)
 
 
 def test_request_json_refreshes_an_expired_session_once_and_retries(
@@ -1011,7 +1022,7 @@ def test_request_json_keeps_recovery_pending_until_a_later_authorized_request_su
     service.observe_authentication = authentication_observations.append
     make_session_file(tmp_path, service)
 
-    with pytest.raises(ValueError, match="HTTP 503"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         service._request_json("GET", PLAYBACK_URL, authorized=True)
     assert [item.state.value for item in authentication_observations] == ["session_rejected", "renewing"]
 
@@ -1545,7 +1556,7 @@ def test_widevine_license_normalizes_rnet_transport_failure(
 
     monkeypatch.setattr(session, "post", fail)
 
-    with pytest.raises(ValueError, match="licence request failed") as raised:
+    with pytest.raises(ProviderRequestError, match="licence request") as raised:
         service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
 
     # #472: a fixed "request failed" text read as invalid input, so an outage was never retried.
@@ -1556,6 +1567,23 @@ def test_widevine_license_normalizes_rnet_transport_failure(
         assert_retryable_outage(raised.value)
     else:
         assert categorize_exception(raised.value).error_code == expected_code
+
+
+@pytest.mark.parametrize("status_code", [429, 503, 520])
+def test_widevine_license_reports_outage_status_as_retryable(
+    status_code: int,
+    assert_retryable_outage: Callable[..., None],
+) -> None:
+    session = FakeSession()
+    licence_url = "https://license.drm.indazn.com/widevine"
+    session.add("POST", licence_url, FakeResponse(status_code=status_code))
+    service = make_service("movie-id", session)
+    title = Movie("movie-id", BINGE, "Example", data={"playback": {"LaUrl": licence_url}})
+
+    with pytest.raises(ProviderUnavailableError, match=f"HTTP {status_code}") as raised:
+        service.get_widevine_license(challenge=b"challenge", title=title, track=SimpleNamespace())
+
+    assert_retryable_outage(raised.value)
 
 
 def test_playback_lease_refreshes_then_releases_the_lock() -> None:

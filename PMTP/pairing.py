@@ -9,6 +9,8 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from provider_http import ProviderUnavailableError, poll_request, request
+
 
 JsonObject = dict[str, object]
 CookieState = dict[str, object]
@@ -53,7 +55,7 @@ def is_paramount_domain(domain: str) -> bool:
     return normalized == "paramountplus.com" or normalized.endswith(".paramountplus.com")
 
 
-class TransientPairingError(ValueError):
+class TransientPairingError(ProviderUnavailableError):
     pass
 
 
@@ -105,20 +107,25 @@ class DevicePairing:
     def poll(self) -> PairedSession | None:
         if not self.code or not self._device_token:
             raise ValueError("Paramount+ pairing has not started")
-        try:
-            payload = self._get(
-                STATUS_PATH,
-                {
-                    "deviceId": self._device_id,
-                    "partner": "androidtv",
-                    "deviceToken": self._device_token,
-                    "activationCode": self.code,
-                    "at": self._at_token(),
-                },
-                "pairing status",
-            )
-        except TransientPairingError:
+        response = poll_request(
+            self._session,
+            "GET",
+            urljoin(f"{self._base_url}/", STATUS_PATH.lstrip("/")),
+            service="Paramount+",
+            operation="pairing status",
+            params={
+                "deviceId": self._device_id,
+                "partner": "androidtv",
+                "deviceToken": self._device_token,
+                "activationCode": self.code,
+                "at": self._at_token(),
+            },
+            headers={"Cache-Control": "max-age=0"},
+            timeout=10,
+        )
+        if response is None:
             return None
+        payload = self._decode_response(response, "pairing status")
         if payload.get("success") is not True:
             return None
         cookies = [
@@ -139,30 +146,26 @@ class DevicePairing:
         return PairedSession(cookies)
 
     def _get(self, path: str, params: dict[str, str], name: str) -> JsonObject:
-        permanent_failure = False
         try:
-            response = self._session.get(
+            response = request(
+                self._session,
+                "GET",
                 urljoin(f"{self._base_url}/", path.lstrip("/")),
+                service="Paramount+",
+                operation=name,
+                raise_on_outage=True,
                 params=params,
                 headers={"Cache-Control": "max-age=0"},
                 timeout=10,
             )
-        except (
-            requests.exceptions.SSLError,
-            requests.exceptions.ProxyError,
-            requests.exceptions.InvalidURL,
-            requests.exceptions.InvalidSchema,
-            requests.exceptions.MissingSchema,
-            requests.exceptions.URLRequired,
-            requests.exceptions.TooManyRedirects,
-        ):
-            permanent_failure = True
-        except requests.RequestException:
-            raise TransientPairingError(f"Paramount+ {name} request failed") from None
-        if permanent_failure:
-            raise ValueError(f"Paramount+ {name} request failed permanently")
-        if response.status_code in {408, 425, 429} or response.status_code >= 500:
-            raise TransientPairingError(f"Paramount+ {name} failed with HTTP {response.status_code}")
+        except ProviderUnavailableError as error:
+            raise TransientPairingError(str(error)) from None
+        if response.status_code in {408, 425, 429}:
+            raise TransientPairingError(f"Paramount+ {name} is temporarily unavailable (HTTP {response.status_code})")
+        return self._decode_response(response, name)
+
+    @staticmethod
+    def _decode_response(response: requests.Response, name: str) -> JsonObject:
         if response.status_code != 200:
             raise ValueError(f"Paramount+ {name} failed with HTTP {response.status_code}")
         try:

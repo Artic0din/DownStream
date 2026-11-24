@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
+from provider_http import ProviderUnavailableError
 from unshackle.core.api.errors import categorize_exception
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -508,10 +509,12 @@ def test_get_titles_fails_when_the_catalogue_is_unavailable(
         FakeResponse(status_code=outage if isinstance(outage, int) else 200),
     )
 
-    with pytest.raises(requests.RequestException) as raised:
+    with pytest.raises(ProviderUnavailableError) as raised:
         service.get_titles()
 
     assert "api.example.test" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
     assert_retryable_outage(raised.value)
 
 
@@ -663,7 +666,7 @@ def test_a_signer_outage_is_retryable_not_a_sign_in_failure(
     service = make_service("CO1211V001S00")
     service.session = RaisingSession()
 
-    with pytest.raises(error) as raised:
+    with pytest.raises(ProviderUnavailableError) as raised:
         service.sign_manifest_url("https://media.example.test/master.m3u8", "CO1211V001S00")
 
     assert "/auth/hls/sign" not in str(raised.value)
@@ -676,8 +679,9 @@ def test_a_signer_error_status_does_not_carry_the_signed_address(
     status_code: int, assert_retryable_outage: Callable[..., None]
 ) -> None:
     service = make_service("CO1211V001S00", FakeResponse(status_code=status_code))
+    expected_error = ProviderUnavailableError if status_code >= 500 else requests.HTTPError
 
-    with pytest.raises(requests.HTTPError, match=f"HTTP {status_code}") as raised:
+    with pytest.raises(expected_error, match=f"HTTP {status_code}") as raised:
         service.sign_manifest_url("https://media.example.test/master.m3u8", "CO1211V001S00")
 
     assert "/auth/hls/sign" not in str(raised.value)

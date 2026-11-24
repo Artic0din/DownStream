@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Consolidated URL-redacting HTTP transport error classification, pairing-poll transient retry handling, `5xx` outage checks, and auxiliary session cloning behind `provider_http.py` across all pairing modules, playback leases, and foreground outage wrappers while keeping provider-specific `4xx` and JSON rules inside each provider folder.
 - Consolidated session-file path validation, locking, atomic `0600` persistence, and unsaved in-memory fallback behind `SessionStore` in `session_files.py` across all 13 session-file providers and `DSNP.bootstrap`, unifying lock files on `<session_file>.lock` and foreground lock waits on the shared 31-minute default.
 - Made Netflix probe the complete HEVC CENC, PRK, and PRK-DO ladder with a Widevine L1 CDM even when its separate HD request is capped, parse returned HEVC tracks, and isolate Android sessions by CDM system ID.
 - Registered Disney+ as an Android-TV device and selected its HDR10 TV scenario for PlayReady SL3000, licensing a 3840×2160 HDR10 track while keeping Widevine on the regular ladder that the configured device can license.
@@ -34,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Disney+ saved-session refresh outages, Stan `5xx` pairing renewals, and SBS `5xx` account renewals from reporting sign-in wording that tripped `LOGIN` detection instead of retrying; unified Binge `rnet` proxy-tunnel failures on `ProxyError` so proxy rotation triggers consistently; and made Amazon Prime Video, Hayu, and Stan pairing polls fail fast on TLS/proxy faults without leaking request URLs while continuing to wait through transient `5xx` replies.
 - Fixed Paramount+ following a leaf symlink in `session_file`, stopped Disney+ and Stan from silently ignoring unsafe (`0644`, symlink, or wrong-owner) session files, refused overwriting an existing non-private session file across all providers, and made `SessionFileBusyError` a retryable timeout so lock contention retries instead of tripping sign-in detection.
 - Made Hayu release the one-stream playback lock its server takes for each playback request, so downloading right after listing tracks, or the next episode, no longer fails with "Hayu playback failed: Concurrency Restriction".
 - Made an Apple TV+ licence request that Apple rejects with 401 stop with "export Apple TV+ cookies again", like the title, episode and playback requests already did, instead of a bare HTTP error (#484).

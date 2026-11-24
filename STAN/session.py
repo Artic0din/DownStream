@@ -8,6 +8,8 @@ import threading
 from collections.abc import Callable
 
 import requests
+
+from provider_http import ProviderRequestError, clone_session
 from unshackle.core.session import BACKOFF_FACTOR, MAX_RETRIES
 
 from .pairing import REQUEST_TIMEOUT_SECONDS, SessionDeniedError
@@ -83,10 +85,7 @@ class StreamLease:
         self._headers = {"common-access-token": common_access_token} if common_access_token else {}
         self._interval = max(1.0, float(interval))
         self._stopped = threading.Event()
-        self._transport = requests.Session()
-        self._transport.proxies.update(source.proxies)
-        self._transport.trust_env = source.trust_env
-        self._transport.headers.update(source.headers)
+        self._transport = clone_session(source, headers=source.headers)
         self._thread = threading.Thread(target=self._run, daemon=True, name="stan-stream-lease")
         atexit.register(self.close)
         self._thread.start()
@@ -102,7 +101,7 @@ class StreamLease:
                     # not reset the failure count: alternating failures and
                     # deferrals still reach the give-up threshold (Kody
                     # review on #219).
-                except (requests.RequestException, ValueError):
+                except (requests.RequestException, ProviderRequestError, ValueError):
                     logging.getLogger("STAN").warning("Stan stream heartbeat failed; the stream may expire")
                     failures += 1
                     if failures >= 3:
@@ -116,7 +115,7 @@ class StreamLease:
             token = self._token_provider()
         except RenewalDeferred:
             deferred = True
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ProviderRequestError, ValueError):
             token = None
         renewal_failures = 0
         while deferred:
@@ -152,7 +151,7 @@ class StreamLease:
                     continue
                 self._stopped.set()
                 return None
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ProviderRequestError, ValueError):
                 # A transient renewal error (network, 5xx, a torn peer
                 # write) must not clear the deferral: the pre-rotation
                 # credential is specifically untrusted, and an update that

@@ -6,11 +6,12 @@ from typing import cast
 
 import requests
 
+from provider_http import poll_request, request
+
 
 JsonObject = dict[str, object]
 API_BASE = "https://api.amazon.com"
 APPROVAL_URL = "https://www.amazon.com/code"
-TRANSIENT_STATUSES = {408, 425, 429}
 
 
 def _object(value: object, label: str) -> JsonObject:
@@ -45,18 +46,20 @@ class DevicePairing:
 
     def start(self) -> None:
         user_agent = _string(self._device.get("user_agent"), "pairing user agent")
-        try:
-            response = self._session.post(
-                f"{API_BASE}/auth/create/codepair",
-                headers={"Accept-Language": "en-US", "User-Agent": user_agent},
-                json={
-                    "code_data": self._device,
-                    "code_properties": {"code_duration": "600", "code_length": "5"},
-                },
-                timeout=30,
-            )
-        except requests.RequestException:
-            raise ValueError("Amazon pairing request failed") from None
+        response = request(
+            self._session,
+            "POST",
+            f"{API_BASE}/auth/create/codepair",
+            service="Amazon",
+            operation="pairing request",
+            raise_on_outage=True,
+            headers={"Accept-Language": "en-US", "User-Agent": user_agent},
+            json={
+                "code_data": self._device,
+                "code_properties": {"code_duration": "600", "code_length": "5"},
+            },
+            timeout=30,
+        )
         if response.status_code != 200:
             raise ValueError(f"Amazon pairing request failed with HTTP {response.status_code}")
         try:
@@ -70,29 +73,30 @@ class DevicePairing:
 
     def poll(self) -> JsonObject | None:
         user_agent = _string(self._device.get("user_agent"), "pairing user agent")
-        try:
-            response = self._session.post(
-                f"{API_BASE}/auth/register",
-                headers={
-                    "Accept-Language": "en-US",
-                    "Content-Type": "application/json",
-                    "User-Agent": user_agent,
+        response = poll_request(
+            self._session,
+            "POST",
+            f"{API_BASE}/auth/register",
+            service="Amazon",
+            operation="pairing status",
+            headers={
+                "Accept-Language": "en-US",
+                "Content-Type": "application/json",
+                "User-Agent": user_agent,
+            },
+            json={
+                "auth_data": {
+                    "code_pair": {"public_code": self.code, "private_code": self.private_code},
+                    "use_global_authentication": "true",
                 },
-                json={
-                    "auth_data": {
-                        "code_pair": {"public_code": self.code, "private_code": self.private_code},
-                        "use_global_authentication": "true",
-                    },
-                    "registration_data": self._device,
-                    "requested_token_type": ["bearer", "website_cookies"],
-                    "requested_extensions": ["device_info", "customer_info"],
-                    "cookies": {"domain": ".amazon.com", "website_cookies": []},
-                },
-                timeout=30,
-            )
-        except requests.RequestException:
-            return None
-        if response.status_code in TRANSIENT_STATUSES or response.status_code >= 500:
+                "registration_data": self._device,
+                "requested_token_type": ["bearer", "website_cookies"],
+                "requested_extensions": ["device_info", "customer_info"],
+                "cookies": {"domain": ".amazon.com", "website_cookies": []},
+            },
+            timeout=30,
+        )
+        if response is None:
             return None
         try:
             payload = _object(response.json(), "pairing status")

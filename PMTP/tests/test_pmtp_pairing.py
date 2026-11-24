@@ -12,6 +12,7 @@ from unshackle.core.session import RnetCookieAdapter
 
 from PMTP import PMTP
 from PMTP.pairing import DevicePairing
+from provider_http import ProviderTransportError, ProviderUnavailableError
 
 
 class FakeResponse:
@@ -695,7 +696,7 @@ def test_poll_surfaces_a_permanent_tls_failure() -> None:
     device_pairing = pairing(session)
     device_pairing.start()
 
-    with pytest.raises(ValueError, match="request failed permanently") as exc_info:
+    with pytest.raises(ProviderTransportError, match="SSLError") as exc_info:
         device_pairing.poll()
     assert "private-marker" not in str(exc_info.value)
     assert exc_info.value.__context__ is None
@@ -860,7 +861,7 @@ def test_cookie_fallback_surfaces_a_login_status_outage() -> None:
     source = requests.cookies.RequestsCookieJar()
     source.set("CBS_COM", "browser-cookie", domain=".paramountplus.com", path="/")
 
-    with pytest.raises(ValueError, match="HTTP 503"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         service._install_cookie_fallback(source)
 
 
@@ -953,7 +954,7 @@ def test_login_status_outage_after_approval_keeps_the_approval(tmp_path: Path) -
     session_path.unlink()
     service._pair_interactively = lambda: SimpleNamespace(cookies=[cookie_state("paired-cookie")])
 
-    with pytest.raises(ValueError, match="HTTP 503"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 503"):
         service.authenticate(browser_cookies("browser-cookie"))
 
     assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
@@ -1026,7 +1027,7 @@ def test_login_status_keeps_the_status_after_retries_are_exhausted(
     service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
     service._get_params = lambda extra: extra
 
-    with pytest.raises(ValueError, match=f"HTTP {status_code}") as raised:
+    with pytest.raises(ProviderUnavailableError, match=f"HTTP {status_code}") as raised:
         service._check_login_status()
 
     assert "SECRETTOKEN" not in str(raised.value)
@@ -1039,7 +1040,7 @@ def test_login_status_server_error_reply_is_a_retryable_outage(assert_retryable_
     service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
     service._get_params = lambda extra: extra
 
-    with pytest.raises(ValueError, match="HTTP 520") as raised:
+    with pytest.raises(ProviderUnavailableError, match="HTTP 520") as raised:
         service._check_login_status()
 
     assert_retryable_outage(raised.value)
@@ -1053,7 +1054,7 @@ def test_login_status_transport_failure_still_reports_a_failed_request(
     service.endpoints = {"login_status": "https://www.paramountplus.com/status"}
     service._get_params = lambda extra: extra
 
-    with pytest.raises(ValueError, match="ConnectionError") as raised:
+    with pytest.raises(ProviderUnavailableError, match="ConnectionError") as raised:
         service._check_login_status()
 
     assert_retryable_outage(raised.value)

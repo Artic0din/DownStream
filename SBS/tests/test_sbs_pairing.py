@@ -13,6 +13,7 @@ from requests.cookies import RequestsCookieJar
 
 from SBS import SBS, TransientSessionError
 from SBS.pairing import DevicePairing, PairedSession
+from provider_http import ProviderTransportError
 from session_files import SessionStore
 
 
@@ -436,7 +437,7 @@ def test_authenticate_does_not_pair_during_an_outage_after_the_token_expires(
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
     monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("pairing should not start"))
 
-    with pytest.raises(ValueError, match="temporarily failed with HTTP 503"):
+    with pytest.raises(TransientSessionError, match=r"temporarily unavailable \(HTTP 503\)"):
         service.authenticate()
 
 
@@ -638,7 +639,7 @@ def test_refresh_does_not_store_an_id_token(tmp_path: Path, monkeypatch: pytest.
     ],
 )
 def test_pairing_poll_surfaces_permanent_transport_failures(failure: Exception) -> None:
-    with pytest.raises(ValueError, match="SBS pairing request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="SBS pairing request failed") as raised:
         pairing_with(RaisingSession(failure)).poll()
 
     assert "auth.sbs.com.au" not in str(raised.value)
@@ -669,7 +670,7 @@ def test_refresh_surfaces_permanent_transport_failures_instead_of_a_temporary_ou
     service.session = RaisingSession(failure)
     service.session.cookies.set("auth.refresh-token", "saved-refresh", domain=".sbs.com.au", path="/", secure=True)
 
-    with pytest.raises(ValueError, match="SBS session refresh request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="SBS account renewal failed") as raised:
         service._refresh_paired_session()
 
     assert not isinstance(raised.value, TransientSessionError)
@@ -698,7 +699,7 @@ def test_authenticate_fails_on_a_tls_error_even_with_an_unexpired_token(
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
     monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("pairing should not start"))
 
-    with pytest.raises(ValueError, match="SBS session refresh request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="SBS account renewal failed") as raised:
         service.authenticate()
 
     assert not isinstance(raised.value, TransientSessionError)
@@ -716,7 +717,7 @@ def test_authenticate_reports_a_tls_error_once_the_token_has_expired(
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
     monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("pairing should not start"))
 
-    with pytest.raises(ValueError, match="SBS session refresh request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="SBS account renewal failed") as raised:
         service.authenticate()
 
     assert not isinstance(raised.value, TransientSessionError)

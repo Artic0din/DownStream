@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from provider_http import poll_request, raise_if_outage, request
+
 JsonObject = dict[str, object]
 
 ACTIVATION_APPROVAL_URL = "https://stan.com.au/activate"
@@ -44,16 +46,25 @@ def _string(value: object, name: str) -> str:
     return value
 
 
-def _form_post(session: requests.Session, url: str, fields: Mapping[str, object]) -> requests.Response:
-    try:
-        return session.post(
-            url,
-            data=fields,
-            headers={"Content-Type": FORM_CONTENT_TYPE},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-    except requests.RequestException:
-        raise ValueError("Stan network request failed") from None
+def _form_post(
+    session: requests.Session,
+    url: str,
+    fields: Mapping[str, object],
+    *,
+    operation: str = "network request",
+    raise_on_outage: bool = False,
+) -> requests.Response:
+    return request(
+        session,
+        "POST",
+        url,
+        service="Stan",
+        operation=operation,
+        raise_on_outage=raise_on_outage,
+        data=fields,
+        headers={"Content-Type": FORM_CONTENT_TYPE},
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
 
 
 def _provider_error_code(response: requests.Response) -> str | None:
@@ -95,22 +106,31 @@ class DevicePairing:
 
     def start(self) -> None:
         """Mint the guest session and its activation code."""
-        guest = _object(
-            _form_post(self._session, f"{self._login_url}/sessions/guest", self._device).json(), "guest session"
+        guest_response = _form_post(
+            self._session,
+            f"{self._login_url}/sessions/guest",
+            self._device,
+            operation="pairing request",
+            raise_on_outage=True,
         )
+        if guest_response.status_code >= 400:
+            raise ValueError(f"Stan pairing request failed with HTTP {guest_response.status_code}")
+        guest = _object(guest_response.json(), "guest session")
         guest_token = _string(guest.get("jwToken"), "guest session token")
-        activation = _object(
-            _form_post(
-                self._session,
-                f"{self._login_url}/activation-codes/",
-                {
-                    "generate": "true",
-                    "jwToken": guest_token,
-                    "appName": _string(self._device.get("appName"), "device app name"),
-                },
-            ).json(),
-            "activation code response",
+        activation_response = _form_post(
+            self._session,
+            f"{self._login_url}/activation-codes/",
+            {
+                "generate": "true",
+                "jwToken": guest_token,
+                "appName": _string(self._device.get("appName"), "device app name"),
+            },
+            operation="pairing request",
+            raise_on_outage=True,
         )
+        if activation_response.status_code >= 400:
+            raise ValueError(f"Stan pairing request failed with HTTP {activation_response.status_code}")
+        activation = _object(activation_response.json(), "activation code response")
         self.code = _string(activation.get("code"), "activation code")
         # The activation URL doubles as the poll target: it answers 204 (and
         # 403/404 in some pending phases, matching the TV client's retry
@@ -120,17 +140,16 @@ class DevicePairing:
 
     def poll(self) -> JsonObject | None:
         """Return the paired session once approved, or None while pending."""
-        try:
-            response = self._session.request(
-                "GET", self._poll_url, allow_redirects=False, timeout=REQUEST_TIMEOUT_SECONDS
-            )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
-            # Not transient: polling again cannot help, and the message carries no URL.
-            raise ValueError("Stan network request failed") from None
-        except requests.RequestException:
-            # A timeout or dropped connection: keep polling inside the approval window.
-            return None
-        if response.status_code in {204, 403, 404}:
+        response = poll_request(
+            self._session,
+            "GET",
+            self._poll_url,
+            service="Stan",
+            operation="network request",
+            allow_redirects=False,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if response is None or response.status_code in {204, 403, 404}:
             return None
         if response.status_code != 200:
             raise ValueError("Stan activation request failed; check account access")
@@ -165,13 +184,14 @@ def renew_paired_token(
     fields["tz"] = fields.pop("timezone")
     fields["jwToken"] = jw_token
     fields["profileId"] = profile_id
-    response = _form_post(session, url, fields)
+    response = _form_post(session, url, fields, operation="account renewal")
     error_code = _provider_error_code(response)
     error_detail = f"HTTP {response.status_code}" + (f", {error_code}" if error_code else "")
     if response.status_code == 401 or (
         response.status_code == 403 and error_code is not None and error_code.startswith("Streamco.Login.")
     ):
         raise SessionDeniedError(f"Stan paired session was denied ({error_detail}); re-pair the account")
+    raise_if_outage(response, service="Stan", operation="account renewal")
     if response.status_code >= 400:
         raise ValueError(f"Stan session renewal failed ({error_detail}); check account access")
     try:

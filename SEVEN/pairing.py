@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from provider_http import poll_request, raise_if_outage, request
+
 
 JsonObject = dict[str, object]
 PLATFORM_ID = "androidtv"
@@ -16,7 +18,6 @@ REGISTRATION_SOURCE = "7plus"
 REQUEST_TIMEOUT_SECONDS = 30
 SIGN_IN_HOST = "7plus.com.au"
 PENDING_ERRORS = {"authorization_pending", "slow_down"}
-TRANSIENT_STATUSES = {408, 425, 429}
 
 
 class Response(Protocol):
@@ -29,20 +30,9 @@ class Session(Protocol):
     def post(self, url: str, **kwargs: object) -> Response: ...
 
 
-def _post(session: Session, url: str, operation: str, **kwargs: object) -> Response:
-    # Transport errors keep their type, but their text carries the request URL.
-    # The API and Unshacklarr sort errors by their words: "temporarily unavailable" is retried, while "auth",
-    # "login", "token" and "session" read as a sign-in failure. Outage wording must avoid those.
-    try:
-        return session.post(url, **kwargs)
-    except requests.RequestException as error:
-        raise type(error)(f"7plus {operation} is temporarily unavailable ({type(error).__name__})") from None
-
-
 def _check_status(response: Response, operation: str) -> None:
     # raise_for_status() puts the request URL in its message.
-    if response.status_code >= 500:
-        raise requests.HTTPError(f"7plus {operation} is temporarily unavailable (HTTP {response.status_code})")
+    raise_if_outage(response, service="7plus", operation=operation)
     if response.status_code >= 400:
         raise requests.HTTPError(f"7plus {operation} failed with HTTP {response.status_code}")
 
@@ -110,10 +100,12 @@ class DevicePairing:
 
     @classmethod
     def start(cls, session: Session, url: str, api_key: str, device_id: str) -> DevicePairing:
-        response = _post(
+        response = request(
             session,
+            "POST",
             url,
-            "TV pairing request",
+            service="7plus",
+            operation="TV pairing request",
             headers=_headers(api_key),
             data={
                 "platformId": PLATFORM_ID,
@@ -135,28 +127,22 @@ class DevicePairing:
         )
 
     def poll(self, session: Session, url: str, api_key: str) -> tuple[str, float, JsonObject] | None:
-        try:
-            response = session.post(
-                url,
-                headers=_headers(api_key),
-                data={
-                    "platformId": PLATFORM_ID,
-                    "regSource": REGISTRATION_SOURCE,
-                    "deviceCode": self.device_code,
-                    "deviceId": self.device_id,
-                },
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
-            raise ValueError("7plus TV pairing poll failed") from None
-        except (
-            requests.Timeout,
-            requests.ConnectionError,
-            requests.exceptions.RetryError,
-            requests.exceptions.ChunkedEncodingError,
-        ):
-            return None
-        if response.status_code in TRANSIENT_STATUSES or response.status_code >= 500:
+        response = poll_request(
+            session,
+            "POST",
+            url,
+            service="7plus",
+            operation="TV pairing poll",
+            headers=_headers(api_key),
+            data={
+                "platformId": PLATFORM_ID,
+                "regSource": REGISTRATION_SOURCE,
+                "deviceCode": self.device_code,
+                "deviceId": self.device_id,
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if response is None:
             return None
         if response.status_code == 400:
             error = _object(response.json(), "TV pairing status")
@@ -176,10 +162,12 @@ def refresh_paired_device(
     state: JsonObject,
 ) -> tuple[str, float, JsonObject]:
     device_id = _string(state.get("device_id"), "paired device id")
-    response = _post(
+    response = request(
         session,
+        "POST",
         url,
-        "TV pairing renewal",
+        service="7plus",
+        operation="TV pairing renewal",
         headers=_headers(api_key),
         data={
             "platformId": PLATFORM_ID,

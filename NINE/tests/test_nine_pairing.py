@@ -12,6 +12,7 @@ import requests
 
 from NINE import NINE
 from NINE.pairing import DevicePairing, PairedSession, RefreshDeniedError
+from provider_http import ProviderRequestError, ProviderTransportError, ProviderUnavailableError
 
 
 class FakeResponse:
@@ -263,7 +264,7 @@ def test_device_pairing_transport_errors_keep_their_cause_without_refresh_creden
 
     device_pairing = pairing(FailingSession())
 
-    with pytest.raises(ValueError, match="pairing renewal") as error:
+    with pytest.raises(ProviderRequestError, match="pairing renewal") as error:
         device_pairing.refresh("private-refresh-value")
 
     assert "private-refresh-value" not in str(error.value)
@@ -281,7 +282,7 @@ def test_device_pairing_refresh_server_error_is_a_retryable_outage(
 ) -> None:
     device_pairing = pairing(FakeSession(FakeResponse(520, {})))
 
-    with pytest.raises(ValueError, match="HTTP 520") as error:
+    with pytest.raises(ProviderUnavailableError, match="HTTP 520") as error:
         device_pairing.refresh("saved-refresh")
 
     assert_retryable_outage(error.value)
@@ -563,7 +564,7 @@ def test_device_pairing_poll_stops_on_a_tls_or_proxy_failure_without_the_url(err
     device_pairing.code = "123456"
     device_pairing.device_code = "fake-device-code"
 
-    with pytest.raises(ValueError, match="9Now pairing status request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="9Now pairing status failed") as raised:
         device_pairing.poll()
 
     assert "fake-device-code" not in str(raised.value)

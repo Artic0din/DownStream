@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 import requests
 from unshackle.core.session import RnetSession
 
+from provider_http import ProviderRequestError, clone_session
+
 
 class RefreshDeferred(Exception):
     """The provider skipped its refresh: another run holds the session file,
@@ -48,15 +50,13 @@ class PlaybackLease:
         # gone); the lease must not keep the service alive by itself.
         self._token_provider = token_provider
         self.stopped = threading.Event()
-        self.session = requests.Session()
-        self.session.proxies.update(source.proxies)
-        self.session.trust_env = isinstance(source, requests.Session) and source.trust_env
-        self.session.headers.update(
-            {
+        self.session = clone_session(
+            source,
+            headers={
                 "Authorization": f"Bearer {initial_token}",
                 "X-BRAND": "BINGE",
                 "x-correlation-id": str(uuid.uuid4()),
-            }
+            },
         )
         self.thread = threading.Thread(target=self._run, daemon=True, name="binge-playback")
         atexit.register(self.close)
@@ -70,7 +70,7 @@ class PlaybackLease:
         until a post-deferral token arrives (#215)."""
         try:
             token = self._token_provider()
-        except (requests.RequestException, ValueError, OSError) as error:
+        except (requests.RequestException, ProviderRequestError, ValueError, OSError) as error:
             # OSError: the refresh persists the session file, so a full disk
             # or read-only directory surfaces here and must not kill the beat.
             # Log it: a persistent outage must surface during the run.

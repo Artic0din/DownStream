@@ -19,6 +19,7 @@ from requests.cookies import RequestsCookieJar
 
 from HMAX import HMAX
 from HMAX.pairing import DevicePairing
+from provider_http import ProviderTransportError
 from unshackle.core.service import Service
 
 
@@ -204,7 +205,7 @@ def started_pairing(poll_outcome: Exception) -> DevicePairing:
 def test_pairing_poll_surfaces_permanent_transport_failures(failure: Exception) -> None:
     pairing = started_pairing(failure)
 
-    with pytest.raises(ValueError, match="HBO Max pairing request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="HBO Max pairing request failed") as raised:
         pairing.poll()
 
     assert "discomax" not in str(raised.value)

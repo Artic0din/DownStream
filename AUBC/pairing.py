@@ -9,6 +9,8 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from provider_http import ProviderUnavailableError, request
+
 
 JsonObject = dict[str, object]
 PROFILE_HOST = "mylogin-api.abc.net.au"
@@ -49,7 +51,7 @@ def _approval_url(value: object) -> str:
     return url
 
 
-class LinkStatusUnavailableError(ValueError):
+class LinkStatusUnavailableError(ProviderUnavailableError):
     """The link status could not be read, so linked or not is unknown."""
 
 
@@ -78,8 +80,13 @@ class DevicePairing:
         self.expires_in = 0
 
     def start(self) -> None:
-        response = self._session.post(
+        response = request(
+            self._session,
+            "POST",
             urljoin(self._profile_url, "ctv/link"),
+            service="ABC iview",
+            operation="pairing request",
+            raise_on_outage=True,
             headers=self._headers,
             json={"productId": "iview", "deviceId": self._device_id, "deviceName": "Unshackle"},
             timeout=10,
@@ -101,19 +108,23 @@ class DevicePairing:
     def check(self) -> LinkedAccount | None:
         """Return the linked account, None when the provider says unlinked, or raise when it cannot say."""
         try:
-            response = self._session.get(
+            response = request(
+                self._session,
+                "GET",
                 urljoin(self._profile_url, "ctv/status"),
+                service="ABC iview",
+                operation="link status",
+                raise_on_outage=True,
                 headers=self._headers,
                 params={"productId": "iview", "deviceId": self._device_id},
                 timeout=10,
             )
-        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
-            # Not transient: polling again cannot help, and the message carries no URL.
-            raise ValueError("ABC iview link status request failed") from None
-        except requests.RequestException:
-            raise LinkStatusUnavailableError("ABC iview link status could not be checked") from None
-        if response.status_code in {408, 425, 429} or response.status_code >= 500:
-            raise LinkStatusUnavailableError("ABC iview link status could not be checked")
+        except ProviderUnavailableError as error:
+            raise LinkStatusUnavailableError(str(error)) from None
+        if response.status_code in {408, 425, 429}:
+            raise LinkStatusUnavailableError(
+                f"ABC iview link status is temporarily unavailable (HTTP {response.status_code})"
+            )
         try:
             payload = _object(response.json(), "link status")
         except ValueError:

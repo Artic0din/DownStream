@@ -7,7 +7,8 @@ from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 
 from AUBC import AUBC
-from AUBC.pairing import DevicePairing, LinkedAccount
+from AUBC.pairing import DevicePairing, LinkStatusUnavailableError, LinkedAccount
+from provider_http import ProviderTransportError
 
 
 class FakeResponse:
@@ -339,7 +340,7 @@ def test_device_pairing_poll_stops_on_a_tls_or_proxy_failure_without_the_url(err
         device_id="fake-device-id",
     )
 
-    with pytest.raises(ValueError, match="ABC iview link status request failed") as raised:
+    with pytest.raises(ProviderTransportError, match="ABC iview link status failed") as raised:
         pairing.poll()
 
     assert "fake-device-id" not in str(raised.value)
@@ -381,7 +382,7 @@ def test_authenticate_keeps_a_saved_session_when_link_status_is_unavailable(
     service.observe_authentication = authentication_observations.append
     monkeypatch.setattr(service, "_pair_interactively", lambda pairing: pytest.fail("must not start a pairing"))
 
-    with pytest.raises(ValueError, match="could not be checked") as raised:
+    with pytest.raises(LinkStatusUnavailableError, match="temporarily unavailable") as raised:
         service.authenticate()
 
     assert "fake-device-id" not in str(raised.value)

@@ -25,10 +25,11 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
+from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
-from .pairing import DevicePairing, PairingDeniedError, _post, refresh_paired_device
+from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 
 
 JsonObject = dict[str, object]
@@ -258,18 +259,19 @@ class SEVEN(Service):
             raise ValueError("7plus requires signed-in cookies")
 
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        response = _post(
+        response = provider_request(
             self.session,
+            "POST",
             require_string(endpoints.get("auth"), "authentication endpoint"),
-            "account service",
+            service="7plus",
+            operation="account service",
+            raise_on_outage=True,
             data={
                 "apiKey": self._auth_api_key,
                 "login_token": unquote(login_cookie.value).split("|", 1)[0],
                 "format": "json",
             },
         )
-        if response.status_code >= 500:
-            raise HTTPError(f"7plus account service is temporarily unavailable (HTTP {response.status_code})")
         if response.status_code >= 400:
             # raise_for_status() puts the endpoint URL in its message.
             raise HTTPError(f"7plus authentication failed with HTTP {response.status_code}")

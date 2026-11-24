@@ -58,6 +58,14 @@ _Avoid_: Cookie file, CDM file, token file, auth cache.
 The shared module (`session_files.py`) responsible for validating a Session file's path, serializing concurrent access across threads and processes, enforcing file-safety checks, reading and atomically writing state, and retaining unsaved state in memory when a disk write fails.
 _Avoid_: Session helper, file wrapper, lock manager.
 
+**Provider outage**:
+A retryable upstream failure (`5xx`, `429`, `408`, `425`, timeout, dropped connection, or exhausted retries) reported as `ProviderUnavailableError` without leaking request URLs or sign-in keywords so callers and schedulers retry rather than re-pair.
+_Avoid_: Login failure, generic ValueError.
+
+**Provider transport fault**:
+A non-retryable transport failure (`ProxyError`, TLS/SSL error, or malformed URL) reported as `ProviderTransportError` without leaking request URLs so dead proxies trigger rotation and broken TLS fails fast instead of waiting out pairing or retry loops.
+_Avoid_: Transient error, temporary outage.
+
 **Session renewal**:
 The provider's exchange of existing session state for fresh session state.
 _Avoid_: Re-pairing, password sign-in.

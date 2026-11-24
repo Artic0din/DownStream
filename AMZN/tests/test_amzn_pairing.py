@@ -3,8 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import requests
 
 from AMZN.pairing import DevicePairing
+from provider_http import ProviderTransportError
 
 
 class FakeResponse:
@@ -17,13 +19,16 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(self, *responses: FakeResponse) -> None:
+    def __init__(self, *responses: FakeResponse | BaseException) -> None:
         self.responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
     def post(self, url: str, **kwargs: Any) -> FakeResponse:
         self.calls.append({"url": url, **kwargs})
-        return self.responses.pop(0)
+        outcome = self.responses.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
 
 DEVICE = {
@@ -150,3 +155,34 @@ def test_poll_rejects_a_fatal_provider_error() -> None:
 
     with pytest.raises(ValueError, match="DuplicateDeviceName"):
         pairing.poll()
+
+
+@pytest.mark.parametrize(
+    ("error", "marker"),
+    [
+        (
+            requests.exceptions.SSLError("cert verify failed for https://api.amazon.com/auth/register?code=secret"),
+            "SSLError",
+        ),
+        (
+            requests.exceptions.ProxyError("proxy refused https://api.amazon.com/auth/register?code=secret"),
+            "ProxyError",
+        ),
+    ],
+    ids=["ssl", "proxy"],
+)
+def test_poll_fails_fast_on_permanent_transport_errors_without_leaking_url(
+    error: requests.RequestException, marker: str
+) -> None:
+    session = FakeSession(error)
+    pairing = DevicePairing(session, device=DEVICE)
+    pairing.code = "ABCDE"
+    pairing.private_code = "private-code"
+
+    with pytest.raises(ProviderTransportError, match=marker) as raised:
+        pairing.poll()
+
+    assert "api.amazon.com" not in str(raised.value)
+    assert "secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
