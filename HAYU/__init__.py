@@ -597,11 +597,8 @@ class HAYU(Service):
         return _ConcurrencyLock(*values)
 
     @contextmanager
-    def _unlock_session(self) -> Generator[object, None, None]:
+    def _unlock_session(self) -> Generator[_NoRedirectSession, None, None]:
         """Single-attempt HTTPS transport for best-effort lock cleanup (no retry stalls)."""
-        if not isinstance(self.session, requests.Session):
-            yield self.session
-            return
         transport = _NoRedirectSession()
         transport.mount("https://", HTTPAdapter(max_retries=0))
         transport.headers.update(self.session.headers)
@@ -633,29 +630,21 @@ class HAYU(Service):
                     unlock_url,
                     data=form,
                     allow_redirects=False,
-                    stream=isinstance(self.session, requests.Session),
+                    stream=True,
                     timeout=timeout,
                 )
-                if isinstance(response, requests.Response):
-                    with response:
-                        if 300 <= response.status_code < 400:
-                            return "Hayu playback concurrency lock release was redirected; the stream lock was not released"
-                        response.raise_for_status()
-                        body = bytearray()
-                        for chunk in response.iter_content(chunk_size=4096):
-                            if cancelled.is_set() or time.monotonic() >= deadline:
-                                return (
-                                    "Hayu playback concurrency lock release timed out; the next playback may be refused"
-                                )
-                            body.extend(chunk)
-                            if len(body) > _CONCURRENCY_UNLOCK_MAX_BYTES:
-                                return "Hayu playback concurrency lock release failed; the next playback may be refused"
-                        payload: object = json.loads(body)
-                else:
+                with response:
                     if 300 <= response.status_code < 400:
                         return "Hayu playback concurrency lock release was redirected; the stream lock was not released"
                     response.raise_for_status()
-                    payload = response.json()
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=4096):
+                        if cancelled.is_set() or time.monotonic() >= deadline:
+                            return "Hayu playback concurrency lock release timed out; the next playback may be refused"
+                        body.extend(chunk)
+                        if len(body) > _CONCURRENCY_UNLOCK_MAX_BYTES:
+                            return "Hayu playback concurrency lock release failed; the next playback may be refused"
+                    payload: object = json.loads(body)
         except (RequestException, ValueError):
             return "Hayu playback concurrency lock release failed; the next playback may be refused"
         if not isinstance(payload, dict) or payload.get("isException") is True:
@@ -694,11 +683,6 @@ class HAYU(Service):
         budget = _CONCURRENCY_UNLOCK_DEADLINE_SECONDS
         deadline = time.monotonic() + budget
         cancelled = threading.Event()
-        if not isinstance(self.session, requests.Session):
-            warning = self._post_concurrency_unlock(unlock_url, form, deadline=deadline, cancelled=cancelled)
-            if warning:
-                log.warning(warning)
-            return
         slot = _CONCURRENCY_UNLOCK_WORKERS
         if not slot.acquire(blocking=False):
             log.warning("Hayu playback concurrency lock release skipped; an earlier unlock is still running")

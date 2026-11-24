@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Added a shared `StubHTTPAdapter` (`requests.adapters.BaseAdapter`) test transport in `conftest.py` and removed Hayu's four test-only `isinstance(self.session, requests.Session)` / `isinstance(response, requests.Response)` branches so Hayu concurrency-unlock tests run against a real `requests.Session` and `requests.Response`.
 - Deepened Paramount+'s transport redaction, `at`-token signing, single-jar cookie management, and explicit menu/section pagination into `PMTP/client.py` and `PMTP/catalogue.py`, and enforced `parse_secure_url` on `streamingUrl` before probing or fetching manifests.
 - Unified Netflix's web and Android Widevine playback behind a two-adapter seam in `NF/playback.py` (`WebPlayback` and `AndroidPlayback`), moved Android session cache persistence into `NF/android.py` reusing `NF/msl.py` AES-CBC decryption, and replaced Netflix's custom title-cache lock with `SessionStore`.
 - Deepened Stan's session state, compare-and-swap file persistence, renewal, and cookie fallback into `STAN/auth.py` (`StanSession` and `SessionSnapshot`), and added an injectable `transport`/`autostart` seam to `StreamLease` in `STAN/session.py`, shrinking `STAN/__init__.py` to a thin Unshackle adapter with no external behaviour change.

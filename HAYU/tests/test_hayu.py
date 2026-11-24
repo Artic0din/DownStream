@@ -6,8 +6,10 @@ import uuid
 from http.cookiejar import CookieJar
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qsl
 
 import pytest
+from conftest import RecordedRequest, StubHTTPAdapter, make_response
 from retry_log_filter import FILTER_NAME
 from provider_http import ProviderUnavailableError
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
@@ -1114,16 +1116,22 @@ def locked_smil(body: bytes, **overrides: str | None) -> bytes:
     return body.replace(b"<body>", f"<head>{meta}</head><body>".encode(), 1)
 
 
-def locked_playback(smil: bytes, unlock: object | None = None) -> tuple[HAYU, object, object]:
+def locked_playback(
+    monkeypatch: pytest.MonkeyPatch,
+    smil: bytes,
+    unlock: object | None = None,
+) -> tuple[HAYU, StubHTTPAdapter, object, object]:
     responses: dict[tuple[str, str], object] = {("GET", LOCKED_SMIL_URL): smil}
     if unlock is not None:
         responses[("POST", UNLOCK_URL)] = unlock
+    adapter = StubHTTPAdapter(responses)
+    adapter.patch_http_adapter(monkeypatch)
     service = make_authenticated_service(
-        responses,
         title="https://www.hayu.com/show/episode/30034472282",
         content_type="episode",
         content_id="30034472282",
     )
+    service.session = adapter.session()
     manifest = type(
         "FakeManifest",
         (),
@@ -1137,26 +1145,34 @@ def locked_playback(smil: bytes, unlock: object | None = None) -> tuple[HAYU, ob
             "language": None,
         },
     )()
-    return service, manifest, title
+    return service, adapter, manifest, title
 
 
-def unlock_calls(service: HAYU) -> list[dict[str, object]]:
-    session = service.session
-    assert isinstance(session, FakeSession)
-    return [kwargs for method, url, kwargs in session.calls if method == "POST"]
+def unlock_calls(adapter: StubHTTPAdapter) -> list[RecordedRequest]:
+    return [call for call in adapter.calls if call.method == "POST"]
 
 
-def test_get_tracks_releases_the_concurrency_lock_from_the_smil_head() -> None:
-    service, manifest, title = locked_playback(locked_smil(smil_payload()), {"unlockResponse": {}})
+def test_get_tracks_releases_the_concurrency_lock_from_the_smil_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    service, adapter, manifest, title = locked_playback(
+        monkeypatch, locked_smil(smil_payload()), {"unlockResponse": {}}
+    )
+    allow_redirects_flags: list[object] = []
+    real_post = requests.Session.post
+
+    def record_post(session: requests.Session, url: str, *args: object, **kwargs: object) -> requests.Response:
+        allow_redirects_flags.append(kwargs.get("allow_redirects"))
+        return real_post(session, url, *args, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "post", record_post)
 
     with patch("HAYU.DASH.from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
-    assert service.session.calls[-1][:2] == ("POST", UNLOCK_URL)
-    [unlock] = unlock_calls(service)
-    data = unlock["data"]
-    assert isinstance(data, dict)
+    assert (adapter.calls[-1].method, adapter.calls[-1].url) == ("POST", UNLOCK_URL)
+    [unlock] = unlock_calls(adapter)
+    assert isinstance(unlock.body, str)
+    data = dict(parse_qsl(unlock.body))
     assert uuid.UUID(data.pop("_clientId"))
     assert data == {
         "schema": "1.0",
@@ -1166,18 +1182,21 @@ def test_get_tracks_releases_the_concurrency_lock_from_the_smil_head() -> None:
         "_encryptedLock": "fake-encrypted-lock",
         "token": "mpx-token",
     }
-    assert unlock["allow_redirects"] is False
-    assert unlock["timeout"] == (2.0, 3.0)
+    assert allow_redirects_flags == [False]
+    assert unlock.stream is True
+    assert unlock.timeout == (2.0, 3.0)
 
 
-def test_get_tracks_releases_the_concurrency_lock_when_the_smil_body_is_unusable() -> None:
+def test_get_tracks_releases_the_concurrency_lock_when_the_smil_body_is_unusable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     smil = locked_smil(smil_payload().replace(b"|pid=pQrStUvWxYz1", b""))
-    service, manifest, title = locked_playback(smil, {"unlockResponse": {}})
+    service, adapter, manifest, title = locked_playback(monkeypatch, smil, {"unlockResponse": {}})
 
     with pytest.raises(ValueError, match="no releasePid"):
         service.get_tracks(title)
 
-    assert len(unlock_calls(service)) == 1
+    assert len(unlock_calls(adapter)) == 1
 
 
 @pytest.mark.parametrize(
@@ -1198,16 +1217,20 @@ def test_get_tracks_releases_the_concurrency_lock_when_the_smil_body_is_unusable
     ],
 )
 def test_get_tracks_never_sends_the_token_to_an_untrusted_concurrency_service(
-    service_url: str, caplog: pytest.LogCaptureFixture
+    service_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    service, manifest, title = locked_playback(locked_smil(smil_payload(), concurrencyServiceUrl=service_url))
+    service, adapter, manifest, title = locked_playback(
+        monkeypatch, locked_smil(smil_payload(), concurrencyServiceUrl=service_url)
+    )
     caplog.set_level("WARNING", logger="HAYU")
 
     with patch("HAYU.DASH.from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
-    assert unlock_calls(service) == []
+    assert unlock_calls(adapter) == []
     assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
 
 
@@ -1215,22 +1238,24 @@ def test_get_tracks_never_sends_the_token_to_an_untrusted_concurrency_service(
     "unlock",
     [
         requests.ConnectionError("connection reset while sending mpx-token"),
-        FailingResponse("500 for fake-encrypted-lock"),
-        FakeResponse({}, status_code=307),
+        make_response({}, status_code=500),
+        make_response({}, status_code=307, headers={"Location": "https://evil.example/steal"}),
         {"isException": True, "title": "ConcurrencyLimitViolation", "description": "fake-lock-id"},
     ],
 )
 def test_get_tracks_warns_and_continues_when_the_concurrency_unlock_fails(
-    unlock: object, caplog: pytest.LogCaptureFixture
+    unlock: object,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    service, manifest, title = locked_playback(locked_smil(smil_payload()), unlock)
+    service, adapter, manifest, title = locked_playback(monkeypatch, locked_smil(smil_payload()), unlock)
     caplog.set_level("WARNING", logger="HAYU")
 
     with patch("HAYU.DASH.from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
-    assert len(unlock_calls(service)) == 1
+    assert len(unlock_calls(adapter)) == 1
     warnings = [record.getMessage() for record in caplog.records if record.name == "HAYU"]
     assert any("concurrency" in warning for warning in warnings)
     for secret in ("mpx-token", "fake-lock-id", "fake-sequence-token", "fake-encrypted-lock"):
@@ -1238,16 +1263,17 @@ def test_get_tracks_warns_and_continues_when_the_concurrency_unlock_fails(
 
 
 def test_get_tracks_warns_without_unlocking_when_the_lock_metadata_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    service, manifest, title = locked_playback(locked_smil(smil_payload(), lock=None))
+    service, adapter, manifest, title = locked_playback(monkeypatch, locked_smil(smil_payload(), lock=None))
     caplog.set_level("WARNING", logger="HAYU")
 
     with patch("HAYU.DASH.from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
     assert all(track.data["hayu_release_pid"] == "pQrStUvWxYz1" for track in tracks)
-    assert unlock_calls(service) == []
+    assert unlock_calls(adapter) == []
     assert any("concurrency" in record.getMessage() for record in caplog.records if record.name == "HAYU")
 
 
