@@ -17,6 +17,10 @@ from provider_http import ProviderRequestError, clone_session
 _PAYLOAD = PayloadValidator("Binge")
 
 
+class SessionDeniedError(ValueError):
+    """The provider rejected a session that must be paired again."""
+
+
 class RefreshDeferred(Exception):
     """The provider skipped its refresh: another run holds the session file,
     so this beat's bearer may already be invalid. The lease retries the
@@ -29,9 +33,11 @@ class PlaybackLease:
         endpoint: str,
         token_provider: Callable[[], str | None],
         lock: dict[str, object],
-        source: requests.Session | RnetSession,
+        source: requests.Session | RnetSession | None = None,
         *,
         initial_token: str,
+        transport: requests.Session | RnetSession | None = None,
+        autostart: bool = True,
     ) -> None:
         endpoint = _PAYLOAD.https_url(
             endpoint,
@@ -44,6 +50,8 @@ class PlaybackLease:
             raise ValueError("Binge returned an invalid playback lock ID")
         if interval is None:
             raise ValueError("Binge returned an invalid playback lock interval")
+        if transport is None and source is None:
+            raise ValueError("Binge playback lease requires a session or transport")
 
         self.endpoint = endpoint.rstrip("/")
         self.identifier = identifier
@@ -54,35 +62,38 @@ class PlaybackLease:
         # gone); the lease must not keep the service alive by itself.
         self._token_provider = token_provider
         self.stopped = threading.Event()
-        self.session = clone_session(
-            source,
-            headers={
-                "Authorization": f"Bearer {initial_token}",
-                "X-BRAND": "BINGE",
-                "x-correlation-id": str(uuid.uuid4()),
-            },
-        )
-        self.thread = threading.Thread(target=self._run, daemon=True, name="binge-playback")
-        atexit.register(self.close)
-        self.thread.start()
+        self._lifecycle_lock = threading.Lock()
+        self._release_lock = threading.RLock()
+        self._released = False
+        headers = {
+            "Authorization": f"Bearer {initial_token}",
+            "X-BRAND": "BINGE",
+            "x-correlation-id": str(uuid.uuid4()),
+        }
+        if transport is not None:
+            self.session = transport
+            for name, value in headers.items():
+                self.session.headers[name] = value
+        else:
+            assert source is not None
+            self.session = clone_session(source, headers=headers)
+        self.thread: threading.Thread | None = None
+        if autostart:
+            self.start()
 
-    def _refresh_bearer(self) -> str | None:
-        """Refresh the bearer from the provider; None when the refresh failed
-        or the provider is gone, in which case the beat keeps its last bearer:
-        the last token can remain valid for a while longer. A deferral
-        propagates as RefreshDeferred so the caller can distrust the bearer
-        until a post-deferral token arrives (#215)."""
-        try:
-            token = self._token_provider()
-        except (requests.RequestException, ProviderRequestError, ValueError, OSError) as error:
-            # OSError: the refresh persists the session file, so a full disk
-            # or read-only directory surfaces here and must not kill the beat.
-            # Log it: a persistent outage must surface during the run.
-            logging.getLogger("BINGE").warning("Binge token refresh failed; heartbeat keeps its last bearer: %s", error)
-            return None
-        if token:
-            self.session.headers["Authorization"] = f"Bearer {token}"
-        return token
+    def start(self) -> None:
+        """Start the background heartbeat thread if it has not been started yet."""
+        with self._lifecycle_lock:
+            if self.thread is not None or self.stopped.is_set():
+                return
+            thread = threading.Thread(target=self._run, daemon=True, name="binge-playback")
+            atexit.register(self.close)
+            try:
+                thread.start()
+            except BaseException:
+                atexit.unregister(self.close)
+                raise
+            self.thread = thread
 
     def _run(self) -> None:
         try:
@@ -92,36 +103,63 @@ class PlaybackLease:
                 try:
                     deferred = False
                     try:
-                        self._refresh_bearer()
+                        token = self._token_provider()
                     except RefreshDeferred:
                         # Another run holds the session file, so the provider
                         # could not rotate this beat's bearer; the PUT would
                         # spend it on a token the peer's rotation may already
                         # have invalidated. Skip the beat and retry shortly (#215).
                         deferred = True
+                    except (requests.RequestException, ProviderRequestError, ValueError, OSError) as error:
+                        # OSError: the refresh persists the session file, so a full disk
+                        # or read-only directory surfaces here and must not kill the beat.
+                        # Log it: a persistent outage must surface during the run.
+                        logging.getLogger("BINGE").warning(
+                            "Binge token refresh failed; heartbeat keeps its last bearer: %s", error
+                        )
+                    else:
+                        if token:
+                            self.session.headers["Authorization"] = f"Bearer {token}"
+
                     if deferred:
                         # A deferred beat skipped its PUT, so skipping to the
                         # next full interval lets a promptly released playback
                         # lock expire. Retry the refresh on a short,
                         # stop-interruptible schedule so the beat's PUT still
                         # lands in time. The bearer is untrusted while
-                        # deferred, so only a real post-deferral token ends
-                        # the retry; a failed refresh or a continued deferral
-                        # keeps waiting. Unproductive retries back off
-                        # exponentially, capped at half the interval:
-                        # persistent failures must not poll and log every
-                        # second — thirty times the heartbeat cadence (Kody
+                        # deferred, so only a real post-deferral token (or a
+                        # garbage-collected weak provider returning None) ends
+                        # the retry. Permanent auth denials (401/403) cap at
+                        # three so a revoked session releases the lock instead
+                        # of spinning forever. Unproductive retries back off
+                        # exponentially, capped at half the interval (Kody
                         # review on #219).
                         retry_wait = min(1.0, self.interval / 10)
+                        denials = 0
                         while deferred:
                             # A close during the retry stops waiting promptly
                             # instead of sleeping out the backoff.
                             if self.stopped.wait(retry_wait):
                                 return
                             try:
-                                deferred = not self._refresh_bearer()
+                                token = self._token_provider()
                             except RefreshDeferred:
                                 pass
+                            except SessionDeniedError as error:
+                                denials += 1
+                                logging.getLogger("BINGE").warning(
+                                    "Binge token refresh denied during deferral (%d/3): %s", denials, error
+                                )
+                                if denials >= 3:
+                                    return
+                            except (requests.RequestException, ProviderRequestError, ValueError, OSError) as error:
+                                logging.getLogger("BINGE").warning(
+                                    "Binge token refresh failed during deferral: %s", error
+                                )
+                            else:
+                                if token:
+                                    self.session.headers["Authorization"] = f"Bearer {token}"
+                                deferred = False
                             if deferred:
                                 retry_wait = min(retry_wait * 2, self.interval / 2)
                     if self.stopped.is_set():
@@ -148,19 +186,29 @@ class PlaybackLease:
 
     def close(self) -> None:
         self.request_close()
-        # A beat can hold the thread for a capped token refresh (30s) plus the
-        # heartbeat PUT (10s) before the release DELETE (10s); the deadline
-        # must cover that worst case or a slow refresh fails the next title.
-        self.thread.join(timeout=60)
-        if self.thread.is_alive():
-            raise ValueError("Binge playback lease cleanup did not finish")
+        with self._lifecycle_lock:
+            thread = self.thread
+        if thread is None:
+            self._release()
+            return
+        if threading.current_thread() is not thread:
+            # A beat can hold the thread for a capped token refresh (30s) plus the
+            # heartbeat PUT (10s) before the release DELETE (10s); the deadline
+            # must cover that worst case or a slow refresh fails the next title.
+            thread.join(timeout=60)
+            if thread.is_alive():
+                raise ValueError("Binge playback lease cleanup did not finish")
 
     def _release(self) -> None:
-        try:
-            response = self.session.delete(f"{self.endpoint}/{self.identifier}", timeout=10)
-            response.raise_for_status()
-        except requests.RequestException:
-            logging.getLogger("BINGE").warning("Binge playback lease release failed")
-        finally:
-            self.session.close()
-            atexit.unregister(self.close)
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+            try:
+                response = self.session.delete(f"{self.endpoint}/{self.identifier}", timeout=10)
+                response.raise_for_status()
+            except requests.RequestException:
+                logging.getLogger("BINGE").warning("Binge playback lease release failed")
+            finally:
+                self.session.close()
+                atexit.unregister(self.close)

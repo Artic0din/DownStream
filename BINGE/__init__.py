@@ -38,7 +38,7 @@ from session_files import (
     ensure_user_present,
 )
 
-from .lease import PlaybackLease, RefreshDeferred
+from .lease import PlaybackLease, RefreshDeferred, SessionDeniedError as _SessionDeniedError
 from .pairing import DevicePairing
 
 
@@ -52,10 +52,6 @@ _TOKEN_EXPIRY_MARGIN_SECONDS = 60
 # Seconds the heartbeat's token refresh waits for another run's session-file
 # lock; it must fit, with the refresh request, inside lease cleanup's join.
 _HEARTBEAT_LOCK_WAIT_SECONDS = 1.0
-
-
-class _SessionDeniedError(ValueError):
-    """The provider rejected a session that must be paired again."""
 
 
 def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:

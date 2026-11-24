@@ -41,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Binge's playback heartbeat from retrying a revoked session indefinitely during a deferred refresh; it now releases the playback lock after three permanent denials.
 - Closed URL and JWT validation drift across providers by rejecting userinfo, whitespace, backslashes, control characters, empty hosts, and malformed ports uniformly in `payloads.py` without chaining raw URLs or tokens in tracebacks, fixing Hayu crashing on non-object JWT payloads or non-finite numbers and Stan accepting `NaN`/`Infinity` as JWT expiry timestamps.
 - Stopped Disney+ saved-session refresh outages, Stan `5xx` pairing renewals, and SBS `5xx` account renewals from reporting sign-in wording that tripped `LOGIN` detection instead of retrying; unified Binge `rnet` proxy-tunnel failures on `ProxyError` so proxy rotation triggers consistently; and made Amazon Prime Video, Hayu, and Stan pairing polls fail fast on TLS/proxy faults without leaking request URLs while continuing to wait through transient `5xx` replies.
 - Fixed Paramount+ following a leaf symlink in `session_file`, stopped Disney+ and Stan from silently ignoring unsafe (`0644`, symlink, or wrong-owner) session files, refused overwriting an existing non-private session file across all providers, and made `SessionFileBusyError` a retryable timeout so lock contention retries instead of tripping sign-in detection.
