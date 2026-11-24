@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Moved the test workflow to `actions/checkout` v7.0.1 and `astral-sh/setup-uv` v10.3.3, pinned by commit, so it no longer runs on the deprecated Node 20 action runtime.
 - Raised the test suite's pytest requirement to 9.0.3 or later, which fixes the shared `/tmp/pytest-of-{user}` directory handling (CVE-2025-71176).
 - Added a shared `StubHTTPAdapter` (`requests.adapters.BaseAdapter`) test transport in `conftest.py` and removed Hayu's four test-only `isinstance(self.session, requests.Session)` / `isinstance(response, requests.Response)` branches so Hayu concurrency-unlock tests run against a real `requests.Session` and `requests.Response`.
 - Deepened Paramount+'s transport redaction, `at`-token signing, single-jar cookie management, and explicit menu/section pagination into `PMTP/client.py` and `PMTP/catalogue.py`, and enforced `parse_secure_url` on `streamingUrl` before probing or fetching manifests.
