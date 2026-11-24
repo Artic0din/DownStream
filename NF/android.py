@@ -1,9 +1,9 @@
-"""Netflix Android-app session bootstrap (the 1080p-capable path).
+"""Netflix Android-app session bootstrap and private session cache (the 1080p/UHD path).
 
 Netflix caps the web/cookie MSL path at 540p. Authenticating like the Android
 app — appboot cookie, WIDEVINE-scheme MSL handshake, then a VerifyLogin MSL
 request with the account email/password — yields a useridtoken that unlocks
-the playready-h264hpl40-dash (1080p) manifest profiles.
+the playready-h264hpl40-dash (1080p) and Widevine L1 UHD HEVC profiles.
 
 Recipe proven end-to-end on 2026-11-10 (manifest -> license -> content keys).
 """
@@ -16,14 +16,16 @@ import gzip
 import json
 import random
 import time
+import zlib
 from dataclasses import dataclass
 from typing import Protocol, cast
 from urllib.parse import quote
 
-from Cryptodome.Cipher import AES
-from Cryptodome.Util.Padding import unpad
+from unshackle.core.cacher import Cacher
+from unshackle.core.credential import Credential
 
 from payloads import PayloadValidator
+from session_files import ActivityBridge, SessionStore
 
 from .msl import (
     JsonObject,
@@ -31,6 +33,7 @@ from .msl import (
     MslKeys,
     WidevineCdm,
     compact_json,
+    decrypt_envelope,
     require_https,
     require_object,
     require_string,
@@ -93,6 +96,11 @@ class HttpSession(Protocol):
     def post(self, url: str, **kwargs: object) -> object: ...
 
 
+def has_android_cdm(cdm: object) -> bool:
+    """Return True when the loaded Widevine CDM identifies as an Android device."""
+    return str(getattr(cdm, "device_type", "")).endswith("ANDROID")
+
+
 def build_esn(system_id: int, device_model: str) -> str:
     """Build an Android phone ESN embedding the CDM's system ID.
 
@@ -112,6 +120,138 @@ def mastertoken_renewal_window(master_token: JsonObject) -> int:
     if not isinstance(renewal_window, int):
         raise ValueError("Netflix MSL returned an invalid master token renewal window")
     return renewal_window
+
+
+def _android_cache_checksum(payload: JsonObject) -> int:
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return zlib.crc32(encoded.encode("utf8"))
+
+
+def _android_master_token(data: object) -> object:
+    keys = data.get("keys") if isinstance(data, dict) else None
+    return keys.get("master_token") if isinstance(keys, dict) else None
+
+
+def android_cache_entry(service_tag: str, credential: Credential, cdm: object) -> Cacher:
+    """Return the Cacher entry scoped to the account hash and Widevine system ID."""
+    system_id = getattr(cdm, "system_id", None)
+    if not isinstance(system_id, int):
+        raise ValueError("Netflix Android session caching requires a Widevine system ID")
+    return Cacher(service_tag, f"android_session_{credential.sha1}_{system_id}")
+
+
+def read_android_cache(cached: Cacher) -> object | None:
+    """Read and checksum-verify a private Android session file, recovering legacy jsonpickle caches."""
+    state = SessionStore.for_path(cached.path, provider="NF", recover_corrupt=True).read(from_disk=True)
+    if state is None:
+        return None
+    version = state.get("version")
+    expires_at = state.get("expires_at")
+    checksum = state.get("crc32")
+    expiration_value = state.get("expiration")
+    if (
+        version != cached.version
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or isinstance(checksum, bool)
+        or not isinstance(checksum, int)
+        or (expiration_value is not None and not isinstance(expiration_value, dict))
+    ):
+        return None
+    payload: JsonObject = {
+        "data": state.get("data"),
+        "expiration": expiration_value,
+        "expires_at": expires_at,
+        "version": version,
+    }
+    if _android_cache_checksum(payload) != checksum:
+        # Legacy Cacher checksummed jsonpickle's spaced JSON, including its reference markers.
+        if zlib.crc32(json.dumps(payload).encode("utf8")) != checksum:
+            return None
+        data = payload["data"]
+        if isinstance(data, dict):
+            keys = data.get("keys")
+            user_auth = data.get("user_auth")
+            authdata = user_auth.get("authdata") if isinstance(user_auth, dict) else None
+            reference = authdata.get("mastertoken") if isinstance(authdata, dict) else None
+            if isinstance(reference, dict) and "py/id" in reference:
+                # cache_data aliases this one dictionary; restore only that known reference.
+                master_token = keys.get("master_token") if isinstance(keys, dict) else None
+                reference_id = reference.get("py/id")
+                if (
+                    set(reference) != {"py/id"}
+                    or isinstance(reference_id, bool)
+                    or not isinstance(reference_id, int)
+                    or not isinstance(master_token, dict)
+                ):
+                    return None
+                payload["data"] = {
+                    **data,
+                    "user_auth": {
+                        **user_auth,
+                        "authdata": {**authdata, "mastertoken": master_token},
+                    },
+                }
+    if expires_at <= time.time():
+        return None
+    return payload["data"] or None
+
+
+def write_android_cache(cached: Cacher, data: object, expiration: object) -> None:
+    """Persist an Android session file with CRC32 verification and strict 0600 ownership."""
+    session_store = SessionStore.for_path(cached.path, provider="NF", recover_corrupt=True)
+    expires = cached.resolve_datetime(expiration)
+    payload: JsonObject = {
+        "data": data,
+        "expiration": None,
+        "expires_at": expires.timestamp(),
+        "version": cached.version,
+    }
+    payload["crc32"] = _android_cache_checksum(payload)
+    session_store.write(payload, strict=True)
+    cached.data = data
+    cached.expiration = expires
+
+
+def load_or_bootstrap_android_session(
+    *,
+    session: HttpSession,
+    cdm: WidevineCdm,
+    config: JsonObject,
+    service_tag: str,
+    credential: Credential,
+    bridge: ActivityBridge | None = None,
+    rejected: JsonObject | None = None,
+) -> tuple[AndroidSession, bool]:
+    """Restore or bootstrap an Android session under its private file lock.
+
+    Returns ``(android_session, restored)`` where ``restored`` is True when an
+    existing cached session was reused (including a replacement saved by a peer).
+    """
+    if not has_android_cdm(cdm):
+        raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
+    cached = android_cache_entry(service_tag, credential, cdm)
+    store = SessionStore.for_path(cached.path, provider="NF", bridge=bridge, recover_corrupt=True)
+    with store.lock() as path:
+        assert path is not None
+        cached_data = read_android_cache(cached)
+        # A different master token means a peer job already replaced the rejected session.
+        if rejected is not None and _android_master_token(cached_data) == _android_master_token(rejected):
+            path.unlink(missing_ok=True)
+            cached_data = None
+        if cached_data is not None:
+            restored_session = AndroidSession.from_cache(session, cached_data)
+            if restored_session is not None:
+                return restored_session, True
+        bootstrapped = AndroidSession.bootstrap(
+            session=session,
+            cdm=cdm,
+            config=config,
+            username=credential.username,
+            password=credential.password,
+        )
+        write_android_cache(cached, bootstrapped.cache_data(), bootstrapped.expires)
+        return bootstrapped, False
 
 
 class AndroidMslClient(MslClient):
@@ -395,11 +535,8 @@ def _decrypt_useridtoken(header: JsonObject, encryption_key: bytes) -> JsonObjec
     header_data = header.get("headerdata")
     if not isinstance(header_data, str) or not header_data:
         raise ValueError("Netflix login response did not include an encrypted header")
-    envelope = require_object(json.loads(base64.b64decode(header_data)), "login response header")
-    iv = base64.b64decode(require_string(envelope.get("iv"), "login header IV"))
-    ciphertext = base64.b64decode(require_string(envelope.get("ciphertext"), "login header ciphertext"))
-    plaintext = unpad(AES.new(encryption_key, AES.MODE_CBC, iv).decrypt(ciphertext), 16)
-    decrypted = require_object(json.loads(plaintext.decode()), "login response header")
+    plaintext = decrypt_envelope(base64.b64decode(header_data).decode(), encryption_key)
+    decrypted = require_object(json.loads(plaintext), "login response header")
     useridtoken = decrypted.get("useridtoken")
     if not isinstance(useridtoken, dict) or not useridtoken:
         raise ValueError("Netflix login did not return a user ID token")

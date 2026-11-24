@@ -2,34 +2,21 @@
 
 from __future__ import annotations
 
-import base64
-import fcntl
-import json
-import os
 import re
 import secrets
-import threading
-import time
-import zlib
-from contextlib import contextmanager
 from collections.abc import Generator
 from http.cookiejar import CookieJar
-from itertools import chain
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import click
-from langcodes import Language
-from pywidevine.cdm import Cdm
-from pywidevine.pssh import PSSH
-import requests
 import yaml
+from langcodes import Language
+from pywidevine.pssh import PSSH
 
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.cdm.detect import is_widevine_cdm
-from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.constants import AnyTrack
-from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.drm import Widevine
 from unshackle.core.search_result import SearchResult
@@ -37,12 +24,14 @@ from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
-from payloads import JsonObject, PayloadValidator, optional_string, parse_secure_url
+
 import retry_log_filter  # noqa: F401
+from payloads import JsonObject, PayloadValidator, optional_string, parse_secure_url
 from session_files import SessionStore
 
-from .android import AndroidSession
-from .msl import MslClient, MslError, require_https
+from .android import has_android_cdm, load_or_bootstrap_android_session
+from .msl import MslError
+from .playback import AndroidPlayback, PlaybackClient, WebPlayback, endpoint_url, extract_license_response
 
 _PAYLOAD = PayloadValidator("Netflix")
 require_object = _PAYLOAD.object
@@ -50,18 +39,6 @@ require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
 
 Number = int | float
-MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
-
-
-def _android_cache_checksum(payload: JsonObject) -> int:
-    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
-    return zlib.crc32(encoded.encode("utf8"))
-
-
-def _android_master_token(data: object) -> object:
-    keys = data.get("keys") if isinstance(data, dict) else None
-    return keys.get("master_token") if isinstance(keys, dict) else None
-
 
 # The website's search page runs the pre-persisted GraphQL document SearchPageQueryResults
 # against the shakti gateway. The gateway only accepts registered query IDs, and the ID
@@ -77,28 +54,6 @@ SEARCH_ARTWORK_PARAMS: JsonObject = {
     "features": {"enableLockBadgeChecks": True, "fallbackStrategy": "STILL"},
 }
 USER_REAUTH_RESPONSE_CODES = frozenset({4, 7, 10})
-_TITLE_CACHE_THREAD_LOCKS: dict[str, threading.Lock] = {}
-_TITLE_CACHE_THREAD_LOCKS_GUARD = threading.Lock()
-
-
-def _title_cache_thread_lock(cache_path: Path) -> threading.Lock:
-    key = str(cache_path.resolve())
-    with _TITLE_CACHE_THREAD_LOCKS_GUARD:
-        return _TITLE_CACHE_THREAD_LOCKS.setdefault(key, threading.Lock())
-
-
-@contextmanager
-def _title_cache_lock(cache_path: Path) -> Generator[None, None, None]:
-    """Serialize core's non-atomic title-cache reads and writes for NF."""
-    with _title_cache_thread_lock(cache_path):
-        lock_path = cache_path.with_name(cache_path.name + ".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(descriptor)
 
 
 def _search_variables(term: str, session_id: str) -> JsonObject:
@@ -185,16 +140,6 @@ def _search_variables(term: str, session_id: str) -> JsonObject:
         "imageParamsForEntryPointBackground": SEARCH_ARTWORK_PARAMS,
         "imageParamsForEntryPointLogo": SEARCH_ARTWORK_PARAMS,
     }
-
-
-def _has_usable_subtitle_tracks(value: object, label: str) -> bool:
-    if not value:
-        return False
-    for track_value in require_list(value, f"{label} tracks"):
-        track = require_object(track_value, f"{label} track")
-        if not track.get("isNoneTrack") and track.get("hydrated") is True:
-            return True
-    return False
 
 
 def require_non_empty_list(value: object, label: str) -> list[object]:
@@ -288,11 +233,7 @@ class NF(Service):
             self.title = title
         super().__init__(ctx)
         self.cdm = ctx.obj.cdm
-        self.esn = ""
-        self._manifest_challenge = ""
-        self._user_auth: JsonObject = {}
-        self._msl: MslClient | None = None
-        self._android: AndroidSession | None = None
+        self._playback: PlaybackClient | None = None
         self._fallback_credential: Credential | None = None
 
     def get_titles_cached(self, title_id: str | None = None) -> Titles_T:
@@ -306,7 +247,8 @@ class NF(Service):
             get_account_hash(self.credential),
         )
         cache_path = (self.cache_dir / cache_key).with_suffix(".json")
-        with _title_cache_lock(cache_path):
+        store = SessionStore.for_path(cache_path, provider="NF", bridge=getattr(self, "_input_bridge", None))
+        with store.lock():
             try:
                 self.title_cache.cacher.get(cache_key, version=1)
             except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError):
@@ -350,6 +292,7 @@ class NF(Service):
                     "Netflix currently requires a Widevine CDM; "
                     "search without one needs NetflixId and SecureNetflixId browser cookies"
                 )
+            self._playback = None
             return
         if not is_widevine_cdm(self.cdm):
             raise ValueError("Netflix currently requires a Widevine CDM")
@@ -371,154 +314,36 @@ class NF(Service):
             )
 
         self._fallback_credential = credential
-        self.esn = f"NFCDIE-03-{secrets.token_hex(15).upper()}"
-        self._manifest_challenge = self._create_manifest_challenge()
-        self._msl = MslClient.handshake(self.session, self._endpoint("manifest"), self.esn)
-        self._user_auth = {
-            "scheme": "NETFLIXID",
-            "authdata": {"netflixid": netflix_id, "securenetflixid": secure_netflix_id},
-        }
+        self._playback = WebPlayback.create(
+            session=self.session,
+            cdm=self.cdm,
+            config=self.config,
+            netflix_id=netflix_id,
+            secure_netflix_id=secure_netflix_id,
+            certificate=self.get_widevine_service_certificate(),
+        )
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
     def _authenticate_android(self, credential: Credential, rejected: JsonObject | None = None) -> bool:
-        if not self._has_android_cdm():
-            raise ValueError("Netflix credentials login requires an Android Widevine CDM (Android phone L3 WVD)")
-        cached = self._android_cache(credential)
-        store = SessionStore.for_path(
-            cached.path,
-            provider="NF",
-            bridge=getattr(self, "_input_bridge", None),
-            recover_corrupt=True,
-        )
-        with store.lock() as path:
-            assert path is not None
-            cached_data = self._read_android_cache(cached)
-            # A different master token means a peer job already replaced the rejected session.
-            if rejected is not None and _android_master_token(cached_data) == _android_master_token(rejected):
-                path.unlink(missing_ok=True)
-                cached_data = None
-            created = self._restore_or_bootstrap_android(credential, cached_data)
-            if created:
-                try:
-                    self._write_android_cache(cached, self._android.cache_data(), self._android.expires)
-                except BaseException:
-                    self._android = None
-                    raise
-        self._user_auth = self._android.user_auth
-        return not created
-
-    def _has_android_cdm(self) -> bool:
-        return str(getattr(self.cdm, "device_type", "")).endswith("ANDROID")
-
-    def _android_cache(self, credential: Credential) -> Cacher:
-        system_id = getattr(self.cdm, "system_id", None)
-        if not isinstance(system_id, int):
-            raise ValueError("Netflix Android session caching requires a Widevine system ID")
-        return Cacher(self.cache.service_tag, f"android_session_{credential.sha1}_{system_id}")
-
-    def _restore_or_bootstrap_android(self, credential: Credential, cached_data: object | None) -> bool:
-        if cached_data is not None:
-            self._android = AndroidSession.from_cache(self.session, cached_data)
-        if self._android is not None:
-            return False
-        self._android = AndroidSession.bootstrap(
+        if isinstance(self._playback, AndroidPlayback):
+            self._playback = None
+        android_session, restored = load_or_bootstrap_android_session(
             session=self.session,
             cdm=self.cdm,
             config=self.config,
-            username=credential.username,
-            password=credential.password,
+            service_tag=self.cache.service_tag,
+            credential=credential,
+            bridge=getattr(self, "_input_bridge", None),
+            rejected=rejected,
         )
-        return True
-
-    @staticmethod
-    def _read_android_cache(cached: Cacher) -> object | None:
-        state = SessionStore.for_path(cached.path, provider="NF", recover_corrupt=True).read(from_disk=True)
-        if state is None:
-            return None
-        version = state.get("version")
-        expires_at = state.get("expires_at")
-        checksum = state.get("crc32")
-        expiration_value = state.get("expiration")
-        if (
-            version != cached.version
-            or isinstance(expires_at, bool)
-            or not isinstance(expires_at, (int, float))
-            or isinstance(checksum, bool)
-            or not isinstance(checksum, int)
-            or (expiration_value is not None and not isinstance(expiration_value, dict))
-        ):
-            return None
-        payload = {
-            "data": state.get("data"),
-            "expiration": expiration_value,
-            "expires_at": expires_at,
-            "version": version,
-        }
-        legacy = _android_cache_checksum(payload) != checksum
-        if legacy:
-            # Legacy Cacher checksummed jsonpickle's spaced JSON, including its reference markers.
-            if zlib.crc32(json.dumps(payload).encode("utf8")) != checksum:
-                return None
-            data = payload["data"]
-            if isinstance(data, dict):
-                keys = data.get("keys")
-                user_auth = data.get("user_auth")
-                authdata = user_auth.get("authdata") if isinstance(user_auth, dict) else None
-                reference = authdata.get("mastertoken") if isinstance(authdata, dict) else None
-                if isinstance(reference, dict) and "py/id" in reference:
-                    # cache_data aliases this one dictionary; restore only that known reference.
-                    master_token = keys.get("master_token") if isinstance(keys, dict) else None
-                    reference_id = reference.get("py/id")
-                    if (
-                        set(reference) != {"py/id"}
-                        or isinstance(reference_id, bool)
-                        or not isinstance(reference_id, int)
-                        or not isinstance(master_token, dict)
-                    ):
-                        return None
-                    payload["data"] = {
-                        **data,
-                        "user_auth": {
-                            **user_auth,
-                            "authdata": {**authdata, "mastertoken": master_token},
-                        },
-                    }
-        if expires_at <= time.time():
-            return None
-        return payload["data"] or None
-
-    @staticmethod
-    def _write_android_cache(cached: Cacher, data: object, expiration: object) -> None:
-        session_store = SessionStore.for_path(cached.path, provider="NF", recover_corrupt=True)
-        expires = cached.resolve_datetime(expiration)
-        payload: JsonObject = {
-            "data": data,
-            "expiration": None,
-            "expires_at": expires.timestamp(),
-            "version": cached.version,
-        }
-        payload["crc32"] = _android_cache_checksum(payload)
-        session_store.write(payload, strict=True)
-        cached.data = data
-        cached.expiration = expires
-
-    def _create_manifest_challenge(self) -> str:
-        pssh = PSSH.new(system_id=Cdm.uuid, init_data=MANIFEST_PSSH_DATA)
-        session_id = self.cdm.open()
-        try:
-            certificate = self.get_widevine_service_certificate()
-            if certificate is not None:
-                self.cdm.set_service_certificate(session_id, certificate)
-            challenge = self.cdm.get_license_challenge(
-                session_id,
-                pssh,
-                license_type="STREAMING",
-                privacy_mode=certificate is not None,
-            )
-        finally:
-            self.cdm.close(session_id)
-        return base64.b64encode(challenge).decode()
+        self._playback = AndroidPlayback(
+            android=android_session,
+            cdm=self.cdm,
+            config=self.config,
+            log=self.log,
+        )
+        return restored
 
     def get_titles(self) -> Titles_T:
         if not self.ID_RE.fullmatch(self.title):
@@ -526,7 +351,7 @@ class NF(Service):
                 f"Expected a Netflix title ID, not the search query {self.title!r}; use search() to find title IDs"
             )
         response = self.session.get(
-            self._endpoint("metadata"),
+            endpoint_url(self.config, "metadata"),
             params={
                 "movieid": self.title,
                 "drmSystem": "widevine",
@@ -596,7 +421,7 @@ class NF(Service):
         # Only the first gallery page (48 titles) is read; deeper pages are client-side
         # fetch-more calls and add nothing for an exact-title auto-match.
         cookie_names = {cookie.name for cookie in self.session.cookies}
-        if self._android is not None or not {"NetflixId", "SecureNetflixId"} <= cookie_names:
+        if isinstance(self._playback, AndroidPlayback) or not {"NetflixId", "SecureNetflixId"} <= cookie_names:
             # The member GraphQL gateway needs both web cookies and does not accept the
             # Android session, whose login can leave cookies behind — fail loudly instead
             # of an opaque gateway 401.
@@ -604,7 +429,7 @@ class NF(Service):
                 "Netflix search uses the website's GraphQL gateway and needs browser cookies "
                 "(Cookies/NF.txt); a credential-only Android session cannot authenticate it"
             )
-        graphql = self._endpoint("graphql")
+        graphql = endpoint_url(self.config, "graphql")
         page = self._search_page(graphql, self._persisted_query_id())
         if page is None:
             page = self._search_page(graphql, self._refresh_persisted_query_id())
@@ -698,7 +523,7 @@ class NF(Service):
 
     def _refresh_persisted_query_id(self) -> str:
         """Recover the live SearchPageQueryResults ID from the deployed web bundle."""
-        browse = self._endpoint("browse")
+        browse = endpoint_url(self.config, "browse")
         html = self._fetch_text(browse)
         bundle_match = re.search(r"https://[^\"\s]+/akiraClient\.[a-f0-9]+\.js", html)
         if not bundle_match:
@@ -728,13 +553,16 @@ class NF(Service):
         title.language = original_language
         return self._tracks_from_manifest(manifest, original_language)
 
-    def _request_manifest(self, title: Title_T) -> object:
-        if self._android is not None:
-            try:
-                return self._request_manifest_android(title)
-            except MslError as error:
-                credential = self._fallback_credential
-                if error.response_code not in USER_REAUTH_RESPONSE_CODES or credential is None:
+    def _request_manifest(self, title: Title_T) -> JsonObject:
+        playback = self._playback_client()
+        try:
+            return playback.request_manifest(title)
+        except MslError as error:
+            credential = self._fallback_credential
+            if error.response_code not in USER_REAUTH_RESPONSE_CODES:
+                raise
+            if isinstance(playback, AndroidPlayback):
+                if credential is None:
                     raise
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="credentials")
@@ -746,80 +574,17 @@ class NF(Service):
                 self.log.warning(
                     "Netflix rejected the saved Android session; signing in again with account credentials"
                 )
-                rejected = self._android.cache_data()
-                self._android = None
+                rejected = playback.android.cache_data()
                 self._authenticate_android(credential, rejected)
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
                 )
-                return self._request_manifest_android(title)
-        profiles_config = require_object(self.config.get("profiles"), "profile configuration")
-        profile_groups = [
-            require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("video", "audio", "subtitles")
-        ]
-        profiles = sorted({require_string(value, "profile") for value in chain.from_iterable(profile_groups)})
-        title_data = require_object(title.data, "title data")
-        viewable_id = title_data.get("episodeId", title_data.get("id", title.id))
-        if not isinstance(viewable_id, (int, str)):
-            raise ValueError("Netflix returned invalid viewable ID")
-        parameters: JsonObject = {
-            "clientVersion": "6.0051.090.911",
-            "challenge": self._manifest_challenge,
-            "challanges": {"default": self._manifest_challenge},
-            "contentPlaygraph": ["v2"],
-            "deviceSecurityLevel": "3000",
-            "drmType": "widevine",
-            "drmVersion": 25,
-            "flavor": "STANDARD",
-            "licenseType": "standard",
-            "manifestVersion": "v2",
-            "osName": "windows",
-            "osVersion": "10.0",
-            "platform": "138.0.0.0",
-            "profiles": profiles,
-            "profilesGroups": [{"name": "default", "profiles": profiles}],
-            "supportsPartialHydration": False,
-            "titleSpecificData": {str(viewable_id): {"unletterboxed": False}},
-            "type": "standard",
-            "uiPlatform": "SHAKTI",
-            "useBetterTextUrls": True,
-            "useHttpsStreams": True,
-            "usePsshBox": True,
-            "videoOutputInfo": [
-                {
-                    "type": "DigitalVideoOutputDescriptor",
-                    "outputType": "unknown",
-                    "supportedHdcpVersions": ["2.2"],
-                    "isHdcpEngaged": True,
-                }
-            ],
-            "viewableId": viewable_id,
-            "xid": str(int(time.time() * 1000)),
-            "showAllSubDubTracks": True,
-        }
-        try:
-            return self._msl_client().request(
-                self._endpoint("manifest"),
-                params={"reqAttempt": 1, "reqPriority": 10, "reqName": "manifest"},
-                application_data={
-                    "version": 2,
-                    "url": "manifest",
-                    "id": int(time.time()),
-                    "esn": self.esn,
-                    "languages": ["en-US"],
-                    "clientVersion": "6.0026.291.011",
-                    "params": parameters,
-                },
-                user_auth=self._user_auth,
-            )
-        except MslError as error:
-            credential = self._fallback_credential
-            if error.response_code not in USER_REAUTH_RESPONSE_CODES:
-                raise
+                return self._playback_client().request_manifest(title)
+
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
             )
-            if credential is None or not self._has_android_cdm():
+            if credential is None or not has_android_cdm(self.cdm):
                 # Without an Android CDM the credential login cannot run: the cookie rejection is the cause to report.
                 raise
             self.observe_authentication(
@@ -840,193 +605,12 @@ class NF(Service):
                 # A saved session can be rejected too: keep the credential so the Android path replaces it once.
                 self._fallback_credential = credential
                 return self._request_manifest(title)
-            return self._request_manifest_android(title)
+            return self._playback_client().request_manifest(title)
 
-    def _request_manifest_android(self, title: Title_T) -> JsonObject:
-        """Android manifests: SD licensing, HD AVC, then UHD HEVC for Widevine L1.
-
-        Netflix returns a different license URL in each response, and only the
-        SD response's URL accepts the Widevine challenge (the HD one fails with
-        playapi-1049 NoKeysInLicenseResponse), so the merged manifest keeps the
-        SD response's links while combining video tracks from both. When the
-        account or device class is capped below 1080p, Netflix strips every
-        stream from the HD-only request (playapi-535 maximum video height
-        exceeded); the run then continues with the SD manifest alone.
-        """
-        profiles_config = require_object(self.config.get("profiles"), "profile configuration")
-        base_profiles = sorted(
-            {
-                require_string(value, "profile")
-                for value in chain.from_iterable(
-                    require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("audio", "subtitles")
-                )
-            }
-        )
-        title_data = require_object(title.data, "title data")
-        viewable_id = title_data.get("episodeId", title_data.get("id", title.id))
-        if not isinstance(viewable_id, (int, str)):
-            raise ValueError("Netflix returned invalid viewable ID")
-
-        def application_data(video_kind: str) -> JsonObject:
-            profiles = base_profiles + [
-                require_string(value, "profile")
-                for value in require_list(profiles_config.get(video_kind), f"{video_kind} profiles")
-            ]
-            return {
-                "version": 2,
-                "url": "/manifest",
-                "id": int(time.time() * 1000000),
-                "languages": ["en-US"],
-                "params": {
-                    "type": "standard",
-                    "manifestVersion": "v2",
-                    "viewableId": viewable_id,
-                    "profiles": profiles,
-                    "flavor": "STANDARD",
-                    "drmType": "widevine",
-                    "drmVersion": 25,
-                    "usePsshBox": True,
-                    "isBranching": False,
-                    "useHttpsStreams": True,
-                    "imageSubtitleHeight": 1080,
-                    "supportsPreReleasePin": True,
-                    "showAllSubDubTracks": True,
-                    "videoOutputInfo": [
-                        {
-                            "type": "DigitalVideoOutputDescriptor",
-                            "outputType": "unknown",
-                            "supportedHdcpVersions": ["2.2"],
-                            "isHdcpEngaged": True,
-                        }
-                    ],
-                    "titleSpecificData": {str(viewable_id): {"unletterboxed": True}},
-                    "isUIAutoPlay": True,
-                    "isNonMember": False,
-                    "desiredVmaf": "plus_lts",
-                    "desiredSegmentVmaf": "plus_lts",
-                    "requestSegmentVmaf": False,
-                    "contentPlaygraph": ["v2"],
-                    "useBetterTextUrls": True,
-                },
-            }
-
-        android = self._android_session()
-        sd_manifest = require_object(
-            android.msl.request(
-                self._endpoint("manifest"),
-                params={},
-                application_data=application_data("video_sd"),
-                user_auth=self._user_auth,
-            ),
-            "SD manifest",
-        )
-        hd_manifest: JsonObject | None = None
-        try:
-            hd_manifest = require_object(
-                android.msl.request(
-                    self._endpoint("manifest"),
-                    params={},
-                    application_data=application_data("video_hd"),
-                    user_auth=self._user_auth,
-                ),
-                "HD manifest",
-            )
-        except ValueError as error:
-            # Match the stable playapi code, not the CUP prose: a reworded
-            # message must not turn the fallback back into a fatal run (#142).
-            # The digit boundary keeps a longer code (playapi-5350) fatal
-            # instead of silently downgrading it to the SD ladder.
-            no_hd = title_data.get("hd") is False and not isinstance(
-                error, MslError
-            )  # the title's refusal, not the session's
-            if no_hd and re.search(r"playapi-105(?!\d)", str(error)):
-                # Netflix's metadata says the title has no HD version, and it refuses the
-                # HD-only request for one as "Viewable not available" (playapi-105, verified
-                # live). The SD manifest holds every stream there is. A title not marked so
-                # stays fatal: an HD title must not come back as its SD ladder without a word.
-                self.log.warning("Netflix has no HD version of this title; continuing with the SD manifest")
-                return sd_manifest
-            if not re.search(r"playapi-535(?!\d)", str(error)):
-                raise
-            # The account's playback setting or the device class caps this title below the
-            # HD ladder, so Netflix strips every stream from the HD-only request (playapi-535).
-            # The SD manifest already carries every track the cap allows; continue with it and
-            # leave the quality decision to track selection.
-            if getattr(self.cdm, "security_level", None) != 1:
-                self.log.warning("Netflix capped this title below the HD ladder; continuing with the SD manifest")
-                return sd_manifest
-            self.log.warning("Netflix capped the HD ladder; checking the separate UHD ladder")
-        enhancement_manifests = [hd_manifest] if hd_manifest is not None else []
-        if getattr(self.cdm, "security_level", None) == 1:
-            try:
-                enhancement_manifests.append(
-                    require_object(
-                        android.msl.request(
-                            self._endpoint("manifest"),
-                            params={},
-                            application_data=application_data("video_uhd"),
-                            user_auth=self._user_auth,
-                        ),
-                        "UHD manifest",
-                    )
-                )
-            except MslError:
-                raise
-            except (requests.ConnectionError, requests.Timeout):
-                if hd_manifest is None:
-                    self.log.warning("Netflix UHD request failed in transit; continuing with the SD manifest")
-                    return sd_manifest
-                self.log.warning("Netflix UHD request failed in transit; continuing with the HD manifest")
-            except ValueError as error:
-                if not re.search(r"playapi-(?:105|535)(?!\d)", str(error)):
-                    raise
-                if hd_manifest is None:
-                    self.log.warning("Netflix capped both HD and UHD ladders; continuing with the SD manifest")
-                    return sd_manifest
-                self.log.warning("Netflix did not offer a UHD ladder; continuing with the HD manifest")
-
-        sd_groups = require_list(sd_manifest.get("video_tracks"), "SD video tracks")
-        merged = dict(enhancement_manifests[-1])
-        if not _has_usable_subtitle_tracks(merged.get("timedtexttracks"), "UHD subtitle"):
-            merged["timedtexttracks"] = []
-        if hd_manifest is not None:
-            for kind in ("audio_tracks", "timedtexttracks"):
-                hd_tracks = hd_manifest.get(kind)
-                if merged.get(kind) or not hd_tracks:
-                    continue
-                if kind == "timedtexttracks" and not _has_usable_subtitle_tracks(hd_tracks, "HD subtitle"):
-                    continue
-                merged[kind] = hd_tracks
-        merged["video_tracks"] = list(sd_groups)
-        enhancement_groups = [
-            group
-            for manifest in enhancement_manifests
-            for group in require_list(manifest.get("video_tracks"), "enhancement video tracks")
-        ]
-        if enhancement_groups:
-            # Only the SD response's PSSH pairs with the SD license URL we keep below:
-            # challenging with the HD PSSH is rejected with playapi-1049. HD tracks keep
-            # their own per-stream KID metadata but must challenge with the SD DRM header.
-            if not sd_groups:
-                raise ValueError("Netflix returned no SD video tracks for the DRM header")
-            sd_group = require_object(sd_groups[0], "SD video track group")
-            sd_header = require_object(sd_group.get("drmHeader"), "SD DRM header")
-            for group_value in enhancement_groups:
-                group = require_object(group_value, "enhancement video track group")
-                enhancement_header = require_object(group.get("drmHeader"), "enhancement DRM header")
-                PSSH(require_string(enhancement_header.get("bytes"), "enhancement DRM header bytes"))
-                merged["video_tracks"].append({**group, "drmHeader": sd_header})
-        merged["links"] = require_object(sd_manifest.get("links"), "SD manifest links")
-        if not merged.get("audio_tracks"):
-            merged["audio_tracks"] = sd_manifest.get("audio_tracks", [])
-        if not merged.get("timedtexttracks"):
-            merged["timedtexttracks"] = sd_manifest.get("timedtexttracks", [])
-        return merged
-
-    def _android_session(self) -> AndroidSession:
-        if self._android is None:
-            raise RuntimeError("Netflix Android session is not authenticated")
-        return self._android
+    def _playback_client(self) -> PlaybackClient:
+        if self._playback is None:
+            raise RuntimeError("Netflix playback client is not authenticated")
+        return self._playback
 
     def _tracks_from_manifest(self, manifest: JsonObject, original_language: Language) -> Tracks:
         tracks = Tracks()
@@ -1202,65 +786,5 @@ class NF(Service):
         del title
         track_data = require_object(track.data, "track data")
         license_url = require_string(track_data.get("license_url"), "licence URL")
-        if self._android is not None:
-            android = self._android_session()
-            result = android.msl.request(
-                self._endpoint("manifest"),
-                params={},
-                application_data={
-                    "version": 2,
-                    "url": license_url,
-                    "id": int(time.time() * 10000),
-                    "esn": android.esn,
-                    "languages": ["en-US"],
-                    "params": [
-                        {
-                            "sessionId": str(time.time()).replace(".", "")[:-2],
-                            "clientTime": int(time.time()),
-                            "challengeBase64": base64.b64encode(challenge).decode(),
-                            "xid": str(int((int(time.time()) + 0.1612) * 1000)),
-                        }
-                    ],
-                    "echo": "drmsessionId",
-                },
-                user_auth=self._user_auth,
-            )
-        else:
-            result = self._msl_client().request(
-                self._endpoint("license"),
-                params={"reqAttempt": 1, "reqName": "license"},
-                application_data={
-                    "version": 2,
-                    "url": license_url,
-                    "id": int(time.time() * 10000),
-                    "esn": self.esn,
-                    "languages": ["en-US"],
-                    "clientVersion": "6.0026.291.011",
-                    "params": [
-                        {
-                            "sessionId": base64.b64encode(secrets.token_bytes(16)).decode(),
-                            "clientTime": int(time.time()),
-                            "challengeBase64": base64.b64encode(challenge).decode(),
-                            "xid": str(int(time.time() * 1000)),
-                        }
-                    ],
-                    "echo": "sessionId",
-                },
-                user_auth=self._user_auth,
-            )
-        responses = require_list(result, "licence response")
-        if not responses:
-            raise ValueError("Netflix returned no licence response")
-        response = require_object(responses[0], "licence response")
-        if "error" in response:
-            raise ValueError(f"Netflix licence request failed: {response['error']}")
-        return require_string(response.get("licenseResponseBase64"), "licence payload")
-
-    def _endpoint(self, name: str) -> str:
-        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
-        return require_https(require_string(endpoints.get(name), f"{name} endpoint"), name)
-
-    def _msl_client(self) -> MslClient:
-        if self._msl is None:
-            raise RuntimeError("Netflix MSL client is not authenticated")
-        return self._msl
+        result = self._playback_client().request_license(challenge=challenge, license_url=license_url)
+        return extract_license_response(result)

@@ -95,6 +95,15 @@ def redact_url_queries(message: str) -> str:
     return re.sub(r"([^\s()'\"]+)\?[^\s()'\"]*", r"\1", message)
 
 
+def decrypt_envelope(envelope: str, encryption_key: bytes) -> str:
+    """Decrypt a JSON AES-CBC MSL encryption envelope using the session encryption key."""
+    parsed = require_object(json.loads(envelope), "encryption envelope")
+    iv = base64.b64decode(require_string(parsed.get("iv"), "encryption IV"))
+    ciphertext = base64.b64decode(require_string(parsed.get("ciphertext"), "ciphertext"))
+    plaintext = AES.new(encryption_key, AES.MODE_CBC, iv).decrypt(ciphertext)
+    return unpad(plaintext, 16).decode()
+
+
 @dataclass(frozen=True)
 class MslKeys:
     encryption: bytes
@@ -410,11 +419,7 @@ class MslClient:
         )
 
     def _decrypt(self, envelope: str) -> str:
-        parsed = require_object(json.loads(envelope), "encryption envelope")
-        iv = base64.b64decode(require_string(parsed.get("iv"), "encryption IV"))
-        ciphertext = base64.b64decode(require_string(parsed.get("ciphertext"), "ciphertext"))
-        plaintext = AES.new(self.keys.encryption, AES.MODE_CBC, iv).decrypt(ciphertext)
-        return unpad(plaintext, 16).decode()
+        return decrypt_envelope(envelope, self.keys.encryption)
 
     def _verify_header_signature(self, header: JsonObject) -> None:
         # Post-handshake replies sign the decoded headerdata with the session HMAC key

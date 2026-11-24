@@ -21,8 +21,10 @@ from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
 from NF import NF, _audio_codec, _subtitle_codec, _video_codec
-from NF.android import AndroidSession
+import NF.android as nf_android
+from NF.android import AndroidSession, android_cache_entry, read_android_cache, write_android_cache
 from NF.msl import MslError
+from NF.playback import AndroidPlayback, WebPlayback
 from session_files import UnsafeSessionFileError
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationState
 from unshackle.core.cacher import Cacher
@@ -158,21 +160,23 @@ def config() -> dict[str, object]:
     }
 
 
-def make_service(*responses: FakeResponse) -> NF:
+def make_service(*responses: FakeResponse, msl: FakeMsl | None = None) -> NF:
     service = object.__new__(NF)
     service.title = "80057281"
     service.session = FakeSession(*responses)
     service.log = logging.getLogger("test.nf")
     service.config = config()
     service.cdm = FakeCdm()
-    service.esn = "NFCDIE-03-TEST"
-    service._manifest_challenge = base64.b64encode(b"manifest-challenge").decode()
-    service._user_auth = {
-        "scheme": "NETFLIXID",
-        "authdata": {"netflixid": "cookie-one", "securenetflixid": "cookie-two"},
-    }
-    service._msl = FakeMsl()
-    service._android = None
+    service._playback = WebPlayback(
+        msl=msl if msl is not None else FakeMsl(),  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge=base64.b64encode(b"manifest-challenge").decode(),
+        user_auth={
+            "scheme": "NETFLIXID",
+            "authdata": {"netflixid": "cookie-one", "securenetflixid": "cookie-two"},
+        },
+        config=service.config,
+    )
     service._fallback_credential = None
     return service
 
@@ -263,13 +267,14 @@ def test_authenticate_uses_cookie_auth_and_builds_device_challenge() -> None:
     cookies.set("NetflixId", "cookie-one", domain=".netflix.com")
     cookies.set("SecureNetflixId", "cookie-two", domain=".netflix.com")
 
-    with patch("NF.MslClient.handshake", return_value=FakeMsl()) as handshake:
+    with patch("NF.playback.MslClient.handshake", return_value=FakeMsl()) as handshake:
         service.authenticate(cookies, None)
 
     assert service.cdm.closed
     assert service.cdm.certificate == "public-netflix-certificate"
-    assert service._manifest_challenge == base64.b64encode(b"manifest-challenge").decode()
-    handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service.esn)
+    assert isinstance(service._playback, WebPlayback)
+    assert service._playback.manifest_challenge == base64.b64encode(b"manifest-challenge").decode()
+    handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service._playback.esn)
 
 
 def test_authenticate_prefers_complete_cookies_before_credentials(
@@ -284,12 +289,13 @@ def test_authenticate_prefers_complete_cookies_before_credentials(
 
     with (
         patch.object(service, "_authenticate_android") as authenticate_android,
-        patch("NF.MslClient.handshake", return_value=FakeMsl()) as handshake,
+        patch("NF.playback.MslClient.handshake", return_value=FakeMsl()) as handshake,
     ):
         service.authenticate(cookies, credential)
 
     authenticate_android.assert_not_called()
-    handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service.esn)
+    assert isinstance(service._playback, WebPlayback)
+    handshake.assert_called_once_with(service.session, "https://netflix.test/manifest", service._playback.esn)
     assert authentication_observations[0].available_methods == service.AUTH_METHODS
     assert [item.state.value for item in authentication_observations] == ["ready", "session_present", "authenticated"]
 
@@ -319,24 +325,31 @@ def test_authenticate_requires_both_netflix_cookies() -> None:
 
 @pytest.mark.parametrize("response_code", [4, 7, 10])
 def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code: int) -> None:
-    service = make_service()
+    service = make_service(msl=FakeMsl(MslError("Browser session rejected", response_code=response_code)))
     service.cdm.device_type = "ANDROID"
     observations = []
     service.observe_authentication = observations.append  # type: ignore[method-assign]
-    service._msl = FakeMsl(MslError("Browser session rejected", response_code=response_code))
     service._fallback_credential = Credential("username", "password")
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
     manifest = manifest_payload()
+    requested: list[object] = []
 
-    with (
-        patch.object(service, "_authenticate_android", return_value=False) as authenticate_android,
-        patch.object(service, "_request_manifest_android", return_value=manifest) as request_android,
-    ):
+    class FakeAndroidPlayback:
+        def request_manifest(self, item: object) -> dict[str, object]:
+            requested.append(item)
+            return manifest
+
+    def fake_auth(credential: Credential, rejected: object = None) -> bool:
+        del credential, rejected
+        service._playback = FakeAndroidPlayback()  # type: ignore[assignment]
+        return False
+
+    with patch.object(service, "_authenticate_android", side_effect=fake_auth) as authenticate_android:
         result = service._request_manifest(title)
 
     assert result is manifest
     authenticate_android.assert_called_once()
-    request_android.assert_called_once_with(title)
+    assert requested == [title]
     assert service._fallback_credential is None
     assert [
         (observation.state, observation.method, observation.next_method, observation.failure)
@@ -355,11 +368,10 @@ def test_manifest_falls_back_to_credentials_after_cookie_rejection(response_code
 
 def test_manifest_reports_cookie_rejection_when_the_cdm_cannot_run_the_credential_login() -> None:
     # #483: with a non-Android CDM the fallback raised the Android-CDM requirement and hid the rejected cookies.
-    service = make_service()
+    error = MslError("Browser session rejected", response_code=4)
+    service = make_service(msl=FakeMsl(error))
     authentication_observations: list[object] = []
     service.observe_authentication = authentication_observations.append
-    error = MslError("Browser session rejected", response_code=4)
-    service._msl = FakeMsl(error)
     service._fallback_credential = Credential("username", "password")
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
 
@@ -372,12 +384,11 @@ def test_manifest_reports_cookie_rejection_when_the_cdm_cannot_run_the_credentia
 
 @pytest.mark.parametrize("response_code", [4, 7, 10])
 def test_manifest_reports_cookie_rejection_without_fallback_credentials(response_code: int) -> None:
-    service = make_service()
+    error = MslError("Browser session rejected", response_code=response_code)
+    service = make_service(msl=FakeMsl(error))
     service.cdm.device_type = "ANDROID"  # so only the missing credential stops the fallback
     authentication_observations: list[object] = []
     service.observe_authentication = authentication_observations.append
-    error = MslError("Browser session rejected", response_code=response_code)
-    service._msl = FakeMsl(error)
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
 
     with pytest.raises(MslError) as caught:
@@ -400,9 +411,8 @@ def test_manifest_does_not_fall_back_for_unrelated_failures(
     error: BaseException,
     authentication_observations: list[object],
 ) -> None:
-    service = make_service()
+    service = make_service(msl=FakeMsl(error))
     service.observe_authentication = authentication_observations.append
-    service._msl = FakeMsl(error)
     service._fallback_credential = Credential("username", "password")
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
 
@@ -418,24 +428,31 @@ def test_manifest_does_not_fall_back_for_unrelated_failures(
 
 
 def test_manifest_cookie_fallback_retries_only_once() -> None:
-    service = make_service()
-    service.cdm.device_type = "ANDROID"
     first_error = MslError("Browser session rejected", response_code=4)
     retry_error = MslError("Credential session rejected", response_code=4)
-    service._msl = FakeMsl(first_error)
+    service = make_service(msl=FakeMsl(first_error))
+    service.cdm.device_type = "ANDROID"
     service._fallback_credential = Credential("username", "password")
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+    requested: list[object] = []
 
-    with (
-        patch.object(service, "_authenticate_android", return_value=False) as authenticate_android,
-        patch.object(service, "_request_manifest_android", side_effect=retry_error) as request_android,
-    ):
+    class FailingAndroidPlayback:
+        def request_manifest(self, item: object) -> dict[str, object]:
+            requested.append(item)
+            raise retry_error
+
+    def fake_auth(credential: Credential, rejected: object = None) -> bool:
+        del credential, rejected
+        service._playback = FailingAndroidPlayback()  # type: ignore[assignment]
+        return False
+
+    with patch.object(service, "_authenticate_android", side_effect=fake_auth) as authenticate_android:
         with pytest.raises(MslError) as caught:
             service._request_manifest(title)
 
     assert caught.value is retry_error
     authenticate_android.assert_called_once()
-    request_android.assert_called_once_with(title)
+    assert requested == [title]
     assert service._fallback_credential is None
 
 
@@ -722,13 +739,12 @@ def test_android_session_cache_is_scoped_to_the_widevine_system_id(
 ) -> None:
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     service = make_service()
-    service.cache = Cacher("NF")
     credential = Credential("user@test.com", "secret")
 
     service.cdm.system_id = 12063
-    l3_cache = service._android_cache(credential)
+    l3_cache = android_cache_entry("NF", credential, service.cdm)
     service.cdm.system_id = 8131
-    l1_cache = service._android_cache(credential)
+    l1_cache = android_cache_entry("NF", credential, service.cdm)
 
     assert l3_cache.path != l1_cache.path
     assert l3_cache.path.name.endswith("_12063.json")
@@ -756,9 +772,9 @@ def test_android_session_private_cache_round_trips_realistic_key_order(
         "message_id": 1,
     }
 
-    NF._write_android_cache(cached, data, 3600)
+    write_android_cache(cached, data, 3600)
 
-    assert NF._read_android_cache(cached) == data
+    assert read_android_cache(cached) == data
 
 
 def test_android_session_restores_a_legacy_cache_written_in_another_timezone(
@@ -783,7 +799,7 @@ def test_android_session_restores_a_legacy_cache_written_in_another_timezone(
         os.environ["TZ"] = "UTC"
         time.tzset()
 
-        assert NF._read_android_cache(cached) == data
+        assert read_android_cache(cached) == data
     finally:
         if original_timezone is None:
             os.environ.pop("TZ", None)
@@ -810,16 +826,24 @@ def test_android_session_restores_a_valid_legacy_cache(
 
     service._authenticate_android(credential)
 
-    assert service._android is restored
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android is restored
 
 
 def test_android_session_is_cleared_when_the_private_cache_write_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # A failed private write must not leave an in-memory session that a retry
-    # could mistake for durable state.
+    # A failed private write must not leave an in-memory session (including any
+    # previous Android session) that a later call could mistake for durable state.
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     service = make_service()
+    previous_android = SimpleNamespace(user_auth={"scheme": "USER_ID_TOKEN"})
+    service._playback = AndroidPlayback(
+        android=previous_android,  # type: ignore[arg-type]
+        cdm=service.cdm,
+        config=service.config,
+        log=service.log,
+    )
     service.cache = Cacher("NF")
     service.cdm.device_type = "PIXEL_ANDROID"
     android_session = SimpleNamespace(
@@ -829,9 +853,9 @@ def test_android_session_is_cleared_when_the_private_cache_write_fails(
     )
     monkeypatch.setattr(AndroidSession, "bootstrap", lambda **_: android_session)
     monkeypatch.setattr(
-        NF,
-        "_write_android_cache",
-        staticmethod(lambda *_: (_ for _ in ()).throw(OSError("write denied"))),
+        nf_android,
+        "write_android_cache",
+        lambda *_: (_ for _ in ()).throw(OSError("write denied")),
     )
     credential = Credential("person@example.invalid", "unit-test-password")
 
@@ -840,8 +864,8 @@ def test_android_session_is_cleared_when_the_private_cache_write_fails(
 
     cache_file = tmp_path / "NF" / f"android_session_{credential.sha1}_12063.json"
     assert not cache_file.exists()
-    # A retry must bootstrap and persist again, not reuse the unpersisted session.
-    assert service._android is None
+    # A retry must bootstrap and persist again, not reuse the unpersisted or prior session.
+    assert service._playback is None
 
 
 @pytest.mark.parametrize(
@@ -880,8 +904,9 @@ def test_android_session_replaces_an_unreadable_private_cache(
 
     assert service._authenticate_android(credential) is False
 
-    assert service._android is fresh
-    assert NF._read_android_cache(cache_entry) == {"fresh": True}
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android is fresh
+    assert read_android_cache(cache_entry) == {"fresh": True}
 
 
 def test_android_session_cache_rejects_a_symlink(
@@ -930,7 +955,7 @@ def test_android_session_cache_stops_on_an_unsafe_file(
             monkeypatch.setattr("session_files.os.geteuid", lambda: other_uid)
 
     with pytest.raises(UnsafeSessionFileError, match="regular owner-only file"):
-        NF._read_android_cache(cached)
+        read_android_cache(cached)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
@@ -944,13 +969,14 @@ def test_android_session_cache_logs_in_again_when_the_owner_only_file_is_unreada
     cached.path.write_text("{}", encoding="utf-8")
     cached.path.chmod(0o000)
 
-    assert NF._read_android_cache(cached) is None
+    assert read_android_cache(cached) is None
 
 
 def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(Video.Codec, "from_netflix_profile", raising=False)
     monkeypatch.delattr(Audio.Codec, "from_netflix_profile", raising=False)
     monkeypatch.delattr(Subtitle.Codec, "from_netflix_profile", raising=False)
+    msl = FakeMsl(manifest_payload())
     service = make_service(
         FakeResponse(
             {
@@ -961,9 +987,9 @@ def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pyt
                     "year": 2025,
                 }
             }
-        )
+        ),
+        msl=msl,
     )
-    service._msl = FakeMsl(manifest_payload())
     title = service.get_titles()[0]
 
     tracks = service.get_tracks(title)
@@ -985,13 +1011,14 @@ def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pyt
     assert tracks.subtitles[0].cc
     assert not tracks.subtitles[0].sdh
 
-    call = service._msl.calls[0]
+    assert isinstance(service._playback, WebPlayback)
+    call = msl.calls[0]
     application_data = call[2]
     parameters = application_data["params"]
     assert isinstance(parameters, dict)
     assert parameters["viewableId"] == 80057281
-    assert parameters["challenge"] == service._manifest_challenge
-    assert parameters["challanges"] == {"default": service._manifest_challenge}
+    assert parameters["challenge"] == service._playback.manifest_challenge
+    assert parameters["challanges"] == {"default": service._playback.manifest_challenge}
     assert parameters["supportsPartialHydration"] is False
     assert parameters["profiles"] == [
         "ddplus-5.1-dash",
@@ -1004,7 +1031,7 @@ def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pyt
 
 
 def tracks_service_with(manifest: dict[str, object]) -> NF:
-    service = make_service(
+    return make_service(
         FakeResponse(
             {
                 "video": {
@@ -1014,10 +1041,9 @@ def tracks_service_with(manifest: dict[str, object]) -> NF:
                     "year": 2025,
                 }
             }
-        )
+        ),
+        msl=FakeMsl(manifest),
     )
-    service._msl = FakeMsl(manifest)
-    return service
 
 
 def test_get_tracks_rejects_a_video_stream_with_no_urls() -> None:
@@ -1050,6 +1076,9 @@ def test_get_tracks_rejects_a_zero_framerate_scale() -> None:
 
 
 def tracks_with_subtitle_download(download: dict[str, object]) -> Tracks:
+    manifest = manifest_payload()
+    subtitle = manifest["timedtexttracks"][0]
+    subtitle["ttDownloadables"]["webvtt-lssdh-ios8"] = download
     service = make_service(
         FakeResponse(
             {
@@ -1060,12 +1089,9 @@ def tracks_with_subtitle_download(download: dict[str, object]) -> Tracks:
                     "year": 2025,
                 }
             }
-        )
+        ),
+        msl=FakeMsl(manifest),
     )
-    manifest = manifest_payload()
-    subtitle = manifest["timedtexttracks"][0]
-    subtitle["ttDownloadables"]["webvtt-lssdh-ios8"] = download
-    service._msl = FakeMsl(manifest)
 
     return service.get_tracks(service.get_titles()[0])
 
@@ -1262,8 +1288,8 @@ def test_get_chapters_skips_empty_or_unknown_markers(markers: dict[str, object])
 
 
 def test_audio_widevine_license_returns_provider_payload() -> None:
-    service = make_service()
-    service._msl = FakeMsl([{"licenseResponseBase64": "license-response"}])
+    msl = FakeMsl([{"licenseResponseBase64": "license-response"}])
+    service = make_service(msl=msl)
     title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
     track = Audio(
         id_="audio-1",
@@ -1276,7 +1302,7 @@ def test_audio_widevine_license_returns_provider_payload() -> None:
     response = service.get_widevine_license(challenge=b"challenge", title=title, track=track)
 
     assert response == "license-response"
-    call = service._msl.calls[0]
+    call = msl.calls[0]
     application_data = call[2]
     parameters = application_data["params"]
     assert isinstance(parameters, list)
@@ -1376,22 +1402,19 @@ def make_cdm_less_service(*responses: FakeResponse) -> NF:
     service = make_service(*responses)
     service.title = "rogue"
     service.cdm = None
-    service._manifest_challenge = ""
-    service._user_auth = {}
-    service._msl = None
+    service._playback = None
     return service
 
 
 def test_search_authenticates_with_browser_cookies_when_no_cdm_is_loaded() -> None:
     service = make_cdm_less_service(FakeResponse(search_page(gallery_section(gallery_entity("Movie", 1, "Rogue")))))
 
-    with patch("NF.MslClient.handshake") as handshake:
+    with patch("NF.playback.MslClient.handshake") as handshake:
         service.authenticate(_web_cookie_jar(), None)
     results = list(service.search())
 
     handshake.assert_not_called()
-    assert service._msl is None
-    assert service._manifest_challenge == ""
+    assert service._playback is None
     assert [result.id for result in results] == ["1"]
     assert service.session.post_calls[0][0] == "https://netflix.test/graphql"
 
@@ -1449,7 +1472,12 @@ def test_search_requires_both_web_cookies() -> None:
 
 def test_search_rejects_an_android_session_with_web_cookies() -> None:
     service = make_search_service(FakeResponse(search_page(gallery_section())))
-    service._android = SimpleNamespace()
+    service._playback = AndroidPlayback(
+        android=SimpleNamespace(),  # type: ignore[arg-type]
+        cdm=service.cdm,
+        config=service.config,
+        log=service.log,
+    )
 
     with pytest.raises(ValueError, match="browser cookies"):
         list(service.search())

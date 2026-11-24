@@ -30,8 +30,9 @@ from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
 from NF import NF
-from NF.android import AndroidSession, build_esn
+from NF.android import AndroidSession, build_esn, read_android_cache, write_android_cache
 from NF.msl import MslClient, MslError
+from NF.playback import AndroidPlayback, WebPlayback
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
@@ -287,18 +288,20 @@ def make_android_service(*msl_results: object) -> NF:
     service.config = android_config()
     service.cdm = FakeAndroidCdm()
     service.log = logging.getLogger("NF")
-    service.esn = ""
-    service._manifest_challenge = ""
-    service._user_auth = {}
-    service._msl = None
+    service.cache = type("Cache", (), {"service_tag": "NF"})()
     service._fallback_credential = None
-    service._android = AndroidSession(
+    android = AndroidSession(
         msl=FakeAndroidMsl(*msl_results),
         esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST",
         user_auth={"scheme": "USER_ID_TOKEN", "authdata": {"useridtoken": {}, "mastertoken": {}}},
         expires=time.time() + 3600,
     )
-    service._user_auth = service._android.user_auth
+    service._playback = AndroidPlayback(
+        android=android,
+        cdm=service.cdm,
+        config=service.config,
+        log=service.log,
+    )
     return service
 
 
@@ -310,7 +313,7 @@ def test_authenticate_with_credentials_bootstraps_android_session(
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
     service = make_android_service()
     service.observe_authentication = authentication_observations.append
-    service._android = None
+    service._playback = None
     service.cache = Cacher("NF")
     credential = Credential("user@test.com", "secret")
     bootstrapped = AndroidSession(
@@ -320,15 +323,16 @@ def test_authenticate_with_credentials_bootstraps_android_session(
         expires=time.time() + 3600,
     )
 
-    with patch("NF.AndroidSession.bootstrap", return_value=bootstrapped) as bootstrap:
+    with patch("NF.android.AndroidSession.bootstrap", return_value=bootstrapped) as bootstrap:
         service.authenticate(None, credential)
 
-    assert service._android is bootstrapped
-    assert service._user_auth["scheme"] == "USER_ID_TOKEN"
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android is bootstrapped
+    assert service._playback.android.user_auth["scheme"] == "USER_ID_TOKEN"
     bootstrap.assert_called_once()
     assert bootstrap.call_args.kwargs["username"] == "user@test.com"
     assert bootstrap.call_args.kwargs["password"] == "secret"
-    assert NF._read_android_cache(Cacher("NF", f"android_session_{credential.sha1}_12063")) == bootstrapped.cache_data()
+    assert read_android_cache(Cacher("NF", f"android_session_{credential.sha1}_12063")) == bootstrapped.cache_data()
     assert [item.state.value for item in authentication_observations] == ["ready", "authenticated"]
 
 
@@ -351,11 +355,11 @@ def test_authenticate_with_credentials_restores_valid_cache(
     }
     service = make_android_service()
     service.observe_authentication = authentication_observations.append
-    service._android = None
+    service._playback = None
     service.cache = Cacher("NF")
-    NF._write_android_cache(Cacher("NF", f"android_session_{credential.sha1}_12063"), cache_data, 3600)
+    write_android_cache(Cacher("NF", f"android_session_{credential.sha1}_12063"), cache_data, 3600)
 
-    with patch("NF.AndroidSession.bootstrap") as bootstrap:
+    with patch("NF.android.AndroidSession.bootstrap") as bootstrap:
         service.authenticate(None, credential)
 
     bootstrap.assert_not_called()
@@ -364,9 +368,9 @@ def test_authenticate_with_credentials_restores_valid_cache(
         "session_present",
         "authenticated",
     ]
-    assert service._android is not None
-    assert service._android.esn.endswith("-CACHED")
-    assert service._user_auth["scheme"] == "USER_ID_TOKEN"
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android.esn.endswith("-CACHED")
+    assert service._playback.android.user_auth["scheme"] == "USER_ID_TOKEN"
 
 
 def android_manifest(
@@ -423,10 +427,10 @@ def restored_then_rejected_service(
     cached = Cacher("NF", f"android_session_{credential.sha1}_12063")
     restored_msl = FakeAndroidMsl(MslError("User session rejected", response_code=4))
     restored_msl.keys.master_token = {"tokendata": "c2F2ZWQ=", "signature": "saved"}
-    NF._write_android_cache(cached, {"keys": {"master_token": restored_msl.keys.master_token}}, 3600)
+    write_android_cache(cached, {"keys": {"master_token": restored_msl.keys.master_token}}, 3600)
     service = make_android_service()
     service.observe_authentication = lambda _observation: None
-    service._android = None
+    service._playback = None
     service.cache = Cacher("NF")
     restored = AndroidSession(
         msl=restored_msl,
@@ -471,8 +475,9 @@ def test_rejected_saved_android_session_logs_in_again_once(monkeypatch: pytest.M
         (AuthenticationState.AUTHENTICATED, "credentials"),
     ]
     assert saved_file_existed_at_login == [False]
-    assert service._android is not None and service._android.esn.endswith("-FRESH")
-    assert NF._read_android_cache(cached)["esn"].endswith("-FRESH")
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android.esn.endswith("-FRESH")
+    assert read_android_cache(cached)["esn"].endswith("-FRESH")
 
 
 def test_cookie_fallback_replaces_a_restored_android_session_netflix_rejects(
@@ -485,17 +490,23 @@ def test_cookie_fallback_replaces_a_restored_android_session_netflix_rejects(
         monkeypatch, tmp_path, FakeAndroidMsl(sd, hd)
     )
     # Back to a run that signed in with browser cookies and keeps the credential as its fallback.
-    service._android = None
     service._fallback_credential = credential
-    service._msl = FakeAndroidMsl(MslError("Browser session rejected", response_code=4))
+    service._playback = WebPlayback(
+        msl=FakeAndroidMsl(MslError("Browser session rejected", response_code=4)),
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="challenge",
+        user_auth={"scheme": "NETFLIXID", "authdata": {}},
+        config=service.config,
+    )
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
     tracks = service.get_tracks(title)
 
     assert sorted(video.height for video in tracks.videos) == [720, 1080]
     assert saved_file_existed_at_login == [False]
-    assert service._android is not None and service._android.esn.endswith("-FRESH")
-    assert NF._read_android_cache(cached)["esn"].endswith("-FRESH")
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android.esn.endswith("-FRESH")
+    assert read_android_cache(cached)["esn"].endswith("-FRESH")
 
 
 def test_rejected_android_session_adopts_the_session_a_peer_job_saved(
@@ -514,7 +525,7 @@ def test_rejected_android_session_adopts_the_session_a_peer_job_saved(
     )
     peer_data = {"keys": {"master_token": {"tokendata": "cGVlcg==", "signature": "peer"}}}
     # Another job restored the same session, saw it rejected, and saved its repair first.
-    NF._write_android_cache(cached, peer_data, 3600)
+    write_android_cache(cached, peer_data, 3600)
     monkeypatch.setattr(AndroidSession, "from_cache", lambda _session, data: peer if data == peer_data else None)
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
@@ -522,8 +533,9 @@ def test_rejected_android_session_adopts_the_session_a_peer_job_saved(
 
     assert sorted(video.height for video in tracks.videos) == [720, 1080]
     assert saved_file_existed_at_login == []
-    assert service._android is peer
-    assert NF._read_android_cache(cached) == peer_data
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android is peer
+    assert read_android_cache(cached) == peer_data
 
 
 def test_rejected_fresh_android_login_is_not_retried_again(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -555,13 +567,14 @@ def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() ->
     assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
     assert all(audio.data == {"license_url": "https://netflix.test/license/sd"} for audio in tracks.audio)
 
-    assert len(service._android.msl.calls) == 2
-    sd_profiles = service._android.msl.calls[0][2]["params"]["profiles"]
-    hd_profiles = service._android.msl.calls[1][2]["params"]["profiles"]
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 2
+    sd_profiles = service._playback.android.msl.calls[0][2]["params"]["profiles"]
+    hd_profiles = service._playback.android.msl.calls[1][2]["params"]["profiles"]
     assert "playready-h264hpl40-dash" not in sd_profiles
     assert "playready-h264hpl40-dash" in hd_profiles
     # Android manifest requests must not carry web-player fields.
-    for _, _, application_data, user_auth in service._android.msl.calls:
+    for _, _, application_data, user_auth in service._playback.android.msl.calls:
         assert "challenge" not in application_data["params"]
         assert "clientVersion" not in application_data
         assert user_auth["scheme"] == "USER_ID_TOKEN"
@@ -593,12 +606,13 @@ def test_android_manifest_requests_and_merges_uhd_for_widevine_l1() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
     tracks = service._tracks_from_manifest(merged, Language.get("en"))
 
     assert sorted(video.height for video in tracks.videos) == [720, 1080, 2160]
-    assert len(service._android.msl.calls) == 3
-    uhd_profiles = service._android.msl.calls[2][2]["params"]["profiles"]
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 3
+    uhd_profiles = service._playback.android.msl.calls[2][2]["params"]["profiles"]
     assert [profile for profile in uhd_profiles if profile.startswith("hevc-")] == expected_uhd_profiles
     assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
     sd_pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[sd_kid]).dumps()
@@ -625,8 +639,9 @@ def test_widevine_l1_still_requests_uhd_when_the_hd_ladder_is_capped() -> None:
     tracks = service.get_tracks(title)
 
     assert sorted(video.height for video in tracks.videos) == [720, 2160]
-    assert len(service._android.msl.calls) == 3
-    assert "hevc-main10-L51-dash-cenc" in service._android.msl.calls[2][2]["params"]["profiles"]
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 3
+    assert "hevc-main10-L51-dash-cenc" in service._playback.android.msl.calls[2][2]["params"]["profiles"]
 
 
 def test_widevine_l1_keeps_the_sd_ladder_when_uhd_is_not_available() -> None:
@@ -634,25 +649,22 @@ def test_widevine_l1_keeps_the_sd_ladder_when_uhd_is_not_available() -> None:
     hd_error = ValueError(
         "Netflix MSL request failed: {'detail': 'manifest/playapi-535: maximum video height exceeded'}"
     )
-    uhd_error = ValueError(
-        "Netflix MSL request failed: {'detail': 'manifest/playapi-105: Viewable not available'}"
-    )
+    uhd_error = ValueError("Netflix MSL request failed: {'detail': 'manifest/playapi-105: Viewable not available'}")
     service = make_android_service(sd, hd_error, uhd_error)
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged is sd
-    assert len(service._android.msl.calls) == 3
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 3
 
 
 def test_widevine_l1_keeps_the_hd_ladder_when_uhd_is_not_available() -> None:
     sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
     hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
-    uhd_error = ValueError(
-        "Netflix MSL request failed: {'detail': 'manifest/playapi-105: Viewable not available'}"
-    )
+    uhd_error = ValueError("Netflix MSL request failed: {'detail': 'manifest/playapi-105: Viewable not available'}")
     service = make_android_service(sd, hd, uhd_error)
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
@@ -660,7 +672,8 @@ def test_widevine_l1_keeps_the_hd_ladder_when_uhd_is_not_available() -> None:
     tracks = service.get_tracks(title)
 
     assert sorted(video.height for video in tracks.videos) == [720, 1080]
-    assert len(service._android.msl.calls) == 3
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 3
     assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
 
 
@@ -673,7 +686,7 @@ def test_widevine_l1_re_raises_msl_errors_from_the_uhd_probe() -> None:
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
     with pytest.raises(MslError) as caught:
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
     assert caught.value is rejected
 
@@ -700,7 +713,7 @@ def test_widevine_l1_re_raises_http_errors_from_the_uhd_probe() -> None:
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
     with pytest.raises(requests.HTTPError) as caught:
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
     assert caught.value is rejected
 
@@ -714,10 +727,11 @@ def test_widevine_l1_keeps_sd_after_hd_cap_and_uhd_timeout() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged is sd
-    assert len(service._android.msl.calls) == 3
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 3
 
 
 def test_uhd_manifest_uses_hd_ancillary_tracks_before_sd_fallbacks() -> None:
@@ -738,7 +752,7 @@ def test_uhd_manifest_uses_hd_ancillary_tracks_before_sd_fallbacks() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged["audio_tracks"] == hd["audio_tracks"]
     assert merged["timedtexttracks"] == hd["timedtexttracks"]
@@ -760,7 +774,7 @@ def test_uhd_manifest_ignores_hd_none_subtitle_placeholder() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged["timedtexttracks"] == sd["timedtexttracks"]
 
@@ -781,7 +795,7 @@ def test_uhd_manifest_ignores_uhd_none_subtitle_placeholder() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged["timedtexttracks"] == hd["timedtexttracks"]
 
@@ -802,7 +816,7 @@ def test_uhd_manifest_ignores_unhydrated_uhd_subtitle() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged["timedtexttracks"] == hd["timedtexttracks"]
 
@@ -824,7 +838,7 @@ def test_uhd_manifest_keeps_its_own_ancillary_tracks() -> None:
     service.cdm.security_level = 1
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged["audio_tracks"] == uhd["audio_tracks"]
     assert merged["timedtexttracks"] == uhd["timedtexttracks"]
@@ -841,7 +855,7 @@ def test_hd_tracks_challenge_with_the_sd_pssh_when_pssh_values_differ() -> None:
     service = make_android_service(sd, hd)
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     sd_pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[sd_kid]).dumps()
     assert len(merged["video_tracks"]) == 2
@@ -865,10 +879,11 @@ def test_cup_stripped_hd_manifest_falls_back_to_the_sd_ladder() -> None:
     service = make_android_service(sd, cup_error)
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged is sd
-    assert len(service._android.msl.calls) == 2
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 2
 
 
 def test_cup_stripped_hd_manifest_is_matched_by_the_error_code() -> None:
@@ -883,10 +898,11 @@ def test_cup_stripped_hd_manifest_is_matched_by_the_error_code() -> None:
     service = make_android_service(sd, cup_error)
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged is sd
-    assert len(service._android.msl.calls) == 2
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 2
 
 
 NOT_AVAILABLE = (
@@ -902,10 +918,11 @@ def test_a_title_with_no_hd_version_continues_with_the_sd_manifest() -> None:
     service = make_android_service(sd, ValueError(NOT_AVAILABLE))
     title = type("Title", (), {"data": {"episodeId": 81014649, "hd": False}, "language": None, "id": 81014649})()
 
-    merged = service._request_manifest_android(title)
+    merged = service._playback.request_manifest(title)
 
     assert merged is sd
-    assert len(service._android.msl.calls) == 2
+    assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 2
 
 
 @pytest.mark.parametrize("data", [{"episodeId": 80123456, "hd": True}, {"episodeId": 80123456}])
@@ -916,7 +933,7 @@ def test_the_same_refusal_still_raises_for_a_title_not_marked_as_without_hd(data
     title = type("Title", (), {"data": data, "language": None, "id": 80123456})()
 
     with pytest.raises(ValueError, match="playapi-105"):
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
 
 def test_a_longer_code_than_not_available_still_raises_for_a_title_with_no_hd() -> None:
@@ -925,7 +942,7 @@ def test_a_longer_code_than_not_available_still_raises_for_a_title_with_no_hd() 
     title = type("Title", (), {"data": {"episodeId": 81014649, "hd": False}, "language": None, "id": 81014649})()
 
     with pytest.raises(ValueError, match="playapi-1050"):
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
 
 def test_a_session_error_is_not_taken_for_a_title_with_no_hd() -> None:
@@ -935,7 +952,7 @@ def test_a_session_error_is_not_taken_for_a_title_with_no_hd() -> None:
     title = type("Title", (), {"data": {"episodeId": 81014649, "hd": False}, "language": None, "id": 81014649})()
 
     with pytest.raises(MslError):
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
 
 def test_a_longer_playapi_code_does_not_trigger_the_hd_fallback() -> None:
@@ -950,7 +967,7 @@ def test_a_longer_playapi_code_does_not_trigger_the_hd_fallback() -> None:
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
     with pytest.raises(ValueError, match="playapi-5350"):
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
 
 def test_unrelated_hd_manifest_failures_still_raise() -> None:
@@ -962,7 +979,7 @@ def test_unrelated_hd_manifest_failures_still_raise() -> None:
     title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
 
     with pytest.raises(ValueError, match="playapi-1049"):
-        service._request_manifest_android(title)
+        service._playback.request_manifest(title)
 
 
 def msl_client_for(session: object) -> MslClient:
@@ -1083,7 +1100,8 @@ def test_android_license_request_uses_manifest_endpoint_and_drmsession_echo() ->
     response = service.get_widevine_license(challenge=b"challenge", title=title, track=track)
 
     assert response == "license-response"
-    endpoint, _, application_data, user_auth = service._android.msl.calls[0]
+    assert isinstance(service._playback, AndroidPlayback)
+    endpoint, _, application_data, user_auth = service._playback.android.msl.calls[0]
     assert endpoint == "https://netflix.test/manifest"
     assert application_data["url"] == "https://netflix.test/license/sd"
     assert application_data["esn"] == "NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST"
@@ -1111,7 +1129,9 @@ def test_bootstrap_runs_appboot_handshake_login_verify_chain() -> None:
     verify_headerdata = encrypt_header({"useridtoken": useridtoken})
     verify_header = {
         "headerdata": verify_headerdata,
-        "signature": base64.b64encode(hmac.new(b"S" * 32, base64.b64decode(verify_headerdata), sha256).digest()).decode(),
+        "signature": base64.b64encode(
+            hmac.new(b"S" * 32, base64.b64decode(verify_headerdata), sha256).digest()
+        ).decode(),
     }
     # VerifyLogin returns its jsonGraph payload unwrapped (no "result" key).
     verify_payload_data = base64.b64encode(gzip.compress(compact_json({"jsonGraph": {}}).encode())).decode()
@@ -1221,7 +1241,7 @@ def test_bootstrap_refuses_an_unsafe_android_endpoint_before_any_request(name: s
 
 def test_cookie_path_still_requires_cookies_without_credentials() -> None:
     service = make_android_service()
-    service._android = None
+    service._playback = None
 
     with pytest.raises(EnvironmentError, match="NetflixId and SecureNetflixId"):
         service.authenticate(RequestsCookieJar(), None)
@@ -1232,7 +1252,7 @@ def test_cookie_path_still_requires_cookies_without_credentials() -> None:
 
 def test_android_path_requires_android_cdm() -> None:
     service = make_android_service()
-    service._android = None
+    service._playback = None
     service.cdm.device_type = "CHROME"
 
     with pytest.raises(ValueError, match="Android"):
