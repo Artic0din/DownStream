@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Updated the README badge, contributor and development docs, and the 7plus service docstring for Unshackle 7 (`7.0.0`).
 - Brought the README and `CONTRIBUTING.md` in line with recent changes: SBS's DRM stream and CDM use, 7plus and 10 search without signing in, Hayu's 720p ceiling on separately keyed episodes, Amazon Prime Video's Australian-only accounts, committable shared app constants, and the pull request baseline check.
 - Imported `Generator` and `Callable` from `collections.abc` instead of their deprecated `typing` aliases in Paramount+ and the Stan tests.
 - Moved the test workflow to `actions/checkout` v7.0.1 and `astral-sh/setup-uv` v10.3.3, pinned by commit, so it no longer runs on the deprecated Node 20 action runtime.

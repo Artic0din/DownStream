@@ -1,6 +1,6 @@
 # Contributing
 
-This private repository contains provider services for Unshackle 6.
+This private repository contains provider services for Unshackle 7.
 Keep each change limited to one service or one repository-wide maintenance concern.
 
 ## Before implementation

@@ -1,6 +1,6 @@
 # Developing provider services
 
-This repository is loaded by Unshackle 6 as a service directory; it is not a standalone application.
+This repository is loaded by Unshackle 7 as a service directory; it is not a standalone application.
 
 ## Local reference
 
@@ -82,7 +82,7 @@ The bootstrap command (`DSNP.bootstrap`), Netflix Android cache writes, and Stan
 4. Run focused tests and static import checks; use authorised local account material when live verification requires it.
 5. Perform authorised live checks separately and report their exact boundary.
 
-Install the Unshackle 6 test environment at the fork's latest `dev` commit and run the repository-wide suite:
+Install the Unshackle 7 test environment at the fork's latest `dev` commit and run the repository-wide suite:
 
 ```shell
 uv sync --python 3.13 --group test --upgrade-package unshackle

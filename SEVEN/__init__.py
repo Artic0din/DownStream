@@ -1,4 +1,4 @@
-"""7plus service for Unshackle 6."""
+"""7plus service for Unshackle 7."""
 
 from __future__ import annotations
 

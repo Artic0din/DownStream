@@ -4,9 +4,9 @@
 
 [![Test](https://github.com/Artic0din/Molt/actions/workflows/test.yml/badge.svg)](https://github.com/Artic0din/Molt/actions/workflows/test.yml)
 ![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)
-![Unshackle](https://img.shields.io/badge/unshackle-6.0.0-blueviolet)
+![Unshackle](https://img.shields.io/badge/unshackle-7.0.0-blueviolet)
 
-Private provider adapters for [Unshackle](https://github.com/unshackle-dl/unshackle) 6, covering 14 Australian and international streaming services.
+Private provider adapters for [Unshackle](https://github.com/unshackle-dl/unshackle) 7, covering 14 Australian and international streaming services.
 
 [Getting started](#getting-started) •
 [Services](#services) •
@@ -29,7 +29,7 @@ Every service implements title listing, track discovery, chapters, and title sea
 
 - Python 3.11 to 3.14 (CI uses 3.13)
 - [uv](https://docs.astral.sh/uv/)
-- A working Unshackle 6 install, with a Widevine (`.wvd`) or PlayReady (`.prd`) CDM for the services that need one
+- A working Unshackle 7 install, with a Widevine (`.wvd`) or PlayReady (`.prd`) CDM for the services that need one
 
 ### Install
 
@@ -336,13 +336,14 @@ TEN renews the saved session automatically and starts a new pairing when 10 Play
 
 ## Development
 
-Synthetic tests run against the latest `dev` commit of the Unshackle 6 fork:
+Synthetic tests run against the latest `dev` commit of the Unshackle 7 fork:
 
 ```bash
+uv sync --group test --upgrade-package unshackle
 uv run pytest
 ```
 
-uv keeps the fork commit from your last sync; run `uv sync --group test --upgrade-package unshackle` to move to the newest one.
+uv keeps the fork commit from your last sync unless `--upgrade-package unshackle` is passed.
 
 For one provider, pass its test directory, such as `uv run pytest NF/tests`.
 
