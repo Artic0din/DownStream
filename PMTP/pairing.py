@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 
 import requests
@@ -21,7 +22,7 @@ _string = _PAYLOAD.string
 
 
 def _milliseconds(value: object, name: str) -> int:
-    return _PAYLOAD.integer(value, name, minimum=1000) // 1000
+    return _PAYLOAD.integer(value, name, minimum=1000)
 
 
 def _service_url(value: str, name: str) -> str:
@@ -69,9 +70,11 @@ class DevicePairing:
         self.code = ""
         self._device_token = ""
         self.interval = 0
+        self.expires_at: datetime | None = None
         self.expires_in = 0
 
     def start(self) -> None:
+        requested_at = datetime.now(UTC)
         payload = self._get(
             PAIRING_PATH,
             {
@@ -86,8 +89,13 @@ class DevicePairing:
             raise ValueError("Paramount+ pairing request was rejected")
         self.code = _string(payload.get("activationCode"), "approval code")
         self._device_token = _string(payload.get("deviceToken"), "device token")
-        self.interval = _milliseconds(payload.get("retryInterval"), "polling interval")
-        self.expires_in = _milliseconds(payload.get("retryDuration"), "pairing expiry")
+        self.interval = _milliseconds(payload.get("retryInterval"), "polling interval") // 1000
+        retry_duration = _milliseconds(payload.get("retryDuration"), "pairing expiry")
+        self.expires_in = retry_duration // 1000
+        try:
+            self.expires_at = requested_at + timedelta(milliseconds=retry_duration)
+        except OverflowError:
+            raise ValueError("Paramount+ returned invalid pairing expiry") from None
 
     def poll(self) -> PairedSession | None:
         if not self.code or not self._device_token:

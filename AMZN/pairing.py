@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import requests
 
 from payloads import JsonObject, PayloadValidator
@@ -27,9 +29,11 @@ class DevicePairing:
         self.private_code = ""
         self.approval_url = APPROVAL_URL
         self.interval = 0
+        self.expires_at: datetime | None = None
         self.expires_in = 0
 
     def start(self) -> None:
+        requested_at = datetime.now(UTC)
         user_agent = _string(self._device.get("user_agent"), "pairing user agent")
         response = request(
             self._session,
@@ -54,6 +58,10 @@ class DevicePairing:
         self.code = _string(payload.get("public_code"), "pairing code")
         self.private_code = _string(payload.get("private_code"), "private pairing code")
         self.expires_in = positive_int(payload.get("expires_in"), "pairing expiry")
+        try:
+            self.expires_at = requested_at + timedelta(seconds=self.expires_in)
+        except OverflowError:
+            raise ValueError("Amazon returned invalid pairing expiry") from None
         self.interval = positive_int(payload.get("polling_interval_in_seconds"), "polling interval")
 
     def poll(self) -> JsonObject | None:

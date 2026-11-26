@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -13,6 +15,7 @@ from unshackle.core.session import RnetCookieAdapter
 from PMTP import PMTP
 from PMTP.client import ParamountClient, cookie_jar_from_state
 from PMTP.pairing import DevicePairing
+from conftest import StubHTTPAdapter
 from provider_http import ProviderTransportError, ProviderUnavailableError
 
 
@@ -602,7 +605,11 @@ def test_rejected_cookie_fallback_restores_the_paired_session(tmp_path: Path) ->
     assert service._sessions.read(from_disk=True) == {"cookies": [cookie_state("paired-cookie")]}
 
 
-def test_start_requests_android_tv_pairing_code() -> None:
+@pytest.mark.parametrize("pairing_clock", ["PMTP.pairing"], indirect=True)
+@pytest.mark.parametrize("duration", [5500, 10**30], ids=["valid", "overflow"])
+def test_start_requests_android_tv_pairing_code(
+    pairing_clock: datetime, duration: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     session = FakeSession(
         FakeResponse(
             {
@@ -610,17 +617,32 @@ def test_start_requests_android_tv_pairing_code() -> None:
                 "activationCode": "ABCDE",
                 "deviceToken": "private-device-token",
                 "retryInterval": 5000,
-                "retryDuration": 1_800_000,
+                "retryDuration": duration,
             }
         )
     )
 
     device_pairing = pairing(session)
-    device_pairing.start()
+    service = object.__new__(PMTP)
+    service.config = {"user_agent_tv": "test-agent"}
+    service.session = StubHTTPAdapter().session()
+    monkeypatch.setattr(service, "_device_pairing", lambda _: device_pairing)
+    notice = Mock()
+    service.wait_for_approval = notice
+    if duration != 5500:
+        with pytest.raises(ValueError, match=r"Paramount\+ returned invalid pairing expiry"):
+            service._pair_interactively()
+        return
+    service._pair_interactively()
+    prompt = notice.call_args
+    assert prompt.kwargs.get("url") == "https://www.paramountplus.com/activate/androidtv"
+    assert prompt.kwargs.get("code") == "ABCDE"
+    assert prompt.kwargs.get("expires_at") == pairing_clock + timedelta(milliseconds=duration)
 
+    assert "private-device-token" not in prompt.args[0]
     assert device_pairing.code == "ABCDE"
     assert device_pairing.interval == 5
-    assert device_pairing.expires_in == 1800
+    assert device_pairing.expires_in == 5
     url, kwargs = session.calls[0]
     assert url.endswith("/apps-api/v3.0/androidtv/ott/auth/code.json")
     assert kwargs["params"] == {

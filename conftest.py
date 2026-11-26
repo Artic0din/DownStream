@@ -13,7 +13,10 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -206,3 +209,10 @@ class StubHTTPAdapter(BaseAdapter):
             "send",
             lambda _adapter, request, **kwargs: self.send(request, **kwargs),
         )
+
+
+@pytest.fixture
+def pairing_clock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> datetime:
+    requested_at = datetime(2030, 4, 5, 6, 7, 8, 123456, tzinfo=UTC)
+    monkeypatch.setattr(import_module(request.param), "datetime", Mock(now=Mock(return_value=requested_at)))
+    return requested_at

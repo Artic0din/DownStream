@@ -6,21 +6,20 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
-from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
-from requests import HTTPError, RequestException
 from requests import ConnectionError as RequestsConnectionError
-from requests import ConnectTimeout, ReadTimeout
-from requests.exceptions import ProxyError, SSLError
+from requests import ConnectTimeout, HTTPError, ReadTimeout, RequestException
 from requests.cookies import RequestsCookieJar
+from requests.exceptions import ProxyError, SSLError
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+from unshackle.core.service import Service
 
 from HMAX import HMAX
 from HMAX.pairing import DevicePairing
 from provider_http import ProviderTransportError
-from unshackle.core.service import Service
 
 
 def jwt(expires_at: int, marker: str = "paired") -> str:
@@ -119,7 +118,9 @@ def service_with(session_file: Path, session: FakeSession) -> HMAX:
     return service
 
 
-def test_device_pairing_uses_the_live_initiate_and_poll_contract() -> None:
+def test_device_pairing_uses_the_live_initiate_and_poll_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     token = jwt(int(time.time()) + 3600)
     session = FakeSession(
         [
@@ -147,7 +148,15 @@ def test_device_pairing_uses_the_live_initiate_and_poll_contract() -> None:
         headers={"x-disco-client": "ANDROIDTV:9:beam:5.12.0.71"},
     )
 
-    pairing.start()
+    service = service_with(tmp_path / "session.json", session)
+    monkeypatch.setitem(HMAX._pair_interactively.__globals__, "DevicePairing", lambda *args, **kwargs: pairing)
+    notice = Mock()
+    monkeypatch.setattr(service, "wait_for_approval", notice)
+    service._pair_interactively()
+    prompt = notice.call_args
+    assert prompt.kwargs.get("url") == "https://www.hbomax.com/signin"
+    assert prompt.kwargs.get("code") == "123456"
+    assert prompt.kwargs.get("expires_at") is None
 
     assert pairing.code == "123456"
     assert pairing.approval_url == "https://www.hbomax.com/signin"

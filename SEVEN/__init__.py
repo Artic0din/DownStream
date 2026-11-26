@@ -214,6 +214,9 @@ class SEVEN(Service):
             lambda: pairing.poll(self.session, token_endpoint, api_key),
             timeout=pairing.expires_in,
             interval=pairing.interval,
+            url=pairing.verification_uri,
+            code=pairing.user_code,
+            expires_at=pairing.expires_at,
         )
         self._auth_token, self._auth_token_expires_at, self._paired_state = result
         self._sessions.write(self._paired_state)

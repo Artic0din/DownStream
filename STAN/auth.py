@@ -731,6 +731,8 @@ class StanSession:
             pairing.poll,
             timeout=300,
             interval=5,
+            url=pairing.approval_url,
+            code=pairing.code,
         )
         profile_id = paired.get("profileId")
         if profile_id is None:

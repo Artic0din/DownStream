@@ -380,6 +380,8 @@ class HMAX(Service):
             pairing.poll,
             timeout=pairing.expires_in,
             interval=pairing.interval,
+            url=pairing.approval_url,
+            code=pairing.code,
         )
 
     def _paired_state(self, payload: JsonObject) -> JsonObject:

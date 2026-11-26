@@ -115,6 +115,9 @@ class AUBC(Service):
             pairing.poll,
             timeout=pairing.expires_in,
             interval=5,
+            url=pairing.approval_url,
+            code=pairing.code,
+            expires_at=pairing.expires_at,
         )
 
     def _device_pairing(self, device_id: str) -> DevicePairing:

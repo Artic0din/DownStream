@@ -332,6 +332,8 @@ class BINGE(Service):
                     pairing.poll,
                     timeout=pairing.expires_in,
                     interval=pairing.interval,
+                    url=pairing.approval_url,
+                    code=pairing.code,
                 )
             finally:
                 pairing_session.close()

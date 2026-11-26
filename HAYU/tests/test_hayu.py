@@ -349,7 +349,12 @@ def test_authenticate_pairs_without_browser_cookies(monkeypatch: pytest.MonkeyPa
     service.config["session_file"] = str(session_file)
     notices: list[str] = []
 
-    def approve(message: str, check: object, **_kwargs: object) -> object:
+    def approve(message: str, check: object, **kwargs: object) -> object:
+        assert (kwargs.get("url"), kwargs.get("code"), kwargs.get("expires_at")) == (
+            "https://www.hayu.com/pair",
+            "ABC123",
+            None,
+        )
         notices.append(message)
         assert callable(check)
         return check()

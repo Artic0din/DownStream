@@ -450,6 +450,9 @@ class AMZN(Service):
             pairing.poll,
             timeout=pairing.expires_in,
             interval=pairing.interval,
+            url=pairing.approval_url,
+            code=pairing.code,
+            expires_at=pairing.expires_at,
         )
 
     @staticmethod

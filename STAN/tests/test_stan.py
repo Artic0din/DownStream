@@ -1913,8 +1913,13 @@ def test_pairing_bootstraps_without_any_stored_credentials(tmp_path: Path) -> No
     )
     notices: list[str] = []
 
-    def fake_wait(message: str, check: Any, timeout: float, interval: float = 3.0) -> Any:
+    def fake_wait(message: str, check: Any, timeout: float, interval: float = 3.0, **kwargs: object) -> Any:
         notices.append(message)
+        assert (kwargs.get("url"), kwargs.get("code"), kwargs.get("expires_at")) == (
+            "https://stan.com.au/activate",
+            "1356989",
+            None,
+        )
         # One poll while pending proves the activation URL drives the wait.
         assert check() is None
         return {"jwToken": paired_token, "profileId": "approved-profile"}
@@ -4353,7 +4358,10 @@ def test_a_failed_pairing_store_rejects_adoption(monkeypatch: Any, tmp_path: Pat
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     def failing_mkstemp(*args: object, **kwargs: object) -> None:
@@ -4409,7 +4417,10 @@ def test_a_failed_endpoint_load_still_persists_the_paired_session(monkeypatch: A
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
     loads: list[int] = []
     real_load = instance._load_endpoints
@@ -4484,7 +4495,10 @@ def test_renewal_persistence_recovers_without_a_baseline(tmp_path: Path) -> None
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
     instance.authenticate(None, None)
     session_file.unlink()
@@ -4532,7 +4546,10 @@ def test_recovery_never_overwrites_an_unverifiable_existing_file(tmp_path: Path)
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
     instance.authenticate(None, None)
     instance._auth.persisted_state = None
@@ -4564,7 +4581,10 @@ def test_recovery_honours_the_in_memory_identity_guard(monkeypatch: Any, tmp_pat
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     instance.authenticate(None, None)
@@ -4607,7 +4627,10 @@ def test_recovery_defers_when_session_coordination_storage_is_unavailable(
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     def failing_store(path: Path, state: JsonObject) -> None:
@@ -4643,7 +4666,10 @@ def test_a_crashed_recovery_write_leaves_no_truncated_file(monkeypatch: Any, tmp
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     instance.authenticate(None, None)
@@ -4748,7 +4774,10 @@ def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     def failing_mkstemp(*args: object, **kwargs: object) -> None:
@@ -4783,7 +4812,10 @@ def test_a_fresh_pairing_replaces_a_rejected_session_file(monkeypatch: Any, tmp_
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     instance.authenticate(None, None)
@@ -4842,7 +4874,10 @@ def test_the_first_pairing_persists_without_hard_link_support(monkeypatch: Any, 
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     def unsupported_link(*args: object, **kwargs: object) -> None:
@@ -4869,7 +4904,10 @@ def test_a_foreign_pairing_that_wins_the_link_is_preserved(monkeypatch: Any, tmp
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     def link_publishes_foreign_first(source: object, destination: object) -> None:
@@ -4913,7 +4951,10 @@ def test_recovery_skips_persistence_without_hard_link_support(monkeypatch: Any, 
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
 
     def unsupported_link(*args: object, **kwargs: object) -> None:
@@ -4958,7 +4999,10 @@ def test_a_repair_pairing_persists_over_a_rejected_file_with_a_retained_baseline
         ],
     )
     repair.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "approved-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "approved-profile",
+        }
     )
     repair._auth.persisted_state = dict(instance._auth.persisted_state or {"baseline": "retained"})
 
@@ -4989,7 +5033,10 @@ def test_a_pairing_after_a_refused_renewal_replaces_the_dead_session_file(monkey
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "paired-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "paired-profile",
+        }
     )
 
     # The refused renewal falls back to pairing; the pairing must persist.
@@ -5022,7 +5069,10 @@ def test_a_pairing_does_not_replace_a_peers_rotation_of_the_refused_session(monk
         ],
     )
     instance.wait_for_approval = (  # type: ignore[method-assign]
-        lambda message, check, timeout, interval=3.0: {"jwToken": paired_token, "profileId": "paired-profile"}
+        lambda message, check, timeout, interval=3.0, **_kwargs: {
+            "jwToken": paired_token,
+            "profileId": "paired-profile",
+        }
     )
 
     def link_installs_peer_rotation_first(source: object, destination: object) -> None:
@@ -5717,7 +5767,7 @@ def test_refused_unexpired_paired_session_pairs_on_next_sign_in(
     sign_in.observe_authentication = authentication_observations.append  # type: ignore[method-assign]
     approval_messages: list[str] = []
 
-    def approve(message: str, check: Any, timeout: float, interval: float = 3.0) -> JsonObject:
+    def approve(message: str, check: Any, timeout: float, interval: float = 3.0, **kwargs: object) -> JsonObject:
         approval_messages.append(message)
         return {"jwToken": replacement, "profileId": "approved-profile"}
 

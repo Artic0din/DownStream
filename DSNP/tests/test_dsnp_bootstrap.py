@@ -7,6 +7,7 @@ import logging
 import stat
 import sys
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -551,3 +552,18 @@ def test_bootstrap_refuses_a_symlink(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit):
         bootstrap.main(["--output", str(target), "--force"], runner=lambda config: None)
+
+
+def test_bootstrap_displays_structured_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core.approval import ApprovalNotice
+
+    notices = []
+    monkeypatch.setattr("unshackle.core.console.show_approval", notices.append)
+    url = "https://www.disneyplus.com/begin"
+    message = f"Open {url} and enter PUBLIC"
+    expiry = datetime(2030, 1, 1, tzinfo=UTC)
+    result = bootstrap._wait_for_approval(
+        message, lambda: "approved", timeout=5, url=url, code="PUBLIC", expires_at=expiry
+    )
+    assert result == "approved"
+    assert notices == [ApprovalNotice(message, url, "PUBLIC", "2030-01-01T00:00:00Z"), None]

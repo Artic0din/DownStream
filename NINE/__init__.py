@@ -138,6 +138,9 @@ class NINE(Service):
             pairing.poll,
             timeout=pairing.expires_in,
             interval=pairing.interval,
+            url=pairing.approval_url,
+            code=pairing.code,
+            expires_at=pairing.expires_at,
         )
 
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:

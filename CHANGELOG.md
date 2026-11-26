@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made all 12 TV pairing prompts provide the sign-in link and public code separately, with an expiry time when the provider supplies one.
 - Updated the README badge, contributor and development docs, and the 7plus service docstring for Unshackle 7 (`7.0.0`).
 - Brought the README and `CONTRIBUTING.md` in line with recent changes: SBS's DRM stream and CDM use, 7plus and 10 search without signing in, Hayu's 720p ceiling on separately keyed episodes, Amazon Prime Video's Australian-only accounts, committable shared app constants, and the pull request baseline check.
 - Imported `Generator` and `Callable` from `collections.abc` instead of their deprecated `typing` aliases in Paramount+ and the Stan tests.

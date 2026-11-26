@@ -151,6 +151,9 @@ class TEN(Service):
             pairing.poll,
             timeout=pairing.expires_in,
             interval=pairing.interval,
+            url=pairing.approval_url,
+            code=pairing.code,
+            expires_at=pairing.expires_at,
         )
 
     def _refresh_session(self, state: dict[str, object]) -> dict[str, object] | None:

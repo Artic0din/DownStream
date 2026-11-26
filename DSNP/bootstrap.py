@@ -24,6 +24,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
@@ -42,13 +43,16 @@ def _wait_for_approval(
     *,
     timeout: float,
     interval: float = 3.0,
+    url: str | None = None,
+    code: str | None = None,
+    expires_at: datetime | None = None,
 ) -> T:
     """Display a transient approval notice in the terminal and poll until approved or timed out."""
-    from unshackle.core.approval import ApprovalNotice
+    from unshackle.core.approval import ApprovalNotice, format_approval_expiry
     from unshackle.core.console import show_approval
 
     logging.getLogger("DSNP").info("Waiting for device approval")
-    show_approval(ApprovalNotice(message))
+    show_approval(ApprovalNotice(message, url, code, format_approval_expiry(expires_at)))
     deadline = time.monotonic() + timeout
     try:
         while True:

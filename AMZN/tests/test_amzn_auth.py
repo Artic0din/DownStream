@@ -2,17 +2,17 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
 
-import requests
 import pytest
-from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+import requests
 from requests.cookies import RequestsCookieJar
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 
 from AMZN import AMZN
-
 
 COOKIE = {
     "Name": "at-main",
@@ -201,26 +201,46 @@ def test_repair_pairs_again_and_saves_when_the_saved_session_is_the_rejected_one
     assert json.loads(session_file.read_text())["refreshToken"] == "repaired-refresh"
 
 
-def test_pairing_waits_with_the_provider_timeout_and_interval(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pairing_clock", ["AMZN.pairing"], indirect=True)
+@pytest.mark.parametrize("duration", [600, 10**30], ids=["valid", "overflow"])
+def test_pairing_waits_with_the_provider_timeout_and_interval(
+    pairing_clock: datetime, duration: int, tmp_path: Path
+) -> None:
     service = make_service(tmp_path / "amazon.json")
     code_response = SimpleNamespace(
         status_code=200,
         json=lambda: {
             "public_code": "ABCDE",
             "private_code": "private-code",
-            "expires_in": 600,
+            "expires_in": duration,
             "polling_interval_in_seconds": 3,
         },
     )
     service.session.post = lambda *_args, **_kwargs: code_response  # type: ignore[method-assign]
     calls: list[tuple[str, object, float, float]] = []
 
-    def wait_for_approval(message: str, poll: object, *, timeout: float, interval: float) -> dict[str, object]:
+    def wait_for_approval(
+        message: str,
+        poll: object,
+        *,
+        timeout: float,
+        interval: float,
+        url: str | None = None,
+        code: str | None = None,
+        expires_at: object = None,
+    ) -> dict[str, object]:
+        assert (url, code) == ("https://www.amazon.com/code", "ABCDE")
+        assert expires_at == pairing_clock + timedelta(seconds=duration)
+        assert "private-code" not in message
         calls.append((message, poll, timeout, interval))
         return paired_payload()
 
     service.wait_for_approval = wait_for_approval  # type: ignore[method-assign]
 
+    if duration != 600:
+        with pytest.raises(ValueError, match=r"Amazon returned invalid pairing expiry"):
+            service._pair_interactively()
+        return
     assert service._pair_interactively() == paired_payload()
     message, poll, timeout, interval = calls[0]
     assert "ABCDE" in message

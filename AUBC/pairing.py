@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import urljoin
 
 import requests
@@ -58,6 +58,7 @@ class DevicePairing:
         self._device_id = _string(device_id, "device ID")
         self.code = ""
         self.approval_url = ""
+        self.expires_at: datetime | None = None
         self.expires_in = 0
 
     def start(self) -> None:
@@ -77,6 +78,7 @@ class DevicePairing:
         self.approval_url = _approval_url(payload.get("url"))
         issued_at = self._timestamp(payload.get("time"), "pairing time")
         expires_at = self._timestamp(payload.get("expiryAt"), "pairing expiry")
+        self.expires_at = expires_at
         self.expires_in = max(1, int((expires_at - issued_at).total_seconds()))
 
     def poll(self) -> LinkedAccount | None:
@@ -120,8 +122,11 @@ class DevicePairing:
     def _timestamp(value: object, name: str) -> datetime:
         raw_value = _string(value, name)
         try:
-            return datetime.fromisoformat(raw_value)
-        except ValueError:
+            timestamp = datetime.fromisoformat(raw_value)
+            if timestamp.utcoffset() is None:
+                raise ValueError
+            return timestamp.astimezone(UTC)
+        except (OverflowError, ValueError):
             raise ValueError(f"ABC iview returned invalid {name}") from None
 
     @staticmethod

@@ -222,7 +222,13 @@ def test_authenticate_pairs_when_the_private_session_file_is_missing(
 
     monkeypatch.setattr(binge_module, "DevicePairing", FakePairing)
     prompts: list[str] = []
-    service.wait_for_approval = lambda prompt, poll, **_kwargs: prompts.append(prompt) or poll()
+
+    def approve(prompt, poll, *, url=None, code=None, expires_at=None, **_kwargs):
+        assert (url, code, expires_at) == (FakePairing.approval_url, FakePairing.code, None)
+        prompts.append(prompt)
+        return poll()
+
+    monkeypatch.setattr(service, "wait_for_approval", approve)
 
     service.authenticate()
 

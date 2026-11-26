@@ -2,13 +2,15 @@ import json
 import os
 import stat
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import requests
 from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
-import requests
 
 from NINE import NINE
 from NINE.pairing import DevicePairing, PairedSession, RefreshDeniedError
@@ -76,14 +78,16 @@ def service_with(session_file: Path, session: FakeSession) -> NINE:
     return service
 
 
-def test_device_pairing_starts_the_official_tv_flow() -> None:
+@pytest.mark.parametrize("pairing_clock", ["NINE.pairing"], indirect=True)
+@pytest.mark.parametrize("duration", [600, 10**30], ids=["valid", "overflow"])
+def test_device_pairing_starts_the_official_tv_flow(pairing_clock: datetime, duration: int) -> None:
     session = FakeSession(
         FakeResponse(
             200,
             {
                 "auth_code": "123456",
                 "device_code": "device-value",
-                "expires_in": 600,
+                "expires_in": duration,
                 "interval": 5,
                 "qr_code_url": "https://login.nine.com.au/device/qr-code?auth_code=123456",
             },
@@ -91,7 +95,19 @@ def test_device_pairing_starts_the_official_tv_flow() -> None:
     )
     device_pairing = pairing(session)
 
-    device_pairing.start()
+    service = object.__new__(NINE)
+    notice = Mock()
+    service.wait_for_approval = notice
+    if duration != 600:
+        with pytest.raises(ValueError, match=r"9Now returned invalid pairing expiry"):
+            service._pair_interactively(device_pairing)
+        return
+    service._pair_interactively(device_pairing)
+    prompt = notice.call_args
+    assert prompt.kwargs.get("url") == "https://www.9now.com.au/activate"
+    assert prompt.kwargs.get("code") == "123456"
+    assert prompt.kwargs.get("expires_at") == pairing_clock + timedelta(seconds=duration)
+    assert "device-value" not in prompt.args[0]
 
     assert device_pairing.code == "123456"
     assert device_pairing.approval_url == "https://www.9now.com.au/activate"

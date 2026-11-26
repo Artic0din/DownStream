@@ -142,7 +142,10 @@ def _make_stan_session(
     def get_endpoint(group: str, version: str) -> str:
         return endpoints[group][version]
 
-    def wait_for_approval(message: str, poll: Any, **_kwargs: Any) -> dict[str, object]:
+    def wait_for_approval(message: str, poll: Any, **kwargs: Any) -> dict[str, object]:
+        assert kwargs.get("url") == "https://stan.com.au/activate"
+        assert kwargs.get("code") and kwargs["code"] in message
+        assert kwargs.get("expires_at") is None
         events["approvals"].append(message)
         result = poll()
         assert result is not None

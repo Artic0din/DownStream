@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 
 import requests
@@ -56,10 +57,12 @@ class DevicePairing:
         )
         self.code = ""
         self.device_code = ""
+        self.expires_at: datetime | None = None
         self.expires_in = 0
         self.interval = 0
 
     def start(self) -> None:
+        requested_at = datetime.now(UTC)
         response = request(
             self._session,
             "POST",
@@ -74,6 +77,10 @@ class DevicePairing:
         self.code = _string(payload.get("auth_code"), "approval code")
         self.device_code = _string(payload.get("device_code"), "device code")
         self.expires_in = _positive_int(payload.get("expires_in"), "pairing expiry")
+        try:
+            self.expires_at = requested_at + timedelta(seconds=self.expires_in)
+        except OverflowError:
+            raise ValueError("9Now returned invalid pairing expiry") from None
         self.interval = _positive_int(payload.get("interval"), "polling interval")
 
     def poll(self) -> PairedSession | None:

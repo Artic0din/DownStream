@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -8,6 +9,7 @@ import requests
 
 from AUBC import AUBC
 from AUBC.pairing import DevicePairing, LinkStatusUnavailableError, LinkedAccount
+from conftest import StubHTTPAdapter
 from provider_http import ProviderTransportError
 
 
@@ -74,6 +76,7 @@ def test_device_pairing_starts_the_official_tv_link_flow() -> None:
 
     assert pairing.code == "ABCD"
     assert pairing.approval_url == "https://abc.net.au/linktv"
+    assert pairing.expires_at == datetime(2026, 11, 12, 14, 30, tzinfo=UTC)
     assert pairing.expires_in == 1800
     assert session.calls == [
         (
@@ -210,13 +213,24 @@ def test_device_pairing_rejects_a_foreign_approval_url(approval_url: str) -> Non
 def test_interactive_pairing_waits_for_the_pairing_timeout_and_interval() -> None:
     waits: list[tuple[str, object, float, float]] = []
 
-    def record_wait(message: str, check: object, *, timeout: float, interval: float) -> LinkedAccount:
+    def record_wait(
+        message: str,
+        check: object,
+        *,
+        timeout: float,
+        interval: float,
+        url: str | None = None,
+        code: str | None = None,
+        expires_at: object = None,
+    ) -> LinkedAccount:
+        assert (url, code, expires_at) == (StartedPairing.approval_url, StartedPairing.code, StartedPairing.expires_at)
         waits.append((message, check, timeout, interval))
         return LinkedAccount(uid="account-id")
 
     class StartedPairing:
         approval_url = "https://abc.net.au/linktv"
         code = "ABCD"
+        expires_at = datetime(2026, 11, 12, 14, 30, tzinfo=UTC)
         expires_in = 1800
 
         def start(self) -> None:
@@ -425,3 +439,28 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
         "or re-pairs: disk full"
     ]
     assert session_file.read_text() == saved
+
+
+@pytest.mark.parametrize("field", ["time", "expiryAt"])
+def test_pairing_rejects_a_timestamp_without_a_timezone(field: str) -> None:
+    payload = {
+        "code": "ABCD",
+        "url": "abc.net.au/linktv",
+        "time": "2030-01-01T10:00:00+11:00",
+        "expiryAt": "2030-01-01T10:30:00+11:00",
+    }
+    payload[field] = payload[field].removesuffix("+11:00")
+    adapter = StubHTTPAdapter({("POST", "https://mylogin-api.abc.net.au/latest/ctv/link"): payload})
+    pairing = DevicePairing(
+        adapter.session(),
+        profile_url="https://mylogin-api.abc.net.au/latest/",
+        api_key="test",
+        device_id="private-device",
+    )
+    with pytest.raises(ValueError, match="(?i)time|expiry|timezone"):
+        pairing.start()
+
+
+def test_pairing_rejects_expiry_outside_utc_range() -> None:
+    with pytest.raises(ValueError, match="ABC iview returned invalid pairing expiry"):
+        DevicePairing._timestamp("0001-01-01T00:00:00+01:00", "pairing expiry")

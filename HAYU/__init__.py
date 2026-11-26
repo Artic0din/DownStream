@@ -37,6 +37,7 @@ from session_files import SessionStore, ensure_user_present
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
 
+APPROVAL_URL = "https://www.hayu.com/pair"
 _PAYLOAD = PayloadValidator("Hayu")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
@@ -266,10 +267,12 @@ class HAYU(Service):
             )
             pairing.start()
             state = self.wait_for_approval(
-                f"Open https://www.hayu.com/pair, sign in, and enter code {pairing.pin}",
+                f"Open {APPROVAL_URL}, sign in, and enter code {pairing.pin}",
                 pairing.poll,
                 timeout=600,
                 interval=5,
+                url=APPROVAL_URL,
+                code=pairing.pin,
             )
             self._sessions.write(state)
             self._authenticate_paired(state)

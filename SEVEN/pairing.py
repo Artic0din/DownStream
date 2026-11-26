@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 import requests
@@ -70,9 +71,11 @@ class DevicePairing:
     verification_uri: str
     expires_in: int
     interval: int
+    expires_at: datetime | None = None
 
     @classmethod
     def start(cls, session: Session, url: str, api_key: str, device_id: str) -> DevicePairing:
+        requested_at = datetime.now(UTC)
         response = request(
             session,
             "POST",
@@ -90,12 +93,18 @@ class DevicePairing:
         )
         _check_status(response, "TV pairing request")
         payload = _object(response.json(), "TV pairing response")
+        expires_in = _positive_int(payload.get("expires_in"), "TV pairing expiry")
+        try:
+            expires_at = requested_at + timedelta(seconds=expires_in)
+        except OverflowError:
+            raise ValueError("7plus returned invalid TV pairing expiry") from None
         return cls(
             device_id=device_id,
             device_code=_string(payload.get("device_code"), "TV device code"),
             user_code=_string(payload.get("user_code"), "TV user code"),
             verification_uri=_sign_in_url(payload.get("verification_uri"), "TV verification URL"),
-            expires_in=_positive_int(payload.get("expires_in"), "TV pairing expiry"),
+            expires_in=expires_in,
+            expires_at=expires_at,
             interval=_positive_int(payload.get("interval"), "TV polling interval"),
         )
 

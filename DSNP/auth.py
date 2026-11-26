@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol, TypeVar
 
@@ -27,6 +28,7 @@ from .pairing import DevicePairing
 
 T = TypeVar("T")
 
+APPROVAL_URL = "https://www.disneyplus.com/begin"
 _PAYLOAD = PayloadValidator("Disney+")
 _LOG = logging.getLogger("DSNP")
 
@@ -74,6 +76,9 @@ class ApprovalWaiter(Protocol):
         *,
         timeout: float,
         interval: float = ...,
+        url: str | None = None,
+        code: str | None = None,
+        expires_at: datetime | None = None,
     ) -> T: ...
 
 
@@ -517,15 +522,25 @@ class DsnpAuth:
         if wait_for_approval is None:
             raise RuntimeError("Disney+ device pairing requires an approval handler")
         config = self._bamsdk_config()
+        requested_at = datetime.now(UTC)
         license_plate, expires = self._request_license_plate(self._access_token(device))
+        timeout = min(expires, 600)
+        try:
+            provider_expires_at = requested_at + timedelta(seconds=expires)
+        except OverflowError:
+            raise ValueError("Disney+ returned invalid device-code expiry") from None
         pairing = self._pairing_client(config, region, device)
         try:
             pairing.start()
+            wait_deadline = datetime.now(UTC) + timedelta(seconds=timeout)
             paired = wait_for_approval(
-                f"Open https://www.disneyplus.com/begin and enter code {license_plate}",
+                f"Open {APPROVAL_URL} and enter code {license_plate}",
                 pairing.poll,
-                timeout=expires,
+                timeout=timeout,
                 interval=1,
+                url=APPROVAL_URL,
+                code=license_plate,
+                expires_at=min(provider_expires_at, wait_deadline),
             )
         finally:
             pairing.close()
@@ -558,7 +573,7 @@ class DsnpAuth:
         expires = _PAYLOAD.integer(plate.get("expiresInSeconds"), "device-code expiry", allow_str=True)
         if expires <= 0:
             raise ValueError("Disney+ returned an expired device code")
-        return code, min(expires, 600)
+        return code, expires
 
     def _pairing_client(self, config: JsonObject, region: str, device: JsonObject) -> DevicePairing:
         endpoint = self._mapped_bamsdk_endpoint(

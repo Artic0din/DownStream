@@ -1,21 +1,21 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
-from requests import ConnectTimeout, ReadTimeout
-from requests.exceptions import ProxyError, SSLError
 from requests import ConnectionError as RequestsConnectionError
+from requests import ConnectTimeout, ReadTimeout
 from requests.cookies import RequestsCookieJar
+from requests.exceptions import ProxyError, SSLError
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 
+from provider_http import ProviderTransportError
 from SBS import SBS, TransientSessionError
 from SBS.pairing import DevicePairing, PairedSession
-from provider_http import ProviderTransportError
 from session_files import SessionStore
-
 
 PENDING_BODY = {"message": "authorization pending", "detail": "authorization_pending", "code": "400"}
 
@@ -359,7 +359,11 @@ def test_refresh_rejects_a_non_positive_expiry(tmp_path: Path) -> None:
         service._refresh_paired_session()
 
 
+@pytest.mark.parametrize("pairing_clock", ["SBS.pairing"], indirect=True)
+@pytest.mark.parametrize("duration", [1800, 10**30], ids=["valid", "overflow"])
 def test_authenticate_repairs_a_revoked_session_with_pairing(
+    pairing_clock: datetime,
+    duration: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     authentication_observations: list[object],
@@ -373,7 +377,7 @@ def test_authenticate_repairs_a_revoked_session_with_pairing(
             200,
             {
                 "deviceCode": "device-code",
-                "expiresIn": 1800,
+                "expiresIn": duration,
                 "interval": 5,
                 "qrCodeURI": "https://myaccount.sbs.com.au/connect?code=ABCDE",
                 "userCode": "ABCDE",
@@ -389,12 +393,19 @@ def test_authenticate_repairs_a_revoked_session_with_pairing(
     )
     monkeypatch.setattr("SBS.time.time", lambda: 1_900_000_000)
     service.observe_authentication = authentication_observations.append
-    monkeypatch.setattr(
-        service,
-        "wait_for_approval",
-        lambda message, check, timeout, interval: check(),
-    )
 
+    def approve(message, check, *, timeout, interval, url=None, code=None, expires_at=None):
+        assert (url, code) == ("https://sbs.com.au/connect", "ABCDE")
+        assert expires_at == pairing_clock + timedelta(seconds=duration)
+        assert "device-code" not in message
+        return check()
+
+    monkeypatch.setattr(service, "wait_for_approval", approve)
+
+    if duration != 1800:
+        with pytest.raises(ValueError, match=r"SBS returned invalid pairing expiry"):
+            service.authenticate()
+        return
     service.authenticate()
     assert authentication_observations[0].available_methods == service.AUTH_METHODS
     assert [item.state.value for item in authentication_observations] == [

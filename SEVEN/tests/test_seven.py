@@ -3,23 +3,24 @@ import json
 import os
 import stat
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import click
 import pytest
-from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 from requests import HTTPError
 from requests.cookies import RequestsCookieJar
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Tracks
 
+from provider_http import ProviderTransportError, ProviderUnavailableError
 from SEVEN import SEVEN
 from SEVEN.pairing import DevicePairing, PairingDeniedError, refresh_paired_device
-from provider_http import ProviderTransportError, ProviderUnavailableError
 
 
 class FakeResponse:
@@ -447,7 +448,11 @@ def test_playback_headers_report_a_missing_saved_pairing(tmp_path: Path) -> None
         service._playback_headers()
 
 
+@pytest.mark.parametrize("pairing_clock", ["SEVEN.pairing"], indirect=True)
+@pytest.mark.parametrize("duration", [600, 10**30], ids=["valid", "overflow"])
 def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
+    pairing_clock: datetime,
+    duration: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -457,7 +462,7 @@ def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
         {
             "device_code": "device-code",
             "user_code": "ABC123",
-            "expires_in": 600,
+            "expires_in": duration,
             "interval": 10,
             "verification_uri": "https://7plus.com.au/connect",
         },
@@ -470,7 +475,18 @@ def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
     service.config.update({"api_key": "tv-client-key", "session_file": str(session_file)})
     approvals: list[tuple[str, float, float]] = []
 
-    def wait_for_approval(message: str, check: object, timeout: float, interval: float) -> object:
+    def wait_for_approval(
+        message: str,
+        check: object,
+        timeout: float,
+        interval: float,
+        url: str | None = None,
+        code: str | None = None,
+        expires_at: object = None,
+    ) -> object:
+        assert (url, code) == ("https://7plus.com.au/connect", "ABC123")
+        assert expires_at == pairing_clock + timedelta(seconds=duration)
+        assert "device-code" not in message
         approvals.append((message, timeout, interval))
         assert callable(check)
         assert check() is None
@@ -478,6 +494,10 @@ def test_authenticate_pairs_a_tv_when_cookies_are_unavailable(
 
     service.wait_for_approval = wait_for_approval  # type: ignore[method-assign]
 
+    if duration != 600:
+        with pytest.raises(ValueError, match=r"7plus returned invalid TV pairing expiry"):
+            service.authenticate(cookies=RequestsCookieJar())
+        return
     service.authenticate(cookies=RequestsCookieJar())
 
     assert capsys.readouterr().out == ""

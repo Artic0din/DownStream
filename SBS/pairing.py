@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 
 import requests
@@ -76,9 +77,11 @@ class DevicePairing:
         self.device_code = ""
         self.approval_url = ""
         self.interval = 0
+        self.expires_at: datetime | None = None
         self.expires_in = 0
 
     def start(self) -> None:
+        requested_at = datetime.now(UTC)
         response = request(
             self._session,
             "POST",
@@ -95,6 +98,10 @@ class DevicePairing:
         self.code = _string(payload.get("userCode"), "approval code")
         self.interval = _positive_int(payload.get("interval"), "polling interval")
         self.expires_in = _positive_int(payload.get("expiresIn"), "pairing expiry")
+        try:
+            self.expires_at = requested_at + timedelta(seconds=self.expires_in)
+        except OverflowError:
+            raise ValueError("SBS returned invalid pairing expiry") from None
         self.approval_url = _approval_url(payload.get("verifyURI"))
 
     def poll(self) -> PairedSession | None:

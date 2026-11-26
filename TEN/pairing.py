@@ -57,6 +57,7 @@ class DevicePairing:
         self._app_version = _string(app_version, "app version")
         self.code = ""
         self.expiry = 0
+        self.expires_at: datetime | None = None
         self.expires_in = 0
         self.interval = POLL_INTERVAL
         self.approval_url = APPROVAL_URL
@@ -87,6 +88,10 @@ class DevicePairing:
         self.expires_in = self.expiry - int(time.time())
         if self.expires_in < 1:
             raise ValueError("TEN returned an expired pairing code")
+        try:
+            self.expires_at = datetime.fromtimestamp(self.expiry, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            raise ValueError("TEN returned invalid pairing expiry") from None
 
     def poll(self) -> JsonObject | None:
         if not self.code or not self.expiry:

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ import yaml
 from requests.cookies import RequestsCookieJar
 
 from DSNP.auth import DsnpAuth
+from payloads import JsonObject
 from provider_http import ProviderUnavailableError
 from session_files import ActivityBridge, SessionFileBusyError, SessionStore, UnsafeSessionFileError
 from unshackle.core.api.errors import APIErrorCode, categorize_exception
@@ -873,7 +875,13 @@ def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_la
     }
 
 
-def test_device_pairing_relays_code_and_exchanges_refresh_tokens() -> None:
+@pytest.mark.parametrize("duration", [300, 900, 10**30])
+def test_device_pairing_relays_code_and_exchanges_refresh_tokens(
+    monkeypatch: pytest.MonkeyPatch, duration: int
+) -> None:
+    requested_at = datetime(2030, 4, 5, 6, 7, 8, 123456, tzinfo=UTC)
+    now = requested_at
+    monkeypatch.setitem(DsnpAuth._device_login.__globals__, "datetime", MagicMock(now=lambda _tz=None: now))
     config_url = CONFIG["endpoints"]["bamsdk_config"]  # type: ignore[index]
     pairing_url = "https://disney.connections.edge.bamgrid.com/pair"
     socket_url = "wss://disney.connections.edge.bamgrid.com/paired"
@@ -903,7 +911,7 @@ def test_device_pairing_relays_code_and_exchanges_refresh_tokens() -> None:
                     "data": {
                         "requestLicensePlate": {
                             "licensePlate": "ABC123",
-                            "expiresInSeconds": 600,
+                            "expiresInSeconds": duration,
                         }
                     }
                 }
@@ -923,7 +931,7 @@ def test_device_pairing_relays_code_and_exchanges_refresh_tokens() -> None:
     wait_for_approval = MagicMock(return_value={"refreshToken": "paired-refresh"})
     auth = make_auth(session, wait_for_approval=wait_for_approval)
     auth.session.proxies["all"] = "http://proxy.example:8080"
-    device = {
+    device: JsonObject = {
         "extensions": {
             "sdk": {
                 "session": {"sessionId": "device-session"},
@@ -933,13 +941,32 @@ def test_device_pairing_relays_code_and_exchanges_refresh_tokens() -> None:
     }
     pairing_class = MagicMock()
 
+    def advance_setup() -> None:
+        nonlocal now
+        now = requested_at + timedelta(seconds=4)
+
+    pairing_class.return_value.start.side_effect = advance_setup
+
+    if duration > 900:
+        with pytest.raises(ValueError, match=r"Disney\+ returned invalid device-code expiry"):
+            auth._device_login(device, "us-east-1", "public-client-value")
+        return
     with patch.dict(DsnpAuth._pairing_client.__globals__, {"DevicePairing": pairing_class}):
         result = auth._device_login(device, "us-east-1", "public-client-value")
 
+    expected_timeout = min(duration, 600)
+    expected_expiry = min(
+        requested_at + timedelta(seconds=duration),
+        requested_at + timedelta(seconds=4 + expected_timeout),
+    )
     assert pairing_class.call_args.kwargs["proxy"] == "http://proxy.example:8080"
     pairing_class.return_value.start.assert_called_once_with()
     pairing_class.return_value.close.assert_called_once_with()
     assert wait_for_approval.call_args.args[0] == ("Open https://www.disneyplus.com/begin and enter code ABC123")
+    assert wait_for_approval.call_args.kwargs.get("url") == "https://www.disneyplus.com/begin"
+    assert wait_for_approval.call_args.kwargs.get("code") == "ABC123"
+    assert wait_for_approval.call_args.kwargs["timeout"] == expected_timeout
+    assert wait_for_approval.call_args.kwargs["expires_at"] == expected_expiry
     assert wait_for_approval.call_args.args[1] is pairing_class.return_value.poll
     assert result["extensions"]["sdk"]["token"]["accessToken"] == "paired-access"
     assert session.calls[-2][2]["data"]["actor_token"] == "device-refresh"

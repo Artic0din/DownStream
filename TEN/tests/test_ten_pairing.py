@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from collections import deque
+from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import requests
 
 import TEN.pairing as pairing_module
-from TEN.pairing import DevicePairing
+from conftest import StubHTTPAdapter
 from provider_http import ProviderTransportError
-
+from TEN import TEN
+from TEN.pairing import DevicePairing
 
 GENERATE_URL = "https://10.com.au/api/device/code"
 STATUS_URL = "https://10.com.au/api/device/status"
@@ -49,7 +52,21 @@ def test_pairing_starts_with_the_android_tv_contract(monkeypatch: pytest.MonkeyP
         app_version="7.7.3",
     )
 
-    pairing.start()
+    service = object.__new__(TEN)
+    service.config = {
+        "pairing": {"app_version": "test"},
+        "endpoints": {"pair": GENERATE_URL, "pair_status": STATUS_URL},
+    }
+    service.session = StubHTTPAdapter().session()
+    monkeypatch.setitem(TEN._pair_interactively.__globals__, "DevicePairing", lambda *args, **kwargs: pairing)
+    notice = Mock()
+    service.wait_for_approval = notice
+    service._pair_interactively()
+    prompt = notice.call_args
+    assert prompt.kwargs.get("url") == "https://10.com.au/activate"
+    assert prompt.kwargs.get("code") == "abc12"
+    assert prompt.kwargs.get("expires_at") == datetime.fromtimestamp(2000, UTC)
+    assert "device-id" not in prompt.args[0]
 
     assert pairing.code == "abc12"
     assert pairing.expires_in == 1_000
@@ -234,3 +251,9 @@ def test_pairing_poll_fails_at_once_on_tls_and_proxy_errors(
     assert "private-marker" not in str(raised.value)
     assert "10.com.au" not in str(raised.value)
     assert raised.value.__cause__ is None
+
+
+def test_pairing_rejects_unrepresentable_expiry() -> None:
+    pairing = make_pairing(FakeSession([FakeResponse({"code": "abc12", "expiry": 10**30})]))
+    with pytest.raises(ValueError, match="TEN returned invalid pairing expiry"):
+        pairing.start()
