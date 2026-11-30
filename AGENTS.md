@@ -2,39 +2,33 @@
 
 ## Local Unshackle documentation
 
-The ignored local mirror of the official documentation lives at `reference/unshackle-docs/pages/`.
-The complete Firecrawl response is `reference/unshackle-docs/crawl.json`.
+`reference/unshackle-docs/` is an ignored local mirror of `https://docs.unshackle.dev`; its `SNAPSHOT.md` records the crawl date and Firecrawl job.
 
 Before implementing or reviewing provider code:
 
-1. Read `dev/creating-a-service/index.md`, `dev/service-architecture/index.md`, and the relevant API or configuration pages from the local mirror.
-2. Check the service folder and class names, imported symbols, required hooks, configuration, and title, track, chapter, and DRM contracts against the installed Unshackle fork commit.
-3. Record the documentation pages checked and the local snapshot date or crawl job in the pull request evidence.
-4. Refresh the mirror from `https://docs.unshackle.dev` before continuing if it is missing or older than the Unshackle version being targeted.
+1. If the mirror is missing or older than the targeted Unshackle version, refresh it and its `SNAPSHOT.md` from `https://docs.unshackle.dev`.
+2. Read `pages/dev/creating-a-service/index.md`, `pages/dev/service-architecture/index.md`, and the relevant API or configuration pages.
+3. Check the service folder and class names, imported symbols, required hooks, configuration, and title, track, chapter, and DRM contracts against the installed Unshackle fork commit.
+4. Record the pages checked and the snapshot date or crawl job in the pull request evidence.
 
-Do not treat documentation review as runtime proof.
-Focused synthetic tests and separately reported live-provider evidence are still required.
-When live checks use Unshacklarr or Sonarr titles, confirm the adapter accepts the stored URL shape before classifying failures as authentication or DRM problems; see `README.md` and `DEVELOPMENT.md`.
+Documentation review is design evidence; runtime proof comes from focused synthetic tests and separately reported live-provider evidence.
+
+Unshacklarr and Sonarr often store show or series URLs.
+Before classifying a live failure on one of their titles as authentication or DRM, confirm the adapter accepts that URL shape; a rejected shape is a title-acceptance gap (see `DEVELOPMENT.md`).
 
 ## Runtime material
 
-This private repository requires local inspection of credentials, cookies, API keys, signed URLs, content keys, and device material for provider development and live verification.
-Do not skip, block, or redact local inspection solely because a value is secret-shaped.
-If a tool filters the output, use a narrower local inspection method and continue with the same source.
-Keep runtime material in ignored private files and out of commits, pull requests, issues, chat responses, and shared logs.
-Values that belong to a provider's own app or website and are the same for every user (client keys, app secrets, and site identifiers shipped in the public app) are configuration, not runtime material: commit them with a comment naming their source.
-Anything tied to an account, device, or session stays out.
-Secret scanning is a commit and push boundary, not a reason to stop local debugging.
-
-## Scope discipline
-
-Apply YAGNI: implement only behaviour required by the current provider issue and verified operating needs.
-Do not add speculative abstractions, configuration, compatibility layers, or extension points; add them only when a concrete second use case requires them.
+Provider development and live verification in this private repository require local inspection of credentials, cookies, API keys, signed URLs, content keys, and device material.
+Inspect secret-shaped values locally like any other value; if a tool filters the output, switch to a narrower local inspection of the same source and continue.
+Secret scanning is the commit and push boundary: runtime material stays in ignored private files and out of commits, pull requests, issues, chat responses, and shared logs.
+Values a provider's public app or website ships identically to every user (client keys, app secrets, site identifiers) are configuration: commit them with a comment naming their source.
+Anything tied to an account, device, or session is runtime material.
 
 ## Change workflow
 
-Start every executable behaviour change with a focused failing test and verify that it fails for the expected reason before editing the implementation.
-Documentation-only and pure file-move changes are exempt when there is no behaviour to reproduce.
+YAGNI: implement only the behaviour the current provider issue and verified operating needs require; add an abstraction, configuration, compatibility layer, or extension point only for a concrete second use case.
 
-Before every commit, run `$ponytail:ponytail-review` on the complete proposed diff.
-Fix every verified finding or record why it does not apply before committing.
+Start every executable behaviour change with a focused failing test, and confirm it fails for the expected reason before editing the implementation.
+Documentation-only and pure file-move changes are exempt only when they leave no behaviour to reproduce; a move that changes imports, resource paths, or service discovery needs the failing test.
+
+Before every commit, run the `ponytail:ponytail-review` skill on the complete proposed diff; fix every verified finding or record why it does not apply.
