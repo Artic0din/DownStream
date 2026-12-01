@@ -51,6 +51,8 @@ class ATVP(Service):
     # Search needs the media-user-token to check each result's entitlement and list purchases.
     ANONYMOUS_SEARCH = False
     PAGE_SIZE = 10
+    # Web search (pfm=web) only indexes Apple TV+ subscriptions; appletv searches the store-wide catalogue.
+    SEARCH_PLATFORM = "appletv"
     # A search for this term lists the account's iTunes library instead of searching the index.
     PURCHASES_QUERY = "purchases"
     PURCHASE_PAGE_SIZE = 100
@@ -265,8 +267,15 @@ class ATVP(Service):
         response = self.session.get(
             url,
             headers=headers,
-            params={**self.api_params, "searchTerm": self.title, "topResultsOnly": "true"},
+            params={
+                **self.api_params,
+                "pfm": self.SEARCH_PLATFORM,
+                "searchTerm": self.title,
+                "topResultsOnly": "true",
+            },
         )
+        if response.status_code == 401:
+            self._reject_session()
         response.raise_for_status()
         canvas = require_object(
             require_object(require_object(response.json(), "search response").get("data"), "search data").get("canvas"),
@@ -306,32 +315,49 @@ class ATVP(Service):
                     url=result_url,
                 )
 
-    def _playables(self, title_id: str) -> list[JsonObject]:
-        url = self._endpoint("playables", api=self.api_base, id=title_id)
+    def _playables(self, title_id: str, *, endpoint: str = "playables") -> list[JsonObject]:
+        url = self._endpoint(endpoint, api=self.api_base, id=title_id)
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         if response.status_code == 401:
             self._reject_session()
         response.raise_for_status()
-        data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
-        return [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
+        data = require_object(require_object(response.json(), f"{endpoint} response").get("data"), f"{endpoint} data")
+        raw_playables = data.get("playables")
+        if raw_playables is None and endpoint == "show":
+            return []
+        if isinstance(raw_playables, dict):
+            return [require_object(value, "playable") for value in raw_playables.values()]
+        return [require_object(value, "playable") for value in require_list(raw_playables, "playables")]
+
+    @staticmethod
+    def _is_streamable(playable: JsonObject) -> bool:
+        """Whether ATVP can stream this playable (iTunes purchase or Apple-hosted HLS).
+
+        Apple TV also sets `isEntitledToPlay` on linked third-party apps (Binge,
+        Paramount+, SBS, etc.) that only carry punchout URLs with no stream assets.
+        """
+        if playable.get("isEntitledToPlay") is not True:
+            return False
+        if playable.get("isItunes") is True:
+            return True
+        assets = playable.get("assets")
+        return isinstance(assets, dict) and isinstance(assets.get("hlsUrl"), str) and bool(assets["hlsUrl"].strip())
 
     def _entitled_playable(self, title_id: str, *, container: bool) -> JsonObject | None:
-        """The playable for `title_id` the account may play, or None.
+        """The streamable playable for `title_id` the account may play, or None.
 
         A leaf title is only playable through a playable of its own ID — the
         same check `get_tracks` applies — so entitlement must come from one
-        of those. A container (show) carries playables for its children
-        instead, and any entitled entry keeps it. A result whose playables
-        call fails is skipped rather than failing the whole search.
+        of those. A container (show) fetches `/uts/v3/shows/{id}` so every
+        season's playable is checked instead of only the smart episode's.
+        A result whose lookup fails is skipped rather than failing the whole search.
         """
         try:
-            playables = self._playables(title_id)
+            playables = self._playables(title_id, endpoint="show" if container else "playables")
         except requests.HTTPError:
             return None
-        candidates = [p for p in playables if p.get("canonicalId") == title_id]
-        if not candidates and container:
-            candidates = playables
-        return next((p for p in candidates if p.get("isEntitledToPlay") is True), None)
+        candidates = playables if container else [p for p in playables if p.get("canonicalId") == title_id]
+        return next((p for p in candidates if self._is_streamable(p)), None)
 
     def _source_label(self, playable: JsonObject) -> str | None:
         """A search label for non-Apple-TV+ sources: purchases, and subscribed channels."""
@@ -547,9 +573,12 @@ class ATVP(Service):
         playables = [p for p in self._playables(title_id) if p.get("canonicalId") == title_id]
         if not playables:
             raise ValueError(f"Apple TV+ returned no playable for {title_id}")
-        # A store title can appear under several SKUs; take the one the account is entitled to.
-        playable = next((p for p in playables if p.get("isEntitledToPlay") is True), None)
+        # A store title can appear under several SKUs plus third-party app punchouts;
+        # take the first Apple-streamable or owned iTunes playable.
+        playable = next((p for p in playables if self._is_streamable(p)), None)
         if playable is None:
+            if any(p.get("isEntitledToPlay") is True for p in playables):
+                raise RuntimeError("Apple TV+ title is only available through a linked third-party app")
             raise RuntimeError("Apple TV+ account is not entitled to play this title")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
