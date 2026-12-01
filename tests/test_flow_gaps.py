@@ -613,6 +613,99 @@ def test_an_attempt_its_sign_in_failed_offers_the_sign_in_first_and_retry_after(
     # an attempt in a job (its icon buttons) too, on the main server when that is where it failed
     assert seen["grouped"][:2] == [["Fix sign-in", True], ["Retry", False]] and seen["opened"][2] == ["HULU", ""]
     assert seen["groupedPlain"][0] == ["Retry", True]
+    assert ["Retry with…", False] in seen["groupedPlain"]
+
+
+RETRY_OPTS = r"""
+const src = read(process.argv[1]);
+let shown = null;
+const nodes = { "#jobopts-err": { textContent: "" } };
+const ctx = sandbox({
+  $: (sel) => nodes[sel],
+  S: {
+    config: {
+      defaults: { "--quality": "1080" },
+      service_defaults: {
+        DSNP: { options: { "--vcodec": "H264" }, service_options: { "--main": true } },
+        AMZN: { options: { "--vcodec": "H265" }, service_options: { "--amzn": true } },
+      },
+      series: {
+        42: {
+          service: "DSNP",
+          options: { "--lang": "fr" },
+          service_options: { "--series-main": true },
+          sonarrs: { "4K": { options: { "--quality": "2160" }, service_options: { "--4k-flag": true } } },
+          season_pages: { 2: { url: "https://amzn/s2", service: "AMZN", season: 1 } },
+        },
+      },
+    },
+  },
+  loadServiceOptions: async (svc) => [{ flag: `--${svc.toLowerCase()}` }],
+  showOptsDialog: (specs, title) => { shown = { specs, title, jobOpts: ctx.jobOpts }; },
+});
+vm.runInContext("var jobOpts = null, jobOptsSeq = 0;\n" + grab(src, /^async function openRetryOptions\b[\s\S]*?\n}\n/m), ctx);
+(async () => {
+  await ctx.openRetryOptions({ tvdbId: 42, service: "DSNP", sxxeyy: "S01E01", instance: "4K" });
+  const fourK = shown;
+  await ctx.openRetryOptions({ tvdbId: 42, service: "DSNP", sxxeyy: "S02E01", instance: "4K" });
+  const seasonPage = shown;
+  // Stale response guard: S01E01/DSNP opens first, S02E01/AMZN opens second and resolves first; stale S01E01 must be ignored
+  const resolvers = {};
+  ctx.loadServiceOptions = (svc) => new Promise((resolve) => { resolvers[svc] = () => resolve([{ flag: `--${svc.toLowerCase()}` }]); });
+  const p1 = ctx.openRetryOptions({ tvdbId: 42, service: "DSNP", sxxeyy: "S01E01", instance: "4K" });
+  const p2 = ctx.openRetryOptions({ tvdbId: 42, service: "DSNP", sxxeyy: "S02E01", instance: "4K" });
+  resolvers.AMZN();
+  await p2;
+  resolvers.DSNP();
+  await p1;
+  console.log(JSON.stringify({ fourK, seasonPage, race: shown }));
+})().catch((e) => { console.error(e); process.exitCode = 1; });
+"""
+
+
+def test_retry_with_options_applies_sonarr_instance_and_season_page_overrides():
+    seen = node(RETRY_OPTS, str(JS / "activity.js"))
+    assert seen["fourK"]["jobOpts"]["service"] == "DSNP"
+    assert seen["fourK"]["jobOpts"]["base"]["options"] == {"--quality": "2160", "--vcodec": "H264", "--lang": "fr"}
+    assert seen["fourK"]["jobOpts"]["base"]["service_options"] == {"--main": True, "--series-main": True, "--4k-flag": True}
+    assert seen["seasonPage"]["jobOpts"]["service"] == "AMZN"
+    assert seen["seasonPage"]["specs"] == [{"flag": "--amzn"}]
+    assert seen["seasonPage"]["jobOpts"]["base"]["options"] == {"--quality": "2160", "--vcodec": "H265", "--lang": "fr"}
+    assert seen["seasonPage"]["jobOpts"]["base"]["service_options"] == {"--amzn": True}
+    assert seen["race"]["title"] == "Retry S02E01 with"
+    assert seen["race"]["jobOpts"]["service"] == "AMZN"
+    assert seen["race"]["jobOpts"]["retry"]["sxxeyy"] == "S02E01"
+
+
+LATE_SLOT = r"""
+const src = read(process.argv[1]);
+const plan = { start: "2026-11-03", time: "23:30", every: "weekly", days: [1], per_evening: 2, gap: 60 };
+const eps = [
+  { id: 1, seasonNumber: 1, episodeNumber: 1 },
+  { id: 2, seasonNumber: 1, episodeNumber: 2 },
+];
+const pad = (n) => String(n).padStart(2, "0");
+const ctx = sandbox({ epSeasons: { 1: eps }, isoDay: (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` });
+vm.runInContext(
+  grab(src, /^function broadcastCount\b[\s\S]*?\n}\n/m)
+  + grab(src, /^function broadcastDates\b[\s\S]*?\n}\n/m)
+  + (src.includes("function broadcastSlots(") ? grab(src, /^function broadcastSlots\b[\s\S]*?\n}\n/m) : "")
+  + grab(src, /^function releaseSlot\b[\s\S]*?\n}\n/m),
+  ctx,
+);
+const dates = ctx.broadcastDates(plan, eps);
+eps[0].airDateUtc = dates.get(1).toISOString();
+eps[1].airDateUtc = dates.get(2).toISOString();
+const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+console.log(JSON.stringify([
+  fmt(ctx.releaseSlot({ broadcast: plan }, eps[1])),
+  fmt(ctx.releaseSlot({ release_time: "23:45", broadcast: plan }, eps[1])),
+]));
+"""
+
+
+def test_release_slot_preview_preserves_broadcast_evening_past_midnight():
+    assert node(LATE_SLOT, str(JS / "series.js")) == ["2026-11-04 00:30", "2026-11-04 00:45"]
 
 
 REVEAL = r"""

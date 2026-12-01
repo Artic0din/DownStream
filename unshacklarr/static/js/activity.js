@@ -1124,7 +1124,9 @@ document.addEventListener("click", (e) => {  // a click beside the open output f
 /* The same, as round icon buttons for a job's card (the common tooltip says what each does). */
 const ACT_ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>', import: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
-  retry: '<path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.7"/><path d="M4 4v4.7h4.7"/>', delete: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  retry: '<path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.7"/><path d="M4 4v4.7h4.7"/>',
+  opts: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
+  delete: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   signin: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
 };
 function cardActs(c) {
@@ -1141,6 +1143,7 @@ function cardActs(c) {
     !live && c.outcome === "import" ? act("import", "Import", importKept, "primary") : "",
     signIn ? act("signin", "Fix sign-in", fixSignIn, "primary") : "",
     !live && c.episodeId && !["downloaded", "kept", "import"].includes(c.outcome) ? act("retry", "Retry", retryRun, signIn ? "" : "primary") : "",
+    !live && c.episodeId && !["downloaded", "kept", "import"].includes(c.outcome) ? act("opts", "Retry with…", (card) => openRetryOptions(card)) : "",
     !live ? act("delete", "Delete", deleteRun, "danger") : "",
   ].filter(Boolean);
 }
@@ -1165,6 +1168,8 @@ function runActs(c) {
     live && c.job_id ? el("button", { className: "btn small danger", textContent: "Stop", dataset: { fk: "stop" }, onclick: (e) => stopRun(c, e.target) }) : "",
     !live && (c.outcome === "kept" || c.outcome === "import") ? el("button", { className: `btn small${c.outcome === "import" ? " primary" : ""}`, textContent: c.outcome === "kept" ? "Import anyway" : "Import", dataset: { fk: "import" }, onclick: (e) => importKept(c, e.target) }) : "",
     !live && c.episodeId && !["downloaded", "kept", "import"].includes(c.outcome) ? el("button", { className: `btn small${signIn ? "" : " primary"}`, textContent: "Retry", dataset: { fk: "retry" }, onclick: (e) => retryRun(c, e.target) }) : "",
+    !live && c.episodeId && !["downloaded", "kept", "import"].includes(c.outcome) ? el("button", { className: "btn small", textContent: "Retry with…", dataset: { fk: "retry-with" },
+      title: "Retry with other download options, this time only", onclick: () => openRetryOptions(c) }) : "",
     !live ? el("button", { className: "btn small", textContent: "Save diagnostic", dataset: { fk: "diagnostic" }, title: "A file to attach to a GitHub issue: versions, settings and this attempt's log, without passwords, keys or tokens",
       onclick: () => downloadDiagnostic(c) }) : "",
     !live ? el("button", { className: "btn small danger", textContent: "Delete", dataset: { focusKey: `delete:${c.id}`, fk: "delete" }, onclick: (e) => deleteRun(c, e.target) }) : "",
@@ -1337,20 +1342,50 @@ function termFilter() {
   return (bytes) => decoder.decode(bytes, { stream: true });
 }
 /* A job's own download options, for its episodes still to come: over the series' options, the series unchanged. */
-let jobOpts = null;
+let jobOpts = null, jobOptsSeq = 0;
 async function openJobOptions(j) {
+  const seq = ++jobOptsSeq;
   const service = j.cards[0].service;
   $("#jobopts-err").textContent = "";
   try {
     const [now, specs] = await Promise.all([api(`/api/jobs/${encodeURIComponent(j.job)}/options`), loadServiceOptions(service).catch(() => [])]);
+    if (seq !== jobOptsSeq) return;
     // the options its episodes have now: the series' and the ones above it, then the job's own; one the job turned off
     // (false, "") is not shown
     const shownNow = (k) => Object.fromEntries(Object.entries({ ...(now.base?.[k] || {}), ...(now[k] || {}) }).filter(([, v]) => v !== false && v !== ""));
     jobOpts = { job: j.job, service, base: now.base || {}, options: shownNow("options"), service_options: shownNow("service_options") };
-    optionsEditor($("#jobopts-dl"), S.dlOptions, jobOpts.options);
-    optionsEditor($("#jobopts-own"), specs, jobOpts.service_options, true);
-    $("#jobopts-dialog").showModal();
-  } catch (e) { toast(e.message, true); }
+    showOptsDialog(specs, "Options of this job", "Apply to this job");
+  } catch (e) { if (seq === jobOptsSeq) toast(e.message, true); }
+}
+function showOptsDialog(specs, title, apply, help = "For the episodes still to come in this job. It starts from the options they have now; what you change is for this job only, the series itself does not change.") {
+  $("#jobopts-title").textContent = title;
+  $("#jobopts-help").textContent = help;
+  $("#jobopts-apply").textContent = apply;
+  optionsEditor($("#jobopts-dl"), S.dlOptions, jobOpts.options);
+  optionsEditor($("#jobopts-own"), specs, jobOpts.service_options, true);
+  $("#jobopts-dialog").showModal();
+}
+/* A Retry with other options, this once: the series' options to start from, the series unchanged. */
+async function openRetryOptions(c) {
+  const seq = ++jobOptsSeq;
+  const conf = S.config.series?.[c.tvdbId] || {};
+  const inst = c.instance ? conf.sonarrs?.[c.instance] || {} : {};
+  const seasonNum = Number(/^S(\d+)E/i.exec(c.sxxeyy || "")?.[1]);
+  const page = seasonNum ? (conf.season_pages?.[seasonNum] || conf.season_pages?.[String(seasonNum)]) : null;
+  const pageOtherService = Boolean(page?.url && page.service && page.service !== conf.service);
+  const service = (pageOtherService ? page.service : conf.service) || c.service;
+  const per = S.config.service_defaults?.[service] || {};
+  const base = {
+    options: { ...S.config.defaults, ...per.options, ...conf.options, ...inst.options },
+    service_options: pageOtherService ? { ...per.service_options } : { ...per.service_options, ...conf.service_options, ...inst.service_options },
+  };
+  const shown = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== false && v !== ""));
+  $("#jobopts-err").textContent = "";
+  const specs = await loadServiceOptions(service).catch(() => []);
+  if (seq !== jobOptsSeq) return;
+  jobOpts = { retry: c, service, base, options: shown(base.options), service_options: shown(base.service_options) };
+  showOptsDialog(specs, `Retry ${c.sxxeyy} with`, "Retry",
+    "For this download only. It starts from the series' options; the series itself does not change.");
 }
 $("#jobopts-form").onsubmit = async (e) => {
   if (e.submitter?.value !== "apply" || !jobOpts) return;
@@ -1363,6 +1398,15 @@ $("#jobopts-form").onsubmit = async (e) => {
     return out;
   };
   try {
+    if (jobOpts.retry) {
+      const c = jobOpts.retry;
+      await api("/api/download", { method: "POST", body: JSON.stringify({ episodeIds: [c.episodeId], retry: true, ...(c.batch ? { batch: c.batch } : {}),
+        ...forSonarr([c]), service: jobOpts.service, options: changes("options"), service_options: changes("service_options") }) });
+      $("#jobopts-dialog").close();
+      toast(`${c.series} ${c.sxxeyy}: downloading again, with these options`);
+      picked_run = c.batch ? `job:${c.batch}` : null;
+      return setTimeout(openActivity, 1500);
+    }
     await api(`/api/jobs/${encodeURIComponent(jobOpts.job)}/options`, { method: "POST",
       body: JSON.stringify({ service: jobOpts.service, options: changes("options"), service_options: changes("service_options") }) });
     $("#jobopts-dialog").close();
