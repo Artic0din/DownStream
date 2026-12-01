@@ -329,3 +329,177 @@ def test_extract_license_response_rejects_empty_and_error_payloads() -> None:
     with pytest.raises(ValueError, match="licence request failed"):
         extract_license_response([{"error": "playapi-1049"}])
     assert extract_license_response([{"licenseResponseBase64": "ok"}]) == "ok"
+
+
+def test_web_playback_logs_manifest_summary_with_level_and_hdcp(caplog: pytest.LogCaptureFixture) -> None:
+    kid = UUID("11111111-1111-1111-1111-111111111111")
+    manifest = sample_manifest(1080, "https://netflix.test/lic", kid)
+    manifest["deviceSecurityLevel"] = "2000"
+    manifest["video_tracks"][0]["streams"].extend(  # type: ignore[index]
+        [
+            {"downloadable_id": "v-720", "res_h": 720, "hdcpVersions": ["1.4"]},
+            {"downloadable_id": "v-540", "res_h": 540, "hdcpVersions": ["none"]},
+        ]
+    )
+    msl = FakeMsl(manifest)
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="challenge-b64",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    title = SimpleNamespace(id=80057281, data={"id": 80057281})
+
+    with caplog.at_level(logging.INFO):
+        playback.request_manifest(title)
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert info_messages == [
+        "Netflix manifest: requested 3 profiles; offered 3 video streams, maximum height 1080p; level 2000; HDCP 1.4"
+    ]
+
+
+def test_android_playback_logs_one_summary_per_manifest_request(caplog: pytest.LogCaptureFixture) -> None:
+    sd_kid = UUID("11111111-1111-1111-1111-111111111111")
+    hd_kid = UUID("22222222-2222-2222-2222-222222222222")
+    uhd_kid = UUID("33333333-3333-3333-3333-333333333333")
+    sd = sample_manifest(540, "https://netflix.test/lic/sd", sd_kid)
+    sd["video_tracks"][0]["streams"].append({"downloadable_id": "v-480", "res_h": 480})  # type: ignore[index]
+    hd = sample_manifest(1080, "https://netflix.test/lic/hd", hd_kid)
+    uhd = sample_manifest(2160, "https://netflix.test/lic/uhd", uhd_kid)
+    uhd["hdcpLevel"] = "2.2"
+    uhd["securityLevel"] = "L1"
+
+    msl = FakeMsl(sd, hd, uhd)
+    android = AndroidSession(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFANDROID1-TEST",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {}},
+        expires=time.time() + 3600,
+    )
+    playback = AndroidPlayback(
+        android=android,
+        cdm=SimpleNamespace(security_level=1),
+        config=sample_config(),
+        log=logging.getLogger("test.nf.playback"),
+    )
+    title = SimpleNamespace(id=80057281, data={"episodeId": 80057281})
+
+    with caplog.at_level(logging.INFO):
+        playback.request_manifest(title)
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert info_messages == [
+        "Netflix SD manifest: requested 3 profiles; offered 2 video streams, maximum height 540p",
+        "Netflix HD manifest: requested 3 profiles; offered 1 video stream, maximum height 1080p",
+        "Netflix UHD manifest: requested 3 profiles; offered 1 video stream, maximum height 2160p; level L1; HDCP 2.2",
+    ]
+
+
+def test_android_playback_logs_sd_summary_when_hd_is_capped(caplog: pytest.LogCaptureFixture) -> None:
+    sd = sample_manifest(540, "https://netflix.test/lic/sd", UUID("11111111-1111-1111-1111-111111111111"))
+    msl = FakeMsl(sd, ValueError("playapi-535 maximum video height exceeded"))
+    android = AndroidSession(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFANDROID1-TEST",
+        user_auth={"scheme": "USER_ID_TOKEN", "authdata": {}},
+        expires=time.time() + 3600,
+    )
+    playback = AndroidPlayback(
+        android=android,
+        cdm=SimpleNamespace(security_level=3),
+        config=sample_config(),
+        log=logging.getLogger("test.nf.playback"),
+    )
+    title = SimpleNamespace(id=80057281, data={"episodeId": 80057281})
+
+    with caplog.at_level(logging.INFO):
+        playback.request_manifest(title)
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert info_messages == [
+        "Netflix SD manifest: requested 3 profiles; offered 1 video stream, maximum height 540p",
+    ]
+
+
+def test_manifest_summary_omits_absent_optional_fields_without_raising(caplog: pytest.LogCaptureFixture) -> None:
+    msl = FakeMsl(
+        {
+            "links": {"license": {"href": "https://netflix.test/lic"}},
+            "video_tracks": [{"streams": [{"downloadable_id": "v-1", "hdcpVersions": ["none"]}]}],
+        }
+    )
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="challenge-b64",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    title = SimpleNamespace(id=80057281, data={"id": 80057281})
+
+    with caplog.at_level(logging.INFO):
+        playback.request_manifest(title)
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert info_messages == ["Netflix manifest: requested 3 profiles; offered 1 video stream"]
+    assert "level" not in info_messages[0]
+    assert "HDCP" not in info_messages[0]
+    assert "maximum height" not in info_messages[0]
+
+
+def test_manifest_summary_never_logs_urls_tokens_esns_or_licence_data(caplog: pytest.LogCaptureFixture) -> None:
+    kid = UUID("11111111-1111-1111-1111-111111111111")
+    manifest = sample_manifest(1080, "https://netflix.test/lic?auth=secret-lic-token", kid)
+    manifest["playbackContextId"] = "secret-playback-token"
+    manifest["esn"] = "NFCDIE-03-SECRETESN"
+    manifest["securityLevel"] = "https://evil.test/secret-level-token"
+    manifest["hdcpVersion"] = "NFCDIE-03-SECRETHDCP"
+    manifest["video_tracks"][0]["streams"][0]["urls"] = [  # type: ignore[index]
+        {"url": "https://cdn.test/video.mp4?token=secret-stream-token"}
+    ]
+    manifest["video_tracks"][0]["streams"].extend(  # type: ignore[index]
+        [
+            {"downloadable_id": "v-unicode", "height": "²", "hdcpVersion": 10**400},
+            {"downloadable_id": "v-huge", "res_h": "9" * 5000, "height": "9" * 5000},
+        ]
+    )
+    pssh_bytes = manifest["video_tracks"][0]["drmHeader"]["bytes"]  # type: ignore[index]
+    msl = FakeMsl(manifest)
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-SECRETESN",
+        manifest_challenge="secret-challenge-b64",
+        user_auth={
+            "scheme": "NETFLIXID",
+            "authdata": {"netflixid": "secret-nf-cookie", "securenetflixid": "secret-secure-cookie"},
+        },
+        config=sample_config(),
+    )
+    title = SimpleNamespace(id=80057281, data={"id": 80057281})
+
+    with caplog.at_level(logging.INFO):
+        playback.request_manifest(title)
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert len(info_messages) == 1
+    logged = info_messages[0]
+    assert logged == "Netflix manifest: requested 3 profiles; offered 3 video streams, maximum height 1080p"
+    for forbidden in (
+        "https://",
+        "cdn.test",
+        "netflix.test",
+        "secret-lic-token",
+        "secret-stream-token",
+        "secret-playback-token",
+        "secret-level-token",
+        "secret-challenge-b64",
+        "secret-nf-cookie",
+        "secret-secure-cookie",
+        "NFCDIE-03-SECRETESN",
+        "NFCDIE-03-SECRETHDCP",
+        kid.hex,
+        str(pssh_bytes),
+    ):
+        assert forbidden not in logged

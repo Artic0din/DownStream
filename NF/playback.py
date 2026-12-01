@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import logging
+import math
 import re
 import secrets
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any, Protocol
 
@@ -35,6 +37,149 @@ _PAYLOAD = PayloadValidator("Netflix")
 _require_object = _PAYLOAD.object
 _require_list = _PAYLOAD.list
 _require_string = _PAYLOAD.string
+
+_SECURITY_LEVEL_KEYS = ("deviceSecurityLevel", "securityLevel", "drmSecurityLevel")
+_HDCP_KEYS = ("hdcpLevel", "hdcpVersion", "hdcpVersions", "maxHdcpVersion")
+_POSITIVE_INT_RE = re.compile(r"^[0-9]{1,6}$")
+_SECURITY_LEVEL_RE = re.compile(r"^[A-Za-z]{0,4}\d{1,5}$")
+_HDCP_VERSION_RE = re.compile(r"^(?:HDCP[-_ ]?)?(\d{1,2}(?:[._]\d{1,2})?)$", re.IGNORECASE)
+
+
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value >= 1:
+        return int(value)
+    if isinstance(value, str) and _POSITIVE_INT_RE.fullmatch(value):
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _parse_security_level(value: object) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return str(value) if 0 < value <= 99999 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if _SECURITY_LEVEL_RE.fullmatch(text):
+            return text
+    return None
+
+
+def _parse_single_hdcp_version(value: object) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        if not (0 < value < 100):
+            return None
+        text = str(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not (0 < value < 100):
+            return None
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    match = _HDCP_VERSION_RE.fullmatch(text)
+    if match is None:
+        return None
+    version = match.group(1).replace("_", ".")
+    if not any(part != "0" for part in version.split(".")):
+        return None
+    return version
+
+
+def _parse_hdcp_versions(value: object) -> list[str]:
+    if isinstance(value, list):
+        versions: list[str] = []
+        for item in value:
+            if not isinstance(item, list):
+                parsed = _parse_single_hdcp_version(item)
+                if parsed is not None:
+                    versions.append(parsed)
+        return versions
+    parsed = _parse_single_hdcp_version(value)
+    return [parsed] if parsed is not None else []
+
+
+def _first_security_level(mapping: dict[str, object]) -> str | None:
+    for key in _SECURITY_LEVEL_KEYS:
+        parsed = _parse_security_level(mapping.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _hdcp_versions_from(mapping: dict[str, object]) -> list[str]:
+    versions: list[str] = []
+    for key in _HDCP_KEYS:
+        versions.extend(_parse_hdcp_versions(mapping.get(key)))
+    return versions
+
+
+def _summarize_manifest(manifest: JsonObject) -> tuple[int, int | None, str | None, str | None]:
+    video_streams = 0
+    max_height: int | None = None
+    security_level = _first_security_level(manifest)
+    hdcp_versions = _hdcp_versions_from(manifest)
+
+    track_groups = manifest.get("video_tracks")
+    if isinstance(track_groups, list):
+        for group in track_groups:
+            if not isinstance(group, dict):
+                continue
+            if security_level is None:
+                security_level = _first_security_level(group)
+            if security_level is None and isinstance(group.get("drmHeader"), dict):
+                security_level = _first_security_level(group["drmHeader"])
+            hdcp_versions.extend(_hdcp_versions_from(group))
+            streams = group.get("streams")
+            if not isinstance(streams, list):
+                continue
+            for stream in streams:
+                if not isinstance(stream, dict):
+                    continue
+                video_streams += 1
+                height = _positive_int(stream.get("res_h"))
+                if height is None:
+                    height = _positive_int(stream.get("height"))
+                if height is not None and (max_height is None or height > max_height):
+                    max_height = height
+                if security_level is None:
+                    security_level = _first_security_level(stream)
+                hdcp_versions.extend(_hdcp_versions_from(stream))
+
+    hdcp_version = (
+        max(hdcp_versions, key=lambda version: tuple(int(part) for part in version.split(".")))
+        if hdcp_versions
+        else None
+    )
+    return video_streams, max_height, security_level, hdcp_version
+
+
+def _format_manifest_summary(
+    manifest: JsonObject,
+    *,
+    requested_profiles: int,
+    label: str = "manifest",
+) -> str:
+    video_streams, max_height, security_level, hdcp_version = _summarize_manifest(manifest)
+    profile_word = "profile" if requested_profiles == 1 else "profiles"
+    stream_word = "video stream" if video_streams == 1 else "video streams"
+    offered = f"offered {video_streams} {stream_word}"
+    if max_height is not None:
+        offered = f"{offered}, maximum height {max_height}p"
+    parts = [f"requested {requested_profiles} {profile_word}", offered]
+    if security_level is not None:
+        parts.append(f"level {security_level}")
+    if hdcp_version is not None:
+        parts.append(f"HDCP {hdcp_version}")
+    return f"Netflix {label}: {'; '.join(parts)}"
 
 
 class PlaybackClient(Protocol):
@@ -197,6 +342,7 @@ class WebPlayback:
     user_auth: JsonObject
     config: JsonObject
     playready_challenge: str | None = None
+    log: Any = field(default_factory=lambda: logging.getLogger("NF"))
 
     @classmethod
     def create(
@@ -208,6 +354,7 @@ class WebPlayback:
         netflix_id: str,
         secure_netflix_id: str,
         certificate: str | None,
+        log: Any = None,
     ) -> WebPlayback:
         esn = f"NFCDIE-03-{secrets.token_hex(15).upper()}"
         # Pick the challenge for the loaded CDM: only a Widevine CDM can build a
@@ -228,6 +375,7 @@ class WebPlayback:
             playready_challenge=playready_challenge,
             user_auth=user_auth,
             config=config,
+            log=log if log is not None else logging.getLogger("NF"),
         )
 
     def request_manifest(self, title: Title_T) -> JsonObject:
@@ -238,9 +386,7 @@ class WebPlayback:
         if self.playready_challenge is not None:
             kinds.append("video_uhd")
         profile_groups = [
-            _require_list(profiles_config.get(kind), f"{kind} profiles")
-            for kind in kinds
-            if profiles_config.get(kind)
+            _require_list(profiles_config.get(kind), f"{kind} profiles") for kind in kinds if profiles_config.get(kind)
         ]
         profiles = sorted({_require_string(value, "profile") for value in chain.from_iterable(profile_groups)})
         _, viewable_id = _viewable_id(title)
@@ -284,7 +430,7 @@ class WebPlayback:
             "xid": str(int(time.time() * 1000)),
             "showAllSubDubTracks": True,
         }
-        return _require_object(
+        manifest = _require_object(
             self.msl.request(
                 endpoint_url(self.config, "manifest"),
                 params={"reqAttempt": 1, "reqPriority": 10, "reqName": "manifest"},
@@ -301,6 +447,8 @@ class WebPlayback:
             ),
             "manifest",
         )
+        self.log.info(_format_manifest_summary(manifest, requested_profiles=len(profiles)))
+        return manifest
 
     def request_license(self, *, challenge: bytes, license_url: str) -> object:
         return self.msl.request(
@@ -349,11 +497,7 @@ class AndroidPlayback:
         title_data, viewable_id = _viewable_id(title)
         manifest_endpoint = endpoint_url(self.config, "manifest")
 
-        def application_data(video_kind: str) -> JsonObject:
-            profiles = base_profiles + [
-                _require_string(value, "profile")
-                for value in _require_list(profiles_config.get(video_kind), f"{video_kind} profiles")
-            ]
+        def application_data(profiles: list[str]) -> JsonObject:
             return {
                 "version": 2,
                 "url": "/manifest",
@@ -392,26 +536,27 @@ class AndroidPlayback:
                 },
             }
 
-        sd_manifest = _require_object(
-            self.android.msl.request(
-                manifest_endpoint,
-                params={},
-                application_data=application_data("video_sd"),
-                user_auth=self.android.user_auth,
-            ),
-            "SD manifest",
-        )
-        hd_manifest: JsonObject | None = None
-        try:
-            hd_manifest = _require_object(
+        def fetch_manifest(video_kind: str, label: str) -> JsonObject:
+            profiles = base_profiles + [
+                _require_string(value, "profile")
+                for value in _require_list(profiles_config.get(video_kind), f"{video_kind} profiles")
+            ]
+            manifest = _require_object(
                 self.android.msl.request(
                     manifest_endpoint,
                     params={},
-                    application_data=application_data("video_hd"),
+                    application_data=application_data(profiles),
                     user_auth=self.android.user_auth,
                 ),
-                "HD manifest",
+                label,
             )
+            self.log.info(_format_manifest_summary(manifest, requested_profiles=len(profiles), label=label))
+            return manifest
+
+        sd_manifest = fetch_manifest("video_sd", "SD manifest")
+        hd_manifest: JsonObject | None = None
+        try:
+            hd_manifest = fetch_manifest("video_hd", "HD manifest")
         except ValueError as error:
             # Match the stable playapi code with a digit boundary so playapi-5350 stays fatal (#142).
             no_hd = title_data.get("hd") is False and not isinstance(error, MslError)
@@ -428,17 +573,7 @@ class AndroidPlayback:
         enhancement_manifests = [hd_manifest] if hd_manifest is not None else []
         if getattr(self.cdm, "security_level", None) == 1:
             try:
-                enhancement_manifests.append(
-                    _require_object(
-                        self.android.msl.request(
-                            manifest_endpoint,
-                            params={},
-                            application_data=application_data("video_uhd"),
-                            user_auth=self.android.user_auth,
-                        ),
-                        "UHD manifest",
-                    )
-                )
+                enhancement_manifests.append(fetch_manifest("video_uhd", "UHD manifest"))
             except MslError:
                 raise
             except (requests.ConnectionError, requests.Timeout):

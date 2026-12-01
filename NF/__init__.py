@@ -335,6 +335,7 @@ class NF(Service):
             netflix_id=netflix_id,
             secure_netflix_id=secure_netflix_id,
             certificate=self.get_widevine_service_certificate(),
+            log=self.log,
         )
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))

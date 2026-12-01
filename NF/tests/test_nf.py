@@ -177,6 +177,7 @@ def make_service(*responses: FakeResponse, msl: FakeMsl | None = None) -> NF:
             "authdata": {"netflixid": "cookie-one", "securenetflixid": "cookie-two"},
         },
         config=service.config,
+        log=service.log,
     )
     service._fallback_credential = None
     return service
@@ -1097,6 +1098,24 @@ def test_get_tracks_rejects_a_video_stream_with_no_urls() -> None:
 
     with pytest.raises(ValueError, match="no video URLs"):
         service.get_tracks(service.get_titles()[0])
+
+
+def test_get_tracks_logs_web_manifest_summary(caplog: pytest.LogCaptureFixture) -> None:
+    manifest = manifest_payload()
+    manifest["deviceSecurityLevel"] = "2000"
+    manifest["hdcpVersion"] = "1.4"
+    service = tracks_service_with(manifest)
+    title = service.get_titles()[0]
+
+    with caplog.at_level(logging.INFO):
+        service.get_tracks(title)
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert info_messages == [
+        "Netflix manifest: requested 6 profiles; offered 1 video stream, maximum height 1080p; level 2000; HDCP 1.4"
+    ]
+    assert "https://" not in info_messages[0]
+    assert "NFCDIE-03-TEST" not in info_messages[0]
 
 
 def test_get_tracks_rejects_an_audio_stream_with_no_urls() -> None:
