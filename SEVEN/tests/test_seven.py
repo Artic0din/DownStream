@@ -438,6 +438,74 @@ def test_paired_refresh_treats_400_and_401_as_a_rejected_pairing(status_code: in
         )
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"access_token": "renewed-access", "expires_in": 3600},
+        {"access_token": "renewed-access", "expires_in": 3600, "refresh_token": None},
+        {"access_token": "renewed-access", "expires_in": 3600, "refresh_token": ""},
+    ],
+    ids=["omitted", "none", "empty"],
+)
+def test_paired_refresh_keeps_the_stored_refresh_token_when_the_reply_omits_it(
+    payload: dict[str, object],
+) -> None:
+    session = FakeSession(payload)
+
+    token, expires_at, state = refresh_paired_device(
+        session,
+        "https://auth.example/token",
+        "tv-client-key",
+        {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+    )
+
+    assert token == "renewed-access"
+    assert expires_at > 0
+    assert state == {"device_id": "saved-device", "refresh_token": "saved-refresh"}
+
+
+def test_paired_refresh_replaces_the_stored_refresh_token_when_the_reply_rotates_it() -> None:
+    session = FakeSession({"access_token": "renewed-access", "expires_in": 3600, "refresh_token": "rotated-refresh"})
+
+    token, expires_at, state = refresh_paired_device(
+        session,
+        "https://auth.example/token",
+        "tv-client-key",
+        {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+    )
+
+    assert token == "renewed-access"
+    assert expires_at > 0
+    assert state == {"device_id": "saved-device", "refresh_token": "rotated-refresh"}
+
+
+@pytest.mark.parametrize("refresh_token", [0, False, 123, {}, []], ids=["zero", "false", "int", "dict", "list"])
+def test_paired_refresh_rejects_a_non_string_refresh_token(refresh_token: object) -> None:
+    session = FakeSession({"access_token": "renewed-access", "expires_in": 3600, "refresh_token": refresh_token})
+
+    with pytest.raises(ValueError, match="TV refresh token"):
+        refresh_paired_device(
+            session,
+            "https://auth.example/token",
+            "tv-client-key",
+            {"device_id": "saved-device", "refresh_token": "saved-refresh"},
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"access_token": "paired-access", "expires_in": 3600},
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": None},
+        {"access_token": "paired-access", "expires_in": 3600, "refresh_token": ""},
+    ],
+    ids=["omitted", "none", "empty"],
+)
+def test_pairing_poll_still_requires_a_refresh_token(payload: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="TV refresh token"):
+        poll(FakeSession(payload))
+
+
 def test_playback_headers_report_a_missing_saved_pairing(tmp_path: Path) -> None:
     service = make_service()
     service.config["session_file"] = str(tmp_path / "seven-session.json")

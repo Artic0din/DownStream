@@ -53,12 +53,19 @@ def _headers(api_key: str) -> dict[str, str]:
     return {"x-swm-apikey": api_key}
 
 
-def _token_result(payload: object, device_id: str) -> tuple[str, float, JsonObject]:
+def _token_result(
+    payload: object,
+    device_id: str,
+    fallback_refresh_token: str | None = None,
+) -> tuple[str, float, JsonObject]:
     token = _object(payload, "TV token")
     expires_at = time.time() + _positive_int(token.get("expires_in"), "TV token expiry")
+    refresh_token = token.get("refresh_token")
+    if refresh_token is None or refresh_token == "":
+        refresh_token = fallback_refresh_token
     state: JsonObject = {
         "device_id": device_id,
-        "refresh_token": _string(token.get("refresh_token"), "TV refresh token"),
+        "refresh_token": _string(refresh_token, "TV refresh token"),
     }
     return _string(token.get("access_token"), "TV access token"), expires_at, state
 
@@ -144,6 +151,7 @@ def refresh_paired_device(
     state: JsonObject,
 ) -> tuple[str, float, JsonObject]:
     device_id = _string(state.get("device_id"), "paired device id")
+    refresh_token = _string(state.get("refresh_token"), "paired refresh token")
     response = request(
         session,
         "POST",
@@ -154,7 +162,7 @@ def refresh_paired_device(
         data={
             "platformId": PLATFORM_ID,
             "regSource": REGISTRATION_SOURCE,
-            "refreshToken": _string(state.get("refresh_token"), "paired refresh token"),
+            "refreshToken": refresh_token,
             "deviceId": device_id,
         },
         timeout=REQUEST_TIMEOUT_SECONDS,
@@ -162,4 +170,4 @@ def refresh_paired_device(
     if response.status_code in {400, 401}:
         raise PairingDeniedError("7plus rejected the stored TV pairing")
     _check_status(response, "TV pairing renewal")
-    return _token_result(response.json(), device_id)
+    return _token_result(response.json(), device_id, fallback_refresh_token=refresh_token)
