@@ -16,6 +16,9 @@ from payloads import JsonObject, PayloadValidator
 from provider_http import poll_request, raise_if_outage, request
 
 
+POLL_TIMEOUT_SECONDS = 10
+
+
 class PairingDeniedError(ValueError):
     """Hayu rejected a stored device pairing."""
 
@@ -58,6 +61,7 @@ class DevicePairing:
             service="Hayu",
             operation="pairing status",
             allow_redirects=False,
+            timeout=POLL_TIMEOUT_SECONDS,
         )
         if response is None or response.status_code == 404:
             return None

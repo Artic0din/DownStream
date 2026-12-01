@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl
 import pytest
 from conftest import RecordedRequest, StubHTTPAdapter, make_response
 from retry_log_filter import FILTER_NAME
-from provider_http import ProviderUnavailableError
+from provider_http import ProviderTransportError, ProviderUnavailableError
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
 import requests
 import HAYU as hayu_module
@@ -27,7 +27,7 @@ from unshackle.core.titles import Series
 from unshackle.core.tracks import Audio, Tracks
 
 from HAYU import HAYU
-from HAYU.pairing import DevicePairing, PairingDeniedError, authorize_paired_device
+from HAYU.pairing import POLL_TIMEOUT_SECONDS, DevicePairing, PairingDeniedError, authorize_paired_device
 
 
 API_KEY = "4_testapikey"
@@ -701,6 +701,87 @@ def test_pairing_poll_treats_hayus_not_ready_response_as_pending() -> None:
     pairing.did = "paired-device"
 
     assert pairing.poll() is None
+
+
+def test_pairing_poll_passes_a_bounded_request_timeout() -> None:
+    session = FakeSession(
+        {
+            ("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): FakeResponse(
+                {"did": "paired-device", "key": "pairing-key"}
+            )
+        }
+    )
+    pairing = DevicePairing(
+        session,
+        "https://api.example/device/register",
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+    pairing.did = "paired-device"
+
+    assert pairing.poll() == {"did": "paired-device", "key": "pairing-key"}
+    assert session.calls[0][2]["timeout"] == POLL_TIMEOUT_SECONDS
+    assert session.calls[0][2].get("allow_redirects") is False
+
+
+@pytest.mark.parametrize("status_code", [408, 425, 429, 500, 502, 503, 504])
+def test_pairing_poll_keeps_waiting_on_transient_statuses(status_code: int) -> None:
+    pairing = DevicePairing(
+        FakeSession(
+            {
+                ("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): FakeResponse(
+                    {}, status_code=status_code
+                )
+            }
+        ),
+        "https://api.example/device/register",
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+    pairing.did = "paired-device"
+
+    assert pairing.poll() is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [requests.Timeout("slow"), requests.ConnectionError("dropped")],
+    ids=["timeout", "connection"],
+)
+def test_pairing_poll_keeps_waiting_on_transient_transport_errors(error: requests.RequestException) -> None:
+    pairing = DevicePairing(
+        FakeSession({("GET", "https://api.example/device/pairing?platform=androidtv&did=paired-device"): error}),
+        "https://api.example/device/register",
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+    pairing.did = "paired-device"
+
+    assert pairing.poll() is None
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [requests.exceptions.SSLError, requests.exceptions.ProxyError],
+    ids=["tls", "proxy"],
+)
+def test_pairing_poll_stops_on_tls_and_proxy_errors_without_leaking_url(
+    error_type: type[requests.RequestException],
+) -> None:
+    poll_url = "https://api.example/device/pairing?platform=androidtv&did=secret-device-id"
+    pairing = DevicePairing(
+        FakeSession({("GET", poll_url): error_type(f"failed for {poll_url}")}),
+        "https://api.example/device/register",
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+    pairing.did = "secret-device-id"
+
+    with pytest.raises(ProviderTransportError, match="Hayu pairing status failed") as raised:
+        pairing.poll()
+
+    message = str(raised.value)
+    assert error_type.__name__ in message
+    assert "secret-device-id" not in message
+    assert "api.example" not in message
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 def test_paired_authorization_identifies_a_removed_device() -> None:
