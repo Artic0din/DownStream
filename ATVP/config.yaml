@@ -6,3 +6,6 @@ endpoints:
   episodes: "{api}/uts/v3/shows/{id}/episodes"
   playables: "{api}/uts/v3/playables/{id}"
   search: "{api}/uts/v3/search"
+  # Apple's Media API; the bearer and media-user-token are the same as the UTS calls.
+  purchases: "https://amp-api.videos.apple.com/v1/me/purchases"
+  lookup: "{api}/uts/v3/contents/lookup"

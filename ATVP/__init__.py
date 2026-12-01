@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import click
 import m3u8
+import requests
 from langcodes import Language
 
 from unshackle.core.constants import AnyTrack
@@ -39,14 +40,22 @@ require_string = _PAYLOAD.string
 class PlaybackData(TypedDict):
     licence_url: str
     key_parameters: JsonObject
+    # Apple TV+ subscriptions licence externally; iTunes purchases must send isExternal=false.
+    is_external: bool
 
 
 class ATVP(Service):
     """Fetch Apple TV+ metadata, HLS tracks, and PlayReady licences."""
 
     AUTH_METHODS = ("cookies",)
-    ANONYMOUS_SEARCH = True
+    # Search needs the media-user-token to check each result's entitlement and list purchases.
+    ANONYMOUS_SEARCH = False
     PAGE_SIZE = 10
+    # A search for this term lists the account's iTunes library instead of searching the index.
+    PURCHASES_QUERY = "purchases"
+    PURCHASE_PAGE_SIZE = 100
+    LOOKUP_BATCH = 50
+    APPLE_TV_CHANNEL = "tvs.sbd.4000"
     TITLE_RE = re.compile(r"umc\.cmc\.[a-z0-9-]+", re.IGNORECASE)
     SERVER_DATA_RE = re.compile(
         r'<script[^>]*id=["\']serialized-server-data["\'][^>]*>(.*?)</script>',
@@ -248,9 +257,9 @@ class ATVP(Service):
         )
 
     def search(self) -> Generator[SearchResult, None, None]:
-        if not self.api_base:
-            # ANONYMOUS_SEARCH means the core loads no cookies, so there is no account storefront.
-            self._load_web_config("au")
+        if self.title.strip().lower() == self.PURCHASES_QUERY:
+            yield from self._purchases()
+            return
         url = self._endpoint("search", api=self.api_base)
         headers = {name: value for name, value in self._credentials(url).items() if value}
         response = self.session.get(
@@ -271,11 +280,6 @@ class ATVP(Service):
                 item = require_object(raw_item, "search result")
                 if item.get("type") not in ("Show", "Movie"):
                     continue
-                # The store-wide index also returns rent/buy titles (no subscription
-                # entitlement, so get_tracks would refuse them); Apple TV+ titles are
-                # the only ones flagged as Apple originals.
-                if item.get("isAppleOriginal") is not True:
-                    continue
                 title_id = require_string(item.get("id"), "search result ID")
                 if not self.TITLE_RE.fullmatch(title_id) or title_id in seen:
                     continue
@@ -288,13 +292,123 @@ class ATVP(Service):
                 except ValueError:
                     continue
                 seen.add(title_id)
+                # The store-wide index returns rent/buy and channel titles too; keep
+                # whatever the account can actually play (subscription, channel, or purchase).
+                playable = self._entitled_playable(title_id, container=item.get("type") == "Show")
+                if playable is None:
+                    continue
                 year = self._year(item)
+                source = self._source_label(playable)
                 yield SearchResult(
                     id_=title_id,
                     title=require_string(item.get("title"), "search result title"),
-                    label=str(year) if year is not None else None,
+                    label=" · ".join(filter(None, (str(year) if year is not None else None, source))) or None,
                     url=result_url,
                 )
+
+    def _playables(self, title_id: str) -> list[JsonObject]:
+        url = self._endpoint("playables", api=self.api_base, id=title_id)
+        response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
+        if response.status_code == 401:
+            self._reject_session()
+        response.raise_for_status()
+        data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
+        return [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
+
+    def _entitled_playable(self, title_id: str, *, container: bool) -> JsonObject | None:
+        """The playable for `title_id` the account may play, or None.
+
+        A leaf title is only playable through a playable of its own ID — the
+        same check `get_tracks` applies — so entitlement must come from one
+        of those. A container (show) carries playables for its children
+        instead, and any entitled entry keeps it. A result whose playables
+        call fails is skipped rather than failing the whole search.
+        """
+        try:
+            playables = self._playables(title_id)
+        except requests.HTTPError:
+            return None
+        candidates = [p for p in playables if p.get("canonicalId") == title_id]
+        if not candidates and container:
+            candidates = playables
+        return next((p for p in candidates if p.get("isEntitledToPlay") is True), None)
+
+    def _source_label(self, playable: JsonObject) -> str | None:
+        """A search label for non-Apple-TV+ sources: purchases, and subscribed channels."""
+        if playable.get("entitlementReason") == "Purchase":
+            return "Purchase"
+        channel = playable.get("channelId")
+        service_name = playable.get("serviceName")
+        if channel and channel != self.APPLE_TV_CHANNEL and isinstance(service_name, str):
+            return service_name
+        return None
+
+    def _purchases(self) -> Generator[SearchResult, None, None]:
+        """List the account's owned iTunes movies and TV shows as searchable titles."""
+        if not self._user_token:
+            raise ValueError("Listing Apple TV+ purchases needs a signed-in session")
+        url = self._endpoint("purchases")
+        headers = {
+            **{name: value for name, value in self._credentials(url).items() if value},
+            "X-Apple-Store-Front": f"{self.api_params['sf']}-1,42",
+        }
+        rows: list[tuple[JsonObject, str]] = []
+        for types, sort, kind in (("movies", "name", "movie"), ("tv-shows", "artistName", "show")):
+            offset = 0
+            while True:
+                response = self.session.get(
+                    url,
+                    headers=headers,
+                    params={
+                        "filter": "owned",
+                        "types": types,
+                        "sort": sort,
+                        "limit": str(self.PURCHASE_PAGE_SIZE),
+                        "offset": str(offset),
+                    },
+                )
+                if response.status_code == 401:
+                    self._reject_session()
+                response.raise_for_status()
+                data = require_object(response.json(), "purchases response")
+                page = require_list(data.get("data"), "purchases")
+                rows.extend((require_object(row, "purchase"), kind) for row in page)
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                total = meta.get("total")
+                offset += len(page)
+                if not page or (isinstance(total, int) and offset >= total):
+                    break
+
+        mapped = self._lookup_purchase_ids([require_string(row.get("id"), "purchase ID") for row, _ in rows])
+        for row, kind in rows:
+            content = mapped.get(require_string(row.get("id"), "purchase ID"))
+            if not isinstance(content, dict):
+                continue  # delisted titles have no tv.apple.com catalogue entry
+            attributes = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+            yield SearchResult(
+                id_=require_string(content.get("id"), "purchase title ID"),
+                title=require_string(attributes.get("name"), "purchase title"),
+                label=f"Purchased {kind}",
+                url=content.get("url") if isinstance(content.get("url"), str) else None,
+            )
+
+    def _lookup_purchase_ids(self, adam_ids: list[str]) -> dict[str, JsonObject]:
+        """Map iTunes adam IDs to tv.apple.com catalogue IDs via contents/lookup."""
+        url = self._endpoint("lookup", api=self.api_base)
+        headers = self._credentials(url)
+        mapped: dict[str, JsonObject] = {}
+        for index in range(0, len(adam_ids), self.LOOKUP_BATCH):
+            batch = adam_ids[index : index + self.LOOKUP_BATCH]
+            response = self.session.get(url, headers=headers, params={**self.api_params, "ids": ",".join(batch)})
+            if response.status_code == 401:
+                self._reject_session()
+            response.raise_for_status()
+            content = require_object(require_object(response.json(), "lookup response").get("data"), "lookup data").get(
+                "content"
+            )
+            if isinstance(content, dict):
+                mapped.update(content)
+        return mapped
 
     def _reject_session(self) -> NoReturn:
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies"))
@@ -430,28 +544,60 @@ class ATVP(Service):
 
     def get_tracks(self, title: Title_T) -> Tracks:
         title_id = str(title.id)
-        url = self._endpoint("playables", api=self.api_base, id=title_id)
-        response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
-        if response.status_code == 401:
-            self._reject_session()
-        response.raise_for_status()
-        data = require_object(require_object(response.json(), "playables response").get("data"), "playables data")
-        playables = [require_object(value, "playable") for value in require_list(data.get("playables"), "playables")]
-        playable = next((value for value in playables if value.get("canonicalId") == title_id), None)
-        if playable is None:
+        playables = [p for p in self._playables(title_id) if p.get("canonicalId") == title_id]
+        if not playables:
             raise ValueError(f"Apple TV+ returned no playable for {title_id}")
-        if playable.get("isEntitledToPlay") is not True:
+        # A store title can appear under several SKUs; take the one the account is entitled to.
+        playable = next((p for p in playables if p.get("isEntitledToPlay") is True), None)
+        if playable is None:
             raise RuntimeError("Apple TV+ account is not entitled to play this title")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
-        assets = require_object(playable.get("assets"), "playable assets")
-        manifest_url = self.https_url(assets.get("hlsUrl"), "HLS manifest")
-        self._playback[title_id] = {
-            "licence_url": self.https_url(assets.get("fpsKeyServerUrl"), "PlayReady licence"),
-            "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
-        }
+        if playable.get("isItunes") is True:
+            manifest_url, self._playback[title_id] = self._itunes_playback(playable)
+        else:
+            assets = require_object(playable.get("assets"), "playable assets")
+            manifest_url = self.https_url(assets.get("hlsUrl"), "HLS manifest")
+            self._playback[title_id] = {
+                "licence_url": self.https_url(assets.get("fpsKeyServerUrl"), "PlayReady licence"),
+                "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
+                "is_external": True,
+            }
         tracks = HLS.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
         return Tracks(self._prefer_apple_cdn(tracks), manifest_url=tracks.manifest_url)
+
+    def _itunes_playback(self, playable: JsonObject) -> tuple[str, PlaybackData]:
+        """Resolve an owned iTunes title's stream and licence parameters.
+
+        Store playables carry no `assets`; the HLS stream is in the account's
+        redownload offer, and its key server is the manifest host's fpsRequest,
+        keyed by the playable's own adam ID and service ID.
+        """
+        media = require_object(playable.get("itunesMediaApiData"), "iTunes media data")
+        offers = [
+            offer
+            for offer in require_list(media.get("personalizedOffers") or [], "iTunes offers")
+            if isinstance(offer, dict) and offer.get("kind") == "redownload"
+        ]
+        if not offers:
+            raise RuntimeError("Apple TV+ returned no redownload offer for this iTunes title")
+        offer = next((o for o in offers if o.get("variant") == "HD"), offers[0])
+        manifest_url = self.https_url(offer.get("hlsUrl"), "HLS manifest")
+        adam_id = media.get("id") or playable.get("externalId")
+        if not isinstance(adam_id, (str, int)):
+            raise ValueError("Apple TV+ returned no iTunes adam id")
+        return manifest_url, {
+            "licence_url": self.https_url(
+                f"https://{urlsplit(manifest_url).hostname}/WebObjects/MZPlayLocal.woa/wa/fpsRequest",
+                "PlayReady licence",
+            ),
+            "key_parameters": {
+                "adamId": adam_id,
+                "svcId": require_string(playable.get("serviceId"), "iTunes service id"),
+            },
+            # iTunes purchases are refused (-1020) when the licence request sends isExternal=true.
+            "is_external": False,
+        }
 
     @classmethod
     def _prefer_apple_cdn(cls, tracks: Tracks) -> list[AnyTrack]:
@@ -559,7 +705,7 @@ class ATVP(Service):
                             "id": 0,
                             "lease-action": "start",
                             "adamId": adam_id,
-                            "isExternal": True,
+                            "isExternal": playback["is_external"],
                             "svcId": service_id,
                         }
                     ],

@@ -28,6 +28,8 @@ CONFIG = {
         "episodes": "{api}/uts/v3/shows/{id}/episodes",
         "playables": "{api}/uts/v3/playables/{id}",
         "search": "{api}/uts/v3/search",
+        "purchases": "https://amp-api.videos.apple.com/v1/me/purchases",
+        "lookup": "{api}/uts/v3/contents/lookup",
     }
 }
 
@@ -156,6 +158,8 @@ def test_unshackle_discovers_atvp_service() -> None:
     assert service_class.__name__ == "ATVP"
     assert ATVP.cli.name == "ATVP"
     assert ATVP.AUTH_METHODS == ("cookies",)
+    # Entitlement-aware search needs the media-user-token, so search is authenticated.
+    assert ATVP.ANONYMOUS_SEARCH is False
 
 
 @pytest.mark.parametrize(
@@ -450,6 +454,7 @@ def test_licence_request_refuses_to_send_tokens_off_apple_hosts() -> None:
     service._playback["umc.cmc.episode-1"] = {
         "licence_url": "https://license.example.invalid/fps",
         "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
     }
 
     with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
@@ -607,6 +612,7 @@ def test_playready_licence_reports_cookie_rejection(
     service._playback["umc.cmc.episode-1"] = {
         "licence_url": licence_url,
         "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
     }
 
     with pytest.raises(RuntimeError if status_code == 401 else requests.HTTPError) as raised:
@@ -660,17 +666,6 @@ def test_get_titles_reports_cookie_rejection_on_episode_pagination(
         service.get_titles()
 
     assert [item.state.value for item in authentication_observations] == ["authenticated", "session_rejected"]
-
-
-def test_anonymous_search_keeps_the_http_error_on_401(authentication_observations: list[object]) -> None:
-    home_url = "https://tv.apple.com/au"
-    service = search_service(FakeSession({("GET", home_url): FakeResponse(status_code=401)}), configured=False)
-    service.observe_authentication = authentication_observations.append
-
-    with pytest.raises(requests.HTTPError):
-        list(service.search())
-
-    assert authentication_observations == []
 
 
 def test_non_401_failures_keep_the_http_error(authentication_observations: list[object]) -> None:
@@ -1000,6 +995,7 @@ segment.mp4
     service._playback["umc.cmc.episode-1"] = {
         "licence_url": licence_url,
         "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
     }
     title = SimpleNamespace(id="umc.cmc.episode-1")
     track = SimpleNamespace(url=playlist_url)
@@ -1031,6 +1027,43 @@ segment.mp4
             },
         },
     )
+
+
+def test_playready_license_sends_isexternal_false_for_itunes_purchases() -> None:
+    # Live: an iTunes purchase is refused (status -1020) with isExternal true
+    # and served (status 0, key ID matching the track) with isExternal false.
+    licence_url = "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest"
+    playlist_url = "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/hls/hd.m3u8"
+    playlist = (
+        "#EXTM3U\n"
+        '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHNzaA==",'
+        'KEYFORMAT="com.microsoft.playready"\n'
+        "#EXTINF:1,\nsegment.mp4\n"
+    )
+    session = FakeSession(
+        {
+            ("GET", playlist_url): FakeResponse(text=playlist, url=playlist_url),
+            ("POST", licence_url): FakeResponse(
+                payload={"streaming-response": {"streaming-keys": [{"license": "licence"}]}}
+            ),
+        }
+    )
+    service = service_with(session)
+    service._playback["umc.cmc.ownedfilm"] = {
+        "licence_url": licence_url,
+        "key_parameters": {"adamId": "9990011", "svcId": "tvs.vds.9026"},
+        "is_external": False,
+    }
+    title = SimpleNamespace(id="umc.cmc.ownedfilm")
+    track = SimpleNamespace(url=playlist_url)
+
+    licence = service.get_playready_license(challenge="challenge", title=title, track=track)
+
+    assert licence == "licence"
+    key = session.calls[1][2]["json"]["streaming-request"]["streaming-keys"][0]
+    assert key["isExternal"] is False
+    assert key["adamId"] == "9990011"
+    assert key["svcId"] == "tvs.vds.9026"
 
 
 def test_get_chapters_returns_an_empty_collection() -> None:
@@ -1093,58 +1126,52 @@ def default_search_items() -> list[dict[str, Any]]:
 def search_service(
     session: FakeSession,
     title: str = "severance",
-    *,
-    configured: bool = True,
 ) -> ATVP:
     service = service_with(session)
     service.title = title
     service.title_id = title
-    if not configured:
-        service.api_base = ""
-        service.api_params = {}
-        service._developer_token = ""
-        service._user_token = ""
     return service
 
 
-def test_search_bootstraps_public_config_and_yields_results() -> None:
-    session = FakeSession(
-        {
-            ("GET", "https://tv.apple.com/au"): FakeResponse(text=HOME_PAGE),
-            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(
-                payload=search_payload(shelf(*default_search_items()))
-            ),
-        }
-    )
-    service = search_service(session, configured=False)
+def test_search_needs_an_authenticated_configuration() -> None:
+    # With ANONYMOUS_SEARCH off the core signs in first; an unsigned-in
+    # service has no configuration and search cannot build its URL.
+    service = search_service(FakeSession({}))
+    service.api_base = ""
+    service.api_params = {}
+    service._developer_token = ""
+    service._user_token = ""
 
-    results = list(service.search())
+    with pytest.raises(ValueError, match="must use HTTPS"):
+        list(service.search())
 
-    assert [result.title for result in results] == ["Severance", "Wolfs"]
-    severance = results[0]
-    assert severance.id == "umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"
-    assert severance.label == "2022"
-    assert severance.url == SEVERANCE_URL
-    assert severance.description is None
-    assert results[1].label == "2024"
 
-    home_call = session.calls[0]
-    assert home_call == ("GET", "https://tv.apple.com/au", {})
-    search_call = session.calls[1]
-    assert search_call[1] == "https://tv.apple.com/api/uts/v3/search"
-    params = search_call[2]["params"]
-    assert params["searchTerm"] == "severance"
-    assert params["topResultsOnly"] == "true"
-    assert params["caller"] == "web"
-    # Anonymous search has no account token to send.
-    assert search_call[2]["headers"] == {"Authorization": "Bearer developer"}
+def playables_payload(*playables: dict[str, Any]) -> dict[str, Any]:
+    return response_data({"playables": list(playables)})
+
+
+def entitled_playable(title_id: str, **overrides: Any) -> dict[str, Any]:
+    playable: dict[str, Any] = {
+        "canonicalId": title_id,
+        "isEntitledToPlay": True,
+        "entitlementReason": "Subscription",
+        "channelId": "tvs.sbd.4000",
+        "serviceName": "Apple TV Plus AU",
+    }
+    playable.update(overrides)
+    return playable
 
 
 def test_search_reuses_authenticated_configuration() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
     session = FakeSession(
         {
-            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(
-                payload=search_payload(shelf(*default_search_items()))
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(*default_search_items()))),
+            ("GET", f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"))
+            ),
+            ("GET", f"{base}/playables/umc.cmc.62rn7pvtl6aekyhqk2v9w5s0d"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.62rn7pvtl6aekyhqk2v9w5s0d"))
             ),
         }
     )
@@ -1153,7 +1180,11 @@ def test_search_reuses_authenticated_configuration() -> None:
     results = list(service.search())
 
     assert [result.title for result in results] == ["Severance", "Wolfs"]
-    assert [call[1] for call in session.calls] == ["https://tv.apple.com/api/uts/v3/search"]
+    assert [call[1] for call in session.calls] == [
+        f"{base}/search",
+        f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i",
+        f"{base}/playables/umc.cmc.62rn7pvtl6aekyhqk2v9w5s0d",
+    ]
     assert session.calls[0][2]["headers"] == {
         "Authorization": "Bearer developer",
         "media-user-token": "user",
@@ -1161,11 +1192,12 @@ def test_search_reuses_authenticated_configuration() -> None:
 
 
 def test_search_skips_unsupported_types_and_bad_urls() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
     items = [
         search_item(id="umc.cmc.episode-1", type="Episode"),
         search_item(id="umc.cmc.person1", type="Person"),
-        search_item(id="umc.cmc.store", isAppleOriginal=None),
-        search_item(id="umc.cmc.rental", isAppleOriginal=False),
+        search_item(id="umc.cmc.store", isAppleOriginal=None, url="https://tv.apple.com/au/movie/x/umc.cmc.store"),
+        search_item(id="umc.cmc.rental", isAppleOriginal=False, url="https://tv.apple.com/au/movie/x/umc.cmc.rental"),
         search_item(id="umc.cmc.badhttp", url="http://tv.apple.com/au/show/x/umc.cmc.badhttp"),
         search_item(id="umc.cmc.mismatch", url=SEVERANCE_URL),
         search_item(id="umc.cmc.nopath", url="https://tv.apple.com/"),
@@ -1173,7 +1205,16 @@ def test_search_skips_unsupported_types_and_bad_urls() -> None:
     ]
     session = FakeSession(
         {
-            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(payload=search_payload(shelf(*items))),
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(*items))),
+            ("GET", f"{base}/playables/umc.cmc.store"): FakeResponse(
+                payload=playables_payload({**entitled_playable("umc.cmc.store"), "isEntitledToPlay": False})
+            ),
+            ("GET", f"{base}/playables/umc.cmc.rental"): FakeResponse(
+                payload=playables_payload({**entitled_playable("umc.cmc.rental"), "isEntitledToPlay": False})
+            ),
+            ("GET", f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"))
+            ),
         }
     )
     service = search_service(session)
@@ -1181,6 +1222,13 @@ def test_search_skips_unsupported_types_and_bad_urls() -> None:
     results = list(service.search())
 
     assert [result.id for result in results] == ["umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"]
+    # Cheap filters run before the per-title entitlement call.
+    assert [call[1] for call in session.calls] == [
+        f"{base}/search",
+        f"{base}/playables/umc.cmc.store",
+        f"{base}/playables/umc.cmc.rental",
+        f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i",
+    ]
 
 
 def test_search_without_shelves_yields_nothing() -> None:
@@ -1195,13 +1243,17 @@ def test_search_without_shelves_yields_nothing() -> None:
 
 
 def test_search_deduplicates_across_shelves() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
     session = FakeSession(
         {
-            ("GET", "https://tv.apple.com/api/uts/v3/search"): FakeResponse(
+            ("GET", f"{base}/search"): FakeResponse(
                 payload=search_payload(
                     shelf(search_item()),
                     shelf(search_item(), shelf_id="uts.col.search.SH"),
                 )
+            ),
+            ("GET", f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"))
             ),
         }
     )
@@ -1257,3 +1309,355 @@ def test_get_titles_fails_closed_on_a_query() -> None:
 
     with pytest.raises(ValueError, match="search query"):
         service.get_titles()
+
+
+def store_item(**overrides: Any) -> dict[str, Any]:
+    """A search item that is not an Apple original (store or channel title)."""
+    item = search_item(
+        id="umc.cmc.ownedfilm",
+        type="Movie",
+        title="Owned Film",
+        releaseDate=1_700_000_000_000,
+        url="https://tv.apple.com/au/movie/owned-film/umc.cmc.ownedfilm",
+    )
+    item["isAppleOriginal"] = None
+    item.update(overrides)
+    return item
+
+
+def test_search_keeps_entitled_non_originals_and_marks_them() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    items = [
+        search_item(),
+        store_item(),
+        store_item(
+            id="umc.cmc.channelshow",
+            type="Show",
+            title="Channel Show",
+            url="https://tv.apple.com/au/show/channel-show/umc.cmc.channelshow",
+        ),
+        store_item(
+            id="umc.cmc.unowned",
+            title="Unowned Film",
+            url="https://tv.apple.com/au/movie/unowned-film/umc.cmc.unowned",
+        ),
+    ]
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(*items))),
+            ("GET", f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"))
+            ),
+            ("GET", f"{base}/playables/umc.cmc.ownedfilm"): FakeResponse(
+                payload=playables_payload(
+                    entitled_playable(
+                        "umc.cmc.ownedfilm",
+                        entitlementReason="Purchase",
+                        isItunes=True,
+                        channelId="tvs.sbd.9001",
+                        serviceName="iTunes AU Catalog",
+                    )
+                )
+            ),
+            ("GET", f"{base}/playables/umc.cmc.channelshow"): FakeResponse(
+                payload=playables_payload(
+                    entitled_playable("umc.cmc.channelshow", channelId="tvs.sbd.9999", serviceName="Paramount+")
+                )
+            ),
+            ("GET", f"{base}/playables/umc.cmc.unowned"): FakeResponse(
+                payload=playables_payload({**entitled_playable("umc.cmc.unowned"), "isEntitledToPlay": False})
+            ),
+        }
+    )
+    service = search_service(session)
+
+    results = list(service.search())
+
+    assert [result.title for result in results] == ["Severance", "Owned Film", "Channel Show"]
+    assert results[0].label == "2022"
+    assert results[1].label == "2023 · Purchase"
+    assert results[2].label == "2023 · Paramount+"
+
+
+def test_search_drops_a_title_with_no_entitled_playable() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(store_item()))),
+            ("GET", f"{base}/playables/umc.cmc.ownedfilm"): FakeResponse(
+                payload=playables_payload(
+                    {"canonicalId": "umc.cmc.ownedfilm", "isEntitledToPlay": False},
+                    {"canonicalId": "umc.cmc.trailer", "isEntitledToPlay": False},
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert list(service.search()) == []
+
+
+def test_search_drops_a_leaf_title_kept_only_by_a_foreign_playable() -> None:
+    # A movie is only playable through a playable of its own ID — get_tracks
+    # applies the same check — so an entitled playable for another ID must
+    # not keep it in the results.
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(store_item()))),
+            ("GET", f"{base}/playables/umc.cmc.ownedfilm"): FakeResponse(
+                payload=playables_payload(
+                    {"canonicalId": "umc.cmc.ownedfilm", "isEntitledToPlay": False},
+                    entitled_playable("umc.cmc.trailer"),
+                )
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert list(service.search()) == []
+
+
+def test_search_keeps_a_show_via_an_entitled_child_playable() -> None:
+    # A show's playables belong to its children; none carries the show ID.
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(search_item()))),
+            ("GET", f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.some-episode"))
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert [result.id for result in service.search()] == ["umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"]
+
+
+def test_search_skips_a_result_whose_playables_call_fails() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(store_item(), search_item()))),
+            ("GET", f"{base}/playables/umc.cmc.ownedfilm"): FakeResponse(status_code=404),
+            ("GET", f"{base}/playables/umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"): FakeResponse(
+                payload=playables_payload(entitled_playable("umc.cmc.1sxm2gd8m9mra6m9k8e0y0p3i"))
+            ),
+        }
+    )
+    service = search_service(session)
+
+    assert [result.title for result in service.search()] == ["Severance"]
+
+
+PURCHASES_URL = "https://amp-api.videos.apple.com/v1/me/purchases"
+LOOKUP_URL = "https://tv.apple.com/api/uts/v3/contents/lookup"
+PURCHASE_HEADERS = {
+    "Authorization": "Bearer developer",
+    "media-user-token": "user",
+    "X-Apple-Store-Front": "143460-1,42",
+}
+
+
+def purchase_row(adam_id: str, kind: str, name: str) -> dict[str, Any]:
+    return {"id": adam_id, "type": kind, "attributes": {"name": name}}
+
+
+def purchases_payload(rows: list[dict[str, Any]], total: int) -> dict[str, Any]:
+    return {"data": rows, "meta": {"total": total}}
+
+
+def lookup_payload(**by_adam: dict[str, Any]) -> dict[str, Any]:
+    return {"data": {"content": by_adam}}
+
+
+def test_search_purchases_lists_owned_movies_and_shows() -> None:
+    session = FakeSession(
+        {
+            ("GET", LOOKUP_URL): FakeResponse(
+                payload=lookup_payload(
+                    **{
+                        "111": {
+                            "id": "umc.cmc.purchasedmovie",
+                            "type": "Movie",
+                            "url": "https://tv.apple.com/au/movie/owned-film/umc.cmc.purchasedmovie",
+                        },
+                        "222": {
+                            "id": "umc.cmc.purchasedshow",
+                            "type": "Show",
+                            "url": "https://tv.apple.com/au/show/owned-show/umc.cmc.purchasedshow",
+                        },
+                    }
+                )
+            )
+        }
+    )
+    pages = [
+        FakeResponse(payload=purchases_payload([purchase_row("111", "movies", "Owned Film")], total=1)),
+        FakeResponse(payload=purchases_payload([purchase_row("222", "tv-shows", "Owned Show")], total=1)),
+        session.responses[("GET", LOOKUP_URL)],
+    ]
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=pages) as get:
+        results = list(service.search())
+
+    assert [result.title for result in results] == ["Owned Film", "Owned Show"]
+    assert results[0].id == "umc.cmc.purchasedmovie"
+    assert results[0].url == "https://tv.apple.com/au/movie/owned-film/umc.cmc.purchasedmovie"
+    assert results[0].label == "Purchased movie"
+    assert results[1].id == "umc.cmc.purchasedshow"
+    assert results[1].label == "Purchased show"
+
+    movie_call, show_call, lookup_call = get.call_args_list
+    assert movie_call.args == (PURCHASES_URL,)
+    assert movie_call.kwargs["headers"] == PURCHASE_HEADERS
+    assert movie_call.kwargs["params"]["types"] == "movies"
+    assert movie_call.kwargs["params"]["filter"] == "owned"
+    assert show_call.kwargs["params"]["types"] == "tv-shows"
+    assert lookup_call.args == (LOOKUP_URL,)
+    assert lookup_call.kwargs["headers"] == API_HEADERS
+    assert sorted(lookup_call.kwargs["params"]["ids"].split(",")) == ["111", "222"]
+
+
+def test_search_purchases_paginates_until_the_reported_total() -> None:
+    session = FakeSession(
+        {
+            ("GET", LOOKUP_URL): FakeResponse(
+                payload=lookup_payload(
+                    **{
+                        "111": {"id": "umc.cmc.m1", "type": "Movie", "url": None},
+                        "112": {"id": "umc.cmc.m2", "type": "Movie", "url": None},
+                        "222": {"id": "umc.cmc.s1", "type": "Show", "url": None},
+                    }
+                )
+            )
+        }
+    )
+    pages = [
+        FakeResponse(payload=purchases_payload([purchase_row("111", "movies", "Film One")], total=2)),
+        FakeResponse(payload=purchases_payload([purchase_row("112", "movies", "Film Two")], total=2)),
+        FakeResponse(payload=purchases_payload([purchase_row("222", "tv-shows", "Show One")], total=1)),
+        session.responses[("GET", LOOKUP_URL)],
+    ]
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=pages) as get:
+        results = list(service.search())
+
+    assert [result.title for result in results] == ["Film One", "Film Two", "Show One"]
+    purchase_calls = [call for call in get.call_args_list if call.args == (PURCHASES_URL,)]
+    assert [call.kwargs["params"]["offset"] for call in purchase_calls] == ["0", "1", "0"]
+
+
+def test_search_purchases_skips_titles_the_lookup_cannot_map() -> None:
+    session = FakeSession({("GET", LOOKUP_URL): FakeResponse(payload=lookup_payload())})
+    pages = [
+        FakeResponse(payload=purchases_payload([purchase_row("111", "movies", "Delisted")], total=1)),
+        FakeResponse(payload=purchases_payload([], total=0)),
+        session.responses[("GET", LOOKUP_URL)],
+    ]
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=pages):
+        assert list(service.search()) == []
+
+
+def test_search_purchases_needs_a_signed_in_session() -> None:
+    service = search_service(FakeSession({}), title="purchases")
+    service._user_token = ""
+
+    with pytest.raises(ValueError, match="signed-in session"):
+        list(service.search())
+
+
+def test_search_purchases_reports_cookie_rejection(authentication_observations: list[object]) -> None:
+    service = search_service(FakeSession({}), title="purchases")
+    service.observe_authentication = authentication_observations.append
+
+    with (
+        patch.object(service.session, "get", return_value=FakeResponse(status_code=401)),
+        pytest.raises(RuntimeError, match=COOKIE_REJECTION),
+    ):
+        list(service.search())
+
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+
+
+def test_get_tracks_prefers_the_entitled_playable_for_a_title() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    manifest_url = "https://media.example.test/master.m3u8"
+    playables = [
+        {"canonicalId": "umc.cmc.episode-1", "isEntitledToPlay": False},
+        {
+            "canonicalId": "umc.cmc.episode-1",
+            "isEntitledToPlay": True,
+            "assets": {
+                "hlsUrl": manifest_url,
+                "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+                "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+            },
+        },
+    ]
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=playables_payload(*playables))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en-AU"))
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch("ATVP.HLS.from_url", return_value=manifest) as from_url:
+        service.get_tracks(title)
+
+    from_url.assert_called_once_with(url=manifest_url, session=session)
+
+
+def test_get_tracks_uses_the_redownload_offer_for_an_itunes_purchase() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.ownedfilm"
+    sd_offer = "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/hls/sd.m3u8"
+    hd_offer = "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/hls/hd.m3u8"
+    playable = {
+        "canonicalId": "umc.cmc.ownedfilm",
+        "isEntitledToPlay": True,
+        "isItunes": True,
+        "entitlementReason": "Purchase",
+        "channelId": "tvs.sbd.9001",
+        "serviceId": "tvs.vds.9026",
+        "externalId": "9990011",
+        "itunesMediaApiData": {
+            "id": "9990011",
+            "personalizedOffers": [
+                {"kind": "redownload", "variant": "SD", "hlsUrl": sd_offer},
+                {"kind": "redownload", "variant": "HD", "hlsUrl": hd_offer},
+                {"kind": "buy", "variant": "HD", "hlsUrl": "https://play-edge.itunes.apple.com/buy.m3u8"},
+            ],
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=playables_payload(playable))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.ownedfilm", language=Language.get("en-AU"))
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with patch("ATVP.HLS.from_url", return_value=manifest) as from_url:
+        service.get_tracks(title)
+
+    from_url.assert_called_once_with(url=hd_offer, session=session)
+    assert service._playback["umc.cmc.ownedfilm"] == {
+        "licence_url": "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest",
+        "key_parameters": {"adamId": "9990011", "svcId": "tvs.vds.9026"},
+        "is_external": False,
+    }
+
+
+def test_get_tracks_rejects_a_purchase_with_no_redownload_offer() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.ownedfilm"
+    playable = {
+        "canonicalId": "umc.cmc.ownedfilm",
+        "isEntitledToPlay": True,
+        "isItunes": True,
+        "itunesMediaApiData": {"id": "9990011", "personalizedOffers": []},
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=playables_payload(playable))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.ownedfilm", language=Language.get("en-AU"))
+
+    with pytest.raises(RuntimeError, match="redownload offer"):
+        service.get_tracks(title)

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Made Apple TV+ search keep every result the signed-in account can play — originals, subscribed-channel titles, and purchased store titles — instead of only Apple originals, and added a `purchases` search that lists the account's owned iTunes movies and TV shows as downloadable `umc.cmc` titles; search now needs the account's cookies (#526).
+
 - Documented the terms Molt, Unshackle, and DownStream use for provider access, media discovery, downloads, and library imports.
 
 ### Changed

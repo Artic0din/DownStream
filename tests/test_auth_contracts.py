@@ -33,7 +33,7 @@ class AuthContract(NamedTuple):
 
 CONTRACTS = {
     "AMZN": AuthContract(("pairing", "cookies"), False, "https://www.amazon.com/code", "relative"),
-    "ATVP": AuthContract(("cookies",), True, None, None),
+    "ATVP": AuthContract(("cookies",), False, None, None),
     "AUBC": AuthContract(("pairing",), True, "https://abc.net.au/linktv", "absolute"),
     "BINGE": AuthContract(("pairing",), True, "https://binge.com.au/signin/device/public-session", None),
     "DSNP": AuthContract(("pairing", "credentials"), False, "https://www.disneyplus.com/begin", "relative"),
@@ -317,7 +317,6 @@ def test_credentials_dispatch_without_title(tag: str, construct: Construct, monk
 
 
 SEARCH_PAYLOADS = {
-    "ATVP": {"data": {"canvas": {"shelves": []}}},
     "AUBC": {"results": {"items": []}},
     "BINGE": {"categories": {"all": []}, "metadata": {}},
     "HAYU": {"shows": {"items": []}},
@@ -331,8 +330,6 @@ SEARCH_PAYLOADS = {
 def test_search_with_no_login(tag: str, construct: Construct, monkeypatch: pytest.MonkeyPatch) -> None:
     service = construct(tag, auth_only=False)
     monkeypatch.setattr(service, "authenticate", lambda *_: pytest.fail("search requested login"))
-    if tag == "ATVP":
-        monkeypatch.setattr(service, "_load_web_config", lambda _: setattr(service, "api_base", "https://tv.apple.com"))
     if tag == "TEN":
         monkeypatch.setattr(service, "_page_data", lambda _: {})
     response = Mock(status_code=200, text='const searchLandingPageData = {"results":[]};')
@@ -348,9 +345,5 @@ def test_search_with_no_login(tag: str, construct: Construct, monkeypatch: pytes
 def test_public_search_capability_does_not_grant_authentication(tag: str, construct: Construct) -> None:
     service = construct(tag)
     service._input_bridge = NoUserBridge()
-    if tag == "ATVP":
-        with pytest.raises(ValueError, match="cookies must include"):
-            service.authenticate()
-    else:
-        with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
-            service.authenticate()
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        service.authenticate()
