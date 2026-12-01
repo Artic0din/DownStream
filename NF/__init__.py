@@ -11,14 +11,15 @@ from urllib.parse import urlsplit
 import click
 import yaml
 from langcodes import Language
+from pyplayready.system.pssh import PSSH as PlayReadyPssh
 from pywidevine.pssh import PSSH
 
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
-from unshackle.core.cdm.detect import is_widevine_cdm
+from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
-from unshackle.core.drm import Widevine
+from unshackle.core.drm import PlayReady, Widevine
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
@@ -170,6 +171,19 @@ def _video_codec(profile: str) -> Video.Codec:
     raise ValueError(f"Netflix returned unsupported video profile {profile!r}")
 
 
+def _playready_pssh(drm_header_bytes: str) -> object:
+    """Parse Netflix's ``drmHeader.bytes`` into a PlayReady PSSH.
+
+    Netflix sends the header already in PlayReady Header form (length, record
+    count, then the UTF-16 WRMHEADER record), not a bare WRMHEADER, so
+    pyplayready parses it as-is.
+    """
+    pssh = PlayReadyPssh(drm_header_bytes)
+    if not pssh.wrm_headers:
+        raise ValueError("Netflix returned a PlayReady header with no WRM header")
+    return pssh
+
+
 def _audio_codec(profile: str) -> Audio.Codec:
     profile = profile.lower().strip()
     if profile.startswith("heaac"):
@@ -286,16 +300,16 @@ class NF(Service):
         secure_netflix_id = cookie_values.get("SecureNetflixId")
         if self.cdm is None:
             # #398: the core search command loads no CDM. Search needs only the
-            # browser cookies; get_tracks still refuses to run without Widevine.
+            # browser cookies; get_tracks still refuses to run without a CDM.
             if not netflix_id or not secure_netflix_id:
                 raise ValueError(
-                    "Netflix currently requires a Widevine CDM; "
+                    "Netflix currently requires a Widevine or PlayReady CDM; "
                     "search without one needs NetflixId and SecureNetflixId browser cookies"
                 )
             self._playback = None
             return
-        if not is_widevine_cdm(self.cdm):
-            raise ValueError("Netflix currently requires a Widevine CDM")
+        if not (is_widevine_cdm(self.cdm) or is_playready_cdm(self.cdm)):
+            raise ValueError("Netflix currently requires a Widevine or PlayReady CDM")
         self._fallback_credential = None
         if not (netflix_id and secure_netflix_id) and credential:
             restored = self._authenticate_android(credential)
@@ -546,8 +560,8 @@ class NF(Service):
         return response.text
 
     def get_tracks(self, title: Title_T) -> Tracks:
-        if not is_widevine_cdm(self.cdm):
-            raise ValueError("Netflix currently requires a Widevine CDM")
+        if not (is_widevine_cdm(self.cdm) or is_playready_cdm(self.cdm)):
+            raise ValueError("Netflix currently requires a Widevine or PlayReady CDM")
         manifest = require_object(self._request_manifest(title), "manifest")
         original_language = self._original_language(manifest)
         title.language = original_language
@@ -635,7 +649,9 @@ class NF(Service):
         for group_value in video_groups:
             group = require_object(group_value, "video track group")
             drm_header = require_object(group.get("drmHeader"), "DRM header")
-            pssh = PSSH(require_string(drm_header.get("bytes"), "DRM header bytes"))
+            drm_bytes = require_string(drm_header.get("bytes"), "DRM header bytes")
+            pssh = PSSH(drm_bytes)
+            playready_pssh = _playready_pssh(drm_bytes) if is_playready_cdm(self.cdm) else None
             for stream_value in require_list(group.get("streams"), "video streams"):
                 stream = require_object(stream_value, "video stream")
                 profile = require_string(stream.get("content_profile"), "video profile")
@@ -659,7 +675,16 @@ class NF(Service):
                         fps=fps,
                         language=original_language,
                         edition=profile,
-                        drm=[Widevine(pssh=pssh, kid=require_string(stream.get("drmHeaderId"), "DRM key ID"))],
+                        drm=(
+                            [
+                                PlayReady(
+                                    pssh=playready_pssh,
+                                    kid=require_string(stream.get("drmHeaderId"), "DRM key ID"),
+                                )
+                            ]
+                            if playready_pssh is not None
+                            else [Widevine(pssh=pssh, kid=require_string(stream.get("drmHeaderId"), "DRM key ID"))]
+                        ),
                         data={"license_url": license_url},
                         needs_repack=True,
                         session=self.session,
@@ -787,4 +812,13 @@ class NF(Service):
         track_data = require_object(track.data, "track data")
         license_url = require_string(track_data.get("license_url"), "licence URL")
         result = self._playback_client().request_license(challenge=challenge, license_url=license_url)
+        return extract_license_response(result)
+
+    def get_playready_license(self, *, challenge: bytes | str, title: Title_T, track: AnyTrack) -> str:
+        del title
+        track_data = require_object(track.data, "track data")
+        license_url = require_string(track_data.get("license_url"), "licence URL")
+        # pyplayready hands back a str challenge; MSL only accepts bytes.
+        challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
+        result = self._playback_client().request_license(challenge=challenge_bytes, license_url=license_url)
         return extract_license_response(result)

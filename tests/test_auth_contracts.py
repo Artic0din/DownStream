@@ -303,7 +303,7 @@ def test_credentials_dispatch_without_title(tag: str, construct: Construct, monk
         monkeypatch.setattr(auth, "_graphql", restore)
         monkeypatch.setattr(auth, "_credential_login", login)
     else:
-        with pytest.raises(ValueError, match="Widevine CDM"):
+        with pytest.raises(ValueError, match="requires a Widevine or PlayReady CDM"):
             service.authenticate(credential=credential)
         service.cdm = object()
         monkeypatch.setattr("NF.is_widevine_cdm", lambda candidate: candidate is service.cdm)

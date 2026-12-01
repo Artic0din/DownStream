@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import re
 import secrets
+import struct
 import time
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any, Protocol
 
 import requests
+from pyplayready.system.pssh import PSSH as PlayReadyManifestPssh
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
+from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.titles import Title_T
 
 from payloads import JsonObject, PayloadValidator
@@ -22,6 +25,11 @@ from .msl import HttpSession, MslClient, MslError, require_https
 
 
 MANIFEST_PSSH_DATA = bytes.fromhex("080112100000000003d267490000000000000000")
+
+# Netflix only returns the 1080p and 2160p ladders for a manifest request whose
+# challenge is a PlayReady one. A Widevine challenge is accepted but capped at
+# playapi-535 "maximum video height exceeded" (540p).
+PLAYREADY_SYSTEM_ID = bytes.fromhex("9a04f07998404286ab92e65be0885f95")
 
 _PAYLOAD = PayloadValidator("Netflix")
 _require_object = _PAYLOAD.object
@@ -59,6 +67,46 @@ def create_manifest_challenge(cdm: Any, certificate: str | None) -> str:
     finally:
         cdm.close(session_id)
     return base64.b64encode(challenge).decode()
+
+
+def playready_manifest_init_data() -> str:
+    """Build a minimal PlayReady WRM header as a base64 ``pssh`` box.
+
+    Netflix does not tie the manifest challenge to a title, so any well-formed
+    WRM header with a 16-byte KID works. The box layout is written by hand
+    because pyplayready's PSSH has no constructor for it.
+    """
+    xml = (
+        '<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.0.0.0">'
+        f"<DATA><PROTECTINFO><KEYLEN>16</KEYLEN><ALGID>AESCTR</ALGID></PROTECTINFO>"
+        f"<KID>{base64.b64encode(bytes(16)).decode()}</KID></DATA></WRMHEADER>"
+    ).encode("utf-16-le")
+    record = struct.pack("<HH", 1, len(xml)) + xml
+    init_data = struct.pack("<IH", 6 + len(record), 1) + record
+    # Layout: 8 bytes size+type, 4 version/flags, 16 system ID, 4 data size, data.
+    box_size = 8 + 4 + 16 + 4 + len(init_data)
+    box = (
+        struct.pack(">I", box_size)
+        + b"pssh"
+        + b"\x00\x00\x00\x00"
+        + PLAYREADY_SYSTEM_ID
+        + struct.pack(">I", len(init_data))
+        + init_data
+    )
+    return base64.b64encode(box).decode()
+
+
+def create_playready_manifest_challenge(cdm: Any) -> str:
+    """Generate the PlayReady streaming challenge that unlocks the 4K ladder."""
+    pssh = PlayReadyManifestPssh(playready_manifest_init_data())
+    session_id = cdm.open()
+    try:
+        # No rev_lists argument: it is pyplayready's default, and the remote
+        # PlayReady CDMs unshackle can load do not accept it.
+        challenge = cdm.get_license_challenge(session_id, pssh.wrm_headers[0])
+    finally:
+        cdm.close(session_id)
+    return base64.b64encode(challenge.encode() if isinstance(challenge, str) else challenge).decode()
 
 
 def extract_license_response(result: object) -> str:
@@ -146,6 +194,7 @@ class WebPlayback:
     manifest_challenge: str
     user_auth: JsonObject
     config: JsonObject
+    playready_challenge: str | None = None
 
     @classmethod
     def create(
@@ -159,7 +208,12 @@ class WebPlayback:
         certificate: str | None,
     ) -> WebPlayback:
         esn = f"NFCDIE-03-{secrets.token_hex(15).upper()}"
-        manifest_challenge = create_manifest_challenge(cdm, certificate)
+        # Pick the challenge for the loaded CDM: only a Widevine CDM can build a
+        # Widevine challenge, and only a PlayReady CDM the PlayReady one that
+        # unlocks the 1080p/2160p ladders.
+        playready = is_playready_cdm(cdm)
+        manifest_challenge = "" if playready else create_manifest_challenge(cdm, certificate)
+        playready_challenge = create_playready_manifest_challenge(cdm) if playready else None
         msl = MslClient.handshake(session, endpoint_url(config, "manifest"), esn)
         user_auth: JsonObject = {
             "scheme": "NETFLIXID",
@@ -169,25 +223,38 @@ class WebPlayback:
             msl=msl,
             esn=esn,
             manifest_challenge=manifest_challenge,
+            playready_challenge=playready_challenge,
             user_auth=user_auth,
             config=config,
         )
 
     def request_manifest(self, title: Title_T) -> JsonObject:
         profiles_config = _require_object(self.config.get("profiles"), "profile configuration")
+        # HEVC and UHD profiles live under video_uhd, so the PlayReady request has
+        # to include them or Netflix is never asked for the 2160p ladder.
+        kinds = ["video", "audio", "subtitles"]
+        if self.playready_challenge is not None:
+            kinds.append("video_uhd")
         profile_groups = [
-            _require_list(profiles_config.get(kind), f"{kind} profiles") for kind in ("video", "audio", "subtitles")
+            _require_list(profiles_config.get(kind), f"{kind} profiles")
+            for kind in kinds
+            if profiles_config.get(kind)
         ]
         profiles = sorted({_require_string(value, "profile") for value in chain.from_iterable(profile_groups)})
         _, viewable_id = _viewable_id(title)
+        # PlayReady unlocks the full ladder; Widevine stays on the capped web path.
+        if self.playready_challenge is not None:
+            challenge, drm_type, drm_version = self.playready_challenge, "playready", 30
+        else:
+            challenge, drm_type, drm_version = self.manifest_challenge, "widevine", 25
         parameters: JsonObject = {
             "clientVersion": "6.0051.090.911",
-            "challenge": self.manifest_challenge,
-            "challanges": {"default": self.manifest_challenge},
+            "challenge": challenge,
+            "challanges": {"default": challenge},
             "contentPlaygraph": ["v2"],
             "deviceSecurityLevel": "3000",
-            "drmType": "widevine",
-            "drmVersion": 25,
+            "drmType": drm_type,
+            "drmVersion": drm_version,
             "flavor": "STANDARD",
             "licenseType": "standard",
             "manifestVersion": "v2",

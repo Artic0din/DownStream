@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import stat
+import struct
 import threading
 import time
 from collections.abc import Callable
@@ -972,6 +973,48 @@ def test_android_session_cache_logs_in_again_when_the_owner_only_file_is_unreada
     assert read_android_cache(cached) is None
 
 
+def test_get_tracks_builds_playready_drm_with_the_stream_kid() -> None:
+    """A PlayReady CDM must get PlayReady DRM that carries the per-stream KID."""
+    kid_hex = "000000004e097c660000000000000000"
+    xml = (
+        '<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.0.0.0">'
+        f"<DATA><PROTECTINFO><KEYLEN>16</KEYLEN><ALGID>AESCTR</ALGID></PROTECTINFO>"
+        f"<KID>{base64.b64encode(bytes.fromhex(kid_hex)).decode()}</KID></DATA></WRMHEADER>"
+    ).encode("utf-16-le")
+    record = struct.pack("<HH", 1, len(xml)) + xml
+    playready_header = base64.b64encode(struct.pack("<IH", 6 + len(record), 1) + record).decode()
+
+    manifest = manifest_payload()
+    for group in manifest["video_tracks"]:
+        group["drmHeader"]["bytes"] = playready_header
+    for group in manifest["video_tracks"]:
+        for stream in group["streams"]:
+            stream["drmHeaderId"] = kid_hex
+
+    service = make_service(msl=FakeMsl(manifest))
+    service.cdm.is_playready = True
+
+    tracks = service._tracks_from_manifest(manifest, Language.get("en"))
+
+    video = tracks.videos[0]
+    assert len(video.drm) == 1
+    assert type(video.drm[0]).__name__ == "PlayReady"
+    assert UUID(kid_hex) in video.drm[0].kids
+
+
+def test_get_playready_license_accepts_a_str_challenge() -> None:
+    """pyplayready returns a str challenge; MSL needs bytes or the request raises TypeError."""
+    msl = FakeMsl([{"licenseResponseBase64": "pr-b64"}])
+    service = make_service(msl=msl)
+    service.cdm.is_playready = True
+    title = Movie(id_="80057281", service=NF, name="Test", data={"id": 80057281})
+    track = SimpleNamespace(data={"license_url": "https://netflix.test/lic"})
+
+    result = service.get_playready_license(challenge="<soap:Envelope/>", title=title, track=track)
+
+    assert result == "pr-b64"
+
+
 def test_get_tracks_maps_manifest_and_preserves_license_context(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(Video.Codec, "from_netflix_profile", raising=False)
     monkeypatch.delattr(Audio.Codec, "from_netflix_profile", raising=False)
@@ -1424,18 +1467,36 @@ def test_authenticate_without_a_cdm_needs_browser_cookies() -> None:
     credential = Credential("user@example.test", "password")
 
     with patch.object(NF, "_authenticate_android") as android:
-        with pytest.raises(ValueError, match="requires a Widevine CDM; search without one needs NetflixId"):
+        with pytest.raises(
+            ValueError, match="requires a Widevine or PlayReady CDM; search without one needs NetflixId"
+        ):
             service.authenticate(None, credential)
 
     android.assert_not_called()
     assert service.session.post_calls == []
 
 
-def test_authenticate_rejects_a_cdm_that_is_not_widevine() -> None:
+def test_authenticate_accepts_a_playready_cdm() -> None:
     service = make_service()
     service.cdm.is_playready = True
 
-    with pytest.raises(ValueError, match="Netflix currently requires a Widevine CDM"):
+    with (
+        patch("NF.playback.MslClient.handshake") as handshake,
+        patch("NF.playback.create_playready_manifest_challenge", return_value="pr-b64"),
+    ):
+        service.authenticate(_web_cookie_jar(), None)
+
+    assert isinstance(service._playback, WebPlayback)
+    assert service._playback.playready_challenge == "pr-b64"
+    handshake.assert_called_once()
+
+
+def test_authenticate_rejects_a_cdm_that_is_neither_widevine_nor_playready() -> None:
+    service = make_service()
+    service.cdm.is_playready = False
+    service.cdm.drm = "clearkey"
+
+    with pytest.raises(ValueError, match="Netflix currently requires a Widevine or PlayReady CDM"):
         service.authenticate(_web_cookie_jar(), None)
 
 
@@ -1444,7 +1505,7 @@ def test_requesting_tracks_without_a_cdm_fails_before_the_manifest_request() -> 
     service.authenticate(_web_cookie_jar(), None)
     title = Movie(id_="80057281", service=NF, name="Test", data={"id": 80057281})
 
-    with pytest.raises(ValueError, match="Netflix currently requires a Widevine CDM"):
+    with pytest.raises(ValueError, match="Netflix currently requires a Widevine or PlayReady CDM"):
         service.get_tracks(title)
 
     assert service.session.post_calls == []

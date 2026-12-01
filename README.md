@@ -148,10 +148,17 @@ Registered-device UHD and HDR flows are outside the current implementation.
 
 ### NF
 
-NF uses browser cookies for the Widevine H.264 SDR web-player path.
+NF takes either a Widevine or a PlayReady CDM, so both paths stay available.
+
+With a **PlayReady** CDM it sends a PlayReady manifest challenge and Netflix returns the full ladder, offering up to 2160p HEVC where the account allows it. The 2160p stream is confirmed to be offered; licensing and decrypting it is not yet verified.
+With a **Widevine** CDM it keeps the older web-player path, which Netflix caps at 540p for cookie sign-in (it drops every stream above that with `playapi-535`). Account credentials still reach 1080p through the Android path, which needs a Widevine CDM.
+
 Account credentials bootstrap the Android Widevine path, which requests separate SD and HD manifests and also probes the HEVC UHD ladder when a Widevine L1 CDM is selected.
-Fresh L1 probes reached the UHD request but Netflix capped the exported device path below HD, so 2160p availability remains unverified.
-HDR, Dolby Vision, PlayReady, and partially hydrated tracks are outside the current implementation.
+That path needs a Widevine CDM, so with only a PlayReady CDM, authenticate with browser cookies.
+HDR and Dolby Vision profile requests, and partially hydrated tracks, are outside the current implementation.
+
+Netflix rate-limits manifest and licence requests per account. The reference client recommends at most ten 4K requests per two hours; exceeding it drops the account to 540p for a while.
+See [docs/netflix-4k.md](docs/netflix-4k.md) for the plain-English setup and troubleshooting guide.
 
 ### HMAX
 
