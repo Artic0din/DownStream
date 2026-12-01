@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import os
 import stat
 from collections.abc import Callable
@@ -1342,6 +1343,144 @@ def test_get_titles_accepts_current_generic_episode_labels() -> None:
 
     assert titles[0].number == 1
     assert titles[0].name is None
+
+
+def test_get_titles_falls_back_to_image_alt_tag_episode_number() -> None:
+    payload = series_payload()
+    season_one_items = payload["items"][0]["items"][0]["items"][0]["items"]
+    card_image_episode = episode_container("BCOP-CLIP-A", 4, "Shark Patrol")
+    card_image_episode["cardData"]["title"] = "Shark Patrol"
+    card_image_episode["cardData"]["image"] = {"altTag": "Beach Cops S01E04"}
+    episode_image_episode = episode_container("BCOP01-099", 5, "Rip Current")
+    episode_image_episode["cardData"]["title"] = "Rip Current"
+    episode_image_episode["image"] = {"altTag": "Beach Cops S1 E5"}
+    season_one_items.extend([card_image_episode, episode_image_episode])
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/beach-cops",
+        title_path="beach-cops",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    by_id = {title.id: (title.season, title.number, title.name) for title in titles}
+    assert by_id["BCOP-CLIP-A"] == (1, 4, "Shark Patrol")
+    assert by_id["BCOP01-099"] == (1, 5, "Rip Current")
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected_number"),
+    [
+        ("NCIS01-004", 4),
+        ("BCOP-S01E07", 7),
+        ("S1E8", 8),
+    ],
+)
+def test_get_titles_falls_back_to_catalogue_number_episode_patterns(
+    identifier: str,
+    expected_number: int,
+) -> None:
+    payload = series_payload()
+    season_one_items = payload["items"][0]["items"][0]["items"][0]["items"]
+    episode = episode_container(identifier, expected_number, "Special Patrol")
+    episode["cardData"]["title"] = "Special Patrol"
+    season_one_items.append(episode)
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    matched = next(title for title in titles if title.id == identifier)
+    assert (matched.season, matched.number, matched.name) == (1, expected_number, "Special Patrol")
+
+
+def test_get_titles_falls_back_to_leading_episode_number_in_title() -> None:
+    payload = series_payload()
+    season_one_items = payload["items"][0]["items"][0]["items"][0]["items"]
+    episode = episode_container("BCOP-CLIP", 4, "Unnamed")
+    episode["cardData"]["title"] = "4. "
+    season_one_items.append(episode)
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    titles = service.get_titles()
+
+    matched = next(title for title in titles if title.id == "BCOP-CLIP")
+    assert (matched.season, matched.number, matched.name) == (1, 4, None)
+
+
+def test_get_titles_skips_unmatched_episode_card_with_warning_and_returns_valid_episodes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    payload = series_payload()
+    season_one_items = payload["items"][0]["items"][0]["items"][0]["items"]
+    odd_episode = episode_container("https://evil.example/item?token=id-secret-token", 99, "Sneak Peek")
+    odd_episode["cardData"]["title"] = "Sneak Peek"
+    odd_episode["cardData"]["image"] = {
+        "altTag": "NCIS",
+        "url": "https://images.example/sneak-peek.jpg?token=secret-token",
+    }
+    season_one_items.append(odd_episode)
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="SEVEN"):
+        titles = service.get_titles()
+
+    assert [title.id for title in titles] == ["NCIS01-001", "NCIS01-002", "NCIS01-003", "NCIS02-001"]
+    assert any(
+        record.levelno == logging.WARNING
+        and "Skipped 7plus episode in season 1: could not determine episode number" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "images.example" not in caplog.text
+    assert "evil.example" not in caplog.text
+    assert "secret-token" not in caplog.text
+    assert "id-secret-token" not in caplog.text
+
+
+def test_get_titles_raises_when_all_episode_cards_are_skipped(caplog: pytest.LogCaptureFixture) -> None:
+    payload = series_payload()
+    odd_episode = episode_container("NCIS-EXTRA", 99, "Sneak Peek")
+    odd_episode["cardData"]["title"] = "Sneak Peek"
+    payload["items"][0]["items"][0]["items"] = [
+        {
+            "componentData": {"componentType": "SeasonContainer"},
+            "seasonTitle": "1",
+            "items": [odd_episode],
+        }
+    ]
+    service = make_service(
+        payload,
+        title="https://7plus.com.au/ncis",
+        title_path="ncis",
+        episode_id=None,
+    )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="SEVEN"),
+        pytest.raises(ValueError, match="7plus returned no series episodes"),
+    ):
+        service.get_titles()
+
+    assert any(
+        record.levelno == logging.WARNING
+        and "Skipped 7plus episode in season 1: could not determine episode number" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_get_titles_rejects_malformed_series_catalogue() -> None:

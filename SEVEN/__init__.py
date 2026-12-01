@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 import time
 import uuid
@@ -22,7 +23,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_string
 from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -56,6 +57,12 @@ class SEVEN(Service):
     ANONYMOUS_SEARCH = True
     EPISODE_TITLE = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.+)$")
     GENERIC_EPISODE_TITLE = re.compile(r"^Episode\s+(?P<number>\d+)\s*-\s*.+$")
+    ALT_TAG_EPISODE = re.compile(r"\bS\d+\s*E(?P<number>\d+)\b", re.IGNORECASE)
+    CATALOGUE_EPISODE_PATTERNS = (
+        re.compile(r"S\d{1,4}[-_]?E(?P<number>\d{1,4})(?:$|[^0-9])", re.IGNORECASE),
+        re.compile(r"^(?:[A-Za-z0-9]*?[A-Za-z][-_]?)?\d{1,4}[-_](?P<number>\d{1,4})$"),
+    )
+    LEADING_EPISODE_NUMBER = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.*)$", re.DOTALL)
 
     @staticmethod
     @click.command(name="SEVEN", short_help="https://7plus.com.au", help=__doc__)
@@ -548,6 +555,62 @@ class SEVEN(Service):
         }
 
     @classmethod
+    def _alt_tag_episode_number(cls, episode: JsonObject, card: JsonObject) -> int | None:
+        for container in (card, episode):
+            image = container.get("image")
+            if isinstance(image, dict):
+                alt_tag = optional_string(image.get("altTag"))
+                if alt_tag is not None:
+                    match = cls.ALT_TAG_EPISODE.search(alt_tag)
+                    if match:
+                        return int(match.group("number"))
+        return None
+
+    @classmethod
+    def _catalogue_episode_number(cls, identifier: str) -> int | None:
+        for pattern in cls.CATALOGUE_EPISODE_PATTERNS:
+            match = pattern.search(identifier)
+            if match:
+                return int(match.group("number"))
+        return None
+
+    @classmethod
+    def _parse_episode_card(
+        cls,
+        episode: JsonObject,
+        card: JsonObject,
+        identifier: str,
+    ) -> tuple[int, str | None] | None:
+        raw_title = card.get("title")
+        if raw_title is not None and not isinstance(raw_title, str):
+            raise ValueError("7plus returned invalid episode title")
+        card_title = raw_title.strip() if raw_title is not None else ""
+
+        title_match = cls.EPISODE_TITLE.fullmatch(card_title)
+        if title_match:
+            return int(title_match.group("number")), title_match.group("name")
+
+        generic_match = cls.GENERIC_EPISODE_TITLE.fullmatch(card_title)
+        if generic_match:
+            return int(generic_match.group("number")), None
+
+        leading_match = cls.LEADING_EPISODE_NUMBER.fullmatch(card_title)
+        fallback_name = (leading_match.group("name").strip() or None) if leading_match else (card_title or None)
+
+        alt_number = cls._alt_tag_episode_number(episode, card)
+        if alt_number is not None:
+            return alt_number, fallback_name
+
+        catalogue_number = cls._catalogue_episode_number(identifier)
+        if catalogue_number is not None:
+            return catalogue_number, fallback_name
+
+        if leading_match:
+            return int(leading_match.group("number")), fallback_name
+
+        return None
+
+    @classmethod
     def series_titles(cls, content: JsonObject, selector: JsonObject) -> Series:
         series_title = require_string(content.get("title"), "series title")
         episodes: list[Episode] = []
@@ -565,17 +628,14 @@ class SEVEN(Service):
                     identifier,
                 )
                 card = require_object(episode.get("cardData"), "episode card data")
-                card_title = require_string(card.get("title"), "episode title").strip()
-                title_match = cls.EPISODE_TITLE.fullmatch(card_title)
-                if title_match:
-                    number = int(title_match.group("number"))
-                    name = title_match.group("name")
-                else:
-                    generic_match = cls.GENERIC_EPISODE_TITLE.fullmatch(card_title)
-                    if not generic_match:
-                        raise ValueError("7plus returned invalid episode title")
-                    number = int(generic_match.group("number"))
-                    name = None
+                parsed = cls._parse_episode_card(episode, card, identifier)
+                if parsed is None:
+                    logging.getLogger("SEVEN").warning(
+                        "Skipped 7plus episode in season %s: could not determine episode number",
+                        season_number,
+                    )
+                    continue
+                number, name = parsed
                 description = card.get("synopsis")
                 if description is not None and not isinstance(description, str):
                     raise ValueError("7plus returned invalid synopsis")
