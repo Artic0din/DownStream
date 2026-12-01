@@ -25,7 +25,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
 import retry_log_filter  # noqa: F401
 from provider_http import clone_session
 from session_files import SessionStore, ensure_user_present
@@ -35,6 +35,7 @@ from .pairing import DevicePairing, PairedSession, RefreshDeniedError
 
 ACCESS_TOKEN_GUARD = 60
 AIR_DATE_ZONE = ZoneInfo("Australia/Melbourne")
+IMAGE_SIZE_PREFERENCE = ("w1280", "w768", "w1920", "w480", "w384", "w362", "w320")
 _PAYLOAD = PayloadValidator("9Now")
 
 
@@ -320,7 +321,24 @@ class NINE(Service):
                     description=description if isinstance(description, str) else None,
                     label=label,
                     url=url,
+                    image=self._image_url(item.get("image")),
                 )
+
+    @staticmethod
+    def _image_url(image: object) -> str | None:
+        if not isinstance(image, dict):
+            return None
+        for bucket_key in ("sizes", "webpSizes"):
+            sizes = image.get(bucket_key)
+            if not isinstance(sizes, dict):
+                continue
+            for size_key in IMAGE_SIZE_PREFERENCE:
+                if (url := optional_https_url(sizes.get(size_key))) is not None:
+                    return url
+            for value in sizes.values():
+                if (url := optional_https_url(value)) is not None:
+                    return url
+        return None
 
     def get_titles(self) -> Titles_T:
         # Episode URLs match on scheme/host/path only: a browser-copied player
@@ -351,7 +369,10 @@ class NINE(Service):
             raise ValueError(f"9Now show not found: {show}")
         response.raise_for_status()
 
-        seasons = self._mapping(response.json(), "show data").get("seasons") or []
+        show_payload = self._mapping(response.json(), "show data")
+        show_tv_series = show_payload.get("tvSeries")
+        show_cover_url = self._image_url(show_tv_series.get("image")) if isinstance(show_tv_series, dict) else None
+        seasons = show_payload.get("seasons") or []
         if not isinstance(seasons, list):
             raise ValueError("9Now season list is invalid")
 
@@ -365,7 +386,10 @@ class NINE(Service):
             # paginate with `skip` if a season ever exceeds it.
             season_response = self._provider_get(season_template.format(show=show, season=season_slug))
             season_response.raise_for_status()
-            titles += self._season_episodes(self._mapping(season_response.json(), "season episodes"))
+            titles += self._season_episodes(
+                self._mapping(season_response.json(), "season episodes"),
+                fallback_series_cover_url=show_cover_url,
+            )
 
         if not titles:
             raise ValueError("9Now show has no available episodes")
@@ -383,11 +407,16 @@ class NINE(Service):
             instant = instant.replace(tzinfo=timezone.utc)
         return instant.astimezone(AIR_DATE_ZONE).date().isoformat()
 
-    def _season_episodes(self, payload: dict[str, Any]) -> list[Episode]:
+    def _season_episodes(
+        self, payload: dict[str, Any], *, fallback_series_cover_url: str | None = None
+    ) -> list[Episode]:
         series = self._mapping(payload.get("tvSeries"), "series data")
         season = self._mapping(payload.get("season"), "season data")
         episode_list = self._mapping(payload.get("episodes"), "episode list").get("items")
         series_name = self._text(series.get("name"), "series name")
+        series_cover_url = (
+            self._image_url(series.get("image")) or self._image_url(season.get("image")) or fallback_series_cover_url
+        )
         season_number = season.get("seasonNumber")
         if not isinstance(season_number, int):
             raise ValueError("9Now season number is missing or invalid")
@@ -436,7 +465,11 @@ class NINE(Service):
                     name=name,
                     year=int(air_day[:4]) if air_day and re.match(r"^\d{4}", air_day) else None,
                     language=Language.get("en-AU"),
-                    data={"brightcove_id": brightcove_id},
+                    data=with_artwork(
+                        {"brightcove_id": brightcove_id},
+                        cover_url=self._image_url(episode.get("image")),
+                        series_cover_url=series_cover_url,
+                    ),
                     description=description,
                     air_date=air_day,
                 )

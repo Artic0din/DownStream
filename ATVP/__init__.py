@@ -26,7 +26,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
-from payloads import JsonObject, PayloadValidator, parse_secure_url
+from payloads import JsonObject, PayloadValidator, optional_https_url, optional_int, parse_secure_url, with_artwork
 import retry_log_filter  # noqa: F401
 
 
@@ -313,7 +313,43 @@ class ATVP(Service):
                     title=require_string(item.get("title"), "search result title"),
                     label=" · ".join(filter(None, (str(year) if year is not None else None, source))) or None,
                     url=result_url,
+                    image=self._image_url(
+                        item,
+                        ("shelfItemImage", "posterArt", "contentImage", "contentImage16X9", "shelfImageBackground"),
+                    ),
                 )
+
+    @staticmethod
+    def _image_url(container: object, preferred_keys: tuple[str, ...]) -> str | None:
+        if not isinstance(container, dict):
+            return None
+        images = container.get("images")
+        if not isinstance(images, dict):
+            return None
+        max_width = 800
+        for key in preferred_keys:
+            entry = images.get(key)
+            if not isinstance(entry, dict):
+                continue
+            template = entry.get("url")
+            if not isinstance(template, str) or not template:
+                continue
+            width = optional_int(entry.get("width"), minimum=1)
+            height = optional_int(entry.get("height"), minimum=1)
+            if width is not None and height is not None:
+                if width > max_width:
+                    target_w = max_width
+                    target_h = max(1, round(height * max_width / width))
+                else:
+                    target_w, target_h = width, height
+            else:
+                target_w, target_h = max_width, 450
+            resolved = template.replace("{w}", str(target_w)).replace("{h}", str(target_h)).replace("{f}", "jpg")
+            if "{" in resolved or "}" in resolved:
+                continue
+            if (url := optional_https_url(resolved)) is not None:
+                return url
+        return None
 
     @staticmethod
     def _parse_playables(data: JsonObject, *, allow_missing: bool = False) -> list[JsonObject]:
@@ -439,6 +475,7 @@ class ATVP(Service):
                 title=require_string(attributes.get("name"), "purchase title"),
                 label=f"Purchased {kind}",
                 url=content.get("url") if isinstance(content.get("url"), str) else None,
+                image=self._image_url(content, ("posterArt", "shelfItemImage", "contentImage", "contentImage16X9")),
             )
 
     def _lookup_purchase_ids(self, adam_ids: list[str]) -> dict[str, JsonObject]:
@@ -528,7 +565,12 @@ class ATVP(Service):
                         name=require_string(movie.get("title"), "movie title"),
                         year=self._year(movie),
                         language=self._language(movie),
-                        data=movie,
+                        data=with_artwork(
+                            movie,
+                            cover_url=self._image_url(
+                                movie, ("posterArt", "contentImage", "contentImage16X9", "contentImageTall")
+                            ),
+                        ),
                         description=self._description(movie),
                     )
                 ]
@@ -552,6 +594,9 @@ class ATVP(Service):
             raise ValueError("Apple TV+ returned invalid show type")
         if entitled_ids is not None and not entitled_ids:
             return []
+        series_cover_url = self._image_url(
+            show, ("posterArt", "showPosterArt", "contentImage", "contentImage16X9", "contentImageTall")
+        )
         url = self._endpoint("episodes", api=self.api_base, id=self.title_id)
         episodes: list[Episode] = []
         fetched = 0
@@ -582,17 +627,18 @@ class ATVP(Service):
                     raise ValueError("Apple TV+ returned an episode from another show")
                 fetched += 1
                 if entitled_ids is None or episode.get("seasonId") in entitled_ids or episode.get("id") in entitled_ids:
-                    episodes.append(self._episode(episode))
+                    episodes.append(self._episode(episode, series_cover_url=series_cover_url))
             offset += self.PAGE_SIZE
         if fetched != total:
             raise ValueError(f"Apple TV+ returned {fetched} of {total} episodes")
         return episodes
 
-    def _episode(self, payload: JsonObject) -> Episode:
+    def _episode(self, payload: JsonObject, *, series_cover_url: str | None = None) -> Episode:
         season = payload.get("seasonNumber")
         number = payload.get("episodeNumber")
         if not isinstance(season, int) or not isinstance(number, int):
             raise ValueError("Apple TV+ returned invalid episode numbering")
+        resolved_series_cover = series_cover_url or self._image_url(payload, ("showPosterArt",))
         return Episode(
             id_=require_string(payload.get("id"), "episode identity"),
             service=self.__class__,
@@ -602,7 +648,11 @@ class ATVP(Service):
             name=require_string(payload.get("title"), "episode title"),
             year=self._year(payload),
             language=self._language(payload),
-            data=payload,
+            data=with_artwork(
+                payload,
+                cover_url=self._image_url(payload, ("posterArt", "contentImage16X9", "contentImage")),
+                series_cover_url=resolved_series_cover,
+            ),
             description=self._description(payload),
         )
 

@@ -12,6 +12,7 @@ endpoints:
   rail: "https://ruleset-rail-router.discovery.indazn.com/jp/v1/Rail"
   search: "https://search-binge.discovery.indazn.com/v1/search"
   event: "https://event.discovery.indazn.com/jp/v7/Event"
+  image: "https://image.discovery.indazn.com/jp/v2/jp/image?id={id}&quality=85"
   playback: "https://api.playback.indazn.com/v5/Playback"
   refresh: "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
   concurrency: "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock"

@@ -30,7 +30,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
-from payloads import JsonObject, PayloadValidator, parse_secure_url
+from payloads import JsonObject, PayloadValidator, optional_https_url, parse_secure_url, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -43,6 +43,18 @@ require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
 _PLAYBACK_AUTH_REJECTIONS = {"invalidauthtoken", "invalidtoken"}
+POSTER_IMAGE_KEYS = (
+    "showtitle2x3",
+    "showtitle3x4",
+    "3x4",
+    "showtitle4x3",
+    "4x3",
+    "showtitle16x9",
+    "16x9",
+    "showtitle1x1",
+    "1x1",
+    "2x1",
+)
 
 
 class _NoRedirectSession(requests.Session):
@@ -389,13 +401,27 @@ class HAYU(Service):
                 description=result.get("description") if isinstance(result.get("description"), str) else None,
                 label="show",
                 url=f"https://www.hayu.com/show/{show_id}",
+                image=self._show_image(result),
             )
+
+    @staticmethod
+    def _show_image(container: object) -> str | None:
+        if not isinstance(container, dict):
+            return None
+        images = container.get("images")
+        if not isinstance(images, dict):
+            return None
+        for key in POSTER_IMAGE_KEYS:
+            if (url := optional_https_url(images.get(key))) is not None:
+                return url
+        return None
 
     def get_titles(self) -> Titles_T:
         if self.content_type == "query":
             raise ValueError(f"Hayu titles must be a show, season, or episode URL, not a search query: {self.title!r}")
+        series_cover_url: str | None = None
         if self.content_type == "show":
-            show_title, language, items = self.show_metadata(self.content_id)
+            show_title, language, series_cover_url, items = self.show_metadata(self.content_id)
         elif self.content_type == "season":
             items = self.season_items(self.content_id)
             first_episode = next((item for item in items if self.is_episode(item)), None)
@@ -403,36 +429,45 @@ class HAYU(Service):
                 raise ValueError("Hayu returned a season with no episodes")
             show_title, show_id = self.episode_show(identifier(first_episode.get("id"), "episode ID"))
             try:
-                language = self.show_language(show_id)
+                language, series_cover_url = self.show_details(show_id)
             except (RequestException, ValueError):
                 # The season and its episodes are already in hand: a failed show-page
-                # lookup costs the language, not the listing.
+                # lookup costs the language and poster, not the listing.
                 language = None
+                series_cover_url = None
         else:
             episode = self.episode(self.content_id)
             show = require_object(episode.get("show"), "episode show")
-            show_title, language, items = self.show_metadata(identifier(show.get("id"), "episode show ID"))
-        episodes = [self.episode_title(item, show_title, language) for item in items if self.is_episode(item)]
+            show_title, language, series_cover_url, items = self.show_metadata(
+                identifier(show.get("id"), "episode show ID")
+            )
+        episodes = [
+            self.episode_title(item, show_title, language, series_cover_url=series_cover_url)
+            for item in items
+            if self.is_episode(item)
+        ]
         if not episodes:
             # An empty listing reads as "no titles" to the scheduler, which then skips the show without an error.
             raise ValueError(f"Hayu returned no episodes for {show_title}")
         return Series(episodes)
 
-    def show_metadata(self, show_id: str) -> tuple[str, Language | None, list[JsonObject]]:
+    def show_metadata(self, show_id: str) -> tuple[str, Language | None, str | None, list[JsonObject]]:
         payload = self.show_payload(show_id)
         header = require_object(payload.get("header"), "show header")
         show = require_object(header.get("show"), "show")
         show_title = require_string(show.get("title"), "show title")
         language = self.availability_language(show)
+        series_cover_url = self._show_image(show)
         items: list[JsonObject] = []
         for season in require_list(payload.get("seasons"), "show seasons"):
             entry = require_object(season, "show season")
             items.extend(self.season_items(identifier(entry.get("id"), "season ID")))
-        return show_title, language, items
+        return show_title, language, series_cover_url, items
 
-    def show_language(self, show_id: str) -> Language | None:
+    def show_details(self, show_id: str) -> tuple[Language | None, str | None]:
         header = require_object(self.show_payload(show_id).get("header"), "show header")
-        return self.availability_language(require_object(header.get("show"), "show"))
+        show = require_object(header.get("show"), "show")
+        return self.availability_language(show), self._show_image(show)
 
     @staticmethod
     def availability_language(show: JsonObject) -> Language | None:
@@ -485,7 +520,14 @@ class HAYU(Service):
         # isAvailable is an auth-state flag (false for every item when anonymous), not a filter.
         return item.get("subtype") == "episode" and item.get("isTrailer") is not True
 
-    def episode_title(self, item: JsonObject, show_title: str, language: Language | None) -> Episode:
+    def episode_title(
+        self,
+        item: JsonObject,
+        show_title: str,
+        language: Language | None,
+        *,
+        series_cover_url: str | None = None,
+    ) -> Episode:
         return Episode(
             id_=identifier(item.get("id"), "episode ID"),
             service=self.__class__,
@@ -494,12 +536,16 @@ class HAYU(Service):
             number=require_int(item.get("tvSeasonEpisodeNumber"), "episode number"),
             name=item.get("episodeTitle") if isinstance(item.get("episodeTitle"), str) else None,
             language=language,
-            data={
-                "media_url": require_string(item.get("mediaUrl"), "episode media URL"),
-                # The title carries its own provenance so a cache hit, which never
-                # runs get_titles, knows the language was inferred.
-                "language_inferred": language is not None,
-            },
+            data=with_artwork(
+                {
+                    "media_url": require_string(item.get("mediaUrl"), "episode media URL"),
+                    # The title carries its own provenance so a cache hit, which never
+                    # runs get_titles, knows the language was inferred.
+                    "language_inferred": language is not None,
+                },
+                cover_url=item.get("image"),
+                series_cover_url=series_cover_url,
+            ),
         )
 
     def get_tracks(self, title: Title_T) -> Tracks:

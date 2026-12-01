@@ -2216,3 +2216,108 @@ def test_endpoint_rejects_unsafe_configured_urls(unsafe_url: str) -> None:
     with pytest.raises(ValueError, match="Disney\\+ returned invalid graphql endpoint"):
         service._endpoint("graphql")
     assert session.calls == []
+
+
+def test_artwork_is_populated_across_search_series_and_movie() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    good_sr = search_result("Andor", "11111111-1111-1111-1111-111111111111")
+    good_sr["visuals"]["artwork"] = {
+        "standard": {"tile": {"0.67": {"imageId": "019b967d-f5c7-7d2d-83dc-2cc0312747dd"}}}
+    }
+    bad_sr = search_result("Broken", "22222222-2222-2222-2222-222222222222")
+    bad_sr["visuals"]["artwork"] = {"standard": {"tile": {"0.67": {"imageId": "../bad"}}}}
+    search_sess = FakeSession(
+        {("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/search"): search_response(good_sr, bad_sr)}
+    )
+    results = list(service_with(search_sess, "andor").search())
+    assert results[0].image == (
+        "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
+        "019b967d-f5c7-7d2d-83dc-2cc0312747dd/compose?aspectRatio=0.67&format=jpeg&width=600"
+    )
+    assert results[1].image is None
+
+    show_id = "11111111-1111-1111-1111-111111111111"
+    series_resp = FakeResponse(
+        payload={
+            "data": {
+                "page": {
+                    "visuals": {"artwork": {"standard": {"tile": {"0.67": {"imageId": "show-poster-id-1"}}}}},
+                    "containers": [
+                        {"type": "details", "visuals": {"title": "Andor"}},
+                        {"type": "episodes", "seasons": [{"id": "season-1"}]},
+                    ],
+                }
+            }
+        }
+    )
+    season_resp = FakeResponse(
+        payload={
+            "data": {
+                "season": {
+                    "items": [
+                        {
+                            "id": "ep-1001",
+                            "visuals": {
+                                "seasonNumber": 1,
+                                "episodeNumber": 1,
+                                "episodeTitle": "Kassa",
+                                "artwork": {"standard": {"thumbnail": {"1.78": {"imageId": "ep-still-id-1"}}}},
+                            },
+                            "actions": [playback_action("res-1", "avail-1")],
+                        }
+                    ],
+                    "pagination": {"hasMore": False, "currentOffset": 0, "totalCount": 1},
+                }
+            }
+        }
+    )
+    series_sess = FakeSession(
+        {
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{show_id}"): series_resp,
+            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/season/season-1"): season_resp,
+            ("GET", "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/avail-1"): player_experience(
+                "en"
+            ),
+        }
+    )
+    serialized_ep = serialize_title(service_with(series_sess, show_id).get_titles()[0])
+    assert serialized_ep["cover_url"] == (
+        "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
+        "ep-still-id-1/compose?aspectRatio=1.78&format=jpeg&width=1280"
+    )
+    assert serialized_ep["series_cover_url"] == (
+        "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
+        "show-poster-id-1/compose?aspectRatio=0.67&format=jpeg&width=600"
+    )
+
+    movie_id = "5f055dc5-cc07-43f2-839e-bf073b16a823"
+    movie_resp = FakeResponse(
+        payload={
+            "data": {
+                "page": {
+                    "visuals": {"artwork": {"standard": {"tile": {"0.67": {"imageId": "movie-poster-id-1"}}}}},
+                    "containers": [
+                        {
+                            "type": "details",
+                            "visuals": {"title": "Soul"},
+                            "actions": [playback_action("movie-res", "movie-avail")],
+                        }
+                    ],
+                }
+            }
+        }
+    )
+    movie_sess = FakeSession(
+        {
+            ("GET", f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{movie_id}"): movie_resp,
+            (
+                "GET",
+                "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/movie-avail",
+            ): player_experience("en"),
+        }
+    )
+    assert serialize_title(service_with(movie_sess, movie_id).get_titles()[0])["cover_url"] == (
+        "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
+        "movie-poster-id-1/compose?aspectRatio=0.67&format=jpeg&width=600"
+    )

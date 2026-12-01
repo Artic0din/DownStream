@@ -27,7 +27,7 @@ from unshackle.core.session import RnetResponse, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
-from payloads import JsonObject, PayloadValidator, jwt_expiry
+from payloads import JsonObject, PayloadValidator, jwt_expiry, optional_https_url, with_artwork
 from provider_http import ProviderRequestError, clone_session, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import (
@@ -46,6 +46,8 @@ _PAYLOAD = PayloadValidator("Binge")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
+DEFAULT_IMAGE_ENDPOINT = "https://image.discovery.indazn.com/jp/v2/jp/image?id={id}&quality=85"
+IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 # Seconds before a token's expiry at which it is refreshed.
 _TOKEN_EXPIRY_MARGIN_SECONDS = 60
@@ -570,7 +572,25 @@ class BINGE(Service):
     def _parse_title(self) -> tuple[str, bool]:
         return self._parse_title_value(self.title)
 
-    def _title_from(self, item: JsonObject) -> Episode | Movie:
+    def _image_url(self, container: object, preferred_keys: tuple[str, ...]) -> str | None:
+        if not isinstance(container, dict):
+            return None
+        endpoints = self.config.get("endpoints") if isinstance(self.config, dict) else None
+        template = endpoints.get("image") if isinstance(endpoints, dict) else None
+        if not isinstance(template, str) or "{id}" not in template:
+            template = DEFAULT_IMAGE_ENDPOINT
+        for key in preferred_keys:
+            entry = container.get(key)
+            if not isinstance(entry, dict):
+                continue
+            image_id = entry.get("Id")
+            if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
+                continue
+            if (url := optional_https_url(template.format(id=image_id))) is not None:
+                return url
+        return None
+
+    def _title_from(self, item: JsonObject, *, series_cover_url: str | None = None) -> Episode | Movie:
         asset_id = require_string(item.get("AssetId"), "asset ID")
         item_type = item.get("Type")
         if item_type == "Episode":
@@ -581,6 +601,7 @@ class BINGE(Service):
             episode_number = episode.get("EpisodeNumber")
             if not isinstance(season_number, int) or not isinstance(episode_number, int):
                 raise ValueError("Binge returned invalid episode numbering")
+            resolved_series_cover = series_cover_url or self._image_url(event, ("PortraitImage", "Image"))
             return Episode(
                 id_=asset_id,
                 service=self.__class__,
@@ -590,7 +611,11 @@ class BINGE(Service):
                 name=require_string(item.get("Title"), "episode title"),
                 year=event.get("ReleaseYear"),
                 language=None,
-                data=item,
+                data=with_artwork(
+                    item,
+                    cover_url=self._image_url(item, ("Image", "PortraitImage")),
+                    series_cover_url=resolved_series_cover,
+                ),
                 description=item.get("Description") if isinstance(item.get("Description"), str) else None,
             )
         if item_type == "Movie":
@@ -600,7 +625,7 @@ class BINGE(Service):
                 name=require_string(item.get("Title"), "movie title"),
                 year=item.get("ReleaseYear"),
                 language=None,
-                data=item,
+                data=with_artwork(item, cover_url=self._image_url(item, ("PortraitImage", "Image"))),
                 description=item.get("Synopsis") if isinstance(item.get("Synopsis"), str) else None,
             )
         raise ValueError("Binge asset is not a movie or episode")
@@ -651,6 +676,7 @@ class BINGE(Service):
             label="Movie" if item_type == "Movie" else "TV Show",
             url=url,
             description=description,
+            image=self._image_url(item, ("PortraitImage", "Image")),
         )
 
     def get_titles(self) -> Titles_T:
@@ -678,6 +704,7 @@ class BINGE(Service):
         if item.get("Type") != "Show":
             raise ValueError("Binge asset is not a supported show or movie")
 
+        series_cover_url = self._image_url(item, ("PortraitImage", "Image"))
         seasons = self._tiles(self._rail("Seasons", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}"))
         episodes: list[Episode] = []
         for season in seasons:
@@ -690,7 +717,7 @@ class BINGE(Service):
             )
             for episode in season_episodes:
                 if episode.get("Type") == "Episode":
-                    episodes.append(cast(Episode, self._title_from(episode)))
+                    episodes.append(cast(Episode, self._title_from(episode, series_cover_url=series_cover_url)))
         if not episodes:
             raise ValueError("Binge returned no available episodes")
         return Series(episodes)

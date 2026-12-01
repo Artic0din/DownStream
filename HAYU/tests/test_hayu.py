@@ -2791,3 +2791,64 @@ def test_jwt_expiration_rejects_non_object_payload_and_non_finite_exp() -> None:
         HAYU.jwt_expiration(f"header.{list_payload}.signature")
     with pytest.raises(ValueError, match="invalid Gigya JWT expiry"):
         HAYU.jwt_expiration(f"header.{nan_payload}.signature")
+
+
+def test_artwork_is_populated_across_search_show_and_season_paths() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    sp = search_payload()
+    sp["shows"]["items"][0]["images"] = {  # type: ignore[index]
+        "showtitle2x3": "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg",
+        "16x9": "https://loudic.akamaized.net/Show_BDE_16x9.jpg",
+    }
+    sp["shows"]["items"].append(  # type: ignore[attr-defined]
+        {
+            "id": "9999",
+            "title": "Broken",
+            "images": {"showtitle2x3": "http://insecure.example/bad.jpg"},
+        }
+    )
+    query = "portabilityEcho=true&platform=web"
+    search_svc = make_service(
+        {("GET", f"https://api.example/content/search?q=below&{query}"): sp},
+        content_type="query",
+        content_id="below",
+        title="below",
+    )
+    results = list(search_svc.search())
+    assert results[0].image == "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg"
+    assert results[1].image is None
+
+    show = show_payload()
+    show["seasons"] = [{"number": 1, "id": "1111", "isActive": True}]
+    show["header"]["show"]["images"] = {  # type: ignore[index]
+        "showtitle2x3": "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg",
+    }
+    ep = season_item()
+    ep["image"] = "https://loudic.akamaized.net/BelowDeck_S1E1_still.jpg"
+    ep_detail = episode_payload()
+    ep_detail["show"]["id"] = "2021"  # type: ignore[index]
+    show_svc = make_service(
+        {
+            ("GET", f"https://api.example/page/show/2021?{query}"): show,
+            ("GET", f"https://api.example/content/season/1111?{query}"): season_payload(ep),
+        },
+        content_type="show",
+        content_id="2021",
+    )
+    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://loudic.akamaized.net/BelowDeck_S1E1_still.jpg"
+    assert serialized_ep["series_cover_url"] == "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg"
+
+    season_svc = make_service(
+        {
+            ("GET", f"https://api.example/content/season/1111?{query}"): season_payload(ep),
+            ("GET", f"https://api.example/content/episode/{ep['id']}?{query}"): ep_detail,
+            ("GET", f"https://api.example/page/show/2021?{query}"): show,
+        },
+        content_type="season",
+        content_id="1111",
+    )
+    serialized_season_ep = serialize_title(season_svc.get_titles()[0])
+    assert serialized_season_ep["cover_url"] == "https://loudic.akamaized.net/BelowDeck_S1E1_still.jpg"
+    assert serialized_season_ep["series_cover_url"] == "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg"

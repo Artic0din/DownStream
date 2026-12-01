@@ -1813,3 +1813,101 @@ def test_search_result_urls_round_trip_parse_title() -> None:
     for result in service.search():
         assert result.url is not None
         assert NF.parse_title(result.url) == result.id
+
+
+def test_artwork_is_populated_across_search_series_and_movie() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    good_edge = gallery_entity("Show", 80057281, "Stranger Things")
+    good_edge["node"]["contextualArtwork"] = {
+        "artwork": {"url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/search-boxart.jpg"}
+    }
+    bad_edge = gallery_entity("Movie", 80230399, "Extraction")
+    bad_edge["node"]["contextualArtwork"] = {"artwork": {"url": "http://insecure.example/bad.jpg"}}
+    search_svc = make_search_service(FakeResponse(search_page(gallery_section(good_edge, bad_edge))))
+    results = list(search_svc.search())
+    assert results[0].image == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/search-boxart.jpg"
+    assert results[1].image is None
+
+    series_meta = {
+        "video": {
+            "id": 80057281,
+            "type": "show",
+            "title": "Stranger Things",
+            "year": 2016,
+            "boxart": [
+                {"w": 284, "h": 405, "url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/box-sm.jpg"},
+                {"w": 426, "h": 607, "url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/box-lg.jpg"},
+            ],
+            "seasons": [
+                {
+                    "seq": 1,
+                    "episodes": [
+                        {
+                            "id": 80077368,
+                            "seq": 1,
+                            "title": "The Vanishing of Will Byers",
+                            "thumbs": [
+                                {"w": 350, "h": 197, "url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/ep-sm.jpg"}
+                            ],
+                            "stills": [
+                                {
+                                    "w": 1920,
+                                    "h": 1080,
+                                    "url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/ep-hd.jpg",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+    series_svc = make_service(FakeResponse(series_meta))
+    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/ep-hd.jpg"
+    assert serialized_ep["series_cover_url"] == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/box-lg.jpg"
+
+    movie_meta = {
+        "video": {
+            "id": 80230399,
+            "type": "movie",
+            "title": "Extraction",
+            "year": 2020,
+            "boxart": [{"w": 426, "h": 607, "url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-box.jpg"}],
+        }
+    }
+    movie_svc = make_service(FakeResponse(movie_meta))
+    movie_svc.title = "80230399"
+    assert (
+        serialize_title(movie_svc.get_titles()[0])["cover_url"]
+        == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-box.jpg"
+    )
+
+    bad_movie_meta = {
+        "video": {
+            "id": 80230399,
+            "type": "movie",
+            "title": "Extraction",
+            "cover_url": "http://spoofed.example/bad.jpg",
+            "boxart": [{"w": 426, "h": 607, "url": "http://insecure.example/bad.jpg"}],
+        }
+    }
+    bad_movie_svc = make_service(FakeResponse(bad_movie_meta))
+    bad_movie_svc.title = "80230399"
+    assert serialize_title(bad_movie_svc.get_titles()[0])["cover_url"] is None
+
+    stills_only_movie_meta = {
+        "video": {
+            "id": 80230399,
+            "type": "movie",
+            "title": "Extraction",
+            "stills": [{"w": 1280, "h": 720, "url": "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-still.jpg"}],
+        }
+    }
+    stills_only_svc = make_service(FakeResponse(stills_only_movie_meta))
+    stills_only_svc.title = "80230399"
+    assert (
+        serialize_title(stills_only_svc.get_titles()[0])["cover_url"]
+        == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-still.jpg"
+    )

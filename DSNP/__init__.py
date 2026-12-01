@@ -23,9 +23,11 @@ from unshackle.core.utilities import is_close_match
 from payloads import (
     JsonObject,
     PayloadValidator,
+    optional_https_url,
     optional_int as _optional_int,
     optional_string,
     parse_secure_url,
+    with_artwork,
 )
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore
@@ -35,6 +37,22 @@ _PAYLOAD = PayloadValidator("Disney+")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
+DEFAULT_IMAGE_ENDPOINT = (
+    "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
+    "{id}/compose?aspectRatio={aspect_ratio}&format=jpeg&width={width}"
+)
+IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+POSTER_ARTWORK_PATHS = (
+    ("standard", "tile", ("0.67", "0.71", "0.75", "1.00", "1.33", "1.78")),
+    ("standard", "background", ("1.78", "1.33")),
+    ("partner", "tile", ("0.71", "1.78")),
+    ("hero", "background", ("0.67", "1.78")),
+)
+STILL_ARTWORK_PATHS = (
+    ("standard", "thumbnail", ("1.78", "1.33")),
+    ("standard", "tile", ("1.78", "1.33", "0.67")),
+    ("up_next", "background", ("1.78",)),
+)
 
 
 def optional_int(value: object) -> int | None:
@@ -302,7 +320,42 @@ class DSNP(Service):
                     description=self._description(visuals),
                     label=str(year) if year is not None else None,
                     url=f"https://www.disneyplus.com/browse/entity-{entity_id}",
+                    image=self._artwork_url(visuals, POSTER_ARTWORK_PATHS),
                 )
+
+    def _artwork_url(
+        self,
+        visuals: object,
+        preferred_paths: tuple[tuple[str, str, tuple[str, ...]], ...],
+    ) -> str | None:
+        if not isinstance(visuals, dict):
+            return None
+        artwork = visuals.get("artwork")
+        if not isinstance(artwork, dict):
+            return None
+        endpoints = self.config.get("endpoints") if isinstance(self.config, dict) else None
+        template = endpoints.get("image") if isinstance(endpoints, dict) else None
+        if not isinstance(template, str) or "{id}" not in template:
+            template = DEFAULT_IMAGE_ENDPOINT
+        for group_key, kind_key, ratios in preferred_paths:
+            group = artwork.get(group_key)
+            if not isinstance(group, dict):
+                continue
+            kind = group.get(kind_key)
+            if not isinstance(kind, dict):
+                continue
+            for ratio in ratios:
+                entry = kind.get(ratio)
+                if not isinstance(entry, dict):
+                    continue
+                image_id = entry.get("imageId")
+                if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
+                    continue
+                width = 600 if float(ratio) <= 1.0 else 1280
+                url = optional_https_url(template.format(id=image_id, aspect_ratio=ratio, width=width))
+                if url is not None:
+                    return url
+        return None
 
     def get_titles(self) -> Titles_T:
         if not self.ID_RE.fullmatch(self.title_id):
@@ -323,10 +376,13 @@ class DSNP(Service):
             raise ValueError("Disney+ page did not contain title details")
 
         visuals = require_object(details.get("visuals"), "title visuals")
+        page_artwork_url = self._artwork_url(page.get("visuals"), POSTER_ARTWORK_PATHS) or self._artwork_url(
+            visuals, POSTER_ARTWORK_PATHS
+        )
         name = require_string(visuals.get("title") or visuals.get("name"), "title name")
         episodes = next((value for value in containers if value.get("type") == "episodes"), None)
         if episodes:
-            return Series(self._episodes(name, episodes))
+            return Series(self._episodes(name, episodes, series_cover_url=page_artwork_url))
 
         action = self._playback_action(details)
         language, language_inferred = self._language(action)
@@ -338,16 +394,19 @@ class DSNP(Service):
                     name=name,
                     year=self._year(visuals),
                     language=language,
-                    data={
-                        "resource_id": require_string(action.get("resourceId"), "movie resource ID"),
-                        "language_inferred": language_inferred,
-                    },
+                    data=with_artwork(
+                        {
+                            "resource_id": require_string(action.get("resourceId"), "movie resource ID"),
+                            "language_inferred": language_inferred,
+                        },
+                        cover_url=page_artwork_url,
+                    ),
                     description=self._description(visuals),
                 )
             ]
         )
 
-    def _episodes(self, show_name: str, container: JsonObject) -> list[Episode]:
+    def _episodes(self, show_name: str, container: JsonObject, *, series_cover_url: str | None = None) -> list[Episode]:
         seasons = [require_object(value, "season") for value in require_list(container.get("seasons"), "seasons")]
         episodes: list[Episode] = []
         language: Language | None = None
@@ -370,10 +429,14 @@ class DSNP(Service):
                         name=optional_string(visuals.get("episodeTitle")),
                         year=self._year(visuals),
                         language=language,
-                        data={
-                            "resource_id": require_string(action.get("resourceId"), "episode resource ID"),
-                            "language_inferred": language_inferred,
-                        },
+                        data=with_artwork(
+                            {
+                                "resource_id": require_string(action.get("resourceId"), "episode resource ID"),
+                                "language_inferred": language_inferred,
+                            },
+                            cover_url=self._artwork_url(visuals, STILL_ARTWORK_PATHS),
+                            series_cover_url=series_cover_url,
+                        ),
                         description=self._description(visuals),
                     )
                 )

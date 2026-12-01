@@ -1077,3 +1077,46 @@ def test_get_titles_fails_closed_on_a_query() -> None:
 
     with pytest.raises(ValueError, match="search query"):
         service.get_titles()
+
+
+def test_artwork_is_populated_across_search_series_and_movie() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    good_card = (
+        '<article data-card-title="Fallout" data-card-entity-type="TV Show" data-card-entitlement="Entitled">'
+        '<a href="/detail/0HAQAA7JM43QWX0H6GUD3IOF70">Fallout</a>'
+        '<picture><img src="https://m.media-amazon.com/images/S/pv-target-images/fallout-card.jpg"/></picture>'
+        "</article>"
+    )
+    bad_card = (
+        '<article data-card-title="Broken" data-card-entity-type="Movie" data-card-entitlement="Entitled">'
+        '<a href="/detail/0HBJS7VJ4TQW0G8M5W3QK9XYZ1">Broken</a>'
+        '<img src="http://insecure.example/broken.jpg"/>'
+        "</article>"
+    )
+    search_svc = search_service(FakeResponse(None, text=search_html(good_card, bad_card)), title="fallout")
+    results = list(search_svc.search())
+    assert results[0].image == "https://m.media-amazon.com/images/S/pv-target-images/fallout-card.jpg"
+    assert results[1].image is None
+
+    movie = movie_payload()
+    movie["widgets"]["productDetails"]["detail"]["images"] = {  # type: ignore[index]
+        "packshot": "https://m.media-amazon.com/images/S/pv-target-images/movie-packshot.jpg",
+        "covershot": "https://m.media-amazon.com/images/S/pv-target-images/movie-cover.jpg",
+    }
+    movie_svc = make_service(FakeResponse(movie))
+    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+        "https://m.media-amazon.com/images/S/pv-target-images/movie-packshot.jpg"
+    )
+
+    series = series_payload()
+    series["widgets"]["productDetails"]["detail"]["images"] = {  # type: ignore[index]
+        "packshot": "https://m.media-amazon.com/images/S/pv-target-images/show-packshot.jpg",
+    }
+    series["widgets"]["episodeList"]["episodes"][0]["detail"]["images"] = {  # type: ignore[index]
+        "covershot": "https://m.media-amazon.com/images/S/pv-target-images/ep-still.jpg",
+    }
+    series_svc = make_service(FakeResponse(series))
+    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://m.media-amazon.com/images/S/pv-target-images/ep-still.jpg"
+    assert serialized_ep["series_cover_url"] == "https://m.media-amazon.com/images/S/pv-target-images/show-packshot.jpg"

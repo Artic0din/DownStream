@@ -1463,3 +1463,115 @@ def test_a_pairing_that_failed_to_save_is_renewed_from_the_run_tokens(
 
     assert session.calls[-1][2]["json"] == {"accessToken": "paired-access", "refreshToken": "paired-refresh"}
     assert service.access_token == "renewed-access"
+
+
+def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    show_page = {
+        "show": {"title": "Australian Survivor", "slug": "australian-survivor"},
+        "aboutDetails": {
+            "showPosterImage": {"url": "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait"}
+        },
+        "seasonList": [{"slug": "season-1"}],
+    }
+    search_page = {
+        "results": [
+            {
+                "tpId": "101",
+                "headline": "Survivor Special",
+                "link": "/survivor-special",
+                "contentType": "Show",
+                "image": "https://10.com.au/ip/s3/search-thumb.jpg?image-profile=index_thumb",
+            },
+            {
+                "tpId": "102",
+                "headline": "Broken",
+                "link": "/broken-show",
+                "contentType": "Show",
+                "image": "http://insecure.example/bad.jpg",
+            },
+        ]
+    }
+    search_session = FakeSession()
+    search_session.add(
+        "GET",
+        "https://10.com.au/australian-survivor",
+        FakeResponse(text=f"<script>const showPageData = {json.dumps(show_page)};</script>"),
+    )
+    search_session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(text=f"<script>const searchLandingPageData = {json.dumps(search_page)};</script>"),
+    )
+    results = list(make_service(title="Australian Survivor", session=search_session).search())
+    assert results[0].image == "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait"
+    assert results[1].image == "https://10.com.au/ip/s3/search-thumb.jpg?image-profile=index_thumb"
+    assert results[2].image is None
+
+    series_session = FakeSession()
+    series_session.add(
+        "GET",
+        "https://10.com.au/australian-survivor",
+        FakeResponse(text=f"<script>const showPageData = {json.dumps(show_page)};</script>"),
+    )
+    series_session.add(
+        "GET",
+        f"{SHOWS_URL}/australian-survivor/episodes/season-1",
+        FakeResponse(
+            {
+                "content": [
+                    {
+                        "components": [
+                            {
+                                "title": "Episodes",
+                                "slides": [
+                                    {
+                                        "contentType": "video",
+                                        "urlCode": "tpv12345",
+                                        "cardLink": "/australian-survivor/episodes/season-1/episode-1/tpv12345",
+                                        "cardTitle": "Australian Survivor - Ep. 1",
+                                        "cardImage": {
+                                            "url": "https://10play.com.au/ip/vs/ep1-still.jpg?image-profile=image_small"
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        ),
+    )
+    serialized_ep = serialize_title(
+        make_service(title="https://10.com.au/australian-survivor", session=series_session).get_titles()[0]
+    )
+    assert serialized_ep["cover_url"] == "https://10play.com.au/ip/vs/ep1-still.jpg?image-profile=image_small"
+    assert serialized_ep["series_cover_url"] == (
+        "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait"
+    )
+
+    ep_session = FakeSession()
+    ep_session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv12345",
+        FakeResponse(
+            {
+                "id": "tpv12345",
+                "tvShow": "Australian Survivor",
+                "season": "1",
+                "episode": "1",
+                "vodTitle": "Australian Survivor - Opening Night",
+                "imageUrl": "https://10play.com.au/ip/vs/ep1-direct.jpg",
+                "posterImageUrl": "https://10.com.au/ip/s3/show-poster.jpg",
+            }
+        ),
+    )
+    serialized_single = serialize_title(
+        make_service(
+            title="https://10.com.au/australian-survivor/episodes/season-1/episode-1/tpv12345",
+            session=ep_session,
+        ).get_titles()[0]
+    )
+    assert serialized_single["cover_url"] == "https://10play.com.au/ip/vs/ep1-direct.jpg"
+    assert serialized_single["series_cover_url"] == "https://10.com.au/ip/s3/show-poster.jpg"

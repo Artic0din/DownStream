@@ -27,7 +27,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 
 import retry_log_filter  # noqa: F401
-from payloads import JsonObject, PayloadValidator, optional_string, parse_secure_url
+from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, parse_secure_url, with_artwork
 from session_files import SessionStore
 
 from .android import has_android_cdm, load_or_bootstrap_android_session
@@ -384,19 +384,57 @@ class NF(Service):
             return Movies([self._movie(video)])
         return self._series(video)
 
+    @staticmethod
+    def _best_image_url(entries: object) -> str | None:
+        if not isinstance(entries, list):
+            return None
+        best_url: str | None = None
+        best_area = -1
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            url = optional_https_url(entry.get("url"))
+            if url is None:
+                continue
+            width = entry.get("w")
+            height = entry.get("h")
+            area = (
+                width * height
+                if isinstance(width, int)
+                and not isinstance(width, bool)
+                and isinstance(height, int)
+                and not isinstance(height, bool)
+                else 0
+            )
+            if area > best_area:
+                best_area = area
+                best_url = url
+        return best_url
+
+    @classmethod
+    def _video_poster(cls, video: JsonObject) -> str | None:
+        for field in ("boxart", "artwork", "storyart"):
+            if (url := cls._best_image_url(video.get(field))) is not None:
+                return url
+        return None
+
     def _movie(self, video: JsonObject) -> Movie:
         return Movie(
             id_=video.get("id", int(self.title)),
             service=self.__class__,
             name=require_string(video.get("title"), "movie title"),
             year=video.get("year") if isinstance(video.get("year"), (int, str)) else None,
-            data=video,
+            data=with_artwork(
+                video,
+                cover_url=self._video_poster(video) or self._best_image_url(video.get("stills")),
+            ),
             description=optional_string(video.get("synopsis")),
         )
 
     def _series(self, video: JsonObject) -> Series:
         episodes: list[Episode] = []
         series_title = require_string(video.get("title"), "series title")
+        series_cover_url = self._video_poster(video)
         # One year for the whole show: a per-season year puts "2019" and "2022" in the file names of one series.
         year = video.get("year") if isinstance(video.get("year"), (int, str)) else None
         for season_value in require_list(video.get("seasons"), "seasons"):
@@ -409,6 +447,9 @@ class NF(Service):
                 episode_number = episode.get("seq")
                 if not isinstance(episode_number, (int, str)):
                     raise ValueError("Netflix returned invalid episode number")
+                episode_cover_url = self._best_image_url(episode.get("stills")) or self._best_image_url(
+                    episode.get("thumbs")
+                )
                 episodes.append(
                     Episode(
                         id_=episode.get("episodeId", episode.get("id")),
@@ -418,7 +459,11 @@ class NF(Service):
                         number=episode_number,
                         name=optional_string(episode.get("title")),
                         year=year,
-                        data=episode,
+                        data=with_artwork(
+                            episode,
+                            cover_url=episode_cover_url,
+                            series_cover_url=series_cover_url,
+                        ),
                         description=optional_string(episode.get("synopsis")),
                     )
                 )
@@ -519,11 +564,15 @@ class NF(Service):
                 return None
         except ValueError:
             return None
+        contextual = node.get("contextualArtwork")
+        artwork = contextual.get("artwork") if isinstance(contextual, dict) else None
+        image = optional_https_url(artwork.get("url")) if isinstance(artwork, dict) else None
         return SearchResult(
             id_=id_,
             title=display,
             label="Movie" if kind == "Movie" else "TV Show",
             url=url,
+            image=image,
         )
 
     def _persisted_query_id(self) -> str:

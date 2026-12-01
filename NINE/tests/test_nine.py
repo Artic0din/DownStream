@@ -689,3 +689,58 @@ def test_get_chapters_returns_an_empty_collection() -> None:
 def test_https_url_rejects_empty_host_userinfo_and_backslash(bad_url: str) -> None:
     with pytest.raises(ValueError, match="9Now manifest URL must use HTTPS"):
         NINE._https_url(bad_url, "manifest")
+
+
+def test_artwork_is_populated_across_search_show_and_episode_page() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    good_item = search_series_item("The Block", "the-block", 22)
+    good_item["image"] = {
+        "sizes": {
+            "w480": "https://imageresizer.static9.net.au/sig/480x0/show.png",
+            "w1280": "https://imageresizer.static9.net.au/sig/1280x0/show.png",
+        }
+    }
+    bad_item = search_series_item("Broken", "broken", 1)
+    bad_item["image"] = {"sizes": {"w1280": "http://insecure.example/show.png"}}
+    search_svc = service_with(
+        "block", FakeSession({SEARCH_URL: FakeResponse(payload=search_payload(good_item, bad_item))})
+    )
+    results = list(search_svc.search())
+    assert results[0].image == "https://imageresizer.static9.net.au/sig/1280x0/show.png"
+    assert results[1].image is None
+
+    season_payload = {
+        "tvSeries": {
+            "name": "The Block",
+            "image": {"sizes": {"w1280": "https://imageresizer.static9.net.au/sig/1280x0/series.png"}},
+        },
+        "season": {"seasonNumber": 22},
+        "episodes": {
+            "items": [
+                {
+                    "id": 9001,
+                    "episodeNumber": 1,
+                    "name": "Auction",
+                    "image": {"sizes": {"w1280": "https://imageresizer.static9.net.au/sig/1280x0/ep1.png"}},
+                    "video": {"brightcoveId": "6405468467112"},
+                }
+            ]
+        },
+    }
+    show_url = "https://tv-api.9now.com.au/v2/pages/tv-series/the-block?device=web"
+    season_url = (
+        "https://tv-api.9now.com.au/v2/pages/tv-series/the-block/seasons/season-22/episodes?device=web&take=500"
+    )
+    show_svc = service_with(
+        "https://www.9now.com.au/the-block",
+        FakeSession(
+            {
+                show_url: FakeResponse(payload={"seasons": [{"slug": "season-22", "episodeCount": 1}]}),
+                season_url: FakeResponse(payload=season_payload),
+            }
+        ),
+    )
+    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://imageresizer.static9.net.au/sig/1280x0/ep1.png"
+    assert serialized_ep["series_cover_url"] == "https://imageresizer.static9.net.au/sig/1280x0/series.png"

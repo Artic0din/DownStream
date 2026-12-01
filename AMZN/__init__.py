@@ -25,7 +25,7 @@ from langcodes.tag_parser import LanguageTagError
 from requests import Response
 from requests.cookies import create_cookie
 
-from payloads import JsonObject, PayloadValidator, optional_int
+from payloads import JsonObject, PayloadValidator, optional_https_url, optional_int, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -77,6 +77,7 @@ class SearchCardParser(HTMLParser):
                 "entity_type": attributes.get("data-card-entity-type", ""),
                 "entitlement": attributes.get("data-card-entitlement", ""),
                 "href": "",
+                "image": "",
             }
         elif self._current is not None and tag == "a" and not self._current["href"]:
             href = attributes.get("href", "")
@@ -84,6 +85,10 @@ class SearchCardParser(HTMLParser):
             # link, so keep the first /detail/ anchor rather than the first anchor.
             if "/detail/" in href:
                 self._current["href"] = href
+        elif self._current is not None and tag == "img" and not self._current["image"]:
+            src = optional_https_url(attributes.get("src"))
+            if src is not None:
+                self._current["image"] = src
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "article" and self._current is not None:
@@ -584,7 +589,20 @@ class AMZN(Service):
                 title=card["title"],
                 label=card["entity_type"] or None,
                 url=f"https://www.primevideo.com/detail/{title_id}",
+                image=optional_https_url(card["image"]),
             )
+
+    @staticmethod
+    def _detail_image(detail: object, preferred_keys: tuple[str, ...]) -> str | None:
+        if not isinstance(detail, dict):
+            return None
+        images = detail.get("images")
+        if not isinstance(images, dict):
+            return None
+        for key in preferred_keys:
+            if (url := optional_https_url(images.get(key))) is not None:
+                return url
+        return None
 
     def get_titles(self) -> Titles_T:
         if not self.ID_RE.fullmatch(self.title):
@@ -595,6 +613,7 @@ class AMZN(Service):
             require_object(widgets.get("productDetails"), "product details").get("detail"), "title detail"
         )
         page_type = require_string(page_context.get("subPageType"), "title type")
+        root_cover_url = self._detail_image(detail, ("packshot", "titleshot", "covershot", "heroshot"))
 
         if page_type in ("Movie", "Event"):
             return Movies(
@@ -605,7 +624,7 @@ class AMZN(Service):
                         name=require_string(detail.get("title"), "title"),
                         year=release_year(detail.get("releaseYear")),
                         language=None,
-                        data=detail,
+                        data=with_artwork(detail, cover_url=root_cover_url),
                         description=detail.get("synopsis") if isinstance(detail.get("synopsis"), str) else None,
                     )
                 ]
@@ -637,6 +656,9 @@ class AMZN(Service):
                 or self.SEASON_SUFFIX_RE.sub("", require_string(season_detail.get("title"), "season title")),
                 "show title",
             )
+            series_cover_url = (
+                self._detail_image(season_detail, ("packshot", "titleshot", "covershot", "heroshot")) or root_cover_url
+            )
             episode_list = require_object(season_widgets.get("episodeList"), "episode list")
             seen_page_tokens: set[str] = set()
             while True:
@@ -649,6 +671,9 @@ class AMZN(Service):
                     sequence = require_object(episode.get("self"), "episode identity").get("sequenceNumber")
                     if not isinstance(sequence, int) or isinstance(sequence, bool):
                         raise ValueError("Amazon returned invalid episode number")
+                    episode_cover_url = self._detail_image(
+                        episode_detail, ("covershot", "packshot", "titleshot", "heroshot")
+                    )
                     episodes.append(
                         Episode(
                             id_=episode_id,
@@ -659,7 +684,7 @@ class AMZN(Service):
                             name=require_string(episode_detail.get("title"), "episode title"),
                             year=release_year(episode_detail.get("releaseYear")),
                             language=None,
-                            data=episode,
+                            data=with_artwork(episode, cover_url=episode_cover_url, series_cover_url=series_cover_url),
                             description=(
                                 episode_detail.get("synopsis")
                                 if isinstance(episode_detail.get("synopsis"), str)

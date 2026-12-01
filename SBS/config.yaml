@@ -1,5 +1,6 @@
 endpoints:
   catalogue: https://catalogue.pr.sbsod.com/tv-series/{slug}
+  image: https://image.pr.sbsod.com/{id}
   playback: https://playback.pr.sbsod.com/stream/{id}
   search: https://content-search.pr.sbsod.com/catalogue
 

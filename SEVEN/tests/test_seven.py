@@ -2125,3 +2125,54 @@ def test_playback_rejection_after_a_failed_rotation_save_uses_cookies_not_the_st
     ]
     assert service._paired_state is None
     assert json.loads(session_file.read_text(encoding="utf-8")) == saved
+
+
+def test_artwork_is_populated_across_search_series_movie_and_direct_episode() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    search_items = [
+        {
+            "id": "637492",
+            "type": "SeriesCard",
+            "contentLink": {"url": "/ncis"},
+            "image": {"altTag": "NCIS", "url": "https://images.example/ncis-card.jpg"},
+        },
+        {
+            "id": "637493",
+            "type": "SeriesCard",
+            "contentLink": {"url": "/broken"},
+            "image": {"altTag": "Broken", "url": "http://insecure.example/broken.jpg"},
+        },
+    ]
+    search_svc = make_service(search_items, title="ncis", title_path="", episode_id=None)
+    results = list(search_svc.search())
+    assert results[0].image == "https://images.example/ncis-card.jpg"
+    assert results[1].image is None
+
+    series = series_payload()
+    series["pageMetaData"] = {"objectGraphImage": {"url": "https://images.example/ncis-show.png"}}
+    first_ep = series["items"][0]["items"][0]["items"][0]["items"][0]  # type: ignore[index]
+    first_ep["cardData"]["image"] = {"url": "https://imagemap.swm.digital/image/NCIS01-001"}
+    series_svc = make_service(series, title="https://7plus.com.au/ncis", title_path="ncis", episode_id=None)
+    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    assert (
+        serialized_ep["cover_url"]
+        == "https://images.swm.digital/image?u=https%3A%2F%2Fimagemap.swm.digital%2Fimage%2FNCIS01-001"
+    )
+    assert serialized_ep["series_cover_url"] == "https://images.example/ncis-show.png"
+
+    direct = content_payload()
+    direct["items"][0]["image"] = {"url": "https://imagemap.swm.digital/image/MTYS05-006"}  # type: ignore[index]
+    direct["items"][0]["videoMetadata"]["image"] = {"show16x9": "https://images.example/mighty-ships.jpg"}  # type: ignore[index]
+    direct_svc = make_service(direct)
+    serialized_direct = serialize_title(direct_svc.get_titles()[0])
+    assert (
+        serialized_direct["cover_url"]
+        == "https://images.swm.digital/image?u=https%3A%2F%2Fimagemap.swm.digital%2Fimage%2FMTYS05-006"
+    )
+    assert serialized_direct["series_cover_url"] == "https://images.example/mighty-ships.jpg"
+
+    movie = content_payload(player_id="MOVI01-001", show_type="Movie")
+    movie["pageMetaData"] = {"objectGraphImage": {"url": "https://images.example/movie-poster.jpg"}}
+    movie_svc = make_service(movie, title="https://7plus.com.au/my-movie", title_path="my-movie", episode_id=None)
+    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == "https://images.example/movie-poster.jpg"

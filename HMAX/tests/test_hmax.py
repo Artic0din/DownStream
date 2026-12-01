@@ -1299,3 +1299,148 @@ def test_get_titles_fails_closed_on_a_query() -> None:
 
     with pytest.raises(ValueError, match="search query"):
         service.get_titles()
+
+
+def test_artwork_is_populated_across_search_series_and_movie() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    entries = search_show_entries("c:0", TLOU_ID, "Chernobyl", f"/show/{TLOU_ID}", seasons=1)
+    entries[1]["relationships"]["images"] = {
+        "data": [{"id": "img-logo", "type": "image"}, {"id": "img-poster", "type": "image"}]
+    }
+    entries.extend(
+        [
+            {
+                "id": "img-logo",
+                "type": "image",
+                "attributes": {"kind": "logo-left", "src": "https://images.cdn.prd.api.discomax.com/logo.png"},
+            },
+            {
+                "id": "img-poster",
+                "type": "image",
+                "attributes": {
+                    "kind": "poster-with-logo",
+                    "src": "https://images.cdn.prd.api.discomax.com/poster.jpeg",
+                },
+            },
+        ]
+    )
+    bad_entries = search_show_entries("c:1", PM_ID, "Broken", f"/movie/{PM_ID}", show_type="MOVIE")
+    bad_entries[1]["relationships"]["images"] = {"data": [{"id": "img-bad", "type": "image"}]}
+    bad_entries.append(
+        {
+            "id": "img-bad",
+            "type": "image",
+            "attributes": {"kind": "poster-with-logo", "src": "http://insecure.example/bad.jpg"},
+        }
+    )
+    search_sess = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/search?include=default"): FakeResponse(
+                payload=search_page_payload()
+            ),
+            ("GET", "https://api.example.test/cms/collections/results-collection?include=default"): FakeResponse(
+                payload=search_results_payload(entries, bad_entries)
+            ),
+        }
+    )
+    search_results = list(search_service(search_sess).search())
+    assert search_results[0].image == "https://images.cdn.prd.api.discomax.com/poster.jpeg"
+    assert search_results[1].image is None
+
+    show_payload = {
+        "included": [
+            {
+                "type": "page",
+                "attributes": {"alias": "variant-genre-generic-show-blueprint-page", "title": "Chernobyl"},
+            },
+            {
+                "id": "show-id",
+                "type": "show",
+                "attributes": {"name": "Chernobyl"},
+                "relationships": {"images": {"data": [{"id": "img-show", "type": "image"}]}},
+            },
+            {
+                "id": "ep-1",
+                "type": "video",
+                "attributes": {"videoType": "EPISODE", "name": "1:23:45", "seasonNumber": 1, "episodeNumber": 1},
+                "relationships": {
+                    "show": {"data": {"id": "show-id"}},
+                    "edit": {"data": {"id": "edit-1"}},
+                    "images": {"data": [{"id": "img-ep", "type": "image"}]},
+                },
+            },
+            {
+                "id": "img-show",
+                "type": "image",
+                "attributes": {
+                    "kind": "poster-with-logo",
+                    "src": "https://images.cdn.prd.api.discomax.com/show-poster.jpeg",
+                },
+            },
+            {
+                "id": "img-ep",
+                "type": "image",
+                "attributes": {"kind": "default", "src": "https://images.cdn.prd.api.discomax.com/ep-still.jpeg"},
+            },
+        ]
+    }
+    show_svc = service_with(
+        "show/show-id",
+        FakeSession(
+            {
+                ("GET", "https://api.example.test/cms/routes/show/show-id?include=default"): FakeResponse(
+                    payload=show_payload
+                )
+            }
+        ),
+    )
+    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://images.cdn.prd.api.discomax.com/ep-still.jpeg"
+    assert serialized_ep["series_cover_url"] == "https://images.cdn.prd.api.discomax.com/show-poster.jpeg"
+
+    movie_payload = {
+        "included": [
+            {"type": "page", "attributes": {"alias": "variant-movie-blueprint-page", "title": "Batman"}},
+            {
+                "id": "movie-id",
+                "type": "show",
+                "relationships": {"images": {"data": [{"id": "img-movie-poster", "type": "image"}]}},
+            },
+            {
+                "id": "video-1",
+                "type": "video",
+                "attributes": {"videoType": "STANDALONE", "airDate": "2022-03-04T00:00:00Z"},
+                "relationships": {
+                    "show": {"data": {"id": "movie-id"}},
+                    "edit": {"data": {"id": "edit-m"}},
+                    "images": {"data": [{"id": [], "type": "image"}, {"id": "img-movie-still", "type": "image"}]},
+                },
+            },
+            {
+                "id": "img-movie-poster",
+                "type": "image",
+                "attributes": {
+                    "kind": "poster-with-logo",
+                    "src": "https://images.cdn.prd.api.discomax.com/movie-poster.jpeg",
+                },
+            },
+            {
+                "id": "img-movie-still",
+                "type": "image",
+                "attributes": {"kind": "default", "src": "https://images.cdn.prd.api.discomax.com/movie-still.jpeg"},
+            },
+        ]
+    }
+    movie_svc = service_with(
+        "movie/movie-id",
+        FakeSession(
+            {
+                ("GET", "https://api.example.test/cms/routes/movie/movie-id?include=default"): FakeResponse(
+                    payload=movie_payload
+                )
+            }
+        ),
+    )
+    serialized_movie = serialize_title(movie_svc.get_titles()[0])
+    assert serialized_movie["cover_url"] == "https://images.cdn.prd.api.discomax.com/movie-poster.jpeg"

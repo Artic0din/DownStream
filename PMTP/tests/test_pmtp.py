@@ -1746,3 +1746,116 @@ def test_the_retry_logs_of_the_session_do_not_show_the_app_token(
     assert "SECRETTOKEN" not in caplog.text
     # The shared retry-log filter (#365) strips the whole query, which also drops the token.
     assert "/x.json" in caplog.text
+
+
+def test_artwork_is_populated_across_search_movie_series_and_single_video() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    endpoints = {
+        "search": "https://www.intl.paramountplus.com/apps-api/v3.1/androidphone/contentsearch/search.json",
+        "movie": "https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/movies/{title_id}.json",
+        "shows": "https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/shows/slug/{title}.json",
+        "menu": "https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/shows/{show_id}/menu.json",
+        "single_video": "https://www.intl.paramountplus.com/apps-api/v2.0/androidphone/video/cid/{content_id}.json",
+        "image": "https://wwwimage-intl.pplusstatic.com/base/",
+    }
+    region_config = {"base_url": "https://www.intl.paramountplus.com", "endpoints": endpoints}
+
+    search_client = FakeClient(
+        FakeResponse(
+            {
+                "terms": [
+                    {
+                        "term_type": "show",
+                        "title": "Star Trek: Short Treks",
+                        "cms_id": 61456549,
+                        "path": "shows/star-trek-short-treks/",
+                        "showAssets": {"filepath_show_poster": "files/show_asset/show-poster.jpg"},
+                    },
+                    {
+                        "term_type": "movie",
+                        "title": "Star Trek",
+                        "cms_id": 464,
+                        "movie_content_id": "movie1234",
+                        "movieAssets": {"filepath_movie_poster": "files/movie_asset/movie-poster.jpg"},
+                    },
+                    {
+                        "term_type": "show",
+                        "title": "Broken",
+                        "cms_id": 999,
+                        "path": "shows/broken/",
+                        "showAssets": {"filepath_show_poster": "../escape.jpg"},
+                    },
+                ]
+            }
+        )
+    )
+    search_svc = make_service(
+        title="star trek",
+        session=search_client,
+        client=search_client,
+        region_config=region_config,
+        endpoints=endpoints,
+    )
+    results = list(search_svc.search())
+    assert results[0].image == "https://wwwimage-intl.pplusstatic.com/base/files/show_asset/show-poster.jpg"
+    assert results[1].image == "https://wwwimage-intl.pplusstatic.com/base/files/movie_asset/movie-poster.jpg"
+    assert results[2].image is None
+
+    movie_client = FakeClient(
+        FakeResponse(
+            {
+                "success": True,
+                "movie": {
+                    "title": "Star Trek",
+                    "movieAssets": {"filepath_movie_poster": "files/movie_asset/movie-poster.jpg"},
+                    "movieContent": {
+                        "contentId": "movie1234",
+                        "title": "Star Trek",
+                        "thumbnail": "https://thumbnails.cbsig.net/movie-thumb.jpg",
+                    },
+                },
+            }
+        )
+    )
+    movie_svc = make_service(
+        title="https://www.intl.paramountplus.com/movies/video/movie1234/",
+        session=movie_client,
+        client=movie_client,
+        region_config=region_config,
+        endpoints=endpoints,
+    )
+    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+        "https://wwwimage-intl.pplusstatic.com/base/files/movie_asset/movie-poster.jpg"
+    )
+
+    video_client = FakeClient(
+        FakeResponse(
+            {
+                "success": True,
+                "itemList": [
+                    {
+                        "contentId": "ep123456",
+                        "seriesTitle": "Strange New Worlds",
+                        "seasonNum": 1,
+                        "episodeNum": 1,
+                        "label": "Strange New Worlds",
+                        "thumbnail": "https://thumbnails.cbsig.net/ep1-still.jpg",
+                        "showAssets": {"filepath_show_poster": "files/show_asset/snw-poster.jpg"},
+                    }
+                ],
+            }
+        )
+    )
+    video_svc = make_service(
+        title="https://www.intl.paramountplus.com/shows/video/ep123456/",
+        session=video_client,
+        client=video_client,
+        region_config=region_config,
+        endpoints=endpoints,
+    )
+    serialized_ep = serialize_title(video_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://thumbnails.cbsig.net/ep1-still.jpg"
+    assert serialized_ep["series_cover_url"] == (
+        "https://wwwimage-intl.pplusstatic.com/base/files/show_asset/snw-poster.jpg"
+    )

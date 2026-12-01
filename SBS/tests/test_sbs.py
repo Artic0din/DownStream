@@ -825,3 +825,45 @@ def test_get_chapters_returns_an_empty_collection() -> None:
 def test_https_url_rejects_hostless_credentialed_and_backslash_urls(bad_url: str) -> None:
     with pytest.raises(ValueError, match="SBS manifest URL must use HTTPS"):
         SBS._https_url(bad_url, "manifest")
+
+
+def test_artwork_is_populated_across_search_series_and_direct_stream() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    search_item = search_series_item("Alone", "alone", 11)
+    search_item["images"] = [
+        {"id": "5f305ce5-7ec9-5611-a481-fe08f3b2939c", "category": "16:9|3840|2160|BANNER"},
+        {"id": "1ac009b7-6bf4-5e7d-b723-a3ef9a99f05a", "category": "2:3|1920|2880|KEY_ART"},
+    ]
+    bad_item = search_series_item("Bad", "bad", 1)
+    bad_item["images"] = [{"id": "../escape", "category": "2:3|1920|2880|KEY_ART"}]
+    search_svc = make_service(search_payload(search_item, bad_item), title_kind="query", title_id="alone")
+    results = list(search_svc.search())
+    assert results[0].image == "https://image.pr.sbsod.com/1ac009b7-6bf4-5e7d-b723-a3ef9a99f05a"
+    assert results[1].image is None
+
+    series = series_payload()
+    series["images"] = [{"id": "1ac009b7-6bf4-5e7d-b723-a3ef9a99f05a", "category": "2:3|1920|2880|KEY_ART"}]
+    series["seasons"][0]["episodes"][0]["images"] = [  # type: ignore[index]
+        {"id": "45e58f2f-2820-5ecf-a0df-b058b0fa9d6c", "category": "16:9|3840|2160|KEY_ART"}
+    ]
+    series_svc = make_service(series, title_kind="series", title_id="alone")
+    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://image.pr.sbsod.com/45e58f2f-2820-5ecf-a0df-b058b0fa9d6c"
+    assert serialized_ep["series_cover_url"] == "https://image.pr.sbsod.com/1ac009b7-6bf4-5e7d-b723-a3ef9a99f05a"
+
+    ep_stream = stream_payload()
+    ep_stream["images"] = [
+        {"id": "45e58f2f-2820-5ecf-a0df-b058b0fa9d6c", "category": "16:9|3840|2160|KEY_ART"},
+        {"id": "49e6b3df-802c-5ecf-afc8-4be1504850aa", "category": "2:3|1280|1920|KEY_ART"},
+    ]
+    direct_ep = serialize_title(make_service(ep_stream).get_titles()[0])
+    assert direct_ep["cover_url"] == "https://image.pr.sbsod.com/45e58f2f-2820-5ecf-a0df-b058b0fa9d6c"
+    assert direct_ep["series_cover_url"] == "https://image.pr.sbsod.com/49e6b3df-802c-5ecf-afc8-4be1504850aa"
+
+    movie_stream = stream_payload()
+    movie_stream["entityType"] = "MOVIE"
+    movie_stream["images"] = [{"id": "49e6b3df-802c-5ecf-afc8-4be1504850aa", "category": "2:3|1280|1920|KEY_ART"}]
+    assert serialize_title(make_service(movie_stream).get_titles()[0])["cover_url"] == (
+        "https://image.pr.sbsod.com/49e6b3df-802c-5ecf-afc8-4be1504850aa"
+    )

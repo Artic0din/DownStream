@@ -13,9 +13,11 @@ from payloads import (
     PayloadValidator,
     decode_jwt_claims,
     jwt_expiry,
+    optional_https_url,
     optional_int,
     optional_string,
     parse_secure_url,
+    with_artwork,
 )
 
 
@@ -197,6 +199,27 @@ class TestSecureUrls:
             v.https_url("https://evil.example/lic", "licence", domains=("trusted.example",))
         with pytest.raises(ValueError, match="^Custom URL error$"):
             v.https_url("http://evil.example/lic", "licence", message="Custom URL error")
+
+    def test_optional_https_url_and_with_artwork_validate_and_strip_unsafe_urls(self) -> None:
+        valid_cover = "https://cdn.example.com/poster.jpg"
+        valid_series = "https://cdn.example.com/series.jpg"
+
+        assert optional_https_url(valid_cover) == valid_cover
+        assert optional_https_url("http://cdn.example.com/poster.jpg") is None
+        assert optional_https_url("https://user@cdn.example.com/poster.jpg") is None
+        assert optional_https_url("https://cdn.example.com/a b.jpg") is None
+        assert optional_https_url(None) is None
+        assert optional_https_url(123) is None
+
+        source: dict[str, object] = {"id": "1234", "cover_url": "http://insecure.example/x.jpg"}
+        built = with_artwork(source, cover_url=valid_cover, series_cover_url=valid_series)
+        assert built == {"id": "1234", "cover_url": valid_cover, "series_cover_url": valid_series}
+        assert source["cover_url"] == "http://insecure.example/x.jpg"
+
+        stripped = with_artwork(source, cover_url="http://bad.example/a.jpg", series_cover_url="javascript:alert(1)")
+        assert stripped == {"id": "1234"}
+        assert with_artwork(None, cover_url=valid_cover) == {"cover_url": valid_cover}
+        assert with_artwork(None) == {}
 
 
 _VALID_EXP_B64 = _b64url(b'{"exp": 123}')

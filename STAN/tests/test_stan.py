@@ -6697,3 +6697,90 @@ def test_repair_pairing_holds_token_lock_across_both_store_publications(
     stored = json.loads(session_file.read_text(encoding="utf-8"))
     assert stored["jwToken"] == approved_token
     assert stored["profileId"] == "synthetic-profile-id"
+
+
+def test_artwork_is_populated_across_search_series_and_movie() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    search_svc = service(
+        "bump",
+        [
+            StubResponse(
+                {
+                    "entries": [
+                        {
+                            "id": "51543",
+                            "title": "Bump",
+                            "programType": "series",
+                            "images": {
+                                "Poster Art": {"url": "https://streamcoimg-a.akamaihd.net/51543-PosterArt.jpg"},
+                                "Banner-L2": {"url": "https://streamcoimg-a.akamaihd.net/51543-Banner.jpg"},
+                            },
+                        },
+                        {
+                            "id": "99999",
+                            "title": "Broken",
+                            "programType": "movie",
+                            "images": {"Poster Art": {"url": "http://insecure.example/bad.jpg"}},
+                        },
+                    ]
+                }
+            )
+        ],
+    )
+    results = list(search_svc.search())
+    assert results[0].image == "https://streamcoimg-a.akamaihd.net/51543-PosterArt.jpg"
+    assert results[1].image is None
+
+    movie_svc = service(
+        "5453775",
+        [
+            StubResponse(
+                {
+                    "id": "5453775",
+                    "title": "Example Film",
+                    "programType": "movie",
+                    "releaseYear": 2024,
+                    "images": {"Poster Art": {"url": "https://streamcoimg-a.akamaihd.net/movie-poster.jpg"}},
+                }
+            )
+        ],
+    )
+    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+        "https://streamcoimg-a.akamaihd.net/movie-poster.jpg"
+    )
+
+    series_svc = service(
+        "51543",
+        [
+            StubResponse(
+                {
+                    "id": "51543",
+                    "title": "Bump",
+                    "programType": "series",
+                    "images": {"Poster Art": {"url": "https://streamcoimg-a.akamaihd.net/series-poster.jpg"}},
+                    "seasons": [{"seasonNumber": 1, "url": "https://api.stan.com.au/seasons/1.json"}],
+                }
+            ),
+            StubResponse(
+                {
+                    "entries": [
+                        {
+                            "id": "2373668",
+                            "title": "Pilot",
+                            "programType": "episode",
+                            "tvSeasonNumber": 1,
+                            "tvSeasonEpisodeNumber": 1,
+                            "images": {
+                                "Scene Still": {"url": "https://streamcoimg-a.akamaihd.net/ep1-still.jpg"},
+                                "Cast in Character": {"url": "https://streamcoimg-a.akamaihd.net/ep1-cast.jpg"},
+                            },
+                        }
+                    ]
+                }
+            ),
+        ],
+    )
+    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://streamcoimg-a.akamaihd.net/ep1-still.jpg"
+    assert serialized_ep["series_cover_url"] == "https://streamcoimg-a.akamaihd.net/series-poster.jpg"

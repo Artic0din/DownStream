@@ -27,7 +27,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore
 
@@ -75,6 +75,17 @@ require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
 require_int = _PAYLOAD.integer
+POSTER_IMAGE_KEYS = (
+    "Poster Art",
+    "Box Art",
+    "Landscape",
+    "Banner-L2",
+    "Banner-L1",
+    "Banner-L0",
+    "Cast in Character",
+    "Cast Ensemble",
+)
+STILL_IMAGE_KEYS = ("Scene Still", "Cast in Character", "Landscape", "Banner-L2", "Poster Art")
 
 
 class STAN(Service):
@@ -163,7 +174,21 @@ class STAN(Service):
                 description=entry.get("description") if isinstance(entry.get("description"), str) else None,
                 label=entry.get("programType") if isinstance(entry.get("programType"), str) else None,
                 url=f"https://app.stan.com.au/programs/{identifier}",
+                image=self._image_url(entry, POSTER_IMAGE_KEYS),
             )
+
+    @staticmethod
+    def _image_url(container: object, preferred_keys: tuple[str, ...]) -> str | None:
+        if not isinstance(container, dict):
+            return None
+        images = container.get("images")
+        if not isinstance(images, dict):
+            return None
+        for key in preferred_keys:
+            entry = images.get(key)
+            if isinstance(entry, dict) and (url := optional_https_url(entry.get("url"))) is not None:
+                return url
+        return None
 
     def get_titles(self) -> Titles_T:
         match = self.TITLE_RE.fullmatch(self.title)
@@ -181,6 +206,7 @@ class STAN(Service):
             raise ValueError(f"Stan returned unsupported programme type {kind}")
 
         series_title = require_string(root.get("title"), "series title")
+        series_cover_url = self._image_url(root, POSTER_IMAGE_KEYS)
         episodes: list[Episode] = []
         seen_pages: set[str] = set()
         for raw_season in require_list(root.get("seasons"), "season list"):
@@ -197,7 +223,7 @@ class STAN(Service):
                 for raw_entry in require_list(page.get("entries"), "episode list"):
                     entry = require_object(raw_entry, "episode")
                     if entry.get("programType") == "episode":
-                        episodes.append(self._episode(entry, series_title))
+                        episodes.append(self._episode(entry, series_title, series_cover_url=series_cover_url))
                 next_url = page.get("next")
 
         if not episodes:
@@ -206,7 +232,14 @@ class STAN(Service):
 
     def get_tracks(self, title: Title_T) -> Tracks:
         self.close()
-        title.data = self._program(str(title.id))
+        prior = title.data if isinstance(title.data, dict) else {}
+        program = self._program(str(title.id))
+        title.data = with_artwork(
+            program,
+            cover_url=optional_https_url(prior.get("cover_url"))
+            or self._image_url(program, STILL_IMAGE_KEYS if isinstance(title, Episode) else POSTER_IMAGE_KEYS),
+            series_cover_url=prior.get("series_cover_url"),
+        )
         try:
             try:
                 tracks = self.get_tracks_for_variants(title, self._get_tracks_variant)
@@ -438,12 +471,12 @@ class STAN(Service):
             name=title,
             year=year,
             language=STAN._audio_language(data),
-            data=data,
+            data=with_artwork(data, cover_url=STAN._image_url(data, POSTER_IMAGE_KEYS)),
             description=data.get("description") if isinstance(data.get("description"), str) else None,
         )
 
     @staticmethod
-    def _episode(data: JsonObject, series_title: str) -> Episode:
+    def _episode(data: JsonObject, series_title: str, *, series_cover_url: str | None = None) -> Episode:
         identifier = require_string(data.get("id"), "episode ID")
         year = data.get("releaseYear")
         if year:
@@ -459,7 +492,11 @@ class STAN(Service):
             name=require_string(data.get("title"), "episode title"),
             year=year,
             language=STAN._audio_language(data),
-            data=data,
+            data=with_artwork(
+                data,
+                cover_url=STAN._image_url(data, STILL_IMAGE_KEYS),
+                series_cover_url=series_cover_url,
+            ),
             description=data.get("description") if isinstance(data.get("description"), str) else None,
         )
 

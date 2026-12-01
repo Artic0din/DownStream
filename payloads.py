@@ -13,7 +13,7 @@ import base64
 import json
 import math
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import SplitResult, urlsplit
@@ -24,9 +24,11 @@ __all__ = [
     "PayloadValidator",
     "decode_jwt_claims",
     "jwt_expiry",
+    "optional_https_url",
     "optional_int",
     "optional_string",
     "parse_secure_url",
+    "with_artwork",
 ]
 
 JsonObject = dict[str, object]
@@ -125,6 +127,32 @@ def parse_secure_url(
         if not (host_allowed or domain_allowed):
             return None
     return parsed
+
+
+def optional_https_url(value: object) -> str | None:
+    """Return ``value`` when it is a well-formed strict HTTPS URL, otherwise ``None``."""
+    return value if isinstance(value, str) and parse_secure_url(value) is not None else None
+
+
+def with_artwork(
+    data: Mapping[str, object] | None = None,
+    *,
+    cover_url: object = None,
+    series_cover_url: object = None,
+) -> JsonObject:
+    """Return a shallow copy of ``data`` with validated Unshackle artwork fields."""
+    result: JsonObject = dict(data) if isinstance(data, Mapping) else {}
+    validated_cover = optional_https_url(cover_url)
+    if validated_cover is not None:
+        result["cover_url"] = validated_cover
+    else:
+        result.pop("cover_url", None)
+    validated_series_cover = optional_https_url(series_cover_url)
+    if validated_series_cover is not None:
+        result["series_cover_url"] = validated_series_cover
+    else:
+        result.pop("series_cover_url", None)
+    return result
 
 
 def decode_jwt_claims(token: object) -> JsonObject | None:

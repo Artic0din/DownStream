@@ -25,7 +25,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
 from provider_http import classify_error, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -191,7 +191,40 @@ class AUBC(Service):
                 description=unescape(description) if isinstance(description, str) else None,
                 label=label,
                 url=url,
+                image=self._search_image(item),
             )
+
+    @staticmethod
+    def _search_image(item: JsonObject) -> str | None:
+        thumbnails = item.get("thumbnails")
+        if isinstance(thumbnails, dict):
+            for key in ("portraitTitled", "portrait", "squareOneThumbnail"):
+                if (url := optional_https_url(thumbnails.get(key))) is not None:
+                    return url
+        return optional_https_url(item.get("thumbnail"))
+
+    @staticmethod
+    def _catalogue_image(
+        images: object,
+        *,
+        preferred_types: tuple[str, ...],
+        preferred_sources: tuple[str, ...] | None = None,
+    ) -> str | None:
+        if not isinstance(images, list):
+            return None
+        entries = [entry for entry in images if isinstance(entry, dict)]
+        if preferred_sources is not None:
+            scoped = [entry for entry in entries if entry.get("_source") in preferred_sources]
+            if scoped:
+                entries = scoped
+        for image_type in preferred_types:
+            for entry in entries:
+                if entry.get("type") == image_type and (url := optional_https_url(entry.get("url"))) is not None:
+                    return url
+        for entry in entries:
+            if (url := optional_https_url(entry.get("url"))) is not None:
+                return url
+        return None
 
     @staticmethod
     def _search_item_href(item: JsonObject, link_keys: tuple[str, ...]) -> str | None:
@@ -247,7 +280,7 @@ class AUBC(Service):
                         service=self.__class__,
                         name=unescape(name),
                         language=language,
-                        data=title_data,
+                        data=with_artwork(title_data, cover_url=payload.get("thumbnail")),
                         description=description,
                     )
                 ]
@@ -260,8 +293,13 @@ class AUBC(Service):
         number = int(match.group("number")) if match and match.group("number") else 0
         name = match.group("name") if match else episode_title
         catalogue_entry = self.catalogue_entry(payload, returned_id)
+        series_cover_url: object = None
+        fallback_cover: object = None
         if catalogue_entry is not None:
             season, number = catalogue_entry.season, catalogue_entry.number
+            if isinstance(catalogue_entry.data, dict):
+                series_cover_url = catalogue_entry.data.get("series_cover_url")
+                fallback_cover = catalogue_entry.data.get("cover_url")
         return Series(
             [
                 Episode(
@@ -272,7 +310,11 @@ class AUBC(Service):
                     number=number,
                     name=unescape(name) if name else None,
                     language=language,
-                    data=title_data,
+                    data=with_artwork(
+                        title_data,
+                        cover_url=optional_https_url(payload.get("thumbnail")) or fallback_cover,
+                        series_cover_url=series_cover_url,
+                    ),
                     description=description,
                 )
             ]
@@ -329,6 +371,10 @@ class AUBC(Service):
         response.raise_for_status()
         payload = require_object(response.json(), "show catalogue")
         show_title = require_string(payload.get("title"), "show title")
+        show_cover_url = self._catalogue_image(
+            payload.get("images"),
+            preferred_types=("portrait-titled", "portrait", "thumb-titled", "thumb"),
+        )
         embedded = require_object(payload.get("_embedded"), "show catalogue")
         season_refs = require_list(embedded.get("seriesList"), "season list")
         selected = require_object(embedded.get("selectedSeries"), "selected season")
@@ -345,7 +391,11 @@ class AUBC(Service):
             else:
                 season = self.get_season(ref, season_template)
             for raw_episode in self.iter_season_episodes(season, season_template):
-                episode = self.catalogue_episode(require_object(raw_episode, "episode"), show_title)
+                episode = self.catalogue_episode(
+                    require_object(raw_episode, "episode"),
+                    show_title,
+                    series_cover_url=show_cover_url,
+                )
                 if episode.id not in seen_episode_ids:
                     seen_episode_ids.add(episode.id)
                     yield episode
@@ -386,7 +436,13 @@ class AUBC(Service):
             seen_pages.add(href)
             page = self.get_season_page(href, season_template)
 
-    def catalogue_episode(self, item: JsonObject, show_title: str) -> Episode:
+    def catalogue_episode(
+        self,
+        item: JsonObject,
+        show_title: str,
+        *,
+        series_cover_url: str | None = None,
+    ) -> Episode:
         video_id = require_string(item.get("id") or item.get("houseNumber"), "episode identity")
         season = require_positive_int(item.get("seriesNumber"), "season number")
         number = require_positive_int(item.get("episodeNumber"), "episode number")
@@ -401,6 +457,16 @@ class AUBC(Service):
         description = item.get("description")
         if description is not None and not isinstance(description, str):
             raise ValueError("ABC iview returned invalid description")
+        episode_cover_url = self._catalogue_image(
+            item.get("images"),
+            preferred_types=("thumb", "thumb-titled", "portrait-titled", "portrait"),
+            preferred_sources=("video",),
+        ) or optional_https_url(item.get("thumbnail"))
+        resolved_series_cover = series_cover_url or self._catalogue_image(
+            item.get("images"),
+            preferred_types=("portrait-titled", "portrait", "thumb-titled", "thumb"),
+            preferred_sources=("show", "series"),
+        )
         return Episode(
             id_=video_id,
             service=self.__class__,
@@ -409,7 +475,7 @@ class AUBC(Service):
             number=number,
             name=unescape(name) if name else None,
             language=Language.get("en-AU"),
-            data={},
+            data=with_artwork(cover_url=episode_cover_url, series_cover_url=resolved_series_cover),
             description=description,
         )
 

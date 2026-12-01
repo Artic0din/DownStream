@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import click
 from langcodes import Language
 
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
 from provider_http import ProviderUnavailableError, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -43,6 +43,8 @@ DEVICE_NAME = "Unshackle"
 DRM_STREAM = "GoogleDAI_DRM_HLS"
 CLEAR_STREAM = "AES_HLS"
 LICENCE_HOST_SUFFIX = ".keyos.com"
+DEFAULT_IMAGE_ENDPOINT = "https://image.pr.sbsod.com/{id}"
+IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 DAI_STREAM_URL = "https://dai.google.com/ondemand/v1/hls/content/{content_source}/vid/{video}/stream"
 _PAYLOAD = PayloadValidator("SBS")
 require_object = _PAYLOAD.object
@@ -356,7 +358,45 @@ class SBS(Service):
             description=description if isinstance(description, str) else None,
             label=label,
             url=url,
+            image=self._image_url(item.get("images"), prefer_portrait=True),
         )
+
+    def _image_url(self, images: object, *, prefer_portrait: bool) -> str | None:
+        if not isinstance(images, list):
+            return None
+        endpoints = self.config.get("endpoints") if isinstance(self.config, dict) else None
+        template = endpoints.get("image") if isinstance(endpoints, dict) else None
+        if not isinstance(template, str) or "{id}" not in template:
+            template = DEFAULT_IMAGE_ENDPOINT
+
+        preferences = (
+            (("2:3", "KEY_ART"), ("2:3", "BANNER"), ("16:9", "KEY_ART"), ("16:9", "BANNER"))
+            if prefer_portrait
+            else (("16:9", "KEY_ART"), ("16:9", "BANNER"), ("2:3", "KEY_ART"), ("2:3", "BANNER"))
+        )
+        best_url: str | None = None
+        best_rank = len(preferences) + 2
+        for entry in images:
+            if not isinstance(entry, dict):
+                continue
+            image_id = entry.get("id")
+            if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
+                continue
+            url = optional_https_url(template.format(id=image_id))
+            if url is None:
+                continue
+            category = entry.get("category") if isinstance(entry.get("category"), str) else ""
+            parts = category.split("|")
+            aspect = parts[0] if parts else ""
+            kind = parts[-1] if parts else ""
+            try:
+                rank = preferences.index((aspect, kind))
+            except ValueError:
+                rank = len(preferences) + 1 if kind in ("TITLE_TREATMENT", "MASK") else len(preferences)
+            if rank < best_rank:
+                best_rank = rank
+                best_url = url
+        return best_url
 
     def get_titles(self) -> Titles_T:
         if self.title_kind == "query":
@@ -382,12 +422,26 @@ class SBS(Service):
                         number=require_int(stream.get("episodeNumber"), "episode number"),
                         name=title,
                         language=language,
+                        data=with_artwork(
+                            cover_url=self._image_url(stream.get("images"), prefer_portrait=False),
+                            series_cover_url=self._image_url(stream.get("images"), prefer_portrait=True),
+                        ),
                     )
                 ]
             )
 
         if entity_type == "MOVIE":
-            return Movies([Movie(id_=self.title_id, service=self.__class__, name=title, language=language)])
+            return Movies(
+                [
+                    Movie(
+                        id_=self.title_id,
+                        service=self.__class__,
+                        name=title,
+                        language=language,
+                        data=with_artwork(cover_url=self._image_url(stream.get("images"), prefer_portrait=True)),
+                    )
+                ]
+            )
 
         raise ValueError(f"SBS returned unsupported entity type {entity_type}")
 
@@ -428,6 +482,7 @@ class SBS(Service):
             raise ValueError("SBS returned an invalid TV series catalogue")
 
         series_title = require_string(catalogue.get("title"), "series title")
+        series_cover_url = self._image_url(catalogue.get("images"), prefer_portrait=True)
         language = self.catalogue_language(catalogue)
         episodes: list[Episode] = []
         for raw_season in require_list(catalogue.get("seasons"), "seasons"):
@@ -445,6 +500,10 @@ class SBS(Service):
                         number=require_int(episode.get("episodeNumber"), "episode number"),
                         name=require_string(episode.get("title"), "episode title"),
                         language=language,
+                        data=with_artwork(
+                            cover_url=self._image_url(episode.get("images"), prefer_portrait=False),
+                            series_cover_url=series_cover_url,
+                        ),
                     )
                 )
 

@@ -790,3 +790,76 @@ def test_get_chapters_returns_an_empty_collection() -> None:
     service = make_service("CO1211V001S00")
 
     assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+
+
+def test_artwork_is_populated_across_search_show_movie_and_direct_episode() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    search_item = search_show_item("Bluey", "bluey", 153)
+    search_item["thumbnails"] = {
+        "portraitTitled": "https://cdn.iview.abc.net.au/thumbs/i/X0_portrait_titled.jpg",
+        "portrait": "https://cdn.iview.abc.net.au/thumbs/i/X0_portrait.jpg",
+    }
+    bad_search = search_show_item("Broken", "broken", 1)
+    bad_search["thumbnail"] = "http://insecure.example/broken.jpg"
+    search_svc = make_service("bluey", search_response(search_item, bad_search), kind="query")
+    results = list(search_svc.search())
+    assert results[0].image == "https://cdn.iview.abc.net.au/thumbs/i/X0_portrait_titled.jpg"
+    assert results[0].to_dict()["image"] == "https://cdn.iview.abc.net.au/thumbs/i/X0_portrait_titled.jpg"
+    assert results[1].image is None
+
+    ep_item = catalogue_episode("CH1702Q005S00", 1, 5, "Shadowlands")
+    ep_item["images"] = [
+        {
+            "url": "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg",
+            "type": "portrait-titled",
+            "_source": "show",
+        },
+        {
+            "url": "https://cdn.iview.abc.net.au/thumbs/i/ep_still.jpg",
+            "name": "episodeThumbnail",
+            "type": "thumb",
+            "_source": "video",
+        },
+    ]
+    show = show_payload(seasons=1, selected=season_payload(1, ep_item))
+    show["images"] = [
+        {
+            "url": "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg",
+            "type": "portrait-titled",
+            "_source": "show",
+        },
+        {
+            "url": "https://cdn.iview.abc.net.au/thumbs/i/X0_show_thumb.jpg",
+            "type": "thumb",
+            "_source": "show",
+        },
+    ]
+    show_svc = make_service("bluey", FakeResponse(payload=show), kind="show")
+    ep = show_svc.get_titles()[0]
+    serialized_ep = serialize_title(ep)
+    assert serialized_ep["cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/ep_still.jpg"
+    assert serialized_ep["series_cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg"
+
+    movie_payload = program_payload(movie=True)
+    movie_payload["thumbnail"] = "https://cdn.iview.abc.net.au/thumbs/i/movie_poster.jpg"
+    movie_svc = make_service("ZW4899A001S00", FakeResponse(payload=movie_payload))
+    serialized_movie = serialize_title(movie_svc.get_titles()[0])
+    assert serialized_movie["cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/movie_poster.jpg"
+
+    direct_ep_payload = program_payload(href="programs/bluey/CO1211V001S00")
+    direct_ep_payload["thumbnail"] = "https://cdn.iview.abc.net.au/thumbs/i/direct_ep_still.jpg"
+    matching_cat = catalogue_episode("CO1211V001S00", 1, 1, "Wood For The Trees")
+    cat_show = show_payload(seasons=1, selected=season_payload(1, matching_cat))
+    cat_show["images"] = [
+        {"url": "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg", "type": "portrait-titled"}
+    ]
+    direct_svc = make_service("CO1211V001S00", FakeResponse(payload=direct_ep_payload), FakeResponse(payload=cat_show))
+    serialized_direct = serialize_title(direct_svc.get_titles()[0])
+    assert serialized_direct["cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/direct_ep_still.jpg"
+    assert serialized_direct["series_cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg"
+
+    bad_movie = program_payload(movie=True)
+    bad_movie["thumbnail"] = "http://not-https.example/movie.jpg"
+    bad_movie_svc = make_service("ZW4899A001S00", FakeResponse(payload=bad_movie))
+    assert serialize_title(bad_movie_svc.get_titles()[0])["cover_url"] is None

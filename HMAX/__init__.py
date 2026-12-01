@@ -17,7 +17,7 @@ import click
 from langcodes import Language
 from requests import RequestException, Response
 
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -35,6 +35,14 @@ from .pairing import DevicePairing, REQUEST_TIMEOUT
 
 
 TOKEN_EXPIRY_MARGIN = 60
+POSTER_IMAGE_KINDS = (
+    "poster-with-logo",
+    "cover-artwork",
+    "cover-artwork-square",
+    "cover-artwork-horizontal",
+    "default",
+)
+STILL_IMAGE_KINDS = ("default", "cover-artwork-horizontal", "cover-artwork", "poster-with-logo")
 _PAYLOAD = PayloadValidator("HBO Max")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
@@ -570,7 +578,52 @@ class HMAX(Service):
             description=description if isinstance(description, str) else None,
             label=label,
             url=url,
+            image=self._image_url(target, included, POSTER_IMAGE_KINDS),
         )
+
+    @staticmethod
+    def _image_url(
+        item: JsonObject | None,
+        included: dict[tuple[object, object], JsonObject],
+        preferred_kinds: tuple[str, ...],
+    ) -> str | None:
+        if item is None:
+            return None
+        relationships = item.get("relationships")
+        if not isinstance(relationships, dict):
+            return None
+        images = relationships.get("images")
+        if not isinstance(images, dict):
+            return None
+        refs = images.get("data")
+        if not isinstance(refs, list):
+            return None
+        by_kind: dict[str, str] = {}
+        fallback: str | None = None
+        for raw_ref in refs:
+            if not isinstance(raw_ref, dict):
+                continue
+            ref_id = raw_ref.get("id")
+            if not isinstance(ref_id, str):
+                continue
+            image = included.get(("image", ref_id))
+            if image is None:
+                continue
+            attributes = image.get("attributes")
+            if not isinstance(attributes, dict):
+                continue
+            src = optional_https_url(attributes.get("src"))
+            if src is None:
+                continue
+            kind = attributes.get("kind")
+            if isinstance(kind, str) and kind not in by_kind:
+                by_kind[kind] = src
+            if fallback is None and not (isinstance(kind, str) and "logo" in kind):
+                fallback = src
+        for kind in preferred_kinds:
+            if kind in by_kind:
+                return by_kind[kind]
+        return fallback
 
     def get_titles(self) -> Titles_T:
         if self.content_type == "query":
@@ -589,6 +642,12 @@ class HMAX(Service):
         if self.content_type == "show":
             season_items = self._other_seasons(included)
             included.extend(season_items)
+            included_map = {(item.get("type"), item.get("id")): item for item in included}
+            series_cover_url = self._image_url(
+                included_map.get(("show", self.content_id)),
+                included_map,
+                POSTER_IMAGE_KINDS,
+            )
             videos_by_id = {
                 require_string(item.get("id"), "video ID"): item for item in included if self._belongs_to_content(item)
             }
@@ -607,7 +666,14 @@ class HMAX(Service):
             for item in videos:
                 video_type = self._video_type(item)
                 if video_type == "EPISODE":
-                    episodes.append(self._episode(item, title_name))
+                    episodes.append(
+                        self._episode(
+                            item,
+                            title_name,
+                            cover_url=self._image_url(item, included_map, STILL_IMAGE_KINDS),
+                            series_cover_url=series_cover_url,
+                        )
+                    )
                 elif not video_type and item.get("id") in episode_ids and self._edit_id(item):
                     require_object(item.get("attributes"), "video attributes")
                     raise ValueError(f"HBO Max returned season episode {item.get('id')} with no video type")
@@ -615,6 +681,7 @@ class HMAX(Service):
                 raise ValueError(f"HBO Max returned no episodes for {self.content_id}")
             return Series(episodes)
 
+        included_map = {(item.get("type"), item.get("id")): item for item in included}
         videos = [item for item in included if self._belongs_to_content(item)]
         playable = next(
             (
@@ -634,6 +701,11 @@ class HMAX(Service):
         if not playable:
             raise ValueError(f"HBO Max returned no playable movie for {self.content_id}")
         attributes = require_object(playable.get("attributes"), "movie attributes")
+        movie_cover_url = self._image_url(
+            included_map.get(("show", self.content_id)),
+            included_map,
+            POSTER_IMAGE_KINDS,
+        ) or self._image_url(playable, included_map, POSTER_IMAGE_KINDS)
         return Movies(
             [
                 Movie(
@@ -642,7 +714,7 @@ class HMAX(Service):
                     name=title_name,
                     year=self._year(attributes),
                     language=Language.get("en"),
-                    data={"edit_id": self._edit_id(playable)},
+                    data=with_artwork({"edit_id": self._edit_id(playable)}, cover_url=movie_cover_url),
                 )
             ]
         )
@@ -744,7 +816,14 @@ class HMAX(Service):
         value = data.get("id")
         return value if isinstance(value, str) and value else None
 
-    def _episode(self, item: JsonObject, title_name: str) -> Episode:
+    def _episode(
+        self,
+        item: JsonObject,
+        title_name: str,
+        *,
+        cover_url: str | None = None,
+        series_cover_url: str | None = None,
+    ) -> Episode:
         attributes = require_object(item.get("attributes"), "episode attributes")
         episode_id = require_string(item.get("id"), "episode ID")
         return Episode(
@@ -755,7 +834,11 @@ class HMAX(Service):
             number=require_integer(attributes.get("episodeNumber"), "episode number"),
             name=attributes.get("name") if isinstance(attributes.get("name"), str) else None,
             language=Language.get("en"),
-            data={"edit_id": require_string(self._edit_id(item), "edit ID")},
+            data=with_artwork(
+                {"edit_id": require_string(self._edit_id(item), "edit ID")},
+                cover_url=cover_url,
+                series_cover_url=series_cover_url,
+            ),
         )
 
     @staticmethod

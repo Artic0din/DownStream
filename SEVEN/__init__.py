@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Generator
 from http.cookiejar import Cookie, CookieJar
 from typing import Literal
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import click
 from requests import HTTPError, RequestException
@@ -23,7 +23,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
-from payloads import JsonObject, PayloadValidator, optional_string
+from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, with_artwork
 from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -34,6 +34,10 @@ from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 RecoveryMethod = Literal["pairing", "cookies"]
 JWT_REFRESH_MARGIN_SECONDS = 30
 GIGYA_COOKIE_DOMAIN = "7plus.com.au"
+# 7plus component responses emit internal imagemap.swm.digital URLs that have no public DNS;
+# 7plus serves them publicly through images.swm.digital/image?u=<encoded-url>.
+INTERNAL_IMAGE_HOST = "imagemap.swm.digital"
+IMAGE_PROXY_URL = "https://images.swm.digital/image"
 _PAYLOAD = PayloadValidator("7plus")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
@@ -350,7 +354,56 @@ class SEVEN(Service):
             title=require_string(image.get("altTag"), "search result title"),
             label=require_string(result.get("type"), "search result type"),
             url=url,
+            image=self._normalize_image_url(image.get("url")),
         )
+
+    @staticmethod
+    def _normalize_image_url(value: object) -> str | None:
+        url = optional_https_url(value)
+        if url is None:
+            return None
+        if urlsplit(url).hostname == INTERNAL_IMAGE_HOST:
+            return f"{IMAGE_PROXY_URL}?u={quote(url, safe='')}"
+        return url
+
+    @classmethod
+    def _image_url(cls, container: object) -> str | None:
+        if not isinstance(container, dict):
+            return None
+        image = container.get("image")
+        if isinstance(image, dict):
+            return cls._normalize_image_url(image.get("url"))
+        return None
+
+    @classmethod
+    def _content_poster(cls, content: JsonObject) -> str | None:
+        page_meta = content.get("pageMetaData")
+        if isinstance(page_meta, dict):
+            og = page_meta.get("objectGraphImage")
+            if isinstance(og, dict) and (url := cls._normalize_image_url(og.get("url"))) is not None:
+                return url
+        try:
+            banner = cls.find_component(content, "banner")
+        except ValueError:
+            banner = None
+        if banner is not None:
+            thumb = banner.get("thumbnail")
+            if isinstance(thumb, dict) and (url := cls._normalize_image_url(thumb.get("url"))) is not None:
+                return url
+        try:
+            player = cls.find_component(content, "mediaPlayer")
+        except ValueError:
+            player = None
+        if player is not None:
+            metadata = player.get("videoMetadata")
+            if isinstance(metadata, dict):
+                meta_image = metadata.get("image")
+                if (
+                    isinstance(meta_image, dict)
+                    and (url := cls._normalize_image_url(meta_image.get("show16x9"))) is not None
+                ):
+                    return url
+        return None
 
     def get_titles(self) -> Titles_T:
         if not self.title_path:
@@ -387,6 +440,11 @@ class SEVEN(Service):
             raise ValueError("7plus returned invalid synopsis")
         video_type = require_string(player.get("videoType"), "video type")
         title_data = {"video_type": video_type}
+        player_image = self._image_url(player)
+        meta_image = metadata.get("image")
+        show_image = (
+            self._normalize_image_url(meta_image.get("show16x9")) if isinstance(meta_image, dict) else None
+        ) or self._content_poster(content)
 
         if metadata.get("showType") == "Series":
             return Series(
@@ -399,7 +457,7 @@ class SEVEN(Service):
                         number=require_int(metadata.get("episodeNumber"), "episode number"),
                         name=require_string(metadata.get("videoTitle"), "episode title"),
                         language="en",
-                        data=title_data,
+                        data=with_artwork(title_data, cover_url=player_image, series_cover_url=show_image),
                         description=description,
                     )
                 ]
@@ -412,7 +470,7 @@ class SEVEN(Service):
                     service=self.__class__,
                     name=require_string(metadata.get("videoTitle"), "title"),
                     language="en",
-                    data=title_data,
+                    data=with_artwork(title_data, cover_url=self._content_poster(content) or player_image),
                     description=description,
                 )
             ]
@@ -613,6 +671,7 @@ class SEVEN(Service):
     @classmethod
     def series_titles(cls, content: JsonObject, selector: JsonObject) -> Series:
         series_title = require_string(content.get("title"), "series title")
+        series_cover_url = cls._content_poster(content)
         episodes: list[Episode] = []
         for raw_season in require_list(selector.get("items"), "season list"):
             season = require_object(raw_season, "season")
@@ -639,6 +698,7 @@ class SEVEN(Service):
                 description = card.get("synopsis")
                 if description is not None and not isinstance(description, str):
                     raise ValueError("7plus returned invalid synopsis")
+                episode_cover_url = cls._image_url(card) or cls._image_url(episode)
                 episodes.append(
                     Episode(
                         id_=identifier,
@@ -648,7 +708,11 @@ class SEVEN(Service):
                         number=number,
                         name=name,
                         language="en",
-                        data={"video_type": require_string(player.get("videoType"), "video type")},
+                        data=with_artwork(
+                            {"video_type": require_string(player.get("videoType"), "video type")},
+                            cover_url=episode_cover_url,
+                            series_cover_url=series_cover_url,
+                        ),
                         description=description,
                     )
                 )

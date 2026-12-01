@@ -22,7 +22,7 @@ from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 
 import retry_log_filter  # noqa: F401
-from payloads import parse_secure_url
+from payloads import optional_https_url, optional_int, parse_secure_url, with_artwork
 from provider_http import ProviderRequestError, clone_session
 from session_files import SessionStore, ensure_user_present
 
@@ -45,6 +45,27 @@ from .client import (
     loggable_url,
 )
 from .pairing import DevicePairing, PairedSession
+
+
+DEFAULT_IMAGE_BASE = "https://wwwimage-intl.pplusstatic.com/base/"
+SHOW_POSTER_KEYS = (
+    "filepath_show_poster",
+    "filepath_show_browse_poster",
+    "filepath_show_poster_orange",
+    "filepath_show_poster_sky",
+    "filepath_show_hero_portrait",
+    "filepath_show_thumbnail_orange",
+    "filepath_show_hero_regular",
+    "filepath_show_hero_landscape",
+)
+MOVIE_POSTER_KEYS = (
+    "filepath_movie_poster",
+    "filepath_movie_poster_orange",
+    "filepath_movie_poster_sky",
+    "filepath_movie_thumbnail",
+    "filepath_movie_hero_regular",
+    "filepath_movie_hero",
+)
 
 
 class PMTP(Service):
@@ -146,8 +167,10 @@ class PMTP(Service):
             term_type = result.get("term_type")
             if term_type == "movie" and result.get("movie_content_id"):
                 content_slug = f"/movies/video/{result['movie_content_id']}/"
+                image_url = self._asset_url(result.get("movieAssets"), MOVIE_POSTER_KEYS)
             elif term_type == "show" and result.get("path"):
                 content_slug = result["path"]
+                image_url = self._asset_url(result.get("showAssets"), SHOW_POSTER_KEYS)
             else:
                 # Sports, collections, other term types, and terms without an ID or path have no URL.
                 continue
@@ -162,7 +185,53 @@ class PMTP(Service):
                 else "No premium features",
                 label="SERIES" if result["term_type"] == "show" else result["term_type"].upper(),
                 url=content_url,
+                image=image_url,
             )
+
+    def _asset_url(self, assets: object, preferred_keys: tuple[str, ...]) -> str | None:
+        if not isinstance(assets, dict):
+            return None
+        endpoints = getattr(self, "endpoints", None)
+        configured = endpoints.get("image") if isinstance(endpoints, dict) else None
+        base = optional_https_url(configured) or DEFAULT_IMAGE_BASE
+        for key in preferred_keys:
+            raw = assets.get(key)
+            if not isinstance(raw, str) or not raw:
+                continue
+            if raw.startswith("https://"):
+                if (url := optional_https_url(raw)) is not None:
+                    return url
+                continue
+            if raw.startswith(("/", "http://")) or "://" in raw:
+                continue
+            if ".." in raw.split("/"):
+                continue
+            if (url := optional_https_url(f"{base.rstrip('/')}/{raw}")) is not None:
+                return url
+        return None
+
+    @staticmethod
+    def _thumbnail_url(item: object) -> str | None:
+        if not isinstance(item, dict):
+            return None
+        if (url := optional_https_url(item.get("thumbnail"))) is not None:
+            return url
+        thumbnails = item.get("thumbnailSet")
+        if not isinstance(thumbnails, list):
+            return None
+        best_url: str | None = None
+        best_width = -1
+        for entry in thumbnails:
+            if not isinstance(entry, dict) or entry.get("assetType") == "ThumbSheet":
+                continue
+            url = optional_https_url(entry.get("url"))
+            if url is None:
+                continue
+            width = optional_int(entry.get("width"), minimum=0) or 0
+            if width > best_width:
+                best_width = width
+                best_url = url
+        return best_url
 
     def authenticate(
         self,
@@ -442,7 +511,7 @@ class PMTP(Service):
         episodes = data.get("itemList", [])
         return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
 
-    def _build_episode(self, ep: dict) -> Optional[Episode]:
+    def _build_episode(self, ep: dict, *, series_cover_url: str | None = None) -> Optional[Episode]:
         """Build an Episode from a metadata item, or None when required fields are missing."""
         content_id = ep.get("contentId") or ep.get("content_id")
         if is_clip(ep):
@@ -452,6 +521,7 @@ class PMTP(Service):
             number = episode_num if episode_num is not None else ep.get("positionNum")
         if not content_id or number is None:
             return None
+        resolved_series_cover = series_cover_url or self._asset_url(ep.get("showAssets"), SHOW_POSTER_KEYS)
         try:
             return Episode(
                 id_=content_id,
@@ -463,7 +533,11 @@ class PMTP(Service):
                 description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
                 # No year: the episode's own air year would split one season across two year folders.
                 language="en",
-                data=ep,
+                data=with_artwork(
+                    ep,
+                    cover_url=self._thumbnail_url(ep),
+                    series_cover_url=resolved_series_cover,
+                ),
             )
         except (TypeError, ValueError) as error:
             # Skipped, never silently: a whole season can carry a label the core rejects.
@@ -497,20 +571,22 @@ class PMTP(Service):
             error_msg = metadata.get("errors") or "Unknown error"
             self._fail(f" - Error getting show: {error_msg}")
 
-        data = metadata["movie"]["movieContent"]
+        movie = metadata["movie"]
+        data = movie["movieContent"]
         air_year = (data.get("_airDateISO") or "")[:4]
         year = int(air_year) if len(air_year) == 4 and air_year.isdigit() else None
+        cover_url = self._asset_url(movie.get("movieAssets"), MOVIE_POSTER_KEYS) or self._thumbnail_url(data)
 
         return Movies(
             [
                 Movie(
                     id_=data["contentId"],
                     service=self.__class__,
-                    name=metadata["movie"].get("title") or data.get("title"),
+                    name=movie.get("title") or data.get("title"),
                     description=data.get("shortDescription", "") if data.get("shortDescription") else "",
                     year=year,
                     language="en",
-                    data=data,
+                    data=with_artwork(data, cover_url=cover_url),
                 )
             ]
         )
@@ -586,7 +662,14 @@ class PMTP(Service):
             return None
 
         # fetch_from_configs already dedupes by item ID, and Series sorts itself.
-        return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
+        series_cover_url = self._asset_url(data.get("showAssets"), SHOW_POSTER_KEYS)
+        return Series(
+            [
+                title
+                for title in (self._build_episode(ep, series_cover_url=series_cover_url) for ep in episodes)
+                if title is not None
+            ]
+        )
 
     def get_tracks(self, title: Title_T) -> Tracks:
         """Get tracks for the title."""

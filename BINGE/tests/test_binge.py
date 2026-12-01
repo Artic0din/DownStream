@@ -2116,3 +2116,93 @@ def test_endpoint_rejects_password_only_userinfo_and_backslashes() -> None:
         service._endpoint("playback")
     with pytest.raises(ValueError, match="Binge search endpoint must use HTTPS"):
         service._endpoint("search")
+
+
+def test_artwork_is_populated_across_search_series_movie_and_direct_episode() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    search_sess = FakeSession()
+    search_sess.add(
+        "GET",
+        CONFIG["endpoints"]["search"],
+        FakeResponse(
+            {
+                "categories": {"all": ["show123456", "bad123456"]},
+                "metadata": {
+                    "show123456": {
+                        "Id": "show123456",
+                        "Type": "Show",
+                        "Title": "The White House",
+                        "PortraitImage": {"Id": "d9c732f7-c024-48d7-bc13-0eb64f44d9e4"},
+                        "Image": {"Id": "3c45b98b-28f1-4f2c-9885-4a9f1e84dc4f"},
+                    },
+                    "bad123456": {
+                        "Id": "bad123456",
+                        "Type": "Movie",
+                        "Title": "Broken",
+                        "PortraitImage": {"Id": "../bad"},
+                    },
+                },
+            }
+        ),
+    )
+    results = list(make_service("white house", search_sess).search())
+    assert results[0].image == (
+        "https://image.discovery.indazn.com/jp/v2/jp/image?id=d9c732f7-c024-48d7-bc13-0eb64f44d9e4&quality=85"
+    )
+    assert results[1].image is None
+
+    show_sess = FakeSession()
+    ep1 = episode("ep12345678", 1)
+    ep1["Image"] = {"Id": "ep_still_123"}
+    show_sess.add(
+        "GET",
+        CONFIG["endpoints"]["rail"],
+        FakeResponse({"Tiles": [{"AssetId": "show123456", "Type": "Show", "PortraitImage": {"Id": "show-poster-1"}}]}),
+        FakeResponse({"Tiles": [{"AssetId": "season1234"}]}),
+        FakeResponse({"Tiles": [ep1]}),
+    )
+    serialized_ep = serialize_title(make_service("show123456", show_sess).get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://image.discovery.indazn.com/jp/v2/jp/image?id=ep_still_123&quality=85"
+    assert (
+        serialized_ep["series_cover_url"]
+        == "https://image.discovery.indazn.com/jp/v2/jp/image?id=show-poster-1&quality=85"
+    )
+
+    movie_sess = FakeSession()
+    movie_sess.add(
+        "GET",
+        CONFIG["endpoints"]["rail"],
+        FakeResponse(
+            {
+                "Tiles": [
+                    {
+                        "AssetId": "movie12345",
+                        "Type": "Movie",
+                        "Title": "Dune",
+                        "PortraitImage": {"Id": "movie-poster-1"},
+                    }
+                ]
+            }
+        ),
+    )
+    assert serialize_title(make_service("movie12345", movie_sess).get_titles()[0])["cover_url"] == (
+        "https://image.discovery.indazn.com/jp/v2/jp/image?id=movie-poster-1&quality=85"
+    )
+
+    event_ep = episode("ep12345678", 1)
+    event_ep["Image"] = {"Id": "direct_still_1"}
+    event_ep["Event"]["PortraitImage"] = {"Id": "event-show-poster"}  # type: ignore[index]
+    direct_sess = FakeSession()
+    direct_sess.add("GET", CONFIG["endpoints"]["event"], FakeResponse(event_ep))
+    serialized_direct = serialize_title(
+        make_service("https://binge.com.au/watch/ArticleId:ep12345678", direct_sess).get_titles()[0]
+    )
+    assert (
+        serialized_direct["cover_url"]
+        == "https://image.discovery.indazn.com/jp/v2/jp/image?id=direct_still_1&quality=85"
+    )
+    assert (
+        serialized_direct["series_cover_url"]
+        == "https://image.discovery.indazn.com/jp/v2/jp/image?id=event-show-poster&quality=85"
+    )

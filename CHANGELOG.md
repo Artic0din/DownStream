@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Returned validated HTTPS artwork URLs (`SearchResult.image`, `title.data["cover_url"]`, and `title.data["series_cover_url"]` for episodes) across all 14 adapters using images already present in each provider's search and catalogue responses without extra HTTP requests (#527).
 - Logged one redacted INFO summary line per Netflix manifest request (web and each Android SD, HD, and UHD request) reporting the requested profile count, offered video stream count, maximum offered height, and security level and HDCP version when present (#529).
 - Made Apple TV+ search keep every result the signed-in account can play — originals, subscribed-channel titles, and purchased store titles — instead of only Apple originals, and added a `purchases` search that lists the account's owned iTunes movies and TV shows as downloadable `umc.cmc` titles; search now needs the account's cookies (#526).
 - Netflix now accepts a PlayReady CDM and sends a PlayReady manifest challenge, which makes Netflix offer the 1080p and 2160p HEVC ladders instead of capping at 540p. Licensing and decrypting a 2160p track is not yet verified. A Widevine CDM still works and keeps the previous web path, whose cookie sign-in Netflix caps at 540p, while account credentials still reach 1080p. Both key types remain supported.

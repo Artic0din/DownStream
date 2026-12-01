@@ -2286,3 +2286,172 @@ def test_get_titles_fails_closed_when_playables_are_missing_or_empty() -> None:
     ep_service = service_with(ep_session)
     ep_service.title_id = "umc.cmc.ep"
     assert list(ep_service.get_titles()) == []
+
+
+def test_artwork_is_populated_across_search_purchases_series_movie_and_episode() -> None:
+    from unshackle.core.api.handlers import serialize_title
+
+    base = "https://tv.apple.com/api/uts/v3"
+    item = search_item(
+        images={
+            "shelfItemImage": {
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/show-art/{w}x{h}CA.TVA23C01.{f}",
+                "width": 2000,
+                "height": 3000,
+            }
+        }
+    )
+    bad_item = search_item(
+        id="umc.cmc.bad1234",
+        url="https://tv.apple.com/au/show/bad/umc.cmc.bad1234",
+        title="Bad",
+        images={"shelfItemImage": {"url": "http://insecure.example/{w}x{h}.{f}", "width": 200, "height": 300}},
+    )
+    search_svc = search_service(
+        FakeSession(
+            {
+                ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(item, bad_item))),
+                ("GET", f"{base}/shows/{item['id']}"): FakeResponse(
+                    payload=show_playables_payload(entitled_playable(item["id"]))
+                ),
+                ("GET", f"{base}/shows/umc.cmc.bad1234"): FakeResponse(
+                    payload=show_playables_payload(entitled_playable("umc.cmc.bad1234"))
+                ),
+            }
+        ),
+        "severance",
+    )
+    results = list(search_svc.search())
+    assert results[0].image == "https://is1-ssl.mzstatic.com/image/thumb/show-art/800x1200CA.TVA23C01.jpg"
+    assert results[1].image is None
+
+    purchase_svc = search_service(
+        FakeSession(
+            {
+                ("GET", "https://amp-api.videos.apple.com/v1/me/purchases"): FakeResponse(
+                    payload=purchases_payload([purchase_row("123", "movie", "Owned Film")], total=1)
+                ),
+                ("GET", f"{base}/contents/lookup"): FakeResponse(
+                    payload=lookup_payload(
+                        **{
+                            "123": {
+                                "id": "umc.cmc.owned123",
+                                "url": "https://tv.apple.com/au/movie/owned-film/umc.cmc.owned123",
+                                "images": {
+                                    "posterArt": {
+                                        "url": "https://is1-ssl.mzstatic.com/image/thumb/owned/{w}x{h}.{f}",
+                                        "width": 1000,
+                                        "height": 1500,
+                                    }
+                                },
+                            }
+                        }
+                    )
+                ),
+            }
+        ),
+        "purchases",
+    )
+    purchase_results = list(purchase_svc.search())
+    assert purchase_results[0].image == "https://is1-ssl.mzstatic.com/image/thumb/owned/800x1200.jpg"
+
+    show = {
+        **show_payload(),
+        "images": {
+            "posterArt": {
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/series/{w}x{h}CA.TVA23C01.{f}",
+                "width": 2000,
+                "height": 3000,
+            }
+        },
+    }
+    ep1 = {
+        **episode(1),
+        "images": {
+            "posterArt": {
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/ep1/{w}x{h}.{f}",
+                "width": 3840,
+                "height": 2160,
+            }
+        },
+    }
+    show_svc = service_with(
+        FakeSession(
+            {
+                ("GET", f"{base}/shows/{show['id']}"): FakeResponse(
+                    payload=response_data({"content": show, "playables": [entitled_playable(show["id"])]})
+                ),
+                ("GET", f"{base}/shows/{show['id']}/episodes"): FakeResponse(
+                    payload={"data": {"totalEpisodeCount": 1, "episodes": [ep1]}}
+                ),
+            }
+        )
+    )
+    show_svc.title_id = show["id"]
+    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    assert serialized_ep["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/ep1/800x450.jpg"
+    assert (
+        serialized_ep["series_cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/series/800x1200CA.TVA23C01.jpg"
+    )
+
+    movie_content = {
+        "type": "Movie",
+        "id": "umc.cmc.movie1",
+        "title": "Greyhound",
+        "originalSpokenLanguages": [{"locale": "en-US"}],
+        "images": {
+            "posterArt": {
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/movie/{w}x{h}CA.{f}",
+                "width": 2000,
+                "height": 3000,
+            }
+        },
+    }
+    movie_svc = service_with(
+        FakeSession(
+            {
+                ("GET", f"{base}/shows/umc.cmc.movie1"): FakeResponse(status_code=404),
+                ("GET", f"{base}/movies/umc.cmc.movie1"): FakeResponse(
+                    payload=response_data(
+                        {"content": movie_content, "playables": [entitled_playable("umc.cmc.movie1")]}
+                    )
+                ),
+            }
+        )
+    )
+    movie_svc.title_id = "umc.cmc.movie1"
+    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+        "https://is1-ssl.mzstatic.com/image/thumb/movie/800x1200CA.jpg"
+    )
+
+    single_ep = {
+        **episode_payload(),
+        "id": "umc.cmc.ep1",
+        "images": {
+            "posterArt": {
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/single-ep/{w}x{h}.{f}",
+                "width": 3840,
+                "height": 2160,
+            },
+            "showPosterArt": {
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/single-show/{w}x{h}.{f}",
+                "width": 2000,
+                "height": 3000,
+            },
+        },
+    }
+    single_svc = service_with(
+        FakeSession(
+            {
+                ("GET", f"{base}/shows/umc.cmc.ep1"): FakeResponse(status_code=404),
+                ("GET", f"{base}/movies/umc.cmc.ep1"): FakeResponse(status_code=404),
+                ("GET", f"{base}/episodes/umc.cmc.ep1"): FakeResponse(
+                    payload=response_data({"content": single_ep, "playables": [entitled_playable("umc.cmc.ep1")]})
+                ),
+            }
+        )
+    )
+    single_svc.title_id = "umc.cmc.ep1"
+    serialized_single = serialize_title(single_svc.get_titles()[0])
+    assert serialized_single["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/single-ep/800x450.jpg"
+    assert serialized_single["series_cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/single-show/800x1200.jpg"
