@@ -81,7 +81,7 @@ import unicodedata
 import uuid
 import time
 from collections.abc import Callable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -3271,10 +3271,8 @@ def wanted_automatically(show: dict, ep: dict, now: datetime) -> bool:
 BROADCAST_DAYS_MAX = 3 * 366  # how far a series' own schedule is followed: its episodes then go undated
 
 
-def broadcast_dates(show: dict, episodes: list[dict]) -> dict[int, datetime]:
-    """When each episode airs by the series' own schedule (Cat's Eyes: from S01E01 on Tuesday 30 September at
-    20:39, weekly, one an evening but two on 7 October): episode id -> local time. The episodes before its
-    first one keep Sonarr's dates; the schedule goes on for every one after, whatever Sonarr says."""
+def broadcast_slots(show: dict, episodes: list[dict]) -> dict[int, tuple[date, int, datetime]]:
+    """Each scheduled episode's originating broadcast evening, zero-based rank on that evening, and local air time."""
     plan = show.get("broadcast") or {}
     if not plan.get("start") or not plan.get("time"):
         return {}
@@ -3286,7 +3284,7 @@ def broadcast_dates(show: dict, episodes: list[dict]) -> dict[int, datetime]:
     evenings, days = {str(k): v for k, v in (plan.get("evenings") or {}).items()}, set(plan.get("days") or [])  # a date typed unquoted: a date key
     first_day = day = datetime.fromisoformat(str(plan["start"])).date()
     gap = int(plan.get("gap") or 0)
-    out = {}
+    out: dict[int, tuple[date, int, datetime]] = {}
     for _ in range(BROADCAST_DAYS_MAX):
         if not dated:
             break
@@ -3294,10 +3292,17 @@ def broadcast_dates(show: dict, episodes: list[dict]) -> dict[int, datetime]:
         count = int(evenings.get(day.isoformat(), plan.get("per_evening") or 1 if regular else 0))
         at = datetime.combine(day, datetime.min.time(), LOCAL).replace(hour=hour, minute=minute)
         for rank, ep in enumerate(dated[:count]):  # one after the other with a gap, else all at its time
-            out[ep["id"]] = at + timedelta(minutes=gap * rank)
+            out[ep["id"]] = (day, rank, at + timedelta(minutes=gap * rank))
         dated = dated[count:]
         day += timedelta(days=1)
     return out
+
+
+def broadcast_dates(show: dict, episodes: list[dict]) -> dict[int, datetime]:
+    """When each episode airs by the series' own schedule (Cat's Eyes: from S01E01 on Tuesday 30 September at
+    20:39, weekly, one an evening but two on 7 October): episode id -> local time. The episodes before its
+    first one keep Sonarr's dates; the schedule goes on for every one after, whatever Sonarr says."""
+    return {eid: at for eid, (_, _, at) in broadcast_slots(show, episodes).items()}
 
 
 _broadcast_episodes: dict[tuple, tuple[float, list]] = {}  # (Sonarr, series id): (fetched, its episodes)
@@ -3399,10 +3404,15 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
     if not ep.get("airDateUtc") or not (release_time(show) or day < 0):
         return None
     hour, minute = map(int, (release_time(show) or "00:00").split(":"))
-    aired = parse_time(ep["airDateUtc"]).astimezone(LOCAL).date() + timedelta(days=day)
+    scheduled = (broadcast_slots(show, series_episodes(ep["seriesId"])).get(ep.get("id"))
+                 if show.get("broadcast") and ep.get("seriesId") else None)
+    aired = (scheduled[0] if scheduled else parse_time(ep["airDateUtc"]).astimezone(LOCAL).date()) + timedelta(days=day)
     slot = datetime.combine(aired, datetime.min.time(), LOCAL).replace(hour=hour, minute=minute)
     gap = int(show.get("release_gap") or (show.get("broadcast") or {}).get("gap") or 0)  # its own, else its broadcast's
-    return slot + timedelta(minutes=gap * evening_rank(show, ep)) if gap else slot
+    if not gap:
+        return slot
+    rank = scheduled[1] if scheduled else evening_rank(show, ep)
+    return slot + timedelta(minutes=gap * rank)
 
 
 def evening_rank(show: dict, ep: dict) -> int:
@@ -3411,8 +3421,10 @@ def evening_rank(show: dict, ep: dict) -> int:
     if not ep.get("seriesId"):
         return 0
     episodes = series_episodes(ep["seriesId"])
-    planned = broadcast_dates(show, episodes)
-    evening = lambda e: (at := planned.get(e["id"]) or (e.get("airDateUtc") and parse_time(e["airDateUtc"]))) and at.astimezone(LOCAL).date()
+    planned = broadcast_slots(show, episodes)
+    if ep.get("id") in planned:
+        return planned[ep["id"]][1]
+    evening = lambda e: planned[e["id"]][0] if e["id"] in planned else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(LOCAL).date())
     mine, number = evening(ep), (ep.get("seasonNumber", 0), ep.get("episodeNumber", 0))
     return sum(1 for e in episodes if e.get("seasonNumber", 0) > 0 and (e["seasonNumber"], e["episodeNumber"]) < number and evening(e) == mine)
 
@@ -3854,19 +3866,161 @@ def parts_in(out: Path) -> int:
     return len({int(m.group(1)) for f in out.rglob("*.mkv") if (m := PART.search(f.name))}) or 1
 
 
+_AVC_HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
+
+
+def _avc_sps_non_vui(nalu: bytes) -> tuple[int, int, bytes] | None:
+    """Parse an H.264 SPS NALU up to `vui_parameters_present_flag` and return its exact non-VUI bit prefix."""
+    if not nalu or (nalu[0] & 0x1F) != 7:
+        return None
+    rbsp = bytearray()
+    i, raw = 0, nalu[1:]
+    while i < len(raw):
+        if i + 2 < len(raw) and raw[i] == 0 and raw[i + 1] == 0 and raw[i + 2] == 3:
+            if i + 3 >= len(raw) or raw[i + 3] > 3:
+                return None  # H.264 §7.4.1 forbids 00 00 03 followed by a byte > 0x03 or at EOF
+            rbsp.extend((0, 0))
+            i += 3
+        else:
+            rbsp.append(raw[i])
+            i += 1
+    pos, total = 0, len(rbsp) * 8
+
+    def bit() -> int:
+        nonlocal pos
+        if pos >= total:
+            raise ValueError("EOF")
+        value = (rbsp[pos >> 3] >> (7 - (pos & 7))) & 1
+        pos += 1
+        return value
+
+    def bits(n: int) -> int:
+        value = 0
+        for _ in range(n):
+            value = (value << 1) | bit()
+        return value
+
+    def ue() -> int:
+        zeros = 0
+        while not bit():
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("bad ue")
+        return ((1 << zeros) - 1) + (bits(zeros) if zeros else 0)
+
+    def se() -> int:
+        value = ue()
+        return (value + 1) // 2 if value & 1 else -(value // 2)
+
+    try:
+        profile_idc = bits(8)
+        bits(16)  # constraint flags + level_idc
+        ue()  # seq_parameter_set_id
+        if profile_idc in _AVC_HIGH_PROFILES:
+            chroma = ue()
+            if chroma == 3:
+                bit()  # separate_colour_plane_flag
+            ue()  # bit_depth_luma_minus8
+            ue()  # bit_depth_chroma_minus8
+            bit()  # qpprime_y_zero_transform_bypass_flag
+            if bit():  # seq_scaling_matrix_present_flag
+                for idx in range(8 if chroma != 3 else 12):
+                    if bit():
+                        last = nxt = 8
+                        for _ in range(16 if idx < 6 else 64):
+                            if nxt != 0:
+                                nxt = (last + se() + 256) % 256
+                            last = last if nxt == 0 else nxt
+        ue()  # log2_max_frame_num_minus4
+        poc = ue()
+        if poc == 0:
+            ue()  # log2_max_pic_order_cnt_lsb_minus4
+        elif poc == 1:
+            bit()
+            se()
+            se()
+            for _ in range(ue()):
+                se()
+        ue()  # max_num_ref_frames
+        bit()  # gaps_in_frame_num_value_allowed_flag
+        ue()  # pic_width_in_mbs_minus1
+        ue()  # pic_height_in_map_units_minus1
+        if not bit():  # frame_mbs_only_flag
+            bit()  # mb_adaptive_frame_field_flag
+        bit()  # direct_8x8_inference_flag
+        if bit():  # frame_cropping_flag
+            for _ in range(4):
+                ue()
+        end = pos
+        bit()  # vui_parameters_present_flag must exist
+    except ValueError:
+        return None
+    full, rem = divmod(end, 8)
+    prefix = bytes(rbsp[:full]) + (bytes([rbsp[full] & ((0xFF << (8 - rem)) & 0xFF)]) if rem else b"")
+    return (nalu[0], end, prefix)
+
+
+def _avcc_non_vui(hex_data: str) -> tuple[bytes, tuple[int, int, bytes], tuple[bytes, ...], bytes] | None:
+    """Parse an AVC decoder configuration record (avcC) and isolate everything outside the SPS VUI parameters."""
+    try:
+        raw = bytes.fromhex(hex_data)
+    except ValueError:
+        return None
+    if len(raw) < 8 or raw[0] != 1 or (raw[5] & 0x1F) != 1:
+        return None
+    sps_len = int.from_bytes(raw[6:8], "big")
+    pos = 8 + sps_len
+    if pos >= len(raw):
+        return None
+    sps = raw[8:pos]
+    n_pps = raw[pos]
+    pos += 1
+    if not n_pps:
+        return None
+    pps_list: list[bytes] = []
+    for _ in range(n_pps):
+        if pos + 2 > len(raw):
+            return None
+        plen = int.from_bytes(raw[pos:pos + 2], "big")
+        pos += 2
+        if pos + plen > len(raw):
+            return None
+        pps_list.append(raw[pos:pos + plen])
+        pos += plen
+    core = _avc_sps_non_vui(sps)
+    return None if core is None else (raw[:6], core, tuple(pps_list), raw[pos:])
+
+
 def same_video(files: list[Path], warnings: str) -> bool:
-    """mkvmerge's only doubt is the codec's private data, and the parts' video is the same all the same: codec,
-    size, frame rate, and the H.264 header's profile and level. Only the SPS's optional part (VUI: colour, timing)
-    differs then (Koh-Lanta on TF1+): the joined file plays through."""
+    """mkvmerge's only doubt is the codec's private data, and the parts' video is AVC with identical non-VUI SPS,
+    PPS, size, and frame rate. Only the SPS's optional VUI part (colour, timing) differs then (Koh-Lanta on TF1+):
+    the joined file plays through."""
     doubts = [w for w in warnings.split("Warning:") if "append" in w.lower()]
     if not doubts or not all("codec's private data does not match. Both have the same length" in w for w in doubts):
         return False
-    def video(f: Path) -> tuple:
-        p = next((t for t in mkv_tracks(f) if t.get("type") == "video"), {}).get("properties") or {}
-        data = p.get("codec_private_data") or ""
-        return (p.get("codec_id"), p.get("pixel_dimensions"), p.get("default_duration"), len(data), data[:8])
+    warned_tracks = [int(m.group(1)) for w in doubts if (m := re.search(r"track number (\d+)", w, re.I))]
+    if len(warned_tracks) != len(doubts):
+        return False
+
+    def video(f: Path) -> tuple | None:
+        by_num = {t.get("id", idx): t for idx, t in enumerate(mkv_tracks(f))}
+        checked = []
+        for n in sorted(set(warned_tracks)):
+            track = by_num.get(n) or {}
+            if track.get("type") != "video":
+                return None
+            p = track.get("properties") or {}
+            if p.get("codec_id") != "V_MPEG4/ISO/AVC":
+                return None
+            data = p.get("codec_private_data") or ""
+            parsed = _avcc_non_vui(data)
+            if parsed is None:
+                return None
+            checked.append((n, p.get("pixel_dimensions"), p.get("default_duration"), len(data), parsed))
+        return tuple(checked)
+
     first, *rest = map(video, files)
-    return bool(first[0]) and all(v == first for v in rest)
+    return first is not None and all(v == first for v in rest)
 
 
 def finalize(out: Path, sxxeyy: str, name: str, join_parts: bool = True, episode_name: str = "joined",

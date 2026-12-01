@@ -314,6 +314,15 @@ def test_release_slot(tmp_path, monkeypatch):
     second = {**eps[1], "seriesId": 9}
     assert sync.release_slot({"release_time": "21:25", "broadcast": {"gap": 43}}, second).isoformat() == "2026-11-03T22:08:00+01:00"
     assert sync.release_slot({"release_time": "21:25", "release_gap": 10, "broadcast": {"gap": 43}}, second).isoformat() == "2026-11-03T21:35:00+01:00"
+    # Crossing midnight: 23:30 + 60 min airs at 00:30 next day, so release_slot must stay 00:30 (not jump to 23:30 next day)
+    late_plan = {"start": "2026-11-03", "time": "23:30", "every": "weekly", "days": [1], "per_evening": 2, "gap": 60}
+    late_dates = sync.broadcast_dates({"broadcast": late_plan}, eps)
+    late_ep2 = {**eps[1], "seriesId": 9, "airDateUtc": late_dates[2].astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+    assert sync.release_slot({"broadcast": late_plan}, late_ep2).isoformat() == "2026-11-04T00:30:00+01:00"
+    assert sync.release_slot({"release_time": "23:45", "broadcast": late_plan}, late_ep2).isoformat() == "2026-11-04T00:45:00+01:00"
+    # With no gap and no broadcast plan, release_slot must not fetch series_episodes
+    monkeypatch.setattr(sync, "series_episodes", lambda _: (_ for _ in ()).throw(AssertionError("unexpected Sonarr call")))
+    assert sync.release_slot({"release_time": "20:00"}, second).isoformat() == "2026-11-03T20:00:00+01:00"
 
 
 def test_an_episode_out_before_it_airs_joins_the_automatic_sync(tmp_path, monkeypatch):
@@ -969,6 +978,64 @@ def test_parts_whose_sps_differs_in_its_vui_only_are_joined(tmp_path, monkeypatc
     except RuntimeError as e:
         assert "could not join" in str(e)
     assert len(list((tmp_path / "ep2").iterdir())) == 2
+    # Same-length PPS change, same-length non-VUI SPS change, and non-AVC codec must all be refused
+    codec_id = "V_MPEG4/ISO/AVC"
+    def run_codec(cmd, **_):
+        if cmd[:2] == ["mkvmerge", "-J"]:
+            data = next((v for k, v in video.items() if k in cmd[2]), one)
+            props = {"codec_id": codec_id, "pixel_dimensions": "1920x1080", "default_duration": 40000000, "codec_private_data": data}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"tracks": [{"type": "video", "properties": props}]}))
+        return run(cmd)
+    monkeypatch.setattr(sync.subprocess, "run", run_codec)
+    for name, bad_data, bad_codec in (
+        ("ep_pps", two[:-2] + "2d", "V_MPEG4/ISO/AVC"),
+        ("ep_sps", two[:24] + "00" + two[26:], "V_MPEG4/ISO/AVC"),
+        ("ep_hevc", two, "V_MPEGH/ISO/HEVC"),
+        ("ep_hdr5", two[:10] + "c1" + two[12:], "V_MPEG4/ISO/AVC"),
+    ):
+        codec_id = bad_codec
+        video["Part.2"] = bad_data
+        split_episode(tmp_path / name, ["One", "Two"])
+        try:
+            sync.finalize(tmp_path / name, "S01E05", "Show")
+            raise AssertionError(f"{name} should not be joined")
+        except RuntimeError as e:
+            assert "could not join" in str(e)
+        assert len(list((tmp_path / name).iterdir())) == 2
+    # Malformed emulation-prevention sequence (00 00 03 followed by >0x03 or at EOF) is rejected on an otherwise valid SPS
+    valid_sps = bytes.fromhex(one[16:76])
+    assert sync._avc_sps_non_vui(valid_sps) is not None
+    assert sync._avc_sps_non_vui(valid_sps + bytes.fromhex("000003e8")) is None
+    assert sync._avc_sps_non_vui(valid_sps + bytes.fromhex("000003")) is None
+    # Audio-track append warning and differing second video track warning are both refused
+    audio_doubt = doubt.replace("track number 0", "track number 1")
+    def run_track1(track1_type, track1_data):
+        def _run(cmd, **_):
+            if cmd[:2] == ["mkvmerge", "-J"]:
+                data = next((v for k, v in video.items() if k in cmd[2]), one)
+                props0 = {"codec_id": "V_MPEG4/ISO/AVC", "pixel_dimensions": "1920x1080", "default_duration": 40000000, "codec_private_data": data}
+                props1 = {"codec_id": "V_MPEG4/ISO/AVC", "pixel_dimensions": "1920x1080", "default_duration": 40000000,
+                          "codec_private_data": track1_data if "Part.2" in cmd[2] else one} if track1_type == "video" else {}
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"tracks": [
+                    {"id": 0, "type": "video", "properties": props0}, {"id": 1, "type": track1_type, "properties": props1},
+                ]}))
+            if cmd[0] == "mkvmerge":
+                Path(cmd[cmd.index("-o") + 1]).touch()
+                return subprocess.CompletedProcess(cmd, 1, stdout=audio_doubt)
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+        return _run
+    codec_id = "V_MPEG4/ISO/AVC"
+    video["Part.2"] = two
+    for folder, t1_type, t1_data in (("ep_audio", "audio", ""), ("ep_vid2", "video", two[:-2] + "2d")):
+        monkeypatch.setattr(sync.subprocess, "run", run_track1(t1_type, t1_data))
+        split_episode(tmp_path / folder, ["One", "Two"])
+        try:
+            sync.finalize(tmp_path / folder, "S01E05", "Show")
+            raise AssertionError(f"{folder} append warning should not be waived")
+        except RuntimeError as e:
+            assert "could not join" in str(e)
+        assert len(list((tmp_path / folder).iterdir())) == 2
+    monkeypatch.setattr(sync.subprocess, "run", run_codec)
     # If probing a part times out while verifying codec_private_data, the joined file is still cleaned up
     def failing_run(cmd, **_):
         if cmd[:2] == ["mkvmerge", "-J"]:

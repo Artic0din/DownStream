@@ -7731,6 +7731,42 @@ def test_sonarr_reads_wait_as_long_as_a_busy_sonarr_answers(tmp_path, monkeypatc
     monkeypatch.setattr(web, "read_config", lambda: {"series": {1: {"service": "NINE", "release_time": "06:00"}}})
     assert web.due_in(now, None) == []
     assert waited == [web.RELEASE_CHECK_TIMEOUT] and web.RELEASE_CHECK_TIMEOUT < 60
+    # A broadcast episode rolling past midnight with an earlier release_time must stay inside due_in's lookahead
+    late_plan = {"start": "2026-11-03", "time": "23:30", "every": "weekly", "days": [1], "per_evening": 2, "gap": 60}
+    late_show = {"service": "NINE", "release_time": "00:00", "release_gap": 1, "broadcast": late_plan}
+    late_eps = [
+        {"id": 101, "seriesId": 9, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False},
+        {"id": 102, "seriesId": 9, "seasonNumber": 1, "episodeNumber": 2, "hasFile": False},
+    ]
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {9: late_show}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda *_: {9: {"id": 9, "tvdbId": 9, "title": "Late"}})
+    monkeypatch.setattr(web.sonarr_sync, "series_episodes", lambda *_: late_eps)
+    monkeypatch.setattr(web.sonarr_sync, "episode_folder", lambda ep: tmp_path / f"ep-{ep['id']}")
+    due_at = datetime(2026, 11, 3, 0, 2, tzinfo=web.sonarr_sync.LOCAL).astimezone(timezone.utc)
+    assert web.due_in(due_at, None) == [101, 102]
+    # Five episodes spaced 600 min apart push episode 5 two days ahead, yet release_time 00:00 + 1 min makes it due on Nov 3
+    wide_plan = {"start": "2026-11-03", "time": "23:30", "every": "weekly", "days": [1], "per_evening": 5, "gap": 600}
+    wide_eps = [{"id": 200 + i, "seriesId": 9, "seasonNumber": 1, "episodeNumber": i, "hasFile": False} for i in range(1, 6)]
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {9: {**late_show, "broadcast": wide_plan}}})
+    monkeypatch.setattr(web.sonarr_sync, "series_episodes", lambda *_: wide_eps)
+    due_wide = datetime(2026, 11, 3, 0, 5, tzinfo=web.sonarr_sync.LOCAL).astimezone(timezone.utc)
+    assert web.due_in(due_wide, None) == [201, 202, 203, 204, 205]
+    # Clocks go back in Paris (2026-10-25): 23:59 broadcast with 60-min gap, 00:00 release + 1-min gap still finds ep 2
+    dst_plan = {"start": "2026-10-24", "time": "23:59", "every": "weekly", "days": [5], "per_evening": 2, "gap": 60}
+    dst_eps = [{"id": 301, "seriesId": 9, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False},
+               {"id": 302, "seriesId": 9, "seasonNumber": 1, "episodeNumber": 2, "hasFile": False}]
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {9: {**late_show, "broadcast": dst_plan}}})
+    monkeypatch.setattr(web.sonarr_sync, "series_episodes", lambda *_: dst_eps)
+    due_dst = datetime(2026, 10, 24, 0, 2, tzinfo=web.sonarr_sync.LOCAL).astimezone(timezone.utc)
+    assert web.due_in(due_dst, None) == [301, 302]
+    # Nine episodes with 300-min broadcast gap, 600-min release gap, and next-day release still find ep 9
+    nine_plan = {"start": "2026-11-03", "time": "20:00", "every": "weekly", "days": [1], "per_evening": 9, "gap": 300}
+    nine_eps = [{"id": 400 + i, "seriesId": 9, "seasonNumber": 1, "episodeNumber": i, "hasFile": False} for i in range(1, 10)]
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {9: {"service": "NINE", "release_day": 1, "release_time": "20:00", "release_gap": 600, "broadcast": nine_plan}}})
+    monkeypatch.setattr(web.sonarr_sync, "series_episodes", lambda *_: nine_eps)
+    ep9_slot = web.sonarr_sync.release_slot({"release_day": 1, "release_time": "20:00", "release_gap": 600, "broadcast": nine_plan},
+                                            {**nine_eps[-1], "airDateUtc": "2026-11-05T11:00:00Z"})
+    assert 409 in web.due_in((ep9_slot + web.timedelta(minutes=1)).astimezone(timezone.utc), None)
 
 
 def test_a_service_linking_several_titles_names_each(tmp_path, monkeypatch):

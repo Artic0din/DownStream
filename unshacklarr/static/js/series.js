@@ -64,6 +64,22 @@ function broadcastDates(plan, eps) {
   }
   return out;
 }
+function broadcastSlots(plan, eps) {
+  const out = new Map();
+  if (!plan?.start || !plan.time) return out;
+  const [fs, fe] = (/S(\d+)E(\d+)/i.exec(plan.from || "S01E01") || [0, 1, 1]).slice(1).map(Number);
+  let todo = eps.filter((e) => e.seasonNumber > 0 && (e.seasonNumber > fs || (e.seasonNumber === fs && e.episodeNumber >= fe)))
+    .sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
+  const [h, m] = plan.time.split(":").map(Number), day = new Date(`${plan.start}T00:00`), gap = Number(plan.gap || 0);
+  for (let i = 0; i < 3 * 366 && todo.length; i++, day.setDate(day.getDate() + 1)) {
+    const n = broadcastCount(plan, day, plan.start);
+    const origin = new Date(day);
+    const at = new Date(day); at.setHours(h, m, 0, 0);
+    todo.slice(0, n).forEach((e, rank) => out.set(e.id, { day: origin, rank, at: new Date(at.getTime() + gap * rank * 60000) }));
+    todo = todo.slice(n);
+  }
+  return out;
+}
 function applyBroadcast(conf) {  // the episodes' dates as the series stands, its own schedule first
   const eps = Object.values(epSeasons || {}).flat(), dates = broadcastDates(conf?.broadcast, eps);
   for (const e of eps) e.airDateUtc = dates.get(e.id)?.toISOString() ?? e.sonarrAir;
@@ -167,13 +183,15 @@ $("#d-bc-gap").oninput = (e) => {
 function releaseSlot(conf, ep) {
   const day = Number(conf.release_day || 0), time = conf.release_time || conf.broadcast?.time || "";  // sync.release_time
   if (!ep.airDateUtc || (!time && day >= 0)) return null;
-  const at = new Date(ep.airDateUtc);
+  const allEps = Object.values(epSeasons || {}).flat();
+  const scheduled = conf.broadcast ? broadcastSlots(conf.broadcast, allEps).get(ep.id) : null;
+  const at = new Date(scheduled ? scheduled.day : ep.airDateUtc);
   at.setDate(at.getDate() + day);
   const [h, m] = (time || "00:00").split(":").map(Number);
   at.setHours(h, m, 0, 0);
   const gap = Number(conf.release_gap || conf.broadcast?.gap || 0), evening = new Date(ep.airDateUtc).toDateString(), number = ep.seasonNumber * 1e4 + ep.episodeNumber;
-  const rank = gap ? Object.values(epSeasons || {}).flat().filter((e) => e.seasonNumber > 0 && e.airDateUtc
-    && new Date(e.airDateUtc).toDateString() === evening && e.seasonNumber * 1e4 + e.episodeNumber < number).length : 0;  // sync.evening_rank
+  const rank = scheduled ? scheduled.rank : (gap ? allEps.filter((e) => e.seasonNumber > 0 && e.airDateUtc
+    && new Date(e.airDateUtc).toDateString() === evening && e.seasonNumber * 1e4 + e.episodeNumber < number).length : 0);  // sync.evening_rank
   at.setMinutes(at.getMinutes() + gap * rank);
   return at;
 }

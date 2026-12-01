@@ -2265,8 +2265,18 @@ def due_in(now: datetime, inst: dict | None) -> list[int]:
     timed = [s for s in config["series"].values() if sonarr_sync.release_time(s)]
     if not timed:
         return []  # no series has a release time: no need to ask Sonarr every 30 s
+    def _stagger(show: dict, release: bool) -> int:
+        bc = show.get("broadcast") or {}
+        gap = int((show.get("release_gap") if release else 0) or bc.get("gap") or 0)
+        if not gap:
+            return 0
+        per = max(1, int(bc.get("per_evening") or 1), *(int(c) for c in (bc.get("evenings") or {}).values())) if bc else 9
+        return gap * per
+
+    back = timedelta(days=2, hours=2, minutes=max((_stagger(s, True) for s in timed), default=0))
+    ahead = timedelta(days=1, hours=2, minutes=max((_stagger(s, False) for s in timed if s.get("broadcast")), default=0))
     due = []
-    for ep in calendar_episodes(config, now - timedelta(days=2), now + timedelta(days=1), RELEASE_CHECK_TIMEOUT):
+    for ep in calendar_episodes(config, now - back, now + ahead, RELEASE_CHECK_TIMEOUT):
         show = config["series"].get(ep["series"]["tvdbId"])
         if show and inst and sonarr_sync.off_in(inst, show):
             continue  # that library switched off for the series
