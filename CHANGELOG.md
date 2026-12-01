@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made Disney+ bare-slug Explore search raise the HTTP error on non-OK replies (such as 401, 429, or 503) instead of reporting outages or rejected tokens as "title not found" (#456).
 - Reported Stan pairing profile, cookie profile, and cookie playback exchange transport outages as retryable "temporarily unavailable" errors without the request URL or sign-in keywords instead of non-retryable "Invalid input" errors, while keeping permanent proxy/TLS faults fast-failing and unreadable JSON replies as invalid-reply errors (#498).
 - Made an SBS search reply that lacks its `items` list or `meta` object fail with an error instead of reading as "no results", which the scheduler took to mean the title is not on SBS; a real no-hit reply still returns nothing (#510).
 - Filtered Apple TV+ `get_titles` results to the signed-in account's entitled content so store TV shows list only owned seasons and unentitled movies, episodes, and shows are excluded.

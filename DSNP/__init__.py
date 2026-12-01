@@ -211,16 +211,13 @@ class DSNP(Service):
         return encoded_ids
 
     def _explore_search(self, slug: str, kind: str) -> set[str]:
-        # Signed-in Explore search (shape confirmed against a live capture under #140): results
-        # arrive as data.page.containers[].items[] with visuals.title and entity actions. Explore
-        # refuses device tokens, so without a signed-in session the refusal reads as no match.
+        # Signed-in Explore search returns data.page.containers[].items[] with visuals.title and entity actions.
         response = self.session.get(
             self._endpoint("search"),
             params={"query": slug.replace("-", " "), "queryType": "ge"},
             headers=self._auth_headers(),
         )
-        if not response.ok:
-            return set()
+        response.raise_for_status()
         data = require_object(require_object(response.json(), "search response").get("data"), "search data")
         page = require_object(data.get("page"), "search page")
         wanted = self._title_slug(slug)

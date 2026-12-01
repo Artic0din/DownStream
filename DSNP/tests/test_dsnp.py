@@ -718,7 +718,6 @@ def test_uppercase_scheme_url_is_still_resolved_before_the_page_request() -> Non
             search_result("9-1-1: Nashville", "cabb865a-8f10-4e11-8c35-d07d2aae6082"),
             search_result("9-1-1 Nashville", "1a5a4925-15ae-41f5-b4d5-c1318df30732"),
         ),
-        FakeResponse(status_code=400),
     ],
 )
 def test_bare_slug_fails_closed_without_one_exact_explore_title(explore: FakeResponse) -> None:
@@ -740,6 +739,23 @@ def test_bare_slug_fails_closed_without_one_exact_explore_title(explore: FakeRes
 
     with pytest.raises(ValueError, match="entity browse URL"):
         service_with(session, url).get_titles()
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 429, 503])
+def test_bare_slug_raises_http_error_when_explore_search_fails(status_code: int) -> None:
+    url = "https://www.disneyplus.com/en-au/series/9-1-1-nashville"
+    session = FakeSession(
+        {
+            ("GET", "https://legacy.example.bamgrid.com/search/query/9%201%201%20nashville"): legacy_response(),
+            ("GET", EXPLORE_SEARCH_URL): FakeResponse(status_code=status_code),
+        }
+    )
+
+    with pytest.raises(requests.HTTPError) as exc_info:
+        service_with(session, url).get_titles()
+
+    assert exc_info.value.response is not None
+    assert exc_info.value.response.status_code == status_code
 
 
 def test_ambiguous_legacy_titles_fail_closed_without_searching_explore() -> None:
