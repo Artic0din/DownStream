@@ -11,7 +11,7 @@ from typing import Any
 import click
 from requests import HTTPError, RequestException
 
-from payloads import PayloadValidator, optional_https_url, with_artwork
+from payloads import PayloadValidator, optional_https_url, make_search_result, with_artwork
 from provider_http import ProviderUnavailableError, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -295,7 +295,8 @@ class TEN(Service):
             direct_data = {}
         seen_urls: set[str] = set()
         if self._has_catalogue_metadata(direct_data):
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=slug,
                 title=self.title,
                 label="show",
@@ -340,7 +341,8 @@ class TEN(Service):
             if not self.TITLE_RE.fullmatch(url) or url in seen_urls:
                 continue
             seen_urls.add(url)
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=str(entry.get("tpId") or path),
                 title=title,
                 description=entry.get("description") if isinstance(entry.get("description"), str) else None,

@@ -25,7 +25,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
 from AUBC.pairing import DevicePairing, LinkedAccount
-from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 from provider_http import classify_error, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -185,7 +185,8 @@ class AUBC(Service):
             count = item.get("episodeCount")
             if entity == "show" and isinstance(count, int) and not isinstance(count, bool) and count > 0:
                 label = f"{count} episode" if count == 1 else f"{count} episodes"
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=url,
                 title=unescape(raw_title),
                 description=unescape(description) if isinstance(description, str) else None,

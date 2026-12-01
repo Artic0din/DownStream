@@ -25,7 +25,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Subtitle, Tracks
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 import retry_log_filter  # noqa: F401
 from provider_http import clone_session
 from session_files import SessionStore, ensure_user_present
@@ -315,7 +315,8 @@ class NINE(Service):
                 label = None
                 if isinstance(seasons, int) and not isinstance(seasons, bool) and seasons > 0:
                     label = f"{seasons} season" if seasons == 1 else f"{seasons} seasons"
-                yield SearchResult(
+                yield make_search_result(
+                    SearchResult,
                     id_=url,
                     title=name,
                     description=description if isinstance(description, str) else None,

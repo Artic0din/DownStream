@@ -22,7 +22,7 @@ from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 
 import retry_log_filter  # noqa: F401
-from payloads import optional_https_url, optional_int, parse_secure_url, with_artwork
+from payloads import optional_https_url, optional_int, parse_secure_url, make_search_result, with_artwork
 from provider_http import ProviderRequestError, clone_session
 from session_files import SessionStore, ensure_user_present
 
@@ -177,7 +177,8 @@ class PMTP(Service):
             content_url = urljoin(self.region_config["base_url"], content_slug)
             available_features = result.get("premiumFeatures", [])
             # search api usually returns correct premium features but result for some content doesn't have correct info, check tracks of content manually.
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=content_url or result["cms_id"],
                 title=result["title"],
                 description=f"Available features: {', '.join(available_features)}"

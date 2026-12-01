@@ -17,7 +17,7 @@ import click
 from langcodes import Language
 from requests import RequestException, Response
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -572,7 +572,8 @@ class HMAX(Service):
             premiere = attributes.get("premiereDate")
             if isinstance(premiere, str) and re.match(r"\d{4}-", premiere):
                 label = premiere[:4]
-        return SearchResult(
+        return make_search_result(
+            SearchResult,
             id_=url,
             title=name,
             description=description if isinstance(description, str) else None,

@@ -25,7 +25,7 @@ from langcodes.tag_parser import LanguageTagError
 from requests import Response
 from requests.cookies import create_cookie
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, optional_int, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, optional_int, make_search_result, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -584,7 +584,8 @@ class AMZN(Service):
             if title_id in seen:
                 continue
             seen.add(title_id)
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=title_id,
                 title=card["title"],
                 label=card["entity_type"] or None,

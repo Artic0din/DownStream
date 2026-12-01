@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import click
 from langcodes import Language
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 from provider_http import ProviderUnavailableError, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -352,7 +352,8 @@ class SBS(Service):
         label = None
         if isinstance(seasons, int) and not isinstance(seasons, bool) and seasons > 0:
             label = f"{seasons} season" if seasons == 1 else f"{seasons} seasons"
-        return SearchResult(
+        return make_search_result(
+            SearchResult,
             id_=url,
             title=title,
             description=description if isinstance(description, str) else None,

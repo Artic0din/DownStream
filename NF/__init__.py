@@ -27,7 +27,15 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 
 import retry_log_filter  # noqa: F401
-from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, parse_secure_url, with_artwork
+from payloads import (
+    JsonObject,
+    PayloadValidator,
+    optional_https_url,
+    optional_string,
+    parse_secure_url,
+    make_search_result,
+    with_artwork,
+)
 from session_files import SessionStore
 
 from .android import has_android_cdm, load_or_bootstrap_android_session
@@ -567,7 +575,8 @@ class NF(Service):
         contextual = node.get("contextualArtwork")
         artwork = contextual.get("artwork") if isinstance(contextual, dict) else None
         image = optional_https_url(artwork.get("url")) if isinstance(artwork, dict) else None
-        return SearchResult(
+        return make_search_result(
+            SearchResult,
             id_=id_,
             title=display,
             label="Movie" if kind == "Movie" else "TV Show",

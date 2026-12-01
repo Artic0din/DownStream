@@ -27,7 +27,7 @@ from unshackle.core.session import RnetResponse, RnetSession, session
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
 
-from payloads import JsonObject, PayloadValidator, jwt_expiry, optional_https_url, with_artwork
+from payloads import JsonObject, PayloadValidator, jwt_expiry, optional_https_url, make_search_result, with_artwork
 from provider_http import ProviderRequestError, clone_session, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import (
@@ -670,7 +670,8 @@ class BINGE(Service):
         description = item.get("Synopsis")
         if not isinstance(description, str) or not description:
             description = item.get("Description") if isinstance(item.get("Description"), str) else None
-        return SearchResult(
+        return make_search_result(
+            SearchResult,
             id_=asset_id,
             title=title,
             label="Movie" if item_type == "Movie" else "TV Show",

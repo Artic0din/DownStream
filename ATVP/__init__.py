@@ -26,7 +26,15 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, optional_int, parse_secure_url, with_artwork
+from payloads import (
+    JsonObject,
+    PayloadValidator,
+    optional_https_url,
+    optional_int,
+    parse_secure_url,
+    make_search_result,
+    with_artwork,
+)
 import retry_log_filter  # noqa: F401
 
 
@@ -308,7 +316,8 @@ class ATVP(Service):
                     continue
                 year = self._year(item)
                 source = self._source_label(playable)
-                yield SearchResult(
+                yield make_search_result(
+                    SearchResult,
                     id_=title_id,
                     title=require_string(item.get("title"), "search result title"),
                     label=" · ".join(filter(None, (str(year) if year is not None else None, source))) or None,
@@ -470,7 +479,8 @@ class ATVP(Service):
             if not isinstance(content, dict):
                 continue  # delisted titles have no tv.apple.com catalogue entry
             attributes = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=require_string(content.get("id"), "purchase title ID"),
                 title=require_string(attributes.get("name"), "purchase title"),
                 label=f"Purchased {kind}",

@@ -299,3 +299,60 @@ class TestJwtParsing:
             v.jwt_claims(bad, "Gigya JWT", message="Hayu returned an unreadable Gigya JWT")
         rendered = "".join(traceback.format_exception(exc_info.value))
         assert "SECRET_PAYLOAD_GARBAGE" not in rendered
+
+
+class TestMakeSearchResult:
+    def test_make_search_result_passes_validated_image_when_supported(self) -> None:
+        from unshackle.core.search_result import SearchResult
+
+        from payloads import make_search_result
+
+        result = make_search_result(
+            SearchResult,
+            id_="123",
+            title="Show",
+            description="Desc",
+            label="Series",
+            url="https://example.test/show/123",
+            image="https://cdn.example.test/poster.jpg",
+        )
+        assert result.image == "https://cdn.example.test/poster.jpg"
+
+        invalid = make_search_result(
+            SearchResult,
+            id_="123",
+            title="Show",
+            image="http://insecure.example.test/poster.jpg",
+        )
+        assert invalid.image is None
+
+    def test_make_search_result_omits_image_on_legacy_search_result_without_image_param(self) -> None:
+        from payloads import make_search_result
+
+        class LegacySearchResult:
+            def __init__(
+                self,
+                id_: str | int,
+                title: str,
+                description: str | None = None,
+                label: str | None = None,
+                url: str | None = None,
+            ) -> None:
+                self.id = id_
+                self.title = title
+                self.description = description
+                self.label = label
+                self.url = url
+
+        result = make_search_result(
+            LegacySearchResult,
+            id_="abc",
+            title="Legacy Show",
+            description="Desc",
+            label="Show",
+            url="https://example.test/show/abc",
+            image="https://cdn.example.test/poster.jpg",
+        )
+        assert result.id == "abc"
+        assert result.title == "Legacy Show"
+        assert not hasattr(result, "image")

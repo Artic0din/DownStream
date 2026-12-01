@@ -30,7 +30,14 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
 from unshackle.core.tracks import Audio, Chapters, Tracks, Video
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, parse_secure_url, with_artwork
+from payloads import (
+    JsonObject,
+    PayloadValidator,
+    optional_https_url,
+    parse_secure_url,
+    make_search_result,
+    with_artwork,
+)
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -395,7 +402,8 @@ class HAYU(Service):
         for item in require_list(shows.get("items") or [], "search results"):
             result = require_object(item, "search result")
             show_id = identifier(result.get("id"), "search result ID")
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=show_id,
                 title=require_string(result.get("title"), "search result title"),
                 description=result.get("description") if isinstance(result.get("description"), str) else None,

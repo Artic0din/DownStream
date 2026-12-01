@@ -23,7 +23,7 @@ from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapters, Tracks
-from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, make_search_result, with_artwork
 from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
@@ -349,7 +349,8 @@ class SEVEN(Service):
         image = require_object(result.get("image"), "search result image")
         url = f"https://7plus.com.au/{path}"
         self.parse_title_url(url)
-        return SearchResult(
+        return make_search_result(
+            SearchResult,
             id_=require_string(result.get("id"), "search result ID"),
             title=require_string(image.get("altTag"), "search result title"),
             label=require_string(result.get("type"), "search result type"),

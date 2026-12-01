@@ -27,7 +27,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, with_artwork
+from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore
 
@@ -168,7 +168,8 @@ class STAN(Service):
         for raw_entry in require_list(payload.get("entries"), "search entries"):
             entry = require_object(raw_entry, "search entry")
             identifier = require_string(entry.get("id"), "search ID")
-            yield SearchResult(
+            yield make_search_result(
+                SearchResult,
                 id_=identifier,
                 title=require_string(entry.get("title"), "search title"),
                 description=entry.get("description") if isinstance(entry.get("description"), str) else None,

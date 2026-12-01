@@ -10,12 +10,14 @@ claim extraction that never retains raw tokens in exception chains.
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import math
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import cast
+from functools import lru_cache
+from typing import Any, TypeVar, cast
 from urllib.parse import SplitResult, urlsplit
 
 
@@ -24,6 +26,7 @@ __all__ = [
     "PayloadValidator",
     "decode_jwt_claims",
     "jwt_expiry",
+    "make_search_result",
     "optional_https_url",
     "optional_int",
     "optional_string",
@@ -32,6 +35,7 @@ __all__ = [
 ]
 
 JsonObject = dict[str, object]
+_T = TypeVar("_T")
 
 _DNS_LABEL_RE = re.compile(r"[a-z0-9-]+")
 _B64URL_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-]+")
@@ -153,6 +157,41 @@ def with_artwork(
     else:
         result.pop("series_cover_url", None)
     return result
+
+
+@lru_cache(maxsize=8)
+def _supports_search_image(cls: type[Any]) -> bool:
+    return "image" in inspect.signature(cls.__init__).parameters
+
+
+def make_search_result(
+    cls: type[_T],
+    *,
+    id_: str | int,
+    title: str,
+    description: str | None = None,
+    label: str | None = None,
+    url: str | None = None,
+    image: object = None,
+) -> _T:
+    """Build a ``SearchResult``, omitting ``image`` on Unshackle runtimes without it."""
+    validated_image = optional_https_url(image)
+    if _supports_search_image(cls):
+        return cls(
+            id_=id_,
+            title=title,
+            description=description,
+            label=label,
+            url=url,
+            image=validated_image,
+        )
+    return cls(
+        id_=id_,
+        title=title,
+        description=description,
+        label=label,
+        url=url,
+    )
 
 
 def decode_jwt_claims(token: object) -> JsonObject | None:

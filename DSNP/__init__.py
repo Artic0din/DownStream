@@ -27,6 +27,7 @@ from payloads import (
     optional_int as _optional_int,
     optional_string,
     parse_secure_url,
+    make_search_result,
     with_artwork,
 )
 import retry_log_filter  # noqa: F401
@@ -314,7 +315,8 @@ class DSNP(Service):
                     continue
                 seen.add(entity_id)
                 year = self._year(visuals)
-                yield SearchResult(
+                yield make_search_result(
+                    SearchResult,
                     id_=entity_id,
                     title=title,
                     description=self._description(visuals),
