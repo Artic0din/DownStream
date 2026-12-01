@@ -2042,7 +2042,7 @@ def test_pairing_resumes_profile_resolution_from_the_persisted_approval(tmp_path
         "profileId": "",
     }
 
-    with pytest.raises(ValueError, match="profile request failed"):
+    with pytest.raises(ProviderUnavailableError, match="HTTP 500"):
         instance.authenticate(None, None)
 
     restored = paired_service(

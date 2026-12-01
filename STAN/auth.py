@@ -27,6 +27,7 @@ from unshackle.core.authentication import AuthenticationFailure, AuthenticationO
 from unshackle.core.credential import Credential
 
 from payloads import JsonObject, PayloadValidator, jwt_expiry
+from provider_http import ProviderUnavailableError, request as provider_request
 from session_files import (
     SessionFileBusyError,
     SessionFileLockError,
@@ -447,7 +448,7 @@ class StanSession:
         # exchange stays deferred to the first stream as before.
         try:
             self.playback_session()
-        except ValueError:
+        except (ValueError, ProviderUnavailableError):
             pass
 
     def fallback_to_cookies(self, rejected_token: str) -> bool:
@@ -773,23 +774,24 @@ class StanSession:
 
     def _resolve_paired_profile(self, state: JsonObject) -> None:
         jw_token = require_string(state.get("jwToken"), "paired session token")
-        try:
-            response = self._http().request(
-                "GET",
-                f"{self._endpoint('accounts', 'v1')}/accounts/profiles",
-                params={"jwToken": jw_token},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-        except requests.RequestException:
-            raise ValueError("Stan pairing profile request failed or returned invalid JSON") from None
+        response = provider_request(
+            self._http(),
+            "GET",
+            f"{self._endpoint('accounts', 'v1')}/accounts/profiles",
+            service="Stan",
+            operation="pairing profile request",
+            raise_on_outage=True,
+            params={"jwToken": jw_token},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
         if response.status_code == 401:
             raise SessionDeniedError("Stan approved the device but denied its account profiles")
         if response.status_code >= 400:
             raise ValueError("Stan pairing profile request failed; check account access")
         try:
             payload = response.json()
-        except (ValueError, json.JSONDecodeError):
-            raise ValueError("Stan pairing profile request failed or returned invalid JSON") from None
+        except ValueError:
+            raise ValueError("Stan pairing profile request returned invalid JSON") from None
         _, state["profileId"] = _select_account_profile(payload)
 
     def playback_device_id(self) -> str:
@@ -828,20 +830,24 @@ class StanSession:
                 return self._state.user_id, self._state.profile_id
         # The profiles endpoint returns a bare array, so it bypasses the
         # object-typed provider request helper.
-        try:
-            response = self._http().request(
-                "GET",
-                f"{self._endpoint('accounts', 'v1')}/accounts/profiles",
-                params={"jwToken": cookie},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-            payload = response.json()
-        except (requests.RequestException, ValueError, json.JSONDecodeError):
-            raise ValueError("Stan profile request failed or returned invalid JSON") from None
+        response = provider_request(
+            self._http(),
+            "GET",
+            f"{self._endpoint('accounts', 'v1')}/accounts/profiles",
+            service="Stan",
+            operation="profile request",
+            raise_on_outage=True,
+            params={"jwToken": cookie},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
         if response.status_code in {401, 403}:
             raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
         if response.status_code >= 400:
             raise ValueError("Stan profile request failed; check account access")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ValueError("Stan profile request returned invalid JSON") from None
         user_id, profile_id = _select_account_profile(payload, cookie_profile_id)
         with self.lock:
             if self._generation != generation or cookie != self._state.cookie_token:
@@ -880,39 +886,44 @@ class StanSession:
         cookie = state.cookie_token
         user_id, profile_id = self.playback_profile()
         exchange_url = f"{self._endpoint('login', 'v1')}/sessions/web/app"
-        try:
-            exchange_response = self._http().post(
-                exchange_url,
-                data={
-                    "clientId": self.playback_device_id(),
-                    "source": "play",
-                    "stanName": "Stan-Web",
-                    "appName": "Stan-Web",
-                    "userId": user_id,
-                    "profileId": profile_id,
-                    "jwToken": cookie,
-                    "type": "web",
-                    "manufacturer": "Google",
-                    "os": "MacIntel",
-                    "sdk": "Macintosh; Intel Mac OS X 10_15_7",
-                    "model": "Chrome/157.0.0.0 Safari/537.36",
-                    "stanVersion": "5101f4a",
-                    "appVersion": "5101f4a",
-                    "audioCodec": "aac",
-                    "videoCodec": "h264,av1",
-                    "screen": "1440x900",
-                    "tz": "Australia/Melbourne",
-                },
-                headers={"Content-Type": FORM_CONTENT_TYPE},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-            exchange_payload = exchange_response.json()
-        except (requests.RequestException, ValueError, json.JSONDecodeError):
-            raise ValueError("Stan session exchange failed or returned invalid JSON") from None
+        exchange_response = provider_request(
+            self._http(),
+            "POST",
+            exchange_url,
+            service="Stan",
+            operation="playback exchange",
+            raise_on_outage=True,
+            data={
+                "clientId": self.playback_device_id(),
+                "source": "play",
+                "stanName": "Stan-Web",
+                "appName": "Stan-Web",
+                "userId": user_id,
+                "profileId": profile_id,
+                "jwToken": cookie,
+                "type": "web",
+                "manufacturer": "Google",
+                "os": "MacIntel",
+                "sdk": "Macintosh; Intel Mac OS X 10_15_7",
+                "model": "Chrome/157.0.0.0 Safari/537.36",
+                "stanVersion": "5101f4a",
+                "appVersion": "5101f4a",
+                "audioCodec": "aac",
+                "videoCodec": "h264,av1",
+                "screen": "1440x900",
+                "tz": "Australia/Melbourne",
+            },
+            headers={"Content-Type": FORM_CONTENT_TYPE},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
         if exchange_response.status_code in {401, 403}:
             raise ValueError("Stan session exchange was denied; export current Australian account cookies")
         if exchange_response.status_code >= 400:
             raise ValueError("Stan session exchange failed; check account access")
+        try:
+            exchange_payload = exchange_response.json()
+        except ValueError:
+            raise ValueError("Stan session exchange returned invalid JSON") from None
         exchanged = require_object(exchange_payload, "session exchange")
         token = require_string(exchanged.get("jwToken"), "exchanged session token")
         expiry = _jwt_expiry(token)

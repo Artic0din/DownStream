@@ -8,14 +8,17 @@ import json
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
-from provider_http import ProviderUnavailableError
+from conftest import StubHTTPAdapter, make_response
+from provider_http import ProviderTransportError, ProviderUnavailableError
 from session_files import SessionStore
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 from unshackle.core.session import BACKOFF_FACTOR, MAX_RETRIES
 
@@ -111,7 +114,7 @@ def _write_paired_file(path: Path, state: dict[str, object]) -> None:
 
 def _make_stan_session(
     tmp_path: Path,
-    transport: FakeTransport,
+    transport: FakeTransport | requests.Session,
     *,
     session_file: Path | None = None,
     initial_state: SessionSnapshot | None = None,
@@ -624,6 +627,191 @@ class TestStanSessionDirect:
         assert auth.snapshot.client_id == "web-device"
         assert events["identity_changes"] == 1
         assert auth.fallback_cookies is None
+
+    @staticmethod
+    def _run_sign_in_request(
+        tmp_path: Path,
+        path: str,
+        outcome: object,
+        secret_token: str,
+    ) -> None:
+        adapter = StubHTTPAdapter()
+        if path in {"pairing-profile", "cookie-profile"}:
+            adapter.add(
+                "GET",
+                f"https://api.stan.com.au/accounts/v1/accounts/profiles?jwToken={secret_token}",
+                outcome,
+            )
+        else:
+            adapter.add("POST", "https://api.stan.com.au/login/v1/sessions/web/app", outcome)
+        initial = SessionSnapshot(
+            paired=False,
+            session_value=secret_token,
+            cookie_token=secret_token,
+            cookie_device_id="web-device",
+            cookie_profile_id="web-profile",
+            user_id="user-1" if path == "cookie-exchange" else "",
+            profile_id="web-profile" if path == "cookie-exchange" else "",
+        )
+        auth, _ = _make_stan_session(tmp_path, adapter.session(), initial_state=initial)
+        if path == "pairing-profile":
+            auth._resolve_paired_profile(
+                {
+                    "jwToken": secret_token,
+                    "profileId": "",
+                    "clientId": "paired-client",
+                    "deviceID": "paired-device",
+                }
+            )
+        elif path == "cookie-profile":
+            auth.playback_profile()
+        else:
+            auth.playback_session()
+
+    @pytest.mark.parametrize("path", ["pairing-profile", "cookie-profile", "cookie-exchange"])
+    @pytest.mark.parametrize(
+        ("outcome_factory", "expected_cause"),
+        [
+            (
+                lambda secret: requests.ConnectionError(
+                    f"Connection reset on https://api.stan.com.au/accounts/v1/accounts/profiles?jwToken={secret}"
+                ),
+                "ConnectionError",
+            ),
+            (
+                lambda secret: requests.ReadTimeout(
+                    f"Timed out reading https://api.stan.com.au/login/v1/sessions/web/app?jwToken={secret}"
+                ),
+                "ReadTimeout",
+            ),
+            (
+                lambda secret: requests.exceptions.RetryError(
+                    f"Max retries exceeded with url: /accounts/v1/accounts/profiles?jwToken={secret} "
+                    "(Caused by ResponseError('too many 429 error responses'))"
+                ),
+                "HTTP 429",
+            ),
+            (
+                lambda secret: requests.exceptions.RetryError(
+                    f"Max retries exceeded with url: /login/v1/sessions/web/app?jwToken={secret} "
+                    "(Caused by ResponseError('too many 503 error responses'))"
+                ),
+                "HTTP 503",
+            ),
+            (lambda _secret: make_response(b"rate limited", status_code=429), "HTTP 429"),
+            (lambda _secret: make_response(b"upstream outage", status_code=503), "HTTP 503"),
+        ],
+        ids=["connection", "timeout", "retry-429", "retry-503", "http-429", "http-503"],
+    )
+    def test_sign_in_transport_outages_are_retryable_and_redacted(
+        self,
+        tmp_path: Path,
+        path: str,
+        outcome_factory: Callable[[str], object],
+        expected_cause: str,
+        assert_retryable_outage: Callable[[BaseException], None],
+    ) -> None:
+        secret_token = "SECRET-STAN-JWTOKEN-VALUE"
+        with pytest.raises(ProviderUnavailableError) as raised:
+            self._run_sign_in_request(tmp_path, path, outcome_factory(secret_token), secret_token)
+
+        message = str(raised.value)
+        assert "temporarily unavailable" in message
+        assert expected_cause in message
+        assert "api.stan.com.au" not in message
+        assert "/accounts/profiles" not in message
+        assert "/sessions/web/app" not in message
+        assert secret_token not in message
+        for forbidden in ("auth", "login", "token", "session"):
+            assert forbidden not in message.lower()
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        assert_retryable_outage(raised.value)
+
+    @pytest.mark.parametrize("path", ["pairing-profile", "cookie-profile", "cookie-exchange"])
+    @pytest.mark.parametrize(
+        ("error_type", "expected_code"),
+        [
+            (requests.exceptions.ProxyError, APIErrorCode.INVALID_PROXY),
+            (requests.exceptions.SSLError, APIErrorCode.INTERNAL_ERROR),
+        ],
+        ids=["proxy", "ssl"],
+    )
+    def test_sign_in_permanent_transport_faults_fail_fast_without_url(
+        self,
+        tmp_path: Path,
+        path: str,
+        error_type: type[requests.RequestException],
+        expected_code: APIErrorCode,
+    ) -> None:
+        secret_token = "SECRET-STAN-JWTOKEN-VALUE"
+        error = error_type(f"Failed for https://api.stan.com.au/login/v1/sessions/web/app?jwToken={secret_token}")
+        with pytest.raises(ProviderTransportError) as raised:
+            self._run_sign_in_request(tmp_path, path, error, secret_token)
+
+        message = str(raised.value)
+        assert error_type.__name__ in message
+        assert "api.stan.com.au" not in message
+        assert secret_token not in message
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        classified = categorize_exception(raised.value)
+        assert not classified.retryable
+        assert classified.error_code == expected_code
+
+    @pytest.mark.parametrize(
+        ("path", "expected_message"),
+        [
+            ("pairing-profile", "Stan pairing profile request returned invalid JSON"),
+            ("cookie-profile", "Stan profile request returned invalid JSON"),
+            ("cookie-exchange", "Stan session exchange returned invalid JSON"),
+        ],
+    )
+    def test_sign_in_invalid_json_keeps_non_retryable_invalid_reply_error(
+        self,
+        tmp_path: Path,
+        path: str,
+        expected_message: str,
+    ) -> None:
+        secret_token = "SECRET-STAN-JWTOKEN-VALUE"
+        with pytest.raises(ValueError, match=expected_message) as raised:
+            self._run_sign_in_request(
+                tmp_path, path, make_response(b"<html>not json</html>", status_code=200), secret_token
+            )
+
+        message = str(raised.value)
+        assert "api.stan.com.au" not in message
+        assert secret_token not in message
+        classified = categorize_exception(raised.value)
+        assert not classified.retryable
+        assert classified.error_code == APIErrorCode.INVALID_INPUT
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            requests.ConnectionError("accounts unreachable"),
+            make_response(b"unavailable", status_code=503),
+        ],
+        ids=["connection", "http-503"],
+    )
+    def test_authenticate_cookies_defers_eager_exchange_on_provider_outage(
+        self,
+        tmp_path: Path,
+        outcome: object,
+    ) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        adapter = StubHTTPAdapter()
+        adapter.add(
+            "GET",
+            f"https://api.stan.com.au/accounts/v1/accounts/profiles?jwToken={cookie_token}",
+            outcome,
+        )
+        auth, _ = _make_stan_session(tmp_path, adapter.session())
+
+        auth.authenticate_cookies(_cookie_jar(cookie_token), cookie_token)
+
+        assert auth.snapshot.cookie_token == cookie_token
+        assert auth.snapshot.playback_token == ""
 
 
 def _make_lease(
