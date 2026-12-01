@@ -19,3 +19,6 @@ playback:
   device_type: web
   platform_type: web
   delivery_id: csai
+
+# Public API key from the 7plus Android TV app (x-swm-apikey header for device pairing).
+api_key: kGcrNnuPClrkynfnKwG8IA/NhVG6ut5nPEdWF2jscvE=  # gitleaks:allow

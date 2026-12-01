@@ -5,3 +5,6 @@ endpoints:
 
 # Public API key from the SBS On Demand web app's shipped JavaScript (content-search client).
 search_api_key: 49a46461-b9eb-4904-b519-176c59c386ef  # gitleaks:allow
+
+# Public API key from the SBS On Demand Android TV app (device-link pairing client).
+auth_api_key: ce3f270a-31fb-486e-855e-4f608a62640e  # gitleaks:allow

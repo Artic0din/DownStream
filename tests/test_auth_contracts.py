@@ -347,3 +347,13 @@ def test_public_search_capability_does_not_grant_authentication(tag: str, constr
     service._input_bridge = NoUserBridge()
     with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
         service.authenticate()
+
+
+@pytest.mark.parametrize(("tag", "key"), [
+    ("SBS", "auth_api_key"),
+    ("SEVEN", "api_key"),
+    ("AUBC", "profile_api_key"),
+])
+def test_tv_pairing_adapters_ship_public_app_keys(tag: str, key: str) -> None:
+    cfg = yaml.safe_load((ROOT / tag / "config.yaml").read_text(encoding="utf-8"))
+    assert isinstance(cfg.get(key), str) and cfg[key].strip()

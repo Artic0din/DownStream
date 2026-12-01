@@ -186,12 +186,11 @@ Search works without signing in.
 ### AUBC
 
 AUBC uses ABC iview's active four-letter TV-link flow.
-Keep its TV API key and owner-only session file in private user configuration:
+Its public TV-app client API key ships in `AUBC/config.yaml`; keep the owner-only session file in private user configuration:
 
 ```yaml
 services:
   AUBC:
-    profile_api_key: <private runtime value>
     session_file: /home/user/.config/unshackle/aubc-session.json
 ```
 
@@ -203,12 +202,11 @@ Search continues to work without signing in.
 ### SBS
 
 SBS uses the current Android TV link flow and stores the renewable session outside this repository.
-Keep the TV API key and owner-only session file in private user configuration:
+Its public Android TV client API key ships in `SBS/config.yaml`; keep the owner-only session file in private user configuration:
 
 ```yaml
 services:
   SBS:
-    auth_api_key: your-sbs-tv-api-key
     session_file: /home/user/.config/unshackle/sbs-session.json
 ```
 
@@ -218,9 +216,8 @@ Search authenticates first even though the catalogue index itself is public.
 
 ### SEVEN
 
-SEVEN can sign in with 7plus TV pairing when `services.SEVEN.api_key` and an owner-only `services.SEVEN.session_file` are configured.
+SEVEN can sign in with 7plus TV pairing when an owner-only `services.SEVEN.session_file` is configured (its public Android TV client API key ships in `SEVEN/config.yaml`).
 Open the displayed `7plus.com.au/connect` URL, enter the six-character code, and the reusable device refresh token is saved outside the repository with mode `0600`.
-The TV API key is private runtime configuration and must not be committed.
 Signed-in browser cookies for `7plus.com.au` and `login.7plus.com.au` remain a fallback; the export must include the `glt_...` login-token cookie.
 
 ### BINGE

@@ -8,3 +8,6 @@ endpoints:
 device: android-tablet
 
 profile_url: https://mylogin-api.abc.net.au/latest/
+
+# Public API key from the ABC iview TV app (mylogin-api x-api-key header for TV link).
+profile_api_key: Jtt9iwRAiB2Z8JTYSXRt73J0gwrzE0n82y9U79QG  # gitleaks:allow
