@@ -20,10 +20,16 @@ _CLIP_KEYWORDS = ("Clips", "Match Replays", "Highlights", "Most Recent Clips")
 class PartialSectionError(EnvironmentError):
     """A section listing failed after some items were already fetched.
 
-    Distinct from a plain EnvironmentError so `fetch_from_configs` can tell a
-    real mid-pagination failure (worth re-raising when nothing recovers) from
-    an unrelated config error (legacy silent fallback).
+    Distinct from a plain EnvironmentError so `fetch_from_configs` preserves a
+    mid-pagination failure over a later fallback config failure when nothing
+    recovers.
     """
+
+
+def _failure_reason(error: BaseException) -> str:
+    """Summarise an exception as its exhausted HTTP status or type name, never a raw URL."""
+    status = exhausted_retry_status(error)
+    return f"HTTP {status}" if status else type(error).__name__
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +46,7 @@ class SectionResult:
 
     items: list[dict[str, Any]]
     failed: bool = False
+    failure: str | None = None
 
 
 def extract_show_id(data: Mapping[str, Any]) -> Any:
@@ -282,7 +289,7 @@ def fetch_section_items(
     items: list[dict[str, Any]] = []
     full_url = urljoin(base_url, f"/apps-api/v2.0/{device_type}/videos/section/{section_id}.json")
     page = 0
-    failed = False
+    failure: str | None = None
 
     while True:
         extra: dict[str, object] = {"begin": str(page * rows), "rows": str(rows), "locale": "en-us"}
@@ -304,7 +311,7 @@ def fetch_section_items(
                     )
                     log.error(message)
                     raise PartialSectionError(message)
-                failed = True
+                failure = f"HTTP {resp.status_code}"
                 log.debug(f" + Section request failed: {resp.status_code}")
                 break
 
@@ -340,13 +347,13 @@ def fetch_section_items(
                 )
                 log.error(message)
                 raise PartialSectionError(message) from None
-            failed = True
+            failure = _failure_reason(e)
             log.error(f" + Error fetching section {section_id}: {redact_at_token(e)}")
             log.debug(redact_at_token(traceback.format_exc()))
             break
 
     log.debug(f" + Returning {len(items)} items from section {section_id}")
-    return SectionResult(items=items, failed=failed)
+    return SectionResult(items=items, failed=failure is not None, failure=failure)
 
 
 def fetch_from_configs(
@@ -366,10 +373,12 @@ def fetch_from_configs(
     episode_list: list[dict[str, Any]] = []
     seen_ids: set[object] = set()
     last_error: PartialSectionError | None = None
+    last_failure: str | None = None
     clean_empty = False
 
     for config in configs:
         section_failed = False
+        section_failure: str | None = None
         log.debug(f" + Trying config: {config}")
         config_url = urljoin(base_url, f"/apps-api/v2.0/{device_type}/shows/{show_id}/videos/config/{config}.json")
 
@@ -380,10 +389,14 @@ def fetch_from_configs(
                 params=make_params({"platformType": "apps", "rows": "1", "begin": "0"}),
             )
             if config_resp.status_code != 200:
+                last_failure = f"config {config}: HTTP {config_resp.status_code}"
+                log.warning(f" + Config {config} request failed (HTTP {config_resp.status_code})")
                 continue
 
             config_data = config_resp.json()
             if not config_data.get("success", True):
+                last_failure = f"config {config} returned success=false"
+                log.warning(f" + Config {config} returned success=false")
                 continue
 
             section_ids, display_seasons = extract_section_ids(config_data)
@@ -411,7 +424,9 @@ def fetch_from_configs(
                             season_num=season,
                             log=log,
                         )
-                        section_failed = section_failed or result.failed
+                        if result.failed:
+                            section_failed = True
+                            section_failure = f"section {section_id}: {result.failure or 'failed'}"
                         if i == 0:
                             first_page_ids = {item_id(item) for item in result.items}
                         elif not api_ignores_season and first_page_ids:
@@ -433,7 +448,9 @@ def fetch_from_configs(
                                     season_num=None,
                                     log=log,
                                 )
-                                section_failed = section_failed or retry_result.failed
+                                if retry_result.failed:
+                                    section_failed = True
+                                    section_failure = f"section {section_id}: {retry_result.failure or 'failed'}"
                                 all_items = retry_result.items
                                 break
                         all_items.extend(result.items)
@@ -455,7 +472,9 @@ def fetch_from_configs(
                         season_num=None,
                         log=log,
                     )
-                    section_failed = section_failed or result.failed
+                    if result.failed:
+                        section_failed = True
+                        section_failure = f"section {section_id}: {result.failure or 'failed'}"
                     episode_list.extend(collect_unique_items(result.items, seen_ids=seen_ids, clips_mode=clips_mode))
 
             if episode_list:
@@ -465,7 +484,9 @@ def fetch_from_configs(
                     )
                 return episode_list
 
-            if not section_failed:
+            if section_failed:
+                last_failure = section_failure or f"config {config}: section request failed"
+            else:
                 clean_empty = True
 
         except PartialSectionError as e:
@@ -476,13 +497,20 @@ def fetch_from_configs(
             continue
 
         except Exception as e:
+            last_failure = f"config {config}: {_failure_reason(e)}"
             log.error(f" + Error with config {config}: {redact_at_token(e)}")
             log.error(redact_at_token(traceback.format_exc()))
             episode_list = []
             seen_ids = set()
             continue
 
-    if last_error is not None and not clean_empty:
-        raise last_error
+    if not clean_empty:
+        if last_error is not None:
+            raise last_error
+        if last_failure is not None:
+            content = "clips" if clips_mode else "episodes"
+            message = f" - Could not load Paramount+ {content} for this show ({last_failure}); try again later"
+            log.error(message)
+            raise EnvironmentError(message)
 
     return episode_list

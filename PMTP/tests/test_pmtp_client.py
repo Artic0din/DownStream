@@ -351,7 +351,7 @@ class TestCatalogueHelpers:
             rows=2,
             log=log,
         )
-        assert failed == SectionResult(items=[], failed=True)
+        assert failed == SectionResult(items=[], failed=True, failure="HTTP 500")
 
         ok = fetch_section_items(
             session.get,

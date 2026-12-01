@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Reported a Paramount+ episode config or first-page section outage as an error naming the failure instead of "no titles" when no fallback config completes cleanly, while keeping empty listings for shows whose requests all succeed with no items (#455).
 - Added a 10-second HTTP request timeout to Hayu's TV device-pairing poll so a stalled connection times out and lets the next poll retry instead of hanging indefinitely (#459).
 - Made Disney+ bare-slug Explore search raise the HTTP error on non-OK replies (such as 401, 429, or 503) instead of reporting outages or rejected tokens as "title not found" (#456).
 - Reported Stan pairing profile, cookie profile, and cookie playback exchange transport outages as retryable "temporarily unavailable" errors without the request URL or sign-in keywords instead of non-retryable "Invalid input" errors, while keeping permanent proxy/TLS faults fast-failing and unreadable JSON replies as invalid-reply errors (#498).

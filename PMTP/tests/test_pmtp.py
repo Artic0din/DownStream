@@ -28,6 +28,7 @@ from langcodes import Language
 
 from PMTP import PMTP
 from PMTP.catalogue import (
+    SectionResult,
     extract_configs_from_menu,
     fetch_from_configs,
     fetch_seasons,
@@ -98,17 +99,23 @@ class FakeResponse:
 
 
 class FakeClient:
-    def __init__(self, *responses: FakeResponse) -> None:
+    def __init__(self, *responses: FakeResponse | BaseException) -> None:
         self.responses = list(responses)
         self.calls: list[tuple[str, str, dict]] = []
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append(("GET", url, kwargs))
-        return self.responses.pop(0)
+        reply = self.responses.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
     def post(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append(("POST", url, kwargs))
-        return self.responses.pop(0)
+        reply = self.responses.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
 
 class TestTitleRe:
@@ -904,10 +911,9 @@ class TestSectionPagination:
         with pytest.raises(EnvironmentError, match="page 1"):
             self.fetch(self.page("a", "b"), FakeResponse(None))
 
-    def test_http_error_on_first_page_returns_empty(self) -> None:
+    def test_http_error_on_first_page_records_failure(self) -> None:
         result = self.fetch(FakeResponse(status_code=500))
-        assert result.items == []
-        assert result.failed is True
+        assert result == SectionResult(items=[], failed=True, failure="HTTP 500")
 
     def test_complete_pagination_collects_all_pages(self) -> None:
         result = self.fetch(self.page("a", "b"), self.page("c"))
@@ -929,7 +935,7 @@ class TestConfigFallback:
         configs: list[str],
         seasons: list[str],
         clips_mode: bool,
-        *responses: FakeResponse,
+        *responses: FakeResponse | BaseException,
     ) -> list[dict]:
         service = make_service(session=FakeClient(*responses))
         return fetch_from_configs(
@@ -1044,17 +1050,126 @@ class TestConfigFallback:
             == []
         )
 
-    def test_unrelated_config_error_keeps_legacy_silent_fallback(self) -> None:
-        # Kody review on PR #206: a config response that is not valid JSON is
-        # not a pagination failure; with no clean fallback the legacy result
-        # is an empty listing, not a raised error.
-        assert (
+    def test_unrelated_config_errors_raise_instead_of_returning_empty(self) -> None:
+        # #455: config failures with no clean fallback must surface an error
+        # instead of looking like a show with no titles.
+        with pytest.raises(EnvironmentError, match="HTTP 404"):
             self.fetch_configs(
                 ["cfgA", "cfgB"],
                 ["all"],
                 False,
                 FakeResponse(None),  # cfgA's config response is invalid JSON
                 FakeResponse(status_code=404),  # cfgB is unavailable
+            )
+
+    @pytest.mark.parametrize("status_code", [404, 429, 500, 503])
+    def test_config_http_error_raises_instead_of_returning_empty(self, status_code: int) -> None:
+        with pytest.raises(EnvironmentError, match=f"HTTP {status_code}"):
+            self.fetch_configs(["cfgA"], ["all"], False, FakeResponse({}, status_code=status_code))
+
+    def test_config_unsuccessful_payload_raises_instead_of_returning_empty(self) -> None:
+        with pytest.raises(EnvironmentError, match="success=false"):
+            self.fetch_configs(["cfgA"], ["all"], False, FakeResponse({"success": False}))
+
+    def test_config_invalid_json_raises_instead_of_returning_empty(self) -> None:
+        with pytest.raises(EnvironmentError, match="ValueError"):
+            self.fetch_configs(["cfgA"], ["all"], False, FakeResponse(None))
+
+    def test_config_transport_failure_raises_without_leaking_url_or_token(self) -> None:
+        with pytest.raises(EnvironmentError, match="ConnectionError") as raised:
+            self.fetch_configs(
+                ["cfgA"],
+                ["all"],
+                False,
+                requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}"),
+            )
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert "example.test" not in str(raised.value)
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+
+    def test_config_retry_exhaustion_reports_status_without_leaking_url_or_token(self) -> None:
+        with pytest.raises(EnvironmentError, match="HTTP 503") as raised:
+            self.fetch_configs(
+                ["cfgA"],
+                ["all"],
+                False,
+                requests.exceptions.RetryError(
+                    f"Max retries exceeded with url: {SECRET_QUERY_URL} "
+                    "(Caused by ResponseError('too many 503 error responses'))"
+                ),
+            )
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert "example.test" not in str(raised.value)
+
+    def test_first_page_section_http_error_raises_instead_of_returning_empty(self) -> None:
+        with pytest.raises(EnvironmentError, match="HTTP 503"):
+            self.fetch_configs(
+                ["cfgA"],
+                ["all"],
+                False,
+                self.config_payload("s1"),
+                FakeResponse(status_code=503),
+            )
+
+    def test_first_page_section_transport_error_raises_without_leaking_url_or_token(self) -> None:
+        with pytest.raises(EnvironmentError, match="ConnectionError") as raised:
+            self.fetch_configs(
+                ["cfgA"],
+                ["all"],
+                False,
+                self.config_payload("s1"),
+                requests.ConnectionError(f"Max retries exceeded with url: {SECRET_QUERY_URL}"),
+            )
+        assert "SECRET-AT-TOKEN" not in str(raised.value)
+        assert "example.test" not in str(raised.value)
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+
+    def test_failed_first_config_recovers_when_later_config_returns_episodes(self) -> None:
+        items = self.fetch_configs(
+            ["cfgA", "cfgB"],
+            ["all"],
+            False,
+            FakeResponse({}, status_code=503),
+            self.config_payload("sB"),
+            FakeResponse({"itemList": [self.item("b1")]}),
+        )
+        assert [i["contentId"] for i in items] == ["b1"]
+
+    def test_failed_first_config_returns_empty_when_later_config_is_cleanly_empty(self) -> None:
+        assert (
+            self.fetch_configs(
+                ["cfgA", "cfgB"],
+                ["all"],
+                False,
+                FakeResponse({}, status_code=503),
+                self.config_payload("sB"),
+                FakeResponse({"itemList": []}),
+            )
+            == []
+        )
+
+    def test_failed_section_first_page_recovers_when_later_config_succeeds(self) -> None:
+        items = self.fetch_configs(
+            ["cfgA", "cfgB"],
+            ["all"],
+            False,
+            self.config_payload("sA"),
+            FakeResponse(status_code=503),
+            self.config_payload("sB"),
+            FakeResponse({"itemList": [self.item("b1")]}),
+        )
+        assert [i["contentId"] for i in items] == ["b1"]
+
+    def test_clean_empty_single_config_returns_empty(self) -> None:
+        assert (
+            self.fetch_configs(
+                ["cfgA"],
+                ["all"],
+                False,
+                self.config_payload("sA"),
+                FakeResponse({"itemList": []}),
             )
             == []
         )
@@ -1175,6 +1290,20 @@ class TestGetSeries:
 
     def test_show_without_episodes_returns_none(self) -> None:
         assert self.make_series_service()._get_series("show") is None
+
+    def test_config_outage_raises_instead_of_returning_none(self) -> None:
+        service = self.make_series_service()
+        service.session.responses[2] = FakeResponse({}, status_code=503)
+
+        with pytest.raises(EnvironmentError, match="HTTP 503"):
+            service._get_series("show")
+
+    def test_first_page_section_outage_raises_instead_of_returning_none(self) -> None:
+        service = self.make_series_service()
+        service.session.responses[3] = FakeResponse({}, status_code=503)
+
+        with pytest.raises(EnvironmentError, match="HTTP 503"):
+            service._get_series("show")
 
 
 class TestGetSeasons:
