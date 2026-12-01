@@ -84,6 +84,8 @@ def playready_manifest_init_data() -> str:
     record = struct.pack("<HH", 1, len(xml)) + xml
     init_data = struct.pack("<IH", 6 + len(record), 1) + record
     # Layout: 8 bytes size+type, 4 version/flags, 16 system ID, 4 data size, data.
+    # shortcut: hand-written box, correct only for a 4.0.0.0 WRM header with one
+    # record; upgrade to a library builder if a second box shape is ever needed.
     box_size = 8 + 4 + 16 + 4 + len(init_data)
     box = (
         struct.pack(">I", box_size)
