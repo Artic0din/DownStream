@@ -474,7 +474,20 @@ def test_get_titles_paginates_every_show_episode() -> None:
     second_page = [episode(number) for number in range(11, 13)]
     session = FakeSession(
         {
-            ("GET", show_url): FakeResponse(payload=response_data({"content": show_payload()})),
+            ("GET", show_url): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": {
+                            "sub": {
+                                "canonicalId": "umc.cmc.episode-1",
+                                "isEntitledToPlay": True,
+                                "assets": {"hlsUrl": "https://play.itunes.apple.com/hls.m3u8"},
+                            }
+                        },
+                    }
+                )
+            ),
             ("GET", episodes_url): FakeResponse(
                 payload=response_data({"episodes": first_page, "totalEpisodeCount": 12})
             ),
@@ -549,7 +562,20 @@ def test_get_titles_maps_a_movie(authentication_observations: list[object]) -> N
     session = FakeSession(
         {
             ("GET", show_url): FakeResponse(status_code=404),
-            ("GET", movie_url): FakeResponse(payload=response_data({"content": movie})),
+            ("GET", movie_url): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": movie,
+                        "playables": {
+                            "movie": {
+                                "canonicalId": "umc.cmc.show",
+                                "isEntitledToPlay": True,
+                                "assets": {"hlsUrl": "https://play.itunes.apple.com/movie.m3u8"},
+                            }
+                        },
+                    }
+                )
+            ),
         }
     )
     service = service_with(session)
@@ -654,7 +680,20 @@ def test_get_titles_reports_cookie_rejection_on_episode_pagination(
     service.observe_authentication = authentication_observations.append
     first_page = [episode(number) for number in range(1, 11)]
     responses = [
-        FakeResponse(payload=response_data({"content": show_payload()})),
+        FakeResponse(
+            payload=response_data(
+                {
+                    "content": show_payload(),
+                    "playables": {
+                        "sub": {
+                            "canonicalId": "umc.cmc.episode-1",
+                            "isEntitledToPlay": True,
+                            "assets": {"hlsUrl": "https://play.itunes.apple.com/hls.m3u8"},
+                        }
+                    },
+                }
+            )
+        ),
         FakeResponse(payload=response_data({"episodes": first_page, "totalEpisodeCount": 12})),
         FakeResponse(status_code=401),
     ]
@@ -702,7 +741,18 @@ def test_get_titles_maps_a_single_episode() -> None:
             ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(status_code=404),
             ("GET", f"{base}/movies/umc.cmc.show"): FakeResponse(status_code=404),
             ("GET", f"{base}/episodes/umc.cmc.show"): FakeResponse(
-                payload=response_data({"content": episode_payload()})
+                payload=response_data(
+                    {
+                        "content": episode_payload(),
+                        "playables": {
+                            "ep": {
+                                "canonicalId": "umc.cmc.show",
+                                "isEntitledToPlay": True,
+                                "assets": {"hlsUrl": "https://play.itunes.apple.com/ep.m3u8"},
+                            }
+                        },
+                    }
+                )
             ),
         }
     )
@@ -1864,3 +1914,375 @@ def test_search_reports_cookie_rejection(failing_endpoint: str, authentication_o
         list(service.search())
 
     assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+
+
+def test_get_titles_filters_show_episodes_to_entitled_itunes_seasons() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    s1_ep = {**episode(1), "seasonId": "umc.cmc.season-1"}
+    s2_ep = {**episode(11), "seasonId": "umc.cmc.season-2"}
+    s3_ep = {**episode(12), "seasonNumber": 3, "episodeNumber": 1, "seasonId": "umc.cmc.season-3"}
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": {
+                            "season-1": {
+                                "canonicalId": "umc.cmc.season-1",
+                                "contentType": "Season",
+                                "isEntitledToPlay": True,
+                                "isItunes": True,
+                                "entitlementReason": "Purchase",
+                            },
+                            "season-2": {
+                                "canonicalId": "umc.cmc.season-2",
+                                "contentType": "Season",
+                                "isEntitledToPlay": False,
+                                "isItunes": True,
+                                "entitlementReason": "Unknown",
+                            },
+                            "smart-itunes-ep": {
+                                "canonicalId": "umc.cmc.episode-1",
+                                "contentType": "Episode",
+                                "isEntitledToPlay": True,
+                                "isItunes": True,
+                                "entitlementReason": "Purchase",
+                            },
+                            "punchout": {
+                                "canonicalId": "umc.cmc.episode-12",
+                                "contentType": "Episode",
+                                "isEntitledToPlay": True,
+                                "isItunes": False,
+                                "punchoutUrls": {"play": "https://paramountplus.example.test/watch"},
+                            },
+                        },
+                    }
+                )
+            ),
+            ("GET", f"{base}/shows/umc.cmc.show/episodes"): FakeResponse(
+                payload=response_data({"totalEpisodeCount": 3, "episodes": [s1_ep, s2_ep, s3_ep]})
+            ),
+        }
+    )
+    service = service_with(session)
+
+    titles = service.get_titles()
+
+    assert [item.id for item in titles] == ["umc.cmc.episode-1"]
+
+
+def test_get_titles_keeps_all_episodes_for_apple_tv_subscription_show() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    s1_ep = {**episode(1), "seasonId": "umc.cmc.season-1"}
+    s2_ep = {**episode(11), "seasonId": "umc.cmc.season-2"}
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": {
+                            "sub": entitled_playable("umc.cmc.episode-1", contentType="Episode"),
+                        },
+                    }
+                )
+            ),
+            ("GET", f"{base}/shows/umc.cmc.show/episodes"): FakeResponse(
+                payload=response_data({"totalEpisodeCount": 2, "episodes": [s1_ep, s2_ep]})
+            ),
+        }
+    )
+    service = service_with(session)
+
+    titles = service.get_titles()
+
+    assert [item.id for item in titles] == ["umc.cmc.episode-1", "umc.cmc.episode-11"]
+
+
+def test_get_titles_returns_empty_for_unentitled_show_without_fetching_episodes() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": {
+                            "punchout": {
+                                "canonicalId": "umc.cmc.episode-1",
+                                "contentType": "Episode",
+                                "isEntitledToPlay": True,
+                                "isItunes": False,
+                                "punchoutUrls": {"play": "https://paramountplus.example.test/watch"},
+                            }
+                        },
+                    }
+                )
+            ),
+        }
+    )
+    service = service_with(session)
+
+    assert list(service.get_titles()) == []
+    assert [call[1] for call in session.calls] == [f"{base}/shows/umc.cmc.show"]
+
+
+def test_get_titles_returns_empty_for_unentitled_movie_and_episode() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    movie_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.movie"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.movie"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": {
+                            "type": "Movie",
+                            "id": "umc.cmc.movie",
+                            "title": "Gattaca",
+                            "releaseDate": 877_651_200_000,
+                            "originalSpokenLanguages": [{"locale": "en-AU"}],
+                        },
+                        "playables": {
+                            "sbs": {
+                                "canonicalId": "umc.cmc.movie",
+                                "isEntitledToPlay": True,
+                                "isItunes": False,
+                                "punchoutUrls": {"play": "https://sbs.example.test/watch"},
+                            },
+                            "itunes": {
+                                "canonicalId": "umc.cmc.movie",
+                                "isEntitledToPlay": False,
+                                "isItunes": True,
+                            },
+                        },
+                    }
+                )
+            ),
+        }
+    )
+    movie_service = service_with(movie_session)
+    movie_service.title_id = "umc.cmc.movie"
+    assert list(movie_service.get_titles()) == []
+
+    ep_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.episode-1"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.episode-1"): FakeResponse(status_code=404),
+            ("GET", f"{base}/episodes/umc.cmc.episode-1"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": episode(1),
+                        "playables": {
+                            "punchout": {
+                                "canonicalId": "umc.cmc.episode-1",
+                                "isEntitledToPlay": True,
+                                "isItunes": False,
+                                "punchoutUrls": {"play": "https://paramountplus.example.test/watch"},
+                            }
+                        },
+                    }
+                )
+            ),
+        }
+    )
+    ep_service = service_with(ep_session)
+    ep_service.title_id = "umc.cmc.episode-1"
+    assert list(ep_service.get_titles()) == []
+
+
+def test_get_titles_keeps_entitled_itunes_movie_and_episode() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    movie_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.movie"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.movie"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": {
+                            "type": "Movie",
+                            "id": "umc.cmc.movie",
+                            "title": "The Adjustment Bureau",
+                            "releaseDate": 1_299_196_800_000,
+                            "originalSpokenLanguages": [{"locale": "en-AU"}],
+                        },
+                        "playables": {
+                            "itunes": {
+                                "canonicalId": "umc.cmc.movie",
+                                "isEntitledToPlay": True,
+                                "isItunes": True,
+                                "entitlementReason": "Purchase",
+                            }
+                        },
+                    }
+                )
+            ),
+        }
+    )
+    movie_service = service_with(movie_session)
+    movie_service.title_id = "umc.cmc.movie"
+    assert [m.id for m in movie_service.get_titles()] == ["umc.cmc.movie"]
+
+    ep_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.episode-1"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.episode-1"): FakeResponse(status_code=404),
+            ("GET", f"{base}/episodes/umc.cmc.episode-1"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": {**episode(1), "seasonId": "umc.cmc.season-1"},
+                        "playables": {
+                            "season": {
+                                "canonicalId": "umc.cmc.season-1",
+                                "isEntitledToPlay": True,
+                                "isItunes": True,
+                                "entitlementReason": "Purchase",
+                            }
+                        },
+                    }
+                )
+            ),
+        }
+    )
+    ep_service = service_with(ep_session)
+    ep_service.title_id = "umc.cmc.episode-1"
+    assert [e.id for e in ep_service.get_titles()] == ["umc.cmc.episode-1"]
+
+
+def test_get_titles_keeps_single_episode_itunes_purchase_when_seasons_are_unowned() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    ep1 = {**episode(1), "seasonId": "umc.cmc.season-1"}
+    ep3 = {**episode(3), "seasonId": "umc.cmc.season-1"}
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": {
+                            "season-1": {
+                                "canonicalId": "umc.cmc.season-1",
+                                "contentType": "Season",
+                                "isEntitledToPlay": False,
+                                "isItunes": True,
+                            },
+                            "ep-3": {
+                                "canonicalId": "umc.cmc.episode-3",
+                                "contentType": "Episode",
+                                "isEntitledToPlay": True,
+                                "isItunes": True,
+                                "entitlementReason": "Purchase",
+                            },
+                        },
+                    }
+                )
+            ),
+            ("GET", f"{base}/shows/umc.cmc.show/episodes"): FakeResponse(
+                payload=response_data({"totalEpisodeCount": 2, "episodes": [ep1, ep3]})
+            ),
+        }
+    )
+    service = service_with(session)
+
+    assert [item.id for item in service.get_titles()] == ["umc.cmc.episode-3"]
+
+
+def test_get_titles_rejects_unowned_episode_even_when_another_season_is_owned() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.episode-11"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.episode-11"): FakeResponse(status_code=404),
+            ("GET", f"{base}/episodes/umc.cmc.episode-11"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": {**episode(11), "seasonId": "umc.cmc.season-2"},
+                        "playables": {
+                            "other-season": {
+                                "canonicalId": "umc.cmc.season-1",
+                                "isEntitledToPlay": True,
+                                "isItunes": True,
+                                "entitlementReason": "Purchase",
+                            }
+                        },
+                    }
+                )
+            ),
+        }
+    )
+    service = service_with(session)
+    service.title_id = "umc.cmc.episode-11"
+
+    assert list(service.get_titles()) == []
+
+
+def test_get_titles_filters_episode_purchase_without_season_playables() -> None:
+    show_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    episodes_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show/episodes"
+    ep1 = {**episode(1), "seasonId": "umc.cmc.season-1"}
+    ep3 = {**episode(3), "seasonId": "umc.cmc.season-1"}
+    session = FakeSession(
+        {
+            ("GET", show_url): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": {
+                            "ep3": {
+                                "canonicalId": "umc.cmc.episode-3",
+                                "contentType": "Episode",
+                                "isItunes": True,
+                                "isEntitledToPlay": True,
+                                "entitlementReason": "Purchase",
+                            },
+                        },
+                    }
+                )
+            ),
+            ("GET", episodes_url): FakeResponse(
+                payload=response_data({"episodes": [ep1, ep3], "totalEpisodeCount": 2})
+            ),
+        }
+    )
+    service = service_with(session)
+
+    assert [item.id for item in service.get_titles()] == ["umc.cmc.episode-3"]
+
+
+def test_get_titles_fails_closed_when_playables_are_missing_or_empty() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+
+    show_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(
+                payload=response_data({"content": show_payload(), "playables": {}})
+            ),
+        }
+    )
+    assert list(service_with(show_session).get_titles()) == []
+    assert [call[1] for call in show_session.calls] == [f"{base}/shows/umc.cmc.show"]
+
+    movie_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.movie"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.movie"): FakeResponse(
+                payload=response_data({"content": {"type": "Movie", "id": "umc.cmc.movie", "title": "Unowned"}})
+            ),
+        }
+    )
+    movie_service = service_with(movie_session)
+    movie_service.title_id = "umc.cmc.movie"
+    assert list(movie_service.get_titles()) == []
+
+    ep_session = FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.ep"): FakeResponse(status_code=404),
+            ("GET", f"{base}/movies/umc.cmc.ep"): FakeResponse(status_code=404),
+            ("GET", f"{base}/episodes/umc.cmc.ep"): FakeResponse(
+                payload=response_data({"content": {**episode_payload(), "id": "umc.cmc.ep"}, "playables": {}})
+            ),
+        }
+    )
+    ep_service = service_with(ep_session)
+    ep_service.title_id = "umc.cmc.ep"
+    assert list(ep_service.get_titles()) == []

@@ -315,6 +315,15 @@ class ATVP(Service):
                     url=result_url,
                 )
 
+    @staticmethod
+    def _parse_playables(data: JsonObject, *, allow_missing: bool = False) -> list[JsonObject]:
+        raw_playables = data.get("playables")
+        if raw_playables is None and allow_missing:
+            return []
+        if isinstance(raw_playables, dict):
+            return [require_object(value, "playable") for value in raw_playables.values()]
+        return [require_object(value, "playable") for value in require_list(raw_playables, "playables")]
+
     def _playables(self, title_id: str, *, endpoint: str = "playables") -> list[JsonObject]:
         url = self._endpoint(endpoint, api=self.api_base, id=title_id)
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
@@ -322,15 +331,15 @@ class ATVP(Service):
             self._reject_session()
         response.raise_for_status()
         data = require_object(require_object(response.json(), f"{endpoint} response").get("data"), f"{endpoint} data")
-        raw_playables = data.get("playables")
-        if raw_playables is None and endpoint == "show":
-            return []
-        if isinstance(raw_playables, dict):
-            return [require_object(value, "playable") for value in raw_playables.values()]
-        return [require_object(value, "playable") for value in require_list(raw_playables, "playables")]
+        return self._parse_playables(data, allow_missing=endpoint == "show")
 
     @staticmethod
-    def _is_streamable(playable: JsonObject) -> bool:
+    def _has_hls_assets(playable: JsonObject) -> bool:
+        assets = playable.get("assets")
+        return isinstance(assets, dict) and isinstance(assets.get("hlsUrl"), str) and bool(assets["hlsUrl"].strip())
+
+    @classmethod
+    def _is_streamable(cls, playable: JsonObject) -> bool:
         """Whether ATVP can stream this playable (iTunes purchase or Apple-hosted HLS).
 
         Apple TV also sets `isEntitledToPlay` on linked third-party apps (Binge,
@@ -338,10 +347,24 @@ class ATVP(Service):
         """
         if playable.get("isEntitledToPlay") is not True:
             return False
-        if playable.get("isItunes") is True:
-            return True
-        assets = playable.get("assets")
-        return isinstance(assets, dict) and isinstance(assets.get("hlsUrl"), str) and bool(assets["hlsUrl"].strip())
+        return playable.get("isItunes") is True or cls._has_hls_assets(playable)
+
+    @classmethod
+    def _entitled_show_ids(cls, playables: list[JsonObject]) -> set[str] | None:
+        """Entitled season or episode IDs for a show, or None when all episodes apply.
+
+        Apple TV+ and subscribed channels expose an Apple-hosted HLS playable for
+        the whole show. Store shows expose per-season (and smart-episode) iTunes
+        playables whose `canonicalId` matches an episode's `seasonId` or `id`;
+        filtering to those keeps unowned seasons out of `get_titles()`.
+        """
+        if any(p.get("isEntitledToPlay") is True and cls._has_hls_assets(p) for p in playables):
+            return None
+        return {
+            canonical_id
+            for p in playables
+            if cls._is_streamable(p) and isinstance(canonical_id := p.get("canonicalId"), str)
+        }
 
     def _entitled_playable(self, title_id: str, *, container: bool) -> JsonObject | None:
         """The streamable playable for `title_id` the account may play, or None.
@@ -440,7 +463,7 @@ class ATVP(Service):
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies"))
         raise RuntimeError("ATVP: Apple TV+ rejected the session; export Apple TV+ cookies again")
 
-    def _content(self, kind: str) -> JsonObject | None:
+    def _content(self, kind: str) -> tuple[JsonObject, list[JsonObject]] | None:
         url = self._endpoint(kind, api=self.api_base, id=self.title_id)
         response = self.session.get(url, headers=self._credentials(url), params=self.api_params)
         if response.status_code == 404:
@@ -454,7 +477,7 @@ class ATVP(Service):
         if returned_id != self.title_id:
             raise ValueError(f"Apple TV+ returned {returned_id} instead of {self.title_id}")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-        return content
+        return content, self._parse_playables(data, allow_missing=True)
 
     @staticmethod
     def _language(content: JsonObject) -> Language:
@@ -485,14 +508,18 @@ class ATVP(Service):
             raise ValueError(
                 f"Apple TV+ titles must be a show, movie, or episode ID or URL, not a search query: {self.title_id!r}"
             )
-        show = self._content("show")
-        if show is not None:
-            return Series(self._episodes(show))
+        show_result = self._content("show")
+        if show_result is not None:
+            show, playables = show_result
+            return Series(self._episodes(show, entitled_ids=self._entitled_show_ids(playables)))
 
-        movie = self._content("movie")
-        if movie is not None:
+        movie_result = self._content("movie")
+        if movie_result is not None:
+            movie, playables = movie_result
             if movie.get("type") != "Movie":
                 raise ValueError("Apple TV+ returned invalid movie type")
+            if not any(p.get("canonicalId") == self.title_id and self._is_streamable(p) for p in playables):
+                return Movies([])
             return Movies(
                 [
                     Movie(
@@ -507,18 +534,27 @@ class ATVP(Service):
                 ]
             )
 
-        episode = self._content("episode")
-        if episode is None:
+        episode_result = self._content("episode")
+        if episode_result is None:
             raise ValueError(f"Apple TV+ title {self.title_id!r} was not found")
+        episode, playables = episode_result
         if episode.get("type") != "Episode":
             raise ValueError("Apple TV+ returned invalid episode type")
+        allowed_ids = {self.title_id}
+        if isinstance(season_id := episode.get("seasonId"), str):
+            allowed_ids.add(season_id)
+        if not any(p.get("canonicalId") in allowed_ids and self._is_streamable(p) for p in playables):
+            return Series([])
         return Series([self._episode(episode)])
 
-    def _episodes(self, show: JsonObject) -> list[Episode]:
+    def _episodes(self, show: JsonObject, *, entitled_ids: set[str] | None = None) -> list[Episode]:
         if show.get("type") != "Show":
             raise ValueError("Apple TV+ returned invalid show type")
+        if entitled_ids is not None and not entitled_ids:
+            return []
         url = self._endpoint("episodes", api=self.api_base, id=self.title_id)
         episodes: list[Episode] = []
+        fetched = 0
         total = self.PAGE_SIZE
         offset = 0
         while offset < total:
@@ -544,10 +580,12 @@ class ATVP(Service):
                 episode = require_object(raw_episode, "episode")
                 if require_string(episode.get("showId"), "episode show identity") != self.title_id:
                     raise ValueError("Apple TV+ returned an episode from another show")
-                episodes.append(self._episode(episode))
+                fetched += 1
+                if entitled_ids is None or episode.get("seasonId") in entitled_ids or episode.get("id") in entitled_ids:
+                    episodes.append(self._episode(episode))
             offset += self.PAGE_SIZE
-        if len(episodes) != total:
-            raise ValueError(f"Apple TV+ returned {len(episodes)} of {total} episodes")
+        if fetched != total:
+            raise ValueError(f"Apple TV+ returned {fetched} of {total} episodes")
         return episodes
 
     def _episode(self, payload: JsonObject) -> Episode:

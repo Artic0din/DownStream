@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Filtered Apple TV+ `get_titles` results to the signed-in account's entitled content so store TV shows list only owned seasons and unentitled movies, episodes, and shows are excluded.
 - Fixed Apple TV+ search missing iTunes store movies and partially owned TV shows: search now queries the full store catalogue (`pfm=appletv`) instead of the Apple TV+ web-only index, inspects every season playable on show pages so partially owned shows appear, and ignores linked third-party app punchouts (such as SBS, Paramount+, or Binge) that have no Apple stream in both search and track resolution.
 - Stopped Binge's playback heartbeat from retrying a revoked session indefinitely during a deferred refresh; it now releases the playback lock after three permanent denials.
 - Closed URL and JWT validation drift across providers by rejecting userinfo, whitespace, backslashes, control characters, empty hosts, and malformed ports uniformly in `payloads.py` without chaining raw URLs or tokens in tracebacks, fixing Hayu crashing on non-object JWT payloads or non-finite numbers and Stan accepting `NaN`/`Infinity` as JWT expiry timestamps.

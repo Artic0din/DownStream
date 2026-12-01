@@ -110,7 +110,7 @@ def test_atvp_title_lookup_succeeds_in_an_authenticated_remote_session() -> None
         get=lambda *_args, **_kwargs: _Response({"data": {"content": {"id": "umc.cmc.1"}}})
     )
 
-    assert service._content("show") == {"id": "umc.cmc.1"}
+    assert service._content("show") == ({"id": "umc.cmc.1"}, [])
 
 
 def test_stan_cookie_fallback_completes_in_an_authenticated_remote_session() -> None:
