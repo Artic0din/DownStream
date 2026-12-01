@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made an SBS search reply that lacks its `items` list or `meta` object fail with an error instead of reading as "no results", which the scheduler took to mean the title is not on SBS; a real no-hit reply still returns nothing (#510).
 - Filtered Apple TV+ `get_titles` results to the signed-in account's entitled content so store TV shows list only owned seasons and unentitled movies, episodes, and shows are excluded.
 - Fixed Apple TV+ search missing iTunes store movies and partially owned TV shows: search now queries the full store catalogue (`pfm=appletv`) instead of the Apple TV+ web-only index, inspects every season playable on show pages so partially owned shows appear, and ignores linked third-party app punchouts (such as SBS, Paramount+, or Binge) that have no Apple stream in both search and track resolution.
 - Stopped Binge's playback heartbeat from retrying a revoked session indefinitely during a deferred refresh; it now releases the playback lock after three permanent denials.

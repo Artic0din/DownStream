@@ -315,13 +315,14 @@ class SBS(Service):
             )
             response.raise_for_status()
             payload = require_object(response.json(), "search response")
-            for raw_item in require_list(payload.get("items", []), "search items"):
+            items = require_list(payload.get("items"), "search items")
+            meta = require_object(payload.get("meta"), "search metadata")
+            for raw_item in items:
                 result = self._search_result(require_object(raw_item, "search item"))
                 if result is None or result.url is None or result.url in seen:
                     continue
                 seen.add(result.url)
                 yield result
-            meta = require_object(payload.get("meta", {}), "search metadata")
             next_cursor = meta.get("nextCursor")
             # Any repeated cursor ends pagination, not just a consecutive repeat:
             # an upstream cycle (A → B → A) would otherwise page forever.

@@ -230,10 +230,34 @@ def test_search_skips_items_without_a_title_or_slug_and_deduplicates() -> None:
     assert [result.id for result in service.search()] == ["https://www.sbs.com.au/ondemand/tv-series/rogue-heroes"]
 
 
-def test_search_returns_nothing_when_the_index_has_no_items() -> None:
-    service = make_service(search_payload(), title_kind="query", title_id="taskmaster")
+@pytest.mark.parametrize(
+    "payload",
+    [search_payload(), {"items": [], "meta": {}}],
+    ids=["counted-no-hits", "empty-meta"],
+)
+def test_search_returns_nothing_when_the_index_has_no_items(payload: dict[str, object]) -> None:
+    service = make_service(payload, title_kind="query", title_id="taskmaster")
 
     assert list(service.search()) == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({}, "SBS returned invalid search items"),
+        ({"meta": {"count": 0, "total": 0}}, "SBS returned invalid search items"),
+        ({"error": "upstream error"}, "SBS returned invalid search items"),
+        ({"items": []}, "SBS returned invalid search metadata"),
+    ],
+    ids=["empty-reply", "missing-items", "error-object", "missing-meta"],
+)
+def test_search_rejects_a_reply_without_items_or_meta(payload: dict[str, object], match: str) -> None:
+    # Real SBS no-hit and last-page replies carry both items and meta; falling back to empty
+    # defaults turns a broken reply into "no results", which reads as "not on SBS".
+    service = make_service(payload, title_kind="query", title_id="zzqxv")
+
+    with pytest.raises(ValueError, match=match):
+        list(service.search())
 
 
 def test_search_paginates_until_the_cursor_is_exhausted() -> None:
