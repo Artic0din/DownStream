@@ -177,9 +177,45 @@ def remux_vvc(source: Path) -> Path:
     return output
 
 
+MP4_SUBTITLE_HANDLERS = frozenset({b"sbtl", b"subt", b"text", b"subp", b"clcp"})
+
+
+def mp4_box_body_offset(box: bytes) -> int:
+    """Header size of an ISOBMFF box: 16 bytes for extended 64-bit size (`size == 1`), else 8."""
+    return 16 if len(box) >= 16 and int.from_bytes(box[:4], "big") == 1 else 8
+
+
 def mp4_track_count(moov: Optional[bytes]) -> int:
     """How many tracks ``MP4Box -add`` takes from a file: each ``trak`` of its moov, or 1 for a file with none."""
-    return sum(1 for kind, _, _ in children(moov or b"", 8) if kind == b"trak") or 1
+    if not moov:
+        return 1
+    return sum(1 for kind, _, _ in children(moov, mp4_box_body_offset(moov)) if kind == b"trak") or 1
+
+
+def mp4_track_descriptors(moov: Optional[bytes]) -> list[tuple[int, bytes]]:
+    """Return ``(track_id, handler_type)`` for each ``trak`` box in ``moov``."""
+    if not moov:
+        return []
+    result: list[tuple[int, bytes]] = []
+    for kind, body_start, end in children(moov, mp4_box_body_offset(moov)):
+        if kind != b"trak":
+            continue
+        tid: Optional[int] = None
+        handler = b""
+        for child_kind, c_start, c_end in children(moov, body_start, end):
+            if child_kind == b"tkhd" and c_end - c_start >= 16:
+                version = moov[c_start]
+                id_off = c_start + (20 if version == 1 else 12)
+                if id_off + 4 <= c_end:
+                    tid = int.from_bytes(moov[id_off : id_off + 4], "big")
+            elif child_kind == b"mdia":
+                for m_kind, m_start, m_end in children(moov, c_start, c_end):
+                    if m_kind == b"hdlr" and m_end - m_start >= 12:
+                        handler = moov[m_start + 8 : m_start + 12]
+                        break
+        if tid is not None:
+            result.append((tid, handler))
+    return result
 
 
 class Tracks:
@@ -778,6 +814,7 @@ class Tracks:
         progress: Optional[partial] = None,
         skip_subtitles: bool = False,
         output_path: Optional[Path] = None,
+        embedded_audio: bool = True,
     ) -> tuple[Path, int, list[str]]:
         """
         Multiplex the Tracks into an MP4 Container with MP4Box.
@@ -825,11 +862,26 @@ class Tracks:
             delay = round((track.sample_start - sample_base) * 1000) if config.sample else 0
             moov = read_top_level_box(source, b"moov")
             flags = "" if moov else ":tkhd=enable,movie,preview:ID=-1"
-            cl.extend(["-add", f"{source}:lang={track.mux_language}{flags}" + (f":delay={delay}" if delay else "")])
+            delay_opt = f":delay={delay}" if delay else ""
+            if isinstance(track, Video) and (not embedded_audio or skip_subtitles):
+                descriptors = mp4_track_descriptors(moov)
+                if descriptors:
+                    selectors = [
+                        f"#trackID={tid}"
+                        for tid, handler in descriptors
+                        if (embedded_audio or handler != b"soun")
+                        and (not skip_subtitles or handler not in MP4_SUBTITLE_HANDLERS)
+                    ]
+                else:
+                    selectors = ["#video"] if not embedded_audio else [""]
+            else:
+                selectors = [""]
+            for selector in selectors:
+                cl.extend(["-add", f"{source}{selector}:lang={track.mux_language}{flags}{delay_opt}"])
             name = "" if isinstance(track, Video) else (track.get_track_name() or "")
             if name:
                 names.extend(["-name", f"{track_id + 1}={name}"])
-            track_id += mp4_track_count(moov)
+            track_id += len(selectors) if selectors != [""] else mp4_track_count(moov)
 
         if not track_id:
             raise ValueError("No tracks provided, at least one track must be provided.")
@@ -959,6 +1011,7 @@ class Tracks:
         title_language: Optional[Language] = None,
         skip_subtitles: bool = False,
         output_path: Optional[Path] = None,
+        embedded_audio: bool = True,
     ) -> tuple[Path, int, list[str]]:
         """
         Multiplex all the Tracks into a Matroska Container file.
@@ -980,6 +1033,7 @@ class Tracks:
             output_path: Explicit destination for the muxed container. When None (default)
                 unshackle derives the path from the first track, so callers muxing several track groups that
                 share a video list must pass distinct paths to avoid clobbering each other.
+            embedded_audio: Keep the audio streams inside the video files. False leaves them out of the container.
         """
         if self.videos and not self.audio and audio_expected:
             video_track = None
@@ -1006,6 +1060,7 @@ class Tracks:
                 progress=progress,
                 skip_subtitles=skip_subtitles,
                 output_path=output_path,
+                embedded_audio=embedded_audio,
             )
 
         if not binaries.MKVToolNix:
@@ -1116,7 +1171,9 @@ class Tracks:
                 )
 
             a = ids.get("audio")
-            if vt.data.get("audio_language") and a is not None:
+            if not embedded_audio:
+                video_args.append("--no-audio")
+            elif vt.data.get("audio_language") and a is not None:
                 video_args.extend(
                     [
                         "--language",
@@ -1127,6 +1184,8 @@ class Tracks:
                         f"{a}:{vt.is_original_lang}",
                     ]
                 )
+            if skip_subtitles:
+                video_args.append("--no-subtitles")
 
             cl.extend(video_args + ["(", str(source), ")"])
 
