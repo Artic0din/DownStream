@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Brought `README.md`, `AGENTS.md`, and `docs/feature-inventory.md` in line with completed Phases 1–4 (`#2`–`#5`), ADR-001 (Pure Python 3.13), and the local development and `scripts/smoke_docker.sh` verification commands, naming `#6` as the next phase.
 
+- Updated the Uvicorn runtime pin to 0.55.0 for upstream HTTP fixes.
+
 ### Added
 
 - Added the `#20` pre-cutover state-migration reconciliation engine, 14-service parity-gate evaluator, CLI subcommands (`downstream migrate`, `downstream parity-check`), and operator cutover/rollback runbook (`src/downstream/migration.py`, `src/downstream/cli.py`, `docs/cutover-runbook.md`, `tests/test_migration_cutover.py`), preserving complete series rules and numbering overrides, keeping missing `since` manual-only, isolating secrets into `0600` `SecretStore` references, dropping `CFG-22` legacy split-process keys, and keeping `scheduler.enabled: false` until live cutover ([#20](https://github.com/Artic0din/DownStream/issues/20)).
