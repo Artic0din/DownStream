@@ -155,7 +155,8 @@ With a **Widevine** CDM it keeps the older web-player path, which Netflix caps a
 
 Account credentials bootstrap the Android Widevine path, which requests separate SD and HD manifests and also probes the HEVC UHD ladder when a Widevine L1 CDM is selected.
 That path needs a Widevine CDM, so with only a PlayReady CDM, authenticate with browser cookies.
-HDR and Dolby Vision profile requests, and partially hydrated tracks, are outside the current implementation.
+That UHD request now includes Netflix's Dolby Vision Profile 5 profiles, so an L1 CDM is offered `hevc-dv5-main10-*` up to 1920x1080 at 3672 kb/s; the SDR HEVC ladder stays as the fallback when a title has no DV rendition. Fresh L1 probes reached the UHD request but Netflix capped the exported device path below HD, so 2160p availability remains unverified; the DV ladder observed so far stops at 1080p on an Australian account.
+HDR10 profile requests and partially hydrated tracks are outside the current implementation.
 
 Netflix rate-limits manifest and licence requests per account. The reference client recommends at most ten 4K requests per two hours; exceeding it drops the account to 540p for a while.
 See [docs/netflix-4k.md](docs/netflix-4k.md) for the plain-English setup and troubleshooting guide.

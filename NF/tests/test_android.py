@@ -582,8 +582,14 @@ def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() ->
 
 def test_android_manifest_requests_and_merges_uhd_for_widevine_l1() -> None:
     shipped_config = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf8"))
+    # The SDR HEVC ladder plus the Dolby Vision Profile 5 family; Netflix only returns
+    # its DV ladder when the DV5 names are requested.
     expected_uhd_profiles = [
         f"hevc-main10-L{level}-dash-cenc{suffix}"
+        for suffix in ("", "-prk", "-prk-do")
+        for level in ("30", "31", "40", "41", "50", "51")
+    ] + [
+        f"hevc-dv5-main10-L{level}-dash-cenc{suffix}"
         for suffix in ("", "-prk", "-prk-do")
         for level in ("30", "31", "40", "41", "50", "51")
     ]

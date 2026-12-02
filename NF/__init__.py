@@ -192,6 +192,20 @@ def _playready_pssh(drm_header_bytes: str) -> object:
     return pssh
 
 
+def _video_range(profile: str) -> Video.Range:
+    """Map a Netflix content profile to its dynamic range.
+
+    Netflix marks Dolby Vision as dv5 and HDR10 as hdr in the profile name; every SDR
+    profile (including the plain hevc-main10 ladder) has neither.
+    """
+    profile = profile.lower().strip()
+    if "dv5" in profile:
+        return Video.Range.DV
+    if "hdr10" in profile or "-hdr-" in profile:
+        return Video.Range.HDR10
+    return Video.Range.SDR
+
+
 def _audio_codec(profile: str) -> Audio.Codec:
     profile = profile.lower().strip()
     if profile.startswith("heaac"):
@@ -727,7 +741,7 @@ class NF(Service):
                         id_=require_string(stream.get("downloadable_id"), "video ID"),
                         url=url,
                         codec=_video_codec(profile),
-                        range_=Video.Range.SDR,
+                        range_=_video_range(profile),
                         bitrate=require_number(stream.get("bitrate"), "video bitrate") * 1000,
                         width=int(require_number(stream.get("res_w"), "video width")),
                         height=int(require_number(stream.get("res_h"), "video height")),

@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Returned validated HTTPS artwork URLs (`SearchResult.image`, `title.data["cover_url"]`, and `title.data["series_cover_url"]` for episodes) across all 14 adapters using images already present in each provider's search and catalogue responses without extra HTTP requests (#527).
 - Logged one redacted INFO summary line per Netflix manifest request (web and each Android SD, HD, and UHD request) reporting the requested profile count, offered video stream count, maximum offered height, and security level and HDCP version when present (#529).
+- Made Netflix request its Dolby Vision Profile 5 ladder on the Android path, so a Widevine L1 CDM is offered `hevc-dv5-main10-*` up to 1920x1080 at 3672 kb/s instead of only the SDR HEVC ladder at 896 kb/s.
+
 - Made Apple TV+ search keep every result the signed-in account can play — originals, subscribed-channel titles, and purchased store titles — instead of only Apple originals, and added a `purchases` search that lists the account's owned iTunes movies and TV shows as downloadable `umc.cmc` titles; search now needs the account's cookies (#526).
 - Netflix now accepts a PlayReady CDM and sends a PlayReady manifest challenge, which makes Netflix offer the 1080p and 2160p HEVC ladders instead of capping at 540p. Licensing and decrypting a 2160p track is not yet verified. A Widevine CDM still works and keeps the previous web path, whose cookie sign-in Netflix caps at 540p, while account credentials still reach 1080p. Both key types remain supported.
 - Added `docs/netflix-4k.md`, a plain-English guide to setting up a PlayReady key and getting 4K from Netflix, including what to do when the quality drops.

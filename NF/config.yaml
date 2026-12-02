@@ -55,6 +55,26 @@ profiles:
     - hevc-main10-L41-dash-cenc-prk-do
     - hevc-main10-L50-dash-cenc-prk-do
     - hevc-main10-L51-dash-cenc-prk-do
+    # Dolby Vision Profile 5. Netflix returns a separate DV ladder (up to 3672 kb/s at
+    # 1920x1080) only when these are requested; the SDR ladder above stays as the fallback.
+    - hevc-dv5-main10-L30-dash-cenc
+    - hevc-dv5-main10-L31-dash-cenc
+    - hevc-dv5-main10-L40-dash-cenc
+    - hevc-dv5-main10-L41-dash-cenc
+    - hevc-dv5-main10-L50-dash-cenc
+    - hevc-dv5-main10-L51-dash-cenc
+    - hevc-dv5-main10-L30-dash-cenc-prk
+    - hevc-dv5-main10-L31-dash-cenc-prk
+    - hevc-dv5-main10-L40-dash-cenc-prk
+    - hevc-dv5-main10-L41-dash-cenc-prk
+    - hevc-dv5-main10-L50-dash-cenc-prk
+    - hevc-dv5-main10-L51-dash-cenc-prk
+    - hevc-dv5-main10-L30-dash-cenc-prk-do
+    - hevc-dv5-main10-L31-dash-cenc-prk-do
+    - hevc-dv5-main10-L40-dash-cenc-prk-do
+    - hevc-dv5-main10-L41-dash-cenc-prk-do
+    - hevc-dv5-main10-L50-dash-cenc-prk-do
+    - hevc-dv5-main10-L51-dash-cenc-prk-do
   audio:
     - heaac-2-dash
     - heaac-2hq-dash
