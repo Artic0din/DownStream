@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Brought `README.md`, `AGENTS.md`, and `docs/feature-inventory.md` in line with completed Phases 1–4 (`#2`–`#5`), ADR-001 (Pure Python 3.13), and the local development and `scripts/smoke_docker.sh` verification commands, naming `#6` as the next phase.
+- Refreshed the compatible certifi, charset-normalizer, opentelemetry-api, packaging, platformdirs, and PyYAML lockfile pins.
 
 ### Added
 
