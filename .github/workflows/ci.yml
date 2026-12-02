@@ -36,6 +36,11 @@ jobs:
       - name: Verify committed OpenAPI contract
         run: uv run python scripts/export_openapi.py --check
 
+      - name: Install fixture media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run fixture tests only
         run: uv run pytest -v -m "not live"
 

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Installed FFmpeg and FFprobe on CI runners so the real-mux fixture can run.
 - Accepted real PlayReady v3 (`PRD\x03`) headers and up to 96-character CDM filenames in `SecretStore`, and added recursive `Cookies/` + `WVDs/` + `PRDs/` discovery with per-file warning isolation in `migrate_legacy_state`.
 
 ### Changed
