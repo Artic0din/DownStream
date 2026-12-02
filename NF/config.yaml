@@ -5,6 +5,7 @@ endpoints:
   graphql: https://www.netflix.com/graphql
   browse: https://www.netflix.com/browse
   manifest: https://www.netflix.com/msl/playapi/cadmium/licensedmanifest/1
+  manifest_bootstrap: https://www.netflix.com/msl/playapi/cadmium/manifest/1
   license: https://www.netflix.com/nq/msl_v1/cadmium/pbo_licenses/%5E1.0.0/router
   android_appboot: https://android15.appboot.netflix.com/appboot/NFANDROID1-PRV-P-
   android_handshake: https://android.prod.ftl.netflix.com/nq/androidui/pbo_license/~1.0.0/router

@@ -30,8 +30,10 @@ from NF.playback import (
 
 
 class FakeMsl:
-    def __init__(self, *results: object) -> None:
+    def __init__(self, *results: object, commons: list[dict[str, object] | None] | None = None) -> None:
         self.results = list(results)
+        self.commons = list(commons) if commons is not None else []
+        self.last_common: dict[str, object] | None = None
         self.calls: list[tuple[str, dict[str, object], dict[str, object], dict[str, object]]] = []
 
     def request(
@@ -43,6 +45,8 @@ class FakeMsl:
         user_auth: dict[str, object],
     ) -> object:
         self.calls.append((endpoint, params, application_data, user_auth))
+        if self.commons:
+            self.last_common = self.commons.pop(0)
         result = self.results.pop(0)
         if isinstance(result, BaseException):
             raise result
@@ -53,6 +57,7 @@ def sample_config() -> dict[str, object]:
     return {
         "endpoints": {
             "manifest": "https://netflix.test/manifest",
+            "manifest_bootstrap": "https://netflix.test/manifest-bootstrap",
             "license": "https://netflix.test/license",
         },
         "profiles": {
@@ -90,6 +95,54 @@ def sample_manifest(height: int, license_href: str, kid: UUID) -> dict[str, obje
         ],
         "audio_tracks": [{"language": "en", "streams": []}],
         "timedtexttracks": [{"hydrated": True, "language": "en"}],
+    }
+
+
+def sample_v4_licensed_manifest(license_href: str, kid: UUID) -> dict[str, object]:
+    """CamelCase cadmium v4 licensed manifest as returned by licensedmanifest/1."""
+    pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[kid])
+    return {
+        "links": {"license": {"href": license_href}},
+        "videoTracks": [
+            {
+                "drmHeader": {"bytes": pssh.dumps()},
+                "streams": [
+                    {
+                        "downloadableId": "v-1080",
+                        "urls": [{"url": "https://cdn.test/v.mp4"}],
+                        "contentProfile": "playready-h264hpl40-dash",
+                        "bitrate": 5000,
+                        "resW": 1920,
+                        "resH": 1080,
+                        "framerateValue": 24000,
+                        "framerateScale": 1000,
+                        "drmHeaderId": kid.hex,
+                    }
+                ],
+            }
+        ],
+        "audioTracks": [
+            {
+                "language": "en",
+                "streams": [
+                    {
+                        "downloadableId": "a-1",
+                        "urls": [{"url": "https://cdn.test/a.mp4"}],
+                        "contentProfile": "ddplus-5.1-dash",
+                        "bitrate": 192,
+                        "channels": 6,
+                    }
+                ],
+            }
+        ],
+        "textTracks": [
+            {
+                "hydrated": True,
+                "language": "en",
+                "downloadables": {"webvtt-lssdh-ios8": {"urls": [{"url": "https://cdn.test/s.vtt"}]}},
+                "downloadableIds": {"webvtt-lssdh-ios8": "s-1"},
+            }
+        ],
     }
 
 
@@ -140,7 +193,12 @@ def test_playready_manifest_init_data_boxes_a_wrm_header() -> None:
 
     pssh = PlayReadyPssh(playready_manifest_init_data())
     assert len(pssh.wrm_headers) == 1
-    assert str(pssh.wrm_headers[0].key_ids[0].value) == "00000000-0000-0000-0000-000000000000"
+    # The canned challenge must byte-match the web playercore's bootstrap PSSH
+    # (KID AAAAAMYExIEAAAAAAAAAAA==): Netflix fingerprints it for cadToken issuance.
+    wrm = base64.b64decode(playready_manifest_init_data()).decode("utf-16-le", errors="ignore")
+    assert 'version="4.2.0.0"' in wrm
+    assert 'VALUE="AAAAAMYExIEAAAAAAAAAAA=="' in wrm
+    assert "capprsvr06" in wrm
 
 
 def test_playready_manifest_request_includes_the_uhd_profiles() -> None:
@@ -148,7 +206,11 @@ def test_playready_manifest_request_includes_the_uhd_profiles() -> None:
     config = sample_config()
     config["profiles"]["video"] = ["playready-h264hpl40-dash"]
     config["profiles"]["video_uhd"] = ["hevc-main10-L51-dash-cenc"]
-    msl = FakeMsl({"links": {"license": {"href": "https://netflix.test/lic"}}}, [])
+    msl = FakeMsl(
+        {"videoTracks": []},
+        sample_v4_licensed_manifest("https://netflix.test/lic", UUID("11111111-1111-1111-1111-111111111111")),
+        commons=[{"cadToken": "cad-1"}, None],
+    )
     playback = WebPlayback(
         msl=msl,  # type: ignore[arg-type]
         esn="NFCDIE-03-TEST",
@@ -210,7 +272,11 @@ def test_web_playback_create_builds_only_the_playready_challenge_for_a_playready
 
 def test_web_playback_uses_playready_challenge_and_drm_type() -> None:
     """A PlayReady CDM must send a PlayReady challenge and drmType, or Netflix caps at 540p."""
-    msl = FakeMsl({"links": {"license": {"href": "https://netflix.test/lic"}}}, [])
+    msl = FakeMsl(
+        {"videoTracks": []},
+        sample_v4_licensed_manifest("https://netflix.test/lic", UUID("11111111-1111-1111-1111-111111111111")),
+        commons=[{"cadToken": "cad-1"}, None],
+    )
     playback = WebPlayback(
         msl=msl,  # type: ignore[arg-type]
         esn="NFCDIE-03-TEST",
@@ -221,10 +287,111 @@ def test_web_playback_uses_playready_challenge_and_drm_type() -> None:
     )
     playback.request_manifest(SimpleNamespace(id=80057281, data={"id": 80057281}))
 
-    params = msl.calls[0][2]["params"]
-    assert params["challenge"] == "playready-b64"
-    assert params["drmType"] == "playready"
-    assert params["drmVersion"] == 30
+    bootstrap_params = msl.calls[0][2]["params"]
+    assert bootstrap_params["drmType"] == "playready"
+    assert bootstrap_params["drmVersion"] == 30
+    assert msl.calls[0][2]["common"] == {"drmType": "playready", "challenge": "playready-b64"}
+
+
+def test_playready_manifest_runs_v4_bootstrap_then_licensed_flow() -> None:
+    """v4: bootstrap on manifest/1 issues the cadToken; licensedmanifest spends it."""
+    kid = UUID("11111111-1111-1111-1111-111111111111")
+    msl = FakeMsl(
+        {"videoTracks": []},
+        sample_v4_licensed_manifest("https://netflix.test/lic", kid),
+        commons=[{"cadToken": "cad-1"}, None],
+    )
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="widevine-b64",
+        playready_challenge="playready-b64",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    manifest = playback.request_manifest(SimpleNamespace(id=80057281, data={"id": 80057281}))
+
+    assert len(msl.calls) == 2
+    bootstrap_call, licensed_call = msl.calls
+    assert bootstrap_call[0] == "https://netflix.test/manifest-bootstrap"
+    assert bootstrap_call[1]["reqName"] == "manifest"
+    assert bootstrap_call[2]["params"]["manifestVersion"] == "v4"
+    assert bootstrap_call[2]["common"] == {"drmType": "playready", "challenge": "playready-b64"}
+    assert licensed_call[0] == "https://netflix.test/manifest"
+    assert licensed_call[1]["reqName"] == "licensedManifest"
+    licensed_params = licensed_call[2]["params"]
+    challenge_entry = licensed_params["challenges"]["default"][0]
+    assert challenge_entry["challengeBase64"] == "playready-b64"
+    assert challenge_entry["drmSessionId"] == "session"
+    assert licensed_params["profileGroups"] == [
+        {"name": "default", "profiles": bootstrap_call[2]["params"]["profiles"]}
+    ]
+    assert licensed_call[2]["common"] == {"cadToken": "cad-1"}
+    # Same xid binds the whole flow.
+    assert licensed_params["xid"] == bootstrap_call[2]["params"]["xid"]
+
+    # The licensed manifest is translated back to the v2 shape the service parses.
+    stream = manifest["video_tracks"][0]["streams"][0]
+    assert stream["downloadable_id"] == "v-1080"
+    assert stream["content_profile"] == "playready-h264hpl40-dash"
+    assert stream["res_w"] == 1920
+    assert stream["res_h"] == 1080
+    assert stream["framerate_value"] == 24000
+    assert stream["framerate_scale"] == 1000
+    assert stream["drmHeaderId"] == kid.hex
+    audio_stream = manifest["audio_tracks"][0]["streams"][0]
+    assert audio_stream["downloadable_id"] == "a-1"
+    assert audio_stream["content_profile"] == "ddplus-5.1-dash"
+    subtitle = manifest["timedtexttracks"][0]
+    assert subtitle["ttDownloadables"] == {"webvtt-lssdh-ios8": {"urls": [{"url": "https://cdn.test/s.vtt"}]}}
+
+
+def test_playready_manifest_without_cadtoken_fails() -> None:
+    msl = FakeMsl({"videoTracks": []}, commons=[None])
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="widevine-b64",
+        playready_challenge="playready-b64",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    with pytest.raises(ValueError, match="cadToken"):
+        playback.request_manifest(SimpleNamespace(id=80057281, data={"id": 80057281}))
+    assert len(msl.calls) == 1
+
+
+def test_playready_license_reuses_cadtoken_and_manifest_xid() -> None:
+    kid = UUID("11111111-1111-1111-1111-111111111111")
+    msl = FakeMsl(
+        {"videoTracks": []},
+        sample_v4_licensed_manifest("https://netflix.test/lic", kid),
+        [{"licenseResponseBase64": "b64"}],
+        commons=[{"cadToken": "cad-1"}, None, None],
+    )
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="widevine-b64",
+        playready_challenge="playready-b64",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    playback.request_manifest(SimpleNamespace(id=80057281, data={"id": 80057281}))
+    manifest_xid = msl.calls[0][2]["params"]["xid"]
+
+    raw_license = playback.request_license(challenge=b"raw", license_url="https://netflix.test/lic")
+    assert extract_license_response(raw_license) == "b64"
+    license_call = msl.calls[2]
+    assert license_call[0] == "https://netflix.test/license"
+    app_data = license_call[2]
+    assert app_data["url"] == "https://netflix.test/lic"
+    assert app_data["common"] == {"cadToken": "cad-1"}
+    assert app_data["echo"] == "drmSessionId"
+    license_params = app_data["params"][0]
+    assert license_params["drmSessionId"] == "session"
+    assert license_params["xid"] == manifest_xid
+    assert license_params["challengeBase64"] == base64.b64encode(b"raw").decode()
 
 
 def test_web_playback_keeps_widevine_path_without_a_playready_challenge() -> None:

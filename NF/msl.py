@@ -117,6 +117,9 @@ class MslClient:
         self.sender = sender
         self.keys = keys
         self.message_id = message_id
+        # The cadmium v4 flow returns session state (cadToken) in a "common" key
+        # alongside the result body; surfaced here for the playback adapter.
+        self.last_common: JsonObject | None = None
 
     @classmethod
     def handshake(cls, session: HttpSession, endpoint: str, sender: str) -> MslClient:
@@ -328,6 +331,7 @@ class MslClient:
         ]
 
     def parse_response_with_header(self, message: str) -> tuple[JsonObject, object]:
+        self.last_common = None
         objects = decode_objects(message)
         if not objects:
             raise ValueError("Netflix MSL returned an empty response")
@@ -364,6 +368,9 @@ class MslClient:
         error = body.get("error")
         if error is not None:
             raise ValueError(f"Netflix MSL request failed: {error}")
+        common = body.get("common")
+        if isinstance(common, dict):
+            self.last_common = common
         # Android-app endpoints (e.g. VerifyLogin) return their payload
         # unwrapped; web/cadmium endpoints wrap it in a "result" key.
         if "result" not in body:

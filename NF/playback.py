@@ -215,16 +215,18 @@ def create_manifest_challenge(cdm: Any, certificate: str | None) -> str:
 
 
 def playready_manifest_init_data() -> str:
-    """Build a minimal PlayReady WRM header as a base64 ``pssh`` box.
+    """Build the web playercore's canned bootstrap PlayReady header as a base64 ``pssh`` box.
 
-    Netflix does not tie the manifest challenge to a title, so any well-formed
-    WRM header with a 16-byte KID works. The box layout is written by hand
-    because pyplayready's PSSH has no constructor for it.
+    The v4 cadmium flow fingerprints this constant (playercore 6.0065.492.911 ships it
+    to every client): a matching challenge is what makes Netflix issue the cadToken.
+    The box layout is written by hand because pyplayready's PSSH has no constructor for it.
     """
     xml = (
-        '<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.0.0.0">'
-        f"<DATA><PROTECTINFO><KEYLEN>16</KEYLEN><ALGID>AESCTR</ALGID></PROTECTINFO>"
-        f"<KID>{base64.b64encode(bytes(16)).decode()}</KID></DATA></WRMHEADER>"
+        '<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.2.0.0">'
+        '<DATA><PROTECTINFO><KIDS><KID ALGID="AESCTR" VALUE="AAAAAMYExIEAAAAAAAAAAA=="></KID></KIDS>'
+        "</PROTECTINFO><LA_URL>http://capprsvr06/silverlight5/rightsmanager.asmx</LA_URL>"
+        "<LUI_URL>http://capprsvr06/silverlight5/rightsmanager.asmx</LUI_URL>"
+        "<DECRYPTORSETUP>ONDEMAND</DECRYPTORSETUP></DATA></WRMHEADER>"
     ).encode("utf-16-le")
     record = struct.pack("<HH", 1, len(xml)) + xml
     init_data = struct.pack("<IH", 6 + len(record), 1) + record
@@ -254,6 +256,42 @@ def create_playready_manifest_challenge(cdm: Any) -> str:
     finally:
         cdm.close(session_id)
     return base64.b64encode(challenge.encode() if isinstance(challenge, str) else challenge).decode()
+
+
+# Playercore version the v4 cadmium flow identifies as; shipped publicly on the CDN.
+WEB_CLIENT_VERSION = "6.0065.492.911"
+
+
+def _v2_stream(stream: JsonObject, *, video: bool) -> JsonObject:
+    translated = dict(stream)
+    translated["content_profile"] = stream.get("contentProfile")
+    translated["downloadable_id"] = stream.get("downloadableId")
+    if video:
+        translated["res_w"] = stream.get("resW")
+        translated["res_h"] = stream.get("resH")
+        if "framerateValue" in stream:
+            translated["framerate_value"] = stream.get("framerateValue")
+        if "framerateScale" in stream:
+            translated["framerate_scale"] = stream.get("framerateScale")
+    return translated
+
+
+def _v2_manifest(manifest: JsonObject) -> JsonObject:
+    """Translate a camelCase cadmium v4 manifest into the v2 shape the service parses."""
+    translated = dict(manifest)
+    translated["video_tracks"] = [
+        {**group, "streams": [_v2_stream(stream, video=True) for stream in _require_list(group.get("streams"), "video streams")]}
+        for group in _require_list(manifest.get("videoTracks"), "video tracks")
+    ]
+    translated["audio_tracks"] = [
+        {**track, "streams": [_v2_stream(stream, video=False) for stream in track.get("streams") or []]}
+        for track in manifest.get("audioTracks") or []
+    ]
+    translated["timedtexttracks"] = [
+        {**track, "ttDownloadables": track.get("downloadables")}
+        for track in manifest.get("textTracks") or []
+    ]
+    return translated
 
 
 def extract_license_response(result: object) -> str:
@@ -343,6 +381,9 @@ class WebPlayback:
     config: JsonObject
     playready_challenge: str | None = None
     log: Any = field(default_factory=lambda: logging.getLogger("NF"))
+    # v4 cadmium flow state: issued by the manifest bootstrap, spent on the license call.
+    cad_token: str | None = None
+    xid: str | None = None
 
     @classmethod
     def create(
@@ -390,11 +431,11 @@ class WebPlayback:
         ]
         profiles = sorted({_require_string(value, "profile") for value in chain.from_iterable(profile_groups)})
         _, viewable_id = _viewable_id(title)
-        # PlayReady unlocks the full ladder; Widevine stays on the capped web path.
+        # PlayReady unlocks the full ladder through the v4 cadmium flow; Widevine
+        # stays on the capped v2 web path.
         if self.playready_challenge is not None:
-            challenge, drm_type, drm_version = self.playready_challenge, "playready", 30
-        else:
-            challenge, drm_type, drm_version = self.manifest_challenge, "widevine", 25
+            return self._request_manifest_v4(viewable_id, profiles)
+        challenge, drm_type, drm_version = self.manifest_challenge, "widevine", 25
         parameters: JsonObject = {
             "clientVersion": "6.0051.090.911",
             "challenge": challenge,
@@ -450,7 +491,133 @@ class WebPlayback:
         self.log.info(_format_manifest_summary(manifest, requested_profiles=len(profiles)))
         return manifest
 
+    def _request_manifest_v4(self, viewable_id: int | str, profiles: list[str]) -> JsonObject:
+        """Cadmium v4: bootstrap with the canned challenge for a cadToken, then the licensed manifest.
+
+        Netflix stopped trusting publicly-shared PlayReady device certificates on the
+        web flow (December 2026); the cadToken binds the session to the CDM's genuine cert,
+        which is what lifts the 540p cap.
+        """
+        self.xid = str(time.time_ns())[:18]
+        parameters: JsonObject = {
+            "type": "standard",
+            "manifestVersion": "v4",
+            "viewableId": viewable_id,
+            "profiles": profiles,
+            "flavor": "STANDARD",
+            "drmType": "playready",
+            "drmVersion": 30,
+            "usePsshBox": True,
+            "isBranching": False,
+            "useHttpsStreams": True,
+            "supportsUnequalizedDownloadables": True,
+            "imageSubtitleHeight": 1080,
+            "uiPlatform": "SHAKTI",
+            "clientVersion": WEB_CLIENT_VERSION,
+            "platform": "143.0.0.0",
+            "osName": "windows",
+            "osVersion": "10.0",
+            "deviceSecurityLevel": "3000",
+            "licenseType": "standard",
+            "titleSpecificData": {str(viewable_id): {"unletterboxed": False}},
+            "preferAssistiveAudio": False,
+            "isUIAutoPlay": False,
+            "isNonMember": False,
+            "liveMetadataFormat": "INDEXED_SEGMENT_TEMPLATE",
+            "useBetterTextUrls": True,
+            "supportsNetflixMediaEvents": True,
+            "scheduleEntryDirectivesCapability": ["STOP_STREAMING"],
+            "supportsAdBreakHydration": True,
+            "liveAdsCapability": "replace",
+            "contentPlaygraph": ["start"],
+            "videoOutputInfo": [
+                {
+                    "type": "DigitalVideoOutputDescriptor",
+                    "outputType": "unknown",
+                    "supportedHdcpVersions": ["2.2"],
+                    "isHdcpEngaged": True,
+                }
+            ],
+            "showAllSubDubTracks": True,
+            "xid": self.xid,
+        }
+        application_data: JsonObject = {
+            "version": 2,
+            "url": "manifest",
+            "id": int(time.time()),
+            "esn": self.esn,
+            "languages": ["en-US"],
+            "clientVersion": WEB_CLIENT_VERSION,
+            "params": parameters,
+            "common": {"drmType": "playready", "challenge": self.playready_challenge},
+        }
+        self.msl.request(
+            endpoint_url(self.config, "manifest_bootstrap"),
+            params={"reqAttempt": 1, "reqName": "manifest"},
+            application_data=application_data,
+            user_auth=self.user_auth,
+        )
+        common = self.msl.last_common or {}
+        cad_token = common.get("cadToken")
+        if not isinstance(cad_token, str) or not cad_token:
+            raise ValueError("Netflix did not issue a cadToken for the PlayReady manifest bootstrap")
+        self.cad_token = cad_token
+        licensed_parameters: JsonObject = {
+            **parameters,
+            "challenges": {
+                "default": [
+                    {
+                        "drmSessionId": "session",
+                        "clientTime": int(time.time()),
+                        "challengeBase64": self.playready_challenge,
+                    }
+                ]
+            },
+            "profileGroups": [{"name": "default", "profiles": profiles}],
+        }
+        manifest = _require_object(
+            self.msl.request(
+                endpoint_url(self.config, "manifest"),
+                params={"reqAttempt": 1, "reqName": "licensedManifest"},
+                application_data={
+                    **application_data,
+                    "url": "licensedManifest",
+                    "params": licensed_parameters,
+                    "common": {"cadToken": cad_token},
+                },
+                user_auth=self.user_auth,
+            ),
+            "manifest",
+        )
+        translated = _v2_manifest(manifest)
+        self.log.info(_format_manifest_summary(translated, requested_profiles=len(profiles)))
+        return translated
+
     def request_license(self, *, challenge: bytes, license_url: str) -> object:
+        if self.playready_challenge is not None and self.cad_token is not None and self.xid is not None:
+            return self.msl.request(
+                endpoint_url(self.config, "license"),
+                params={"reqAttempt": 1, "reqName": "license"},
+                application_data={
+                    "version": 2,
+                    "url": license_url,
+                    "id": int(time.time()),
+                    "esn": self.esn,
+                    "languages": ["en-US"],
+                    "clientVersion": WEB_CLIENT_VERSION,
+                    "params": [
+                        {
+                            "drmSessionId": "session",
+                            "clientTime": int(time.time()),
+                            "challengeBase64": base64.b64encode(challenge).decode(),
+                            "xid": self.xid,
+                        }
+                    ],
+                    "echo": "drmSessionId",
+                    "common": {"cadToken": self.cad_token},
+                },
+                user_auth=self.user_auth,
+            )
         return self.msl.request(
             endpoint_url(self.config, "license"),
             params={"reqAttempt": 1, "reqName": "license"},
