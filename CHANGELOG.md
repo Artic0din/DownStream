@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Accepted real PlayReady v3 (`PRD\x03`) headers and up to 96-character CDM filenames in `SecretStore`, and added recursive `Cookies/` + `WVDs/` + `PRDs/` discovery with per-file warning isolation in `migrate_legacy_state`.
+- Updated the pinned Docker uv image to remove a compromised CA from uv's bundled trust store (GHSA-hq85-5cpj-mr62).
 
 ### Changed
 

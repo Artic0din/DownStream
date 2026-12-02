@@ -42,7 +42,7 @@ ENV PYTHONUNBUFFERED=1 \
     DOWNSTREAM_CONFIG_DIR=/config \
     DOWNSTREAM_DOWNLOADS_DIR=/downloads
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.22@sha256:f513a91fc62fe7c17567eee97230dd198e43edb8a9fbecca843714a4358fe1bc /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb /uv /uvx /usr/local/bin/
 
 # Enforce single-arch target and install apt + SHA-256-verified media binaries in minimal layers.
 # shaka-packager is pinned to 2.6.1 (3.0-3.9.x segfault on single-track MP4s with track_id >= 2).
