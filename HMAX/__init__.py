@@ -17,7 +17,14 @@ import click
 from langcodes import Language
 from requests import RequestException, Response
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
+from payloads import (
+    JsonObject,
+    PayloadValidator,
+    optional_https_url,
+    make_search_result,
+    service_default,
+    with_artwork,
+)
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -223,6 +230,9 @@ class HMAX(Service):
         api_headers.update(
             {key: value.format(device_id=device_id) for key, value in cast(dict[str, str], device_headers).items()}
         )
+        language = service_default(self, "default_language")
+        if language:
+            api_headers["x-wbd-preferred-language"] = language
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ace = "|".join(
             (

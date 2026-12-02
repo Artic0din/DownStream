@@ -1859,3 +1859,31 @@ def test_artwork_is_populated_across_search_movie_series_and_single_video() -> N
     assert serialized_ep["series_cover_url"] == (
         "https://wwwimage-intl.pplusstatic.com/base/files/show_asset/snw-poster.jpg"
     )
+
+
+class TestServiceDefaultLanguage:
+    """#550: Paramount+ requests carry the per-service default language as their locale."""
+
+    @pytest.mark.parametrize(
+        ("attributes", "config", "expected"),
+        [
+            pytest.param({}, None, "en-us", id="pre-49-runtime-keeps-en-us"),
+            pytest.param({"default_language": "en-AU"}, None, "en-au", id="service-attribute"),
+            pytest.param({}, {"default_language": "en-GB"}, "en-gb", id="service-config"),
+        ],
+    )
+    def test_search_locale_follows_the_service_default_language(
+        self, attributes: dict[str, str], config: dict[str, str] | None, expected: str
+    ) -> None:
+        session = FakeClient(FakeResponse({"terms": []}))
+        service = make_service(
+            title="landman",
+            endpoints={"search": "https://example.test/search"},
+            region_config={"base_url": "https://www.intl.paramountplus.com"},
+            session=session,
+            config=config,
+            **attributes,
+        )
+
+        assert list(service.search()) == []
+        assert session.calls[0][2]["params"]["locale"] == expected

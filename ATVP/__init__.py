@@ -30,6 +30,7 @@ from payloads import (
     JsonObject,
     PayloadValidator,
     optional_https_url,
+    service_default,
     optional_int,
     parse_secure_url,
     make_search_result,
@@ -221,7 +222,7 @@ class ATVP(Service):
         self.observe_authentication(
             AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
         )
-        country = self._cookie("itua").lower()
+        country = (service_default(self, "default_country") or self._cookie("itua")).lower()
         self._user_token = self._cookie("media-user-token")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self._guard_account_token()
@@ -258,6 +259,9 @@ class ATVP(Service):
 
         self.api_base = self.https_url(configure.get("baseUrl"), "API base")
         self.api_params = cast(dict[str, str], default_parameters)
+        language = service_default(self, "default_language")
+        if language:
+            self.api_params["locale"] = language
         self._developer_token = require_string(configure.get("developerToken"), "developer token")
         self.session.headers.update(
             {

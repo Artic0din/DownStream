@@ -1911,3 +1911,91 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
         serialize_title(stills_only_svc.get_titles()[0])["cover_url"]
         == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-still.jpg"
     )
+
+
+@pytest.mark.parametrize(
+    ("attribute", "configured", "expected"),
+    [
+        pytest.param(None, None, "en-US", id="pre-49-runtime-keeps-en-US"),
+        pytest.param("en-AU", None, "en-AU", id="service-attribute"),
+        pytest.param(None, "de", "de", id="service-config"),
+        pytest.param("fr", "de", "fr", id="attribute-beats-config"),
+    ],
+)
+def test_get_titles_requests_metadata_in_the_service_default_language(
+    attribute: str | None, configured: str | None, expected: str
+) -> None:
+    service = make_service(FakeResponse({"video": {"id": 1, "type": "movie", "title": "M", "year": 2025}}))
+    if attribute is not None:
+        service.default_language = attribute
+    if configured is not None:
+        service.config["default_language"] = configured
+
+    service.get_titles()
+
+    assert service.session.calls[0][1]["params"]["languages"] == expected
+
+
+def test_get_titles_cached_separates_languages_on_pre49_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+
+    def build(lang: str, title_name: str) -> NF:
+        svc = make_service(
+            FakeResponse({"video": {"id": 80057281, "type": "movie", "title": title_name, "year": 2025}})
+        )
+        svc.ctx = SimpleNamespace(parent=SimpleNamespace(params={}))
+        svc.credential = None
+        svc.current_region = "au"
+        svc.title_cache = TitleCacher("NF")
+        svc.cache_dir = tmp_path / "NF"
+        svc.log = logging.getLogger("NF")
+        svc.config["default_language"] = lang
+        return svc
+
+    en_svc = build("en-AU", "The Movie")
+    de_svc = build("de", "Der Film")
+
+    assert en_svc.get_titles_cached()[0].name == "The Movie"
+    assert de_svc.get_titles_cached()[0].name == "Der Film"
+    assert len(de_svc.session.calls) == 1
+
+
+def test_get_titles_cached_recovers_unreadable_locale_cache_with_title_cache_region(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
+    monkeypatch.setattr(NF, "title_cache_region", property(lambda self: "r-au_l-en-au"), raising=False)
+
+    service = make_service(
+        FakeResponse({"video": {"id": 80057281, "type": "movie", "title": "The Movie", "year": 2025}})
+    )
+    service.config["default_language"] = "en-AU"
+    service.ctx = SimpleNamespace(parent=SimpleNamespace(params={}))
+    service.credential = None
+    service.current_region = "au"
+    service.title_cache = TitleCacher("NF")
+    service.cache_dir = tmp_path / "NF"
+    service.log = logging.getLogger("NF")
+
+    def fake_super_cached(self_svc: Service, title_id: str | None = None) -> Movies:
+        return self_svc.title_cache.get_cached_titles(
+            title_id=str(title_id or self_svc.title),
+            fetch_function=self_svc.get_titles,
+            region=self_svc.title_cache_region,
+            account_hash=None,
+            no_cache=False,
+            reset_cache=False,
+        )
+
+    monkeypatch.setattr(Service, "get_titles_cached", fake_super_cached)
+    cache_key = service.title_cache.generate_cache_key(service.title, "r-au_l-en-au")
+    cache_file = service.cache_dir / f"{cache_key}.json"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("null", encoding="utf8")
+
+    titles = service.get_titles_cached()
+
+    assert titles[0].name == "The Movie"
+    assert service.title_cache.cacher.get(cache_key).data[0].name == "The Movie"

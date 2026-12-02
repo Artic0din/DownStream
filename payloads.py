@@ -46,6 +46,18 @@ def optional_string(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def service_default(service: object, key: str) -> str | None:
+    """Unshackle #49's per-service ``default_language``/``default_country``, or ``None`` when unset.
+
+    Pre-#49 runtimes set no attribute but still merge ``services.<TAG>`` into ``service.config``.
+    """
+    config = getattr(service, "config", None)
+    for value in (getattr(service, key, None), config.get(key) if isinstance(config, Mapping) else None):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def optional_int(
     value: object,
     *,

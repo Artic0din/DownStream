@@ -5,7 +5,7 @@ endpoints:
   graphql: https://disney.api.edge.bamgrid.com/v1/public/graphql
   page: https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{id}
   image: https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/{id}/compose?aspectRatio={aspect_ratio}&format=jpeg&width={width}
-  legacy_search: https://disney.content.edge.bamgrid.com/svc/search/disney/version/5.1/region/AU/audience/k-false,l-true/maturity/1850/language/en/queryType/ge/pageSize/30/query/{query}
+  legacy_search: https://disney.content.edge.bamgrid.com/svc/search/disney/version/5.1/region/{region}/audience/k-false,l-true/maturity/1850/language/{language}/queryType/ge/pageSize/30/query/{query}
   search: https://disney.api.edge.bamgrid.com/explore/v1.10/search
   season: https://disney.api.edge.bamgrid.com/explore/v1.10/season/{id}
   player_experience: https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/{id}

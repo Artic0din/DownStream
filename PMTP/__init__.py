@@ -22,7 +22,14 @@ from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 
 import retry_log_filter  # noqa: F401
-from payloads import optional_https_url, optional_int, parse_secure_url, make_search_result, with_artwork
+from payloads import (
+    optional_https_url,
+    optional_int,
+    parse_secure_url,
+    make_search_result,
+    service_default,
+    with_artwork,
+)
 from provider_http import ProviderRequestError, clone_session
 from session_files import SessionStore, ensure_user_present
 
@@ -145,12 +152,22 @@ class PMTP(Service):
     def _get_params(self, extra: dict | None = None) -> dict:
         return self._api.params(extra)
 
+    def _locale(self) -> str:
+        # Only the language: the INTL platform stays fixed because playback is Australia-only (#417).
+        return (service_default(self, "default_language") or "en-us").lower()
+
     def search(self) -> Generator[SearchResult, None, None]:
         response = self._authenticated_get(
             url=self.endpoints["search"],
             authenticated_operation=True,
             params=self._get_params(
-                {"term": self.title, "showCanVids": "false", "showBadges": "true", "termCount": "10", "locale": "en-us"}
+                {
+                    "term": self.title,
+                    "showCanVids": "false",
+                    "showBadges": "true",
+                    "termCount": "10",
+                    "locale": self._locale(),
+                }
             ),
         )
         if response.status_code != 200:
@@ -495,7 +512,7 @@ class PMTP(Service):
         response = self._authenticated_get(
             video_cid_url,
             authenticated_operation=True,
-            params=self._get_params({"locale": "en-us"}),
+            params=self._get_params({"locale": self._locale()}),
             headers={"Cache-Control": "no-cache", "Accept-Encoding": "gzip"},
         )
 
@@ -550,7 +567,7 @@ class PMTP(Service):
 
         params = self._get_params(
             {
-                "locale": "en-us",
+                "locale": self._locale(),
                 "includeTrailerInfo": False,
                 "packageCode": "CBS_ALL_ACCESS_AD_FREE_PACKAGE",
                 "platformType": "androidphone",
@@ -599,7 +616,7 @@ class PMTP(Service):
         response = self._authenticated_get(
             url,
             authenticated_operation=True,
-            params=self._get_params({"locale": "en-us"}),
+            params=self._get_params({"locale": self._locale()}),
         )
 
         if response.status_code == 404:
@@ -773,7 +790,7 @@ class PMTP(Service):
                 "firmwareVersion": device_cfg.get("firmware_version", "14"),
                 "version": f"{platform} {app_version}",
                 "platform": platform,
-                "locale": "en-us",
+                "locale": self._locale(),
             }
         )
 

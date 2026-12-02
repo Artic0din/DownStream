@@ -1444,3 +1444,29 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     )
     serialized_movie = serialize_title(movie_svc.get_titles()[0])
     assert serialized_movie["cover_url"] == "https://images.cdn.prd.api.discomax.com/movie-poster.jpeg"
+
+
+@pytest.mark.parametrize(
+    ("attributes", "configured", "expected"),
+    [
+        pytest.param({}, {}, "en-AU,en", id="pre-49-runtime-keeps-configured-header"),
+        pytest.param({"default_language": "de"}, {}, "de", id="service-attribute"),
+        pytest.param({}, {"default_language": "en-GB"}, "en-GB", id="service-config"),
+    ],
+)
+def test_preferred_language_header_follows_the_service_default_language(
+    attributes: dict[str, str], configured: dict[str, str], expected: str
+) -> None:
+    service = service_with("show/show-id", FakeSession({}))
+    service.config = {
+        **CONFIG,
+        **configured,
+        "headers": {**CONFIG["headers"], "x-wbd-preferred-language": "en-AU,en"},
+    }
+    for name, value in attributes.items():
+        setattr(service, name, value)
+
+    headers = service._authentication_headers("token", "device-id")
+
+    assert headers["x-wbd-preferred-language"] == expected
+    assert service.config["headers"]["x-wbd-preferred-language"] == "en-AU,en"

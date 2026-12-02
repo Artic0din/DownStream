@@ -1120,3 +1120,33 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     serialized_ep = serialize_title(series_svc.get_titles()[0])
     assert serialized_ep["cover_url"] == "https://m.media-amazon.com/images/S/pv-target-images/ep-still.jpg"
     assert serialized_ep["series_cover_url"] == "https://m.media-amazon.com/images/S/pv-target-images/show-packshot.jpg"
+
+
+@pytest.mark.parametrize(
+    ("attributes", "configured", "expected"),
+    [
+        pytest.param({}, {}, "en_EN", id="pre-49-runtime-keeps-en_EN"),
+        pytest.param({"default_language": "en-AU"}, {}, "en_AU", id="service-attribute"),
+        pytest.param({}, {"default_language": "de-DE"}, "de_DE", id="service-config"),
+    ],
+)
+def test_playback_ux_locale_follows_the_service_default_language(
+    attributes: dict[str, str], configured: dict[str, str], expected: str
+) -> None:
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.movie-1234": {
+                "playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}]
+            }
+        }
+    }
+    service = make_service(FakeResponse(metadata), FakeResponse({}))
+    service.config.update(configured)
+    for name, value in attributes.items():
+        setattr(service, name, value)
+
+    service._request_playback(SimpleNamespace(id="amzn1.dv.gti.movie-1234", data={}))
+
+    method, _, kwargs = service.session.calls[-1]
+    assert method == "POST"
+    assert kwargs["params"]["uxLocale"] == expected

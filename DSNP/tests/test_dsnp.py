@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import requests
 import session_files
+import yaml
 from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
@@ -2321,3 +2322,38 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
         "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
         "movie-poster-id-1/compose?aspectRatio=0.67&format=jpeg&width=600"
     )
+
+
+SHIPPED_LEGACY_SEARCH = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf8"))[
+    "endpoints"
+]["legacy_search"]
+
+
+@pytest.mark.parametrize(
+    ("attributes", "configured", "region", "language"),
+    [
+        pytest.param({}, {}, "AU", "en", id="pre-49-runtime-keeps-AU-en"),
+        pytest.param({"default_country": "GB", "default_language": "en-GB"}, {}, "GB", "en-GB", id="service-attribute"),
+        pytest.param({}, {"default_country": "US", "default_language": "es"}, "US", "es", id="service-config"),
+    ],
+)
+def test_legacy_search_uses_the_service_default_region_and_language(
+    attributes: dict[str, str], configured: dict[str, str], region: str, language: str
+) -> None:
+    url = (
+        "https://disney.content.edge.bamgrid.com/svc/search/disney/version/5.1"
+        f"/region/{region}/audience/k-false,l-true/maturity/1850/language/{language}"
+        "/queryType/ge/pageSize/30/query/dance%20moms"
+    )
+    session = FakeSession({("GET", url): legacy_response(legacy_series("Dance Moms", "HOXlKMzPShW7"))})
+    service = service_with(session)
+    service.config = {
+        **CONFIG,
+        **configured,
+        "endpoints": {**CONFIG["endpoints"], "legacy_search": SHIPPED_LEGACY_SEARCH},
+    }
+    for name, value in attributes.items():
+        setattr(service, name, value)
+
+    assert service._legacy_search("series", "dance-moms", "Bearer test-device") == {"HOXlKMzPShW7"}
+    assert session.calls[0][1] == url

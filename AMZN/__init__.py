@@ -25,7 +25,15 @@ from langcodes.tag_parser import LanguageTagError
 from requests import Response
 from requests.cookies import create_cookie
 
-from payloads import JsonObject, PayloadValidator, optional_https_url, optional_int, make_search_result, with_artwork
+from payloads import (
+    JsonObject,
+    PayloadValidator,
+    optional_https_url,
+    optional_int,
+    make_search_result,
+    service_default,
+    with_artwork,
+)
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -845,6 +853,11 @@ class AMZN(Service):
             "vodXrayMetadataRequest": {"xrayDeviceClass": "normal", "xrayPlaybackMode": "playback"},
         }
 
+    def _ux_locale(self) -> str:
+        # Only the language: the playback region stays the account's Australian fe stack (#447).
+        language = service_default(self, "default_language")
+        return language.replace("-", "_") if language else "en_EN"
+
     def _request_playback(self, title: Title_T) -> tuple[Response, str]:
         if getattr(self, "_account_configuration_stale", False):
             self._configure_account()
@@ -856,7 +869,7 @@ class AMZN(Service):
                 "deviceTypeID": device_type,
                 "gascEnabled": "true",
                 "marketplaceID": self.marketplace_id,
-                "uxLocale": "en_EN",
+                "uxLocale": self._ux_locale(),
                 "firmware": 1,
                 "titleId": title.id,
                 "nerid": "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24)),
@@ -1028,7 +1041,7 @@ class AMZN(Service):
                 "deviceTypeID": device_type,
                 "gascEnabled": "true",
                 "marketplaceID": self.marketplace_id,
-                "uxLocale": "en_EN",
+                "uxLocale": self._ux_locale(),
                 "firmware": 1,
                 "titleId": title.id,
             },

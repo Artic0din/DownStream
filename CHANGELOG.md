@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Returned validated HTTPS artwork URLs (`SearchResult.image`, `title.data["cover_url"]`, and `title.data["series_cover_url"]` for episodes) across all 14 adapters using images already present in each provider's search and catalogue responses without extra HTTP requests (#527).
+- Made Netflix, Disney+, Paramount+, HBO Max, Apple TV+, and Amazon Prime Video honor the per-service `services.<TAG>.default_language` setting, and Disney+ search and Apple TV+ honor `services.<TAG>.default_country`; each keeps its previous locale when the setting is unset, and Paramount+ and Amazon Prime Video still play only from Australia (#550).
 - Logged one redacted INFO summary line per Netflix manifest request (web and each Android SD, HD, and UHD request) reporting the requested profile count, offered video stream count, maximum offered height, and security level and HDCP version when present (#529).
 - Made Netflix request its Dolby Vision Profile 5 ladder on the Android path, so a Widevine L1 CDM is offered `hevc-dv5-main10-*` up to 1920x1080 at 3672 kb/s instead of only the SDR HEVC ladder at 896 kb/s.
 
