@@ -9159,13 +9159,90 @@ def test_a_queued_episode_taken_out_is_never_handed_to_the_job_loop_as_well(tmp_
             turns[-1].join(0.3)
             return card
     batch = "20261116-120000-abcdef"
-    monkeypatch.setattr(sync, "waiting", Racy({n: {"batch": batch, "tvdbId": 1, "sxxeyy": f"S02E0{n - 200}"} for n in (205, 206, 207)}))
-    asyncio.run(web.unqueue(SimpleNamespace(match_info={"episode_id": "205"})))
+    monkeypatch.setattr(sync, "waiting", Racy({f"waiting-{n}": {"batch": batch, "tvdbId": 1, "sxxeyy": f"S02E0{n - 200}", "episodeId": n}
+                                               for n in (205, 206, 207)}))
+    asyncio.run(web.unqueue(SimpleNamespace(match_info={"episode_id": "205"}, query={})))
     asyncio.run(web.v1_stop(SimpleNamespace(match_info={"run_id": "waiting-206"})))
     asyncio.run(web.stop_job(SimpleNamespace(match_info={"batch": batch})))
     for t in turns:
         t.join(5)
     assert seen == [True, True, True] and not sync.waiting and not sync.unqueued
+
+
+@pytest.fixture
+def episode_42_queued_in_two_sonarrs(tmp_path, monkeypatch):
+    """Episode 42 picked in the main Sonarr and in sonarr-4k (two ids alike, two episodes), then a restart: both jobs
+    picked up again, each held at its download so its episode 42 waits. The web module, each Sonarr's job, and the
+    hold of each job (set: its download ends)."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    monkeypatch.setattr(sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k", "quality_ladder": "4K"}})
+    monkeypatch.setattr(sync, "read_file", lambda: {"series": {7: {"service": "TEST", "title": "https://example.com/show"}}})
+    monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [
+        {"id": i, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 2, "series": {"tvdbId": 7, "title": "Show"}} for i in ids])
+    names = ("", "sonarr-4k")
+    reached, held, threads = {n: threading.Event() for n in names}, {n: threading.Event() for n in names}, {}
+
+    def download(*_args, **_kwargs):
+        name = (sync.instance() or {}).get("name", "")
+        threads[name] = threading.current_thread()
+        reached[name].set()
+        return 0 if held[name].wait(5) else 1
+
+    monkeypatch.setattr(sync, "run_episodes", download)
+    batches = {"": "20261204-100000-aaaaaa", "sonarr-4k": "20261204-100000-bbbbbb"}
+    store = sync.job_store()
+    for name, batch in batches.items():
+        store.admit(web.download_request([42], name, "manual", False, None), job_id=batch)
+    assert web.resume_queue() == 2
+    assert all(event.wait(5) for event in reached.values())
+    yield web, batches, held, threads
+    for event in held.values():
+        event.set()
+    for thread in web.sync_threads:
+        thread.join(5)
+
+
+def queued_downloads(web) -> list[dict]:
+    return [d for d in json.loads(asyncio.run(web.v1_downloads(SimpleNamespace(query={}))).body) if d["state"] == "queued"]
+
+
+def test_episode_42_queued_in_two_sonarrs_has_a_card_in_each_cancelled_on_its_own(episode_42_queued_in_two_sonarrs):
+    # Back after the restart, each Sonarr's episode 42 has its own card, listed and counted as queued; cancelled from
+    # the API or from Activity, only that one is
+    web, batches, _, _ = episode_42_queued_in_two_sonarrs
+    store = web.sonarr_sync.job_store()
+    state = lambda name: store.get_job(batches[name]).children[0].state
+    ids = [d["id"] for d in queued_downloads(web)]
+    assert len(set(ids)) == 2 and "waiting-42" in ids  # the main Sonarr's keeps the id it always had
+    other, = set(ids) - {"waiting-42"}
+    assert re.fullmatch(r"[A-Za-z0-9._~-]+", other)  # in a URL as it is
+    assert {c["id"] for c in json.loads(asyncio.run(web.runs(SimpleNamespace(query={}))).body)} == {"waiting-42", other}
+    assert json.loads(asyncio.run(web.v1_status(None)).body)["downloads"]["queued"] == 2
+
+    assert asyncio.run(web.v1_stop(SimpleNamespace(match_info={"run_id": "waiting-0042"}))).status == 200
+    assert (state(""), state("sonarr-4k")) == ("cancelled", "waiting")
+    assert [d["id"] for d in queued_downloads(web)] == [other]
+
+    request = SimpleNamespace(match_info={"episode_id": "42"}, query={"sonarr": "sonarr-4k"})  # its cross in Activity
+    assert asyncio.run(web.unqueue(request)).status == 200
+    assert state("sonarr-4k") == "cancelled" and not queued_downloads(web)
+    cancelled = [json.loads(p.read_text()) for p in web.sonarr_sync.RUNS_DIR.glob("*.json")]
+    assert sorted((c["outcome"], c.get("instance", "")) for c in cancelled) == [("cancelled", ""), ("cancelled", "sonarr-4k")]
+
+
+def test_stopping_or_finishing_one_sonarrs_job_leaves_the_others_episode_42_queued(episode_42_queued_in_two_sonarrs):
+    web, batches, held, threads = episode_42_queued_in_two_sonarrs
+    store = web.sonarr_sync.job_store()
+    assert asyncio.run(web.stop_job(SimpleNamespace(match_info={"batch": batches[""]}))).status == 200
+    assert store.get_job(batches[""]).children[0].state == "cancelled"
+    left = [d["id"] for d in queued_downloads(web)]
+    assert len(left) == 1 and left != ["waiting-42"]  # sonarr-4k's, still there
+    held[""].set()  # the main Sonarr's job ends
+    threads[""].join(5)
+    assert [d["id"] for d in queued_downloads(web)] == left
+    assert asyncio.run(web.v1_stop(SimpleNamespace(match_info={"run_id": left[0]}))).status == 200
+    assert store.get_job(batches["sonarr-4k"]).children[0].state == "cancelled"
 
 
 @pytest.mark.parametrize("ends", ["after", "during"])
@@ -10464,13 +10541,13 @@ def test_review_unqueue_does_store_work_off_the_event_loop(tmp_path, monkeypatch
     web = reloaded_web(tmp_path, monkeypatch)
     caller = threading.get_ident()
 
-    def take_out(episode_id):
+    def take_out(card_id):
         assert threading.get_ident() != caller
-        return {"episodeId": episode_id}
+        return {"id": card_id}
 
     monkeypatch.setattr(web.sonarr_sync, "take_out", take_out)
     monkeypatch.setattr(web.sonarr_sync, "cancel_queued", lambda card: None)
-    request = SimpleNamespace(match_info={"episode_id": "1"})
+    request = SimpleNamespace(match_info={"episode_id": "1"}, query={})
     assert asyncio.run(web.unqueue(request)).status == 200
 
 
@@ -10853,6 +10930,9 @@ def test_v1_audio_cancellation_dismisses_confirmation(tmp_path, monkeypatch, can
                     "id": "cancelled", "batch": batch, "episodeId": 1, "outcome": "cancelled", "ended": "2026-11-26"}))
                 assert (await client.delete(f"/api/jobs/{batch}")).status == 200
             else:
+                if cancel == "unqueue":  # another Sonarr's episode 1 asked for: the main Sonarr's question is not its
+                    assert (await client.post("/api/unqueue/1?sonarr=sonarr-4k")).status == 409
+                    assert store.get_job(batch).children[0].state == "waiting"
                 url = f"/api/jobs/{batch}/stop" if cancel == "stop" else "/api/unqueue/1"
                 assert (await client.post(url)).status == 200
             child = store.get_job(batch).children[0]

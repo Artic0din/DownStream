@@ -157,6 +157,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **An episode queued in two Sonarr instances under the same episode id has a queued card in each.** Activity listed
+  and counted only one, so the other could not be cancelled, and stopping one job or queuing the episode again could
+  take the other's card. Each card can now be cancelled on its own, from Activity or the API, before and after a
+  restart. The main Sonarr's queued cards keep the id `waiting-<episodeId>`. (#387)
 - **A Sonarr that answers with an error is no longer called unreachable.** A refused API key, an error status such as
   403 or 500, a missing `/api/v5` or a reply that is not JSON now says Sonarr refused or failed the request: in its
   health, the connection test, Sonarr requests, the header light (Failing), Settings and the down notification. A

@@ -752,8 +752,8 @@ def test_a_job_can_lose_a_queued_episode_or_stop(tmp_path, monkeypatch):
     def download(payload, run=None):
         started.append(payload["wanted"][0])
         if payload["wanted"][0] == "S02E05":
-            sync.waiting.pop(206, None)
-            sync.unqueued.add((run.card["batch"], 206))  # S02E06 taken out of the queue from Activity
+            sync.waiting.pop("waiting-206", None)
+            sync.unqueued.add((run.card["batch"], "waiting-206"))  # S02E06 taken out of the queue from Activity
         if payload["wanted"][0] == "S02E07":  # then the whole job stopped: its queued ones cancelled
             for i, card in list(sync.waiting.items()):
                 if card.get("batch") == run.card["batch"]:
@@ -780,11 +780,11 @@ def test_an_episode_taken_out_of_one_job_is_still_downloaded_by_another(tmp_path
     monkeypatch.setattr(sync, "download_request", lambda show, config, sx, out, backend=None: {"service": "RTLP", "title_id": "t", "wanted": [sx], "output_dir": str(out)})
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     monkeypatch.setattr(sync, "finish_download", lambda *a, **k: None, raising=False)
-    sync.waiting[205] = {"batch": "20261122-100000-aaaaaa", "tvdbId": 111, "sxxeyy": "S02E05"}
-    assert sync.take_out(205)
+    sync.waiting["waiting-205"] = {"batch": "20261122-100000-aaaaaa", "tvdbId": 111, "sxxeyy": "S02E05", "episodeId": 205}
+    assert sync.take_out("waiting-205")
     sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert started == ["S02E05"]
-    assert ("20261122-100000-aaaaaa", 205) in sync.unqueued  # job A, reaching it, still skips it
+    assert ("20261122-100000-aaaaaa", "waiting-205") in sync.unqueued  # job A, reaching it, still skips it
     sync.unqueued.clear()
 
 
@@ -796,12 +796,12 @@ def test_a_cancelled_episode_queued_again_keeps_its_place_or_goes_last(tmp_path,
         sx, batch = payload["wanted"][0], run.card["batch"]
         started.append(sx)
         if sx == "S02E05":  # S02E06 and S02E07 cancelled, then S02E06 queued again before its turn
-            for i in (206, 207):
+            for i in ("waiting-206", "waiting-207"):
                 sync.waiting.pop(i)
                 sync.unqueued.add((batch, i))
             assert sync.add_to_job(batch, episode(111, 2, 6), {"service": "RTLP"})
         if sx == "S02E08":  # S02E07, skipped by now, queued again: it goes last
-            assert sync.add_to_job(batch, episode(111, 2, 7), {"service": "RTLP"}) and 207 in sync.waiting
+            assert sync.add_to_job(batch, episode(111, 2, 7), {"service": "RTLP"}) and "waiting-207" in sync.waiting
         raise sync.UnshackleError("no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
@@ -846,7 +846,7 @@ def test_a_paused_job_ends_its_download_then_waits(tmp_path, monkeypatch):
     job = threading.Thread(target=sync.sync, args=(sync.read_file(), {}, [episode(111, 2, 5), episode(111, 2, 6)]), kwargs={"manual": True, "kind": "manual"})
     job.start()
     time.sleep(1.5)
-    assert started == ["S02E05"] and sync.waiting[206]["paused"]  # paused: S02E06 waits
+    assert started == ["S02E05"] and sync.waiting["waiting-206"]["paused"]  # paused: S02E06 waits
     sync.pause_job(next(iter(sync.running_jobs)), False)
     job.join(5)
     assert started == ["S02E05", "S02E06"] and not sync.paused_jobs
@@ -4315,7 +4315,7 @@ def test_a_download_asked_in_one_audio_language_asks_it_first_and_accepts_it(tmp
     # queued again in its job while it runs, its card keeps the language: cancelled again, then queued again, it still asks it
     sync.running_jobs["20261117-000000-abcdef"] = {"episodes": [], "stubs": {}, "closed": False, "audio": "fr"}
     assert sync.add_to_job("20261117-000000-abcdef", episode(111, 2, 8), config["series"][111])
-    assert sync.waiting[episode(111, 2, 8)["id"]]["audio_override"] == "fr"
+    assert sync.waiting[f"waiting-{episode(111, 2, 8)['id']}"]["audio_override"] == "fr"
 
 
 def test_a_download_asked_in_one_audio_language_replaces_a_file_only_in_it(tmp_path, monkeypatch):
@@ -5999,10 +5999,35 @@ def test_a_job_takes_in_only_episodes_with_its_own_replace_choice(tmp_path, monk
     monkeypatch.setitem(sync.running_jobs, "J", {"episodes": [], "stubs": {}, "closed": False, "replace": True})
     assert sync.add_to_job("J", ep, show, replace=False) is False
     assert sync.add_to_job("J", ep, show, replace=True) is True
-    assert sync.waiting[9]["replace"] is True  # cancelled from here, it is queued again replacing
-    sync.waiting.pop(9, None)
+    assert sync.waiting["waiting-9"]["replace"] is True  # cancelled from here, it is queued again replacing
+    sync.waiting.pop("waiting-9", None)
     with sync.on_instance({"name": "sonarr-4k"}):
         assert sync.queued_card(ep, show, "manual", "J")["instance"] == "sonarr-4k"
+
+
+def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_another_sonarr_queued(tmp_path, monkeypatch):
+    # Episode 42 of sonarr-4k waits in its job; the main Sonarr's episode 42 queued again in its own: both wait, each
+    # with its card, and add_to_job refuses a worker owned by another Sonarr instance
+    sync = load(tmp_path, monkeypatch)
+    ep = {"id": 42, "seasonNumber": 1, "episodeNumber": 2, "series": {"title": "Show", "tvdbId": 111}}
+    monkeypatch.setitem(sync.running_jobs, "J", {"episodes": [], "stubs": {}, "closed": False, "sonarr": ""})
+    monkeypatch.setitem(sync.running_jobs, "K", {"episodes": [], "stubs": {}, "closed": False, "sonarr": "sonarr-4k"})
+    with sync.on_instance({"name": "sonarr-4k"}):
+        assert sync.add_to_job("J", ep, {"service": "RTLP"}) is False
+        assert sync.add_to_job("K", ep, {"service": "RTLP"}) is True
+    assert sync.add_to_job("K", ep, {"service": "RTLP"}) is False
+    assert sync.add_to_job("J", ep, {"service": "RTLP"}) is True
+    cards = sorted((c["batch"], c.get("instance", ""), c["id"]) for c in sync.waiting.values())
+    assert [c[:2] for c in cards] == [("J", ""), ("K", "sonarr-4k")] and cards[0][2] != cards[1][2]
+    # Competing workers sharing one batch: add_to_job selects the worker matching the active Sonarr, not running_jobs[batch]
+    main_worker = {"episodes": [], "stubs": {}, "closed": False, "sonarr": ""}
+    other_worker = {"episodes": [], "stubs": {}, "closed": False, "sonarr": "sonarr-4k"}
+    monkeypatch.setitem(sync.running_jobs, "SHARED", main_worker)
+    monkeypatch.setitem(sync.batch_jobs, "SHARED", [main_worker, other_worker])
+    ep2 = {"id": 43, "seasonNumber": 1, "episodeNumber": 3, "series": {"title": "Show", "tvdbId": 111}}
+    with sync.on_instance({"name": "sonarr-4k"}):
+        assert sync.add_to_job("SHARED", ep2, {"service": "RTLP"}) is True
+    assert main_worker["episodes"] == [] and [e["id"] for e in other_worker["episodes"]] == [43]
 
 
 def test_the_sign_in_hint_waits_for_two_quiet_minutes(tmp_path, monkeypatch):
@@ -6426,7 +6451,7 @@ def test_a_sync_ending_keeps_the_slot_its_batchs_other_sync_still_uses(tmp_path,
     sync.pause_job("J", True)
 
     def retry_ends_at_once(*a, **k):
-        assert sync.waiting[9]["paused"] is True  # queued under a paused batch: shown paused
+        assert sync.waiting["waiting-9"]["paused"] is True  # queued under a paused batch: shown paused
         return 0
     monkeypatch.setattr(sync, "run_episodes", retry_ends_at_once)
     sync.sync({"series": {111: {"service": "iV"}}}, {}, [ep], kind="manual", batch="J")  # the retry, ending first

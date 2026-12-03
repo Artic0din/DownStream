@@ -984,3 +984,272 @@ ctx.showLanguages();
 console.log(JSON.stringify(docks));
 """, str(JS / "activity.js"))
     assert shown == [None]
+
+
+QUEUE_AGAIN_THEN_CANCEL = r"""
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const grab = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
+const cancelled = JSON.parse(process.argv[2]);
+const posts = [];
+const ctx = { TextEncoder, runCards: [cancelled], renderConsole() {}, toast() {}, openActivity() {},
+  api: async (path) => { posts.push(path); return {}; } };
+vm.createContext(ctx);
+vm.runInContext(["cancelLocally", "requeue", "unqueue"].map(grab).join("\n"), ctx);
+(async () => {
+  await ctx.requeue(cancelled);
+  const queued = ctx.runCards[0];
+  await ctx.unqueue(queued);
+  console.log(JSON.stringify({ id: queued.id, removed: posts[1] }));
+})();
+"""
+
+
+def test_a_card_queued_again_from_activity_is_the_one_its_sonarr_queues_and_cancels():
+    # Queued again, a cancelled card shows at once under the id the server gives it, another Sonarr's episode 42 never
+    # under the main Sonarr's; its cross then cancels that Sonarr's episode
+    from urllib.parse import parse_qs, urlsplit
+
+    from unshacklarr import sync
+    ep = {"id": 42, "seasonNumber": 1, "episodeNumber": 2, "series": {"title": "Show", "tvdbId": 7}}
+    ids = set()
+    for sonarr in ("", "sonarr-4k", "Anime HD"):
+        with sync.on_instance({"name": sonarr} if sonarr else None):
+            server = sync.queued_card(ep, {"service": "TEST"}, "manual", "J")["id"]
+        cancelled = {"id": "run1", "episodeId": 42, "batch": "J", "outcome": "cancelled", **({"instance": sonarr} if sonarr else {})}
+        page = node(QUEUE_AGAIN_THEN_CANCEL, str(JS / "activity.js"), json.dumps(cancelled))
+        assert page["id"] == server
+        removed = urlsplit(page["removed"])
+        assert removed.path == "/api/queue/42/remove"
+        assert parse_qs(removed.query) == ({"sonarr": [sonarr]} if sonarr else {})
+        ids.add(server)
+    assert len(ids) == 3 and "waiting-42" in ids
+
+
+def test_a_standalone_queued_card_offers_cancel_for_its_sonarr():
+    result = node(r"""
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const grab = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
+const posts = [];
+const card = { id: "waiting-736f6e6172722d346b-42", episodeId: 42, instance: "sonarr-4k", sxxeyy: "S01E02",
+  series: "Show", service: "TEST", kind: "manual", started: "2026-12-04T01:29:00Z", outcome: "running", waiting: true, paused: true };
+const historyCard = { id: "20261204-013000-42", episodeId: 42, instance: "sonarr-4k", sxxeyy: "S01E02",
+  series: "Show", service: "TEST", kind: "manual", outcome: "cancelled", waiting: false, started: "2026-12-04T01:30:00Z" };
+function runCase(width, mode) {
+  const classes = new Set(["open"]);
+  const stub = () => ({ textContent: "", title: "", value: "", hidden: false, open: false,
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) }, replaceChildren() {}, cloneNode() { return { onclick: null }; } });
+  const con = stub(), raw = stub();
+  raw.open = true;
+  let rendered = null, nothing = 0, inflight = null, streamed = [], docks = [];
+  const stack = mode === "phone-reload" || width <= 700 ? [{}, { activity: { id: card.id, tool: false, backKey: null, hash: "#log" } }] : [{}];
+  let idx = stack.length - 1;
+  const history = {
+    get state() { return stack[idx]; },
+    replaceState(s) { stack[idx] = s; },
+    back() { if (idx > 0) idx -= 1; },
+  };
+  const ctx = {
+    innerWidth: width,
+    history,
+    LOCALE: "en",
+    S: { series: [] },
+    KIND: { manual: "started by hand" },
+    termFor: null,
+    document: { querySelectorAll: () => [] },
+    $: (sel) => (sel === "#con" ? con : sel === "#cd-raw" ? raw : stub()),
+    el: (tag, props = {}, ...children) => ({ tag, ...props, children, cloneNode() { return { tag, ...props, children }; } }),
+    isLive: (c) => c.outcome === "running",
+    itemKey: (i) => (i ? (i.job ? `job:${i.job}` : i.id) : null),
+    itemRow: (i) => i,
+    emptyHistory: () => ({}),
+    drawRunningChips() {},
+    glideBars() {},
+    activityIsVisible: () => false,
+    recordActivityDetail() {},
+    markPicked: () => "downloads",
+    renderJob() {},
+    thumb: () => ({}),
+    posterOf: () => "",
+    svcName: (s) => s,
+    day: () => "today",
+    time: () => "01:30",
+    runBody: () => [],
+    streamRun: (c) => streamed.push(c.id),
+    renderDock: (d) => docks.push(d),
+    dockOf: (c) => ({ id: c.id }),
+    onRendered: (r) => { rendered = r; },
+    nothingPicked: () => { rendered = null; nothing += 1; },
+    setupButton: () => "",
+    signInAction: () => "",
+    toast() {},
+    api: async (path) => {
+      posts.push(path);
+      inflight = { labels: ctx.runActs(ctx.runCards[0]).map((a) => a.textContent), rawHidden: raw.hidden, streamed: [...streamed], lastDock: docks[docks.length - 1] };
+      return {};
+    },
+    renderConsole: () => ctx.drawConsole(false),
+    openActivity: () => {
+      ctx.runCards = mode === "phone-reload" ? [card] : [historyCard];
+      ctx.runsLoaded = true;
+      ctx.renderConsole();
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `var runCards = ${mode === "phone-reload" ? "[]" : `[${JSON.stringify(card)}]`}, picked_run = ${JSON.stringify(card.id)}, conFilter = "all", runsShown = 50, landOnLive = false, runsLoaded = ${mode !== "phone-reload"}, runBackKey = null, activityDetail = ${width <= 700 ? JSON.stringify({ id: card.id }) : "null"};\n` +
+    ["jobsOf", "drawConsole", "dropWaitingDetail", "renderDetail", "cancelLocally", "unqueue", "runActs"].map(grab).join("\n") +
+    "\nconst _origRenderDetail = renderDetail; renderDetail = (c) => { _origRenderDetail(c); onRendered({ id: c.id, acts: runActs(c).map((a) => [a.textContent, a.dataset?.fk]) }); };",
+    ctx
+  );
+  return (async () => {
+    if (mode === "cancel") {
+      const initialLabels = ctx.runActs(ctx.runCards[0]).map((a) => a.textContent);
+      const cancel = ctx.runActs(ctx.runCards[0]).find((a) => a.textContent === "Cancel");
+      await cancel.onclick();
+      return { initialLabels, inflight, picked: ctx.picked_run, rendered, nothing, conOpen: classes.has("open"), stack, idx, streamed };
+    }
+    if (mode === "phone-reload") {
+      ctx.renderConsole();
+      const beforeLoad = ctx.picked_run;
+      ctx.openActivity();
+      return { beforeLoad, picked: ctx.picked_run, renderedId: rendered?.id, conOpen: classes.has("open") };
+    }
+    ctx.openActivity();
+    return { picked: ctx.picked_run, renderedId: rendered?.id, conOpen: classes.has("open") };
+  })();
+}
+(async () => {
+  const desktop = await runCase(1200, "cancel");
+  const mobile = await runCase(600, "cancel");
+  const externalRefresh = await runCase(1200, "refresh");
+  const phoneReload = await runCase(600, "phone-reload");
+  console.log(JSON.stringify({ posts, desktop, mobile, externalRefresh, phoneReload }));
+})();
+""", str(JS / "activity.js"))
+    assert result["posts"] == [
+        "/api/queue/42/remove?sonarr=sonarr-4k",
+        "/api/queue/42/remove?sonarr=sonarr-4k",
+    ]
+    assert result["desktop"]["initialLabels"] == ["Cancel"]
+    assert result["desktop"]["inflight"] == {"labels": [], "rawHidden": True, "streamed": [], "lastDock": None}
+    assert result["desktop"]["picked"] == "20261204-013000-42"
+    assert result["desktop"]["rendered"]["id"] == "20261204-013000-42"
+    assert ["Delete", "delete"] in result["desktop"]["rendered"]["acts"]
+    assert result["desktop"]["streamed"] == ["20261204-013000-42"]
+    assert result["mobile"]["picked"] is None
+    assert result["mobile"]["rendered"] is None
+    assert result["mobile"]["nothing"] == 1
+    assert result["mobile"]["conOpen"] is False
+    assert result["mobile"]["idx"] == 0
+    assert result["mobile"]["stack"] == [{}, {}]
+    assert result["externalRefresh"]["picked"] == "20261204-013000-42"
+    assert result["externalRefresh"]["renderedId"] == "20261204-013000-42"
+    assert result["phoneReload"] == {
+        "beforeLoad": "waiting-736f6e6172722d346b-42",
+        "picked": "waiting-736f6e6172722d346b-42",
+        "renderedId": "waiting-736f6e6172722d346b-42",
+        "conOpen": True,
+    }
+
+
+def test_queued_card_edge_cases_inbox_refresh_dedup_and_instance_label():
+    result = node(r"""
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const grab = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
+const card4k = { id: "waiting-736f6e6172722d346b-42", episodeId: 42, instance: "sonarr-4k", sxxeyy: "S01E02",
+  series: "Show", service: "TEST", kind: "manual", started: "2026-12-04T01:29:00Z", outcome: "running", waiting: true };
+const cardMain = { ...card4k, id: "waiting-42", instance: "" };
+
+// 1. Background refresh while Inbox is open over a queued phone detail strips activity without calling history.back()
+let backs = 0;
+const inboxStack = [{}, { inbox: true, activity: { id: card4k.id, tool: false, backKey: null, hash: "#log" } }];
+const history = { get state() { return inboxStack[1]; }, replaceState(s) { inboxStack[1] = s; }, back() { backs += 1; } };
+const stub = () => ({ textContent: "", title: "", value: "", hidden: false, open: false, children: [], classList: { add() {}, remove() {} }, replaceChildren(...kids) { this.children = kids; }, querySelector: () => null, insertBefore(node) { this.children.push(node); } });
+const cdMain = stub();
+let resolveCancel;
+const posts = [];
+const ctx = {
+  innerWidth: 600, history, LOCALE: "en", S: { series: [] }, KIND: { manual: "started by hand" }, termFor: null,
+  FINISHING: new Set(), jobHidden: new Set(), jobCards: new Map(), openCards: new Set(), following: null,
+  document: { hidden: false, querySelectorAll: () => [] },
+  $: (sel) => sel === "#cd-main" ? cdMain : stub(),
+  el: (tag, props = {}, ...children) => ({ tag, ...props, children, cloneNode() { return { tag, ...props, children }; }, insertBefore(node) { this.children.push(node); } }),
+  isLive: (c) => c.outcome === "running", isQueued: () => true, afterTracks: () => "", speedOf: () => "",
+  svcName: (s) => s, day: () => "today", time: () => "01:30", duration: () => "1 s", outcomeOf: (c) => c.outcome,
+  thumb: () => ({}), posterOf: () => "", pulse: () => ({}), hovering: () => "", icon: () => "",
+  stepStates: () => ["wait"], jobTotals: () => [], jobDone: () => ({}), jobFailure: () => null, signInFailed: () => false, signInAction: () => "",
+  cardActs: () => [], runBody: () => [], renderDock() {}, dockOf: () => ({}), DOCK: { play: "", pause: "", stop: "", retry: "" },
+  itemKey: (i) => i?.id || null, itemRow: (i) => i, emptyHistory: () => ({}), drawRunningChips() {}, glideBars() {},
+  activityIsVisible: () => false, recordActivityDetail() {}, markPicked: () => "downloads", renderDetail() {},
+  nothingPicked() {}, setupButton: () => "", toast() {}, followLive() {}, forgetGoneRuns() {},
+  further: () => false, failed: () => ({}), activityLater() {}, clearTimeout() {}, setTimeout: () => 0,
+  renderConsole: () => ctx.drawConsole(false),
+  api: (path) => {
+    if (path.startsWith("/api/queue/")) { posts.push(path); return new Promise((r) => { resolveCancel = r; }); }
+    if (path === "/api/runs") return Promise.resolve([card4k]);
+    return Promise.resolve({ items: [] });
+  },
+};
+vm.createContext(ctx);
+vm.runInContext(
+  `var runCards = [${JSON.stringify(card4k)}], picked_run = ${JSON.stringify(card4k.id)}, conFilter = "all", runsShown = 50, landOnLive = false, runsLoaded = true, runBackKey = null, activityDetail = ${JSON.stringify({ id: card4k.id })}, runsSeq = 0, runsTimer = null, liveFeed = null;\n` +
+  `const cancellingIds = new Set();\n` +
+  ["jobsOf", "cardKind", "jobState", "jobRow", "renderJob", "drawConsole", "dropWaitingDetail", "openActivity", "cancelLocally", "unqueue", "runActs", "listRow"].map(grab).join("\n"),
+  ctx
+);
+(async () => {
+  // 1. Inbox open: refresh sees card4k vanished -> strips activity from state, does NOT call history.back()
+  ctx.runCards = [];
+  ctx.drawConsole(false);
+  const afterInboxRefresh = { backs, state: inboxStack[1] };
+
+  // 2. Refresh while cancel POST is pending keeps optimistic cancelled state (no duplicate POST),
+  //    AND if Inbox opened before cancel completes, completion strips activity without calling history.back().
+  inboxStack[1] = { inbox: true, activity: { id: card4k.id, tool: false, backKey: null, hash: "#log" } };
+  ctx.runCards = [card4k];
+  ctx.picked_run = card4k.id;
+  const pending = ctx.unqueue(card4k);
+  await ctx.openActivity();
+  const labelsDuringRefresh = ctx.runActs(ctx.runCards[0]).map((a) => a.textContent);
+  // While pending cancel is in flight, grouped job card omits "Queue it again" (avoids sending temporary waiting-* id)
+  ctx.renderJob({ job: "j4k", cards: [ctx.runCards[0], { ...card4k, id: "waiting-736f6e6172722d346b-43", episodeId: 43, sxxeyy: "S01E03" }] });
+  const groupedDuringCancel = JSON.stringify(cdMain.children);
+  await ctx.unqueue(card4k);  // duplicate click ignored while in flight
+  resolveCancel({});
+  await pending;
+  const afterInboxCancelComplete = { backs, state: inboxStack[1] };
+
+  // 3. Duplicate episode rows AND grouped job rows/cards across main Sonarr and sonarr-4k render distinct labels
+  const mainText = JSON.stringify(ctx.listRow(cardMain));
+  const otherText = JSON.stringify(ctx.listRow(card4k));
+  const mainJobRow = JSON.stringify(ctx.jobRow({ job: "jm", cards: [cardMain, { ...cardMain, id: "waiting-43", episodeId: 43, sxxeyy: "S01E03" }] }));
+  const otherJobRow = JSON.stringify(ctx.jobRow({ job: "j4k", cards: [card4k, { ...card4k, id: "waiting-736f6e6172722d346b-43", episodeId: 43, sxxeyy: "S01E03" }] }));
+  console.log(JSON.stringify({
+    afterInboxRefresh,
+    afterInboxCancelComplete,
+    labelsDuringRefresh,
+    cancelPosts: posts.length,
+    mainHas4k: mainText.includes("sonarr-4k"),
+    otherHas4k: otherText.includes("sonarr-4k"),
+    mainJobHas4k: mainJobRow.includes("sonarr-4k"),
+    otherJobHas4k: otherJobRow.includes("sonarr-4k"),
+    groupedCardHas4k: groupedDuringCancel.includes("sonarr-4k"),
+    groupedHidesRequeueDuringCancel: !groupedDuringCancel.includes("Queue it again"),
+  }));
+})();
+""", str(JS / "activity.js"))
+    assert result == {
+        "afterInboxRefresh": {"backs": 0, "state": {"inbox": True}},
+        "afterInboxCancelComplete": {"backs": 0, "state": {"inbox": True}},
+        "labelsDuringRefresh": [],
+        "cancelPosts": 1,
+        "mainHas4k": False,
+        "otherHas4k": True,
+        "mainJobHas4k": False,
+        "otherJobHas4k": True,
+        "groupedCardHas4k": True,
+        "groupedHidesRequeueDuringCancel": True,
+    }

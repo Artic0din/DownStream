@@ -153,7 +153,9 @@ when each started; a queued download cancelled before it started, by when it was
 | `question` | While running: what the service asks (a code sent by e-mail, a PIN), to answer below |
 | `error` | Why it failed, was kept, needs an import or is unavailable |
 
-A queued download's `id` is `waiting-<episodeId>` until it starts.
+A queued download's `id` is `waiting-<episodeId>` until it starts. Another Sonarr's queued download also has its
+name, UTF-8 in lowercase hex, before the episode: `waiting-736f6e6172722d346b-42` for episode 42 of `sonarr-4k`.
+Both can be used in a URL as they are.
 
 ### `POST /api/v1/downloads/{id}/stop`
 
