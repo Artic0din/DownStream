@@ -122,13 +122,123 @@ def test_testing_a_local_unshackle_command_leaves_the_shared_connection_alone(tm
         return [{"tag": "EXAMPLE"}, {"tag": "ALL4"}]
 
     monkeypatch.setattr(backend.Unshackle, "services", services)
-    monkeypatch.setattr(backend.Unshackle, "stop", lambda self: stopped.append(self))
+    monkeypatch.setattr(backend.Unshackle, "close", lambda self: stopped.append(self))
 
     assert web.check_unshackle({"unshackle_mode": "local", "unshackle_command": "/edited/unshackle"}) == 1
 
     assert seen == [(False, "/edited/unshackle", "/saved/unshackle")]  # the shared one kept its command throughout
     assert len(stopped) == 1 and stopped[0] is not web.UNSHACKLE  # the throwaway's serve stopped, the shared one's left running
     assert web.UNSHACKLE.settings == saved
+
+
+class Serve:
+    """A stand-in for a local unshackle serve's process: running until stopped."""
+
+    returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = -15
+
+    def kill(self):
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def local_serves(tmp_path, monkeypatch, health):
+    """The app with a local serve whose processes are stand-ins, listed as they are started."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.backend as backend
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    serves = []
+    monkeypatch.setattr(backend, "unshackle_python", lambda command: (sys.executable, tmp_path))
+    monkeypatch.setattr(backend.subprocess, "Popen", lambda *args, **kwargs: serves.append(Serve()) or serves[-1])
+    monkeypatch.setattr(backend.requests, "get", health)
+    web.UNSHACKLE.configure({"unshackle_mode": "local", "unshackle_command": "unshackle"})
+    return web, serves
+
+
+def answering(url, **kwargs):
+    return SimpleNamespace(status_code=200)
+
+
+def shut_down(web):
+    """The app's cleanup of its Unshackle, as aiohttp runs it when the server stops."""
+    async def go():
+        hook = web.stop_unshackle(None)
+        await anext(hook)
+        await anext(hook, None)
+    asyncio.run(go())
+
+
+def test_no_local_serve_is_started_after_shutdown_stopped_it(tmp_path, monkeypatch):
+    # #341: a background thread that reached Unshackle after shutdown started a serve that nothing stopped
+    web, serves = local_serves(tmp_path, monkeypatch, answering)
+    web.UNSHACKLE.endpoint()
+    shut_down(web)
+    for later in (web.UNSHACKLE.endpoint, web.UNSHACKLE.restart):
+        with pytest.raises(web.UnshackleError):
+            later()
+    web.UNSHACKLE.configure(web.UNSHACKLE.settings)  # a save of the settings after it
+    with pytest.raises(web.UnshackleError):
+        web.UNSHACKLE.endpoint()
+    assert [s.poll() is None for s in serves] == [False]  # the one serve stopped, and no other started
+    web.UNSHACKLE.configure({"unshackle_mode": "remote", "unshackle_url": "http://backend:8786", "unshackle_api_key": "k"})
+    assert web.UNSHACKLE.endpoint() == ("http://backend:8786", "k")  # a remote serve is reached as before
+
+
+@pytest.mark.parametrize("asked_while", ["creating the process", "waiting for serve to answer"])
+def test_shutdown_during_a_local_serve_start_leaves_no_serve_running(tmp_path, monkeypatch, asked_while):
+    import unshacklarr.backend as backend
+    reached, asked = threading.Event(), threading.Event()
+
+    def loading(url, **kwargs):  # Unshackle loads every service before it answers
+        reached.set()
+        raise backend.requests.ConnectionError("not answering yet")
+
+    web, serves = local_serves(tmp_path, monkeypatch, loading)
+    spawn = backend.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        if asked_while == "creating the process":
+            reached.set()
+            asked.wait(5)
+        return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(backend.subprocess, "Popen", popen)
+    failed = []
+
+    def background_call():
+        try:
+            web.UNSHACKLE.endpoint()
+        except Exception as e:
+            failed.append(e)
+
+    caller = threading.Thread(target=background_call, daemon=True)
+    caller.start()
+    assert reached.wait(5)
+    threading.Timer(0.2, asked.set).start()
+    shut_down(web)
+    caller.join(10)
+    assert not caller.is_alive()  # the start gave up, instead of waiting for a serve after the shutdown
+    assert [type(e) for e in failed] == [web.UnshackleError]
+    assert serves and all(s.poll() is not None for s in serves)  # no serve left running
+
+
+def test_before_shutdown_a_restart_or_a_dead_serve_still_starts_a_serve(tmp_path, monkeypatch):
+    web, serves = local_serves(tmp_path, monkeypatch, answering)
+    web.UNSHACKLE.endpoint()
+    web.UNSHACKLE.restart()  # Settings' restart
+    serves[-1].terminate()  # serve died
+    web.UNSHACKLE.endpoint()
+    assert [s.poll() is None for s in serves] == [False, False, True]
 
 
 def test_service_sites_come_from_url_and_help_and_survive_odd_urls(tmp_path, monkeypatch):

@@ -8453,7 +8453,7 @@ def check_unshackle(settings: dict) -> int:
     try:
         return service_count(probe.services())
     finally:
-        probe.stop()  # a local serve started for the test only
+        probe.close()  # a local serve started for the test only
 
 
 async def test_unshackle(request):
@@ -8585,7 +8585,7 @@ async def same_origin_only(request, handler):
 
 async def stop_unshackle(app):
     yield
-    await asyncio.to_thread(UNSHACKLE.stop)  # a local serve goes with us
+    await asyncio.to_thread(UNSHACKLE.close)  # a local serve goes with us, and no thread still running starts another
 
 
 SECURITY_HEADERS = {

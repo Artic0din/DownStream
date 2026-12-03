@@ -217,6 +217,12 @@ class Local:
         self.command = None
         self.lock = threading.Lock()
         self.failed: tuple[str, float, UnshackleError] | None = None  # the command that would not start, when, and why
+        self.closed = False  # stopped at shutdown: never started again
+
+    def refuse_if_closed(self) -> None:
+        if self.closed:
+            self.stop()
+            raise UnshackleError("DownStream is shutting down: unshackle serve is not started again")
 
     def recent_failure(self, command: str) -> None:
         """Say a start that failed under a minute ago again, instead of every caller waiting up to 90 s for another."""
@@ -239,6 +245,7 @@ class Local:
             return self.url, self.key
 
     def start(self, command: str) -> None:
+        self.refuse_if_closed()
         python, folder = unshackle_python(command)
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
@@ -270,6 +277,7 @@ class Local:
                 sock.close()  # serve has its own copy
         deadline = time.monotonic() + 90  # Unshackle loads every service at start
         while time.monotonic() < deadline:
+            self.refuse_if_closed()
             if self.process.poll() is not None:
                 raise UnshackleError(f"unshackle serve stopped at start: {self.tail()}")
             probe = {"headers": {"X-Secret-Key": self.key}, "timeout": 2, "allow_redirects": False,
@@ -352,6 +360,12 @@ class Local:
                 self.process.kill()
                 self.process.wait()  # reaped: no zombie left behind
         self.process, self.started = None, None
+
+    def close(self) -> None:
+        """The final stop: no serve runs after it, not even from a start already under way."""
+        self.closed = True  # before the lock: a start under way gives up instead of holding it for up to 90 s
+        with self.lock:
+            self.stop()
 
 
 class Unshackle:
@@ -610,8 +624,8 @@ class Unshackle:
     def cancel(self, job_id: str) -> None:
         self.call("DELETE", f"/api/download/jobs/{job_id}")
 
-    def stop(self) -> None:
-        self.local.stop()
+    def close(self) -> None:
+        self.local.close()
 
 
 if __name__ == "__main__":  # python -m unshacklarr.backend [command]: start a local serve and list its services
@@ -620,4 +634,4 @@ if __name__ == "__main__":  # python -m unshacklarr.backend [command]: start a l
     try:
         print(sorted(s["tag"] for s in u.services()))
     finally:
-        u.stop()
+        u.close()
