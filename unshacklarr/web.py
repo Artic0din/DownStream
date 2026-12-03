@@ -7314,7 +7314,7 @@ def mask_passwords(text: str) -> str:
 
 
 def scrubbed(text: str, hosts: set[str] = frozenset()) -> str:
-    text = mask_passwords(text)
+    text = no_credentials(mask_passwords(text))  # mask_passwords first, while a password that took a ? or # can still be seen
     text = SECRET_LIKE[0][0].sub(SECRET_LIKE[0][1], text)  # URL queries first: an address in a URL's path takes its "//"
     text = SECRET_LIKE[-1][0].sub(SECRET_LIKE[-1][1], text)  # then e-mail addresses: masking their domain would leave the name
     for host in sorted(hosts, key=len, reverse=True):  # before the token rule: a long host label would hide the rest
@@ -7365,6 +7365,16 @@ def no_proxy_host(value):
     return value
 
 
+def _scrub_value(value, hosts: set[str]):
+    if isinstance(value, str):
+        return scrubbed(value, hosts)
+    if isinstance(value, list):
+        return [_scrub_value(item, hosts) for item in value]
+    if isinstance(value, dict):
+        return {scrubbed(k, hosts) if isinstance(k, str) else k: _scrub_value(v, hosts) for k, v in value.items()}
+    return value
+
+
 def diagnostic(run_id: str) -> str:
     """One attempt, as an issue needs it: versions, the series' settings and the settings (secrets masked, as the
     page gets them), what was up, then the attempt's card and the end of its log, scrubbed of tokens and keys."""
@@ -7388,16 +7398,20 @@ def diagnostic(run_id: str) -> str:
     via = str((card.get("setup") or {}).get("via") or "")
     if via and via != "this computer" and not via.startswith("remote server"):  # another serve's host: its name only
         card = {**card, "setup": {**card["setup"], "via": via.split(" (")[0] if " (" in via else "another computer"}}
+    scrubbed_show = _scrub_value(show, private_hosts)
+    scrubbed_settings = _scrub_value(settings, private_hosts)
+    scrubbed_card = _scrub_value({k: v for k, v in card.items() if k != "live"}, private_hosts)
+    scrubbed_tail = scrubbed("\n".join(tail), private_hosts).split("\n") if tail else []
     parts = [
-        f"# DownStream diagnostic: {card.get('series')} {card.get('sxxeyy')}",
-        f"DownStream {__version__}{f' ({BUILD})' if BUILD else ''} · Unshackle {health['unshackle'].get('version') or '?'} · Python {sys.version.split()[0]}",
+        scrubbed(f"# DownStream diagnostic: {card.get('series')} {card.get('sxxeyy')}", private_hosts),
+        scrubbed(f"DownStream {__version__}{f' ({BUILD})' if BUILD else ''} · Unshackle {health['unshackle'].get('version') or '?'} · Python {sys.version.split()[0]}", private_hosts),
         f"Sonarr up: {health['sonarr'].get('ok')} · Unshackle up: {health['unshackle'].get('ok')}",
-        "## The series' settings", "```json", json.dumps(show, indent=1, ensure_ascii=False), "```",
-        "## Settings", "```json", json.dumps(settings, indent=1, ensure_ascii=False), "```",
-        "## The attempt", "```json", json.dumps({k: v for k, v in card.items() if k != "live"}, indent=1, ensure_ascii=False), "```",
-        f"## Its log (last {len(tail)} lines)", "```", *tail, "```",
+        "## The series' settings", "```json", json.dumps(scrubbed_show, indent=1, ensure_ascii=False), "```",
+        "## Settings", "```json", json.dumps(scrubbed_settings, indent=1, ensure_ascii=False), "```",
+        "## The attempt", "```json", json.dumps(scrubbed_card, indent=1, ensure_ascii=False), "```",
+        f"## Its log (last {len(tail)} lines)", "```", *scrubbed_tail, "```",
     ]
-    return scrubbed("\n".join(parts), private_hosts) + "\n"
+    return "\n".join(parts) + "\n"
 
 
 async def run_diagnostic(request):

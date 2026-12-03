@@ -6653,6 +6653,48 @@ def test_a_diagnostic_masks_url_queries_fast_on_a_long_run_of_urls():
     assert web.scrubbed("a https://h.example/p?token=x,https://g.example/q b") == "a https://h.example/p?… b"
 
 
+# Short values with ~ . : ; in them, out of the long-token rule's reach: only the header and query rules hide them (#336)
+SECRET_SHAPES = [
+    ("Authorization: Bearer b3.r~1", "b3.r~1"), ("Authorization: Basic dTpw;2", "dTpw;2"),
+    ("X-Api-Key: k3:y.3", "k3:y.3"), ("X-Secret-Key: s3c~4", "s3c~4"), ("Api-Key: a.k;5", "a.k;5"),
+    ("Cookie: sid=c0o.k6", "c0o.k6"), ("Set-Cookie: sid=s3t~7; Path=/", "s3t~7"),
+    *[(f"Max retries exceeded with url: /a.m3u8?{key}=q.{i}~v", f"q.{i}~v")
+      for i, key in enumerate(("api_key", "access_token", "refresh_token", "token", "password", "secret"))],
+]
+
+
+@pytest.mark.parametrize("redactor", ["no_credentials", "scrubbed"])  # run history and public errors, the diagnostic
+@pytest.mark.parametrize("line, secret", SECRET_SHAPES)
+def test_run_history_and_the_diagnostic_mask_the_same_secret_shapes(redactor, line, secret):
+    from unshacklarr import web
+    assert secret not in getattr(web, redactor)(line)
+
+
+def test_a_diagnostic_shows_no_secret_header_or_query_from_its_settings_card_or_log(tmp_path, monkeypatch):
+    import json
+    import re
+    from unshacklarr import web
+    monkeypatch.setattr(web.sonarr_sync, "RUNS_DIR", tmp_path)
+    lines = [line for line, _ in SECRET_SHAPES]
+    multiline = "Response headers:\r\nX-Api-Key:\r\nAuthorization: Bearer b3.r~1\r\nCookie:\r\nX-Secret-Key: s3c~4\r\nAuthorization: Bearer\r\nCookie: sid=c0o.k6"
+    (tmp_path / "r1.json").write_text(json.dumps({
+        "tvdbId": 1, "series": "Show", "sxxeyy": "S01E01",
+        "detail": lines, "raw": multiline, "single": "X-Api-Key: k3:y.3",
+    }))
+    (tmp_path / "r1.log").write_text("\n".join([*lines, "X-Api-Key:", "Authorization: Bearer b3.r~1", "X-Api-Key:"]) + "\n")
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {}, "settings": {"headers": lines}})
+    monkeypatch.setattr(web, "public_config", lambda c: c)
+    text = web.diagnostic("r1")
+    for line, secret in SECRET_SHAPES:
+        assert secret not in text, line
+    assert "Max retries exceeded with url: /a.m3u8?" in text  # the rest of the line stays
+    json_blocks = re.findall(r"```json\n(.*?)\n```", text, flags=re.S)
+    assert len(json_blocks) == 3
+    for block in json_blocks:
+        json.loads(block)
+    assert text.rstrip("\n").endswith("```")
+
+
 def test_the_main_sonarr_can_be_named():
     from unshacklarr import web
     saved = {**web.sonarr_sync.SETTINGS_DEFAULTS}
