@@ -82,8 +82,9 @@ function renderSonarrState(st = S.health?.sonarr || {}, tested = false) {
   $("#sx-open").hidden = !web;
   if (web) $("#sx-open").href = web;
   box.className = `sx-state ${st.ok ? "ok" : st.ok === false ? "down" : ""}`;
-  box.querySelector("b").textContent = st.ok ? `Connected${st.version ? ` · Sonarr ${st.version}` : ""}` : st.ok === false ? "Unreachable" : "Checking…";
-  box.querySelector("small").textContent = st.ok ? (tested ? "Tested just now" : "Checked a moment ago") : st.ok === false ? String(st.error || "").replace(/^Sonarr is unreachable: /, "") : "";
+  // a failed test comes as its message alone: the line below says whether Sonarr refused or was not reached
+  box.querySelector("b").textContent = st.ok ? `Connected${st.version ? ` · Sonarr ${st.version}` : ""}` : st.ok === false ? "Not connected" : "Checking…";
+  box.querySelector("small").textContent = st.ok ? (tested ? "Tested just now" : "Checked a moment ago") : st.ok === false ? String(st.error || "") : "";
 }
 document.querySelectorAll("[data-health]").forEach((b) => b.onclick = () => openSettings(b.dataset.health));
 

@@ -456,7 +456,7 @@
   "no_credentials(e)"
  ],
  "Can't reach Sonarr. Check its address in Settings › Connections › Sonarr and that Sonarr is running, then try again. ({0})": [
-  "no_credentials(error)"
+  "detail"
  ],
  "Cancel": [],
  "Cancel {0}": [
@@ -1681,6 +1681,7 @@
  ],
  "Not checked yet": [],
  "Not checked yet.": [],
+ "Not connected": [],
  "Not delivered": [],
  "Not downloading": [],
  "Not found here: {0}. Is the library mounted in DownStream's container, in this folder?": [
@@ -2405,7 +2406,6 @@
  "Sonarr numbers this series in {0}. Set the numbering below for this order.": [
   "name(now)"
  ],
- "Sonarr refused the API key": [],
  "Sonarr refused the import ({0}): asked again ({1} of {2})": [
   "r.status_code",
   "attempt + 1",
@@ -2455,8 +2455,8 @@
   "name"
  ],
  "Sonarr {0} is unreachable: {1}": [
-  "inst['name']",
-  "no_credentials(e)"
+  "name",
+  "detail"
  ],
  "Sonarr {0}: sync stopped": [
   "inst['name']"
@@ -3750,6 +3750,14 @@
  "{0} already on disk": [
   "onDisk > 1 ? `These ${onDisk} episodes are` : \"This episode is\""
  ],
+ "{0} answered with an error. Check its address and Sonarr's log, then try again. ({1})": [
+  "who",
+  "detail"
+ ],
+ "Sonarr returned an unexpected JSON reply": [],
+ "{0} answers with errors": [
+  "label"
+ ],
  "{0} asks": [],
  "{0} asks you something": [
   "service"
@@ -4252,6 +4260,9 @@
   "s['endpoint'].split('/')[2]",
   "said"
  ],
+ "{0} refused the API key. Copy it again from Sonarr's Settings › General, then try again.": [
+  "who"
+ ],
  "{0} refused the video files: they must come from its country. Remove --no-proxy-download, or set --proxy-download.": [
   "show['service']"
  ],
@@ -4509,6 +4520,9 @@
  ],
  "{0}: downloading the whole episode": [
   "a.label"
+ ],
+ "{0}: failing": [
+  "label"
  ],
  "{0}: imported by Sonarr": [
   "item.series || item.folder"

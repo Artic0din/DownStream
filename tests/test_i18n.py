@@ -189,6 +189,10 @@ CHANGED_ERROR_TEXTS = {
     "{0} waiting for the end of the quiet hours",
     "{0}: signed in with the profile {1}",
     "{0}: {1} refused the sign-in, trying the profile {2}",
+    "{0} refused the API key. Copy it again from Sonarr's Settings › General, then try again.",
+    "{0} answered with an error. Check its address and Sonarr's log, then try again. ({1})",
+    "{0} answers with errors",
+    "Not connected",
 }
 
 # The sign-in lifecycle texts added since 1.5.0 ("DRM" and the Python "Traceback" line are not translated).

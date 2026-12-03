@@ -624,7 +624,6 @@
  "Sonarr is not set up": "Sonarr не настроен",
  "Sonarr lists no episode for this series.": "В Sonarr нет эпизодов этого сериала.",
  "Sonarr numbers it {0}: this series' Numbering settings map it there": "В Sonarr это {0}: так его сопоставляют настройки «Нумерация» этого сериала",
- "Sonarr refused the API key": "Sonarr отклонил ключ API",
  "Sonarr season {0} as {1}": "сезон {0} в Sonarr как {1}",
  "Sonarr sees no video file in {0}": "Sonarr не видит видеофайлов в {0}",
  "Sonarr sees {0}: {1}": "Sonarr видит {0}: {1}",
@@ -2538,5 +2537,11 @@
  "the next episode comes a whole number of minutes later": "следующая серия выходит через целое число минут",
  "Not monitored in {0}": "Не отслеживается в {0}",
  "Nothing downloads by itself: monitor it there.": "Ничего не скачивается само: включите отслеживание там.",
- "Enter a profile name.": "Введите имя профиля."
+ "Enter a profile name.": "Введите имя профиля.",
+ "{0} refused the API key. Copy it again from Sonarr's Settings › General, then try again.": "{0} отклонил ключ API. Скопируйте его снова из Settings › General в Sonarr, затем попробуйте снова.",
+ "{0} answered with an error. Check its address and Sonarr's log, then try again. ({1})": "{0} ответил ошибкой. Проверьте адрес и журнал Sonarr, затем попробуйте снова. ({1})",
+ "Sonarr returned an unexpected JSON reply": "Sonarr вернул неожиданный JSON-ответ",
+ "{0} answers with errors": "{0} отвечает ошибками",
+ "Not connected": "Не подключено",
+ "{0}: failing": "{0}: сбоит"
 }

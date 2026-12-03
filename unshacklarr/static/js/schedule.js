@@ -564,9 +564,10 @@ function paintLights(h) {
     b.querySelector(".dot").className = "dot " + (st.ok ? (st.latest ? "warn" : "ok") : st.ok === false ? "down" : "");
     const state = st.ok ? (st.latest ? "warn" : "ok") : st.ok === false ? "down" : "wait";
     b.dataset.state = state;
-    b.querySelector("small").textContent = { warn: "Update available", down: "Unreachable", wait: "Checking…" }[state] || "";  // said in words, not by the colour alone
+    b.querySelector("small").textContent = { warn: "Update available", down: st.answered ? "Failing" : "Unreachable", wait: "Checking…" }[state] || "";  // said in words, not by the colour alone
     // its name says the state too: on a narrow screen the dot is all there is to see
-    b.ariaLabel = { ok: `${label}: running`, warn: `${label}: update available`, down: `${label}: unreachable`, wait: `${label}: checking` }[state];
+    b.ariaLabel = { ok: trWith("{0}: running", label), warn: trWith("{0}: update available", label),
+      down: st.answered ? trWith("{0}: failing", label) : trWith("{0}: unreachable", label), wait: trWith("{0}: checking", label) }[state];
     b.title = st.ok ? `${label} ${st.version || ""} is running${st.latest ? ` (${st.latest} is out)` : ""}`
       : st.ok === false ? st.error || `${label} is unreachable` : `Checking ${label}…`;
   }

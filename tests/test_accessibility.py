@@ -340,7 +340,7 @@ def test_activity_pane_titles_follow_the_page_heading_without_a_skip():
 
 
 def test_every_language_translates_the_skip_link_and_the_light_states():
-    texts = ["Skip to content", "{0}: running", "{0}: update available", "{0}: unreachable", "{0}: checking"]
+    texts = ["Skip to content", "{0}: running", "{0}: update available", "{0}: unreachable", "{0}: failing", "{0}: checking"]
     english = json.loads((I18N / "en.json").read_text(encoding="utf8"))
     for path in sorted(I18N.glob("*.json")):
         translated = json.loads(path.read_text(encoding="utf8"))

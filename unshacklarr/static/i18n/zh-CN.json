@@ -622,7 +622,6 @@
  "Sonarr is not set up": "尚未设置 Sonarr",
  "Sonarr lists no episode for this series.": "Sonarr 中此剧集没有任何单集。",
  "Sonarr numbers it {0}: this series' Numbering settings map it there": "Sonarr 中编号为 {0}：由此剧集的“编号”设置映射而来",
- "Sonarr refused the API key": "Sonarr 拒绝了 API 密钥",
  "Sonarr season {0} as {1}": "Sonarr 第 {0} 季对应 {1}",
  "Sonarr sees no video file in {0}": "Sonarr 在 {0} 中未找到视频文件",
  "Sonarr sees {0}: {1}": "Sonarr 识别到 {0}：{1}",
@@ -2480,5 +2479,11 @@
  "the next episode comes a whole number of minutes later": "下一集在整数分钟后",
  "Not monitored in {0}": "未在 {0} 中监控",
  "Nothing downloads by itself: monitor it there.": "不会自动下载：请在那里开启监控。",
- "Enter a profile name.": "请输入配置文件名称。"
+ "Enter a profile name.": "请输入配置文件名称。",
+ "{0} refused the API key. Copy it again from Sonarr's Settings › General, then try again.": "{0} 拒绝了 API 密钥。请从 Sonarr 的 Settings › General 中重新复制，然后重试。",
+ "{0} answered with an error. Check its address and Sonarr's log, then try again. ({1})": "{0} 返回了错误。请检查其地址和 Sonarr 的日志，然后重试。({1})",
+ "Sonarr returned an unexpected JSON reply": "Sonarr 返回了意外的 JSON 响应",
+ "{0} answers with errors": "{0} 持续返回错误",
+ "Not connected": "未连接",
+ "{0}: failing": "{0}：持续失败"
 }

@@ -617,7 +617,6 @@
  "Sonarr is not set up": "O Sonarr não está configurado",
  "Sonarr lists no episode for this series.": "O Sonarr não lista nenhum episódio para esta série.",
  "Sonarr numbers it {0}: this series' Numbering settings map it there": "O Sonarr o numera como {0}: as configurações de Numeração desta série o mapeiam para lá",
- "Sonarr refused the API key": "O Sonarr recusou a chave de API",
  "Sonarr season {0} as {1}": "Temporada {0} do Sonarr como {1}",
  "Sonarr sees no video file in {0}": "O Sonarr não vê nenhum arquivo de vídeo em {0}",
  "Sonarr sees {0}: {1}": "O Sonarr vê {0}: {1}",
@@ -2504,5 +2503,11 @@
  "the next episode comes a whole number of minutes later": "o próximo episódio vem um número inteiro de minutos depois",
  "Not monitored in {0}": "Não monitorada no {0}",
  "Nothing downloads by itself: monitor it there.": "Nada é baixado sozinho: monitore-a lá.",
- "Enter a profile name.": "Digite um nome de perfil."
+ "Enter a profile name.": "Digite um nome de perfil.",
+ "{0} refused the API key. Copy it again from Sonarr's Settings › General, then try again.": "{0} recusou a chave de API. Copie-a novamente em Settings › General do Sonarr e tente novamente.",
+ "{0} answered with an error. Check its address and Sonarr's log, then try again. ({1})": "{0} respondeu com um erro. Verifique o endereço e o log do Sonarr, depois tente novamente. ({1})",
+ "Sonarr returned an unexpected JSON reply": "O Sonarr retornou uma resposta JSON inesperada",
+ "{0} answers with errors": "{0} responde com erros",
+ "Not connected": "Não conectado",
+ "{0}: failing": "{0}: falhando"
 }

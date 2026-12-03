@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import requests
 import responses
 from aiohttp import client_exceptions
 
@@ -934,6 +935,7 @@ const box = {{
   S: {{ authentication: {{}} }}, document: {{ querySelector: () => button }},
   renderUnshackleStatus: (status) => renders.push(status), renderServices: () => services.push(1), renderSonarrState() {{}},
   renderUnshackleState() {{}}, paintServers() {{}}, paintSonarrs() {{}},
+  trWith: (s, ...v) => s.replace(/\\{{(\\d+)\\}}/g, (_, i) => v[i]),
 }};
 vm.createContext(box);
 vm.runInContext({json.dumps(details + chr(10) + render)}, box);
@@ -9817,6 +9819,165 @@ def test_the_sonarr_check_reads_api_v5_and_names_a_sonarr_too_old_for_it(tmp_pat
         web.sonarr_status("http://four:8989", "k")
 
 
+OTHER_SONARR = {"name": "4k", "url": "http://admin:hunter2@four:8989", "api_key": "k"}
+NO_ANSWER = [requests.ConnectionError("Connection refused"), requests.ConnectTimeout("Connect timed out"),
+             requests.ReadTimeout("Read timed out")]
+
+
+@pytest.mark.parametrize("answer, said", [
+    ({"status": 401}, ["refused the API key"]),
+    ({"status": 403}, ["answered with an error", "403"]),
+    ({"status": 500}, ["answered with an error", "500"]),
+    ({"body": "<html>Sign in</html>"}, ["answered with an error"]),  # not JSON: something answered at its address
+    ({"status": 404}, ["answered with an error", "no /api/v5"]),
+])
+@responses.activate
+def test_a_sonarr_that_answers_with_an_error_is_not_called_unreachable(tmp_path, monkeypatch, answer, said):
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
+    web = reloaded_web(tmp_path, monkeypatch)
+    for url in ("http://sonarr:8989", OTHER_SONARR["url"]):
+        responses.get(f"{url}/api/v5/system/status", **answer)
+    for state, who in ((web.sonarr_health(), "Sonarr"), (web.other_sonarr_health(OTHER_SONARR), "Sonarr 4k")):
+        error = state["error"]
+        assert state["ok"] is False and state.get("answered") is True, state
+        assert who in error and all(s in error for s in said), error
+        assert "unreachable" not in error.lower() and "can't reach" not in error.lower(), error
+        assert "hunter2" not in error, error
+        if answer.get("status") != 401:
+            assert "API key" not in error, error  # an error status, not a credentials problem
+
+
+@pytest.mark.parametrize("failure", NO_ANSWER)
+@responses.activate
+def test_a_sonarr_that_does_not_answer_is_still_unreachable(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
+    web = reloaded_web(tmp_path, monkeypatch)
+    for url in ("http://sonarr:8989", OTHER_SONARR["url"]):
+        responses.get(f"{url}/api/v5/system/status", body=failure)
+    main, other = web.sonarr_health(), web.other_sonarr_health(OTHER_SONARR)
+    assert main["ok"] is False and main.get("answered") is False and "Can't reach Sonarr" in main["error"], main
+    assert other["ok"] is False and other.get("answered") is False and "Sonarr 4k is unreachable" in other["error"], other
+    assert "hunter2" not in other["error"]
+
+
+@pytest.mark.parametrize("answer, said, unsaid", [
+    ({"status": 401}, "refused the API key", "can't reach"),
+    ({"status": 500}, "500", "can't reach"),
+    ({"body": NO_ANSWER[0]}, "Can't reach Sonarr", "answered"),
+    ({"body": NO_ANSWER[2]}, "Can't reach Sonarr", "answered"),
+])
+@responses.activate
+def test_a_sonarr_request_and_the_connection_test_tell_a_refusal_from_no_answer(tmp_path, monkeypatch, answer, said, unsaid):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+    responses.get("http://sonarr:8989/api/v5/system/status", **answer)
+    monkeypatch.setattr(web, "scan_languages", lambda: (_ for _ in ()).throw(AssertionError("no scan")))
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            request = await client.post("/api/languages/check", headers=page)
+            test = await client.post("/api/sonarr/test", json={"sonarr_url": "http://sonarr:8989", "sonarr_api_key": "k"}, headers=page)
+            return [(r.status, await r.text()) for r in (request, test)]
+
+    for status, text in asyncio.run(go()):
+        assert status == 502 and said in text and unsaid not in text.lower(), text
+
+
+@pytest.mark.parametrize("answer, refused", [({"status": 401}, True), ({"status": 503}, True), ({"body": NO_ANSWER[0]}, False)])
+@responses.activate
+def test_a_refusing_sonarr_is_notified_once_without_being_called_unreachable(tmp_path, monkeypatch, answer, refused):
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
+    web = reloaded_web(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(web.sonarr_sync, "notify", lambda settings, level, title, message: sent.append((level, title, message)))
+    monkeypatch.setattr(web, "unshackle_health", lambda: {"ok": True})
+    responses.get("http://sonarr:8989/api/v5/system/status", **answer)
+    web.check_health()
+    assert sent == []  # one failed check could be a blip
+    web.check_health()
+    web.check_health()
+    responses.replace(responses.GET, "http://sonarr:8989/api/v5/system/status", json={"version": "5.0.0"})
+    web.check_health()
+    web.check_health()
+    [(level, title, message), back] = sent
+    assert level == "error" and back[:2] == ("success", "Sonarr is back"), sent
+    if refused:
+        assert "unreachable" not in title.lower() and "unreachable" not in message.lower(), (title, message)
+        assert "can't reach" not in message.lower(), message
+    else:
+        assert title == "Sonarr is unreachable" and "Can't reach Sonarr" in message, (title, message)
+
+
+@responses.activate
+def test_sonarr_classifier_handles_bad_gzip_non_dict_json_unicode_key_and_named_routes(tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
+    web = reloaded_web(tmp_path, monkeypatch)
+    cfg = web.read_config()
+    cfg = {**cfg, "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+           "settings": {**cfg.get("settings", {}), "sonarrs": [{"name": "cinema", "url": "http://cinema:8989", "api_key": "k"}]},
+           "series": {7: {"service": "TEST", "title": "https://example.com/show"}}}
+    web.write_config(cfg)
+    web.sonarr_sync.apply_settings(web.sonarr_sync.load_settings(cfg))
+    monkeypatch.setattr(web, "list_titles", lambda show: [])
+
+    # Malformed gzip (ContentDecodingError) and truncated response (ChunkedEncodingError) with response=None are answered errors
+    for err in (requests.exceptions.ContentDecodingError("bad gzip"), requests.exceptions.ChunkedEncodingError("truncated")):
+        assert web.sonarr_answered(err) is True
+        assert "answered with an error" in web.sonarr_failure(err)
+    # 401 with WWW-Authenticate comes from a proxy authentication layer, not Sonarr refusing its API key
+    proxy_401 = requests.Response()
+    proxy_401.status_code = 401
+    proxy_401.headers["WWW-Authenticate"] = 'Basic realm="proxy"'
+    proxy_err = requests.HTTPError("401 Client Error", response=proxy_401)
+    assert web.sonarr_answered(proxy_err) is True
+    assert "answered with an error" in web.sonarr_failure(proxy_err) and "refused the API key" not in web.sonarr_failure(proxy_err)
+    for payload in ("null", "[]"):
+        responses.reset()
+        responses.get("http://sonarr:8989/api/v5/system/status", body=payload, content_type="application/json")
+        state = web.sonarr_health()
+        assert state["ok"] is False and state["answered"] is True and "answered with an error" in state["error"]
+
+    # UnicodeEncodeError before sending (e.g. zero-width space in API key) is NOT an answer from Sonarr
+    unicode_err = UnicodeEncodeError("latin-1", "\u200b", 0, 1, "ordinal not in range")
+    assert web.sonarr_answered(unicode_err) is False
+    assert "Can't reach Sonarr" in web.sonarr_failure(unicode_err)
+
+    # Named Sonarr (?sonarr=cinema) returning 401 names "Sonarr cinema" across episodes, missing, probe, v1 download, and CDM check
+    monkeypatch.setattr(web.sonarr_sync, "no_cdm", lambda svc, cfg: "No CDM configured")
+    responses.get("http://cinema:8989/api/v5/episode", status=401)
+    responses.get("http://cinema:8989/api/v5/episode/1", status=401)
+    responses.get("http://cinema:8989/api/v5/series", status=401)
+    responses.get("http://cinema:8989/api/v5/wanted/missing", status=401)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            api_key = (await (await client.post("/api/api-key/new", json={"password": "password1"}, headers=page)).json())["key"]
+            r_ep = await client.get("/api/series/1/episodes?sonarr=cinema")
+            r_miss = await client.get("/api/missing?sonarr=cinema")
+            r_probe = await client.post("/api/probe", json={"show": {"service": "TEST", "title": "https://example.com/show"}, "seriesId": 1, "sonarr": "cinema"}, headers=page)
+            r_v1 = await client.post("/api/v1/downloads", json={"tvdbId": 7, "episodes": ["S01E01"], "sonarr": "cinema"}, headers={"X-Api-Key": api_key})
+            r_cdm = await client.post("/api/v1/downloads", json={"episodeIds": [1], "sonarr": "cinema"}, headers={"X-Api-Key": api_key})
+            return (
+                (r_ep.status, await r_ep.text()),
+                (r_miss.status, await r_miss.text()),
+                (r_probe.status, await r_probe.text()),
+                (r_v1.status, await r_v1.text()),
+                (r_cdm.status, await r_cdm.text()),
+            )
+
+    for status, text in asyncio.run(go()):
+        assert status == 502 and "Sonarr cinema refused the API key" in text, (status, text)
+
+
 @responses.activate
 def test_a_languages_check_against_a_sonarr_without_api_v5_says_so_at_once(tmp_path, monkeypatch):
     # the scan runs out of sight: a Sonarr address with no /api/v5 must fail the click, not leave "Not checked yet"
@@ -10071,7 +10232,7 @@ def test_a_language_check_sonarr_refuses_can_be_asked_again(tmp_path, monkeypatc
 
 def test_interface_audit_error_messages_and_legacy_backup_names(tmp_path, monkeypatch):
     web = reloaded_web(tmp_path, monkeypatch)
-    msg = web.sonarr_unreachable(RuntimeError("timed out"))
+    msg = web.sonarr_failure(RuntimeError("timed out"))
     assert "Can't reach Sonarr" in msg and "timed out" in msg and "Settings › Connections › Sonarr" in msg
     assert web.BACKUP_NAME.match("downstream-2026-10-06-0900.yaml")
     assert web.BACKUP_NAME.match("unshacklarr-2026-10-06-0900.yaml")

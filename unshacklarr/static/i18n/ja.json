@@ -622,7 +622,6 @@
  "Sonarr is not set up": "Sonarr が設定されていません",
  "Sonarr lists no episode for this series.": "Sonarr にこのシリーズのエピソードがありません。",
  "Sonarr numbers it {0}: this series' Numbering settings map it there": "Sonarr では {0}：このシリーズの番号設定による対応です",
- "Sonarr refused the API key": "Sonarr が API キーを拒否しました",
  "Sonarr season {0} as {1}": "Sonarr のシーズン {0} → {1}",
  "Sonarr sees no video file in {0}": "Sonarr が {0} に動画ファイルを見つけられません",
  "Sonarr sees {0}: {1}": "Sonarr の認識：{0}：{1}",
@@ -2475,5 +2474,11 @@
  "the next episode comes a whole number of minutes later": "次のエピソードは整数の分数だけ後",
  "Not monitored in {0}": "{0} で監視されていません",
  "Nothing downloads by itself: monitor it there.": "自動では何もダウンロードされません。そちらで監視してください。",
- "Enter a profile name.": "プロファイル名を入力してください。"
+ "Enter a profile name.": "プロファイル名を入力してください。",
+ "{0} refused the API key. Copy it again from Sonarr's Settings › General, then try again.": "{0} が API キーを拒否しました。Sonarr の Settings › General からもう一度コピーして再試行してください。",
+ "{0} answered with an error. Check its address and Sonarr's log, then try again. ({1})": "{0} がエラーを返しました。アドレスと Sonarr のログを確認して再試行してください。({1})",
+ "Sonarr returned an unexpected JSON reply": "Sonarr が予期しない JSON 応答を返しました",
+ "{0} answers with errors": "{0} がエラーを返しています",
+ "Not connected": "未接続",
+ "{0}: failing": "{0}: 失敗が続いています"
 }
