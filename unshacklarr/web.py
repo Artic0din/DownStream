@@ -1279,24 +1279,15 @@ def check_service(service: str, known: dict | None, where: str) -> list[dict] | 
     return known[service]
 
 
-SIGN_IN_OPTIONS = ("profile", "proxy", "no_proxy", "remote", "server")  # what picks the login and the server of a call
-
-
-def sign_in_params(dl: dict) -> dict:
-    """The download options a lookup on a service sends with it: its profile, proxy and server, nothing else."""
-    return {k: v for k, v in options.to_params(dl, options.dl_specs()).items() if k in SIGN_IN_OPTIONS}
-
-
 async def series_search(request):
     """A series looked up by name on its service, with its profile and proxy, for its URL; nothing downloaded."""
     body = await json_object(request)
     show, query = body.get("show") or {}, str(body.get("query") or "").strip()[:200]
     if not show.get("service") or not query:
         raise web.HTTPBadRequest(text="Pick a service and type a name first")
-    dl, _ = sonarr_sync.stacked(show, read_config())
-    params = sign_in_params(dl)
     try:
         backend = await asyncio.to_thread(sonarr_sync.backend_for, show["service"])
+        params = await asyncio.to_thread(sonarr_sync.sign_in_params, show, read_config(), backend)
         found = await asyncio.to_thread(backend.call, "POST", "/api/search", json={**params, "service": show["service"], "query": query})
     except UnshackleError as e:
         if re.search(r"not (supported|implemented)|NotImplemented", str(e), re.IGNORECASE):
@@ -2184,12 +2175,11 @@ def named_titles(links: list[dict], tmdb_id: int) -> list[dict]:
 def search_series_url(service: str, title: str, limited_raises: bool = False) -> str | None:
     """The series' address on its service when its search has exactly one result of that title. serve's limit
     raised when asked (a background pass then stops, rather than keep a search that was never made)."""
-    show = {"service": service}
-    dl, _ = sonarr_sync.stacked(show, read_config())
-    params = sign_in_params(dl)
     query = TITLE_QUALIFIER.sub("", title)
     try:
-        found = sonarr_sync.backend_for(service).call("POST", "/api/search", json={**params, "service": service, "query": query})
+        backend = sonarr_sync.backend_for(service)
+        params = sonarr_sync.sign_in_params({"service": service}, read_config(), backend)
+        found = backend.call("POST", "/api/search", json={**params, "service": service, "query": query})
     except UnshackleError as e:
         if limited_raises and getattr(e, "retry_after", 0):
             raise
@@ -5411,11 +5401,9 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
 
 def list_titles(show: dict) -> list[dict]:
     """The series' titles on its service, with its profile, proxy and service options: nothing downloaded."""
-    dl, own = sonarr_sync.stacked(show, read_config())
-    params = sign_in_params(dl)
-    if service := options.to_params(own, options.service_specs(sonarr_sync.service_entry(show["service"]))):
-        params["service_params"] = service
-    return sonarr_sync.backend_for(show["service"]).call("POST", "/api/list-titles", json={**params, "service": show["service"], "title_id": str(show["title"])})["titles"]
+    backend = sonarr_sync.backend_for(show["service"])
+    params = sonarr_sync.serve_params(show, read_config(), backend)
+    return backend.call("POST", "/api/list-titles", json={**params, "service": show["service"], "title_id": str(show["title"])})["titles"]
 
 
 SEASON_MAP_FROM = 3  # episodes listed, at least, for a season map to be suggested
@@ -5463,10 +5451,10 @@ def season_stem(titles: list) -> str:
 def page_of_season(show: dict, name: str, aired: int) -> dict | None:
     """A show of its own on the series' service for one of its seasons: one search result of that very name, not the
     series' own page, whose listing holds at least half of the season's aired episodes in one of its seasons."""
-    dl, _ = sonarr_sync.stacked(show, read_config())  # as search_series_url: the series' profile and proxy
-    params = sign_in_params(dl)
     try:
-        found = sonarr_sync.backend_for(show["service"]).call("POST", "/api/search", json={**params, "service": show["service"], "query": name})
+        backend = sonarr_sync.backend_for(show["service"])
+        params = sonarr_sync.sign_in_params(show, read_config(), backend)
+        found = backend.call("POST", "/api/search", json={**params, "service": show["service"], "query": name})
     except UnshackleError as e:
         print(f"Search {show['service']} for {name!r}: {no_credentials(e)}", flush=True)
         return None

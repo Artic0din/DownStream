@@ -3382,6 +3382,9 @@ def test_a_season_missing_from_its_service_is_found_on_another_and_kept(tmp_path
         web.seasons_elsewhere(show, {"id": 8, "title": "X"}, found)
 
     class Limited:  # the search itself at serve's limit: the pass stops, nothing kept as searched
+        def dl_config(self):
+            return {}
+
         def call(self, *a, **k):
             limited(None)
     monkeypatch.setattr(web, "search_series_url", search)
@@ -3493,7 +3496,7 @@ def test_a_country_title_finds_its_episode_and_a_number_saying_another_finds_not
               {"id": 21, "seasonNumber": 2, "episodeNumber": 1, "title": "Ghana"}, {"id": 22, "seasonNumber": 2, "episodeNumber": 2, "title": "Chili"},
               {"id": 31, "seasonNumber": 3, "episodeNumber": 1, "title": "Pérou"}, {"id": 32, "seasonNumber": 3, "episodeNumber": 2, "title": "TBA"},
               {"id": 99, "seasonNumber": 1, "episodeNumber": 9, "title": "France"}, {"id": 98, "seasonNumber": 2, "episodeNumber": 9, "title": "France"}]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "RMCP", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "RMCP", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     probed = web.probe_series({"service": "RMCP", "title": "x"}, 1)
@@ -3515,7 +3518,7 @@ def test_an_episode_named_by_the_first_of_its_stories_is_available_by_its_very_t
     # RBT on 9Now lists one episode, two stories, no date
     service = [{"type": "episode", "season": 5, "number": 166, "name": "Ep 166 Pretty Little Penny/Passed in Not Passed Out"}]
     sonarr = [{**e, "airDateUtc": f"{e['airDate']}T09:30:00Z"} for e in RBT_SONARR]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "NINE", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "NINE", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     probed = web.probe_series({"service": "NINE", "title": "x"}, 1)
@@ -3535,7 +3538,7 @@ def test_the_same_stories_in_another_order_are_the_episodes_very_title_and_alike
                {"type": "episode", "season": 4, "number": 9, "name": "Runaround / The Night Cap"}]
     sonarr = [{"id": 1, "seasonNumber": 12, "episodeNumber": 13, "title": "Mobbed/Night Shift", "airDate": "2012-06-28", "airDateUtc": "2012-06-28T09:00:00Z"},
               {"id": 2, "seasonNumber": 4, "episodeNumber": 7, "title": "The Run Around/Night Cap", "airDate": "2006-08-24", "airDateUtc": "2006-08-24T09:00:00Z"}]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     probed = web.probe_series({"service": "BINGE", "title": "x"}, 1)
@@ -3556,7 +3559,7 @@ def test_a_title_added_by_its_stories_does_not_change_how_the_other_episodes_are
                [(1, "Opening Night"), (2, "Last Call"), (3, "Case Closed"), (4, "Night Shift / Mobbed")]]
     sonarr = [{"id": n, "seasonNumber": 1, "episodeNumber": n, "title": name, "airDate": f"2020-01-0{n}", "airDateUtc": f"2020-01-0{n}T09:00:00Z"}
               for n, name in [(1, "Opening Night"), (2, "Last Call"), (3, "The Long Goodbye"), (4, "Mobbed/Night Shift")]]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {"tmdbId": 5})
     monkeypatch.setattr(web, "tmdb_key", lambda: "key")
     monkeypatch.setattr(web, "tmdb_episodes", lambda tmdb_id: [{"names": ["The Long Goodbye"], "air_date": "2020-01-03", "season": 1, "number": 3}])
@@ -3579,7 +3582,7 @@ def test_a_title_added_by_its_stories_does_not_hand_its_old_number_to_another_ep
                "airDate": "2020-01-01", "airDateUtc": "2020-01-01T09:00:00Z"},
               {"id": 2, "seasonNumber": 2, "episodeNumber": 13, "absoluteEpisodeNumber": 25, "title": "Mobbed / Night Shift",
                "airDate": "2020-04-01", "airDateUtc": "2020-04-01T09:00:00Z"}]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     probed = web.probe_series({"service": "BINGE", "title": "x"}, 1)
@@ -3590,7 +3593,7 @@ def test_a_title_added_by_its_stories_does_not_hand_its_old_number_to_another_ep
     service = [{"type": "episode", "season": 1, "number": 4, "name": "Night Shift / Mobbed"}]
     sonarr[:] = [{"id": n, "seasonNumber": 1, "episodeNumber": n, "title": name, "airDate": f"2020-01-0{n}", "airDateUtc": f"2020-01-0{n}T09:00:00Z"}
                  for n, name in [(4, "Something Else"), (5, "Another Thing"), (9, "Mobbed/Night Shift")]]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "BINGE", "cli_params": []}], "config": {}})
     moved = {9: {"service": "S01E04", "name": "Night Shift / Mobbed", "match": "title", "same": True}}
     assert web.probe_series({"service": "BINGE", "title": "x"}, 1)["available"] == moved
     # unless an episode was given that number by hand: then all stays as it was found before, and the title adds nothing
@@ -3619,7 +3622,7 @@ def test_an_episode_at_its_own_number_is_kept_when_its_title_only_differs_a_litt
     # the 12th episode of the series, numbered S02E01 by Sonarr: the service's S01E12 "France" is free, and nearly its title
     sonarr.append({"id": 20, "seasonNumber": 2, "episodeNumber": 1, "absoluteEpisodeNumber": 12, "title": "La France",
                    "airDate": "2003-05-01", "airDateUtc": "2003-05-01T09:00:00Z"})
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "NF", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "NF", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     available = web.probe_series({"service": "NF", "title": "x"}, 1)["available"]
@@ -3656,7 +3659,7 @@ def test_a_service_naming_episodes_in_another_language_is_matched_through_tmdb(t
     sonarr = [{"id": 200 + n, "seasonNumber": 2, "episodeNumber": n, "title": t, "airDate": f"1999-10-0{n}"} for n, t in
               [(1, "A Flight to Remember"), (2, "Mars University"), (3, "When Aliens Attack"), (4, "Fry & the Slurm Factory")]]
     sonarr += [{"id": 801, "seasonNumber": 8, "episodeNumber": 1, "title": "The One Amigo", "airDate": "2023-07-24"}]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "DSNP", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "DSNP", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {"tmdbId": 615})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     show = {"service": "DSNP", "title": "x", "season_offset": 3, "season_offset_from": 8}
@@ -3671,7 +3674,7 @@ def test_a_service_naming_episodes_in_another_language_is_matched_through_tmdb(t
     found = web.probe_series(show, 1)["available"]
     assert found[202] == {"service": "S02E02", "name": "L'Université martienne", "match": "title", "same": True}  # its French name on TMDB
     swapped = [{**t, "number": 5 - t["number"]} if t["season"] == 2 else t for t in service]  # the service's order reversed
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": swapped, "services": [{"tag": "DSNP", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": swapped, "services": [{"tag": "DSNP", "cli_params": []}], "config": {}})
     found = web.probe_series(show, 1)["available"]
     assert found[202]["service"] == "S02E03" and found[204]["service"] == "S02E01"  # the title wins over the number
 
@@ -3689,7 +3692,7 @@ def test_two_episodes_aired_the_same_day_keep_their_number_and_their_titles(tmp_
     sonarr = [{"id": 1100 + n, "seasonNumber": 11, "episodeNumber": n, "title": en, "airDate": "2026-08-03" if n < 3 else f"2026-08-1{n}"}
               for n, en, _ in pairs]
     tmdb = [{"names": [en, fr], "air_date": e["airDate"], "season": 11, "number": n} for (n, en, fr), e in zip(pairs, sonarr)]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "DSNP", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "DSNP", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {"tmdbId": 615})
     monkeypatch.setattr(web, "tmdb_key", lambda: "key")
     monkeypatch.setattr(web, "tmdb_episodes", lambda tmdb_id: tmdb)
@@ -3801,7 +3804,7 @@ def test_tvdbs_own_titles_in_your_language_match_a_service_that_numbers_nothing(
                [(1, "E1 Kad Merad"), (2, "Orelsan"), (3, "E6 Franck Dubosc"), (4, "Omar Sy")]]
     sonarr = [{"id": i, "seasonNumber": s, "episodeNumber": e, "title": "TBA", "airDate": f"2025-0{e}-01"}
               for i, (s, e) in enumerate([(4, 4), (4, 6), (5, 1), (3, 6)], start=10)]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "MLT", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "MLT", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {"tvdbId": 425943})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     monkeypatch.setattr(web, "tvdb_titles", lambda tvdb: {"S04E04": "Orelsan", "S04E06": "Frank Dubosc", "S05E01": "Kad Mérad", "S03E06": "Omar Sy"})
@@ -4670,7 +4673,7 @@ def test_an_anime_numbered_from_its_first_episode_is_found_by_its_absolute_numbe
                [(1, 1), (1, 2), (2, 3), (2, 4)]]
     sonarr = [{"id": i, "seasonNumber": s, "episodeNumber": e, "absoluteEpisodeNumber": a, "title": f"English {a}"}
               for i, (s, e, a) in enumerate([(1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4), (3, 1, 5)], start=10)]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "NF", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "NF", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {"tvdbId": 451479})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     monkeypatch.setattr(web, "tvdb_titles", lambda tvdb: {})
@@ -4991,6 +4994,9 @@ def test_an_episode_link_is_still_searched_beside_a_homepage_of_its_service(tmp_
     home = {"service": "TEN", "url": "https://10.com.au/press/x", "country": "AU", "found_by": "homepage"}
 
     class Backend:
+        def dl_config(self):
+            return {}
+
         def call(self, method, path, json=None, **_):
             return {"results": [{"title": "FBI True", "url": "https://10.com.au/fbi-true"}]}
 
@@ -5744,6 +5750,7 @@ def test_a_series_is_found_by_name_on_its_service(tmp_path, monkeypatch):
             raise web.UnshackleError("unshackle serve: Search is not supported by NF")
         return {"results": [{"id": "123", "title": "Show", "label": "SERIES", "description": "x" * 500, "url": "https://tf1/show"}, {"title": "no id"}]}
     monkeypatch.setattr(web.UNSHACKLE, "call", serve)
+    monkeypatch.setattr(web.UNSHACKLE, "dl_config", lambda: {})
     web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
 
     async def go():
@@ -5757,6 +5764,40 @@ def test_a_series_is_found_by_name_on_its_service(tmp_path, monkeypatch):
     assert found[0] == 200 and found[1]["results"] == [{"id": "123", "title": "Show", "label": "SERIES", "description": "x" * 240, "url": "https://tf1/show"}]
     assert asked[0] == {"profile": "alt", "service": "TF1", "query": "Show"}  # the series' own profile
     assert unsupported == (400, "NF can't be searched: paste the series' URL instead") and empty[0] == 400
+
+
+def test_searches_and_listings_sign_in_as_unshackle_yaml_says(tmp_path, monkeypatch):
+    # #326: serve does not apply unshackle.yaml's dl:, so a lookup sent without it used another account, or no proxy
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    asked = []
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, json=None, **_: asked.append(json) or {"results": [], "titles": []})
+    monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [])
+    monkeypatch.setattr(web.UNSHACKLE, "dl_config", lambda: {"profile": "yaml", "proxy": "http://yaml:3128", "remote": True, "server": "far",
+                                                             "TF1": {"no_proxy": True}})
+    web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
+
+    async def search():
+        async with TestClient(TestServer(web.app)) as client:
+            r = await client.post("/api/series/search", json={"show": {"service": "TF1", "options": {"--profile": "alt"}}, "query": "Show"},
+                                  headers={"X-Unshackle": "1"})
+            return r.status
+
+    assert asyncio.run(search()) == 200
+    web.list_titles({"service": "MLT", "title": "https://mlt/show"})
+    web.search_series_url("TF1", "Show")
+    web.page_of_season({"service": "MLT", "title": "https://mlt/show"}, "Show", 1)
+
+    assert [{k: v for k, v in p.items() if k not in ("service", "query", "title_id")} for p in asked] == [
+        {"profile": "alt", "no_proxy": True},
+        {"profile": "yaml", "proxy": "http://yaml:3128"},
+        {"profile": "yaml", "no_proxy": True},
+        {"profile": "yaml", "proxy": "http://yaml:3128"},
+    ]
 
 
 def test_other_servers_keep_their_key_hidden_and_ladders_are_checked(tmp_path, monkeypatch):
@@ -6194,6 +6235,9 @@ def test_an_episode_only_link_gives_way_to_the_series_found_by_its_title(tmp_pat
         def __init__(self, results=None, error=None):
             self.results, self.error, self.asked = results or [], error, []
 
+        def dl_config(self):
+            return {}
+
         def call(self, method, path, json=None, **_):
             self.asked.append(json)
             if self.error:
@@ -6239,6 +6283,9 @@ def test_a_hayu_episode_link_gives_way_to_the_show_found_by_its_title(tmp_path, 
         """
 
     class Backend:
+        def dl_config(self):
+            return {}
+
         def call(self, method, path, json=None, **_):
             return {"results": [{"title": "The Real Housewives of London", "url": "https://www.hayu.com/show/630020136307"}]}
 
@@ -6295,6 +6342,9 @@ def test_a_channel_listing_routes_to_the_brands_own_service(tmp_path, monkeypatc
     class Backend:
         def __init__(self, results):
             self.results, self.asked = results, []
+
+        def dl_config(self):
+            return {}
 
         def call(self, method, path, json=None, **_):
             self.asked.append(json)
@@ -6356,6 +6406,9 @@ def test_audio_described_and_auslan_editions_are_never_filled_in(tmp_path, monke
     assert kept == [main] and web.brand_fallbacks(kept, kept, domains) == []
     # A service that can search finds the show itself by its title: that link is shown, as a normal suggestion.
     class Backend:
+        def dl_config(self):
+            return {}
+
         def call(self, method, path, json=None, **_):
             return {"results": [{"title": "Strife", "url": "https://binge.com.au/en-AU/show-detail/strife/ArticleId:9/9"}]}
     monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 1, "title": "Strife"}])
@@ -6374,6 +6427,9 @@ def test_audio_described_and_auslan_editions_are_never_filled_in(tmp_path, monke
     assert web.accessible_edition("https://binge.com.au/en-AU/show-detail/audio%2Ddescription-strife/ArticleId:1/1")
     # A title search that also finds the edition under the same title still picks the show itself.
     class Both:
+        def dl_config(self):
+            return {}
+
         def call(self, method, path, json=None, **_):
             return {"results": [{"title": "Strife", "url": "https://binge.com.au/en-AU/show-detail/audio-description-strife/A:1/1"},
                                 {"title": "Strife", "url": "https://binge.com.au/en-AU/show-detail/strife/A:9/9"}]}
@@ -7561,7 +7617,7 @@ def test_a_flat_brand_page_is_matched_by_title_and_offered_no_season_map(tmp_pat
     sonarr = [ep(81, 8, 1, "Stalkers: Episode 1", "2025-02-01T21:00:00Z"), ep(82, 8, 2, "Stalkers: Episode 2", "2025-02-08T21:00:00Z"),
               ep(91, 9, 1, "Rape on Trial: Episode 1", "2025-11-01T21:00:00Z"), ep(92, 9, 2, "Rape on Trial: Episode 2", "2025-11-08T21:00:00Z"),
               ep(93, 9, 3, "Meet the Shoplifters", "2026-01-10T21:00:00Z"), ep(101, 10, 1, "Fallen Women", "2026-09-20T21:00:00Z")]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "iP", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "iP", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     found = web.probe_series({"service": "iP", "title": "https://www.bbc.co.uk/iplayer/episodes/b048vy8l"}, 1)
@@ -7670,6 +7726,9 @@ def test_a_season_missing_from_the_page_is_offered_the_show_its_titles_name(tmp_
     searched = []
 
     class Serve:
+        def dl_config(self):
+            return {}
+
         def call(self, method, path, json=None):
             searched.append(json["query"])
             return {"results": [{"id": "x", "url": "https://sbs/apollo-has-fallen", "title": "Apollo Has Fallen"},
@@ -7731,7 +7790,7 @@ def test_words_alike_in_two_languages_do_not_make_a_service_speak_ours(tmp_path,
     en2 = ["Secret", "Rivalry", "Passion", "Danger", "Retirement", "Neighbors", "Pride", "Debt", "Errands", "Wedding", "Legacy", "Uncle Sam", "Surprise"]
     service = [{"type": "episode", "season": s, "number": i + 1, "name": n} for s, names in ((1, fr), (2, fr2)) for i, n in enumerate(names)]
     sonarr = [{"id": s * 100 + i + 1, "seasonNumber": s, "episodeNumber": i + 1, "title": n} for s, names in ((1, en), (2, en2)) for i, n in enumerate(names)]
-    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "DSNP", "cli_params": []}]})
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": service, "services": [{"tag": "DSNP", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
     monkeypatch.setattr(web, "tvdb_titles", lambda tvdb: {})

@@ -3680,11 +3680,103 @@ def title_key(text: str) -> str:
     return re.sub(r"^the ", "", t)
 
 
+def _drop_yaml_proxy(value) -> bool:
+    try:
+        return urlparse(str(value)).username == "***"
+    except ValueError:
+        return True
+
+
+def sign_in_params(show: dict, config: dict, backend: Unshackle) -> dict:
+    """What picks a lookup's login and server: the series' profile, proxy and relay, over the profile and proxy of
+    unshackle.yaml's dl: (serve does not apply it). Its remote and server are not taken: only the series relays a lookup."""
+    try:
+        raw_dl = backend.dl_config()
+        dl_config = raw_dl if isinstance(raw_dl, dict) else {}
+    except UnshackleError as e:
+        if getattr(e, "retry_after", None):
+            raise
+        dl_config = {}
+    except (requests.RequestException, ValueError, KeyError):
+        dl_config = {}
+    specs = options.dl_specs()
+    by_flag = {s["flag"]: s.get("name") or options.name_of(s["flag"]) for s in specs} | {
+        s["short"]: s.get("name") or options.name_of(s["flag"]) for s in specs if s.get("short")
+    }
+    wanted = ("profile", "proxy", "no_proxy", "remote", "server")
+    yaml_wanted = ("profile", "proxy", "no_proxy")
+    yaml_global_raw = {k: v for k, v in dl_config.items() if not isinstance(v, dict)}
+    yaml_service_raw = dl_config.get(show["service"]) if isinstance(dl_config.get(show["service"]), dict) else {}
+    params: dict[str, object] = {}
+    proxy_winner: str | None = None
+    for raw in (yaml_global_raw, yaml_service_raw):
+        converted = {k: v for k, v in options.from_dl_config(raw, "").items() if k in yaml_wanted}
+        layer_no_proxy = bool(converted.get("no_proxy"))
+        layer_proxy = False
+        for k in yaml_wanted:
+            if k in raw and raw[k] in (None, False, ""):
+                params.pop(k, None)
+                continue
+            if k not in converted:
+                continue
+            if k == "proxy":
+                if _drop_yaml_proxy(converted[k]):
+                    params.pop("proxy", None)
+                    continue
+                if layer_no_proxy:
+                    continue
+                layer_proxy = True
+            elif k == "no_proxy" and not converted[k]:
+                params.pop("no_proxy", None)
+                continue
+            params[k] = converted[k]
+        if layer_no_proxy:
+            proxy_winner = "no_proxy"
+        elif layer_proxy:
+            proxy_winner = "proxy"
+    service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
+    for layer in (config.get("defaults") or {}, service_opts, show.get("options") or {}):
+        if not isinstance(layer, dict):
+            continue
+        layer_by_name: dict[str, tuple[str, object]] = {}
+        for flag, value in layer.items():
+            name = by_flag.get(flag) or options.name_of(flag)
+            if name in wanted:
+                layer_by_name[name] = (flag, value)
+        layer_flags: dict[str, object] = {}
+        for name, (flag, value) in layer_by_name.items():
+            if value in (None, False, ""):
+                params.pop(name, None)
+            else:
+                layer_flags[flag] = value
+        converted = options.to_params(layer_flags, specs)
+        layer_no_proxy = bool(converted.get("no_proxy"))
+        layer_proxy = False
+        for k in wanted:
+            if k not in converted:
+                continue
+            if k == "proxy" and layer_no_proxy:
+                continue
+            params[k] = converted[k]
+            if k == "proxy" and converted[k]:
+                layer_proxy = True
+        if layer_no_proxy:
+            proxy_winner = "no_proxy"
+        elif layer_proxy:
+            proxy_winner = "proxy"
+    if params.get("no_proxy") and "proxy" in params:
+        if proxy_winner == "proxy":
+            params.pop("no_proxy", None)
+        else:
+            params.pop("proxy", None)
+    return params
+
+
 def serve_params(show: dict, config: dict, backend: Unshackle | None = None) -> dict:
-    """A search's or listing's options: the series' profile, proxy and service options, as a download has them."""
-    dl, own = stacked(show, config)
-    params = {k: v for k, v in options.to_params(dl, options.dl_specs()).items() if k in ("profile", "proxy", "no_proxy", "remote", "server")}
-    if service := options.to_params(own, options.service_specs(service_entry(show["service"], config, backend))):
+    """A search's or listing's options: its sign-in options and the series' service options, as a download has them."""
+    backend = backend or backend_for(show["service"], config)
+    params = sign_in_params(show, config, backend)
+    if service := options.to_params(stacked(show, config)[1], options.service_specs(service_entry(show["service"], config, backend))):
         params["service_params"] = service
     return params
 
@@ -3707,7 +3799,8 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
     if not pasted and not manual and time.time() - float(missed.get("at") or 0) < PROGRAMME_RETRY:
         raise Unmatched(missed.get("why") or "Not found on the service")  # searched less than a day ago: not again yet
     try:
-        return find_programme(show, ep, config, key, sxxeyy, pasted, backend_for(show["service"], config), serve_params(show, config))
+        backend = backend_for(show["service"], config)
+        return find_programme(show, ep, config, key, sxxeyy, pasted, backend, serve_params(show, config, backend))
     except Unmatched as e:
         if not pasted:
             with jobs_lock:

@@ -34,6 +34,9 @@ class Serve:
     def services(self):
         return [{"tag": "RTLP", "cli_params": []}, {"tag": "MLT", "cli_params": []}]
 
+    def dl_config(self):
+        return {}
+
     def call(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs.get("json")))
         self.timeouts.append(kwargs.get("timeout"))
@@ -846,18 +849,32 @@ def test_remote_and_server_are_taken_out_of_every_request(check):
     assert check.serve.calls and all("remote" not in p and "server" not in p for _, _, p in check.serve.calls)
 
 
+def test_every_request_signs_in_as_unshackle_yaml_says_but_never_relays(check, monkeypatch):
+    # #326: a check sent without unshackle.yaml's dl: profile and proxy could fail a service its downloads reach
+    monkeypatch.setattr(check.serve, "dl_config", lambda: {"profile": "yaml", "proxy": "http://yaml:3128", "remote": True, "server": "far",
+                                                           "RTLP": {"no_proxy": True}})
+
+    check.run_check(NOW)
+
+    sent = {(p["service"], p.get("profile"), p.get("proxy"), p.get("no_proxy")) for _, _, p in check.serve.calls}
+    assert sent == {("RTLP", "yaml", None, True), ("MLT", "yaml", "http://yaml:3128", None)}
+    assert all("remote" not in p and "server" not in p for _, _, p in check.serve.calls)
+
+
 @responses.activate
 def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     (tmp_path / "config.yaml").write_text("series:\n  111: {service: RTLP, title: show-1}\n  222: {service: MLT, title: show-2}\nnotifications: {urls: []}\n")
     from unshacklarr import servicecheck
     check = importlib.reload(servicecheck)
-    monkeypatch.setattr(sync.UNSHACKLE, "services", types.MethodType(sync.Unshackle.services, sync.UNSHACKLE))  # not load()'s fake
+    for name in ("services", "dl_config"):  # not load()'s fakes
+        monkeypatch.setattr(sync.UNSHACKLE, name, types.MethodType(getattr(sync.Unshackle, name), sync.UNSHACKLE))
     sync.UNSHACKLE.configure({"unshackle_mode": "remote", "unshackle_url": "http://serve:8888", "unshackle_api_key": "k" * 40})
     monkeypatch.setattr(sync, "sonarr_series", lambda wanted, keep=3600: {t: {"title": "Show"} for t in wanted})
     monkeypatch.setattr(sync, "notify", lambda *a, **k: True)
     monkeypatch.setattr(sync, "slot_active", {})
     responses.add(responses.GET, "http://serve:8888/api/services", json={"services": [{"tag": "RTLP", "cli_params": []}, {"tag": "MLT", "cli_params": []}]})
+    responses.add(responses.GET, "http://serve:8888/api/config", json={"config": {"dl": {"profile": "yaml"}}})
     responses.add(responses.POST, "http://serve:8888/api/search", json={"results": [{"title": "Show", "id": "show-1"}]})
     responses.add(responses.POST, "http://serve:8888/api/list-titles", json={"titles": TITLES})
     responses.add(responses.POST, "http://serve:8888/api/list-tracks", json=TRACKS)
@@ -866,5 +883,6 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
 
     assert {tag: r["ok"] for tag, r in done["services"].items()} == {"RTLP": True, "MLT": True}
     asked = {(call.request.method, urlparse(call.request.url).path) for call in responses.calls}
-    assert asked == {("GET", "/api/services"), ("POST", "/api/search"), ("POST", "/api/list-titles"), ("POST", "/api/list-tracks")}
+    assert asked == {("GET", "/api/services"), ("GET", "/api/config"), ("POST", "/api/search"), ("POST", "/api/list-titles"), ("POST", "/api/list-tracks")}
     assert not [path for _, path in asked if path.startswith(("/api/session", "/api/download", "/api/remote", "/api/cdm"))]
+    assert all(json.loads(call.request.body)["profile"] == "yaml" for call in responses.calls if call.request.method == "POST")

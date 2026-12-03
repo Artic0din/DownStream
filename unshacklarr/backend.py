@@ -377,28 +377,33 @@ class Unshackle:
         self._services: tuple[float, list] = (0.0, [])
         self._remote: tuple[float, list] = (0.0, [])
         self._config: tuple[float, dict] = (0.0, {})
-        self._down: tuple[float, UnshackleError | None] = (0.0, None)
+        self._down: dict[str, tuple[float, UnshackleError]] = {}
+        self._cache_lock = threading.Lock()
         self.proxy_refused = ""  # when serve last refused its proxies to this key (Unshackle 6, no server_proxy)
 
     def configure(self, settings: dict) -> None:
         self.settings = settings
         self._services = (0.0, [])
         self._remote = (0.0, [])
-        self._config = (0.0, {})
-        self._down = (0.0, None)
+        with self._cache_lock:
+            self._config = (0.0, {})
+            self._down = {}
         self.local.failed = None  # settings or unshackle.yaml changed: a start is worth another try
 
-    def cached_get(self, path: str) -> dict:
-        """A GET whose answer is kept: an unreachable serve is said at once for a minute, instead of each call (the
-        page's state asks for the services three times) waiting for the connection to time out (5 s) again."""
-        at, error = self._down
+    def cached_get(self, path: str, *, cache_404: bool = False) -> dict:
+        """A GET whose answer is kept: an unreachable endpoint is said at once for a minute, instead of each call
+        waiting for the connection to time out (5 s) again, without poisoning unrelated endpoints."""
+        down = self._down
+        at, error = down.get(path, (0.0, None))
         if error and time.monotonic() - at < 60:
             raise error
         try:
-            return self.call("GET", path)
+            payload = self.call("GET", path)
+            down.pop(path, None)
+            return payload
         except UnshackleError as e:
-            if "unreachable" in str(e):
-                self._down = (time.monotonic(), e)
+            if "unreachable" in str(e) or (cache_404 and getattr(e, "status", None) == 404):
+                down[path] = (time.monotonic(), e)
             raise
 
     def logins(self) -> list[dict]:
@@ -575,7 +580,8 @@ class Unshackle:
 
     def dl_config(self) -> dict:
         """The `dl:` section of its unshackle.yaml (secrets redacted), kept 10 minutes."""
-        return self.config().get("dl") or {}
+        dl = self.config().get("dl")
+        return dl if isinstance(dl, dict) else {}
 
     def cdm_config(self) -> dict:
         """The `cdm:` section of its unshackle.yaml: the device each service decrypts with, and the default."""
@@ -583,10 +589,18 @@ class Unshackle:
 
     def config(self) -> dict:
         """Its unshackle.yaml (secrets redacted), kept 10 minutes."""
-        fetched, config = self._config
+        with self._cache_lock:
+            fetched, config = self._config
+            down = self._down
         if not fetched or time.monotonic() - fetched > 600:
-            config = self.cached_get("/api/config")["config"] or {}
-            self._config = (time.monotonic(), config)
+            payload = self.cached_get("/api/config", cache_404=True)
+            if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
+                return {}
+            config = payload["config"]
+            now = time.monotonic()
+            with self._cache_lock:
+                if self._down is down:
+                    self._config = (now, config)
         return config
 
     def relayed(self, payload: dict) -> dict:
