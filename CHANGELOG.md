@@ -56,6 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Kept background browsing and search from starting device pairing when Unshackle allows headless requests to continue.
 - Reported a Paramount+ episode config or first-page section outage as an error naming the failure instead of "no titles" when no fallback config completes cleanly, while keeping empty listings for shows whose requests all succeed with no items (#455).
 - Added a 10-second HTTP request timeout to Hayu's TV device-pairing poll so a stalled connection times out and lets the next poll retry instead of hanging indefinitely (#459).
 - Made Disney+ bare-slug Explore search raise the HTTP error on non-OK replies (such as 401, 429, or 503) instead of reporting outages or rejected tokens as "title not found" (#456).

@@ -32,6 +32,15 @@ def test_user_presence_check_raises_the_core_error_for_a_real_no_user_bridge() -
         ensure_user_present(NoUserBridge())
 
 
+def test_user_presence_check_still_rejects_when_the_bridge_allows_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+
+    monkeypatch.setattr(NoUserBridge, "ensure_active", lambda self: None)
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        ensure_user_present(NoUserBridge())
+
+
 def test_user_presence_check_allows_interactive_and_bridgeless_runs() -> None:
     class InteractiveBridge:
         def ensure_active(self) -> None:

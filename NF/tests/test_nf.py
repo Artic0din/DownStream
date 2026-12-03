@@ -167,6 +167,8 @@ def make_service(*responses: FakeResponse, msl: FakeMsl | None = None) -> NF:
     service.session = FakeSession(*responses)
     service.log = logging.getLogger("test.nf")
     service.config = config()
+    service.default_language = None
+    service.default_country = None
     service.cdm = FakeCdm()
     service._playback = WebPlayback(
         msl=msl if msl is not None else FakeMsl(),  # type: ignore[arg-type]
@@ -1936,7 +1938,7 @@ def test_get_titles_requests_metadata_in_the_service_default_language(
     assert service.session.calls[0][1]["params"]["languages"] == expected
 
 
-def test_get_titles_cached_separates_languages_on_pre49_runtime(
+def test_get_titles_cached_separates_languages(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
@@ -1952,12 +1954,16 @@ def test_get_titles_cached_separates_languages_on_pre49_runtime(
         svc.cache_dir = tmp_path / "NF"
         svc.log = logging.getLogger("NF")
         svc.config["default_language"] = lang
+        svc.default_language = lang
         return svc
 
     en_svc = build("en-AU", "The Movie")
+    en_repeat = build("en-AU", "Unexpected network title")
     de_svc = build("de", "Der Film")
 
     assert en_svc.get_titles_cached()[0].name == "The Movie"
+    assert en_repeat.get_titles_cached()[0].name == "The Movie"
+    assert not en_repeat.session.calls
     assert de_svc.get_titles_cached()[0].name == "Der Film"
     assert len(de_svc.session.calls) == 1
 

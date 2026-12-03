@@ -62,9 +62,8 @@ class ActivityBridge(Protocol):
 def _ensure_user_active(bridge: ActivityBridge) -> None:
     """Raise only when an interactive run has been cancelled.
 
-    The API serves list and search requests with NoUserBridge, which raises from
-    ensure_active() by design: a request with no user cannot be cancelled, so its
-    answer is not a cancellation signal.
+    The API serves list and search requests with NoUserBridge. Older Unshackle
+    versions raise a no-user error from ensure_active() for these requests.
     """
     if type(bridge).__name__ == "NoUserBridge":
         return
@@ -77,10 +76,10 @@ def ensure_user_present(bridge: ActivityBridge | None) -> None:
     A request served by NoUserBridge cannot show a pairing code, so asking the
     provider for one would only leave an unused device registration behind.
     """
-    if bridge is None:
-        return
     if type(bridge).__name__ == "NoUserBridge":
-        bridge.ensure_active()
+        from unshackle.core.api.input_bridge import NO_USER_MESSAGE
+
+        raise RuntimeError(NO_USER_MESSAGE)
 
 
 def _canonical_session_path(session_path: Path) -> Path:
