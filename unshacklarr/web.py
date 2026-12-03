@@ -5586,13 +5586,17 @@ def probe_one(show: dict, series_id: int, title: str, seasons: dict | None) -> d
             del available[id_]
         available[match["episodeId"]] = by_its_title(key, match)
     checks = []
+    owned = {a["service"] for a in available.values()}
+    owned_base = {key.split(".")[0] for key in owned}
     for e in checked:  # as the sync and the Episodes tab find them: by title too, not by number alone (by mj23au)
         sxxeyy = f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}"
         theirs = sonarr_sync.service_episode(show, e["seasonNumber"], e["episodeNumber"])
         if have := available.get(e["id"]):
             theirs, hit = have["service"], by_key.get(have["service"]) or {"name": have.get("name")}
         else:
-            hit = by_key.get(theirs or "")
+            key = theirs or ""
+            taken = (key in owned_base) if "." not in key else (key in owned or key.split(".")[0] in owned)
+            hit = None if taken else by_key.get(key)
         checks.append({
             "sxxeyy": sxxeyy, "service": theirs, "aired": e["airDateUtc"] <= now, "air": e["airDateUtc"], "hasFile": e.get("hasFile"),
             "found": bool(hit), "name": (hit or {}).get("name"), "file": f"{dots(name)}.{sxxeyy}….mkv" if name else None,

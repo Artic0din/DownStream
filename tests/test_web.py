@@ -7442,6 +7442,33 @@ def test_a_flat_brand_page_is_matched_by_title_and_offered_no_season_map(tmp_pat
     assert web.same_title("the ambush part 2", "the ambush part 2") and web.same_title("fallen women", "fallen women")
 
 
+def test_a_check_finds_nothing_at_a_number_another_episode_has(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    service = [{"type": "episode", "season": 2, "number": 1, "name": "Opening Night"}]
+    ep = lambda s, n, title: {"id": s * 100 + n, "seasonNumber": s, "episodeNumber": n, "title": title, "airDateUtc": f"2020-0{s}-0{n}T09:00:00Z"}
+    sonarr = [ep(2, 1, "Unrelated Case"), ep(2, 2, "Opening Night")]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    checks = lambda show: {c["sxxeyy"]: (c["service"], c["found"], c["name"])
+                           for c in web.probe_series({"service": "BINGE", "title": "x", **show}, 1)["checks"]}
+    assert checks({}) == {"S02E01": ("S02E01", False, None), "S02E02": ("S02E01", True, "Opening Night")}
+    # title matching claims the whole S02E01 code, so a fallback to its split part S02E01.2 is not found
+    service[:] = [{"type": "episode", "season": 2, "number": 1, "part": p, "name": n} for p, n in ((1, "Opening Night"), (2, "Encore"))]
+    assert checks({"episode_map": {"S02E01": "S02E01.2"}})["S02E01"] == ("S02E01.2", False, None)
+    # when another episode owns a split part, the whole S02E01 fallback is not found, while a distinct sibling part still is
+    service[0]["name"] = "Cold Open"
+    sonarr.append(ep(3, 1, "Season Premiere"))
+    found = checks({"episode_map": {"S03E01": "S02E01.2"}})
+    assert found["S02E01"] == ("S02E01", False, None) and found["S03E01"] == ("S02E01.2", True, "Encore")
+    siblings = checks({"episode_map": {"S03E01": "S02E01.1", "S02E01": "S02E01.2"}})
+    assert siblings["S03E01"] == ("S02E01.1", True, "Cold Open") and siblings["S02E01"] == ("S02E01.2", True, "Encore")
+
+
 def test_a_season_on_a_page_of_its_own_is_listed_from_there(tmp_path, monkeypatch):
     # By mj23au: Has Fallen on SBS. Each page is listed for its own season; S02 isn't looked for on Paris's page (nor
     # offered a season map for it), and is found on Apollo's as its S01
