@@ -128,7 +128,6 @@ function renderSettings() {
   renderSonarrState();
   $("#downloads-input").placeholder = "In DownStream's settings folder";
   showMode();
-  $("#tmdb-hint").replaceChildren(...tmdbHint());
   $("#countries").value = S.config.tmdb_countries.join(", ");
   renderRegion();
   renderBackups();
@@ -142,6 +141,7 @@ function renderSettings() {
   $("#debug-mode").checked = set.debug === true;
   renderHistory();
 }
+$("#tmdb-hint").replaceChildren(...tmdbHint());  // on the page before the settings come: what is under it stays put
 $("#debug-mode").onchange = (e) => { S.config.settings.debug = e.target.checked; renderHistory(); dirty(); };
 /* Activity history: how much is kept now, against the limits; debug said plainly, since it fills the logs. */
 let hsCards = null;

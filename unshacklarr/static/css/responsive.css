@@ -189,6 +189,12 @@
 .tools-box summary.ok { color: var(--ok); } .tools-box summary.bad { color: var(--err); font-weight: 600; }
 
 .skeleton { aspect-ratio: 2 / 3; border-radius: var(--radius-tile); background: var(--well); animation: skel 1.6s ease-in-out infinite; }
+/* a list loading keeps its place: its status, then grey rows about as tall as the list, so what is under it stays put */
+:is(#sv-list, #cdm-list) > .loading, #u-status > .loading.loading-hold { display: flex; flex-wrap: wrap; }
+:is(#sv-list, #cdm-list) > .loading::after, #u-status > .loading.loading-hold::after { content: ""; flex: 1 0 100%; height: 40rem; border-radius: var(--radius-tile);
+  background: repeating-linear-gradient(var(--well) 0 3.5rem, transparent 0 4.25rem); animation: skel 1.6s ease-in-out infinite; }
+#u-status > .loading.loading-hold::after { height: 16rem; }
+:is(#sv-list, #cdm-list):has(> :is(.failed, .muted)) { min-height: 40rem; align-content: start; align-items: start; }  /* failed or empty loads keep their place so nothing below jumps */
 @keyframes skel { 50% { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { .skeleton { animation: none; } }  /* --panel on the page ground was 1.08:1 in light: the boxes were near-invisible */
 .empty { grid-column: 1 / -1; padding: 40px 0; color: var(--muted); max-width: 60ch; }

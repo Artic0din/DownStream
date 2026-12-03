@@ -185,7 +185,7 @@
           <div class="sx-id"><h3>Unshackle</h3><p id="ux-where"></p></div>
           <div class="sx-state" id="ux-state"><span class="dot"></span><span><b>Checking…</b><small></small></span></div>
           <div class="sx-actions"><button class="btn small" id="unshackle-test">Test the connection</button><span class="ux-run" id="ux-run"></span><button class="btn small" id="uy-open" type="button">Edit unshackle.yaml</button></div>
-          <div class="ux-more" id="u-status"></div>
+          <div class="ux-more" id="u-status"><div class="loading loading-hold" role="status"><span class="spinner" aria-hidden="true"></span>Checking Unshackle…</div></div>
         </section>
         <section class="sx-card">
           <div class="sx-head"><div><h4>How it runs</h4></div></div>
@@ -385,7 +385,7 @@
           <div class="sx-actions"><button class="btn small" id="sv-check" type="button">Check now</button></div>
         </section>
         <section class="sx-card sv-card">
-          <div id="sv-list"></div>
+          <div id="sv-list"><div class="loading" role="status"><span class="spinner" aria-hidden="true"></span>Checking the services…</div></div>
           <p class="muted" id="sv-note"></p>
         </section>
         <div class="sx-card">
@@ -400,7 +400,7 @@
           <div class="sx-actions"><span id="cdm-hero-test"></span><button class="btn small" id="cdm-add">Add a device</button><input type="file" id="cdm-file" accept=".wvd,.prd" hidden></div>
           <div class="ux-more" id="cdm-alerts"></div>
         </section>
-        <div id="cdm-list" class="sx"></div>
+        <div id="cdm-list" class="sx"><div class="loading" role="status"><span class="spinner" aria-hidden="true"></span>Reading Unshackle's CDMs…</div></div>
         </div>
       </div>
       <div class="set-sec sx" data-sec="notifications" hidden>

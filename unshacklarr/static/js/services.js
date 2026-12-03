@@ -272,6 +272,7 @@ function renderServices() {
   const active = document.activeElement;
   const focusedRow = active?.matches?.(".sv-row") && box.contains(active) ? active : null;
   const rowPosition = focusedRow?.getBoundingClientRect();
+  const cdm = $("#cdm-sec"), cdmTop = cdm && typeof scrollY === "number" && scrollY > 0 ? cdm.getBoundingClientRect().top : null;
   const draw = () => box.replaceChildren(...locked, ...(models.length ? [table] : [el("p", { className: "muted", textContent: "No service is known yet. Unshackle lists them once it answers." })]));
   if (focusedRow) keepFocus(box, draw); else draw();
   if (activePromptReused) activePrompt.focus();
@@ -290,6 +291,10 @@ function renderServices() {
   // A refresh can reorder the focused row without changing the user's place in it.
   if (rowPosition && rowPosition.bottom > 0 && rowPosition.top < innerHeight && document.activeElement.id === focusedRow.id) {
     scrollBy({ top: document.activeElement.getBoundingClientRect().top - rowPosition.top });
+  } else if (cdmTop !== null && cdmTop >= 0 && cdmTop < innerHeight) {
+    // Deep-linked to Devices while Services grows above it: keep Devices at the same viewport offset before paint.
+    const shift = cdm.getBoundingClientRect().top - cdmTop;
+    if (shift) scrollBy({ top: shift });
   }
   revealService();
 }
@@ -316,7 +321,7 @@ function revealService() {
   if (settingsJump?.ready && settingsJump.target?.service) applySettingsJump(settingsJump);
 }
 async function loadServices() {
-  if (!servicesDrawn) $("#sv-list").replaceChildren(loading("Checking the services…"));
+  if (!servicesDrawn && !$("#sv-list > .loading")) $("#sv-list").replaceChildren(loading("Checking the services…"));
   const [status, cookies, checks] = await Promise.allSettled([api("/api/status?auth=1"), api("/api/cookies"), api("/api/service-checks")]);
   if (checks.status === "fulfilled") S.serviceChecks = checks.value;
   if (status.status === "fulfilled") renderHealth(status.value);

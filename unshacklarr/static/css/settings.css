@@ -151,7 +151,7 @@ input[type=checkbox].switch:checked { background: var(--accent); border-color: v
   padding-block-end: var(--sp-2); border-bottom: 1px solid var(--line); }
 .sx-id { min-width: 0; }
 .sx-id h3 { margin: 0; font-size: var(--fs-title3); }
-.sx-id p { margin: 2px 0 0; color: var(--muted); font: var(--fs-sub) ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.sx-id p { margin: 2px 0 0; min-height: 1lh; color: var(--muted); font: var(--fs-sub) ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }  /* its line held before the address comes */
 .sx-state { display: flex; align-items: center; gap: var(--sp-2-5); min-width: 0; }
 .sx-state:has(b:empty):has(small:empty) { visibility: hidden; }
 .sx-state .dot { width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--muted); }
@@ -247,7 +247,7 @@ input[type=checkbox].switch:checked { background: var(--accent); border-color: v
   .sx-grid { grid-template-columns: minmax(0, 1fr); } .sx-grid .field:only-child { max-width: none; }
 }
 @media (max-width: 700px) {
-  .sx-subhead .sx-actions { flex-basis: 100%; margin-inline-start: 0; }
+  .sx-subhead :is(.sx-state, .sx-actions) { flex-basis: 100%; margin-inline-start: 0; }  /* the state on its own row, whatever its length: a longer one does not move under the title */
 }
 .lang-corner { position: fixed; top: max(var(--sp-3-5), env(safe-area-inset-top)); right: max(var(--sp-3-5), env(safe-area-inset-right)); z-index: 102; }
 .lang-btn { display: flex; align-items: center; gap: var(--sp-2); padding: 7px var(--sp-3) 7px var(--sp-2-5); border: 1px solid var(--line); border-radius: var(--radius-pill);

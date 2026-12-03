@@ -157,6 +157,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)
 - **An episode queued in two Sonarr instances under the same episode id has a queued card in each.** Activity listed
   and counted only one, so the other could not be cancelled, and stopping one job or queuing the episode again could
   take the other's card. Each card can now be cancelled on its own, from Activity or the API, before and after a
