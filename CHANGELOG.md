@@ -192,6 +192,7 @@ Every change worth knowing, newest first. The format follows
 - Restored 44 px input heights on touch in the Series drawer settings.
 - Made Escape dismiss a tooltip without also closing the Series drawer or Inbox.
 - Restored translations for the device picker and other short labels that name a service.
+- Translated Inbox notifications in full: what happened, every line of the message (long paths and links included) and a job's grouped episodes no longer stay in English. (#391)
 - Restored the Activity view from browser history even when the same jump opened or closed the Inbox.
 - Stopped browser Back and Forward from focusing a Settings row when arriving from another tab.
 - Kept same-number episodes from different series in Catch up history, including in search and Failed.

@@ -63,6 +63,7 @@
  "Again:": "Confirmer:",
  "Aired": "Diffusé",
  "Aired {0}, still not on {1}{2}.": "Diffusé le {0}, toujours absent de {1}{2}.",
+ "still not on {0}{1}.": "toujours absent de {0}{1}.",
  "All": "Tous",
  "All services": "Tous les services",
  "All services ({0})": "Tous les services ({0})",

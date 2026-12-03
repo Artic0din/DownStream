@@ -61,6 +61,7 @@
  "Again:": "Wiederholen:",
  "Aired": "Ausgestrahlt",
  "Aired {0}, still not on {1}{2}.": "Ausgestrahlt am {0}, noch nicht bei {1}{2}.",
+ "still not on {0}{1}.": "noch nicht bei {0}{1}.",
  "All": "Alle",
  "All services": "Alle Dienste",
  "All services ({0})": "Alle Dienste ({0})",

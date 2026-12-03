@@ -1848,9 +1848,7 @@
  ],
  "Open the series": [],
  "Open the whole list": [],
- "Open {0}": [
-  "g.name"
- ],
+ "Open {0}": [],
  "Open: {0}": [
   "action['url']"
  ],
@@ -3538,6 +3536,7 @@
  "started by hand": [],
  "status": [],
  "step": [],
+ "still not on {0}{1}.": [],
  "stopped": [],
  "subtitles asked for are missing ({0}): downloading again {1}": [
   "cause[:120]",
@@ -4406,9 +4405,7 @@
  "{0} · in the queue": [
   "svcName(c.service)"
  ],
- "{0} · job": [
-  "g.kind"
- ],
+ "{0} · job": [],
  "{0} · not on {1}": [],
  "{0} · replaced below for this series": [
   "src"

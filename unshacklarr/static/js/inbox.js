@@ -21,6 +21,17 @@ function linkified(text) {
   return String(text || "").split(/(https:\/\/[^\s<>"]+[^\s<>".,;:!?)])/).map((part, i) =>
     i % 2 ? el("a", { href: part, target: "_blank", rel: "noopener", textContent: part }) : part);
 }
+function linkifiedTranslated(text) {
+  const raw = String(text || ""), urls = [];
+  let mark = "\uE000";
+  while (raw.includes(mark)) mark += "\uE000";
+  const staged = raw.replace(/https:\/\/[^\s<>"]+[^\s<>".,;:!?)]/g, (u) => `${mark}${urls.push(u) - 1}${mark}`);
+  const out = trLines(staged);
+  if (!urls.length) return [out];
+  const split = new RegExp(`${mark}(\\d+)${mark}`);
+  return out.split(split).map((part, i) =>
+    i % 2 ? el("a", { href: urls[+part], target: "_blank", rel: "noopener", textContent: urls[+part] }) : part).filter(Boolean);
+}
 const copyCode = async (code) => { try { await navigator.clipboard.writeText(code); toast("Code copied"); } catch { /* on screen anyway */ } };
 /* One line per series and kind of news on a given day: "Downloaded · Faites entrer l'accusé" with its episodes. */
 const INBOX_LEVELS = { success: "Downloaded", warning: "Warnings", error: "Failed" };
@@ -55,14 +66,27 @@ function inboxRow(g, n, cap = INBOX_EP_LIMIT) {  // the menu caps a job's episod
   const art = el("span", { className: "inbox-art" }, ...(g.series?.poster ? [el("img", { src: g.series.poster, alt: "", loading: "lazy", onerror: (e) => e.target.remove() })] : []), mark);
   const when = new Date(i.at);
   // two lines: the series and its episodes; then what happened, in its colour, and the message
-  const kind = g.kind ? [el("span", { className: "inbox-kind", textContent: g.batch && g.items.length > 1 ? `${g.kind} · job` : g.kind })] : [];
-  const message = i.message ? linkified(g.items.length > 1 ? i.message.replace(/^Aired \S+, /, "") : i.message) : [];
+  // in its title's words ("Kept the existing file: {0}"): the languages translate the title, not its first words alone
+  const kindTpl = g.kind ? `${g.kind}: {0}` : "";
+  const kindTr = kindTpl && tr(kindTpl);
+  let titleName = g.name, what = kindTr && kindTr.replace(/\s*[:：]?\s*\{0\}$/, "");
+  if (!g.ep && !g.series && kindTpl && kindTr === kindTpl && i.title) {
+    const full = tr(i.title), split = full !== i.title && /^([^:：]+)[:：]\s*(.+)$/.exec(full);
+    if (split) { what = split[1].trim(); titleName = split[2]; }
+  }
+  const kind = what ? [el("span", { className: "inbox-kind", textContent: g.batch && g.items.length > 1 ? trWith("{0} · job", what) : what })] : [];
+  // a job's episodes aired on different days: its line keeps where, not when; a single row translates parts into its own slot
+  const unaired = /^Aired (\S+), still not on (\S+)(.*)\.$/.exec(i.message || "");
+  const message = unaired ? [g.items.length > 1
+    ? trWith("still not on {0}{1}.", unaired[2], tr(unaired[3]))
+    : trWith("Aired {0}, still not on {1}{2}.", unaired[1], unaired[2], tr(unaired[3]))]
+    : i.message ? linkifiedTranslated(i.message) : [];  // keep original URL boundaries across translated punctuation
   const episodes = g.eps.slice().sort();
   const chips = episodes.slice(0, cap).map((e) => el("span", { textContent: e }));
   const extra = episodes.slice(cap);
   if (extra.length) chips.push(el("span", { textContent: `+${extra.length}`, title: extra.join(", ") }));
   const body = el("span", { className: "inbox-main" },
-    el("span", { className: "inbox-l1" }, el("b", { textContent: g.name }),
+    el("span", { className: "inbox-l1" }, el("b", { textContent: titleName }),
       ...(chips.length ? [el("span", { className: "inbox-eps" }, ...chips)] : [])),
     ...(kind.length || message.length ? [el("p", {}, ...kind, ...(kind.length && message.length ? [" · "] : []), ...message)] : []));
   const time = el("time", { dateTime: i.at, title: when.toLocaleString(LOCALE, { dateStyle: "full", timeStyle: "short" }),
@@ -76,7 +100,7 @@ function inboxRow(g, n, cap = INBOX_EP_LIMIT) {  // the menu caps a job's episod
   const open = () => {
     if (!String(getSelection()).trim()) closeInbox(() => g.series ? openDrawer(g.series) : openServiceRow(i.service));
   };
-  return el("div", { ...props, className: `${props.className} link`, role: "button", tabIndex: 0, title: g.series ? `Open ${g.name}` : trWith("Open {0}", svcName(i.service)), onclick: open,
+  return el("div", { ...props, className: `${props.className} link`, role: "button", tabIndex: 0, title: trWith("Open {0}", g.series ? g.name : svcName(i.service)), onclick: open,
     onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } }, art, body, time);
 }
 const clearable = (items) => items.filter((i) => !(i.action && !i.action.done));  // what the server clears: all but what still waits for you

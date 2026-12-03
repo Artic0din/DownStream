@@ -78,29 +78,32 @@ function plural(to, n) { return typeof to === "string" ? to : to[PLURALS.select(
 function templates(texts) {
   return Object.entries(texts).filter(([k]) => /\{\d+\}/.test(k)).map(([k, to]) => {
     const parts = k.split(/\{\d+\}/);
-    const re = new RegExp("^" + parts.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(.*?)") + "$", "s");  // a hole may be empty: a plural's "s"
     const letters = parts.join("").replace(/[^\p{L}]/gu, "").length;
-    return { re, to, joined: parts.join("").includes(" · "), anchor: parts.reduce((a, b) => (b.length > a.length ? b : a), ""), weight: parts.join("").length, weak: letters < 10 && parts.filter((x) => x.trim()).length < 2 };
+    return { parts, to, joined: parts.join("").includes(" · "), anchor: parts.reduce((a, b) => (b.length > a.length ? b : a), ""), weight: parts.join("").length, weak: letters < 10 && parts.filter((x) => x.trim()).length < 2 };
   }).filter((p) => /\p{L}/u.test(p.anchor)).sort((a, b) => b.weight - a.weight);
 }
 const translated = new Set();  // texts already in the language: not taken for English again
 const trSeen = new Map();  // key -> its translation, or null: a series' title is tried against the patterns once
 function tr(text, depth = 0) {
-  const key = text.replace(/\s+/g, " ").trim();
+  const trimmed = text.trim(), key = trimmed.replace(/\s+/g, " ");
   if (!T || !key) return text;
   let out = T[key] === undefined ? undefined : plural(T[key], NaN);
-  if (out === undefined && depth === 0 && trSeen.has(key)) out = trSeen.get(key) ?? undefined;
-  else if (out === undefined && depth === 0) {
-    out = trFind(key, depth);
-    if (trSeen.size > 5000) trSeen.clear();  // "3 min ago" changes all day: bounded
-    trSeen.set(key, out ?? null);
+  if (out === undefined) {
+    const matchKey = !text.includes("\n") && trimmed !== key ? trimmed : key;
+    if (depth === 0 && trSeen.has(matchKey)) out = trSeen.get(matchKey) ?? undefined;
+    else if (depth === 0) {
+      out = trFind(matchKey, depth) ?? (matchKey !== key ? trFind(key, depth) : undefined);
+      if (trSeen.size > 5000) trSeen.clear();  // "3 min ago" changes all day: bounded
+      trSeen.set(matchKey, out ?? null);
+    } else out = trFind(matchKey, depth) ?? (matchKey !== key ? trFind(key, depth) : undefined);
   }
-  else if (out === undefined) out = trFind(key, depth);
   return out === undefined ? text : text.match(/^\s*/)[0] + out + text.match(/\s*$/)[0];
 }
 // A short template naming an item ("Test {0}"), translated whole, then filled: matched after the fact, a template this
 // short takes no name it has no text for, so "Test Discord" would stay English
 const trWith = (template, ...fill) => tr(template).replace(/\{(\d+)\}/g, (_, i) => fill[i]);
+/* A message the server wrote, line by line: each of its lines is a text of its own in the catalogues. */
+const trLines = (text) => text.split("\n").map((line) => tr(line)).join("\n");
 function trFind(key, depth) {
   let out = trTemplate(key, depth, true);  // a template that has the " · " itself ("Sign-in failed · {0}"): before pieces are split
   if (out === undefined && key.includes(" · ")) {  // pieces joined by " · ": each its own text
@@ -109,15 +112,29 @@ function trFind(key, depth) {
   }
   return out ?? trTemplate(key, depth, false);
 }
+/* What fills each hole of a template whose fixed pieces are parts, or undefined; a hole may be empty (a plural's "s").
+   Linear: each piece is looked for once, in order, so no text (a long path, a log line) makes it slow. */
+function trHoles(parts, key) {
+  const head = parts[0], tail = parts.at(-1), end = key.length - tail.length, found = [];
+  if (end < head.length || !key.startsWith(head) || !key.endsWith(tail)) return undefined;
+  let pos = head.length;
+  for (const piece of parts.slice(1, -1)) {
+    const at = key.indexOf(piece, pos);
+    if (at < 0 || at + piece.length > end) return undefined;
+    found.push(key.slice(pos, at));
+    pos = at + piece.length;
+  }
+  return [...found, key.slice(pos, end)];
+}
 function trTemplate(key, depth, joined) {
-  if (depth >= 3 || key.length > 300) return undefined;  // a long text (a log line) is no template: their lazy groups backtrack for seconds on it
+  if (depth >= 3) return undefined;
   for (const p of TP) {
     if (p.joined !== joined || !key.includes(p.anchor)) continue;
-    const m = p.re.exec(key);
+    const m = trHoles(p.parts, key);
     // a template with little text of its own ("{0} ago", "{0} of {1}") takes short fillers only, not a whole sentence
     // ... and only numbers, or texts it has a translation for: "5 min ago", not "Set up DownStream in a few steps"
-    if (m && p.weak && m.slice(1).some((x) => x.length > 24 || !(/\d/.test(x) || T[x.trim()] !== undefined || !x.trim()))) continue;
-    if (m) return plural(p.to, +m[1]).replace(/\{(\d+)\}/g, (_, i) => tr(m[+i + 1] ?? "", depth + 1));
+    if (m && p.weak && m.some((x) => x.length > 24 || !(/\d/.test(x) || T[x.trim()] !== undefined || !x.trim()))) continue;
+    if (m) return plural(p.to, +m[0]).replace(/\{(\d+)\}/g, (_, i) => tr(m[+i] ?? "", depth + 1));
   }
   return undefined;
 }

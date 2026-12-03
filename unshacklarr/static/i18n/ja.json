@@ -61,6 +61,7 @@
  "After adding or updating a service in its services folder": "services フォルダでサービスを追加・更新したあとに",
  "Aired": "放送日",
  "Aired {0}, still not on {1}{2}.": "{0} に放送済みですが、まだ {1} にありません{2}。",
+ "still not on {0}{1}.": "まだ {0} にありません{1}。",
  "All": "すべて",
  "All services": "すべてのサービス",
  "All services ({0})": "すべてのサービス（{0}）",

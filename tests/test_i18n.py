@@ -376,13 +376,17 @@ def test_the_server_picks_the_plural_form_of_the_language(lang, expected):
 
 def page_translate(lang: str, expressions: list[str], setup: str = "") -> list[str]:
     """What the page's own tr() makes of each JavaScript expression (a string, or COUNT.device(2)), in this language."""
+    return page_run(lang, setup + f'out = [{", ".join(expressions)}].map((text) => tr(text));')
+
+
+def page_run(lang: str, script: str):
+    """What a script leaves in `out`, run after the page's own translation (core.js, from its catalogue to its last
+    tr helper) in this language."""
     if not shutil.which("node"):
         pytest.skip("node is not installed")
     source = CORE.read_text()
     code = "\n".join(re.search(pattern, source, re.M | re.S).group() for pattern in (
-        r"^let T = null, TP = \[\];", r"^const PLURALS = .*?;$", r"^function plural\([^\n]*\}$", r"^function templates\(.*?^\}",
-        r"^const translated = .*?;", r"^const trSeen = .*?;", r"^function tr\(.*?^\}", r"^function trFind\(.*?^\}",
-        r"^function trTemplate\(.*?^\}", r"^const trWith = .*?;$", r"^const COUNT = \{.*?^\};"))
+        r"^let T = null, TP = \[\];.*?(?=^const I18N_SKIP)", r"^const COUNT = \{.*?^\};"))
     harness = f"""
 const vm = require("vm"), fs = require("fs");
 const box = {{ LANG: {json.dumps(lang)}, Intl, fs, path: {json.dumps(str(I18N / f"{lang}.json"))},
@@ -390,7 +394,7 @@ const box = {{ LANG: {json.dumps(lang)}, Intl, fs, path: {json.dumps(str(I18N / 
 vm.createContext(box);
 vm.runInContext({json.dumps(code)} + `
 if (LANG !== "en") {{ T = JSON.parse(fs.readFileSync(path, "utf8")); TP = templates(T); }}
-` + {json.dumps(setup)} + {json.dumps(f'out = [{", ".join(expressions)}].map((text) => tr(text));')}, box);
+` + {json.dumps(script)}, box);
 console.log(JSON.stringify(box.out));
 """
     done = subprocess.run(["node", "-e", harness], capture_output=True, text=True)
@@ -491,3 +495,110 @@ def test_a_notification_address_is_named_by_its_app_in_the_language():
         "Probar Correo electrónico", "Quitar Correo electrónico 2"]
     options = (CORE.parent / "settings-options.js").read_text()
     assert "const name = tr(appOf(t.url))" in options
+
+
+def inbox_page() -> str:
+    """inbox.js's rows and audio question, drawn as plain objects; shown() reads one as the page's translation leaves it,
+    each text node translated once as it shows up."""
+    src = (CORE.parent / "inbox.js").read_text()
+    return r"""
+const el = (tag, props = {}, ...kids) => ({ tag, ...props, kids });
+const LOCALE = LANG, ago = () => "", svcName = (service) => service;
+S.series = [{ title: "Silo" }];
+const shown = (n) => typeof n === "string" ? (/\p{L}/u.test(n) ? tr(n) : n) : "textContent" in n ? shown(String(n.textContent)) : n.kids.map(shown).join("");
+const all = (n, test) => typeof n === "string" ? [] : [...(test(n) ? [n] : []), ...n.kids.flatMap((kid) => all(kid, test))];
+const seen = (row) => ({ title: row.title === undefined ? null : tr(row.title), line: shown(all(row, (n) => n.tag === "p")[0]),
+  links: all(row, (n) => n.tag === "a").map((a) => a.href) });
+""" + src.split("const clearable")[0] + re.search(r"^function audioBox\(.*?^\}", src, re.M | re.S).group() + "\n"
+
+
+def inbox_rows(lang: str, items: list[dict]) -> list[dict]:
+    """The Inbox's rows for these items as the page shows them in this language: hover title, second line, links."""
+    return page_run(lang, inbox_page() + f"out = inboxGroups({json.dumps(items)}).map((g) => seen(inboxRow(g, 0)));")
+
+
+AT = "2026-11-30T09:00:00+00:00"
+SILO = "/downloads/Silo S01E01"
+DEEP = "/volume1/media/downloads/" + "Silo.S01E03.2160p.WEB-DL.DDP5.1.Atmos.H.265/" * 7 + "Silo.S01E03.mkv"
+KEPT = {"at": AT, "level": "warning", "title": "Kept the existing file: Silo S01E01",
+        "message": "Not better: the library has WEBDL-1080p (score 0), the download is WEBDL-720p (score 0).\n"
+                   f"The new download is in {SILO}; delete it or import it by hand."}
+JOB = [{"at": AT, "level": "warning", "batch": "job1", "title": f"Still unavailable: Silo S01E0{n}", "message": message}
+       for n, message in ((5, "Aired 2026-11-20, still not on HULU (3 of 6 parts)."), (4, "Aired 2026-11-13, still not on HULU."))]
+PREFIXED = ["Audio added: Silo S01E01", "Audio to add: Silo S01E01", "Downloaded, not imported: Silo S01E01", "Downloaded: Silo S01E01",
+            "Episode order changed: Silo", "Failed: Silo S01E01", "Import needed: Silo S01E01", "Kept the existing file: Silo S01E01",
+            "Kept without fr audio: Silo S01E01", "No fr audio yet: Silo S01E01", "No fr subtitles yet: Silo S01E01",
+            "No programme found yet: Silo S01E01", "Not imported: Silo S01E01", "Not ready for its release: Silo S01E01",
+            "Release time set: Silo", "Sign-in failed on HULU: Silo S01E01", "Still unavailable: Silo S01E01"]
+
+
+@pytest.mark.parametrize("items, row", [
+    pytest.param([KEPT], {"title": "Silo öffnen", "links": [], "line": "Vorhandene Datei behalten · Nicht besser: die Bibliothek hat "
+                          f"WEBDL-1080p (Score 0), der Download ist WEBDL-720p (Score 0).\nDer neue Download liegt in {SILO}; "
+                          "lösche ihn oder importiere ihn manuell."}, id="two lines"),
+    pytest.param([{"at": AT, "level": "success", "title": "Downloaded, not imported: Silo S01E03",
+                   "message": f"Download only: the file waits in {DEEP}. Import or delete it in Activity, Waiting in downloads."}],
+                 {"title": "Silo öffnen", "links": [], "line": f"Heruntergeladen, nicht importiert · Nur herunterladen: Die Datei wartet in "
+                  f"{DEEP}. Importiere oder lösche sie in Aktivität, Wartet in Downloads."}, id="a path of over 300 characters"),
+    pytest.param([{"at": AT, "level": "error", "title": "Unshackle is unreachable",
+                   "message": "https://unshackle.lan:8888 redirects to https://sso.lan/login, which is not unshackle serve's: "
+                              "check its address in Settings › Connections › Unshackle\nDownloads wait until it is back."}],
+                 {"title": None, "links": ["https://unshackle.lan:8888", "https://sso.lan/login"],
+                  "line": "https://unshackle.lan:8888 leitet auf https://sso.lan/login um. Das ist nicht die Adresse von unshackle serve. "
+                          "Prüfe die Adresse unter Einstellungen › Verbindungen › Unshackle.\nDownloads warten, bis es wieder da ist."}, id="links"),
+    pytest.param(JOB, {"title": "Silo öffnen", "links": [], "line": "Weiterhin nicht verfügbar · Auftrag · noch nicht bei HULU (3 von 6 Teilen)."},
+                 id="a job's episodes"),
+])
+def test_a_german_inbox_row_says_what_happened_in_german_line_by_line(items, row):
+    assert inbox_rows("de", items) == [row]
+
+
+def test_a_german_audio_question_is_in_german():
+    file = "Silo.S01E01.Freedom.Day.1080p.ATVP.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv"  # its sentence over 300 characters
+    text = (f"The fr audio is on HULU, but the file you have ({file}) doesn't say it comes from HULU. If its source is another one, "
+            "the added audio may be a few seconds out of step; another team's release of the same stream is fine. "
+            "Add the audio to it, or download the whole episode again?")
+    action = {"kind": "confirm-audio", "id": "audio:7", "episode": 7, "service": "HULU", "label": "Silo S01E01", "text": text}
+    assert page_run("de", inbox_page() + f'out = shown(all(audioBox({json.dumps(action)}), (n) => n.className === "q")[0]);') == (
+        f"Das Audio fr ist auf HULU, aber deine Datei ({file}) sagt nicht, dass sie von HULU stammt. Ist ihre Quelle eine andere, kann "
+        "das hinzugefügte Audio einige Sekunden versetzt sein; ein Release eines anderen Teams desselben Streams passt. "
+        "Audio hinzufügen oder die ganze Folge neu laden?")
+
+
+@pytest.mark.parametrize("lang", ["de", "es", "fr", "it", "ja", "pt-BR", "ru", "zh-CN"])
+def test_every_language_tells_an_inbox_row_in_its_own_words(lang):
+    """What happened (each title's own words, a job's too) and each line of the message: none of it left in English."""
+    *kinds, kept, job = inbox_rows(lang, [*({"at": AT, "level": "info", "title": title} for title in PREFIXED), KEPT, *JOB])
+    for title, row in zip(PREFIXED, kinds):
+        assert "{" not in row["line"] and row["line"] != title.split(": ")[0], (title, row)
+    english = ["Kept the existing file", "Not better", "the library has", "The new download", "delete it", "Still unavailable",
+               "still not on", "parts", "Open"]
+    assert [word for word in english if word in kept["line"] + job["line"] + kept["title"] + job["title"]] == []
+    assert kept["line"].count("\n") == 1 and SILO in kept["line"] and "WEBDL-720p" in kept["line"]
+    assert "HULU" in job["line"] and "3" in job["line"] and "6" in job["line"]
+    single_unavail, paused = inbox_rows(lang, [
+        JOB[0],
+        {"at": AT, "level": "warning", "title": "Job paused: the proxy failed (502)"},
+    ])
+    assert "parts" not in single_unavail["line"] and "HULU" in single_unavail["line"] and "3" in single_unavail["line"]
+    assert "Job paused" not in paused["line"] and "{" not in paused["line"]
+
+
+def test_inbox_translation_keeps_cjk_link_boundaries_and_double_spaces_in_paths():
+    redirect = {"at": AT, "level": "error", "title": "Unshackle is unreachable",
+                "message": "https://unshackle.lan:8888 redirects to https://sso.lan/login, which is not unshackle serve's: "
+                           "check its address in Settings › Connections › Unshackle"}
+    zh_row = inbox_rows("zh-CN", [redirect])[0]
+    assert zh_row["links"] == ["https://unshackle.lan:8888", "https://sso.lan/login"]
+    unicode_redirect = {"at": AT, "level": "error", "title": "Unshackle is unreachable",
+                        "message": "https://münchen.example/login redirects to https://sso.lan/anmeldung/übersicht, which is not unshackle serve's: "
+                                   "check its address in Settings › Connections › Unshackle"}
+    assert inbox_rows("zh-CN", [unicode_redirect])[0]["links"] == [
+        "https://münchen.example/login", "https://sso.lan/anmeldung/übersicht"]
+    assert inbox_rows("de", [unicode_redirect])[0]["links"] == [
+        "https://münchen.example/login", "https://sso.lan/anmeldung/übersicht"]
+    spaced = "/volume1/media/downloads/" + "Silo.S01E03.2160p.WEB-DL.DDP5.1.Atmos.H.265/" * 7 + "Silo  Special.mkv"
+    kept_spaced = {"at": AT, "level": "warning", "title": "Kept the existing file: Silo S01E03",
+                   "message": f"The new download is in {spaced}; delete it or import it by hand."}
+    de_row = inbox_rows("de", [kept_spaced])[0]
+    assert spaced in de_row["line"] and "Der neue Download liegt in " in de_row["line"]

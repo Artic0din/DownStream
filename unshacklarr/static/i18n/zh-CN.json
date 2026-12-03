@@ -62,6 +62,7 @@
  "Again:": "再次输入：",
  "Aired": "已播出",
  "Aired {0}, still not on {1}{2}.": "{0} 已播出，但 {1} 上仍未上线{2}。",
+ "still not on {0}{1}.": "{0} 上仍未上线{1}。",
  "All": "全部",
  "All services": "所有服务",
  "All services ({0})": "所有服务（{0}）",
