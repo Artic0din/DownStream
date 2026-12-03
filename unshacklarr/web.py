@@ -5072,12 +5072,27 @@ def tmdb_episodes(tmdb_id: int) -> list[dict]:
     return list(episodes.values())
 
 
+NUMBER_WORDS = ("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+                "seventeen eighteen nineteen twenty").split()
+TENS_WORDS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+PART_WORDS = {**{numeral: str(n) for n, numeral in enumerate(
+    "i ii iii iv v vi vii viii ix x xi xii xiii xiv xv xvi xvii xviii xix xx".split(), 1)},
+    **{word: str(n) for n, word in enumerate(NUMBER_WORDS, 1)},
+    **{word: str(n) for word, n in TENS_WORDS.items()}}
+COMPOUND_PART = re.compile(
+    rf"\b(?:part|pt)(?:\.?\s+|[\s:.-]+)({'|'.join(TENS_WORDS)})(?:[ \t]+|-)({'|'.join(NUMBER_WORDS[:9])})\b")
+PART_NUMBER = re.compile(
+    rf"\b(?:part|pt) (\d+|{'|'.join(sorted(PART_WORDS, key=len, reverse=True))})\b")
+
+
 def plain_title(text: str) -> str:
     """A title to compare: no accents, case, punctuation or "(1/2)"; TVDB's part "(2)" as the services write it, "part 2"
-    (one or two digits: "Special (2023)" is a year, left as it is)."""
+    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X")."""
     text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
     text = re.sub(r"\(\s*(\d{1,2})\s*\)\s*$", r" part \1", re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", "", text).rstrip())
-    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+    text = COMPOUND_PART.sub(lambda m: f"part {TENS_WORDS[m[1]] + NUMBER_WORDS.index(m[2]) + 1}", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text).strip()
+    return PART_NUMBER.sub(lambda m: f"part {PART_WORDS.get(m[1], m[1])}", text)
 
 
 GENERIC_TITLE = re.compile(r"(tba|tbd|tbc|episode|episodio|folge|aflevering|emission)( \d+)?")  # MyTF1's "Émission 7" too
@@ -5103,8 +5118,9 @@ PART_MARKER = re.compile(r"\(\s*\d+\s*/\s*\d+\s*\)")  # "(1 / 2)": a part of an 
 def first_story(text: str | None) -> str:
     """The first of the stories a title joins with "/", plain: 9Now's "Ep 166 Pretty Little Penny/Passed in Not
     Passed Out" is "pretty little penny"; "" for a title of one story ("24/7" and "(1/2)" join none)."""
-    stories = re.split(r"(?<!\d)/(?!\d)", text or "")
-    return usable_title(stories[0]) if len(stories) > 1 else ""
+    marked = PART_MARKER.sub(lambda m: m[0].replace("/", "\0"), text or "")
+    parts = re.split(r"(?<!\d)/|/(?!\d)", marked)
+    return usable_title(parts[0].replace("\0", "/")) if len(parts) > 1 else ""
 
 
 def stories(text: str | None) -> tuple[str, ...]:
@@ -5158,8 +5174,6 @@ def tvdb_titles(tvdb_id: int) -> dict[str, str]:
 
 
 TITLE_NUMBER = re.compile(r"(?:^|\D)(\d+)$")  # a plain title's last number: "… part 2", "… episode 2", "… 2"
-NUMBER_WORDS = ("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
-                "seventeen eighteen nineteen twenty").split()
 # "… part two" ends a number too; after a tens word ("twenty one", 21) it is no number of its own
 TITLE_NUMBER_WORD = re.compile(rf"(?:^|\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety) | )({'|'.join(NUMBER_WORDS)})$")
 
@@ -5169,6 +5183,8 @@ def same_title(a: str, b: str) -> bool:
     """Two plain titles naming the same episode: a longer one when close (accents, a typo) or one holds the
     other; a short one (a country, under 8 letters) when the same, or spelt alike from the same start (Serbie,
     Serbia) but never merely close (Mali, Malibu; Chili, Chine)."""
+    if parts_conflict(a, b):
+        return False
     numbers = [last_number(a), last_number(b)]
     if None not in numbers and numbers[0] != numbers[1]:
         # "the ambush part 1" is never "the ambush part 2", nor "rape on trial episode 1" "… episode 2" (0.96
@@ -5214,7 +5230,10 @@ def same_stories(a: tuple[str, ...], b: tuple[str, ...], like) -> bool:
 
 def spelt_alike(a: str, b: str) -> bool:
     """Two stories that are one once their spaces are set aside: "runaround" is "the run around"."""
-    return same_title(a, b) or last_number(a) == last_number(b) and same_title(a.replace(" ", ""), b.replace(" ", ""))
+    return same_title(a, b) or (
+        not parts_conflict(a, b) and last_number(a) == last_number(b)
+        and same_title(a.replace(" ", ""), b.replace(" ", ""))
+    )
 
 
 def not_another(a: str, b: str) -> bool:
@@ -5225,7 +5244,7 @@ def not_another(a: str, b: str) -> bool:
     if same_title(a, b) or spelt_alike(a, b):
         return True
     few, many = sorted((a.split(), b.split()), key=len)
-    return bool(few) and last_number(a) == last_number(b) and few in (many[:len(few)], many[-len(few):])
+    return bool(few) and not parts_conflict(a, b) and last_number(a) == last_number(b) and few in (many[:len(few)], many[-len(few):])
 
 
 @functools.lru_cache(maxsize=1 << 14)
@@ -5233,11 +5252,28 @@ def letters(title: str) -> collections.Counter:
     return collections.Counter(title)
 
 
+PART_IN_TITLE = re.compile(r"\bpart (\d+)\b")
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def part_numbers(title: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in PART_IN_TITLE.findall(title))
+
+
+def parts_conflict(a: str, b: str) -> bool:
+    pa, pb = part_numbers(a), part_numbers(b)
+    if not (pa and pb):
+        return False
+    return pa != pb if len(pa) == len(pb) else not (set(pa) & set(pb))
+
+
 @functools.lru_cache(maxsize=1 << 14)
 def last_number(title: str) -> int | None:
     if m := TITLE_NUMBER.search(title):
         return int(m[1])
-    return NUMBER_WORDS.index(m[2]) + 1 if (m := TITLE_NUMBER_WORD.search(title)) and not m[1] else None
+    if (m := TITLE_NUMBER_WORD.search(title)) and not m[1]:
+        return NUMBER_WORDS.index(m[2]) + 1
+    return None
 
 
 def titles_of(sonarr_eps: list[dict], tmdb_eps: list[dict], own: bool = True, plain=usable_title) -> dict[int, set]:
@@ -5311,7 +5347,15 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
         return found
 
     listed = [(t, name) for t in service_eps if (name := usable_title(t.get("name"))) and len(keys_by_name[name]) == 1]
-    fits = [[(other, id_) for other, id_ in named if same_title(name, other)] for _, name in listed]
+
+    def fits_title(t: dict, name: str) -> list[tuple[str, int]]:
+        hits = [(other, id_) for other, id_ in named if same_title(name, other)]
+        if (first := first_story(t.get("name"))) and len(first) >= 8 and last_number(first) != last_number(name):
+            seen = {id_ for _, id_ in hits}
+            hits.extend((other, id_) for other, id_ in named if other == first and id_ not in seen and not elsewhere(id_, name))
+        return hits
+
+    fits = [fits_title(t, name) for t, name in listed]
     whole = [one_of(t, name, {id_ for _, id_ in hits}) for (t, name), hits in zip(listed, fits)]
     matches = agreed(found_in((t, ids) for (t, _), ids in zip(listed, whole)))
     # Left over: Sonarr's title as the last part of the service's ("Brazil" for iPlayer's "Investigates: Sex in

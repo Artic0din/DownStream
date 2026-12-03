@@ -7356,6 +7356,98 @@ def test_a_spelled_out_part_number_counts_as_the_digit():
     assert last_number("fallen women") is None and same_title("fallen women", "fallen woman")
 
 
+def test_a_roman_part_number_counts_as_the_digit():
+    from unshacklarr.web import last_number, plain_title, same_title
+    assert not same_title(plain_title("The Ambush Part II"), plain_title("The Ambush Part I"))
+    two = [plain_title(t) for t in ("The Ambush Part II", "The Ambush Pt II", "The Ambush Pt. 2", "The Ambush Part Two", "The Ambush Part 2", "The Ambush (2)")]
+    one = [plain_title(t) for t in ("The Ambush Part I", "The Ambush Pt I", "The Ambush Pt. 1", "The Ambush Part One", "The Ambush Part 1", "The Ambush (1)")]
+    assert all(same_title(a, b) for a in two for b in two)
+    assert not any(same_title(a, b) for a in two for b in one)
+    numerals = "I II III IV V VI VII VIII IX X XI XII XIII XIV XV XVI XVII XVIII XIX XX".split()
+    assert [last_number(plain_title(f"The Finale Part {n}")) for n in numerals] == list(range(1, 21))
+    assert plain_title("No Way Out, Part II: The Evilution of Frank") == plain_title("No Way Out, Part 2: The Evilution of Frank")
+    assert same_title(plain_title("Home Part V"), plain_title("Home Part Five"))
+    assert same_title(plain_title("Home Pt II"), plain_title("Home Part Two"))
+    assert plain_title("Part I: One Day") == "part 1 one day"
+    assert plain_title("The Finale Part Twenty One") == "the finale part 21"
+    assert not same_title(plain_title("The Finale Part Twenty One"), plain_title("The Finale Part Twenty Two"))
+    # a roman-looking word after anything but "part" or "pt" stays a word
+    assert plain_title("Malcolm X") == "malcolm x" and last_number(plain_title("Who Am I")) is None
+
+
+def test_roman_part_numbers_find_their_own_episode():
+    from unshacklarr.web import match_by_title
+    # Binge's "Pt I" and "Pt II" (TVDB 324846 S04E17 and S04E18) and Paramount+'s "No Way Out, Part II: …" (TVDB 75710
+    # S02E23) were matched to nothing; the titles here are made up in their shapes
+    sonarr = [{"id": 1, "seasonNumber": 0, "episodeNumber": 1, "title": "The Reckoning (1)", "airDate": "2026-03-01"},
+              {"id": 2, "seasonNumber": 0, "episodeNumber": 2, "title": "The Reckoning (2)", "airDate": "2026-03-08"},
+              {"id": 3, "seasonNumber": 2, "episodeNumber": 22, "title": "No Way Out (1)", "airDate": "2007-05-16"},
+              {"id": 4, "seasonNumber": 2, "episodeNumber": 23, "title": "No Way Out (2)", "airDate": "2007-05-23"}]
+    service = [{"season": 4, "number": 17, "name": "The Reckoning Pt I"}, {"season": 4, "number": 18, "name": "The Reckoning Pt II"},
+               {"season": 2, "number": 23, "name": "No Way Out, Part II: The Evilution of Frank"}]
+    found = match_by_title(service, sonarr, [])
+    assert {k: m["episodeId"] for k, m in found.items()} == {"S04E17": 1, "S04E18": 2, "S02E23": 4}
+    # differing part numbers before a shared subtitle never cross-match
+    subtitled_sonarr = [
+        {"id": 10, "seasonNumber": 1, "episodeNumber": 7, "title": "Part Seven: One Day", "airDate": "2026-04-01"},
+        {"id": 11, "seasonNumber": 1, "episodeNumber": 2, "title": "Part II: Room 101", "airDate": "2026-04-08"},
+    ]
+    subtitled_service = [
+        {"season": 1, "number": 1, "name": "Part One: One Day"},
+        {"season": 1, "number": 1, "name": "Part I: Room 101"},
+    ]
+    assert match_by_title(subtitled_service[:1], subtitled_sonarr, []) == {}
+    assert match_by_title(subtitled_service[1:], subtitled_sonarr, []) == {}
+    from unshacklarr.web import not_another, plain_title, spelt_alike
+    assert not spelt_alike(plain_title("Part One: Room 101"), plain_title("Part Seven: Room 101"))
+    assert not not_another(plain_title("Part One: Room 101"), plain_title("Part Seven: Room 101"))
+    swapped_sonarr = [{"id": 12, "seasonNumber": 1, "episodeNumber": 7, "title": "The End / Part Seven: Room 101", "airDate": "2026-04-01"}]
+    swapped_service = [{"season": 1, "number": 1, "name": "Part One: Room 101 / The End"}]
+    assert match_by_title(swapped_service, swapped_sonarr, []) == {}
+    joined_sonarr = [
+        {"id": 13, "seasonNumber": 1, "episodeNumber": 1, "title": "The Ambush (1)", "airDate": "2026-04-01"},
+        {"id": 14, "seasonNumber": 1, "episodeNumber": 2, "title": "The Escape (2)", "airDate": "2026-04-08"},
+    ]
+    joined_service = [{"season": 1, "number": 1, "name": "The Ambush Part 1 / The Escape Part II"}]
+    assert {k: m["episodeId"] for k, m in match_by_title(joined_service, joined_sonarr, []).items()} == {"S01E01": 13}
+    # unspaced slash after digit still splits stories; swapped part numbers never match; tens compounds do not cross-match
+    unspaced_service = [{"season": 1, "number": 1, "name": "The Ambush Part 1/The Escape Part II"}]
+    assert {k: m["episodeId"] for k, m in match_by_title(unspaced_service, joined_sonarr, []).items()} == {"S01E01": 13}
+    # A standalone exact service episode keeps its match instead of losing it to a joined title's first-story rescue
+    both_service = [
+        {"season": 1, "number": 1, "name": "The Ambush Part 1"},
+        {"season": 1, "number": 2, "name": "The Ambush Part 1 / The Escape Part 2"},
+    ]
+    assert {k: m["episodeId"] for k, m in match_by_title(both_service, joined_sonarr[:1], []).items()} == {"S01E01": 13}
+    from unshacklarr.web import same_title
+    assert not same_title(plain_title("The Ambush Part 1 / The Escape Part 2"), plain_title("The Ambush Part 2 / The Escape Part 1"))
+    assert plain_title("Show Part Twenty One") == "show part 21"
+    assert plain_title("Show Part Twenty-One") == "show part 21"
+    assert plain_title("Part Twenty: One Day") == "part 20 one day"
+    assert plain_title("Part Twenty - One Day") == "part 20 one day"
+    assert not same_title(plain_title("Show Part Twenty One"), plain_title("Show Part Twenty Two"))
+    assert same_title(plain_title("Show Part Twenty One"), plain_title("Show Part 21"))
+    # Punctuation or spaced dash between tens and ones stays separate; shared part numbers never override conflicting trailing numbers
+    punct_sonarr = [
+        {"id": 15, "seasonNumber": 1, "episodeNumber": 20, "title": "Part 20: One Day", "airDate": "2026-04-01"},
+        {"id": 16, "seasonNumber": 1, "episodeNumber": 21, "title": "Part 21: Day", "airDate": "2026-04-08"},
+    ]
+    assert {k: m["episodeId"] for k, m in match_by_title([{"season": 1, "number": 20, "name": "Part Twenty: One Day"}], punct_sonarr, []).items()} == {"S01E20": 15}
+    assert {k: m["episodeId"] for k, m in match_by_title([{"season": 1, "number": 20, "name": "Part Twenty - One Day"}], punct_sonarr, []).items()} == {"S01E20": 15}
+    courtroom_sonarr = [
+        {"id": 17, "seasonNumber": 1, "episodeNumber": 2, "title": "Courtroom Part 2: Day 2", "airDate": "2026-04-01"},
+        {"id": 18, "seasonNumber": 1, "episodeNumber": 3, "title": "Courtroom Part 2: Recap of Part 1", "airDate": "2026-04-08"},
+        {"id": 19, "seasonNumber": 1, "episodeNumber": 4, "title": "Courtroom Part 2: Room 101", "airDate": "2026-04-15"},
+    ]
+    assert not same_title(plain_title("Courtroom Part 2: Day 1"), plain_title("Courtroom Part 2: Day 2"))
+    assert match_by_title([{"season": 1, "number": 1, "name": "Courtroom Part 2: Day 1"}], courtroom_sonarr, []) == {}
+    assert match_by_title([{"season": 1, "number": 2, "name": "Courtroom Part 2"}], courtroom_sonarr[1:2], []) == {}
+    assert {k: m["episodeId"] for k, m in match_by_title([{"season": 1, "number": 4, "name": "Courtroom Part 2: Room"}], courtroom_sonarr[2:], []).items()} == {"S01E04": 19}
+    wilderness_sonarr = [{"id": 20, "seasonNumber": 1, "episodeNumber": 1, "title": "The Very Long Journey Through The Wilderness Part 1", "airDate": "2026-04-01"}]
+    assert match_by_title([{"season": 1, "number": 2, "name": "Home Part 1 / The Very Long Journey Through The Wilderness Part 2"}], wilderness_sonarr, []) == {}
+    assert not same_title(plain_title("the long story episode 2"), plain_title("the long story episode 2 part 2 episode 3"))
+
+
 def test_the_library_folders_are_browsed_and_checked(tmp_path, monkeypatch):
     # Add audio track: folders listed (names only, no file), and a real file of Sonarr's looked for with the two roots
     from unshacklarr import web

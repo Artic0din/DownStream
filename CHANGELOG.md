@@ -179,6 +179,7 @@ Every change worth knowing, newest first. The format follows
   The first startup picked up legacy jobs queued after an empty staging run.
   Choosing to download the whole episode kept the requested audio language, including after a restart.
   A job stayed paused when Unshackle could not confirm that its download stopped. (#416)
+- Read "Part II" and "Pt II" in episode titles as part 2, so they no longer fit part 1 and two-part episodes find their own Sonarr episode. (#331)
 - Rejected malformed, all-expired, and anti-bot-only cookie imports before modifying saved cookie files, reporting the broken Netscape line number without exposing cookie values.
 - Sent the local Unshackle server's secret key with its startup health check, so local mode starts against Unshackle 7 instead of giving up after 90 s.
 - Stopped background work from starting the local Unshackle server again after DownStream shuts down, which left it running with nothing to stop it. (#341)
