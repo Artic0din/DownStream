@@ -602,6 +602,82 @@ if (scenario === "notify") {
   failBtn.onclick();
   out.notify = [doc.activeElement?.textContent === "Failures only", doc.activeElement?.ariaPressed === "true"];
 }
+
+if (scenario === "languages" || scenario === "upgrades") {  // a scan's refresh redraws the whole list
+  const main = page(), nodes = {};
+  let answer;
+  Object.assign(ctx, { $: (sel) => sel === "#cd-main" ? main : nodes[sel] ||= page(), api: async () => answer,
+    S: { series: [], config: { settings: {} } }, markPicked() {}, renderDock() {}, setTimeout() {}, clearTimeout() {},
+    ago: () => "now", posterSrc: () => "", thumb: () => make("img"), mainSonarr: () => "Main", savedSonarr: (n) => n, unsetNote: () => null });
+  run(["runCards", "isLive", "isQueued", "langTimer", "upgradeTimer", "upgradeLast"].map((n) => line(activity, n)).join("\n") + "\n"
+    + ["sonarrPicker", "showLanguages", "showUpgrades"].map((n) => fn(activity, n)).join("\n"));
+  const label = (n) => n === root ? "body" : n.ariaLabel ?? n.title ?? n.textContent;
+  const control = (name) => () => find(main, (n) => isControl(n) && label(n) === name);
+  pending = (async () => {
+    if (scenario === "languages") {
+      const ep = (episodeId, series, lacks = "preferred") => ({ episodeId, tvdbId: episodeId, series, sxxeyy: "S01E01", lacks, audio: ["English"], forced: [], file: "" });
+      const list = (...items) => ({ scan: { running: true, done: 1, total: 9 }, items });
+      const [a, b, c, d] = [ep(1, "Alpha"), ep(2, "Bravo"), ep(3, "Charlie"), ep(4, "Delta", "accepted")];
+      answer = list(a, b, d); await ctx.showLanguages();
+      control("Bravo S01E01")().focus();
+      answer = list(ep(5, "Aardvark"), a, b, d); await ctx.showLanguages();
+      out.added = label(doc.activeElement);
+      answer = list(b, d); await ctx.showLanguages();
+      out.removed = label(doc.activeElement);
+      const box = control("Bravo S01E01")(); box.focus(); box.checked = true; box.onchange({ target: box });  // ticked by the keyboard
+      out.ticked = [label(doc.activeElement), doc.activeElement.checked];
+      const lastSelect = () => [...main.walk()].filter((n) => /^Select (all|none)$/.test(n.textContent)).at(-1);  // the second section's
+      lastSelect().focus();
+      answer = list(a, b, c, d); await ctx.showLanguages();
+      out.sectionButton = doc.activeElement === lastSelect();
+      control("Stop the check")().focus();
+      answer = { scan: {}, checked: 1, items: [a, b, c, d] }; await ctx.showLanguages();
+      out.check = label(doc.activeElement);
+      control("Charlie S01E01")().focus();
+      answer = list(a, b, d); await ctx.showLanguages();
+      out.gone = label(doc.activeElement);
+      const outside = make("button"); root.append(outside); outside.focus();
+      await ctx.showLanguages();
+      out.outside = doc.activeElement === outside;
+    } else {
+      const ep = (episodeId, tvdbId, series, sxxeyy) => ({ episodeId, tvdbId, series, sxxeyy, file: "720p", fileStep: 2, better: "1080p", betterStep: 1, ladder: 2 });
+      const alpha = [ep(1, 1, "Alpha", "S01E01"), ep(2, 1, "Alpha", "S01E02")], bravo = [ep(3, 2, "Bravo", "S01E01"), ep(4, 2, "Bravo", "S01E02")];
+      const first = { scan: {}, items: [...alpha, ...bravo] };
+      const second = { scan: {}, items: [ep(5, 3, "Charlie", "S01E01"), bravo[1], bravo[0], ...alpha] };  // a new series first, Bravo's episodes swapped
+      run('upgradeOpen.add("1|Alpha"); upgradeOpen.add("2|Bravo")');
+      const after = async (pick, next = second) => {
+        answer = first; await ctx.showUpgrades();
+        pick().focus();
+        answer = next; await ctx.showUpgrades();
+        return doc.activeElement;
+      };
+      const summary = () => find(main, (n) => n.tag === "summary" && find(n, (m) => m.textContent === "Bravo"));
+      out.episode = label(await after(control("Replace Bravo S01E02")));
+      out.selectEvery = label(await after(control("Select every Bravo episode")));
+      out.check = label(await after(control("Ask the service again about Bravo")));
+      out.summary = (await after(summary)) === summary();
+      out.open = [...main.walk()].filter((n) => n.tag === "details").map((n) => n.open);
+      out.gone = label(await after(control("Replace Bravo S01E02"), { scan: {}, items: [...alpha, bravo[0]] }));
+      const every = control("Select every Bravo episode")(); every.focus(); every.checked = true; every.onchange({ target: every });
+      out.ticked = [label(doc.activeElement), doc.activeElement.checked];
+
+      // Switching Sonarr instances must not carry focus onto another instance's episode with the same ID,
+      // and reordering picker options keeps focus on the same Sonarr button.
+      ctx.S.config.settings.sonarrs = [{ name: "4K" }, { name: "Anime" }];
+      answer = { scan: {}, items: [ep(15, 1, "Alpha", "S01E02")] };
+      await ctx.showUpgrades();
+      control("Replace Alpha S01E02")().focus();
+      run('upgradeSonarr = "4K"');
+      answer = { scan: {}, items: [ep(15, 9, "Other", "S01E09")] };
+      await ctx.showUpgrades();
+      out.switchedInstance = label(doc.activeElement);
+      control("4K")().focus();
+      ctx.S.config.settings.sonarrs = [{ name: "Anime" }, { name: "4K" }];
+      await ctx.showUpgrades();
+      out.reorderedPicker = label(doc.activeElement);
+    }
+  })();
+}
 Promise.resolve(pending).then(() => console.log(JSON.stringify(out)));
 """
 
@@ -747,6 +823,32 @@ def test_quality_editor_and_notify_chips_keep_focus_on_redraw():
         "rename": ["Top", True],
     }
     assert run_scenario("notify") == {"notify": [True, True]}
+
+
+def test_a_languages_refresh_keeps_the_focus_on_the_same_episode():
+    assert run_scenario("languages") == {
+        "added": "Bravo S01E01",
+        "removed": "Bravo S01E01",
+        "ticked": ["Bravo S01E01", True],
+        "sectionButton": True,
+        "check": "Check again",
+        "gone": "body",
+        "outside": True,
+    }
+
+
+def test_an_upgrades_refresh_keeps_the_focus_on_the_same_episode_or_series():
+    assert run_scenario("upgrades") == {
+        "episode": "Replace Bravo S01E02",
+        "selectEvery": "Select every Bravo episode",
+        "check": "Ask the service again about Bravo",
+        "summary": True,
+        "open": [False, True, True],
+        "gone": "body",
+        "ticked": ["Select every Bravo episode", True],
+        "switchedInstance": "body",
+        "reorderedPicker": "4K",
+    }
 
 
 def test_inbox_filters_and_cdm_chip_focus_ring():

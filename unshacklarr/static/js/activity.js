@@ -679,7 +679,7 @@ function sonarrPicker(picked, pick) {
   if (!others.length) return null;
   return el("div", { className: "ax-seg", role: "group", ariaLabel: "Which Sonarr" },
     ...["", ...others.map((i) => i.name)].map((n) => el("button", { type: "button", textContent: n || mainSonarr(),
-      ariaPressed: String(picked === n), onclick: () => pick(n) })));
+      dataset: { fk: `sonarr:${n}` }, ariaPressed: String(picked === n), onclick: () => pick(n) })));
 }
 function unsetNote(name) {
   const inst = (S.config.settings.sonarrs || []).find((i) => i.name === name);
@@ -793,9 +793,9 @@ async function showUpgrades(fresh = true) {
     showUpgrades();
   };
   // a stopped check ends the batch it is asking (up to 10 episodes of a series): said, so Stop is seen to work
-  const check = el("button", { className: "btn" + (scan.running ? " danger" : ""), disabled: !!scan.stopping,
+  const check = el("button", { className: "btn" + (scan.running ? " danger" : ""), disabled: !!scan.stopping, dataset: { fk: "check" },
     textContent: scan.stopping ? "Stopping after this batch…" : scan.running ? "Stop the check" : r.checked ? "Check again" : "Check now", onclick: (e) => checkUp(e.target) });
-  const go = el("button", { className: "btn primary", hidden: !picked.length || scan.running,
+  const go = el("button", { className: "btn primary", hidden: !picked.length || scan.running, dataset: { fk: "go" },
     textContent: picked.length === 1 ? "Replace it" : `Replace the ${picked.length} selected`, onclick: async (e) => {
       e.target.disabled = true;
       try {
@@ -807,7 +807,7 @@ async function showUpgrades(fresh = true) {
     } });
   const state = scan.running ? `Checking ${scan.done} of ${scan.total}${scan.sonarr ? ` in ${scan.sonarr}` : ""}${scan.series ? ` · ${scan.series}` : ""}…`
     : r.checked ? `Checked ${ago(r.checked)}${r.stopped ? ", stopped before the end" : ""}${scan.errors ? ` · ${scan.errors} could not be asked` : ""}` : "Not checked yet.";
-  const selAll = el("button", { className: "btn", hidden: !free.length || scan.running,
+  const selAll = el("button", { className: "btn", hidden: !free.length || scan.running, dataset: { fk: "all" },
     textContent: picked.length === free.length ? "Select none" : "Select all",
     onclick: () => { if (picked.length === free.length) upgradePick.clear(); else free.forEach((i) => upgradePick.add(i.episodeId)); showUpgrades(false); } });
   const bySeries = new Map();
@@ -816,17 +816,19 @@ async function showUpgrades(fresh = true) {
   const liveBy = new Map(runCards.filter((c) => isLive(c) && (c.instance || "") === sonarr).map((c) => [`${c.tvdbId}|${c.sxxeyy}`, c]));
   const liveOf = (it) => liveBy.get(`${it.tvdbId}|${it.sxxeyy}`);  // one lookup per row, not a scan of every card
   const stateOf = (c) => !c ? "" : c.waiting || isQueued(c) ? "Queued" : FIN[c.step] || `Downloading ${Math.round(Number(c.live?.progress) || 0)}%`;
+  const fk = (kind, id) => `${kind}:${JSON.stringify(sonarr)}:${id}`;
   const rows = [...bySeries].map(([k, eps]) => {
     const poster = posterSrc(S.series.find((x) => x.tvdbId === eps[0].tvdbId)?.poster, eps[0].series);
     const ids = eps.filter((i) => !i.running).map((i) => i.episodeId), n = ids.filter((id) => upgradePick.has(id)).length;
     const all = el("input", { type: "checkbox", checked: ids.length > 0 && n === ids.length, indeterminate: n > 0 && n < ids.length, disabled: !ids.length,
-      ariaLabel: `Select every ${eps[0].series} episode`,
+      ariaLabel: `Select every ${eps[0].series} episode`, dataset: { fk: fk("all", k) },
       onclick: (e) => e.stopPropagation(),
       onchange: (e) => { ids.forEach((id) => (e.target.checked ? upgradePick.add(id) : upgradePick.delete(id))); showUpgrades(false); } });
     const busy = eps.filter((i) => i.running), queued = busy.filter((i) => { const c = liveOf(i); return !c || c.waiting || isQueued(c); }).length;
     const busyText = [busy.length - queued && `${busy.length - queued} downloading`, queued && `${queued} queued`].filter(Boolean).join(", ");
     const list = eps.map((it) => {
       const box = el("input", { type: "checkbox", checked: upgradePick.has(it.episodeId), disabled: it.running, ariaLabel: `Replace ${it.series} ${it.sxxeyy}`,
+        dataset: { fk: fk("ep", it.episodeId) },
         onchange: (e) => { if (e.target.checked) upgradePick.add(it.episodeId); else upgradePick.delete(it.episodeId); showUpgrades(false); } });
       return el("label", { className: "left-row up-row up-ep" }, box,
         el("div", {}, el("b", { textContent: it.sxxeyy }),
@@ -834,23 +836,23 @@ async function showUpgrades(fresh = true) {
           ...(it.running ? [el("small", { className: "left-hand up-live", textContent: `↓ ${stateOf(liveOf(it)) || "Being replaced now"}` })] : [])));
     });
     const card = el("details", { className: "up-card", open: upgradeOpen.has(k), ontoggle: (e) => { if (e.target.open) upgradeOpen.add(k); else upgradeOpen.delete(k); } },
-      el("summary", { className: "left-row up-row" }, all, thumb(`up:${eps[0].tvdbId}`, poster),  // the same image every 3 s
+      el("summary", { className: "left-row up-row", dataset: { fk: fk("series", k) } }, all, thumb(`up:${eps[0].tvdbId}`, poster),  // the same image every 3 s
         el("div", {}, el("b", { textContent: eps[0].series }),
           el("small", { textContent: [eps.length === 1 ? "1 episode" : `${eps.length} episodes`, n && `${n} selected`, busyText,
             r.seriesChecked?.[eps[0].tvdbId] && `checked ${ago(r.seriesChecked[eps[0].tvdbId])}`].filter(Boolean).join(" · ") }),
           ...(busy.length ? [el("small", { className: "left-hand up-live", textContent: "↓ Replacing" })] : [])),
-        el("button", { type: "button", className: "btn small", textContent: "Check", hidden: scan.running,
+        el("button", { type: "button", className: "btn small", textContent: "Check", hidden: scan.running, dataset: { fk: fk("check", k) },
           title: `Ask the service again about ${eps[0].series}`,
           onclick: (e) => { e.preventDefault(); e.stopPropagation(); checkUp(e.target, [eps[0].tvdbId]); } })),
       ...list);
     return card;
   });
-  $("#cd-main").replaceChildren(el("div", { style: "display:grid;gap:14px" },
+  keepFocus($("#cd-main"), () => $("#cd-main").replaceChildren(el("div", { style: "display:grid;gap:14px" },
     el("div", { className: "cd-head" }, el("div", {}, el("h2", { textContent: "Upgrades" }),
       el("small", { textContent: "Your quality ladder decides which files can be upgraded. Checks run in batches of up to 10 episodes per series. Results are kept for the time set in Settings › Quality & Upgrades › Upgrades. Replacing a file can improve it even when Sonarr ranks both versions the same (for example, 1080p H.264 and H.265)." }))),
     ...[sonarrPicker(sonarr, (n) => { upgradeSonarr = n; upgradePick.clear(); upgradeOpen.clear(); showUpgrades(); }), unsetNote(sonarr)].filter(Boolean),
     el("div", { className: "miss-bar" }, el("span", { className: "muted", textContent: state }), el("span", { className: "up-acts" }, selAll, check, go)),
-    ...(rows.length ? [el("div", {}, ...rows)] : scan.running || r.checked ? [el("p", { className: "muted", textContent: scan.running ? "Nothing better found yet." : "Nothing better on the services: every file is already on the best step they have." })] : [])));
+    ...(rows.length ? [el("div", {}, ...rows)] : scan.running || r.checked ? [el("p", { className: "muted", textContent: scan.running ? "Nothing better found yet." : "Nothing better on the services: every file is already on the best step they have." })] : []))));
   // asked again every 3 s while something runs, but not while Activity or the tab is out of sight
   const tick = () => { if (picked_run !== "upgrades") return; if (document.hidden || $("#tab-log").hidden) upgradeTimer = setTimeout(tick, 3000); else showUpgrades(); };
   if (scan.running || r.items.some((i) => i.running)) upgradeTimer = setTimeout(tick, 3000);
@@ -877,7 +879,7 @@ async function showLanguages(fresh = true) {
   if (picked_run !== "languages") return;
   const scan = r.scan;
   const check = el("button", { className: "btn" + (scan.running ? " danger" : ""), textContent: scan.running ? "Stop the check" : r.checked ? "Check again" : "Check now",
-    onclick: async (e) => {
+    dataset: { fk: "check" }, onclick: async (e) => {
       e.target.disabled = true;
       try { await api(scan.running ? "/api/languages/stop" : "/api/languages/check", { method: "POST", body: "{}" }); } catch (err) { toast(err.message, true); }
       showLanguages();
@@ -888,7 +890,7 @@ async function showLanguages(fresh = true) {
   const section = (lacks, title, help, act) => {
     const items = group(lacks), free = items.filter((i) => !i.waiting), picked = free.filter((i) => langPick.has(i.episodeId));
     if (!items.length) return [];
-    const go = el("button", { className: "btn primary small", hidden: !picked.length, textContent: act(picked.length), onclick: async (e) => {
+    const go = el("button", { className: "btn primary small", hidden: !picked.length, textContent: act(picked.length), dataset: { fk: `go:${lacks}` }, onclick: async (e) => {
       e.target.disabled = true;
       const ids = picked.map((i) => i.episodeId);
       try {
@@ -900,9 +902,9 @@ async function showLanguages(fresh = true) {
       } catch (err) { e.target.disabled = false; toast(err.message, true); }
     } });
     const all = el("button", { className: "btn small", hidden: !free.length, textContent: picked.length === free.length ? "Select none" : "Select all",
-      onclick: () => { if (picked.length === free.length) free.forEach((i) => langPick.delete(i.episodeId)); else free.forEach((i) => langPick.add(i.episodeId)); showLanguages(false); } });
+      dataset: { fk: `all:${lacks}` }, onclick: () => { if (picked.length === free.length) free.forEach((i) => langPick.delete(i.episodeId)); else free.forEach((i) => langPick.add(i.episodeId)); showLanguages(false); } });
     const rows = items.map((it) => el("label", { className: "left-row up-row" },
-      el("input", { type: "checkbox", checked: langPick.has(it.episodeId), disabled: it.waiting, ariaLabel: `${it.series} ${it.sxxeyy}`,
+      el("input", { type: "checkbox", checked: langPick.has(it.episodeId), disabled: it.waiting, ariaLabel: `${it.series} ${it.sxxeyy}`, dataset: { fk: `ep:${it.episodeId}` },
         onchange: (e) => { if (e.target.checked) langPick.add(it.episodeId); else langPick.delete(it.episodeId); showLanguages(false); } }),
       thumb(`lang:${it.episodeId}`, S.series.find((x) => x.tvdbId === it.tvdbId)?.poster || ""),  // one image per row
       el("div", {}, el("b", { textContent: `${it.series} ${it.sxxeyy}` }),
@@ -917,11 +919,11 @@ async function showLanguages(fresh = true) {
     ...section("accepted", "Without an accepted audio", "None of the series' accepted audio languages: download the episode again from its service.",
       (n) => (n === 1 ? "Download it again" : `Download the ${n} again`)),
   ];
-  $("#cd-main").replaceChildren(el("div", { style: "display:grid;gap:14px" },
+  keepFocus($("#cd-main"), () => $("#cd-main").replaceChildren(el("div", { style: "display:grid;gap:14px" },
     el("div", { className: "cd-head" }, el("div", {}, el("h2", { textContent: "Languages" }),
       el("small", { className: "line1", textContent: "Your files without your audio languages, read from Sonarr 5's own tracks: no file is opened, and nothing is downloaded until you choose. Only the series set up here are checked, against their accepted and preferred audio languages." }))),
     el("div", { className: "miss-bar" }, el("span", { className: "muted", textContent: state }), el("span", { className: "up-acts" }, check)),
-    ...(parts.length ? parts : [el("p", { className: "muted", textContent: scan.running ? "Nothing found yet." : r.checked ? "Every file has your audio languages." : "Check now reads each series' files from Sonarr." })])));
+    ...(parts.length ? parts : [el("p", { className: "muted", textContent: scan.running ? "Nothing found yet." : r.checked ? "Every file has your audio languages." : "Check now reads each series' files from Sonarr." })]))));
   const tick = () => { if (picked_run !== "languages") return; if (document.hidden || $("#tab-log").hidden) langTimer = setTimeout(tick, 3000); else showLanguages(); };
   if (scan.running) langTimer = setTimeout(tick, 3000);
 }

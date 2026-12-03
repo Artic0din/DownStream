@@ -146,6 +146,7 @@ const ctx = { savedSonarr: (name) => name, $: (sel) => (boxes[sel] ??= { classLi
   document: { hidden: false, querySelectorAll: () => [] }, el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }), loading: (t) => ({ loading: t }), failed: (t) => ({ failed: t }),
   S: { config: { settings: { sonarrs: [{ name: "A", quality_ladder: "x" }, { name: "B", quality_ladder: "x" }] } }, series: [] }, runCards: [], isLive: () => false, isQueued: () => false,
   renderDock() {}, posterSrc: () => "", posterFail: () => null, ago: () => "", episodeTitle: () => "", thumb: () => ({}), mainSonarr: () => "Main", seasonTag: () => "", trWith: (key) => key, URLSearchParams, toast() {}, setTimeout: () => 0, clearTimeout() {}, picked_run: null,
+  keepFocus: (_, draw) => draw(),
   api: (path, opts = {}) => {
     if (opts.method === "POST") { posts.push(JSON.parse(opts.body)); return wait(0, {}); }
     waits.push(opts.wait);
