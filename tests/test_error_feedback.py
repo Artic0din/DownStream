@@ -344,6 +344,51 @@ console.log(JSON.stringify(out));
                     "edited": [None, None, 0]}
 
 
+def test_adding_cookies_never_saves_over_a_profile_that_has_a_file():
+    seen = node(r"""
+const saved = [];
+const ctx = sandbox({ failed: (t) => new Fake("div", { role: "alert", text: t }), S: { services: ["HULU", "ZONE"] }, svcName: (s) => s,
+  servicesCookies: { folder: "/cookies", files: { HULU: [{ profile: "default" }, { profile: "kids" }] } },
+  api: async (_, options) => { const b = JSON.parse(options.body); saved.push([b.profile, b.overwrite]); return { count: 1 }; } });
+$("#cookie-dialog").showModal = $("#cookie-dialog").close = () => {};
+vm.runInContext(read(process.argv[2]), ctx);
+const profile = $("#ck-profile");
+const save = () => { $("#ck-text").value = "cookies"; return $("#ck-form").onsubmit({ submitter: { value: "save" }, preventDefault() {} }); };
+(async () => {
+  const out = {};
+  ctx.openCookieDialog("ZONE", "default", true);
+  out.first = [profile.value, profile.disabled];
+  ctx.openCookieDialog("HULU", "default", true);
+  out.another = [profile.value, profile.disabled];
+  profile.value = "   ";
+  await save();
+  out.blank = { saved: [...saved], said: $("#ck-error").textContent, invalid: profile.getAttribute("aria-invalid"), focused: profile.focused === true };
+  profile.focused = false;
+  profile.value = "Kids";
+  await save();
+  out.taken = { saved: [...saved], said: $("#ck-error").textContent, invalid: profile.getAttribute("aria-invalid"),
+    described: profile.getAttribute("aria-describedby"), focused: profile.focused === true };
+  profile.oninput?.();
+  out.edited = [profile.getAttribute("aria-invalid"), $("#ck-error").kids.length];
+  profile.value = "work";
+  await save();
+  ctx.openCookieDialog("HULU", "kids");
+  await save();
+  out.saved = saved;
+  console.log(JSON.stringify(out));
+})();
+""", str(JS / "cookies-cdm.js"))
+    assert seen == {
+        "first": ["default", False],
+        "another": ["", False],  # "default" has its file: not offered again
+        "blank": {"saved": [], "said": "Enter a profile name.", "invalid": "true", "focused": True},
+        "taken": {"saved": [], "said": "This profile already has a cookie file. Pick another name, or use Replace on that file.",
+                  "invalid": "true", "described": "ck-error", "focused": True},
+        "edited": [None, 0],
+        "saved": [["work", False], ["kids", True]],  # Add forbids overwrite; Replace allows it
+    }
+
+
 def test_a_notification_address_field_that_is_wrong_is_flagged_and_described():
     seen = node(r"""
 const input = new Fake("input", { name: "url" });

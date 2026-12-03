@@ -11,11 +11,12 @@ function cookieStatus(f) {
   const days = left === 1 ? "1 day" : `${left} days`;
   return exact < 7 ? ["warn", `Expires in ${days}`, "Replace them soon"] : ["ok", `Valid · ${days} left`, "Nothing to do"];
 }
+const ckTaken = (service, profile) => (servicesCookies?.files[service] || []).some((f) => f.profile.toLowerCase() === profile.toLowerCase());
 function openCookieDialog(service = "", profile = "default", newProfile = false) {
   $("#ck-service").replaceChildren(...S.services.map((t) => el("option", { value: t, textContent: svcName(t) })));
   $("#ck-service").value = service || S.services[0] || "";
   $("#ck-service").disabled = Boolean(service);
-  $("#ck-profile").value = profile;
+  $("#ck-profile").value = newProfile && ckTaken(service, profile) ? "" : profile;
   $("#ck-profile").disabled = Boolean(service) && !newProfile;  // adding: any profile name; replacing: that one
   $("#ck-title").textContent = service ? `Cookies for ${svcName(service)}` : "Add cookies";
   $("#ck-text").value = "";
@@ -23,17 +24,28 @@ function openCookieDialog(service = "", profile = "default", newProfile = false)
   ckClear();
   $("#cookie-dialog").showModal();
 }
-const ckClear = () => { markInvalid($("#ck-text"), $("#ck-error"), false); $("#ck-error").replaceChildren(); };
+const ckClear = () => { [$("#ck-text"), $("#ck-profile")].forEach((field) => markInvalid(field, $("#ck-error"), false)); $("#ck-error").replaceChildren(); };
 $("#ck-text").oninput = ckClear;
+$("#ck-profile").oninput = ckClear;
 $("#ck-file").onchange = async (e) => { const f = e.target.files[0]; if (f) { $("#ck-text").value = await f.text(); ckClear(); } };
 $("#ck-form").onsubmit = async (e) => {
   if (e.submitter?.value !== "save") return;
   e.preventDefault();
-  const body = { service: $("#ck-service").value, profile: $("#ck-profile").value.trim(), text: $("#ck-text").value };
+  const body = { service: $("#ck-service").value, profile: $("#ck-profile").value.trim(), text: $("#ck-text").value, overwrite: $("#ck-profile").disabled };
   if (!body.text.trim()) {
     $("#ck-error").replaceChildren(failed("Pick a file or paste the cookies."));
     markInvalid($("#ck-text"), $("#ck-error"));
     return $("#ck-text").focus();
+  }
+  if (!$("#ck-profile").disabled && !body.profile) {
+    $("#ck-error").replaceChildren(failed("Enter a profile name."));
+    markInvalid($("#ck-profile"), $("#ck-error"));
+    return $("#ck-profile").focus();
+  }
+  if (!$("#ck-profile").disabled && ckTaken(body.service, body.profile)) {
+    $("#ck-error").replaceChildren(failed("This profile already has a cookie file. Pick another name, or use Replace on that file."));
+    markInvalid($("#ck-profile"), $("#ck-error"));
+    return $("#ck-profile").focus();
   }
   try {
     const saved = await api("/api/cookies", { method: "POST", body: JSON.stringify(body) });

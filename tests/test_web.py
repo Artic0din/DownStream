@@ -1500,6 +1500,24 @@ const promptState = (input) => {
     console.log(JSON.stringify({ controls: buttons.map((button) => button.textContent),
       primary: buttons.filter((button) => button.className.includes("primary")).map((button) => button.textContent), requests }));
   }
+  if (scenario === "add_another_profile") {
+    const opened = [];
+    box.openCookieDialog = (...args) => opened.push(args);
+    box.S.authentication = { HULU: { service: "HULU", backend: "", state: "unknown" }, OPEN: { service: "OPEN", backend: "", state: "anonymous" } };
+    box.S.authenticationMethods = { HULU: ["cookies"], OPEN: [] };
+    box.S.authenticationSetups = [];
+    const now = Math.floor(Date.now() / 1000), file = (profile) => ({ profile, count: 2, expires: now + 90 * 86400, updated: now });
+    vm.runInContext(`servicesCookies = ${JSON.stringify({ folder: "/cookies", files: { HULU: [file("default")], OPEN: [file("")] } })}`, box);
+    const buttons = (id) => {
+      box.renderServices();
+      return findAll(find(nodes["#sv-list"], (node) => node.id === id), (node) => node.tag === "button");
+    };
+    const hulu = buttons("sv-HULU"), open = buttons("sv-OPEN").map((button) => button.textContent);
+    hulu.find((button) => button.ariaLabel === "Add cookies for HULU")?.onclick();
+    vm.runInContext("servicesCookies.folder = null", box);
+    console.log(JSON.stringify({ hulu: hulu.map((button) => button.textContent), open, opened,
+      noFolder: buttons("sv-HULU").map((button) => button.textContent) }));
+  }
 })().catch((error) => { console.error(error); process.exit(1); });
 """
 
@@ -1621,7 +1639,7 @@ def test_each_service_row_joins_its_sign_in_and_its_cookie_files():
         # the daily check: its result, the stage that failed, and the search shown (not alerted) even when it missed the series
         "signIn": ["Sign-in needed", "Sign in again", "Daily check: sign-in failed now", "Tracks: Sign-in expired", "Search results: 4, series not among them"],
         "cookies": ["HULU.txt", "Expired", "1 cookie · updated today", "Replace", "Delete",
-                    "kids.txt", "Valid · 90 days left", "3 cookies · updated today", "Replace", "Delete"],
+                    "kids.txt", "Valid · 90 days left", "3 cookies · updated today", "Replace", "Delete", "Add"],
     }
     # another backend's row never gets the main Unshackle's cookie files, nor its series count
     assert rows["HULU · vpn"] == {
@@ -1630,11 +1648,11 @@ def test_each_service_row_joins_its_sign_in_and_its_cookie_files():
     }
     # a cookie-only sign-in only tests its cookie file: no sign-in button, a Check beside the file
     assert rows["ATVP"]["signIn"][0] == "Not checked yet" and rows["ATVP"]["tone"] == ""
-    assert rows["ATVP"]["cookies"] == ["ATVP.txt", "Valid · 90 days left", "15 cookies · updated today", "Check", "Replace", "Delete"]
-    # several files: the check uses its series' profile, so Check sits under them all, not beside one
+    assert rows["ATVP"]["cookies"] == ["ATVP.txt", "Valid · 90 days left", "15 cookies · updated today", "Check", "Replace", "Delete", "Add"]
+    # several files: the check uses its series' profile, so Check sits under them all, not beside one; one Add for another profile
     assert rows["ZONE"]["cookies"] == ["ZONE.txt", "Expired", "1 cookie · updated today", "Replace", "Delete",
-                                       "kids.txt", "Valid · 90 days left", "3 cookies · updated today", "Replace", "Delete", "Check"]
-    assert rows["EXTRA"]["cookies"] == ["EXTRA.txt", "Valid · 90 days left", "2 cookies · updated today", "Replace", "Delete"]  # its file is there: Replace, not Add
+                                       "kids.txt", "Valid · 90 days left", "3 cookies · updated today", "Replace", "Delete", "Check", "Add"]
+    assert rows["EXTRA"]["cookies"] == ["EXTRA.txt", "Valid · 90 days left", "2 cookies · updated today", "Replace", "Delete", "Add"]
     assert rows["OPEN"]["cookies"] == ["Not needed"] and rows["OPEN"]["used"] == ["1 series", "Show series"]
     assert rows["OPEN"]["signIn"][-1] == "Daily check skipped: relayed through another server"  # a relay-only service has no stages
     assert rows["EXTRA"]["signIn"][-2:] == ["Not checked yet", "Daily check passed now"]  # a skipped search shows no line
@@ -1673,8 +1691,98 @@ def test_an_unreadable_cookie_file_is_shown_as_such():
     # the server lists a file it can't read instead of failing the whole list; the row says so and asks for attention
     assert run_authentication_ui("unreadable_cookie_file") == {
         "attention": True,
-        "cookies": ["HULU.txt", "Unreadable", "Replace", "Delete"],  # its file is there: Replace, not Add
+        "cookies": ["HULU.txt", "Unreadable", "Replace", "Delete", "Add"],
     }
+
+
+def test_a_service_with_a_cookie_file_can_add_one_for_another_profile():
+    result = run_authentication_ui("add_another_profile")
+    assert result["hulu"] == ["Check", "Replace", "Delete", "Add"]
+    assert result["opened"] == [["HULU", "default", True]]  # the service fixed, the profile editable
+    assert result["open"] == ["Replace", "Delete"]  # a service that needs no cookies: nothing to add
+    assert result["noFolder"] == ["Check"]
+
+
+def test_save_cookies_refuses_overwrite_when_adding(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    folder = tmp_path / "Cookies"
+    auth = {"password": "synth-hash", "secret": "synth-signing"}
+    web.write_config({**web.read_config(), "auth": auth})
+    first = ".x.tv\tTRUE\t/\tFALSE\t0\tsid\tfirst-token"
+    second = ".x.tv\tTRUE\t/\tFALSE\t0\tsid\tsecond-token"
+
+    async def run():
+        async with TestClient(TestServer(web.app)) as client:
+            monkeypatch.setitem(web.sonarr_sync.SETTINGS, "cookies_dir", str(folder))
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+
+            async def post(payload):
+                return await client.post("/api/cookies", headers={"X-Unshackle": "1"}, json=payload)
+
+            assert (await post({"service": "HULU", "profile": "kids", "text": first, "overwrite": False})).status == 200
+            saved = folder / "HULU" / "kids.txt"
+            before = saved.read_bytes()
+            for dup in ("kids", "Kids"):
+                res = await post({"service": "HULU", "profile": dup, "text": second, "overwrite": False})
+                assert res.status == 400 and "already has a cookie file" in await res.text()
+            for blank in ("", "   "):
+                res = await post({"service": "HULU", "profile": blank, "text": second, "overwrite": False})
+                assert res.status == 400
+            assert not (folder / "HULU.txt").exists()
+            assert (await post({"service": "HULU", "profile": "work", "text": second, "overwrite": "no"})).status == 400
+            assert saved.read_bytes() == before
+            assert (await post({"service": "HULU", "profile": "work", "text": second, "overwrite": False})).status == 200
+            assert (await post({"service": "HULU", "profile": "kids", "text": second, "overwrite": True})).status == 200
+            assert b"second-token" in saved.read_bytes()
+
+    asyncio.run(run())
+
+
+def test_concurrent_create_only_cookie_saves_never_overwrite(tmp_path, monkeypatch):
+    import threading
+    from unshacklarr import cookies
+    folder = tmp_path / "Cookies"
+    barrier = threading.Barrier(2)
+    real_normalise = cookies.normalise
+
+    def synced_normalise(text):
+        out = real_normalise(text)
+        barrier.wait(timeout=5)
+        return out
+
+    monkeypatch.setattr(cookies, "normalise", synced_normalise)
+    results = []
+    lock = threading.Lock()
+
+    def worker(profile, token):
+        row = f".x.tv\tTRUE\t/\tFALSE\t0\tsid\t{token}"
+        try:
+            cookies.save(folder, "HULU", profile, row, overwrite=False)
+            outcome = ("ok", token)
+        except cookies.CookieError as e:
+            outcome = ("err", str(e))
+        with lock:
+            results.append(outcome)
+
+    threads = [
+        threading.Thread(target=worker, args=("kids", "token-a")),
+        threading.Thread(target=worker, args=("Kids", "token-b")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    ok = [val for kind, val in results if kind == "ok"]
+    err = [val for kind, val in results if kind == "err"]
+    assert len(ok) == 1 and len(err) == 1 and "already has a cookie file" in err[0]
+    files = list((folder / "HULU").glob("*.txt"))
+    assert len(files) == 1 and ok[0].encode() in files[0].read_bytes()
 
 
 def test_validated_pairing_service_does_not_require_a_cookie_file():
@@ -12320,7 +12428,7 @@ def test_cookie_import_form_keeps_server_error_visible():
       throw Object.assign(new Error(message), {status: 400});
     };
     vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
-      $, api, failed: text => text, document: {addEventListener() {}}, addEventListener() {}
+      $, api, failed: text => text, servicesCookies: null, document: {addEventListener() {}}, addEventListener() {}
     });
     let settled = false;
     $('#ck-form').onsubmit({submitter: {value: 'save'}, preventDefault() {}}).then(() => {

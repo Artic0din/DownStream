@@ -2900,6 +2900,7 @@
  "This permanently deletes {0} from the history, with their Unshackle output. They cannot be brought back. Downloads in progress stay. Your files and Sonarr are not touched.": [
   "COUNT.download(done.length)"
  ],
+ "This profile already has a cookie file. Pick another name, or use Replace on that file.": [],
  "This series on {0}": [
   "label"
  ],
@@ -4685,5 +4686,6 @@
  ],
  "● Connected{0}": [
   "st.version ? ` · Sonarr ${st.version}` : \"\""
- ]
+ ],
+ "Enter a profile name.": []
 }

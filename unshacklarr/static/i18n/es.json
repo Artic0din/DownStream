@@ -484,6 +484,7 @@
  "Pick a device": "Elegir un dispositivo",
  "Pick a download on the left to see where it stands.": "Elige una descarga a la izquierda para ver su estado.",
  "Pick a file or paste the cookies.": "Elige un archivo o pega las cookies.",
+ "This profile already has a cookie file. Pick another name, or use Replace on that file.": "Este perfil ya tiene un archivo de cookies. Elige otro nombre o usa Reemplazar en ese archivo.",
  "Pick a service and its URL first": "Primero elige un servicio y su URL",
  "Pick a service and its URL first.": "Primero elige un servicio y su URL.",
  "Pick a service and the series URL first, then save.": "Primero elige un servicio y la URL de la serie, y luego guarda.",
@@ -2447,5 +2448,6 @@
  "the next episode comes 0 to 600 minutes later": "el siguiente episodio llega de 0 a 600 minutos después",
  "the next episode comes a whole number of minutes later": "el siguiente episodio llega un número entero de minutos después",
  "Not monitored in {0}": "No monitorizada en {0}",
- "Nothing downloads by itself: monitor it there.": "Nada se descarga solo: monitorízala allí."
+ "Nothing downloads by itself: monitor it there.": "Nada se descarga solo: monitorízala allí.",
+ "Enter a profile name.": "Introduce un nombre de perfil."
 }

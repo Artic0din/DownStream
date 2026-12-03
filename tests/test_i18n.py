@@ -18,6 +18,8 @@ CHANGED_ERROR_TEXTS = {
     "This page is out of date. Reload it, then make your change again.",
     "DownStream cannot read this file: check its permissions, or replace it",
     "Add cookies for {0}",
+    "Enter a profile name.",
+    "This profile already has a cookie file. Pick another name, or use Replace on that file.",
     "Replace {0}",
     "(ref {0})",
     "1 cookie",

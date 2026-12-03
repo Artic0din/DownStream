@@ -3,6 +3,7 @@
 import html
 import json
 import re
+import threading
 import time
 from decimal import Decimal, DecimalException
 from pathlib import Path
@@ -286,12 +287,23 @@ def path_for(folder: Path, service: str, profile: str) -> Path:
     check_name(service, "service")
     return folder / f"{service}.txt" if not profile else folder / service / f"{check_name(profile, 'profile')}.txt"
 
-def save(folder: Path, service: str, profile: str, text: str) -> dict:
+_SAVE_LOCK = threading.Lock()
+
+
+def save(folder: Path, service: str, profile: str, text: str, *, overwrite: bool = True) -> dict:
+    if not overwrite:
+        check_name(profile, "profile")
     path = path_for(folder, service, profile)
     content = normalise(text)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(path, content, shared_or_private(path.parent))  # session secrets: never other users
-    return {"profile": profile, **summary(path)}
+    with _SAVE_LOCK:
+        if not overwrite and (
+            path.exists()
+            or (path.parent.is_dir() and any(f.stem.casefold() == profile.casefold() for f in path.parent.glob("*.txt")))
+        ):
+            raise CookieError("This profile already has a cookie file. Pick another name, or use Replace on that file.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, content, shared_or_private(path.parent))  # session secrets: never other users
+        return {"profile": profile, **summary(path)}
 
 def delete(folder: Path, service: str, profile: str) -> None:
     if not (path := path_for(folder, service, profile)).exists():
