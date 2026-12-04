@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +20,7 @@ from unshackle.core.service import Service
 
 from HMAX import HMAX
 from HMAX.pairing import DevicePairing
-from provider_http import ProviderTransportError
+from provider_http import ProviderTransportError, ProviderUnavailableError
 
 
 def jwt(expires_at: int, marker: str = "paired") -> str:
@@ -41,6 +42,7 @@ class FakeResponse:
         content: bytes = b"",
     ) -> None:
         self.status_code = status_code
+        self.reason = HTTPStatus(status_code).phrase
         self._payload = payload or {}
         self.headers = headers or {}
         self.content = content
@@ -734,7 +736,10 @@ def test_failed_cookie_fallback_does_not_report_authenticated(
     service._paired_token = token
     service._paired_expires_at = int(time.time()) + 3600
 
-    with patch.object(service, "_pair_interactively") as pair, pytest.raises(HTTPError, match="HTTP 500"):
+    with (
+        patch.object(service, "_pair_interactively") as pair,
+        pytest.raises(ProviderUnavailableError, match="HTTP 500"),
+    ):
         service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
 
     pair.assert_not_called()

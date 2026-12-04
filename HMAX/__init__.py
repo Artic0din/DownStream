@@ -9,13 +9,14 @@ import time
 import uuid
 from collections.abc import Callable, Generator
 from datetime import date, datetime, timezone
+from http.client import responses
 from http.cookiejar import CookieJar
 from typing import cast
 from urllib.parse import urlsplit
 
 import click
 from langcodes import Language
-from requests import RequestException, Response
+from requests import HTTPError, RequestException, Response
 
 from payloads import (
     JsonObject,
@@ -25,6 +26,7 @@ from payloads import (
     service_default,
     with_artwork,
 )
+from provider_http import raise_if_outage
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -58,6 +60,16 @@ require_string = _PAYLOAD.string
 
 def require_integer(value: object, name: str) -> int:
     return _PAYLOAD.integer(value, name, minimum=0)
+
+
+def raise_for_status(response: Response, operation: str) -> None:
+    """Raise for a failed response like Response.raise_for_status(), without the URL and its licence auth token."""
+    raise_if_outage(response, service="HBO Max", operation=operation)
+    if response.status_code >= 400:
+        # The reason phrase ("Unauthorized", "Forbidden") is what the core classifies as a sign-in failure,
+        # and HTTP/2 responses carry none, so fall back to the standard phrase for the status.
+        reason = response.reason or responses.get(response.status_code, "")
+        raise HTTPError(f"HBO Max {operation} failed (HTTP {response.status_code} {reason})", response=response)
 
 
 def playready_max_security_level(cdm: object) -> str:
@@ -189,7 +201,7 @@ class HMAX(Service):
         )
         if self._authentication_rejected(response):
             return False
-        response.raise_for_status()
+        raise_for_status(response, "bootstrap request")
         api_headers["x-wbd-session-state"] = require_string(
             response.headers.get("x-wbd-session-state"), "bootstrap session state"
         )
@@ -490,7 +502,7 @@ class HMAX(Service):
             self.endpoint("search", collection_id=collection_id),
             params={"pf[query]": self.title},
         )
-        response.raise_for_status()
+        raise_for_status(response, "search request")
         payload = require_object(response.json(), "search response")
         included = self._search_included(payload)
         data = require_object(payload.get("data"), "search collection")
@@ -511,7 +523,7 @@ class HMAX(Service):
 
     def _search_collection_id(self) -> str:
         response = self._authenticated_request("GET", self.endpoint("search_page"))
-        response.raise_for_status()
+        raise_for_status(response, "search page request")
         payload = require_object(response.json(), "search page response")
         for raw_item in require_list(payload.get("included", []), "search page included"):
             item = require_object(raw_item, "search page entry")
@@ -645,7 +657,7 @@ class HMAX(Service):
             "GET",
             self.endpoint("content", content_type=self.content_type, content_id=self.content_id),
         )
-        response.raise_for_status()
+        raise_for_status(response, "title request")
         payload = require_object(response.json(), "content response")
         included = [require_object(item, "included item") for item in require_list(payload.get("included"), "included")]
         title_name = self._title_name(included)
@@ -770,7 +782,7 @@ class HMAX(Service):
                     parameter=parameter,
                 )
                 response = self._authenticated_request("GET", url)
-                response.raise_for_status()
+                raise_for_status(response, "season request")
                 payload = require_object(response.json(), "season response")
                 seasons.extend(
                     require_object(entry, "season item")
@@ -784,7 +796,7 @@ class HMAX(Service):
                     raise ValueError("HBO Max returned invalid season page count")
                 for page in range(2, total_pages + 1):
                     response = self._authenticated_request("GET", f"{url}&page[items.number]={page}")
-                    response.raise_for_status()
+                    raise_for_status(response, "season request")
                     page_payload = require_object(response.json(), "season page response")
                     seasons.extend(
                         require_object(entry, "season item")
@@ -875,7 +887,7 @@ class HMAX(Service):
             self.endpoint("playback"),
             json_factory=lambda: self._playback_body(edit_id),
         )
-        response.raise_for_status()
+        raise_for_status(response, "playback request")
         playback = require_object(response.json(), "playback response")
         main_video = next(
             (
@@ -1022,7 +1034,7 @@ class HMAX(Service):
             data=challenge,
             headers={"Content-Type": content_type},
         )
-        response.raise_for_status()
+        raise_for_status(response, "licence request")
         return response.content
 
     def get_chapters(self, title: Title_T) -> Chapters:

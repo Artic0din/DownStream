@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+import requests
 from langcodes import Language
 from requests import ConnectionError as RequestsConnectionError
 from requests.cookies import RequestsCookieJar
 from yaml import safe_load
 
 from HMAX import HMAX, playready_max_security_level
+from provider_http import ProviderRequestError
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.tracks import Chapters, Tracks, Video
@@ -63,6 +68,7 @@ class FakeResponse:
         content: bytes = b"",
         headers: dict[str, str] | None = None,
     ) -> None:
+        self.status_code = 200
         self.payload = payload
         self.content = content
         self.headers = headers or {}
@@ -1470,3 +1476,104 @@ def test_preferred_language_header_follows_the_service_default_language(
 
     assert headers["x-wbd-preferred-language"] == expected
     assert service.config["headers"]["x-wbd-preferred-language"] == "en-AU,en"
+
+
+SIGNED_URL = "https://license.example.test/play-ready?auth=synthetic-licence-token"
+CONTENT_URL = "https://api.example.test/cms/routes/show/show-id?include=default"
+SEASON_URL = "https://api.example.test/cms/collections/episodes-collection?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
+SEARCH_PAGE_URL = CONFIG["endpoints"]["search_page"]
+CHECKED_REQUESTS: dict[str, tuple[dict[tuple[str, str], FakeResponse], tuple[str, str], Callable[[HMAX], object]]] = {
+    "bootstrap": (
+        {},
+        ("POST", CONFIG["endpoints"]["bootstrap"]),
+        lambda service: service._install_authentication("session-value", "device-id"),
+    ),
+    "search page": ({}, ("GET", SEARCH_PAGE_URL), lambda service: list(service.search())),
+    "search": (
+        {("GET", SEARCH_PAGE_URL): FakeResponse(payload=search_page_payload())},
+        ("GET", "https://api.example.test/cms/collections/results-collection?include=default"),
+        lambda service: list(service.search()),
+    ),
+    "content": ({}, ("GET", CONTENT_URL), lambda service: service.get_titles()),
+    "season": (
+        {("GET", CONTENT_URL): FakeResponse(payload=episode_payload())},
+        ("GET", SEASON_URL),
+        lambda service: service.get_titles(),
+    ),
+    "season page": (
+        {
+            ("GET", CONTENT_URL): FakeResponse(payload=episode_payload()),
+            ("GET", SEASON_URL): FakeResponse(payload=season_page(["episode-3"], 2)),
+        },
+        ("GET", f"{SEASON_URL}&page[items.number]=2"),
+        lambda service: service.get_titles(),
+    ),
+    "playback": (
+        {},
+        ("POST", CONFIG["endpoints"]["playback"]),
+        lambda service: service.get_tracks(SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))),
+    ),
+    "licence": (
+        {},
+        ("POST", SIGNED_URL),
+        lambda service: service.get_playready_license(
+            challenge=b"challenge", title=None, track=SimpleNamespace(data={"hmax_license_url": SIGNED_URL})
+        ),
+    ),
+}
+
+
+def signed_error_response(status_code: int) -> requests.Response:
+    # A real Response: raise_for_status() names its full URL, as the fork's rnet response does.
+    response = requests.Response()
+    response.status_code = status_code
+    response.reason = HTTPStatus(status_code).phrase
+    response.url = SIGNED_URL
+    response._content = b""
+    return response
+
+
+@pytest.mark.parametrize("status_code", [400, 403, 429, 503])
+@pytest.mark.parametrize("site", CHECKED_REQUESTS)
+def test_status_errors_keep_the_status_but_not_the_signed_url(
+    site: str,
+    status_code: int,
+    assert_retryable_outage: Callable[[BaseException], None],
+    assert_not_login_failure: Callable[[BaseException], None],
+) -> None:
+    ready, failing, call_site = CHECKED_REQUESTS[site]
+    service = service_with("show/show-id", FakeSession({**ready, failing: signed_error_response(status_code)}))
+    service.title = "query"
+
+    expected = requests.HTTPError if status_code == 400 else (requests.HTTPError, ProviderRequestError)
+    with pytest.raises(expected) as raised:
+        call_site(service)
+
+    message = str(raised.value)
+    assert "auth=" not in message
+    assert "synthetic-licence-token" not in message
+    assert f"HTTP {status_code}" in message
+    assert raised.value.__context__ is None
+    if status_code == 403:
+        assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
+    if status_code == 400:
+        assert_not_login_failure(raised.value)
+    if status_code == 429 or status_code >= 500:
+        assert_retryable_outage(raised.value)
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_sign_in_refusals_without_a_reason_phrase_stay_sign_in_failures(status_code: int) -> None:
+    # HTTP/2 responses carry no reason phrase; the core reads the phrase to spot a sign-in failure.
+    ready, failing, call_site = CHECKED_REQUESTS["licence"]
+    response = signed_error_response(status_code)
+    response.reason = ""
+    service = service_with("show/show-id", FakeSession({**ready, failing: response}))
+
+    with pytest.raises(requests.HTTPError) as raised:
+        call_site(service)
+
+    # The signed URL's own "auth=" would also read as a sign-in failure, so rule out a leak first.
+    assert "auth=" not in str(raised.value)
+    assert "synthetic-licence-token" not in str(raised.value)
+    assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
