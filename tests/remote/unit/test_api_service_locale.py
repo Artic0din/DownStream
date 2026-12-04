@@ -132,6 +132,9 @@ def perform(monkeypatch, tmp_path: Path, service: str, params: dict) -> click.Co
         raise _CapturedCtx(ctx)
 
     monkeypatch.setattr(dl_module, "launch", launch)
+    # dl's constructor needs a filename template and reads the cdm map; neither may come from the machine's config
+    monkeypatch.setattr(handlers.config, "output_template", {"movies": "{title}.{year}"})
+    monkeypatch.setattr(handlers.config, "cdm", {})
     monkeypatch.setattr(handlers.config, "services", SERVICES)
     monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)

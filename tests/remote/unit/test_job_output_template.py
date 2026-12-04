@@ -51,6 +51,7 @@ def movie_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config.directories, "temp", tmp_path / "temp")
     monkeypatch.setattr(config.directories, "downloads", tmp_path / "out")
     monkeypatch.setattr(config, "output_template", {"movies": "{title}.{year}"})
+    monkeypatch.setattr(config, "cdm", {})  # the machine's cdm map would make dl load a device
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda _: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda _: SimpleNamespace(cli=movie_cli)))
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
