@@ -19,7 +19,7 @@ from zlib import crc32
 import click
 from langcodes import Language
 from requests import Session
-from requests.adapters import HTTPAdapter, Retry
+from requests.adapters import Retry
 
 from unshackle.core import binaries
 from unshackle.core.cdm.choice import SYSTEMS
@@ -38,7 +38,7 @@ from unshackle.core.drm.verify import (
     walk,
 )
 from unshackle.core.events import events
-from unshackle.core.session import MAX_BACKOFF, AnySession, RnetSession, unrecorded, utf8_text
+from unshackle.core.session import MAX_BACKOFF, AnySession, RnetSession, TimeoutHTTPAdapter, unrecorded, utf8_text
 from unshackle.core.temp import low_free_space
 from unshackle.core.tracks.segment_store import SegmentStore
 from unshackle.core.utilities import language_name, log_event
@@ -54,7 +54,7 @@ DRM_PREFERENCE_TYPES: dict[str, type[Widevine] | type[PlayReady]] = {
 
 
 def direct_session(session: AnySession, proxy: str | None = None) -> Session:
-    """requests.Session with copied headers/cookies and no proxy, or only ``proxy`` when given."""
+    """requests.Session with copied headers/cookies, the network timeouts, and no proxy, or only ``proxy`` when given."""
     new = Session()
     if proxy:
         run_proxy.pin(new)
@@ -78,7 +78,7 @@ def direct_session(session: AnySession, proxy: str | None = None) -> Session:
             pass
     new.mount(
         "https://",
-        HTTPAdapter(
+        TimeoutHTTPAdapter(
             max_retries=Retry(
                 total=5,
                 backoff_factor=0.2,

@@ -21,6 +21,7 @@ from unshackle.core.drm.verify import (
     read_top_level_box,
 )
 from unshackle.core.remote_protocol import APIErrorCode, coded
+from unshackle.core.temp import processing_slot
 from unshackle.core.utilities import log_event
 from unshackle.core.utils.subprocess import ToolFailed, run_tool
 
@@ -93,7 +94,8 @@ def mp4decrypt(path: Path, key_args_for: Callable[[dict[int, UUID]], list[str]])
 
     output_path.unlink(missing_ok=True)
     try:
-        p = run_tool("mp4decrypt", cmd, "mp4decrypt")
+        with processing_slot("decrypt", config.decryption_concurrency):
+            p = run_tool("mp4decrypt", cmd, "mp4decrypt")
         if b"failed to process" in p.stderr:
             raise ToolFailed("mp4decrypt", p.returncode, cmd, p.stdout, p.stderr)
         if not output_path.exists():
@@ -130,29 +132,30 @@ def shaka_decrypt(path: Path, keys: str) -> None:
     ]
 
     cmd = [binaries.ShakaPackager, *arguments]
-    p = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    with processing_slot("decrypt", config.decryption_concurrency):
+        p = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
 
-    stream_skipped = False
-    shaka_log_buffer = ""
-    assert p.stderr is not None
-    for line in iter(p.stderr.readline, ""):
-        line = line.strip()
-        if not line:
-            continue
-        if "Skip stream" in line:
-            stream_skipped = True
-        if shaka_noise(line):
-            continue
-        shaka_log_buffer += f"{line}\n"
+        stream_skipped = False
+        shaka_log_buffer = ""
+        assert p.stderr is not None
+        for line in iter(p.stderr.readline, ""):
+            line = line.strip()
+            if not line:
+                continue
+            if "Skip stream" in line:
+                stream_skipped = True
+            if shaka_noise(line):
+                continue
+            shaka_log_buffer += f"{line}\n"
 
-    p.wait()
+        p.wait()
 
     if p.returncode == 0xC000013A:  # STATUS_CONTROL_C_EXIT
         raise KeyboardInterrupt()

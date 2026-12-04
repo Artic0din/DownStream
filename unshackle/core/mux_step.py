@@ -239,7 +239,8 @@ def mux_title(
 
     try:
         with SyncLive(Padding(progress, (0, 5, 1, 5)), console=console, refresh_per_second=20):
-            mux_concurrency = max(1, int(config.muxing.get("concurrency", 4)))
+            # Tracks.mux also holds a mux slot, so concurrent jobs share this limit
+            mux_concurrency = config.mux_concurrency
 
             with (
                 ThreadPoolExecutor(mux_concurrency) as mux_pool,

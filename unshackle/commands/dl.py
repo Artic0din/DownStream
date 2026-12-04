@@ -80,7 +80,7 @@ from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.run_plan import PlanError, RunOutcome, RunStopped, bitrate_range, check_options
 from unshackle.core.service import grow_session_pool
 from unshackle.core.services import ROUTING_PARAMS, Services
-from unshackle.core.temp import low_free_space, temp_root, with_task_temp
+from unshackle.core.temp import low_free_space, processing_slot, temp_root, with_task_temp
 from unshackle.core.title_metadata import Enrichment, TitleMetadata, apply_enrich
 from unshackle.core.title_source import KeyArrival, TitleSource
 from unshackle.core.titles import Movie, Movies, Music, Series, Song, Title_T
@@ -3028,17 +3028,18 @@ class dl:
             start = max(0.0, (duration - length) / 2)
         output = source.parent / SAMPLE_DIR / f"{sample_name(source.stem, title)}{source.suffix}"
         output.parent.mkdir(exist_ok=True)
-        returncode = subprocess.run(
-            [
-                str(binaries.MKVToolNix),
-                "-q",
-                "-o",
-                str(output),
-                "--split",
-                f"parts:{start:.3f}s-{start + length:.3f}s",
-                source,
-            ]
-        ).returncode
+        with processing_slot("mux", config.mux_concurrency):
+            returncode = subprocess.run(
+                [
+                    str(binaries.MKVToolNix),
+                    "-q",
+                    "-o",
+                    str(output),
+                    "--split",
+                    f"parts:{start:.3f}s-{start + length:.3f}s",
+                    source,
+                ]
+            ).returncode
         if returncode > 1 or not output.exists():
             self.log.warning(f"mkvmerge wrote no sample for {source.name}")
 

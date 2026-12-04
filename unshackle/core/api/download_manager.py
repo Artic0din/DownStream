@@ -739,8 +739,8 @@ class DownloadQueueManager:
         for job_id in list(self._jobs):
             self.cancel_job(job_id)
 
-        for worker in list(self._workers.values()):
-            await worker.stop()
+        # all at once, so each worker's group is killed without waiting behind another worker's grace period
+        await asyncio.gather(*(worker.stop() for worker in list(self._workers.values())))
 
         # Wait for workers to finish
         if self._active_downloads:
@@ -916,6 +916,10 @@ class DownloadQueueManager:
             raise Exception(f"Worker failure: {message}")
 
         finally:
+            if job.cancel_event.is_set() or job.status == JobStatus.CANCELLED:
+                # cancel_job cancels this task right after its SIGTERM, and a tool that ignored that
+                # SIGTERM must not outlive the worker and its slot
+                worker.kill()
             await worker.close()
             self._workers.pop(job.job_id, None)
             job.input_prompt = None

@@ -18,6 +18,7 @@ from unshackle.core.drm.playready import PlayReady
 from unshackle.core.drm.verify import kidless_track_kids
 from unshackle.core.drm.widevine import Widevine
 from unshackle.core.remote_protocol import APIErrorCode, coded
+from unshackle.core.temp import processing_slot
 from unshackle.core.utils.subprocess import ToolFailed
 
 SEGMENT_DRM_T = Widevine | PlayReady | ClearKeyCENC
@@ -51,7 +52,8 @@ class SegmentPool:
     """The KID:KEY pairs that decrypt the segments: a resume reuses a decrypted segment only with the same pairs."""
 
     def __init__(self, workers: int | None = None) -> None:
-        self.pool = ThreadPoolExecutor(max_workers=min(workers or os.cpu_count() or 4, MAX_WORKERS))
+        cap = config.decryption_concurrency or MAX_WORKERS
+        self.pool = ThreadPoolExecutor(max_workers=min(workers or os.cpu_count() or 4, MAX_WORKERS, cap))
         self.futures: list[Future] = []
 
     def submit(self, segment: Path, output: Path) -> Future:
@@ -161,14 +163,15 @@ class SegmentDecrypter(SegmentPool):
         """
         cmd = [str(binaries.Mp4decrypt), *self.key_args, *args]
         try:
-            p = subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            with processing_slot("decrypt", config.decryption_concurrency):
+                p = subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
         except subprocess.CalledProcessError as e:
             error = f"mp4decrypt failed on {args[-2]}: {e.stderr.strip() if e.stderr else f'exit code {e.returncode}'}"
             raise coded(RuntimeError(error), APIErrorCode.DRM_ERROR) from e

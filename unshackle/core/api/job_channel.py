@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -28,6 +29,7 @@ from filelock import FileLock
 from unshackle.core import process_exit
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.authentication import AuthenticationObservation
+from unshackle.core.config import WORKER_CONFIG_ENV, config
 from unshackle.core.temp import LOCK_NAME, claim
 
 log = logging.getLogger("job_channel")
@@ -300,6 +302,7 @@ class WorkerProcess:
                 fd, paths[name] = tempfile.mkstemp(dir=directory, suffix=f"_{name}.json")
                 os.close(fd)
             Path(paths["payload"]).write_text(json.dumps(asdict(payload)), encoding="utf-8")
+            env = worker_env(directory, paths)
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
@@ -311,6 +314,8 @@ class WorkerProcess:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 pass_fds=(lock_fd,),
+                env=env,
+                start_new_session=True,  # its own process group, which terminate() and kill() stop as one
             )
         except BaseException:
             remove_job_dir(directory, lock_fd)
@@ -361,23 +366,38 @@ class WorkerProcess:
         return True
 
     def terminate(self) -> bool:
-        """Ask the worker to stop; False when it had already exited."""
+        """Ask the worker and the tools it runs to stop; False when none of them is left."""
+        return self._signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        """Kill the worker and the tools it runs, a tool that ignored SIGTERM too."""
+        self._signal(getattr(signal, "SIGKILL", signal.SIGTERM))
+
+    def _signal(self, sig: int) -> bool:
+        """Send ``sig`` to the worker and the native tools it runs, such as mp4decrypt and mkvmerge.
+
+        The worker leads its own process group, so a tool dies with the worker instead of running on past
+        the processing slot that the worker's death frees. The OS keeps the group id from reuse until its
+        last member exits, so this reaches a tool that ignored SIGTERM after the worker is reaped.
+        """
         try:
-            self.process.terminate()
-        except ProcessLookupError:
+            if sys.platform == "win32":
+                self.process.send_signal(sig)
+            else:
+                os.killpg(self.process.pid, sig)
+        except (ProcessLookupError, PermissionError):  # the group is gone, or only zombies are left
             return False
         return True
 
     async def stop(self, grace: float = 5) -> None:
-        """Terminate the worker, and kill it when it is still running after ``grace`` seconds."""
+        """Terminate the worker, wait up to ``grace`` seconds for it, then kill what is left of its group."""
         self.terminate()
         try:
             await asyncio.wait_for(self.process.wait(), timeout=grace)
         except TimeoutError:
             log.warning(f"Worker process for job {self.job_id} did not exit, killing")
-            with suppress(ProcessLookupError):
-                self.process.kill()
-            await self.process.wait()
+        self.kill()
+        await self.process.wait()
 
     async def result(self) -> WorkerResult | None:
         """The result the worker wrote; None when the file is missing, empty or not a result."""
@@ -411,6 +431,20 @@ class WorkerProcess:
         if self.directory is not None:
             remove_job_dir(self.directory, self.lock_fd)
             self.directory, self.lock_fd = None, -1
+
+
+def worker_env(directory: Path, paths: dict[str, str]) -> dict[str, str] | None:
+    """The environment for a job worker: the config serve runs, copied to ``paths["config"]``, or None to inherit.
+
+    A worker reads its config when it starts, so it would otherwise read a file that a reload rejected.
+    """
+    if config.yaml_text is None:
+        return None
+    # mkstemp makes the file 0600 and the job dir is swept after a crash: it holds credentials
+    fd, paths["config"] = tempfile.mkstemp(dir=directory, suffix="_config.yaml")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(config.yaml_text)
+    return {**os.environ, WORKER_CONFIG_ENV: paths["config"]}
 
 
 def remove_files(paths: Iterable[str]) -> None:

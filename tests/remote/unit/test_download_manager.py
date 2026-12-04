@@ -35,9 +35,12 @@ def fake_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[st
         worker = tmp_path / "worker.py"
         worker.write_text(source, encoding="utf-8")
         spawn = asyncio.create_subprocess_exec
-        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3])}
+        source_root = str(Path(__file__).resolve().parents[3])
 
-        async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
+        async def spawn_fake_worker(
+            executable: str, *args: str, env: dict[str, str] | None = None, **kwargs: Any
+        ) -> Any:
+            env = {**(env or os.environ), "PYTHONPATH": source_root}  # keep the config snapshot the manager passes
             return await spawn(executable, str(worker), *args[2:], env=env, **kwargs)
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_fake_worker)

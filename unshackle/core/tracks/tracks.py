@@ -26,6 +26,7 @@ from unshackle.core.console import GradientPulseBarColumn, console
 from unshackle.core.constants import AnyTrack, TrackT
 from unshackle.core.drm.verify import children, has_second_view, read_top_level_box
 from unshackle.core.events import events
+from unshackle.core.temp import processing_slot
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.audio import Audio
 from unshackle.core.tracks.chapters import Chapter, Chapters
@@ -1054,6 +1055,22 @@ class Tracks:
                 share a video list must pass distinct paths to avoid clobbering each other.
             embedded_audio: Keep the audio streams inside the video files. False leaves them out of the container.
         """
+        with processing_slot("mux", config.mux_concurrency):
+            return self._mux(
+                title, delete, progress, audio_expected, title_language, skip_subtitles, output_path, embedded_audio
+            )
+
+    def _mux(
+        self,
+        title: str,
+        delete: bool,
+        progress: partial | None,
+        audio_expected: bool,
+        title_language: Language | None,
+        skip_subtitles: bool,
+        output_path: Path | None,
+        embedded_audio: bool,
+    ) -> tuple[Path, int, list[str]]:
         if self.videos and not self.audio and audio_expected:
             video_track = None
             if title_language:
