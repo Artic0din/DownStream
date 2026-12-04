@@ -392,7 +392,8 @@ class DSNP(Service):
         if episodes:
             return Series(self._episodes(name, episodes, series_cover_url=page_artwork_url))
 
-        action = self._playback_action(details)
+        # A film's playback action is on the page; its details container's actions list is empty.
+        action = self._playback_action(page)
         language, language_inferred = self._language(action)
         return Movies(
             [

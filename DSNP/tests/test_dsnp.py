@@ -137,6 +137,17 @@ def playback_action(resource_id: str, availability_id: str) -> dict[str, str]:
     }
 
 
+def movie_page_actions(resource_id: str, availability_id: str) -> list[dict[str, str]]:
+    # Live film pages carry their actions on the page itself, in this order;
+    # the details container's own actions list is empty.
+    return [
+        playback_action(resource_id, availability_id),
+        {"type": "trailer", "resourceId": "trailer-resource", "availId": "trailer-avail"},
+        {"type": "modifySaves"},
+        {"type": "download", "resourceId": resource_id, "availId": availability_id},
+    ]
+
+
 def player_experience(language: str) -> FakeResponse:
     return FakeResponse(
         payload={
@@ -204,13 +215,8 @@ def movie_page() -> FakeResponse:
         payload={
             "data": {
                 "page": {
-                    "containers": [
-                        {
-                            "type": "details",
-                            "visuals": {"title": "Soul"},
-                            "actions": [playback_action("movie-resource", "movie-avail")],
-                        }
-                    ]
+                    "actions": movie_page_actions("movie-resource", "movie-avail"),
+                    "containers": [{"type": "details", "visuals": {"title": "Soul"}, "actions": []}],
                 }
             }
         }
@@ -1587,6 +1593,7 @@ def test_get_titles_returns_movie_metadata() -> None:
                 payload={
                     "data": {
                         "page": {
+                            "actions": movie_page_actions("movie-resource", "movie-avail"),
                             "containers": [
                                 {
                                     "type": "details",
@@ -1595,9 +1602,9 @@ def test_get_titles_returns_movie_metadata() -> None:
                                         "description": {"full": "An ocean adventure."},
                                         "metastringParts": {"releaseYearRange": {"startYear": "2016"}},
                                     },
-                                    "actions": [playback_action("movie-resource", "movie-avail")],
+                                    "actions": [],
                                 }
-                            ]
+                            ],
                         }
                     }
                 }
@@ -2298,13 +2305,8 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             "data": {
                 "page": {
                     "visuals": {"artwork": {"standard": {"tile": {"0.67": {"imageId": "movie-poster-id-1"}}}}},
-                    "containers": [
-                        {
-                            "type": "details",
-                            "visuals": {"title": "Soul"},
-                            "actions": [playback_action("movie-res", "movie-avail")],
-                        }
-                    ],
+                    "actions": movie_page_actions("movie-res", "movie-avail"),
+                    "containers": [{"type": "details", "visuals": {"title": "Soul"}, "actions": []}],
                 }
             }
         }
