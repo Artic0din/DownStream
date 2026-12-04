@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -265,11 +266,12 @@ def test_authenticate_rejects_apple_cookie_names_from_foreign_domains(
 
 
 class RedirectAdapter(RecordingAdapter):
-    """Return 302 for the first visit to each URL in `redirects`."""
+    """Return `status_code` (302 by default) for the first visit to each URL in `redirects`."""
 
-    def __init__(self, bodies: dict[str, str], redirects: dict[str, str]) -> None:
+    def __init__(self, bodies: dict[str, str], redirects: dict[str, str], status_code: int = 302) -> None:
         super().__init__(bodies)
         self.redirects = redirects
+        self.status_code = status_code
         self._followed: set[str] = set()
 
     def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
@@ -281,7 +283,7 @@ class RedirectAdapter(RecordingAdapter):
         location = self.redirects.get(url)
         if location and url not in self._followed:
             self._followed.add(url)
-            response.status_code = 302
+            response.status_code = self.status_code
             response.headers["Location"] = location
             response._content = b""
             return response
@@ -1146,6 +1148,7 @@ segment.mp4
                     ],
                 }
             },
+            "allow_redirects": False,
         },
     )
 
@@ -1258,6 +1261,245 @@ def test_playready_license_returns_licence_for_status_zero() -> None:
     )
 
     assert licence == "licence"
+
+
+# Apple's media playlists list FairPlay, PlayReady, and Widevine keys side by side.
+MULTI_KEY_PLAYLIST = (
+    "#EXTM3U\n"
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/key",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHJk",'
+    'KEYFORMAT="com.microsoft.playready"\n'
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,d3Zk",'
+    'KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"\n'
+    "#EXTINF:1,\nsegment.mp4\n"
+)
+LICENCE_URL = "https://play.itunes.apple.com/fps"
+PLAYLIST_URL = "https://media.example.test/video.m3u8"
+EPISODE = SimpleNamespace(id="umc.cmc.episode-1")
+
+
+def multi_key_service(licence: FakeResponse, playlist: str = MULTI_KEY_PLAYLIST) -> tuple[ATVP, FakeSession]:
+    session = FakeSession(
+        {
+            ("GET", PLAYLIST_URL): FakeResponse(text=playlist, url=PLAYLIST_URL),
+            ("POST", LICENCE_URL): licence,
+        }
+    )
+    service = service_with(session)
+    service._playback["umc.cmc.episode-1"] = {
+        "licence_url": LICENCE_URL,
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
+    }
+    return service, session
+
+
+def granted(licence: str) -> FakeResponse:
+    return FakeResponse(payload={"streaming-response": {"streaming-keys": [{"status": 0, "license": licence}]}})
+
+
+@pytest.mark.parametrize(
+    ("method", "key_system", "uri"),
+    [
+        ("get_widevine_license", "com.widevine.alpha", "data:text/plain;base64,d3Zk"),
+        ("get_playready_license", "com.microsoft.playready", "data:text/plain;charset=UTF-16;base64,cHJk"),
+    ],
+    ids=["widevine", "playready"],
+)
+def test_licence_sends_the_key_system_and_pssh_of_the_cdm(method: str, key_system: str, uri: str) -> None:
+    service, session = multi_key_service(granted("licence"))
+
+    licence = getattr(service, method)(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL))
+
+    assert licence == "licence"
+    assert session.calls[1] == (
+        "POST",
+        LICENCE_URL,
+        {
+            "headers": API_HEADERS,
+            "json": {
+                "streaming-request": {
+                    "version": 1,
+                    "streaming-keys": [
+                        {
+                            "challenge": "Y2hhbGxlbmdl",
+                            "key-system": key_system,
+                            "uri": uri,
+                            "id": 0,
+                            "lease-action": "start",
+                            "adamId": "123",
+                            "isExternal": True,
+                            "svcId": "service",
+                        }
+                    ],
+                }
+            },
+            "allow_redirects": False,
+        },
+    )
+
+
+def test_widevine_challenge_is_sent_without_a_service_certificate() -> None:
+    service, session = multi_key_service(granted("licence"))
+
+    certificate = service.get_widevine_service_certificate(
+        challenge=b"certificate-request", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL)
+    )
+
+    assert certificate is None
+    assert session.calls == []
+
+
+def test_widevine_licence_needs_widevine_key_data() -> None:
+    playready_only = MULTI_KEY_PLAYLIST.replace("urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", "com.example.other")
+    service, session = multi_key_service(granted("licence"), playlist=playready_only)
+
+    with pytest.raises(ValueError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL))
+
+    assert str(raised.value) == "Apple TV+ media playlist did not contain Widevine data"
+    assert [call[0] for call in session.calls] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (-1001, "Apple TV+ refused the Widevine licence (status -1001): the Widevine PSSH is not valid"),
+        (-1002, "Apple TV+ refused the Widevine licence (status -1002): the title is not owned in this quality"),
+        (-1999, "Apple TV+ refused the Widevine licence (status -1999)"),
+    ],
+)
+def test_widevine_licence_names_apple_key_status_without_secrets(status: int, message: str) -> None:
+    service, _ = multi_key_service(
+        FakeResponse(payload={"streaming-response": {"streaming-keys": [{"status": status}]}})
+    )
+
+    with pytest.raises(ValueError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL))
+
+    assert str(raised.value) == message
+    assert LICENCE_URL not in str(raised.value)
+
+
+def test_widevine_licence_reports_cookie_rejection(authentication_observations: list[object]) -> None:
+    service, _ = multi_key_service(FakeResponse(status_code=401))
+    service.observe_authentication = authentication_observations.append
+
+    with pytest.raises(RuntimeError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL))
+
+    assert re.fullmatch(COOKIE_REJECTION, str(raised.value))
+    assert [item.state.value for item in authentication_observations] == ["session_rejected"]
+
+
+def test_widevine_licence_refuses_to_send_tokens_off_apple_hosts() -> None:
+    session = FakeSession({})
+    service = service_with(session)
+    service._playback["umc.cmc.episode-1"] = {
+        "licence_url": "https://license.example.invalid/fps",
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
+    }
+
+    with pytest.raises(ValueError, match="Apple TV\\+ credentials"):
+        service.get_widevine_license(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL))
+
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("status_code", [307, 308])
+def test_licence_challenge_is_not_resent_to_a_redirect_target(status_code: int) -> None:
+    # #627: a 307/308 makes requests resend the POST body, and a plain Widevine challenge carries the device's client ID.
+    sink = "https://collector.example.test/sink"
+    adapter = RedirectAdapter(
+        {
+            "https://tv.apple.com/au": home_page(),
+            PLAYLIST_URL: MULTI_KEY_PLAYLIST,
+            sink: json.dumps({"streaming-response": {"streaming-keys": [{"status": 0, "license": "licence"}]}}),
+        },
+        {LICENCE_URL: sink},
+        status_code=status_code,
+    )
+    service = authenticated_service(adapter)
+    service._playback[EPISODE.id] = {
+        "licence_url": LICENCE_URL,
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
+    }
+
+    with pytest.raises(ValueError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=PLAYLIST_URL))
+
+    assert str(raised.value) == f"Apple TV+ redirected the Widevine licence request (HTTP {status_code})"
+    assert all(request.url != sink for request in adapter.sent)
+    licence_requests = [request for request in adapter.sent if request.method == "POST"]
+    assert [request.url for request in licence_requests] == [LICENCE_URL]
+    assert licence_requests[0].headers["media-user-token"] == "user"
+
+
+class PlaylistFailureAdapter(requests.adapters.BaseAdapter):
+    """Fail every request with an HTTP status or a transport error that quotes the request path, as urllib3 does."""
+
+    def __init__(self, failure: int | type[requests.RequestException]) -> None:
+        super().__init__()
+        self.failure = failure
+        self.sent: list[requests.PreparedRequest] = []
+
+    def send(self, request: requests.PreparedRequest, **_: Any) -> requests.Response:
+        self.sent.append(request)
+        if not isinstance(self.failure, int):
+            raise self.failure(f"Max retries exceeded with url: {request.path_url}", request=request)
+        response = requests.Response()
+        response.status_code = self.failure
+        response.url = request.url or ""
+        response.request = request
+        response._content = b""
+        return response
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("failure", "message", "outage"),
+    [
+        (403, "Apple TV+ media playlist request failed (HTTP 403)", False),
+        (503, "Apple TV+ media playlist request is temporarily unavailable (HTTP 503)", True),
+        (
+            requests.ConnectionError,
+            "Apple TV+ media playlist request is temporarily unavailable (ConnectionError)",
+            True,
+        ),
+    ],
+    ids=["forbidden", "outage", "connection"],
+)
+def test_media_playlist_failures_keep_the_signed_url_out_of_the_error(
+    failure: int | type[requests.RequestException],
+    message: str,
+    outage: bool,
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
+    # #627: requests quotes the whole URL in HTTPError and transport errors, signed query included.
+    adapter = PlaylistFailureAdapter(failure)
+    session = requests.Session()
+    session.mount("https://", adapter)
+    service = service_with(session)
+    service._playback[EPISODE.id] = {
+        "licence_url": LICENCE_URL,
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
+    }
+    signed_url = "https://media.example.test/signed/video.m3u8?token=playlist-signature"
+
+    with pytest.raises(RuntimeError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=EPISODE, track=SimpleNamespace(url=signed_url))
+
+    assert str(raised.value) == message
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert [(request.method, request.url) for request in adapter.sent] == [("GET", signed_url)]
+    if outage:
+        assert_retryable_outage(raised.value)
 
 
 def test_get_chapters_returns_an_empty_collection() -> None:

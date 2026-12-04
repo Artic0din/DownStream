@@ -36,6 +36,7 @@ from payloads import (
     make_search_result,
     with_artwork,
 )
+from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
 
 
@@ -46,7 +47,7 @@ require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
 # Apple's per-key licence status codes, as the iTunes store path reports them; others are named by number only.
 LICENCE_STATUS_REASONS = {
-    -1001: "the PlayReady PSSH is not valid",
+    -1001: "the {system} PSSH is not valid",
     -1002: "the title is not owned in this quality",
     -1021: "L1 security is required, or the key used is revoked",
 }
@@ -60,7 +61,7 @@ class PlaybackData(TypedDict):
 
 
 class ATVP(Service):
-    """Fetch Apple TV+ metadata, HLS tracks, and PlayReady licences."""
+    """Fetch Apple TV+ metadata, HLS tracks, and PlayReady or Widevine licences."""
 
     AUTH_METHODS = ("cookies",)
     # Search needs the media-user-token to check each result's entitlement and list purchases.
@@ -84,6 +85,7 @@ class ATVP(Service):
         "com.microsoft.playready",
         "urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95",
     )
+    WIDEVINE_FORMATS = ("urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",)
 
     @staticmethod
     @click.command(name="ATVP", short_help="https://tv.apple.com", help=__doc__)
@@ -212,7 +214,8 @@ class ATVP(Service):
         guarded_send: Callable[..., object] = send
 
         def guarded(request: object, **kwargs: object) -> object:
-            # A redirect follow-up is the only send() with allow_redirects left false.
+            # Redirect follow-ups send with allow_redirects false; so does the licence POST, which already carries
+            # both credentials, so treating it as a hop restores nothing.
             redirect_hop = kwargs.get("allow_redirects", True) is False
             if not redirect_hop:
                 self._held_account_headers = None
@@ -818,19 +821,43 @@ class ATVP(Service):
         values = parse_qs(urlsplit(cls._track_url(track)).query).get("cdn", [])
         return bool(values and values[0].startswith("vod-ap-"))
 
-    def _playready_uri(self, track: AnyTrack) -> str:
-        response = self.session.get(self._track_url(track))
-        response.raise_for_status()
+    def _pssh_uri(self, track: AnyTrack, system: str, formats: tuple[str, ...]) -> str:
+        response = provider_request(
+            self.session,
+            "GET",
+            self._track_url(track),
+            service="Apple TV+",
+            operation="media playlist request",
+            raise_on_outage=True,
+        )
+        if response.status_code >= 400:
+            # Name the status only: the playlist URL can carry a signed query.
+            raise RuntimeError(f"Apple TV+ media playlist request failed (HTTP {response.status_code})")
         playlist = m3u8.loads(response.text, uri=response.url)
         for key in [*(playlist.session_keys or []), *(playlist.keys or [])]:
-            if key and key.keyformat and key.keyformat.lower() in self.PLAYREADY_FORMATS:
-                uri = require_string(key.uri, "PlayReady PSSH")
+            if key and key.keyformat and key.keyformat.lower() in formats:
+                uri = require_string(key.uri, f"{system} PSSH")
                 if not uri.startswith("data:text/plain") or ";base64," not in uri:
-                    raise ValueError("Apple TV+ returned an invalid PlayReady PSSH URI")
+                    raise ValueError(f"Apple TV+ returned an invalid {system} PSSH URI")
                 return uri
-        raise ValueError("Apple TV+ media playlist did not contain PlayReady data")
+        raise ValueError(f"Apple TV+ media playlist did not contain {system} data")
 
     def get_playready_license(self, *, challenge: bytes | str, title: Title_T, track: AnyTrack) -> str:
+        return self._licence("PlayReady", "com.microsoft.playready", self.PLAYREADY_FORMATS, challenge, title, track)
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> str:
+        return self._licence("Widevine", "com.widevine.alpha", self.WIDEVINE_FORMATS, challenge, title, track)
+
+    def _licence(
+        self,
+        system: str,
+        key_system: str,
+        formats: tuple[str, ...],
+        challenge: bytes | str,
+        title: Title_T,
+        track: AnyTrack,
+    ) -> str:
+        """Request one key through Apple's streaming-keys endpoint, which serves every DRM system."""
         playback = self._playback.get(str(title.id))
         if playback is None:
             raise RuntimeError("Apple TV+ playback data is unavailable for this title")
@@ -838,7 +865,7 @@ class ATVP(Service):
         adam_id = parameters.get("adamId")
         service_id = parameters.get("svcId")
         if not isinstance(adam_id, (str, int)) or not isinstance(service_id, (str, int)):
-            raise ValueError("Apple TV+ returned invalid PlayReady licence parameters")
+            raise ValueError(f"Apple TV+ returned invalid {system} licence parameters")
         challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
         response = self.session.post(
             playback["licence_url"],
@@ -849,8 +876,8 @@ class ATVP(Service):
                     "streaming-keys": [
                         {
                             "challenge": base64.b64encode(challenge_bytes).decode("ascii"),
-                            "key-system": "com.microsoft.playready",
-                            "uri": self._playready_uri(track),
+                            "key-system": key_system,
+                            "uri": self._pssh_uri(track, system, formats),
                             "id": 0,
                             "lease-action": "start",
                             "adamId": adam_id,
@@ -860,22 +887,26 @@ class ATVP(Service):
                     ],
                 }
             },
+            # A 307 or 308 would resend this body, and a Widevine challenge without privacy mode identifies the device.
+            allow_redirects=False,
         )
         if response.status_code == 401:
             self._reject_session()
+        if 300 <= response.status_code < 400:
+            raise ValueError(f"Apple TV+ redirected the {system} licence request (HTTP {response.status_code})")
         response.raise_for_status()
-        payload = require_object(response.json(), "PlayReady licence response")
+        payload = require_object(response.json(), f"{system} licence response")
         streaming_response = require_object(payload.get("streaming-response"), "streaming response")
         keys = require_list(streaming_response.get("streaming-keys"), "streaming keys")
         if not keys:
-            raise ValueError("Apple TV+ returned no PlayReady licence")
+            raise ValueError(f"Apple TV+ returned no {system} licence")
         key = require_object(keys[0], "streaming key")
-        status = _PAYLOAD.integer(key.get("status", 0), "PlayReady licence status")
+        status = _PAYLOAD.integer(key.get("status", 0), f"{system} licence status")
         if status != 0:
             reason = LICENCE_STATUS_REASONS.get(status)
-            refusal = f"Apple TV+ refused the PlayReady licence (status {status})"
-            raise ValueError(f"{refusal}: {reason}" if reason else refusal)
-        return require_string(key.get("license"), "PlayReady licence")
+            refusal = f"Apple TV+ refused the {system} licence (status {status})"
+            raise ValueError(f"{refusal}: {reason.format(system=system)}" if reason else refusal)
+        return require_string(key.get("license"), f"{system} licence")
 
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()

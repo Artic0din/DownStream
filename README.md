@@ -59,7 +59,7 @@ When developing locally, use the absolute path to your checkout instead.
 | Tag | Name | .wvd | .prd | Pairing | Cookies | User/Pass |
 | --- | --- | --- | --- | --- | --- | --- |
 | `AMZN` | Amazon Prime Video | ✓ | ✓ | ✓ | ✓ | ✗ |
-| `ATVP` | Apple TV+ | ✗ | ✓ | ✗ | ✓ | ✗ |
+| `ATVP` | Apple TV+ | ✓ | ✓ | ✗ | ✓ | ✗ |
 | `AUBC` | ABC iview | ✓ | ✗ | ✓ | ✗ | ✗ |
 | `BINGE` | Binge | ✓ | ✗ | ✓ | ✗ | ✗ |
 | `DSNP` | Disney+ | ✓ | ✓ | ✓ | ✗ | ✓ |

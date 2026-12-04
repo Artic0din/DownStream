@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Widevine licensing to Apple TV+, so a Widevine device (`.wvd`) can now download Apple TV+ titles alongside the existing PlayReady support (#603).
 - Made ABC iview download Widevine-protected DASH, preferring HEVC and trying a 1080p rendition when a title lists only 720p, and fall back to clear HLS when a title has no DASH stream or its DASH manifest or DRM key request fails (#601).
 - Added SBS On Demand intro and closing-credits chapters from the opening- and closing-credits markers in the playback reply (#561).
 - Made SBS On Demand search also return standalone movies and TV programmes, each linking to a watch page that downloads as a movie, while news series, pages and live streams stay out of the results (#607).
@@ -74,6 +75,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Apple TV+ licence requests from following a redirect, which would have resent the licence challenge to the redirect target, and stopped a failed media-playlist request from showing its signed URL; a 429, 5xx, or dropped connection there now reads as a retryable outage (#627).
 - Stopped the SBS On Demand licence request from following a redirect, so the stream's licence authentication stays on the KeyOS licence server and a redirect fails the licence with its HTTP status (#628).
 - Stopped Netflix from tagging a dub as the original language when no audio track is labelled "[Original]": it now takes the primary audio track Netflix marks as native before falling back to the first track (#575).
 - Made Disney+ films resolve with their release year, so downloaded film names and Radarr matching include it (#611).
