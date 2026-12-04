@@ -135,3 +135,32 @@ def test_each_split_audio_output_gets_sidecars_named_after_it(run: Any, tmp_path
     assert sorted(p.name for p in folder.glob("*.mkv")) == ["Example.S01E01.AC3.mkv", "Example.S01E01.mkv"]
     assert subtitle_ids(folder) == {"Example.S01E01.AC3.en.srt": "s1", "Example.S01E01.en.srt": "s1"}
     assert {folder / "Example.S01E01.en.srt", folder / "Example.S01E01.AC3.en.srt"} <= set(done.completed_files)
+
+
+@pytest.mark.parametrize("policy", ["replace", "skip", "keep_both"])
+def test_two_subtitles_one_name_keep_both_tracks_under_any_policy(run: Any, tmp_path: Path, policy: str) -> None:
+    done = run(subs=("s", "t"), mux_subtitles=False, existing_file_policy=policy)
+    folder = tmp_path / "out" / "Example"
+    assert subtitle_ids(folder) == {"Example.S01E01.en.srt": "s1", "Example.S01E01.en.2.srt": "t1"}
+    assert {folder / "Example.S01E01.en.srt", folder / "Example.S01E01.en.2.srt"} <= set(done.completed_files)
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ("replace", {"Example.S01E01.en.srt": "s1", "Example.S01E01.en.2.srt": "t1"}),
+        ("skip", {"Example.S01E01.en.srt": "old", "Example.S01E01.en.2.srt": "t1"}),
+        (
+            "keep_both",
+            {"Example.S01E01.en (1).srt": "s1", "Example.S01E01.en.srt": "old", "Example.S01E01.en.2.srt": "t1"},
+        ),
+    ],
+)
+def test_the_policy_meets_only_a_sidecar_from_before_the_run(
+    run: Any, tmp_path: Path, policy: str, expected: dict[str, str]
+) -> None:
+    folder = tmp_path / "out" / "Example"
+    folder.mkdir(parents=True)
+    (folder / "Example.S01E01.en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nold\n")
+    run(subs=("s", "t"), mux_subtitles=False, existing_file_policy=policy)
+    assert subtitle_ids(folder) == expected

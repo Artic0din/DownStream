@@ -554,6 +554,7 @@ dual_multi_mode: strict
 What unshackle does when a finished file's destination already exists.
 It applies to muxed files, `--no-mux` track files, sidecar subtitles, Audio Vivid tracks, `--include-sample` samples and synced lyrics.
 Sidecars are named after the file they sit beside, so a `keep_both` copy `Movie (1).mkv` gets `Movie (1).en.srt`.
+Sidecar subtitles and `--no-mux` files of one run never replace or skip each other: a later one that would take an earlier one's name gets `.2`, `.3` and so on before its extension, so the policy only meets a file that was there before the run.
 A directory at the destination stops the run instead of being replaced.
 `--existing-file-policy` overrides it for one run, and `existing_file_policy` for one REST download.
 
