@@ -3089,3 +3089,171 @@ def test_remote_cdm_writes_return_the_exact_overwritten_snapshot(cdm_routes):
     saved = conf.read_bytes()
     assert cdm.remote_save(conf, form, "test_remote") is None
     assert cdm.remote_delete(conf, "test_remote") == saved.decode()
+
+
+def test_cdm_public_secret_filtering_seam_and_aliases():
+    from unshacklarr import cdm
+
+    assert cdm.UNSET is cdm._UNSET
+    config = {
+        "serve": {"users": {"top-secret-key": "admin"}},
+        "services": {"NF": {"password": "my-password-123"}},
+    }
+    secrets = cdm.config_secrets(config)
+    assert secrets == cdm._config_secrets(config)
+    assert "top-secret-key" in secrets and "my-password-123" in secrets
+    assert cdm.contains_secret("token=my-password-123", secrets) is True
+    assert cdm.has_secret("https://user:pass@example.invalid/path", set()) is True
+    assert cdm.mask_secrets("Bearer top-secret-key", secrets) == "Bearer ***"
+    assert cdm._contains_secret is cdm.contains_secret
+    assert cdm._has_secret is cdm.has_secret
+    assert cdm._mask_secrets is cdm.mask_secrets
+
+
+def test_save_route_state_structured_errors_and_strict_validation(cdm_routes):
+    from unshacklarr import cdm
+
+    conf, wvds, prds = cdm_routes
+    (wvds / "ambig.wvd").write_bytes(b"WVD\x02\x00\x02\x03")
+    (prds / "ambig.prd").write_bytes(b"PRD\x03\x00")
+    (wvds / "corrupt.wvd").write_bytes(b"BAD")
+    (wvds / "remote_wv.wvd").write_bytes(b"BAD")
+    conf.write_text(
+        "remote_cdm:\n"
+        "  - {name: remote_wv, type: widevine, host: https://cdm.invalid, secret: remote-secret}\n"
+        "cdm:\n"
+        "  default: new\n"
+        "  ADV:\n"
+        "    - {device: new, quality: 1080}\n"
+        "  CORRUPT_ROUTE:\n"
+        "    widevine: corrupt\n"
+        "    playready: old\n"
+        "  AMBIG_ROUTE:\n"
+        "    widevine: new\n"
+        "    playready: ambig\n"
+        "  REMOTE_ROUTE: remote_wv\n"
+    )
+    before = conf.read_bytes()
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "ADV", widevine="new")
+    assert exc.value.code == "advanced_route"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "default", no_cdm=True)
+    assert exc.value.code == "default_no_cdm"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "default", widevine=None, playready=None)
+    assert exc.value.code == "empty_default_route"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "NF", widevine="new", no_cdm=True)
+    assert exc.value.code == "no_cdm_with_device"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "NF", preferred="playready")
+    assert exc.value.code == "preferred_slot_empty"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "AMBIG_ROUTE", preferred="playready", reject_ambiguous=True)
+    assert exc.value.code == "ambiguous_device"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "NF", playready="ambig", reject_ambiguous=True)
+    assert exc.value.code == "ambiguous_device"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "CORRUPT_ROUTE", preferred="widevine", verify_local_magic=True)
+    assert exc.value.code == "wrong_drm_system"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "NF", widevine="remote_wv", allow_remote=False)
+    assert exc.value.code == "remote_disallowed"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "REMOTE_ROUTE", preferred="widevine", allow_remote=False)
+    assert exc.value.code == "remote_disallowed"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "REMOTE_ROUTE", playready="old", allow_remote=False)
+    assert exc.value.code == "remote_disallowed"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "AMBIG_ROUTE", widevine="new", reject_ambiguous=True)
+    assert exc.value.code == "ambiguous_device"
+
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "CORRUPT_ROUTE", playready="old", verify_local_magic=True)
+    assert exc.value.code == "wrong_drm_system"
+
+    assert conf.read_bytes() == before
+
+    saved, _, _ = cdm.save_route_state(
+        conf, wvds, prds, "NF", widevine="remote_wv", allow_remote=True, verify_local_magic=True,
+    )
+    assert saved.widevine == "remote_wv"
+
+    conf.write_text("cdm: []\n")
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "NF", widevine="new")
+    assert exc.value.code == "config_read_only"
+
+    (wvds / "shadow.prd").write_bytes(b"PRD\x03\x00")
+    target_bad = conf.parent / "bad.prd"
+    target_bad.write_bytes(b"BAD")
+    (prds / "shadow.prd").symlink_to(target_bad)
+    conf.write_text("cdm:\n  default: new\n")
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "NF", playready="shadow", verify_local_magic=True)
+    assert exc.value.code == "wrong_drm_system"
+
+    for bad_kw in (
+        {"allow_remote": "false"},
+        {"reject_ambiguous": 1},
+        {"verify_local_magic": "true"},
+    ):
+        with pytest.raises(cdm.CdmError) as exc:
+            cdm.save_route_state(conf, wvds, prds, "NF", widevine="new", **bad_kw)
+        assert exc.value.code == "invalid_route"
+
+    conf.write_text("cdm:\n  MIXED:\n    widevine: ambig\n    playready: old\n")
+    with pytest.raises(cdm.CdmError) as exc:
+        cdm.save_route_state(conf, wvds, prds, "MIXED", playready="old", verify_local_magic=True)
+    assert exc.value.code == "ambiguous_device"
+
+    (prds / "dirfallback.prd").mkdir()
+    (wvds / "dirfallback.prd").write_bytes(b"PRD\x03\x00")
+    conf.write_text("cdm:\n  default: new\n")
+    saved_fb, _, _ = cdm.save_route_state(conf, wvds, prds, "NF", playready="dirfallback", verify_local_magic=True)
+    assert saved_fb.playready == "dirfallback"
+
+    if hasattr(os, "mkfifo"):
+        fifo = wvds / "pipe_dev.wvd"
+        os.mkfifo(fifo)
+        assert cdm._local_magic_ok(wvds, prds, "Widevine", "pipe_dev") is False
+
+    (wvds / "permfallback.prd").write_bytes(b"PRD\x03\x00")
+    real_lstat = Path.lstat
+
+    def deny_prds_lstat(self):
+        if self == prds / "permfallback.prd":
+            raise PermissionError("denied")
+        return real_lstat(self)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "lstat", deny_prds_lstat)
+        assert cdm._local_magic_ok(wvds, prds, "PlayReady", "permfallback") is False
+
+    conf.write_text(
+        "remote_cdm:\n"
+        "  - {name: remote_wv, type: widevine, host: https://cdm.invalid, secret: remote-secret}\n"
+        "cdm:\n"
+        "  REMOTE_WRONG_SLOT:\n"
+        "    widevine: new\n"
+        "    playready: remote_wv\n"
+    )
+    kept_remote, _, _ = cdm.save_route_state(
+        conf, wvds, prds, "REMOTE_WRONG_SLOT", widevine="new", allow_remote=True, verify_local_magic=True,
+    )
+    assert kept_remote.widevine == "new" and kept_remote.playready == "remote_wv"

@@ -3339,9 +3339,9 @@ def cdm_state() -> dict:
         details_error = cdm.mask_diagnostic(details_error, diagnostic_secrets)
     for d in state["devices"]:
         info = details.get((d["kind"].lower(), d["name"]))
-        d["info"] = ({k: cdm._mask_secrets(v, secrets) if isinstance(v, str) else v
+        d["info"] = ({k: cdm.mask_secrets(v, secrets) if isinstance(v, str) else v
                       for k, v in info.items() if k in CDM_DEVICE_INFO and isinstance(v, (str, int, float))
-                      and (isinstance(v, (str, bool)) or not cdm._contains_secret(str(v), secrets))}
+                      and (isinstance(v, (str, bool)) or not cdm.contains_secret(str(v), secrets))}
                      if info else None)
         test = tests.get(f"{d['kind']}:{d['name']}")
         d["test"] = ({**test, "error": cdm.mask_diagnostic(str(test["error"]), diagnostic_secrets)}

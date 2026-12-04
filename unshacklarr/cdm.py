@@ -11,8 +11,10 @@ holds a private key.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import stat
 import threading
 from collections import Counter
 from collections.abc import Sequence
@@ -44,7 +46,8 @@ YAML_NULL = "tag:yaml.org,2002:null"
 YAML_MERGE = "tag:yaml.org,2002:merge"
 ROUTE_LOCK = threading.RLock()
 _ROUTE_LOCK = ROUTE_LOCK
-_UNSET = object()
+UNSET = object()
+_UNSET = UNSET
 # This identifier is interpolated into the existing device-in-use message.
 _REDACTED_RULE = "a-configured-rule".replace("-", " ")
 DrmSystem = Literal["widevine", "playready"]
@@ -80,6 +83,10 @@ class _RouteSection:
 
 class CdmError(ValueError):
     """What is wrong, in words for the page."""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = "config_read_only" if code is None and message == UNSAFE_EDIT else code
 
 
 class BrokenYaml(CdmError):
@@ -258,11 +265,12 @@ def _cdm_mapping(config: dict) -> dict:
     if mapping is None:
         return {}
     if not isinstance(mapping, dict):
-        raise CdmError(UNSAFE_EDIT)
+        raise CdmError(UNSAFE_EDIT, code="config_read_only")
     return mapping
 
 
-def _config_secrets(config: dict) -> set[str]:
+def config_secrets(config: dict) -> set[str]:
+    """Collect configured credential values from a parsed Unshackle config mapping."""
     suffixes = ("secret", "apikey", "key", "token", "password", "passwd", "pwd", "pin",
                 "clientid", "clientsecret", "authorization", "cookie", "bearer")
 
@@ -297,6 +305,9 @@ def _config_secrets(config: dict) -> set[str]:
         elif collect_all and type(item) in (str, int, float) and str(item):
             values.add(str(item))
     return values
+
+
+_config_secrets = config_secrets
 
 
 def _text_secrets(text: str) -> set[str]:
@@ -343,15 +354,18 @@ def _mask_url_secrets(text: str, secrets: set[str]) -> str:
     )
 
 
-def _contains_secret(text: str, secrets: set[str]) -> bool:
+def contains_secret(text: str, secrets: set[str]) -> bool:
+    """Return True when text contains any known secret value directly or inside a URL."""
     return _contains_secret_text(text, secrets) or _mask_url_secrets(text, secrets) != text
 
 
-def _has_secret(text: str, secrets: set[str]) -> bool:
-    return _contains_secret(text, secrets) or mask_credentials(text) != text
+def has_secret(text: str, secrets: set[str]) -> bool:
+    """Return True when text contains a known secret or embedded URL credentials."""
+    return contains_secret(text, secrets) or mask_credentials(text) != text
 
 
-def _mask_secrets(text: str, secrets: set[str]) -> str:
+def mask_secrets(text: str, secrets: set[str]) -> str:
+    """Mask known secrets and embedded URL credentials in text."""
     masked = mask_credentials(text)
     if text in secrets:
         return "***"
@@ -359,6 +373,11 @@ def _mask_secrets(text: str, secrets: set[str]) -> str:
         masked = masked.replace(value, "***")
     masked = _mask_url_secrets(masked, secrets)
     return "***" if _contains_secret_text(masked, secrets) else masked
+
+
+_contains_secret = contains_secret
+_has_secret = has_secret
+_mask_secrets = mask_secrets
 
 
 def mask_diagnostic(text: str, secrets: set[str]) -> str:
@@ -558,7 +577,7 @@ def get_route(yaml_file: Path, wvds: Path, prds: Path, service: str) -> CdmRoute
 
 def set_route(
     yaml_file: Path, wvds: Path, prds: Path, service: str, *,
-    widevine: str | None | object = _UNSET, playready: str | None | object = _UNSET, preferred: str | None = None,
+    widevine: str | None | object = UNSET, playready: str | None | object = UNSET, preferred: str | None = None,
     no_cdm: bool = False,
 ) -> CdmRoute:
     return save_route(yaml_file, wvds, prds, service, widevine=widevine, playready=playready,
@@ -567,7 +586,7 @@ def set_route(
 
 def save_route(
     yaml_file: Path, wvds: Path, prds: Path, service: str, *,
-    widevine: str | None | object = _UNSET, playready: str | None | object = _UNSET, preferred: str | None = None,
+    widevine: str | None | object = UNSET, playready: str | None | object = UNSET, preferred: str | None = None,
     no_cdm: bool = False,
 ) -> tuple[CdmRoute, str | None]:
     saved, before, _ = save_route_state(yaml_file, wvds, prds, service, widevine=widevine, playready=playready,
@@ -575,51 +594,103 @@ def save_route(
     return saved, before
 
 
+def _local_magic_ok(wvds: Path, prds: Path, kind: str, name: str) -> bool:
+    directories = (wvds,) if kind == "Widevine" else (prds, wvds)
+    suffix = ".wvd" if kind == "Widevine" else ".prd"
+    magic = KINDS[suffix][1]
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    for folder in directories:
+        if not folder.is_dir():
+            continue
+        candidate = folder / f"{name}{suffix}"
+        try:
+            mode = candidate.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
+            return False
+        try:
+            fd = os.open(candidate, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return False
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    return fh.read(len(magic)) == magic
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+    return False
+
+
 def save_route_state(
     yaml_file: Path, wvds: Path, prds: Path, service: str, *,
-    widevine: str | None | object = _UNSET, playready: str | None | object = _UNSET, preferred: str | None = None,
-    no_cdm: bool = False,
+    widevine: str | None | object = UNSET, playready: str | None | object = UNSET, preferred: str | None = None,
+    no_cdm: bool = False, allow_remote: bool = True, reject_ambiguous: bool = False,
+    verify_local_magic: bool = False,
 ) -> tuple[CdmRoute, str | None, dict]:
     """Save a route and capture its API state from the same verified config and device inventory."""
     if not isinstance(service, str) or not SERVICE.fullmatch(service):
-        raise CdmError("Choose a valid service")
-    if (any(v is not _UNSET and v is not None and not isinstance(v, str) for v in (widevine, playready))
+        raise CdmError("Choose a valid service", code="invalid_route")
+    if (any(v is not UNSET and v is not None and not isinstance(v, str) for v in (widevine, playready))
             or (preferred is not None and not isinstance(preferred, str))):
-        raise CdmError("CDM slots and preferred DRM must be text or null")
+        raise CdmError("CDM slots and preferred DRM must be text or null", code="invalid_route")
     if not isinstance(no_cdm, bool):
-        raise CdmError("No CDM must be true or false")
-    if widevine is _UNSET and playready is _UNSET and preferred is None and not no_cdm:
-        raise CdmError("Choose a slot, a preferred DRM, or No CDM")
+        raise CdmError("No CDM must be true or false", code="invalid_route")
+    if any(not isinstance(flag, bool) for flag in (allow_remote, reject_ambiguous, verify_local_magic)):
+        raise CdmError("Route validation flags must be true or false", code="invalid_route")
+    if widevine is UNSET and playready is UNSET and preferred is None and not no_cdm:
+        raise CdmError("Choose a slot, a preferred DRM, or No CDM", code="invalid_route")
     explicit_slots = {drm for drm, raw in (("widevine", widevine), ("playready", playready))
                       if isinstance(raw, str) and raw}
     with ROUTE_LOCK:
         if not regular(yaml_file).is_file():
-            raise CdmError(f"No unshackle.yaml in {yaml_file.parent}")
+            raise CdmError(f"No unshackle.yaml in {yaml_file.parent}", code="missing_config")
         text = regular(yaml_file).read_bytes().decode("utf8")
         config, section = _route_document(text)
         if section is None and not _can_create_section(text, config):
-            raise CdmError(UNSAFE_EDIT)
+            raise CdmError(UNSAFE_EDIT, code="config_read_only")
         mapping = _cdm_mapping(config)
         existing_name = next((str(k) for k in mapping if str(k).lower() == service.lower()), service)
-        secrets = _config_secrets(config)
-        if _has_secret(service, secrets) or _has_secret(existing_name, secrets):
-            raise CdmError("Choose a valid service")
+        secrets = config_secrets(config)
+        if has_secret(service, secrets) or has_secret(existing_name, secrets):
+            raise CdmError("Choose a valid service", code="invalid_route")
         inventory = _route_inventory(config, wvds, prds, secrets=secrets)
-        _, _, _, kinds, all_kinds = inventory
+        _, remote, _, kinds, all_kinds = inventory
+        remote_kinds: dict[str, set[str]] = {}
+        for entry in remote:
+            remote_kinds.setdefault(entry["name"], set()).add(entry["kind"])
         routes = _configured_routes(config, section, kinds, secrets=secrets)
         current = routes.get(existing_name, CdmRoute(existing_name))
         if current.advanced:
-            raise CdmError(f"{service} has a rule by profile, quality or DRM: change it in unshackle.yaml")
-        wv = current.widevine if not no_cdm and widevine is _UNSET else widevine
-        pr = current.playready if not no_cdm and playready is _UNSET else playready
+            raise CdmError(
+                f"{service} has a rule by profile, quality or DRM: change it in unshackle.yaml",
+                code="advanced_route",
+            )
+        wv = current.widevine if not no_cdm and widevine is UNSET else widevine
+        pr = current.playready if not no_cdm and playready is UNSET else playready
         slots = {drm: name for drm, name in (("widevine", wv), ("playready", pr)) if isinstance(name, str) and name}
-        value: _RouteValue = _route_value(current, slots, preferred, no_cdm, kinds, all_kinds, explicit_slots)
+        value: _RouteValue = _route_value(
+            current, slots, preferred, no_cdm, kinds, all_kinds, explicit_slots,
+            wvds=wvds, prds=prds, secrets=secrets, remote_kinds=remote_kinds,
+            allow_remote=allow_remote, reject_ambiguous=reject_ambiguous,
+            verify_local_magic=verify_local_magic,
+        )
         sole_slot = next(iter(slots), None)
         raw_slots = mapping.get(existing_name)
         if not no_cdm and sole_slot is not None and len(slots) == 1 and isinstance(raw_slots, dict):
             sibling, argument = ("playready", playready) if sole_slot == "widevine" else ("widevine", widevine)
             original_slots = {key.lower(): raw for key, raw in raw_slots.items()}
-            if argument is _UNSET and (sole_slot in explicit_slots or preferred == sole_slot):
+            if argument is UNSET and (sole_slot in explicit_slots or preferred == sole_slot):
                 if sibling in original_slots and original_slots[sibling] in (None, ""):
                     if sole_slot in original_slots and current.preferred == sole_slot and preferred is None:
                         value = {drm: slots.get(drm, raw) for drm, raw in original_slots.items()}
@@ -633,7 +704,7 @@ def save_route_state(
         saved_state, saved_routes = _state_from(saved_config, saved_section, wvds, prds, text=edited, inventory=inventory)
         saved = CdmRoute(current.service) if value is None else saved_routes[current.service]
         if value is not None and saved.advanced:
-            raise CdmError(UNSAFE_EDIT)
+            raise CdmError(UNSAFE_EDIT, code="config_read_only")
         return saved, before, saved_state
 
 
@@ -649,11 +720,11 @@ def _write_route(
     try:
         edited_config, edited_section = _route_document(edited)
     except BrokenYaml as exc:
-        raise CdmError(UNSAFE_EDIT) from exc
+        raise CdmError(UNSAFE_EDIT, code="config_read_only") from exc
     if not _matches_config_with_ordered_route(edited_config, edited_section, config, expected, service, kinds):
-        raise CdmError(UNSAFE_EDIT)
+        raise CdmError(UNSAFE_EDIT, code="config_read_only")
     if regular(yaml_file).read_bytes() != text.encode("utf8"):
-        raise CdmError(UNSAFE_EDIT)
+        raise CdmError(UNSAFE_EDIT, code="config_read_only")
     if edited == text:
         return edited_config, edited_section, None
     write_atomic(yaml_file, edited)
@@ -661,34 +732,59 @@ def _write_route(
     try:
         saved_config, saved_section = _route_document(saved_text)
     except BrokenYaml as exc:
-        raise CdmError(UNSAFE_EDIT) from exc
+        raise CdmError(UNSAFE_EDIT, code="config_read_only") from exc
     if not _matches_config_with_ordered_route(saved_config, saved_section, config, expected, service, kinds):
-        raise CdmError(UNSAFE_EDIT)
+        raise CdmError(UNSAFE_EDIT, code="config_read_only")
     return saved_config, saved_section, text
 
 
 def _route_value(
     current: CdmRoute, slots: dict[str, str], preferred: str | None, no_cdm: bool, kinds: dict[str, str],
-    all_kinds: dict[str, set[str]], explicit_slots: set[str],
+    all_kinds: dict[str, set[str]], explicit_slots: set[str], *,
+    wvds: Path | None = None, prds: Path | None = None, secrets: set[str] | None = None,
+    remote_kinds: dict[str, set[str]] | None = None, allow_remote: bool = True,
+    reject_ambiguous: bool = False, verify_local_magic: bool = False,
 ) -> str | dict[str, str] | None:
     if preferred is not None and preferred not in slots:
-        raise CdmError("Preferred DRM must have a device in its slot")
+        raise CdmError("Preferred DRM must have a device in its slot", code="preferred_slot_empty")
     if no_cdm:
         if slots:
-            raise CdmError("No CDM cannot be combined with a device")
+            raise CdmError("No CDM cannot be combined with a device", code="no_cdm_with_device")
         if current.service.lower() == "default":
-            raise CdmError("The default CDM cannot be none: set none on the services without DRM")
+            raise CdmError(
+                "The default CDM cannot be none: set none on the services without DRM",
+                code="default_no_cdm",
+            )
         return NO_CDM
     if not slots and current.service.lower() == "default":
-        raise CdmError("The default CDM cannot be removed, only changed")
+        raise CdmError("The default CDM cannot be removed, only changed", code="empty_default_route")
+    remotes = remote_kinds or {}
+    known_secrets = secrets or set()
     for drm, name in slots.items():
-        if drm not in explicit_slots and drm != preferred:
-            continue
+        changed = drm in explicit_slots or drm == preferred
         label = "Widevine" if drm == "widevine" else "PlayReady"
-        if name == NO_CDM or kinds.get(name) != label:
-            if name != NO_CDM and label in all_kinds.get(name, set()):
-                raise CdmError(f"{name} resolves to the {kinds[name]} device of the same name: rename one before using {label}")
-            raise CdmError(f"Choose a {label} device for the {label} slot")
+        is_local = name not in remotes
+        if (changed or not allow_remote or reject_ambiguous or (verify_local_magic and is_local)) and (
+            name == NO_CDM or name not in kinds or has_secret(name, known_secrets)
+        ):
+            raise CdmError(f"Choose a {label} device for the {label} slot", code="wrong_drm_system")
+        if not allow_remote and name in remotes:
+            raise CdmError(f"Remote device {name} is not allowed for this route", code="remote_disallowed")
+        if reject_ambiguous and len(all_kinds.get(name, set())) > 1:
+            raise CdmError(
+                f"{name} matches multiple DRM systems: rename one before using {label}",
+                code="ambiguous_device",
+            )
+        if (changed or (verify_local_magic and is_local)) and kinds.get(name) != label:
+            if label in all_kinds.get(name, set()):
+                raise CdmError(
+                    f"{name} resolves to the {kinds[name]} device of the same name: rename one before using {label}",
+                    code="ambiguous_device",
+                )
+            raise CdmError(f"Choose a {label} device for the {label} slot", code="wrong_drm_system")
+        if verify_local_magic and is_local:
+            if wvds is None or prds is None or not _local_magic_ok(wvds, prds, label, name):
+                raise CdmError(f"Choose a {label} device for the {label} slot", code="wrong_drm_system")
     if not slots:
         return None
     if len(slots) == 1:
