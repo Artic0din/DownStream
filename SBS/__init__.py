@@ -7,6 +7,7 @@ import time
 from collections.abc import Generator
 from http.cookiejar import Cookie
 from http.cookiejar import CookieJar
+from pathlib import PurePosixPath
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -55,6 +56,17 @@ require_int = _PAYLOAD.integer
 
 class TransientSessionError(ProviderUnavailableError):
     """The saved session could not be refreshed because SBS is temporarily unavailable."""
+
+
+def _subtitle_codec(track_format: str, url: str) -> Subtitle.Codec | None:
+    hint = track_format.lower().removeprefix("text/").replace("webvtt", "vtt")
+    suffix = PurePosixPath(urlsplit(url).path).suffix.removeprefix(".")
+    for candidate in (hint, suffix):
+        try:
+            return Subtitle.Codec.from_mime(candidate)
+        except ValueError:
+            continue
+    return None
 
 
 def _is_dai_ad_segment(segment: object) -> bool:
@@ -530,13 +542,18 @@ class SBS(Service):
         for raw_track in require_list(provider.get("textTracks"), "text tracks"):
             text_track = require_object(raw_track, "text track")
             url = self._https_url(text_track.get("url"), "text track")
-            track_format = require_string(text_track.get("format"), "text track format").lower()
-            codec_name = track_format.removeprefix("text/").replace("webvtt", "vtt")
+            language = text_track.get("lang")
+            track_format = text_track.get("format")
+            codec = _subtitle_codec(track_format if isinstance(track_format, str) else "", url)
+            if not (isinstance(language, str) and language.strip()) or codec is None:
+                # One unusable entry must not cost the title its other tracks.
+                self.log.warning(f"Skipping SBS text track with language {language!r} and format {track_format!r}")
+                continue
             tracks.add(
                 Subtitle(
                     url=url,
-                    language=require_string(text_track.get("lang"), "text track language"),
-                    codec=Subtitle.Codec.from_mime(codec_name),
+                    language=language,
+                    codec=codec,
                     cc=text_track.get("type") == "CAPTION",
                 ),
                 warn_only=True,

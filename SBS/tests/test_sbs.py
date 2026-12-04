@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -147,6 +148,7 @@ def make_service(*payloads: object, title_kind: str = "watch", title_id: str = "
     service.cdm = None
     service._access_token_expires_at = 2**63
     service.access_token = "access-token"
+    service.log = logging.getLogger("SBS")
     return service
 
 
@@ -628,6 +630,65 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
     assert tracks.subtitles[0].url == "https://media.example.test/captions.vtt?signature=opaque"
     assert tracks.subtitles[0].cc is True
     assert tracks.subtitles[0].codec.name == "WebVTT"
+
+
+def stub_manifest(monkeypatch: pytest.MonkeyPatch) -> Tracks:
+    manifest_tracks = Tracks()
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return manifest_tracks
+
+    monkeypatch.setattr("SBS.HLS.from_url", lambda url, session: FakeManifest())
+    return manifest_tracks
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [
+        {"lang": "en", "format": "application/x-subrip"},
+        {"lang": "en", "format": ""},
+        {"format": "vtt"},
+    ],
+    ids=["unsupported-format", "empty-format", "missing-language"],
+)
+def test_get_tracks_skips_an_unusable_text_track_and_keeps_the_rest(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, unusable: dict[str, str]
+) -> None:
+    payload = stream_payload()
+    provider = payload["streamProviders"][0]
+    provider["textTracks"].insert(0, {"type": "SUBTITLE", "url": "https://media.example.test/subtitles/opaque", **unusable})
+    service = make_service(payload)
+    manifest_tracks = stub_manifest(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="SBS"):
+        tracks = service.get_tracks(service.get_titles()[0])
+
+    assert tracks is manifest_tracks
+    assert [(subtitle.url, subtitle.codec.name) for subtitle in tracks.subtitles] == [
+        ("https://media.example.test/captions.vtt?signature=opaque", "WebVTT")
+    ]
+    assert len([record for record in caplog.records if record.levelno == logging.WARNING]) == 1
+
+
+def test_get_tracks_falls_back_to_the_text_track_url_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = stream_payload()
+    payload["streamProviders"][0]["textTracks"] = [
+        {
+            "lang": "en",
+            "format": "application/x-unknown",
+            "type": "SUBTITLE",
+            "url": "https://media.example.test/subtitles.vtt?signature=opaque",
+        }
+    ]
+    service = make_service(payload)
+    stub_manifest(monkeypatch)
+
+    tracks = service.get_tracks(service.get_titles()[0])
+
+    assert [(subtitle.url, subtitle.codec.name) for subtitle in tracks.subtitles] == [
+        ("https://media.example.test/subtitles.vtt?signature=opaque", "WebVTT")
+    ]
 
 
 def drm_stream_payload() -> dict[str, object]:
