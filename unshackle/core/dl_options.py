@@ -5,6 +5,7 @@ from typing import Any, Literal, get_args
 
 import click
 
+from unshackle.core.tracks.priority import PRIORITY_CONFIG
 from unshackle.core.utils.service_params import cast_service_options
 
 # Config keys accepted as natural names for params whose Python name dodges a builtin.
@@ -40,6 +41,10 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "range": ApiOption(["SDR"]),
     "channels": ApiOption(None),
     "no_atmos": ApiOption(False),
+    "range_priority": ApiOption(None),
+    "vcodec_priority": ApiOption(None),
+    "acodec_priority": ApiOption(None),
+    "audio_quality_priority": ApiOption(None),
     "wanted": ApiOption([]),
     "latest_episode": ApiOption(False),
     "latest_episodes": ApiOption(None),
@@ -149,14 +154,17 @@ def cast_dl_params(cli: click.Command, params: dict[str, Any]) -> dict[str, Any]
     """Cast each ``DEFAULT_DOWNLOAD_PARAMS`` parameter in ``params`` by its dl click type, under its dl option name.
 
     A missing, ``None`` or empty-string parameter, and an empty ``range``, take the API default, so
-    ``output_dir: ""`` is not the working directory; an ``EMPTY_IS_A_VALUE`` ``""`` stays ``""``. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches
-    dl, so API clients cannot set a new CLI option until the table opens it. Raises ``click.BadParameter``.
+    ``output_dir: ""`` is not the working directory; an ``EMPTY_IS_A_VALUE`` ``""`` stays ``""``. A priority list
+    keeps ``""`` and ``[]``, which clear the config's list for the job. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS``
+    never reaches dl, so API clients cannot set a new CLI option until the table opens it. Raises
+    ``click.BadParameter``.
     """
     kept: dict[str, Any] = {}
     to_cast: dict[str, Any] = {}
     for key, default in DEFAULT_DOWNLOAD_PARAMS.items():
         value = params.get(key)
-        if value is None or (value == "" and key not in EMPTY_IS_A_VALUE) or (key == "range" and value == []):
+        empty_kept = key in EMPTY_IS_A_VALUE or key in PRIORITY_CONFIG
+        if value is None or (value == "" and not empty_kept) or (key == "range" and value == []):
             value = default
         (kept if value is None else to_cast)[DL_OPTION_ALIASES.get(key, key)] = value
     try:

@@ -97,7 +97,18 @@ def test_relayed_job_skips_service_dl(env, monkeypatch):
     params = env(body={"remote": "box"}, dl={"workers": 7})
     assert params["workers"] == baseline_workers
     assert params["client_keys"] == ["remote"]
-    assert dm.client_sent_keys(params) is None
+    assert dm.client_sent_keys(params) >= set(DEFAULT_DOWNLOAD_PARAMS) - {"range"}
+
+
+@pytest.mark.parametrize("body, sent", [({}, False), ({"range": ["HDR10"]}, True)])
+def test_relayed_job_leaves_an_unsent_range_auto(env, monkeypatch, body, sent):
+    async def relay(data, request):
+        return "remote-server", {"tag": "EXAMPLE1"}, data
+
+    monkeypatch.setattr(handlers, "relay_target", relay)
+    keys = dm.plan_keys(env(body={"remote": "box", **body}))
+    assert ("range" in keys) is sent
+    assert "workers" in keys
 
 
 def test_client_sent_keys_uses_the_stamp():
@@ -167,3 +178,22 @@ def test_a_flag_keyed_service_option_is_stored_under_its_dest_name(env, monkeypa
     use_cli(monkeypatch, click.Option(["--zone", "zone_code"]), click.Option(["--2fa", "two_fa"]))
     stored = env(body={"service_params": {"zone": "eu", "2fa": "123"}})["service_params"]
     assert stored == {"zone_code": "eu", "two_fa": "123"}
+
+
+@pytest.mark.parametrize(
+    "where",
+    [{"serve": {"range_priority": ["DV", "HDR11"]}}, {"dl": {"range_priority": ["HDR11"]}}],
+    ids=["serve", "service-dl"],
+)
+def test_a_bad_configured_priority_list_is_refused_before_queuing(env, where):
+    with pytest.raises(APIError) as exc:
+        env(**where)
+    assert exc.value.error_code == APIErrorCode.INVALID_PARAMETERS
+    assert "HDR11" in exc.value.message
+
+
+@pytest.mark.parametrize("value", [False, 0, [5.1]])
+def test_a_priority_list_of_the_wrong_json_type_is_refused(env, value):
+    with pytest.raises(APIError) as exc:
+        env(body={"audio_quality_priority": value})
+    assert exc.value.error_code == APIErrorCode.INVALID_PARAMETERS

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from unshackle.core.console import console
@@ -115,6 +115,9 @@ class TrackSelection:
     worst: bool
     best_available: bool
     generate_dv: bool
+    range_fallback: bool = False
+    range_priority: list[str] = field(default_factory=list)
+    vcodec_priority: list[str] = field(default_factory=list)
 
     def rejects_caption(self, caption: Subtitle, title: Title_T) -> bool:
         """Whether ``sdh_mode: instead`` drops an extracted Closed Caption that the subtitle selection leaves out.
@@ -148,6 +151,9 @@ class TrackSelection:
             self.abitrate_max,
         )
         channels = self.channels
+        # AUTO ranks a field by its priority list only when the run did not name values for it
+        auto_ranges = self.range_priority if self.range_fallback else []
+        auto_vcodecs = None if self.vcodec else self.vcodec_priority
         keep_videos = True
         keep_audio = True
         keep_subtitles = True
@@ -246,7 +252,8 @@ class TrackSelection:
                     if not any(v.range in self.generated_dv_bases for v in title.tracks.videos):
                         return Skip(f"There's no {', '.join(r.name for r in self.generated_dv_bases)} Video Track...")
 
-                if keep_videos and range_:
+                # a fallback range list skips no title: select_videos ranks what the service returned
+                if keep_videos and range_ and not self.range_fallback:
                     # Special handling for HYBRID - don't filter, keep all HDR10 and DV tracks
                     if Video.Range.HYBRID not in range_:
                         dv_has_hdr10p = any(x.hdr10plus for x in title.tracks.videos)
@@ -429,6 +436,8 @@ class TrackSelection:
                             video_requests,
                             self.exact_lang,
                             self.worst,
+                            auto_ranges,
+                            auto_vcodecs,
                         )
 
                     title.tracks.videos = Tracks.merge_video_selections(hybrid_selected, non_hybrid_selected)
@@ -437,11 +446,13 @@ class TrackSelection:
                     title.tracks.videos = select_videos(
                         title.tracks.videos,
                         effective_quality,
-                        range_,
+                        [] if self.range_fallback else range_,
                         self.vcodec,
                         video_requests,
                         self.exact_lang,
                         self.worst,
+                        auto_ranges,
+                        auto_vcodecs,
                     )
 
                 if keep_videos and any(r == Video.Range.HYBRID for r in range_):
@@ -464,6 +475,8 @@ class TrackSelection:
                                 video_requests,
                                 self.exact_lang,
                                 self.worst,
+                                auto_ranges,
+                                auto_vcodecs,
                             )
                         else:
                             return Skip(gate_failure)

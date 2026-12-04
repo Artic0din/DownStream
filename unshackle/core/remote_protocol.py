@@ -159,6 +159,7 @@ class SessionCreate(ClientLogin, total=False):
     quality: list[int]
     best_available: bool
     generate_dv: bool
+    range_fallback: bool
     dl_params: dict[str, Any]
     plugins: dict[str, ClientPlugin]
     client: ClientInfo

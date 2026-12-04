@@ -21,6 +21,7 @@ Per-service configuration, keyed by the service tag in any case (for example `EX
   several servers. On the command line, `--local` and `--server` override these keys. A REST API job ignores both keys.
   A REST API job takes the other keys that it accepts as download parameters as its defaults,
   above the `serve` defaults and below the values that the request sends.
+  A `--remote` run and a REST API job relayed to a remote server do not apply the other keys.
   See [making a service remote by default](../../dev/rest-api/remote-sessions.md#making-a-service-remote-by-default).
 
 A service can also read settings of its own, such as a preferred metadata language. The service's own

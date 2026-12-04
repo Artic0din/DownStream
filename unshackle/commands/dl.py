@@ -88,6 +88,7 @@ from unshackle.core.titles import Movie, Movies, Music, Series, Song, Title_T
 from unshackle.core.titles.episode import Episode
 from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
+from unshackle.core.tracks.priority import PRIORITY_CONFIG, requested_ranges
 from unshackle.core.tracks.selection import Kept, Skip, TrackSelection, generated_dv_ranges
 from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION, build_ass_style
 from unshackle.core.tracks.subtitle_template import TemplateError, render_file_stem, run_templates
@@ -110,13 +111,17 @@ from unshackle.core.utilities import (
 from unshackle.core.utils import tags
 from unshackle.core.utils.bitrate import apply_real_bitrates, manifest_seconds, playlist_size
 from unshackle.core.utils.click_types import (
+    ACODEC_PRIORITY,
     AUDIO_CODEC_LIST,
+    CHANNEL_PRIORITY,
     LANGUAGE_RANGE,
     QUALITY_LIST,
+    RANGE_PRIORITY,
     SAMPLE_RANGE,
     SEASON_RANGE,
     SLOW_DELAY_RANGE,
     SUBTITLE_CODEC,
+    VCODEC_PRIORITY,
     VIDEO_CODEC_LIST,
     ContextData,
     MultipleChoice,
@@ -364,6 +369,28 @@ def cdm_summary(cdm: Any) -> dict[str, Any]:
     if hasattr(cdm, "security_level"):
         summary["security_level"] = cdm.security_level
     return summary
+
+
+def apply_priority_lists(params: dict[str, Any], range_auto: bool) -> None:
+    """Fill each priority list the run left unset (None) from the config, and turn an AUTO range into a fallback list.
+
+    An explicit empty list clears the config's list for the run.
+
+    With ``range_auto`` (no ``-r`` from the CLI, ``dl:``, ``serve:`` or the service config) and a range priority, the
+    service is asked for every range the list can use and ``range_fallback`` tells it and dl to treat them as fallbacks.
+    ``--generate-dv`` keeps the default range, since it turns a named HDR10 range into a hybrid run.
+    Raises ``click.UsageError`` for an unknown config value.
+    """
+    for name, (section, key, parse) in PRIORITY_CONFIG.items():
+        if params.get(name) is not None:
+            continue
+        try:
+            params[name] = parse(getattr(config, section).get(key))
+        except ValueError as e:
+            raise click.UsageError(f"{section}.{key} in your config: {e}") from e
+    params["range_fallback"] = range_auto and bool(params["range_priority"]) and not params.get("generate_dv")
+    if params["range_fallback"]:
+        params["range_"] = requested_ranges(params["range_priority"])
 
 
 def apply_service_dl_overrides(ctx: click.Context, service_dl_config: dict[str, Any], log: logging.Logger) -> None:
@@ -814,6 +841,33 @@ class dl:
         is_flag=True,
         default=False,
         help="Exclude Dolby Atmos audio tracks when selecting audio.",
+    )
+    @click.option(
+        "--range-priority",
+        type=RANGE_PRIORITY,
+        default=None,
+        help="Ranges AUTO tries in order when -r is not given, e.g. 'DV+HDR10+,DV,HDR10,SDR'. "
+        "Defaults to video.range_priority.",
+    )
+    @click.option(
+        "--vcodec-priority",
+        type=VCODEC_PRIORITY,
+        default=None,
+        help="Video codecs AUTO prefers in order when -v is not given, e.g. 'HEVC,AVC,OTHER'. "
+        "Defaults to video.codec_priority.",
+    )
+    @click.option(
+        "--acodec-priority",
+        type=ACODEC_PRIORITY,
+        default=None,
+        help="Audio formats AUTO prefers in order, e.g. 'ATMOS,EC3,AC3,AAC'. Defaults to audio.codec_priority.",
+    )
+    @click.option(
+        "--audio-quality-priority",
+        type=CHANNEL_PRIORITY,
+        default=None,
+        help="Channel layouts AUTO prefers in order, bitrate breaking ties, e.g. '7.1,5.1,2.0'. "
+        "Defaults to audio.channel_priority.",
     )
     @click.option(
         "--split-audio",
@@ -1376,7 +1430,15 @@ class dl:
 
         self.service = Services.get_tag(ctx.invoked_subcommand)
         self.vault_service = Services.get_vault_tag(self.service)
-        apply_service_dl_overrides(ctx, (ci_get(config.services, self.service) or {}).get("dl") or {}, self.log)
+        # a remote run takes the server's service config, so a local one must not fill its AUTO range
+        is_relayed = bool(ctx.params.get("remote"))
+        service_dl_config = {} if is_relayed else ((ci_get(config.services, self.service) or {}).get("dl") or {})
+        range_auto = (
+            ctx.get_parameter_source("range_") in (None, ParameterSource.DEFAULT)
+            and normalize_dl_config(service_dl_config).get("range_") is None
+        )
+        apply_service_dl_overrides(ctx, service_dl_config, self.log)
+        apply_priority_lists(ctx.params, range_auto)
 
         # Refresh locals Click bound before the overrides ran.
         no_proxy = ctx.params.get("no_proxy", no_proxy)
@@ -1726,6 +1788,11 @@ class dl:
         skip_existing: bool = False,
         force: bool = False,
         max_downloads: int | None = None,
+        range_priority: list[str] | None = None,
+        vcodec_priority: list[str] | None = None,
+        acodec_priority: list[str] | None = None,
+        audio_quality_priority: list[str] | None = None,
+        range_fallback: bool = False,
         *_: Any,
         **__: Any,
     ) -> RunOutcome:
@@ -2149,6 +2216,9 @@ class dl:
             worst=worst,
             best_available=best_available,
             generate_dv=generate_dv,
+            range_fallback=range_fallback,
+            range_priority=range_priority or [],
+            vcodec_priority=vcodec_priority or [],
         )
 
         post_script_pending: dict[Any, int] = {}
@@ -2352,7 +2422,8 @@ class dl:
                     by_language=resolve_sort_langs(
                         [*audio_priority, *(a_lang or lang)], title.language, exact=exact_lang
                     ),
-                    codec_priority=config.audio.get("codec_priority"),
+                    codec_priority=acodec_priority,
+                    channel_priority=audio_quality_priority,
                     exact_match=exact_lang,
                 )
                 title.tracks.sort_subtitles(

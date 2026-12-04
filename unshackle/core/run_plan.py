@@ -217,8 +217,16 @@ def api_plan(params: Mapping[str, Any], client_keys: Collection[str] | None = No
     A value counts as typed on the command line when its API name is in ``client_keys`` (every parameter when None),
     so a service's ``dl`` config replaces only the values the client did not send.
     """
+    from unshackle.core.config import config
+
     plan = cast_plan(params, params.keys() if client_keys is None else client_keys)
     check_options(plan.params)
+    # A serve: value is configured like a dl: value, so it counts as DEFAULT_MAP: a service dl override still
+    # replaces it, and an AUTO range priority list does not.
+    serve_keys = {key for key, value in (config.serve or {}).items() if value is not None}
+    for name, source in plan.sources.items():
+        if source is ParameterSource.DEFAULT and PLAN_API_NAMES.get(name, name) in serve_keys:
+            plan.sources[name] = ParameterSource.DEFAULT_MAP
     return plan
 
 
@@ -237,6 +245,8 @@ def session_request(params: Mapping[str, Any], service_params: dict[str, Any]) -
     for key in SESSION_DL_KEYS:
         if value := params.get(key):
             body[key] = True if isinstance(value, bool) else [getattr(v, "name", v) for v in value]  # type: ignore[literal-required]
+    if params.get("range_fallback"):
+        body["range_fallback"] = True
     dl_params: dict[str, Any] = {}
     for key, option in FORWARDED_DL_PARAMS:
         if option.remote == "flag":
@@ -272,6 +282,8 @@ def served_plan(
     if profile is not None:
         params["profile"] = profile
     plan = cast_plan(params, params.keys())
+    # not a dl option: dl sets it from a range priority list, and the service skips a listed range the title lacks
+    plan.params["range_fallback"] = data.get("range_fallback") is True
     if any(height <= 0 for height in plan.params["quality"]):
         raise PlanError(f"Invalid quality: every height must be above 0, not {data['quality']!r}")
     return plan

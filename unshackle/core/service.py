@@ -42,7 +42,14 @@ from unshackle.core.title_cacher import TitleCacher
 from unshackle.core.title_source import TitleSource
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
 from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks.tracks import at_resolution
 from unshackle.core.tracks.video import HYBRID_BASE_RANGES, Video
+from unshackle.core.utilities import (
+    matched_language_tags,
+    matching_languages,
+    partition_exclusions,
+    resolve_sort_langs,
+)
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.ip_info import get_ip_info, verify_proxy_exit
 
@@ -98,12 +105,43 @@ class TrackRequest:
     Attributes:
         codecs: Requested codecs from CLI. Empty list means no filter (accept any).
         ranges: Requested ranges from CLI. Defaults to [SDR].
+        range_fallback: The ranges come from a range priority list, so one the title lacks is skipped.
+        qualities: Requested heights from CLI. Empty means the best there is.
     """
 
     codecs: list[Video.Codec] = field(default_factory=list)
     ranges: list[Video.Range] = field(default_factory=lambda: [Video.Range.SDR])
     best_available: bool = False
     generate_dv: bool = False
+    range_fallback: bool = False
+    qualities: list[int] = field(default_factory=list)
+    languages: list[str] = field(default_factory=list)
+    excluded_languages: list[str] = field(default_factory=list)
+    exact_lang: bool = False
+
+
+def needs_sdr_fallback(request: TrackRequest, title: Title_T, videos: Sequence[Video]) -> bool:
+    """Whether a range priority list that leaves SDR out misses a requested language or resolution.
+
+    The listed ranges must still let an SDR-only title, resolution, or language download.
+    """
+    candidates = list(videos)
+    if request.excluded_languages:
+        excluded = resolve_sort_langs(request.excluded_languages, title.language, exact=request.exact_lang)
+        dropped = matched_language_tags(
+            excluded, [v.language for v in candidates], request.exact_lang, every_variant=True
+        )
+        candidates = [v for v in candidates if str(v.language) not in dropped]
+    if not candidates:
+        return True
+    if request.languages:
+        for tok in resolve_sort_langs(request.languages, title.language, exact=request.exact_lang):
+            hits = matching_languages(tok, [v.language for v in candidates], request.exact_lang)
+            lang_videos = [v for v in candidates if str(v.language) in hits]
+            if not lang_videos or any(not any(at_resolution(v, q) for v in lang_videos) for q in request.qualities):
+                return True
+        return False
+    return any(not any(at_resolution(v, q) for v in candidates) for q in request.qualities)
 
 
 T = TypeVar("T")
@@ -161,11 +199,22 @@ class Service(TitleSource):
         range_ = ctx.parent.params.get("range_") if ctx.parent else None
         best_available = ctx.parent.params.get("best_available", False) if ctx.parent else False
         generate_dv = ctx.parent.params.get("generate_dv", False) if ctx.parent else False
+        lang_inc, lang_excl = partition_exclusions(list((ctx.parent.params.get("lang") if ctx.parent else None) or ()))
+        v_lang_inc, v_lang_excl = partition_exclusions(
+            list((ctx.parent.params.get("v_lang") if ctx.parent else None) or ())
+        )
+        if lang_excl and not lang_inc:
+            lang_inc = ["orig"]
         self.track_request = TrackRequest(
             codecs=list(vcodec) if vcodec else [],
             ranges=list(range_) if range_ else [Video.Range.SDR],
             best_available=bool(best_available),
             generate_dv=bool(generate_dv),
+            range_fallback=bool(ctx.parent.params.get("range_fallback")) if ctx.parent else False,
+            qualities=list(ctx.parent.params.get("quality") or []) if ctx.parent else [],
+            languages=[tok for tok in (v_lang_inc or lang_inc) if tok.lower() != "all"],
+            excluded_languages=list(dict.fromkeys(v_lang_excl + ([] if v_lang_inc else lang_excl))),
+            exact_lang=bool(ctx.parent.params.get("exact_lang", False)) if ctx.parent else False,
         )
 
         keys = launch_keys(ctx)
@@ -280,6 +329,9 @@ class Service(TitleSource):
         then merges the DV tracks into the HDR10 result. With no DV video and
         ``generate_dv`` requested, it merges the HDR10P tracks instead.
 
+        With ``range_fallback``, a range the title lacks is skipped, and SDR is fetched when no listed
+        range returned a video track, or none at a resolution ``-q`` asked for.
+
         Args:
             title: The title to process.
             fetch_fn: A callable that fetches tracks for a specific codec/range.
@@ -298,6 +350,18 @@ class Service(TitleSource):
 
         codecs: Sequence[Video.Codec | None] = self.track_request.codecs or [None]
         ranges = self.track_request.ranges or [Video.Range.SDR]
+
+        def fetch_range(range_val: Video.Range) -> None:
+            for codec_val in codecs:
+                try:
+                    tracks = fetch_fn(title, codec=codec_val, range_=range_val)
+                except (ValueError, SystemExit) as e:
+                    if self.track_request.best_available or self.track_request.range_fallback:
+                        codec_name = codec_val.name if codec_val else "default"
+                        self.log.warning(f" - {range_val.name}/{codec_name} not available, skipping ({e})")
+                        continue
+                    raise
+                merge(tracks)
 
         for range_val in ranges:
             if range_val == Video.Range.HYBRID:
@@ -343,16 +407,15 @@ class Service(TitleSource):
                         else:
                             merge(hdr10p_tracks)
             else:
-                for codec_val in codecs:
-                    try:
-                        tracks = fetch_fn(title, codec=codec_val, range_=range_val)
-                    except (ValueError, SystemExit) as e:
-                        if self.track_request.best_available:
-                            codec_name = codec_val.name if codec_val else "default"
-                            self.log.warning(f" - {range_val.name}/{codec_name} not available, skipping ({e})")
-                            continue
-                        raise
-                    merge(tracks)
+                fetch_range(range_val)
+
+        if (
+            self.track_request.range_fallback
+            and Video.Range.SDR not in ranges
+            and needs_sdr_fallback(self.track_request, title, all_tracks.videos)
+        ):
+            self.log.info(" - No listed range has every requested resolution/language, falling back to SDR")
+            fetch_range(Video.Range.SDR)
 
         return all_tracks
 

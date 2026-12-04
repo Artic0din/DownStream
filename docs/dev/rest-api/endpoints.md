@@ -455,6 +455,10 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `range` | string[] | `["SDR"]` | Dynamic range(s). |
 | `channels` | number | `null` | Audio channel layout. |
 | `no_atmos` | boolean | `false` | Exclude Atmos tracks. |
+| `range_priority` | string[] / string | server's `video.range_priority` | Ranges AUTO tries in order when `range` is not sent. `[]` or `""` clears the server's list. See [`video`](../../reference/configuration/download.md#video). |
+| `vcodec_priority` | string[] / string | server's `video.codec_priority` | Video codecs AUTO prefers in order when `vcodec` is not sent. `OTHER` ranks every unlisted codec. `[]` or `""` clears it. |
+| `acodec_priority` | string[] / string | server's `audio.codec_priority` | Audio formats AUTO prefers in order: `ATMOS` and the `acodec` names. `[]` or `""` clears it. |
+| `audio_quality_priority` | string[] / string | server's `audio.channel_priority` | Channel layouts AUTO prefers in order, bitrate breaking ties. `[]` or `""` clears it. |
 | `wanted` | string / string[] | `[]` | Episode/season selectors, as a list or as one comma-separated string. Accepts the part form, `"S01E01.2"`, and the air-date form, `"2026-08-11"` or `"2026-08-01:2026-08-31"`. For a music release, a selector is a number of the track list, `"1-5"` or `"1,3,7"`, or `"{disc}x{track}"` such as `"2x3"`. |
 | `latest_episode` | boolean | `false` | Only the newest episode. |
 | `latest_episodes` | integer | `null` | Only the N newest episodes. A positive integer. When set, it overrides `latest_episode`. |

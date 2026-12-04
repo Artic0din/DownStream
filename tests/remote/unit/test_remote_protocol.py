@@ -178,6 +178,7 @@ def test_session_transport_keys_are_the_create_body():
         "quality",
         "best_available",
         "generate_dv",
+        "range_fallback",
         "dl_params",
         "plugins",
     }

@@ -156,7 +156,9 @@ hood the client walks a remote session through its lifecycle.
       proxy that relays to the client's own connection. See
       [Send the server's requests through your machine](../../guide/proxies-and-vpn.md#send-the-servers-requests-through-your-machine).
     - Track-selection hints (`range_`, `vcodec`, `quality`, `best_available`,
-      `generate_dv`) so the server fetches the right manifests
+      `generate_dv`, `range_fallback`) so the server fetches the right manifests.
+      `range_fallback` is `true` when `range_` comes from a range priority list,
+      so the server skips a listed range the title lacks
     - Your language and audio codec selection (`-l`, `-vl`, `-al`, `-a`, `-fs`)
       in a `dl_params` object. Some services fetch one manifest
       for each audio language, and pick the languages from these values
@@ -515,7 +517,7 @@ answers CDM calls; a plugin `cdm_type` gets no relay), `cdm_system_id` and `cdm_
 client and the values of the plugin device attributes that the plugin names in `device_facts`; see
 [endpoints](endpoints.md#post-apisessioncreate)), `client` (a freeform identity
 object the dashboard shows as sent), and the track-selection hints `range_`, `vcodec`,
-`quality`, `best_available`, `generate_dv`, plus arbitrary service CLI options
+`quality`, `best_available`, `generate_dv`, `range_fallback`, plus arbitrary service CLI options
 (`additionalProperties: true`).
 
 `dl_params` holds the `dl` track selection: `lang`, `v_lang`, `a_lang` and `s_lang`

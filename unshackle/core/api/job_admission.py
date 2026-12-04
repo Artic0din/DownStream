@@ -22,6 +22,7 @@ from unshackle.core.dl_options import (
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.run_plan import PlanError, api_plan, cast_plan
 from unshackle.core.services import ROUTING_PARAMS, Services
+from unshackle.core.tracks.priority import PRIORITY_CONFIG
 from unshackle.core.utils.collections import ci_get
 
 ENVELOPE_KEYS = ("service", "title_id", "owner_key")
@@ -188,6 +189,13 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
         value = data.get(key)
         if value is not None and (not isinstance(value, list) or not all(isinstance(v, str) for v in value)):
             raise invalid(f"{key} must be an array of language strings", data)
+
+    # JSON false, 0 or [5.1] would otherwise read as an empty list or a layout
+    for key in PRIORITY_CONFIG:
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise invalid(f"{key} must be an array of strings or a comma-separated string", data)
 
     return checked
 

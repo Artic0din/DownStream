@@ -366,11 +366,14 @@ def stamped_keys(params: dict[str, Any]) -> set[str]:
 
 
 def plan_keys(params: dict[str, Any]) -> set[str] | None:
-    """The parameters a job's dl plan counts as typed: :func:`stamped_keys`, or None (every one) for a relayed job.
+    """The parameters a job's dl plan counts as typed: :func:`stamped_keys`, or every one for a relayed job.
 
-    The remote server's own defaults must never replace the values this server merged for a relayed job.
+    The remote server's own defaults must never replace the values this server merged for a relayed job. A range the
+    client left out stays AUTO there too, so a range priority list still applies.
     """
-    return None if params.get("remote") else stamped_keys(params)
+    if not params.get("remote"):
+        return stamped_keys(params)
+    return set(params) - ({"range"} - stamped_keys(params))
 
 
 def client_sent_keys(params: dict[str, Any]) -> set[str] | None:
