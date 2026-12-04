@@ -61,6 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Paramount+ error messages from carrying whole provider replies: they now show the HTTP status and a short provider message, and a reply that is not JSON reports a clear error (#579).
 - Stopped HBO Max licence and API failures from printing the request URL and its licence `auth=` token; the errors keep the HTTP status, and a 429 or 5xx reads as a retryable outage (#587).
 - Fixed SBS titles losing every track when one subtitle entry has an empty or unsupported format or no language: that entry is now skipped with a warning, and a recognised file extension in its URL is used before giving up (#563).
 - Made Netflix accept browse and search pop-up URLs that carry the title ID in the `jbv` query parameter, such as `netflix.com/browse?jbv=<id>` (#558).

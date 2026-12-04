@@ -50,6 +50,7 @@ from .client import (
     filter_paramount_cookies,
     has_auth_cookie,
     loggable_url,
+    redact_at_token,
 )
 from .pairing import DevicePairing, PairedSession
 
@@ -73,6 +74,13 @@ MOVIE_POSTER_KEYS = (
     "filepath_movie_hero_regular",
     "filepath_movie_hero",
 )
+ERROR_DETAIL_LIMIT = 120
+
+
+def _error_detail(value: object) -> str:
+    """Return provider text as one short line; replies can carry whole pages or echo the signed request URL."""
+    text = " ".join(redact_at_token(value).split())
+    return text if len(text) <= ERROR_DETAIL_LIMIT else f"{text[:ERROR_DETAIL_LIMIT]}..."
 
 
 class PMTP(Service):
@@ -140,6 +148,15 @@ class PMTP(Service):
     def _fail(self, message: str):
         self.log.error(message)
         raise EnvironmentError(message)
+
+    def _json_object(self, response: requests.Response, operation: str) -> dict:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            self._fail(f" - Paramount+ {operation} returned an unexpected response")
+        return data
 
     def _send(self, method: str, url: str, *, single_shot: bool = False, **kwargs: object) -> requests.Response:
         return self._api.send(method, url, single_shot=single_shot, **kwargs)
@@ -515,11 +532,10 @@ class PMTP(Service):
             self._fail(f" - Show not found with ID: {content_id}")
 
         ParamountClient.check_status(response, "video request")
-        data = response.json()
+        data = self._json_object(response, "video request")
 
         if not data.get("success"):
-            error_msg = data.get("errors") or "Unknown error"
-            self._fail(f" - Error getting show: {error_msg}")
+            self._fail(f" - Error getting show: {_error_detail(data.get('errors') or 'Unknown error')}")
 
         episodes = data.get("itemList", [])
         return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
@@ -578,11 +594,10 @@ class PMTP(Service):
             self._fail(f" - Movie not found with ID: {content_id}")
 
         ParamountClient.check_status(response, "movie request")
-        metadata = response.json()
+        metadata = self._json_object(response, "movie request")
 
         if not metadata.get("success"):
-            error_msg = metadata.get("errors") or "Unknown error"
-            self._fail(f" - Error getting show: {error_msg}")
+            self._fail(f" - Error getting show: {_error_detail(metadata.get('errors') or 'Unknown error')}")
 
         movie = metadata["movie"]
         data = movie["movieContent"]
@@ -618,10 +633,10 @@ class PMTP(Service):
             self._fail(f" - Show not found with ID: {content_id}")
 
         ParamountClient.check_status(response, "show request")
-        data = response.json()
+        data = self._json_object(response, "show request")
 
         if not data.get("success"):
-            self._fail(f" - Error getting show: {data.get('message', 'Unknown error')}")
+            self._fail(f" - Error getting show: {_error_detail(data.get('message', 'Unknown error'))}")
 
         show_id = extract_show_id(data)
         if not show_id:
@@ -799,10 +814,10 @@ class PMTP(Service):
         if response.status_code != 200:
             self._fail(f" - Failed to get irdeto session: {response.status_code}")
 
-        data = response.json()
+        data = self._json_object(response, "irdeto session")
 
         if not data.get("success"):
-            self._fail(f" - irdeto session error: {data.get('message', 'Unknown error')}")
+            self._fail(f" - irdeto session error: {_error_detail(data.get('message', 'Unknown error'))}")
         if not isinstance(data.get("ls_session"), str) or not data["ls_session"].strip():
             self._fail(" - irdeto session reply has no ls_session")
 
@@ -847,7 +862,8 @@ class PMTP(Service):
         )
 
         if not response.ok:
-            self._fail(f" - License request failed: {response.text}")
+            # The request carries the Irdeto session as a bearer token, which the refusal body could echo.
+            self._fail(f" - License request failed with HTTP {response.status_code}")
 
         # Services return the license either as raw bytes or wrapped in JSON.
         try:

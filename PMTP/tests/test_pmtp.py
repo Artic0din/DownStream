@@ -98,8 +98,19 @@ class FakeResponse:
             raise ValueError(f"HTTP {self.status_code}")
 
 
+LONG_PROVIDER_DETAIL = "Access denied " + "x" * 5000 + " tail-marker"
+
+
+def raw_response(status_code: int, body: bytes) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = body
+    response.encoding = "utf-8"
+    return response
+
+
 class FakeClient:
-    def __init__(self, *responses: FakeResponse | BaseException) -> None:
+    def __init__(self, *responses: FakeResponse | requests.Response | BaseException) -> None:
         self.responses = list(responses)
         self.calls: list[tuple[str, str, dict]] = []
 
@@ -370,9 +381,29 @@ class TestIrdetoSession:
         with pytest.raises(EnvironmentError):
             service._get_irdeto_session("cid-1")
 
+    def test_unsuccessful_response_message_is_bounded(self) -> None:
+        service, _ = self.make_irdeto_service({"success": False, "message": LONG_PROVIDER_DETAIL})
+        with pytest.raises(EnvironmentError, match="irdeto session error: Access denied") as caught:
+            service._get_irdeto_session("cid-1")
+        assert "tail-marker" not in str(caught.value)
+        assert len(str(caught.value)) < 200
+
+    def test_unsuccessful_response_message_redacts_an_echoed_at_token(self) -> None:
+        message = "Rejected https://example.test/wv?ContentId=cid-1&at=synthetic-token"
+        service, _ = self.make_irdeto_service({"success": False, "message": message})
+        with pytest.raises(EnvironmentError) as caught:
+            service._get_irdeto_session("cid-1")
+        assert "synthetic-token" not in str(caught.value)
+
+    def test_non_json_reply_fails_clearly(self) -> None:
+        service, client = self.make_irdeto_service({})
+        client.responses = [raw_response(200, b"<html>maintenance</html>")]
+        with pytest.raises(EnvironmentError, match="irdeto session returned an unexpected response"):
+            service._get_irdeto_session("cid-1")
+
 
 class TestLicenses:
-    def make_license_service(self, response: FakeResponse) -> tuple[PMTP, FakeClient]:
+    def make_license_service(self, response: FakeResponse | requests.Response) -> tuple[PMTP, FakeClient]:
         client = FakeClient(response)
         service = make_service(
             log=FakeLog(),
@@ -403,6 +434,14 @@ class TestLicenses:
         service, _ = self.make_license_service(FakeResponse({"license": "wrapped-license"}))
         result = service.get_widevine_license(challenge=b"c", title=self.make_title(), track=None)
         assert result == "wrapped-license"
+
+    def test_widevine_license_failure_carries_only_the_status(self) -> None:
+        # The licence request sends the Irdeto session as a bearer token, which a refusal body could echo.
+        body = b"Rejected Bearer jwt-token for https://example.test/wv?ContentId=cid-1&at=synthetic-token"
+        service, _ = self.make_license_service(raw_response(403, body))
+        with pytest.raises(EnvironmentError) as caught:
+            service.get_widevine_license(challenge=b"c", title=self.make_title(), track=None)
+        assert str(caught.value) == " - License request failed with HTTP 403"
 
     def test_playready_license_posts_xml_challenge(self) -> None:
         service, client = self.make_license_service(FakeResponse(content=b"pr-license"))
@@ -593,6 +632,43 @@ class TestGetTitlesDispatch:
         service = self.make_titles_service()
         service.title = "not a url"
         assert service.get_titles() is None
+
+
+class TestTitleErrorReplies:
+    def make_title_service(self, response: FakeResponse | requests.Response) -> PMTP:
+        service = make_service(
+            endpoints={
+                "single_video": "https://example.test/video/{content_id}",
+                "movie": "https://example.test/movie/{title_id}",
+                "shows": "https://example.test/shows/{title}",
+            }
+        )
+        service._locale = lambda: "en-us"
+        service._authenticated_get = lambda *args, **kwargs: response
+        return service
+
+    @pytest.mark.parametrize(
+        ("method", "field"),
+        [("_single_video", "errors"), ("_get_movie", "errors"), ("_get_series", "message")],
+    )
+    def test_provider_error_detail_is_bounded(self, method: str, field: str) -> None:
+        service = self.make_title_service(FakeResponse({"success": False, field: LONG_PROVIDER_DETAIL}))
+        with pytest.raises(EnvironmentError, match="Error getting show: Access denied") as caught:
+            getattr(service, method)("cid-1")
+        assert "tail-marker" not in str(caught.value)
+        assert len(str(caught.value)) < 200
+
+    @pytest.mark.parametrize(
+        ("method", "operation"),
+        [("_single_video", "video request"), ("_get_movie", "movie request"), ("_get_series", "show request")],
+    )
+    def test_non_json_reply_fails_clearly(self, method: str, operation: str) -> None:
+        service = self.make_title_service(raw_response(200, b"<html>maintenance</html>"))
+        with pytest.raises(
+            EnvironmentError, match=f"Paramount\\+ {operation} returned an unexpected response"
+        ) as caught:
+            getattr(service, method)("cid-1")
+        assert "example.test" not in str(caught.value)
 
 
 class TestIntlOnly:
