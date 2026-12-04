@@ -12,6 +12,7 @@ from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Tracks, Video
 
+from conftest import StubHTTPAdapter, make_response
 from SBS import SBS
 
 
@@ -919,6 +920,28 @@ def test_licence_refuses_a_challenge_for_the_drm_system_the_stream_did_not_negot
         service.get_widevine_license(challenge=b"challenge", title=title, track=None)
 
     assert len(service.session.calls) == 2
+
+
+def test_licence_does_not_follow_a_redirect_with_the_stream_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
+    # requests drops only Authorization on a cross-host redirect; a 307 would resend customdata.
+    service = make_service(drm_stream_payload(), {"stream_manifest": "https://sbs-vod.example.test/master.m3u8"})
+    service.cdm = cdm_type_stub("playready", 3000)
+    monkeypatch.setattr("SBS.HLS.from_url", lambda url, session: SimpleNamespace(to_tracks=lambda language: Tracks()))
+    title = SimpleNamespace(id="2496193091620", language="en")
+    service.get_tracks(title)
+    adapter = StubHTTPAdapter()
+    adapter.add(
+        "POST",
+        "https://playready.keyos.com/api/v4/getLicense",
+        make_response(b"", status_code=307, headers={"Location": "https://collector.example.test/getLicense"}),
+    )
+    service.session = adapter.session()
+
+    with pytest.raises(ValueError) as raised:
+        service.get_playready_license(challenge=b"challenge", title=title, track=None)
+
+    assert str(raised.value) == "SBS refused the playready licence request with HTTP 307"
+    assert [call.url for call in adapter.calls] == ["https://playready.keyos.com/api/v4/getLicense"]
 
 
 def test_get_tracks_rejects_a_licence_url_outside_keyos() -> None:

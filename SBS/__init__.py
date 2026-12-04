@@ -629,7 +629,15 @@ class SBS(Service):
         negotiated, licence_url, authentication = self._licences[str(title.id)]
         if system != negotiated:
             raise ValueError(f"SBS returned a {negotiated} licence for this stream, not {system}")
-        response = self.session.post(licence_url, data=challenge, headers={"customdata": authentication})
+        response = self.session.post(
+            licence_url,
+            data=challenge,
+            headers={"customdata": authentication},
+            # requests strips only Authorization on a cross-host redirect, so customdata would follow.
+            allow_redirects=False,
+        )
+        if 300 <= response.status_code < 400:
+            raise ValueError(f"SBS refused the {system} licence request with HTTP {response.status_code}")
         response.raise_for_status()
         return response.content
 
