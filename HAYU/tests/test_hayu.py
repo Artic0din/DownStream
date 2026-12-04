@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import uuid
+from collections.abc import Callable
 from http.cookiejar import CookieJar
 from pathlib import Path
 from unittest.mock import patch
@@ -2589,6 +2590,81 @@ def test_get_widevine_license_sanitizes_token_bearing_request_failures() -> None
 
     assert "mpx-token" not in str(error.value)
     assert error.value.__cause__ is None
+
+
+LICENCE_TRACK = type("FakeTrack", (), {"data": {"hayu_release_pid": "pQrStUvWxYz1"}})()
+COOKIE_AUTHORIZE_URL = "https://api.example/user/authorize?portabilityEcho=true&platform=web"
+
+
+def licence_retry_service(first: object, retry: object) -> tuple[HAYU, list[str]]:
+    service = make_authenticated_service()
+    service._jwt = jwt()
+    service._jwt_exp = 4_102_444_800
+    stale_url = service.mpx_template("license_url", auth_token="mpx-token", release_pid="pQrStUvWxYz1")
+    fresh_url = service.mpx_template("license_url", auth_token="fresh-token", release_pid="pQrStUvWxYz1")
+    service.session.responses.update(
+        {
+            ("POST", stale_url): first,
+            ("POST", COOKIE_AUTHORIZE_URL): {"token": "fresh-token", "duration": 3600},
+            ("POST", fresh_url): retry,
+        }
+    )
+    return service, [stale_url, COOKIE_AUTHORIZE_URL, fresh_url]
+
+
+def test_get_widevine_license_retries_once_with_a_fresh_token_after_401() -> None:
+    service, expected_urls = licence_retry_service(StatusResponse(b"", 401), b"license-bytes")
+
+    license_message = service.get_widevine_license(challenge=b"challenge", title=None, track=LICENCE_TRACK)
+
+    assert license_message == b"license-bytes"
+    assert [url for _method, url, _kwargs in service.session.calls] == expected_urls
+    assert service.session.calls[2][2]["data"] == b"challenge"
+
+
+def test_get_widevine_license_names_the_status_when_the_fresh_token_is_also_refused(
+    assert_scheduler_login_failure: Callable[[BaseException], None],
+) -> None:
+    service, expected_urls = licence_retry_service(StatusResponse(b"", 403), StatusResponse(b"", 403))
+
+    with pytest.raises(ValueError, match=r"^Hayu licence request failed \(HTTP 403\)$") as error:
+        service.get_widevine_license(challenge=b"challenge", title=None, track=LICENCE_TRACK)
+
+    assert [url for _method, url, _kwargs in service.session.calls] == expected_urls
+    assert "fresh-token" not in str(error.value)
+    assert_scheduler_login_failure(error.value)
+
+
+def test_get_widevine_license_does_not_keep_a_token_refused_twice() -> None:
+    service, expected_urls = licence_retry_service(StatusResponse(b"", 403), StatusResponse(b"", 403))
+
+    with pytest.raises(ValueError):
+        service.get_widevine_license(challenge=b"challenge", title=None, track=LICENCE_TRACK)
+    assert [url for _method, url, _kwargs in service.session.calls] == expected_urls
+    service.session.responses[("POST", COOKIE_AUTHORIZE_URL)] = {"token": "newer-token", "duration": 3600}
+
+    assert service.mpx_token() == "newer-token"
+
+
+def test_get_widevine_license_names_the_status_when_token_renewal_is_refused(
+    assert_scheduler_login_failure: Callable[[BaseException], None],
+) -> None:
+    service, _ = licence_retry_service(StatusResponse(b"", 401), b"license-bytes")
+    service.session.responses[("POST", COOKIE_AUTHORIZE_URL)] = StatusResponse(b"", 401)
+
+    with pytest.raises(ValueError, match=r"^Hayu licence request failed \(HTTP 401\)$") as error:
+        service.get_widevine_license(challenge=b"challenge", title=None, track=LICENCE_TRACK)
+
+    assert_scheduler_login_failure(error.value)
+
+
+def test_get_widevine_license_does_not_retry_a_server_error() -> None:
+    service, expected_urls = licence_retry_service(StatusResponse(b"", 500), b"license-bytes")
+
+    with pytest.raises(ValueError, match=r"^Hayu licence request failed$"):
+        service.get_widevine_license(challenge=b"challenge", title=None, track=LICENCE_TRACK)
+
+    assert [url for _method, url, _kwargs in service.session.calls] == expected_urls[:1]
 
 
 def test_search_maps_show_results_anonymously() -> None:

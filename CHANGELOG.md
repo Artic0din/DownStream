@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made Hayu retry a licence request refused with HTTP 401 or 403 once with a fresh playback token, and name the status when the retry is also refused (#573).
 - Added the public TV-app client API keys to the SBS On Demand, 7plus, and ABC iview adapter configs so device pairing works out of the box without copying production `unshackle.yaml` entries.
 - Made all 12 TV pairing prompts provide the sign-in link and public code separately, with an expiry time when the provider supplies one.
 - Updated the README badge, contributor and development docs, and the 7plus service docstring for Unshackle 7 (`7.0.0`).

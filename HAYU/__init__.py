@@ -849,12 +849,26 @@ class HAYU(Service):
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: object) -> bytes:
         release_pid = require_string(getattr(track, "data", {}).get("hayu_release_pid"), "release PID")
+        for retried in (False, True):
+            try:
+                response = self.session.post(
+                    self.mpx_template("license_url", auth_token=self.mpx_token(), release_pid=release_pid),
+                    data=challenge,
+                )
+            except RequestException as error:
+                # Only a refused MPX token renewal carries a response here; name its sign-in status.
+                status = getattr(error.response, "status_code", None)
+                detail = f" (HTTP {status})" if status in {401, 403} else ""
+                raise ValueError(f"Hayu licence request failed{detail}") from None
+            if response.status_code not in {401, 403}:
+                break
+            # The cached MPX token is checked for expiry only, so a token revoked mid-run first fails here.
+            self._mpx_exp = 0.0
+            if retried:
+                break
         try:
-            response = self.session.post(
-                self.mpx_template("license_url", auth_token=self.mpx_token(), release_pid=release_pid),
-                data=challenge,
-            )
             response.raise_for_status()
         except RequestException:
-            raise ValueError("Hayu licence request failed") from None
+            status = f" (HTTP {response.status_code})" if retried else ""
+            raise ValueError(f"Hayu licence request failed{status}") from None
         return response.content
