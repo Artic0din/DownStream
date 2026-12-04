@@ -399,6 +399,9 @@ If a tool filters output, use a narrower local inspection method against the sam
 
 ### Further reading
 
+- [ARCHITECTURE.md](ARCHITECTURE.md): how a run flows through Molt, the code map, and the invariants the tests enforce.
+- [Writing a service](docs/writing-a-service.md): how to add or port a provider adapter.
+- `<TAG>/README.md`: each adapter's modules, request flow, and known gotchas, such as [NF](NF/README.md).
 - [Project non-goals](NON_GOALS.md): areas excluded from adapter work.
 - [Molt domain glossary](GLOSSARY.md): provider, authentication, media, and library terms.
 - [DEVELOPMENT.md](DEVELOPMENT.md): service layout, shared modules, live evidence boundaries, and per-service provenance.

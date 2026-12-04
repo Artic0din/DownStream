@@ -10,13 +10,7 @@ Keep each change limited to one service or one repository-wide maintenance conce
 
 ## Service contract
 
-- Put each service in `<TAG>/__init__.py` and define `class <TAG>`.
-- Keep the Click command name, folder name, class name, and documented tag aligned.
-- Implement `get_titles`, `get_tracks`, and `get_chapters`.
-- Use relative imports for service-local modules.
-- Put shared defaults in `<TAG>/config.yaml`; keep account and device material in the user's private Unshackle configuration.
-- Send provider requests through `self.session` unless a documented contract requires an explicitly proxy-exempt session.
-- Return accurate title and track objects; leave selection, downloading, decryption, and muxing to the Unshackle core.
+[Writing a service](docs/writing-a-service.md) holds the service contract, the Molt rules on top of it, and the checklist for a new or ported adapter.
 
 ## Runtime material
 

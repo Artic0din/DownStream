@@ -1,5 +1,13 @@
 # Repository instructions
 
+## Where to read
+
+- Changing one adapter: read its `<TAG>/README.md` first.
+- Changing a root module, or a rule shared by adapters: read [ARCHITECTURE.md](ARCHITECTURE.md).
+- Adding or porting an adapter: follow [docs/writing-a-service.md](docs/writing-a-service.md).
+
+A change that makes a statement in one of these documents false updates that document in the same pull request.
+
 ## Local Unshackle documentation
 
 `reference/unshackle-docs/` is an ignored local mirror of `https://docs.unshackle.dev`; its `SNAPSHOT.md` records the crawl date and Firecrawl job.

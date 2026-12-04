@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Documented Molt's architecture in `ARCHITECTURE.md`, each adapter's modules, request flow, and gotchas in `<TAG>/README.md`, and how to add or port an adapter in `docs/writing-a-service.md`.
 - Made Disney+ also recognise a refused saved session by its error code, so a reworded refusal still falls back to a fresh sign-in instead of failing the run (#571).
 - Named Apple's licence status code in Apple TV+ PlayReady licence errors, with specific text for an invalid PSSH, a title not owned in the requested quality, and a missing L1 security level or revoked key (#568).
 - Documented Molt's provider-adapter non-goals and removed stale Paramount+ sports and quality claims.
