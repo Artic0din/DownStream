@@ -2719,7 +2719,7 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                   description: Prompt to display to the user (only when status is pending_input)
                 approval:
                   type: object
-                  description: Transient device approval the login waits on; never keep it in logs or history
+                  description: Transient device approval the service waits on, during or after login; never keep it in logs or history
                   properties:
                     message:
                       type: string

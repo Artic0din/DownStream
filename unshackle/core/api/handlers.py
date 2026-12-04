@@ -3396,7 +3396,7 @@ def require_authenticated(session: SessionEntry) -> None:
 
 
 async def session_prompt_get_handler(session_id: str, request: web.Request | None = None) -> web.Response:
-    """Poll for pending interactive prompts and device approvals during authentication, and for CDM calls at any time.
+    """Poll for pending interactive prompts during authentication, and for CDM calls and device approvals at any time.
 
     Returns the current auth status and any pending prompt or transient device approval that the
     remote client should display to the user, with the redacted authentication lifecycle state.
@@ -3418,7 +3418,11 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
         )
 
     if session.auth_status == AuthStatus.AUTHENTICATED:
-        return respond(PromptReply(status=AuthStatus.AUTHENTICATED))
+        reply = PromptReply(status=AuthStatus.AUTHENTICATED)
+        # a service can ask for a device approval after login, and the client polls to show it
+        if bridge and (approval := bridge.get_pending_approval()) is not None:
+            reply["approval"] = approval.to_dict()
+        return respond(reply)
 
     if session.auth_status == AuthStatus.FAILED:
         return respond(PromptReply(status=AuthStatus.FAILED, error=session.auth_error or "unknown error"))

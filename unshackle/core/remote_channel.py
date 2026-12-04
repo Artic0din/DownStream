@@ -58,7 +58,11 @@ log = logging.getLogger("remote_channel")
 
 AUTH_TIMEOUT = 600.0
 AUTH_POLL_INTERVAL = 2.0
+# Seconds between prompt polls while a request runs; each poll counts against the client's API rate limit. A client
+# that relays CDM calls polls fast, as the server drops a call no poll fetches within 10 seconds. One without a local
+# CDM polls only for a device approval a service asks for after login, which stays up for minutes.
 CDM_POLL_INTERVAL = 0.5
+APPROVAL_POLL_INTERVAL = 15.0
 KEEPALIVE_MIN_INTERVAL = 5.0
 CONNECT_TIMEOUT = 10.0
 RECONNECT_DELAY = 1.0
@@ -135,18 +139,19 @@ class ServerMessages:
         except EOFError:
             raise RemoteError("Remote auth needs interactive input but stdin is closed", ClientErrorKind.AUTH) from None
 
-    def relay_approval(self, raw: object) -> None:
+    def relay_approval(self, raw: object, stop: Event | None = None) -> None:
         """Show the server's device approval, or clear it with None, where this login's user sees it.
 
         That is the bridge of a serve relaying for a REST client, else the terminal or the job's approval handler.
-        Any thread can relay: the terminal display belongs to this login, not to the thread.
+        Any thread can relay: the terminal display belongs to this login, not to the thread. A poller passes its
+        *stop*: once set, a reply that comes late changes nothing the next poller shows.
         """
         try:
             approval = ApprovalNotice.from_dict(cast(dict[str, Any], raw)) if raw is not None else None
         except (TypeError, ValueError):
             raise RemoteError("Remote auth returned an invalid approval payload", ClientErrorKind.AUTH) from None
         with self.approval_lock:
-            if approval == self.approval:
+            if approval == self.approval or (stop is not None and stop.is_set()):
                 return
             self.approval = approval
             if approval is not None and approval.qr:
@@ -330,9 +335,10 @@ class PollingChannel:
 
     @contextlib.contextmanager
     def in_flight(self, endpoint: str) -> Iterator[None]:
-        """Answer the server's CDM calls while a remote session request runs service code.
+        """Answer the server's CDM calls, and show a device approval, while a remote session request runs service code.
 
-        One poller serves every concurrent request, and the local CDM sessions close when the last one ends.
+        One poller serves every concurrent request, and the local CDM sessions close when the last one ends. A client
+        without a local CDM polls only for an approval, so it polls rarely.
         """
         if not self.runs_service_code(endpoint):
             yield
@@ -341,9 +347,10 @@ class PollingChannel:
             self.cdm_requests += 1
             if self.cdm_requests == 1:
                 self.cdm_stop = Event()
+                interval = CDM_POLL_INTERVAL if self.service.local_cdm is not None else APPROVAL_POLL_INTERVAL
                 Thread(
                     target=self.poll_cdm_calls,
-                    args=(self.cdm_stop,),
+                    args=(self.cdm_stop, interval),
                     name=f"{self.service.service_tag}-cdm",
                     daemon=True,
                 ).start()
@@ -364,12 +371,19 @@ class PollingChannel:
             if self.paused():
                 continue
             try:
-                call = cast(PromptReply, self.service.client.probe(endpoint)).get("cdm_call")
+                reply = cast(PromptReply, self.service.client.probe(endpoint))
+                call = reply.get("cdm_call")
                 if isinstance(call, dict):
                     with quiet():
                         self.answer(json.dumps(self.messages.answer_cdm(call)))
-            except (requests.RequestException, ValueError, SystemExit) as e:
+                with quiet():  # a service can ask for a device approval after login too
+                    self.messages.relay_approval(reply.get("approval"), stop)
+            # RuntimeError: a bridge with no user refuses the approval, and the poller must keep answering CDM calls
+            except (requests.RequestException, ValueError, SystemExit, RuntimeError) as e:
                 self.service.log.debug(f"CDM call poll failed: {e}")
+        with self.cdm_lock:
+            if stop is self.cdm_stop:  # no next request's poller shows the approval now
+                self.messages.relay_approval(None)
 
     def drain_logs(self) -> None:
         """Fetch the service's server-side log records for this remote session and log them here.

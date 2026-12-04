@@ -288,6 +288,27 @@ async def test_prompt_handler_returns_session_owned_approval(monkeypatch: pytest
     }
 
 
+async def test_prompt_handler_returns_the_approval_of_an_authenticated_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A service can ask for a device approval after login, which the polling client must still see."""
+    from unshackle.core.api import handlers
+
+    bridge = InputBridge()
+    bridge.login_status = AuthStatus.AUTHENTICATED
+    bridge.set_approval(ApprovalNotice("Approve this device again"))
+    session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATED, auth_error=None)
+
+    async def get_session(session_id: str, request=None):
+        return session
+
+    monkeypatch.setattr(handlers, "get_validated_session", get_session)
+    response = await handlers.session_prompt_get_handler("session-a")
+    assert loads(response.text)["approval"] == {"message": "Approve this device again"}
+
+    bridge.set_approval(None)
+    response = await handlers.session_prompt_get_handler("session-a")
+    assert "approval" not in loads(response.text)
+
+
 async def test_prompt_handler_returns_only_the_session_owned_authentication_observation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

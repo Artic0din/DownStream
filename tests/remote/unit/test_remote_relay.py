@@ -1,6 +1,9 @@
 import asyncio
 import json
+import sys
+import threading
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -531,6 +534,363 @@ def test_headless_remote_login_routes_approval_through_its_session_bridge(monkey
 
     assert bridge.get_pending_approval() is None
     assert channel.messages.approval is None
+
+
+AGAIN = ApprovalNotice("Approve this device again")
+AGAIN_REPLY = {"status": "authenticated", "approval": {"message": "Approve this device again"}}
+
+
+class _PollsThenStops:
+    """A stop event that lets the poller run a fixed number of polls."""
+
+    def __init__(self, polls: int) -> None:
+        self.polls = polls
+
+    def wait(self, interval: float) -> bool:
+        self.polls -= 1
+        return self.polls < 0
+
+    def is_set(self) -> bool:
+        return False
+
+
+class _PromptServer:
+    """The prompt replies of an authenticated remote session; the poll numbered *held* waits for the test."""
+
+    def __init__(self, reply: Callable[[int], dict], held: int = 0) -> None:
+        self.reply, self.held, self.polls = reply, held, 0
+        self.lock = threading.Lock()
+        self.holding, self.release = threading.Event(), threading.Event()
+        self.answers: list[dict] = []
+
+    def probe(self, endpoint: str) -> dict:
+        with self.lock:
+            self.polls += 1
+            number = self.polls
+        if number == self.held:
+            self.holding.set()
+            assert self.release.wait(5)
+        return self.reply(number)
+
+    def post(self, endpoint: str, body: dict) -> None:
+        self.answers.append(body)
+
+
+def _post_login_channel(monkeypatch, server, bridge=None, local_cdm=None):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", local_cdm)
+    remote = approval_remote(server, bridge)
+    remote.service_tag = "EXAMPLE"
+    return remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
+
+
+def _replies(*replies: dict) -> Callable[[int], dict]:
+    return lambda number: replies[number - 1]
+
+
+def _run_polls(channel, polls: int) -> None:
+    stop = channel.cdm_stop = _PollsThenStops(polls)
+    channel.poll_cdm_calls(stop, 0)
+
+
+def _request(channel):
+    """Run one request through the channel's in_flight hook until the test sets the returned event."""
+    from unshackle.core.remote_protocol import TITLES_ROUTE
+
+    entered, done = threading.Event(), threading.Event()
+
+    def run() -> None:
+        with channel.in_flight(channel.messages.route(TITLES_ROUTE)):
+            entered.set()
+            assert done.wait(5)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert entered.wait(5)
+    return thread, done
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _pollers() -> int:
+    return len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"])
+
+
+def test_a_post_login_approval_is_shown_and_cleared_while_requests_run(monkeypatch):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    replies = _replies({"status": "authenticated"}, AGAIN_REPLY, AGAIN_REPLY, {"status": "authenticated"})
+    channel = _post_login_channel(monkeypatch, _PromptServer(replies))
+
+    _run_polls(channel, 4)
+
+    assert shown == [AGAIN, None]
+    assert channel.messages.approval is None
+
+
+def test_a_post_login_approval_is_cleared_when_the_last_request_ends(monkeypatch):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    channel = _post_login_channel(monkeypatch, _PromptServer(_replies(AGAIN_REPLY)))
+
+    _run_polls(channel, 1)
+
+    assert shown == [AGAIN, None]
+    assert channel.messages.approval is None
+
+
+def test_a_replaced_poller_leaves_its_approval_to_the_next_one(monkeypatch):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    channel = _post_login_channel(monkeypatch, _PromptServer(_replies(AGAIN_REPLY)))
+    stop = _PollsThenStops(1)
+    channel.cdm_stop = threading.Event()  # the next request's poller
+
+    channel.poll_cdm_calls(stop, 0)
+
+    assert shown == [AGAIN]
+
+
+def test_a_post_login_approval_reaches_a_headless_sessions_bridge(monkeypatch):
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+
+    monkeypatch.setattr(remote_channel, "show_approval", lambda *a, **k: pytest.fail("used shared console"))
+    bridge = InputBridge()
+    seen = []
+    real_set = bridge.set_approval
+    bridge.set_approval = lambda approval: (seen.append(approval), real_set(approval))
+    channel = _post_login_channel(monkeypatch, _PromptServer(_replies(AGAIN_REPLY)), bridge)
+
+    _run_polls(channel, 1)
+
+    assert seen == [AGAIN, None]
+    assert bridge.get_pending_approval() is None
+
+
+def test_an_invalid_post_login_approval_does_not_stop_the_poller(monkeypatch):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    replies = _replies({"status": "authenticated", "approval": {"message": ""}}, AGAIN_REPLY)
+    channel = _post_login_channel(monkeypatch, _PromptServer(replies))
+
+    _run_polls(channel, 2)
+
+    assert shown == [AGAIN, None]
+
+
+def test_a_bridge_with_no_user_does_not_stop_the_poller(monkeypatch):
+    """A serve relaying a request with no user refuses the approval; CDM calls of the request must still be answered."""
+    from unshackle.core.api.input_bridge import NoUserBridge
+
+    server = _PromptServer(_replies(AGAIN_REPLY, {"status": "authenticated"}))
+    channel = _post_login_channel(monkeypatch, server, NoUserBridge())
+
+    _run_polls(channel, 2)
+
+    assert server.polls == 2
+
+
+def test_a_session_without_a_local_cdm_shows_a_post_login_approval_during_a_request(monkeypatch):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    monkeypatch.setattr(remote_channel, "APPROVAL_POLL_INTERVAL", 0.01)
+    channel = _post_login_channel(monkeypatch, _PromptServer(lambda number: AGAIN_REPLY))
+
+    request, done = _request(channel)
+    _wait_for(lambda: shown)
+    done.set()
+    request.join(5)
+    _wait_for(lambda: shown[-1:] == [None])
+
+    assert shown == [AGAIN, None]
+
+
+def test_the_next_request_answers_a_cdm_call_while_the_previous_poll_is_still_running(monkeypatch):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    call = {"status": "pending_input", "cdm_call": {"op": "unknown"}}
+    server = _PromptServer(lambda number: call if number > 1 else AGAIN_REPLY, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+
+    first, first_done = _request(channel)
+    assert server.holding.wait(5)
+    first_done.set()
+    first.join(5)
+
+    second, second_done = _request(channel)
+    _wait_for(lambda: server.answers)  # the first poll is still inside its GET
+    server.release.set()
+    second_done.set()
+    second.join(5)
+
+    assert server.answers[0] == {"response": json.dumps({"error": "unknown CDM call 'unknown'"})}
+
+
+class _FakeLive:
+    def __init__(self, renderable, **kwargs):
+        self.running = False
+
+    def start(self):
+        self.running = True
+
+    def update(self, renderable, refresh=False):
+        pass
+
+    def stop(self):
+        self.running = False
+
+
+@pytest.fixture
+def terminal_console(monkeypatch):
+    from unshackle.core import console as console_module
+
+    monkeypatch.setattr(console_module, "console", SimpleNamespace(is_terminal=True))
+    monkeypatch.setattr(console_module, "SyncLive", _FakeLive)
+    monkeypatch.setattr(console_module, "_approval_handler", None)
+    monkeypatch.setattr(console_module, "_approval_live", None)
+    monkeypatch.setattr(console_module, "_approval_renderables", {})
+    return console_module
+
+
+def _overlapping_requests(channel, server, between: Callable[[], bool]):
+    """End a request while its poll is held, start the next, and release the held poll once *between* holds.
+
+    Returns the still-running second request for `_end_request`.
+    """
+    first, first_done = _request(channel)
+    assert server.holding.wait(5)
+    first_done.set()
+    first.join(5)
+    second = _request(channel)
+    _wait_for(between)
+    server.release.set()
+    _wait_for(lambda: _pollers() == 1)  # the first poller has exited
+    return second
+
+
+def _end_request(request) -> None:
+    thread, done = request
+    done.set()
+    thread.join(5)
+    _wait_for(lambda: _pollers() == 0)
+
+
+def test_a_delayed_prompt_response_does_not_clear_the_next_requests_approval_notice(monkeypatch, terminal_console):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+
+    second = _overlapping_requests(
+        channel, server, lambda: server.polls >= 2 and terminal_console._approval_renderables
+    )
+
+    assert len(terminal_console._approval_renderables) == 1
+    _end_request(second)
+    assert terminal_console._approval_renderables == {}
+    assert terminal_console._approval_live is None
+
+
+def test_a_delayed_prompt_response_does_not_clear_the_next_requests_headless_approval(monkeypatch):
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    bridge = InputBridge()
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=1)
+    channel = _post_login_channel(monkeypatch, server, bridge, local_cdm=SimpleNamespace(is_playready=False))
+
+    second = _overlapping_requests(channel, server, lambda: bridge.get_pending_approval() is not None)
+
+    assert bridge.get_pending_approval() == AGAIN
+    _end_request(second)
+    assert bridge.get_pending_approval() is None
+
+
+def test_a_predecessors_second_prompt_response_does_not_clear_an_approval_the_next_poller_already_fetched(
+    monkeypatch,
+):
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    bridge = InputBridge()
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=2)
+    channel = _post_login_channel(monkeypatch, server, bridge, local_cdm=SimpleNamespace(is_playready=False))
+
+    second = _overlapping_requests(channel, server, lambda: server.polls >= 3)
+
+    assert bridge.get_pending_approval() == AGAIN
+    _end_request(second)
+    assert bridge.get_pending_approval() is None
+
+
+def test_a_predecessors_cleanup_does_not_clear_the_next_pollers_approval_in_a_download_worker(monkeypatch):
+    import os
+
+    from unshackle.core import remote_channel
+    from unshackle.core.api import download_worker
+    from unshackle.core.console import set_approval_handler, set_authentication_handler, set_prompt_handler
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: read_fd))
+    updates = []
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=2)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+    download_worker.relay_prompts(updates.append)
+    try:
+        second = _overlapping_requests(channel, server, lambda: server.polls >= 3)
+
+        assert {"approval": None} not in updates
+        _end_request(second)
+        assert updates == [{"approval": {"message": "Approve this device again"}}, {"approval": None}]
+    finally:
+        set_prompt_handler(None)
+        set_approval_handler(None)
+        set_authentication_handler(None)
+        os.close(write_fd)
+
+
+def test_a_session_without_a_local_cdm_leaves_the_prompt_endpoint_alone_while_nothing_is_pending(monkeypatch):
+    server = _PromptServer(lambda number: {"status": "authenticated"})
+    channel = _post_login_channel(monkeypatch, server)
+
+    request, done = _request(channel)
+    time.sleep(0.8)  # a poll every 0.5 s would have made a GET by now
+    done.set()
+    request.join(5)
+
+    assert server.polls == 0
+
+
+def test_a_session_with_a_local_cdm_still_polls_for_cdm_calls_every_half_second(monkeypatch):
+    server = _PromptServer(lambda number: {"status": "authenticated"})
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+
+    request, done = _request(channel)
+    _wait_for(lambda: server.polls >= 1)
+    done.set()
+    request.join(5)
 
 
 async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):

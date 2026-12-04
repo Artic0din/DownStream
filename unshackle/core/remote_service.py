@@ -1249,8 +1249,8 @@ class RemoteService(TitleSource):
         channel.keep_alive()
         if result.get("status", AuthStatus.AUTHENTICATED) == AuthStatus.AUTHENTICATING:
             channel.wait_auth()
-        if create_data.get("cdm_relay"):
-            self.client.in_flight = channel.in_flight
+        # also without a local CDM: the poller shows a device approval that a service asks for after login
+        self.client.in_flight = channel.in_flight
         self.drain_server_logs()
 
     def set_authentication_observation(self, observation: AuthenticationObservation | None) -> None:

@@ -560,6 +560,18 @@ layer.
   channel carries it, or the client polls while its own requests run. A call that no client fetches within 10 seconds
   fails then, because no client is listening. A fetched call waits 60 seconds for its answer.
   The call leaves the auth status as it was. An answer never marks the remote session as client-authenticated.
+- A device approval (`Service.wait_for_approval`, for example a pair code the user enters on another
+  device) also works after authentication, for example to renew a pairing in `get_titles()`. The
+  channel carries it, and the prompt endpoint returns it with the `authenticated` status. The client
+  shows it while its own requests run, the same way it shows one during login, and clears it when the
+  service's wait ends or the client's last request ends. The wait ends when the service's own check
+  succeeds or times out, not on a client answer.
+  Without the channel, the client finds the approval by polling the prompt endpoint while its own
+  requests run, and every poll counts against its API rate limit (`serve.tiers`). A client with a
+  local CDM already polls every 0.5 seconds to relay CDM calls, so the approval adds no request. A
+  client without one polls every 15 seconds, so it costs at most 240 requests an hour, and a request
+  that ends within 15 seconds costs none. The notice can then appear up to 15 seconds after the wait
+  begins.
 - `AUTH_INPUT_TIMEOUT = 600.0` seconds. An `AUTHENTICATING` remote session expires in the store after
   the larger of `session_ttl` and this value, or when its client is gone. A remote session that waits on a prompt stays `AUTHENTICATING`.
 
@@ -567,6 +579,7 @@ layer.
 
 ```json
 { "status": "authenticated" }
+{ "status": "authenticated", "approval": { "message": "Open the provider and enter ABCD" } }
 { "status": "authenticating" }
 { "status": "authenticating", "approval": { "message": "Open the link and enter the code", "url": "https://tv.example/pair", "code": "ABCD", "expires_at": "2030-01-01T00:00:00Z" } }
 { "status": "authenticating", "authentication": { "state": "waiting", "method": "pairing" } }
