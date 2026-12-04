@@ -744,11 +744,18 @@ class HMAX(Service):
 
     def _title_name(self, included: list[JsonObject]) -> str:
         content_name = self.content_type.replace("standalone", "movie")
+        item_name = None
         for item in included:
             attributes = require_object(item.get("attributes", {}), "included attributes")
             alias = attributes.get("alias")
             if isinstance(alias, str) and f"{content_name}-blueprint-page" in alias:
                 return require_string(attributes.get("title"), "title")
+            # HBO Max types a movie's item "show", the same as a series item.
+            name = attributes.get("name")
+            if (item.get("type"), item.get("id")) == ("show", self.content_id) and isinstance(name, str) and name:
+                item_name = name
+        if item_name:
+            return item_name
         raise ValueError(f"HBO Max returned no title for {self.content_id}")
 
     def _other_seasons(self, included: list[JsonObject]) -> list[JsonObject]:

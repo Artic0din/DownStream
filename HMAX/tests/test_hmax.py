@@ -511,6 +511,64 @@ def test_get_titles_maps_a_playable_movie() -> None:
     assert titles[0].data == {"edit_id": "feature-edit"}
 
 
+def named_title_payload(
+    content_name: str, video_type: str, *, alias_title: str | None, item_name: str | None
+) -> dict[str, Any]:
+    included: list[dict[str, Any]] = [
+        {
+            "id": "video-id",
+            "type": "video",
+            "attributes": {"videoType": video_type, "seasonNumber": 1, "episodeNumber": 1},
+            "relationships": {"show": {"data": {"id": "title-id"}}, "edit": {"data": {"id": "edit-id"}}},
+        },
+        {"id": "title-id", "type": "show", "attributes": {} if item_name is None else {"name": item_name}},
+    ]
+    if alias_title is not None:
+        alias = f"generic-{content_name}-blueprint-page"
+        included.insert(0, {"type": "page", "attributes": {"alias": alias, "title": alias_title}})
+    return {"included": included}
+
+
+@pytest.mark.parametrize(
+    ("content_name", "video_type", "name_attribute"),
+    [("show", "EPISODE", "title"), ("movie", "FEATURE", "name")],
+)
+@pytest.mark.parametrize(
+    ("alias_title", "expected"),
+    [(None, "Item Name"), ("Alias Name", "Alias Name")],
+)
+def test_get_titles_names_the_title_from_the_alias_then_the_item(
+    content_name: str, video_type: str, name_attribute: str, alias_title: str | None, expected: str
+) -> None:
+    content_url = f"https://api.example.test/cms/routes/{content_name}/title-id?include=default"
+    payload = named_title_payload(content_name, video_type, alias_title=alias_title, item_name="Item Name")
+    service = service_with(
+        f"{content_name}/title-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)})
+    )
+
+    titles = service.get_titles()
+
+    assert getattr(titles[0], name_attribute) == expected
+
+
+def test_get_titles_rejects_a_title_with_no_alias_or_item_name() -> None:
+    content_url = "https://api.example.test/cms/routes/show/title-id?include=default"
+    payload = named_title_payload("show", "EPISODE", alias_title=None, item_name=None)
+    service = service_with("show/title-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    with pytest.raises(ValueError, match="^HBO Max returned no title for title-id$"):
+        service.get_titles()
+
+
+def test_get_titles_keeps_the_item_name_when_a_repeated_item_has_none() -> None:
+    content_url = "https://api.example.test/cms/routes/show/title-id?include=default"
+    payload = named_title_payload("show", "EPISODE", alias_title=None, item_name="Item Name")
+    payload["included"].append({"id": "title-id", "type": "show", "attributes": {}})
+    service = service_with("show/title-id", FakeSession({("GET", content_url): FakeResponse(payload=payload)}))
+
+    assert service.get_titles()[0].title == "Item Name"
+
+
 @pytest.mark.parametrize(
     "unrelated_relationships",
     [None, {"show": None}, {"show": {"data": None}}],
