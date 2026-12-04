@@ -26,7 +26,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
-from AUBC.pairing import DevicePairing, LinkedAccount
+from .pairing import DevicePairing, LinkedAccount
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 from provider_http import ProviderRequestError, classify_error, request as provider_request
 import retry_log_filter  # noqa: F401

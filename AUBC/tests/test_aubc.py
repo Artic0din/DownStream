@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import importlib.util
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -19,12 +18,8 @@ from unshackle.core.services import load_service
 from unshackle.core.titles import Episode, Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
 
-AUBC_SOURCE = Path(__file__).parents[1] / "__init__.py"
-AUBC_SPEC = importlib.util.spec_from_file_location("aubc_under_test", AUBC_SOURCE)
-assert AUBC_SPEC and AUBC_SPEC.loader
-aubc_module = importlib.util.module_from_spec(AUBC_SPEC)
-AUBC_SPEC.loader.exec_module(aubc_module)
-AUBC = aubc_module.AUBC
+import AUBC as aubc_module
+from AUBC import AUBC
 
 
 class FakeResponse:
