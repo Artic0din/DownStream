@@ -35,6 +35,20 @@ def test_video_uhd_requests_the_full_dv5_family() -> None:
     assert not missing, f"video_uhd is missing DV5 profiles: {missing}"
 
 
+def test_video_uhd_requests_the_full_hdr10_family() -> None:
+    """Netflix returns an HDR10 rendition only for the hevc-hdr-main10 names it was asked for."""
+    uhd = _profiles()["video_uhd"]
+
+    missing = [
+        f"hevc-hdr-main10-{level}-{suffix}"
+        for level in DV5_LEVELS
+        for suffix in DV5_SUFFIXES
+        if f"hevc-hdr-main10-{level}-{suffix}" not in uhd
+    ]
+
+    assert not missing, f"video_uhd is missing HDR10 profiles: {missing}"
+
+
 def test_video_uhd_keeps_the_sdr_hevc_ladder() -> None:
     """DV5 is added alongside the SDR ladder, not instead of it."""
     uhd = _profiles()["video_uhd"]

@@ -37,7 +37,7 @@ from unshackle.core.authentication import AuthenticationObservation, Authenticat
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
-from unshackle.core.tracks import Audio
+from unshackle.core.tracks import Audio, Video
 
 
 def compact_json(value: object) -> str:
@@ -582,14 +582,11 @@ def test_android_manifest_merges_sd_and_hd_and_licenses_against_sd_response() ->
 
 def test_android_manifest_requests_and_merges_uhd_for_widevine_l1() -> None:
     shipped_config = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf8"))
-    # The SDR HEVC ladder plus the Dolby Vision Profile 5 family; Netflix only returns
-    # its DV ladder when the DV5 names are requested.
+    # The SDR HEVC ladder plus the Dolby Vision Profile 5 and HDR10 families; Netflix
+    # only returns a DV or HDR10 ladder when those names are requested.
     expected_uhd_profiles = [
-        f"hevc-main10-L{level}-dash-cenc{suffix}"
-        for suffix in ("", "-prk", "-prk-do")
-        for level in ("30", "31", "40", "41", "50", "51")
-    ] + [
-        f"hevc-dv5-main10-L{level}-dash-cenc{suffix}"
+        f"hevc-{family}main10-L{level}-dash-cenc{suffix}"
+        for family in ("", "dv5-", "hdr-")
         for suffix in ("", "-prk", "-prk-do")
         for level in ("30", "31", "40", "41", "50", "51")
     ]
@@ -605,7 +602,7 @@ def test_android_manifest_requests_and_merges_uhd_for_widevine_l1() -> None:
         "https://netflix.test/license/uhd",
         "video-uhd",
         key_id=uhd_kid,
-        content_profile="hevc-main10-L51-dash-cenc",
+        content_profile="hevc-hdr-main10-L51-dash-cenc",
     )
     service = make_android_service(sd, hd, uhd)
     service.config["profiles"]["video_uhd"] = shipped_config["profiles"]["video_uhd"]
@@ -620,6 +617,9 @@ def test_android_manifest_requests_and_merges_uhd_for_widevine_l1() -> None:
     assert len(service._playback.android.msl.calls) == 3
     uhd_profiles = service._playback.android.msl.calls[2][2]["params"]["profiles"]
     assert [profile for profile in uhd_profiles if profile.startswith("hevc-")] == expected_uhd_profiles
+    for call in service._playback.android.msl.calls[:2]:
+        assert not [profile for profile in call[2]["params"]["profiles"] if profile.startswith("hevc-")]
+    assert {video.height: video.range for video in tracks.videos}[2160] == Video.Range.HDR10
     assert all(video.data == {"license_url": "https://netflix.test/license/sd"} for video in tracks.videos)
     sd_pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[sd_kid]).dumps()
     assert merged["video_tracks"][2]["drmHeader"] == {"bytes": sd_pssh}

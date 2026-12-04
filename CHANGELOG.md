@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Made Netflix also request its HDR10 profiles with every UHD manifest, so an HDR10 rendition comes back as a track labelled HDR10 alongside the SDR and Dolby Vision ladders (#565).
 - Documented Molt's architecture in `ARCHITECTURE.md`, each adapter's modules, request flow, and gotchas in `<TAG>/README.md`, and how to add or port an adapter in `docs/writing-a-service.md`.
 - Made Disney+ also recognise a refused saved session by its error code, so a reworded refusal still falls back to a fresh sign-in instead of failing the run (#571).
 - Named Apple's licence status code in Apple TV+ PlayReady licence errors, with specific text for an invalid PSSH, a title not owned in the requested quality, and a missing L1 security level or revoked key (#568).

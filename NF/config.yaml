@@ -75,6 +75,25 @@ profiles:
     - hevc-dv5-main10-L41-dash-cenc-prk-do
     - hevc-dv5-main10-L50-dash-cenc-prk-do
     - hevc-dv5-main10-L51-dash-cenc-prk-do
+    # HDR10. Netflix returns an HDR10 rendition only when these names are requested.
+    - hevc-hdr-main10-L30-dash-cenc
+    - hevc-hdr-main10-L31-dash-cenc
+    - hevc-hdr-main10-L40-dash-cenc
+    - hevc-hdr-main10-L41-dash-cenc
+    - hevc-hdr-main10-L50-dash-cenc
+    - hevc-hdr-main10-L51-dash-cenc
+    - hevc-hdr-main10-L30-dash-cenc-prk
+    - hevc-hdr-main10-L31-dash-cenc-prk
+    - hevc-hdr-main10-L40-dash-cenc-prk
+    - hevc-hdr-main10-L41-dash-cenc-prk
+    - hevc-hdr-main10-L50-dash-cenc-prk
+    - hevc-hdr-main10-L51-dash-cenc-prk
+    - hevc-hdr-main10-L30-dash-cenc-prk-do
+    - hevc-hdr-main10-L31-dash-cenc-prk-do
+    - hevc-hdr-main10-L40-dash-cenc-prk-do
+    - hevc-hdr-main10-L41-dash-cenc-prk-do
+    - hevc-hdr-main10-L50-dash-cenc-prk-do
+    - hevc-hdr-main10-L51-dash-cenc-prk-do
   audio:
     - heaac-2-dash
     - heaac-2hq-dash
