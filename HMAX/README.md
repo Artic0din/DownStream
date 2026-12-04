@@ -52,7 +52,7 @@ Rejected shapes include bare UUIDs without a type prefix, URLs with a trailing s
 
 ## Tracks and DRM
 
-- `get_tracks` fetches MPEG-DASH (`DASH.from_url`) from primary `manifest` `url` rather than `fallback` `manifest` `url` (which caps streams at 720p AVC, #112) and re-raises `RequestException` as URL-free `ValueError` (#337).
+- `get_tracks` fetches MPEG-DASH (`DASH.from_url`) from primary `manifest` `url` rather than `fallback` `manifest` `url` (which caps streams at 720p AVC, #112), re-raises `RequestException` as URL-free `ValueError` (#337), and replaces a parser `ValueError` or `SyntaxError` from `from_url` or `to_tracks` with a `ValueError` naming only the exception type, with nothing chained (#641).
 - `self.drm_system` selects `"playready"` when `is_playready_cdm` is true and `"widevine"` otherwise, advertising `width` and `height` `h265` and `h264` (`dolbyvision8`, `hdr10plus`, `hdr10`, `hlg`, `mlp`) from `device` (`playback`, #112).
   `playready_max_security_level` maps declared `3000` to `"sl3000"`, `2000` to `"sl2000"`, and `150` through `1999` to `"sl150"`, keeping unrecognized or undeclared values (including `3` from `CustomRemoteCDM`) at `"sl2000"` (#112, #124, #128).
 - `get_titles` sets `language=Language.get("en")` on `Movie` and `Episode`, and `get_tracks` updates `title.language` from `defaultAudioSelection` before `to_tracks`, with no segment or period filter.
@@ -74,7 +74,7 @@ Rejected shapes include bare UUIDs without a type prefix, URLs with a trailing s
 | `RuntimeError` | `NoUserBridge` blocks interactive pairing (`ensure_user_present`) and no valid `st` cookie fallback is available. |
 | `TimeoutError` | `wait_for_approval` expires after `PAIRING_TIMEOUT` (600s) without user approval. |
 | `TypeError` | Non-dict `headers` argument is passed to `_authenticated_request`. |
-| `ValueError` | Invalid title or `"query"` in `get_titles`, missing or rejected `st` cookie, corrupt `session_file`, untyped season episode, bad payload or URL, or failed manifest fetch. |
+| `ValueError` | Invalid title or `"query"` in `get_titles`, missing or rejected `st` cookie, corrupt `session_file`, untyped season episode, bad payload or URL, or failed manifest fetch or parse. |
 
 ## Invariants and gotchas
 

@@ -930,12 +930,18 @@ class HMAX(Service):
         manifest = require_object(playback.get("manifest"), "playback manifest")
         manifest_url = self.https_url(manifest.get("url"), "manifest")
 
+        invalid_manifest: type[Exception] | None = None
         try:
             dash = DASH.from_url(url=manifest_url, session=self.session)
+            tracks = dash.to_tracks(language=title.language)
         except RequestException:
             # The signed manifest query is in the exception text.
             raise ValueError("HBO Max manifest request failed") from None
-        tracks = dash.to_tracks(language=title.language)
+        except (ValueError, SyntaxError) as error:
+            invalid_manifest = type(error)
+        if invalid_manifest:
+            # Raised outside the handler so the parser text, which can quote the signed URL, never chains.
+            raise ValueError(f"HBO Max returned an invalid DASH manifest ({invalid_manifest.__name__})")
         for track in tracks:
             track.data["hmax_license_url"] = license_url
         return tracks

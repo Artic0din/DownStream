@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped HBO Max track errors from showing the signed manifest URL when the DASH manifest cannot be parsed (#641).
 - Stopped Paramount+ track errors from showing the signed manifest URL when the DASH or HLS manifest cannot be parsed (#636).
 - Stopped ABC iview protected-DASH manifest failures from showing a signed manifest URL when no clear-HLS fallback is available.
 - Made Hayu search results open when their returned id is passed back to list titles, by returning the show URL as the id instead of Hayu's bare show id (#638).

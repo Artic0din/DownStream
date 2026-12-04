@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -841,6 +842,35 @@ def test_manifest_transport_error_does_not_leak_the_signed_query() -> None:
     assert "fake-signature" not in str(raised.value)
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__
+
+
+@pytest.mark.parametrize("stage", ["from_url", "to_tracks"])
+@pytest.mark.parametrize("parser_error", [ValueError, SyntaxError])
+def test_manifest_parser_error_does_not_leak_the_signed_url(parser_error: type[Exception], stage: str) -> None:
+    playback_url = CONFIG["endpoints"]["playback"]
+    signed_url = "https://cdn.example.test/primary.mpd?sig=fake-signature"
+    playback = {
+        "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "manifest": {"url": signed_url},
+    }
+    service = service_with("show/show-id", FakeSession({("POST", playback_url): FakeResponse(payload=playback)}))
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+
+    with patch("HMAX.DASH.from_url") as from_url:
+        failing = from_url if stage == "from_url" else from_url.return_value.to_tracks
+        failing.side_effect = parser_error(f"cannot parse {signed_url}")
+        with pytest.raises(
+            ValueError, match=rf"^HBO Max returned an invalid DASH manifest \({parser_error.__name__}\)$"
+        ) as raised:
+            service.get_tracks(title)
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    formatted = "".join(traceback.format_exception(raised.value))
+    assert "fake-signature" not in formatted
+    assert "cdn.example.test" not in formatted
 
 
 def test_playready_playback_body_requests_sl3000() -> None:
