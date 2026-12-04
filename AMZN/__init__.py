@@ -58,7 +58,9 @@ PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
 COOKIE_EXPIRY_MARGIN_SECONDS = 60
 TV_REQUEST_TIMEOUT_SECONDS = 30
-TV_AUTH_REJECTION_STATUSES = frozenset({400, 401, 403})
+# OAuth token renewal can report a revoked refresh token as HTTP 400 invalid_grant.
+TV_TOKEN_REJECTION_STATUSES = frozenset({400, 401, 403})
+TV_BEARER_REJECTION_STATUSES = frozenset({401})
 AUTH_COOKIE_PREFIXES = ("at-", "sess-at-")
 _PAYLOAD = PayloadValidator("Amazon")
 require_object = _PAYLOAD.object
@@ -856,9 +858,13 @@ class AMZN(Service):
         )
 
     @staticmethod
-    def _validate_tv_response(response: Response, operation: str, *, authentication: bool = False) -> None:
-        if authentication and response.status_code in TV_AUTH_REJECTION_STATUSES:
+    def _validate_tv_response(
+        response: Response, operation: str, *, rejection_statuses: frozenset[int] = frozenset()
+    ) -> None:
+        if response.status_code in rejection_statuses:
             raise TVAuthenticationRejected(f"Amazon rejected the paired TV authentication ({operation})")
+        if response.status_code == 403:
+            raise RuntimeError(f"Amazon {operation} was refused")
         if response.status_code >= 400:
             raise RuntimeError(f"Amazon {operation} failed (HTTP {response.status_code})")
 
@@ -887,7 +893,7 @@ class AMZN(Service):
                 "requested_token_type": "access_token",
             },
         )
-        self._validate_tv_response(response, "access token request", authentication=True)
+        self._validate_tv_response(response, "access token request", rejection_statuses=TV_TOKEN_REJECTION_STATUSES)
         payload = require_object(response.json(), "access token response")
         access_token = require_string(payload.get("access_token"), "access token")
         access_expires_at = int(time.time()) + positive_int(payload.get("expires_in"), "access token expiry")
@@ -909,9 +915,9 @@ class AMZN(Service):
                 "Accept": "application/json",
             },
         )
-        if response.status_code in TV_AUTH_REJECTION_STATUSES and not refreshed_access:
+        if response.status_code in TV_BEARER_REJECTION_STATUSES and not refreshed_access:
             return self._tv_profile_id(refreshed_access=True)
-        self._validate_tv_response(response, "profile request", authentication=True)
+        self._validate_tv_response(response, "profile request", rejection_statuses=TV_BEARER_REJECTION_STATUSES)
         profiles = require_list(
             require_object(require_object(response.json(), "profile response").get("resource"), "profile resource").get(
                 "profiles"
@@ -953,7 +959,7 @@ class AMZN(Service):
                 ],
             },
         )
-        self._validate_tv_response(response, "actor token request", authentication=True)
+        self._validate_tv_response(response, "actor token request", rejection_statuses=TV_TOKEN_REJECTION_STATUSES)
         tokens = require_list(
             require_object(response.json(), "actor token response").get("device_tokens"), "actor tokens"
         )
@@ -986,7 +992,9 @@ class AMZN(Service):
                 "Accept": "application/json",
             },
         )
-        self._validate_tv_response(response, "living-room details request", authentication=True)
+        self._validate_tv_response(
+            response, "living-room details request", rejection_statuses=TV_BEARER_REJECTION_STATUSES
+        )
         actions = require_list(
             require_object(
                 require_object(response.json(), "living-room response").get("resource"), "living-room resource"
@@ -1203,7 +1211,7 @@ class AMZN(Service):
                     "Content-Type": "text/plain",
                 },
             )
-            if response.status_code != 401:
+            if response.status_code not in TV_BEARER_REJECTION_STATUSES:
                 self._validate_tv_response(response, "living-room playback request")
                 return response, envelope
         raise TVAuthenticationRejected("Amazon rejected the paired TV authentication (playback request)")
@@ -1511,7 +1519,7 @@ class AMZN(Service):
                 )
 
             response = request_tv_license()
-            if response.status_code in TV_AUTH_REJECTION_STATUSES:
+            if response.status_code in TV_BEARER_REJECTION_STATUSES:
                 response = request_tv_license(refresh_actor=True)
         else:
             response = self.session.post(
@@ -1522,6 +1530,8 @@ class AMZN(Service):
             )
         status = getattr(response, "status_code", 200)
         if isinstance(status, int) and status >= 400:
+            if playback_family == "living_room":
+                self._validate_tv_response(response, f"{system} licence request")
             raise RuntimeError(f"Amazon {system} licence HTTP {status}{self._licence_error_detail(response)}")
         payload = require_object(response.json(), "licence response")
         if payload.get("errorsByResource") or payload.get("error"):

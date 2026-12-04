@@ -703,6 +703,30 @@ def test_tv_token_outages_remain_retryable(
     assert_retryable_outage(raised.value)
 
 
+@pytest.mark.parametrize("token_kind", ["access", "actor"])
+def test_tv_token_http_400_rejects_the_paired_session(token_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(FakeResponse({}, status_code=400))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    if token_kind == "actor":
+        monkeypatch.setattr(service, "_tv_profile_id", lambda: "profile")
+
+    request = service._tv_access_token if token_kind == "access" else service._tv_actor_token
+    with pytest.raises(TVAuthenticationRejected, match=f"{token_kind} token request") as raised:
+        request(force_refresh=True)
+
+    assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
+
+
 def test_profile_lookup_refreshes_a_rejected_access_token() -> None:
     service = make_service(
         FakeResponse({}, status_code=401),
@@ -914,6 +938,7 @@ def test_living_room_playback_rejects_tv_authentication_after_one_retry(monkeypa
 def test_living_room_playback_request_errors_do_not_trigger_authentication_fallback(
     status_code: int,
     monkeypatch: pytest.MonkeyPatch,
+    assert_not_login_failure: Callable[[BaseException], None],
 ) -> None:
     service = make_service(FakeResponse({}, status_code=status_code))
     service._install_paired_session(
@@ -930,9 +955,16 @@ def test_living_room_playback_request_errors_do_not_trigger_authentication_fallb
     monkeypatch.setattr(service, "_living_room_playback_envelope", lambda _title, **_kwargs: "envelope")
     monkeypatch.setattr(service, "_tv_actor_token", lambda **_kwargs: "actor")
 
-    with pytest.raises(RuntimeError, match=rf"playback request failed \(HTTP {status_code}\)"):
+    with pytest.raises(RuntimeError) as raised:
         service._request_living_room_playback(SimpleNamespace(id="title"))
 
+    expected_message = (
+        "Amazon living-room playback request was refused"
+        if status_code == 403
+        else f"Amazon living-room playback request failed (HTTP {status_code})"
+    )
+    assert str(raised.value) == expected_message
+    assert_not_login_failure(raised.value)
     assert len(service.session.calls) == 1
 
 
@@ -994,6 +1026,110 @@ def test_living_room_licence_refreshes_a_rejected_actor_token() -> None:
     assert [call[2]["headers"]["Authorization"] for call in licence_calls] == [
         "Bearer rejected-actor",
         "Bearer fresh-actor",
+    ]
+
+
+@pytest.mark.parametrize(("status_code", "provider_message"), [(400, "provider marker"), (403, "Forbidden")])
+def test_living_room_licence_request_errors_keep_the_actor_token(
+    status_code: int,
+    provider_message: str,
+    assert_not_login_failure: Callable[[BaseException], None],
+) -> None:
+    service = make_service(FakeResponse({"message": provider_message}, status_code=status_code))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "envelope", "playback_family": "living_room"}})
+
+    with pytest.raises(RuntimeError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=SimpleNamespace(id="title"), track=track)
+
+    expected_message = (
+        "Amazon widevine licence request was refused"
+        if status_code == 403
+        else "Amazon widevine licence request failed (HTTP 400)"
+    )
+    assert str(raised.value) == expected_message
+    assert provider_message not in str(raised.value)
+    assert_not_login_failure(raised.value)
+    assert [call[1] for call in service.session.calls] == [
+        "https://playback.primevideo.test/playback/drm-vod/GetWidevineLicense"
+    ]
+    assert service._tv_session.actor_token == "actor"
+
+
+def test_living_room_licence_rejects_authentication_after_one_retry(
+    assert_scheduler_login_failure: Callable[[BaseException], None],
+) -> None:
+    service = make_service(
+        FakeResponse({}, status_code=401),
+        FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}}),
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "fresh-actor", "expires_in": 3600}}]}),
+        FakeResponse({"message": "provider marker"}, status_code=401),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "rejected-actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "envelope", "playback_family": "living_room"}})
+
+    with pytest.raises(RuntimeError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=SimpleNamespace(id="title"), track=track)
+
+    assert str(raised.value) == "Amazon widevine licence request failed (HTTP 401)"
+    assert "provider marker" not in str(raised.value)
+    assert_scheduler_login_failure(raised.value)
+    licence_calls = [call for call in service.session.calls if call[1].endswith("GetWidevineLicense")]
+    assert len(licence_calls) == 2
+
+
+def test_living_room_licence_not_found_keeps_http_classification(
+    assert_not_login_failure: Callable[[BaseException], None],
+) -> None:
+    service = make_service(FakeResponse({"message": "provider marker"}, status_code=404))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "envelope", "playback_family": "living_room"}})
+
+    with pytest.raises(RuntimeError) as raised:
+        service.get_widevine_license(challenge=b"challenge", title=SimpleNamespace(id="title"), track=track)
+
+    assert str(raised.value) == "Amazon widevine licence request failed (HTTP 404)"
+    assert "provider marker" not in str(raised.value)
+    assert categorize_exception(raised.value).error_code == APIErrorCode.NOT_FOUND
+    assert_not_login_failure(raised.value)
+    assert [call[1] for call in service.session.calls] == [
+        "https://playback.primevideo.test/playback/drm-vod/GetWidevineLicense"
     ]
 
 

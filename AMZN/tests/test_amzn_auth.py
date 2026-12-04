@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -919,6 +920,61 @@ def test_registered_tv_rejection_repairs_immediately_without_browser_cookies(
     assert service._tv_session is not None
     assert service._tv_session.refresh_token == "repaired-refresh"
     assert json.loads(session_file.read_text())["refreshToken"] == "repaired-refresh"
+
+
+@pytest.mark.parametrize("status_code", [400, 403])
+@pytest.mark.parametrize(
+    ("operation", "path", "actor_token"),
+    [
+        ("profile request", "profiles/profileSelection", None),
+        ("living-room details request", "detailsPage/detailsPageATF", "actor"),
+    ],
+    ids=("profile", "details"),
+)
+def test_living_room_request_errors_keep_the_registered_tv_session(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+    assert_not_login_failure: Callable[[BaseException], None],
+    operation: str,
+    path: str,
+    actor_token: str | None,
+    status_code: int,
+) -> None:
+    session_file = tmp_path / "amazon.json"
+    state = AMZN._normalize_paired_session(paired_payload())
+    write_saved_session(session_file, state)
+    service = make_service(session_file)
+    service.observe_authentication = authentication_observations.append
+    service._install_paired_session(state)
+    monkeypatch.setattr(service, "_pair_interactively", lambda: pytest.fail("a request error must not pair again"))
+    service.endpoints = {"playback": "https://atv-ps-fe.primevideo.com/playback"}
+    tv_session = service._tv_session
+    assert tv_session is not None
+    tv_session.actor_token, tv_session.actor_expires_at = actor_token, 2_000_000_000
+    tv_requests: list[str] = []
+
+    def reject(url: str, **_kwargs: object) -> requests.Response:
+        tv_requests.append(url)
+        return http_response(status_code)
+
+    monkeypatch.setattr(service._tv_http, "get", reject)
+    monkeypatch.setattr(service._tv_http, "post", reject)
+
+    with pytest.raises(RuntimeError) as raised:
+        service._request_playback(cast(Title_T, SimpleNamespace(id="title")))
+
+    expected_message = (
+        f"Amazon {operation} was refused" if status_code == 403 else f"Amazon {operation} failed (HTTP {status_code})"
+    )
+    assert str(raised.value) == expected_message
+    assert_not_login_failure(raised.value)
+    assert tv_requests == [f"https://atv-ps-fe.primevideo.com/lrcedge/getDataByJavaTransform/v1/lr/{path}"]
+    assert service._tv_session is tv_session
+    assert (tv_session.access_token, tv_session.actor_token) == ("access", actor_token)
+    assert service._paired_authentication is True
+    assert authentication_observations == []
+    assert json.loads(session_file.read_text()) == state
 
 
 def test_registered_tv_http_session_uses_tv_headers_without_browser_cookies(tmp_path: Path) -> None:

@@ -104,6 +104,23 @@ def assert_retryable_outage() -> Callable[[BaseException], None]:
     return check
 
 
+@pytest.fixture
+def assert_not_login_failure() -> Callable[[BaseException], None]:
+    def check(error: BaseException) -> None:
+        assert categorize_exception(error).error_code != APIErrorCode.AUTH_FAILED
+        assert not _SCHEDULER_SIGN_IN_WORDS.search(str(error))
+
+    return check
+
+
+@pytest.fixture
+def assert_scheduler_login_failure() -> Callable[[BaseException], None]:
+    def check(error: BaseException) -> None:
+        assert _SCHEDULER_SIGN_IN_WORDS.search(str(error))
+
+    return check
+
+
 @dataclass(frozen=True, slots=True)
 class RecordedRequest:
     """Captured request details recorded by ``StubHTTPAdapter.send``."""

@@ -57,6 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Made paired Amazon Prime Video playback use the registered living-room device for manifests and licences, restoring 5.1 and Dolby Atmos tracks that the browser-only request limited to stereo.
+- Stopped Amazon Prime Video from treating living-room HTTP 400 or 403 request refusals as rejected TV credentials or exposing provider error text, avoiding unnecessary re-pairing, stereo fallback, and actor-token refreshes.
 - Kept background browsing and search from starting device pairing when Unshackle allows headless requests to continue.
 - Reported a Paramount+ episode config or first-page section outage as an error naming the failure instead of "no titles" when no fallback config completes cleanly, while keeping empty listings for shows whose requests all succeed with no items (#455).
 - Added a 10-second HTTP request timeout to Hayu's TV device-pairing poll so a stalled connection times out and lets the next poll retry instead of hanging indefinitely (#459).
