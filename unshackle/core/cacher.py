@@ -20,6 +20,21 @@ EXP_T = datetime | str | int | float
 ABSOLUTE_TIMESTAMP_MIN = 1_000_000_000
 
 
+def write_cache_file(path: Path, content: bytes) -> None:
+    """Write a cache file so a reader never sees it half-written, and a failed write keeps the old file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Windows refuses to replace a file a reader holds open
+    if os.name == "nt":
+        path.write_bytes(content)
+        return
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temporary.write_bytes(content)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class Cacher:
     """Cacher for Services to get and set arbitrary data with expiration dates."""
 
@@ -113,16 +128,7 @@ class Cacher:
         }
         payload["crc32"] = zlib.crc32(jsonpickle.dumps(payload).encode("utf8"))
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # a reader must never see a half-written file; Windows refuses to replace a file a reader holds open
-        target = (
-            self.path
-            if os.name == "nt"
-            else self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        )
-        target.write_text(jsonpickle.dumps(payload))
-        if target != self.path:
-            os.replace(target, self.path)
+        write_cache_file(self.path, jsonpickle.dumps(payload).encode("utf8"))
 
         return self.data
 

@@ -41,6 +41,7 @@ from rich.spinner import Spinner
 
 from unshackle.core import login, process_exit
 from unshackle.core.authentication import AuthenticationObservation
+from unshackle.core.cacher import write_cache_file
 from unshackle.core.config import config
 from unshackle.core.console import SyncLive, console, publish_authentication
 from unshackle.core.constants import AnyTrack, DownloadCancelled, RunCancel
@@ -2015,8 +2016,7 @@ class RemoteService(TitleSource):
                     continue
                 # Not with_suffix: that would turn the key "keys.v2" into "keys.json".
                 target = cache_dir / f"{safe_name}.json"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(decompressed)
+                write_cache_file(target, decompressed)
                 saved += 1
             except InflateLimitError:
                 self.log.warning(

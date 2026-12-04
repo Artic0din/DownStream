@@ -49,7 +49,7 @@ from unshackle.core.api.session_store import (
 )
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.binaries import binary_version
-from unshackle.core.cacher import Cacher
+from unshackle.core.cacher import Cacher, write_cache_file
 from unshackle.core.cdm.choice import choose_cdm, drm_system
 from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
 from unshackle.core.cdm.loader import default_device, device_system
@@ -362,8 +362,7 @@ def write_client_cache(cache_data: Any, cache_tag: str) -> None:
     for safe_name, decompressed in files.items():
         target = cache_dir / f"{safe_name}.json"
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(decompressed, encoding="utf-8")
+            write_cache_file(target, decompressed.encode("utf-8"))
         except OSError as e:
             log.warning(f"Skipping session cache key {sanitize_log(safe_name)}: {e}")
 
