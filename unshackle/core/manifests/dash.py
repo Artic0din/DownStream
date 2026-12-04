@@ -47,7 +47,7 @@ from unshackle.core.session import RnetSession, unrecorded
 from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video
 from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
 from unshackle.core.tracks.track import DRM_PREFERENCE_TYPES, Track, parse_sidx
-from unshackle.core.utilities import is_close_match, log_event, try_ensure_utf8
+from unshackle.core.utilities import get_boxes, is_close_match, log_event, try_ensure_utf8
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.bitrate import ranged_get
 from unshackle.core.utils.redact import safe_display_url
@@ -98,6 +98,11 @@ def missing_language(where: str, fallback: Any) -> MissingLanguageError:
     if not tag_is_valid(str(fallback).strip()) or str(fallback).startswith("und"):
         return MissingLanguageError(f"No language for {where}, and the fallback language {fallback} is invalid")
     return MissingLanguageError(f"No language for {where}")
+
+
+def init_is_encrypted(init_data: bytes | None) -> bool:
+    """True if an init segment marks its samples encrypted, by an encrypted sample entry or a tenc box."""
+    return bool(init_data and (has_encrypted_entry(init_data) or next(get_boxes(init_data, b"tenc"), None)))
 
 
 def rebase_webvtt_files(groups: list[list[Path]], bounds_ms: list[int]) -> None:
@@ -575,6 +580,9 @@ class DASH:
         segment_timescale: float = 0
         init_data: bytes | None = None
         track_kid: UUID | None = None
+        check_later_encryption = False
+        first_period_encrypted = False
+        later_period_encrypted = False
         period_starts: dict[int, tuple[float, float, float]] = {}
         timed = True
 
@@ -616,6 +624,7 @@ class DASH:
                 track_url=track.url,
                 session=session,
                 probe_kid=period_idx == 0,
+                probe_init=period_idx > 0 and check_later_encryption,
                 window=config.sample,
                 duration=content_timing[period_idx][1],
             )
@@ -625,6 +634,13 @@ class DASH:
                 init_data = p_init
                 track_kid = p_kid
                 segment_timescale = p_timescale
+                first_period_encrypted = init_is_encrypted(p_init)
+                # a clear first period with a PSSH: fetch later inits to prove they stay clear
+                check_later_encryption = bool(
+                    not track.drm and not first_period_encrypted and p_init and next(get_boxes(p_init, b"pssh"), None)
+                )
+            elif p_init:
+                later_period_encrypted |= init_is_encrypted(p_init)
 
             first_segment = len(segments)
             for seg in p_segments:
@@ -654,13 +670,18 @@ class DASH:
         track.data["dash"]["timescale"] = int(segment_timescale)
         track.data["dash"]["segment_durations"] = segment_durations
 
-        if not track.drm and init_data and isinstance(track, (Video, Audio)) and not binaries.FFProbe:
-            log.warning("FFprobe was not found, so the init segment was not probed for a PSSH.")
-        elif DOWNLOAD_ALL_DRM.is_set() and init_data and binaries.FFProbe and isinstance(track, (Video, Audio)):
-            track.add_init_drm(init_data, cdm)
-        elif not track.drm and init_data and isinstance(track, (Video, Audio)):
-            pssh_init = init_data
-            track.drm_from_pssh(cdm, lambda system: system.from_init_data(pssh_init), log)
+        try:
+            if not track.drm and init_data and isinstance(track, (Video, Audio)) and not binaries.FFProbe:
+                log.warning("FFprobe was not found, so the init segment was not probed for a PSSH.")
+            elif DOWNLOAD_ALL_DRM.is_set() and init_data and binaries.FFProbe and isinstance(track, (Video, Audio)):
+                track.add_init_drm(init_data, cdm)
+            elif not track.drm and init_data and isinstance(track, (Video, Audio)):
+                pssh_init = init_data
+                track.drm_from_pssh(cdm, lambda system: system.from_init_data(pssh_init), log)
+        except (Widevine.Exceptions.KIDNotFound, PlayReady.Exceptions.KIDNotFound):
+            if first_period_encrypted or later_period_encrypted:
+                raise
+            log.debug("Ignoring a KID-less PSSH on a clear track.")
         if not track.drm and (clearkey := DASH.get_common_clearkey(protections)):
             track.drm = [clearkey]
 
@@ -992,6 +1013,7 @@ class DASH:
         track_url: str,
         session: Session | RnetSession,
         probe_kid: bool = True,
+        probe_init: bool = False,
         window: tuple[int, int] | None = None,
         duration: float | None = None,
     ) -> tuple[
@@ -1009,6 +1031,7 @@ class DASH:
                 the caller needs neither the init data nor the Key ID of this period. False
                 drops the FFprobe call, and also the init request where the rest of the parse
                 does not need those bytes.
+            probe_init: Fetch the initialization segment without probing its Key ID.
             duration: The Period's duration in seconds, when the caller already has it.
 
         Returns:
@@ -1061,7 +1084,7 @@ class DASH:
                 segment_template.set(item, value)
 
             init_url = segment_template.get("initialization")
-            if init_url and probe_kid:
+            if init_url and (probe_kid or probe_init):
                 res = unrecorded(
                     session,
                     "get",
@@ -1071,7 +1094,8 @@ class DASH:
                 )
                 res.raise_for_status()
                 init_data = res.content
-                track_kid = track.get_key_id(init_data)
+                if probe_kid:
+                    track_kid = track.get_key_id(init_data)
 
             if segment_timeline is not None:
                 # an S with @p takes its durations from a Pattern, cycling from index @pE
@@ -1159,7 +1183,7 @@ class DASH:
 
             init_data = None
             initialization = segment_list.find("Initialization")
-            if initialization is not None and probe_kid:
+            if initialization is not None and (probe_kid or probe_init):
                 source_url = initialization.get("sourceURL")
                 if not source_url:
                     source_url = rep_base_url
@@ -1174,7 +1198,8 @@ class DASH:
                 res = unrecorded(session, "get", source_url, headers=init_range_header)
                 res.raise_for_status()
                 init_data = res.content
-                track_kid = track.get_key_id(init_data)
+                if probe_kid:
+                    track_kid = track.get_key_id(init_data)
 
             segment_urls = segment_list.findall("SegmentURL")
             list_duration = float(segment_list.get("duration") or 0)
@@ -1200,7 +1225,7 @@ class DASH:
             same_file = init_url == rep_base_url
             init_range_header = {"Range": f"bytes={init_range}"} if init_range else None
             slice_range = request_range(init_range_header) if init_range_header else None
-            if (same_file and init_range) or (not same_file and probe_kid):
+            if (same_file and init_range) or (not same_file and (probe_kid or probe_init)):
                 res = unrecorded(session, "get", init_url, headers=init_range_header, stream=True)
                 res.raise_for_status()
                 content_range = parse_content_range(res.headers.get("Content-Range"))
