@@ -1,7 +1,9 @@
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from stat import S_IMODE
 from threading import Barrier, Event
 from typing import Any
 
@@ -154,3 +156,17 @@ def test_concurrent_writes_leave_a_readable_cache(cache: Cacher, monkeypatch: py
         list(executor.map(lambda value: cache.get("key").set(value), values))
 
     assert cache.get("key").data in values
+
+
+def test_replacing_a_private_cache_keeps_it_private(tmp_path: Path) -> None:
+    target = tmp_path / "session.json"
+    target.write_bytes(b"old")
+    target.chmod(0o600)
+    previous = os.umask(0o022)
+    try:
+        cacher.write_cache_file(target, b"new")
+    finally:
+        os.umask(previous)
+
+    assert target.read_bytes() == b"new"
+    assert S_IMODE(target.stat().st_mode) == 0o600

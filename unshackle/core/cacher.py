@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import threading
+import tempfile
 import time
 import zlib
 from datetime import datetime
@@ -27,9 +27,12 @@ def write_cache_file(path: Path, content: bytes) -> None:
     if os.name == "nt":
         path.write_bytes(content)
         return
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    # mkstemp creates the file 0600 whatever the umask, so a private session cache stays private
+    descriptor, name = tempfile.mkstemp(dir=path.parent)
+    temporary = Path(name)
     try:
-        temporary.write_bytes(content)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
