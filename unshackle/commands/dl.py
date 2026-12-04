@@ -829,6 +829,7 @@ class dl:
         standalone: list[Video | Audio],
         *,
         record_sidecars: bool = False,
+        used_names: set[Path] | None = None,
     ) -> tuple[Path | None, list[Path]]:
         """Place one muxed output under ``policy``, then its sidecar subtitles and standalone tracks beside it.
 
@@ -836,7 +837,8 @@ class dl:
         it, named after the placed file so a ``keep_both`` copy gets matching sidecars. Sidecar sources are only
         copied, so a later output still has them. ``standalone`` tracks go with the first output placed and are
         emptied then; the caller deletes whatever no output took. ``record_sidecars`` adds the sidecars to the
-        completed files, for subtitles the user left out of the mux.
+        completed files, for subtitles the user left out of the mux. A sidecar name already in ``used_names``, the
+        names the run took, gets .2, .3... before its extension.
         """
         placed = place_output(muxed_path, final_path, policy)
         if not placed:
@@ -853,6 +855,7 @@ class dl:
                     placed.parent,
                     sidecar_format,
                     original_paths=original_paths or None,
+                    used=used_names,
                     policy=policy,
                 )
             if beside:
@@ -2420,6 +2423,8 @@ class dl:
                 header_music = None
 
         downloaded = 0
+        # sidecar and unmuxed file names this run took, so a later title never overwrites an earlier one's file
+        run_file_names: set[Path] = set()
         for i, title in enumerate(titles):
             if not title_wanted(title, wanted):
                 continue
@@ -3054,7 +3059,9 @@ class dl:
                         if not (track.path and track.path.exists()):
                             continue
                         fix_data_reference_indexes(track.path)
-                        final_path = placement.track_file(final_dir, track, MediaInfo.parse(track.path))
+                        final_path = unique_path(
+                            placement.track_file(final_dir, track, MediaInfo.parse(track.path)), run_file_names
+                        )
                         placed = place_output(track.path, final_path, existing_file_policy)
                         if not placed:
                             self.log.info(f"Skipped {final_path.name}: it already exists")
@@ -3106,6 +3113,7 @@ class dl:
                             sidecar_original_paths,
                             standalone,
                             record_sidecars=not mux_subtitles,
+                            used_names=run_file_names,
                         )
                         if not placed:
                             all_placed = False
