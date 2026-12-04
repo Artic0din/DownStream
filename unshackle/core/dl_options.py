@@ -61,6 +61,8 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "exact_lang": ApiOption(False, remote="flag"),
     "sub_format": ApiOption(None),
     "sub_font": ApiOption(None),
+    "subtitle_track_name_template": ApiOption(None),
+    "subtitle_file_name_template": ApiOption(None),
     "video_only": ApiOption(False),
     "audio_only": ApiOption(False),
     "subs_only": ApiOption(False),
@@ -133,6 +135,8 @@ An option the REST API takes has an ``ApiOption``; a ``CLI_ONLY`` option never r
 """
 
 DEFAULT_DOWNLOAD_PARAMS: dict[str, Any] = {name: option.default for name, option in DL_OPTIONS.items() if option}
+# "" in one of these turns the config template off, as on the CLI, so it stays "" rather than reading as unset.
+EMPTY_IS_A_VALUE = frozenset({"subtitle_track_name_template", "subtitle_file_name_template"})
 FORWARDED_DL_PARAMS = [
     (name, option)
     for kind in get_args(RemoteKind)
@@ -145,14 +149,14 @@ def cast_dl_params(cli: click.Command, params: dict[str, Any]) -> dict[str, Any]
     """Cast each ``DEFAULT_DOWNLOAD_PARAMS`` parameter in ``params`` by its dl click type, under its dl option name.
 
     A missing, ``None`` or empty-string parameter, and an empty ``range``, take the API default, so
-    ``output_dir: ""`` is not the working directory. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches
+    ``output_dir: ""`` is not the working directory; an ``EMPTY_IS_A_VALUE`` ``""`` stays ``""``. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches
     dl, so API clients cannot set a new CLI option until the table opens it. Raises ``click.BadParameter``.
     """
     kept: dict[str, Any] = {}
     to_cast: dict[str, Any] = {}
     for key, default in DEFAULT_DOWNLOAD_PARAMS.items():
         value = params.get(key)
-        if value is None or value == "" or (key == "range" and value == []):
+        if value is None or (value == "" and key not in EMPTY_IS_A_VALUE) or (key == "range" and value == []):
             value = default
         (kept if value is None else to_cast)[DL_OPTION_ALIASES.get(key, key)] = value
     try:

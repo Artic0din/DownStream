@@ -275,6 +275,8 @@ in or writes them as sidecar files. See [Subtitles](../../guide/subtitles.md) fo
 | `sdh_mode` | str | `"in_addition"` | Which SDH and CC tracks to keep: `off` drops them, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. `--sdh-mode` overrides it. A value outside these three stops `dl` and refuses API jobs. |
 | `strip_sdh` | bool | `true` | Strip SDH/CC cues (hearing-impaired annotations) into a clean track. `sdh_mode: off` makes none. |
 | `sdh_method` | str | `"auto"` | SDH-stripping backend to use. |
+| `track_name_template` | str | *(unset)* | Name for muxed subtitle tracks, such as `{name} [{variant}]`. Unset keeps the default names. See [name templates](../../guide/subtitles.md#name-templates). |
+| `file_name_template` | str | *(unset)* | Name for sidecar and `--no-mux` subtitle files without the extension, such as `{base}.{tag}{flag}`. Unset keeps `{base}.{language}[.forced][.sdh]`. |
 | `preserve_formatting` | bool | `true` | Pass WebVTT cue text through as written. `false` re-encodes it through pycaption, which merges identical cues but flattens styling. unshackle removes WebVTT-only cue markup either way. |
 | `convert_before_strip` | bool | `true` | Convert to the working format before stripping SDH. |
 | `conversion_method` | str | `"auto"` | Subtitle conversion backend. |

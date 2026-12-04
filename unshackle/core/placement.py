@@ -11,6 +11,7 @@ from unshackle.core.config import config
 from unshackle.core.titles import Movie, Song
 from unshackle.core.titles.episode import Episode
 from unshackle.core.tracks import Audio, Subtitle, Video
+from unshackle.core.tracks.subtitle_template import render_file_stem
 
 SAMPLE_DIR = "Sample"
 
@@ -35,6 +36,26 @@ def track_file_suffix(track: Any) -> str:
     if isinstance(track, Subtitle):
         return f"{lang_suffix}{'.forced' if track.forced else ''}{'.sdh' if track.sdh else ''}"
     return ""
+
+
+def track_file_stem(track: Any, base: str) -> str:
+    """The name of a track file saved on its own, without its extension: ``subtitle.file_name_template`` names a
+    subtitle when it is set."""
+    if isinstance(track, Subtitle) and (template := config.subtitle.get("file_name_template")):
+        return render_file_stem(template, track, base)
+    return f"{base}{track_file_suffix(track)}"
+
+
+def unique_path(path: Path, used: set[Path]) -> Path:
+    """``path``, or ``<stem>.2<ext>``, ``<stem>.3<ext>``... when an earlier file of the batch took it, ignoring case,
+    which a case-insensitive filesystem ignores too; records the answer in ``used``."""
+    taken = {str(p).casefold() for p in used}
+    candidate, n = path, 2
+    while str(candidate).casefold() in taken:
+        candidate = path.with_name(f"{path.stem}.{n}{path.suffix}")
+        n += 1
+    used.add(candidate)
+    return candidate
 
 
 def no_mux_extension(track: Any, path: Path, media_info: MediaInfo) -> str:
@@ -89,7 +110,8 @@ class Placement:
             stem = f"{stem.rstrip()}{sep}{audio_codec.name}"
             path = folder / f"{stem}{suffix}"
         i = 2
-        while path in self.used:
+        taken = {str(p).casefold() for p in self.used}
+        while str(path).casefold() in taken:
             path = folder / f"{stem.rstrip()}{sep}{i}{suffix}"
             i += 1
         self.used.add(path)
@@ -97,5 +119,5 @@ class Placement:
 
     def track_file(self, folder: Path, track: Any, media_info: MediaInfo, stem: str | None = None) -> Path:
         """The final path of a track file saved on its own, named after ``stem`` or else the title."""
-        stem = f"{stem or self.name(media_info)}{track_file_suffix(track)}"
+        stem = track_file_stem(track, stem or self.name(media_info))
         return self.claim(folder, stem, no_mux_extension(track, track.path, media_info))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import itertools
+import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
@@ -210,10 +211,12 @@ def test_duplicate_sidecars_keep_both_files(tmp_path: Path) -> None:
     out = tmp_path / "out"
     out.mkdir()
 
-    saved = dl.output_subtitle_sidecars(dl.__new__(dl), [s1, s2], str(title), out, "srt")
+    downloader = dl.__new__(dl)
+    downloader.log = logging.getLogger("test")
+    saved = downloader.output_subtitle_sidecars([s1, s2], [(None, str(title), out)], "srt")
 
     expected = [out / f"{title}.en.srt", out / f"{title}.en.2.srt"]
-    assert saved == expected
+    assert saved == {None: expected}
     assert [p.read_text() for p in expected] == ["s1", "s2"]
 
 
@@ -277,7 +280,7 @@ def test_sidecars_include_a_caption_extracted_after_download_and_are_recorded_on
         folder = tmp_path / "out"
         folder.mkdir(exist_ok=True)
         assert kwargs["embedded_audio"] is True and kwargs["skip_subtitles"] is True
-        return [], {None: kwargs["write_sidecars"]("Show", folder)}
+        return [], kwargs["write_sidecars"]([(None, "Show", folder)])
 
     monkeypatch.setattr(config, "subtitle", {})
     monkeypatch.setattr("unshackle.commands.dl.mux_title", mux_title)

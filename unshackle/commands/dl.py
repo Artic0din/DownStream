@@ -67,7 +67,7 @@ from unshackle.core.export_writer import ExportWriter
 from unshackle.core.launch import LaunchKeys, launch, load_service_config
 from unshackle.core.music.renderer import MusicRenderer
 from unshackle.core.mux_step import mux_title
-from unshackle.core.placement import SAMPLE_DIR, Placement, sample_name
+from unshackle.core.placement import SAMPLE_DIR, Placement, sample_name, unique_path
 from unshackle.core.providers.tvdb import SEASON_TYPES
 from unshackle.core.proxies.resolve import (
     is_loopback,
@@ -89,6 +89,7 @@ from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.selection import Kept, Skip, TrackSelection, generated_dv_ranges
 from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION, build_ass_style
+from unshackle.core.tracks.subtitle_template import TemplateError, render_file_stem, run_templates
 from unshackle.core.tracks.track import Track, assert_fragments_decrypted, fix_data_reference_indexes
 from unshackle.core.utilities import (
     find_font_with_fallbacks,
@@ -632,7 +633,7 @@ class dl:
         target_codec: Subtitle.Codec | None = None,
         source_path: Path | None = None,
     ) -> Path:
-        """Make the sidecar path: {base}.{lang}[.forced][.sdh].{ext}"""
+        """Make the sidecar path: {base}.{lang}[.forced][.sdh].{ext}, or `subtitle.file_name_template`.{ext}"""
         lang_suffix = str(subtitle.language) if subtitle.language else "und"
         forced_suffix = ".forced" if subtitle.forced else ""
         sdh_suffix = ".sdh" if (subtitle.sdh or subtitle.cc) else ""
@@ -641,82 +642,97 @@ class dl:
         if not target_codec and not subtitle.codec and source_path and source_path.suffix:
             extension = source_path.suffix.lstrip(".")
 
+        if template := config.subtitle.get("file_name_template"):
+            return output_dir / f"{render_file_stem(template, subtitle, base_filename)}.{extension}"
         filename = f"{base_filename}.{lang_suffix}{forced_suffix}{sdh_suffix}.{extension}"
         return output_dir / filename
 
     def output_subtitle_sidecars(
         self,
         subtitles: list[Subtitle],
-        base_filename: str,
-        output_dir: Path,
+        targets: list[tuple[Path | None, str, Path]],
         sidecar_format: str,
         original_paths: dict[str, Path] | None = None,
-    ) -> list[Path]:
+    ) -> dict[Path | None, list[Path]]:
         """
-        Output subtitles as sidecar files, converting if needed.
+        Output subtitles as sidecar files beside each (mux output, its base file name, its folder) target,
+        converting if needed, and return the files saved for each mux output.
 
-        Conversion runs on a temp copy, so each subtitle's own file stays untouched and mkvmerge can still mux it.
+        Each target names its sidecars from its own base, and no two sidecars of the call share a name: the later one
+        gets .2, .3... before its extension. Targets with one base and folder, such as the outputs of a split audio
+        mux, share their sidecars. Conversion runs on a temp copy, so each subtitle's own file stays untouched and
+        mkvmerge can still mux it.
         """
-        created_paths: list[Path] = []
+        saved: dict[Path | None, list[Path]] = {}
+        written: dict[tuple[str, Path], list[Path]] = {}
+        used: set[Path] = set()
         config.directories.temp.mkdir(parents=True, exist_ok=True)
 
-        for subtitle in subtitles:
-            source_path = subtitle.path
-            if sidecar_format == "original" and original_paths and subtitle.id in original_paths:
-                source_path = original_paths[subtitle.id]
-
-            if not source_path or not source_path.exists():
+        for muxed_path, base_filename, output_dir in targets:
+            if (base_filename, output_dir) in written:
+                if written[base_filename, output_dir]:
+                    saved[muxed_path] = written[base_filename, output_dir]
                 continue
+            output_dir.mkdir(parents=True, exist_ok=True)
+            created_paths: list[Path] = written.setdefault((base_filename, output_dir), [])
+            for subtitle in subtitles:
+                source_path = subtitle.path
+                if sidecar_format == "original" and original_paths and subtitle.id in original_paths:
+                    source_path = original_paths[subtitle.id]
 
-            if sidecar_format == "original":
-                target_codec = None
-                if source_path.suffix:
-                    try:
-                        target_codec = Subtitle.Codec.from_mime(source_path.suffix.lstrip("."))
-                    except ValueError:
-                        target_codec = None
-            else:
-                target_codec = Subtitle.Codec.from_mime(sidecar_format)
+                if not source_path or not source_path.exists():
+                    continue
 
-            sidecar_path = self.generate_sidecar_subtitle_path(
-                subtitle, base_filename, output_dir, target_codec, source_path=source_path
-            )
-            # two subtitles of one language and type: the second gets .2 before its extension, and so on
-            stem, n = sidecar_path.stem, 2
-            while sidecar_path in created_paths:
-                sidecar_path = sidecar_path.with_name(f"{stem}.{n}{sidecar_path.suffix}")
-                n += 1
+                if sidecar_format == "original":
+                    target_codec = None
+                    if source_path.suffix:
+                        try:
+                            target_codec = Subtitle.Codec.from_mime(source_path.suffix.lstrip("."))
+                        except ValueError:
+                            target_codec = None
+                else:
+                    target_codec = Subtitle.Codec.from_mime(sidecar_format)
 
-            if not target_codec or subtitle.codec == target_codec:
-                shutil.copy2(source_path, sidecar_path)
-            else:
-                temp_path = config.directories.temp / f"sidecar_{subtitle.id}{source_path.suffix}"
-                shutil.copy2(source_path, temp_path)
-
-                temp_sub = Subtitle(
-                    subtitle.url,
-                    subtitle.language,
-                    is_original_lang=subtitle.is_original_lang,
-                    descriptor=subtitle.descriptor,
-                    codec=subtitle.codec,
-                    forced=subtitle.forced,
-                    sdh=subtitle.sdh,
-                    cc=subtitle.cc,
-                    id_=f"{subtitle.id}_sc",
+                sidecar_path = unique_path(
+                    self.generate_sidecar_subtitle_path(
+                        subtitle, base_filename, output_dir, target_codec, source_path=source_path
+                    ),
+                    used,
                 )
-                temp_sub.path = temp_path
-                try:
-                    temp_sub.convert(target_codec, forced=True)
-                    if temp_sub.path and temp_sub.path.exists():
-                        shutil.copy2(temp_sub.path, sidecar_path)
-                finally:
-                    if temp_sub.path and temp_sub.path.exists():
-                        temp_sub.path.unlink(missing_ok=True)
-                    temp_path.unlink(missing_ok=True)
 
-            created_paths.append(sidecar_path)
+                if not target_codec or subtitle.codec == target_codec:
+                    shutil.copy2(source_path, sidecar_path)
+                else:
+                    temp_path = config.directories.temp / f"sidecar_{subtitle.id}{source_path.suffix}"
+                    shutil.copy2(source_path, temp_path)
 
-        return created_paths
+                    temp_sub = Subtitle(
+                        subtitle.url,
+                        subtitle.language,
+                        is_original_lang=subtitle.is_original_lang,
+                        descriptor=subtitle.descriptor,
+                        codec=subtitle.codec,
+                        forced=subtitle.forced,
+                        sdh=subtitle.sdh,
+                        cc=subtitle.cc,
+                        id_=f"{subtitle.id}_sc",
+                    )
+                    temp_sub.path = temp_path
+                    try:
+                        temp_sub.convert(target_codec, forced=True)
+                        if temp_sub.path and temp_sub.path.exists():
+                            shutil.copy2(temp_sub.path, sidecar_path)
+                    finally:
+                        if temp_sub.path and temp_sub.path.exists():
+                            temp_sub.path.unlink(missing_ok=True)
+                        temp_path.unlink(missing_ok=True)
+
+                created_paths.append(sidecar_path)
+            if created_paths:
+                saved[muxed_path] = created_paths
+                self.log.info(f"Saved {len(created_paths)} sidecar subtitle files")
+
+        return saved
 
     @click.command(
         short_help="Download, Decrypt, and Mux tracks for titles from a Service.",
@@ -1042,6 +1058,23 @@ class dl:
         type=str,
         default=None,
         help="Font for subtitles converted to ASS, with the subtitle.ass_style look. Implies --sub-format ASS.",
+    )
+    @click.option(
+        "--sub-track-name-template",
+        "subtitle_track_name_template",
+        type=str,
+        default=None,
+        help="Name muxed subtitle tracks from {name} {native} {tag} {code} {CODE} {region} {variant}, "
+        "for example '{name} [{variant}]'. Overrides subtitle.track_name_template; '' turns it off.",
+    )
+    @click.option(
+        "--sub-file-name-template",
+        "subtitle_file_name_template",
+        type=str,
+        default=None,
+        help="Name sidecar and --no-mux subtitle files from {base} {tag} {code} {CODE} {name} {region} {flag} "
+        "{bracket} {variant}, for example '{base}.{tag}{flag}'; the extension is added. "
+        "Overrides subtitle.file_name_template; '' turns it off.",
     )
     @click.option("-V", "--video-only", is_flag=True, default=False, help="Only download video tracks.")
     @click.option("-A", "--audio-only", is_flag=True, default=False, help="Only download audio tracks.")
@@ -1640,6 +1673,8 @@ class dl:
         exact_lang: bool,
         sub_format: Subtitle.Codec | str | None,
         sub_font: str | None,
+        subtitle_track_name_template: str | None,
+        subtitle_file_name_template: str | None,
         video_only: bool,
         audio_only: bool,
         subs_only: bool,
@@ -1800,6 +1835,19 @@ class dl:
                 typed_format="sub_format" in self.typed_params,
             )
         except ValueError as e:
+            raise PlanError(str(e)) from None
+        try:
+            # after the service overrides merged into config.subtitle
+            config.subtitle.update(
+                run_templates(
+                    config.subtitle,
+                    {
+                        "subtitle_track_name_template": subtitle_track_name_template,
+                        "subtitle_file_name_template": subtitle_file_name_template,
+                    },
+                )
+            )
+        except TemplateError as e:
             raise PlanError(str(e)) from None
 
         if generate_dv and Video.Range.DV in range_ and Video.Range.HYBRID not in range_:

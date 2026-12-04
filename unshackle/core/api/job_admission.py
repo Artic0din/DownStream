@@ -13,7 +13,7 @@ from unshackle.core.api import api_proxy, handlers, licence_cap
 from unshackle.core.api.download_manager import plan_keys, stamped_keys
 from unshackle.core.api.errors import APIError
 from unshackle.core.config import config
-from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS, DL_OPTION_ALIASES, DL_OPTION_API_NAMES
+from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS, DL_OPTION_ALIASES, DL_OPTION_API_NAMES, EMPTY_IS_A_VALUE
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.run_plan import PlanError, api_plan, cast_plan
 from unshackle.core.services import ROUTING_PARAMS, Services
@@ -174,6 +174,10 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
     for key, default in DEFAULT_DOWNLOAD_PARAMS.items():
         if isinstance(default, bool) and data.get(key) is not None and not isinstance(data[key], bool):
             raise invalid(f"{key} must be a boolean", data)
+
+    for key in EMPTY_IS_A_VALUE:
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise invalid(f"{key} must be a string", data)
 
     for key in LANGUAGE_LIST_KEYS:
         value = data.get(key)

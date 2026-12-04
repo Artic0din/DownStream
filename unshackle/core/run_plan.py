@@ -113,11 +113,16 @@ def check_options(params: Mapping[str, Any]) -> None:
     from unshackle.core.config import config
     from unshackle.core.tracks import Video
     from unshackle.core.tracks.selection import generated_dv_ranges
+    from unshackle.core.tracks.subtitle_template import TemplateError, run_templates
 
     validate_metadata_ids(params.get("tmdb_id"), params.get("imdb_id"), params.get("tvdb_id"), params.get("anilist_id"))
     tvdb_order = (params.get("tvdb_order") or config.tvdb_order or "").lower()
     if tvdb_order and tvdb_order not in SEASON_TYPES:
         raise PlanError(f"tvdb_order must be one of {', '.join(SEASON_TYPES)}, not {tvdb_order!r}")
+    try:
+        run_templates(config.subtitle, params)
+    except TemplateError as e:
+        raise PlanError(str(e)) from None
     sdh_mode = params.get("sdh_mode") or config.subtitle.get("sdh_mode", "in_addition")
     if sdh_mode not in SDH_MODES:
         raise PlanError(f"subtitle.sdh_mode must be one of {', '.join(SDH_MODES)}, not {sdh_mode!r}")

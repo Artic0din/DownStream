@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import shutil
 from collections.abc import Callable, Sequence
 from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
@@ -114,7 +113,7 @@ def mux_title(
     vcodec: Sequence[Any],
     generate_dv: bool,
     progress_sink: ProgressSink | None,
-    write_sidecars: Callable[[str, Path], list[Path]] | None,
+    write_sidecars: Callable[[list[tuple[Path | None, str, Path]]], dict[Path | None, list[Path]]] | None,
 ) -> tuple[list[MuxOutput], dict[Path | None, list[Path]]]:
     """Mux the tracks of a title, then delete them; the muxed files and the sidecar files of each.
 
@@ -352,24 +351,7 @@ def mux_title(
                     sidecar_targets.append((None, str(title), placement.folder(None)))
 
                 with console.status("Saving subtitle sidecar files..."):
-                    first_path, first_base, first_dir = sidecar_targets[0]
-                    first_dir.mkdir(parents=True, exist_ok=True)
-                    created = write_sidecars(first_base, first_dir)
-                    if created:
-                        sidecars[first_path] = list(created)
-                        log.info(f"Saved {len(created)} sidecar subtitle files")
-
-                    for sidecar_path, base_filename, sidecar_dir in sidecar_targets[1:]:
-                        sidecar_dir.mkdir(parents=True, exist_ok=True)
-                        copies = []
-                        for source in created:
-                            target = sidecar_dir / f"{base_filename}{source.name[len(first_base) :]}"
-                            if target != source:
-                                shutil.copy2(source, target)
-                            copies.append(target)
-                        if copies:
-                            sidecars[sidecar_path] = copies
-                            log.info(f"Saved {len(copies)} sidecar subtitle files")
+                    sidecars.update(write_sidecars(sidecar_targets))
 
             for track in title.tracks:
                 track.delete()
