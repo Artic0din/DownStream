@@ -59,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made Netflix accept browse and search pop-up URLs that carry the title ID in the `jbv` query parameter, such as `netflix.com/browse?jbv=<id>` (#558).
 - Made Stan stop an empty Widevine or PlayReady licence reply with a clear "empty licence response" error naming the DRM system, instead of handing empty bytes to the CDM (#564).
 - Made paired Amazon Prime Video playback use the registered living-room device for manifests and licences, restoring 5.1 and Dolby Atmos tracks that the browser-only request limited to stereo.
 - Stopped Amazon Prime Video from treating living-room HTTP 400 or 403 request refusals as rejected TV credentials or exposing provider error text, avoiding unnecessary re-pairing, stereo fallback, and actor-token refreshes.

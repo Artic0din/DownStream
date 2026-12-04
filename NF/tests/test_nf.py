@@ -254,15 +254,25 @@ def test_unshackle_loader_finds_nf_service() -> None:
         "80057281",
         "https://www.netflix.com/title/80057281",
         "https://netflix.com/au/watch/80057281?trackId=1",
+        "https://www.netflix.com/browse?jbv=80057281",
+        "https://www.netflix.com/au/title/80057281?jbv=123",
     ],
 )
 def test_parse_title_accepts_ids_and_netflix_urls(value: str) -> None:
     assert NF.parse_title(value) == "80057281"
 
 
-def test_parse_title_rejects_other_hosts() -> None:
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://example.com/title/80057281",
+        "https://example.com/browse?jbv=80057281",
+        "https://www.netflix.com/browse?jbv=abc",
+    ],
+)
+def test_parse_title_rejects_other_hosts_and_non_numeric_ids(value: str) -> None:
     with pytest.raises(ValueError, match="Netflix title ID or URL"):
-        NF.parse_title("https://example.com/title/80057281")
+        NF.parse_title(value)
 
 
 def test_authenticate_uses_cookie_auth_and_builds_device_challenge() -> None:

@@ -6,7 +6,7 @@ import re
 import secrets
 from collections.abc import Generator
 from http.cookiejar import CookieJar
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import click
 import yaml
@@ -322,6 +322,9 @@ class NF(Service):
                 index = parts.index(marker) + 1
                 if index < len(parts) and cls.ID_RE.fullmatch(parts[index]):
                     return parts[index]
+        jbv = parse_qs(parsed.query).get("jbv", [""])[0]
+        if cls.ID_RE.fullmatch(jbv):
+            return jbv
         raise ValueError("Expected a Netflix title ID or URL")
 
     def authenticate(
