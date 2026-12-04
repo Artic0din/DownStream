@@ -692,6 +692,15 @@ async def search(request: web.Request) -> web.Response:
                       url:
                         type: string
                         description: URL to the title page
+                      image:
+                        type: string
+                        description: Optional URL to artwork or a poster image for the search result
+                      entitlement:
+                        type: string
+                        description: Optional description of whether the viewer's plan includes the title
+                      channel:
+                        type: string
+                        description: Optional partner channel carrying the title
                 count:
                   type: integer
                   description: Number of results returned

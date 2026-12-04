@@ -101,6 +101,7 @@ def serialize_title(title: Title_T, service: Any) -> dict[str, Any]:
     availability = availability_metadata(_data.get("availability")) if isinstance(_data, dict) else None
     date = _data.get("date") if isinstance(_data, dict) else None
     cover_url = _data.get("cover_url") if isinstance(_data, dict) else None
+    series_cover_url = _data.get("series_cover_url") if isinstance(_data, dict) else None
 
     is_episode = isinstance(title, Episode)
     is_song = isinstance(title, Song)
@@ -135,6 +136,8 @@ def serialize_title(title: Title_T, service: Any) -> dict[str, Any]:
                 title.air_date.isoformat() if isinstance(title.air_date, date_) else str(title.air_date)
             )
         result.update(episode_flags(title))
+        if isinstance(series_cover_url, str) and series_cover_url:
+            result["series_cover_url"] = series_cover_url
     if isinstance(title, Song):
         result.update(song_fields(title))
     if isinstance(title, (Episode, Movie)) and getattr(title, "anime", None) is not None:
@@ -282,6 +285,9 @@ def apply_title_fields(title: Title_T, info: dict[str, Any]) -> None:
             setattr(title, key, info[key])
 
     extra = {k: info[k] for k in ("date", "cover_url") if info.get(k) is not None}
+    series_cover_url = info.get("series_cover_url")
+    if isinstance(title, Episode) and isinstance(series_cover_url, str) and series_cover_url:
+        extra["series_cover_url"] = series_cover_url
     availability = availability_metadata(info.get("availability"))
     if availability is not None:
         extra["availability"] = availability

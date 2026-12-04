@@ -90,7 +90,7 @@ from unshackle.core.remote_protocol import (
     coded,
 )
 from unshackle.core.run_plan import session_request
-from unshackle.core.search_result import SearchResult
+from unshackle.core.search_result import OPTIONAL_SEARCH_FIELDS, SearchResult
 from unshackle.core.session import MAX_BACKOFF, record_requests
 from unshackle.core.title_source import HeldKeys, KeyArrival, KeyBatch, TitleSource
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
@@ -1063,7 +1063,12 @@ class RemoteService(TitleSource):
         with malformed_answer("search results"):
             results = [
                 SearchResult(
-                    result["id"], result["title"], result.get("description"), result.get("label"), result.get("url")
+                    result["id"],
+                    result["title"],
+                    result.get("description"),
+                    result.get("label"),
+                    result.get("url"),
+                    **{key: result[key] for key in OPTIONAL_SEARCH_FIELDS if isinstance(result.get(key), str)},
                 )
                 for result in response.get("results") or []
             ]
