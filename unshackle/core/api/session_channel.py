@@ -67,6 +67,8 @@ class SessionChannel:
         self.queue: asyncio.Queue[Any] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.ended = False
+        # approval and login state changes that found no WebSocket: the next attach sends their state, a clear too
+        self.missed: set[ChannelMessage] = set()
 
     @property
     def attached(self) -> bool:
@@ -94,13 +96,13 @@ class SessionChannel:
 
     def approval(self, approval: ApprovalNotice | None) -> None:
         """Send the device approval the remote session shows now, or None once it ends; the bridge keeps it too."""
-        if self.queue is not None:
-            self.send(approval_message(approval))
+        if not self.send(approval_message(approval)):
+            self.missed.add(ChannelMessage.APPROVAL)
 
     def authentication(self, observation: AuthenticationObservation | None) -> None:
         """Send the redacted login lifecycle state, or None once it clears; the bridge keeps it too."""
-        if self.queue is not None:
-            self.send(authentication_message(observation))
+        if not self.send(authentication_message(observation)):
+            self.missed.add(ChannelMessage.AUTHENTICATION)
 
     def end(self) -> None:
         """Close the channel for good, with the close code that tells the client the remote session is gone."""
@@ -111,9 +113,10 @@ class SessionChannel:
         """Attach *ws* until the client or the server closes it.
 
         The client first gets what it missed: the log records after *since*, a drain notice, the prompts and CDM
-        calls the polling routes did not serve, the device approval it shows, where the login stands, then the login
-        state. A log record can come twice; its ``seq`` tells the client. A close frame comes to the read loop only when the client starts the close; the loop of
-        a socket that the server closes, or that the network loses, ends with another message.
+        calls the polling routes did not serve, the device approval it shows and where the login stands (a clear of
+        either that it missed too), then the login state. A log record can come twice; its ``seq`` tells the client.
+        A close frame comes to the read loop only when the client starts the close; the loop of a socket that the
+        server closes, or that the network loses, ends with another message.
         """
         if self.ended:
             await ws.close(code=CHANNEL_SESSION_GONE, message=b"session closed")
@@ -128,10 +131,14 @@ class SessionChannel:
         backlog.append(drain_message(draining))
         bridge = session.input_bridge
         backlog += [ask_message(ask) for ask in (bridge.claim_for_channel() if bridge else [])]
-        if bridge is not None and (approval := bridge.get_pending_approval()) is not None:
-            backlog.append(approval_message(approval))
-        if bridge is not None and (observation := bridge.get_authentication_observation()) is not None:
-            backlog.append(authentication_message(observation))
+        if bridge is not None:
+            # read the bridge first: a change that found no socket has reached missed by the time its lock is free
+            approval, observation = bridge.get_pending_approval(), bridge.get_authentication_observation()
+            missed, self.missed = self.missed, set()
+            if approval is not None or ChannelMessage.APPROVAL in missed:
+                backlog.append(approval_message(approval))
+            if observation is not None or ChannelMessage.AUTHENTICATION in missed:
+                backlog.append(authentication_message(observation))
         backlog.append(status_message(session))
         for message in backlog:
             queue.put_nowait(message)

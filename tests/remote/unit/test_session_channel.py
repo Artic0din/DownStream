@@ -160,6 +160,36 @@ async def test_the_channel_carries_the_device_approval_and_its_end() -> None:
     await serving
 
 
+async def snapshot_on_attach(entry: SessionEntry) -> list[dict[str, Any]]:
+    """What the channel sends a socket that attaches, up to the login state, after which the socket closes."""
+    socket = FakeSocket()
+    serving = asyncio.create_task(entry.channel.serve(socket, entry, 0, False))  # type: ignore[arg-type]
+    status = {"type": "status", "status": "authenticating"}
+    assert await asyncio.to_thread(wait_until, lambda: status in socket.sent, 5)
+    await socket.close()
+    await serving
+    return socket.sent[: socket.sent.index(status)]
+
+
+async def test_a_reattached_channel_clears_what_the_server_cleared_while_detached() -> None:
+    entry = entry_with_logs(0)
+    bridge = entry.input_bridge
+    assert bridge is not None
+    bridge.set_approval(ApprovalNotice("Approve this device", code="AB"))
+    bridge.set_authentication_observation(AuthenticationObservation(AuthenticationState.WAITING, method="pairing"))
+    await snapshot_on_attach(entry)
+
+    bridge.set_approval(None)
+    bridge.set_authentication_observation(None)
+    snapshot = await snapshot_on_attach(entry)
+    assert {"type": "approval", "approval": None} in snapshot
+    assert {"type": "authentication", "authentication": None} in snapshot
+
+    # nothing changed while detached: no clear that could wipe a login state the client recorded itself
+    snapshot = await snapshot_on_attach(entry)
+    assert [m for m in snapshot if m["type"] in ("approval", "authentication")] == []
+
+
 async def test_the_channel_carries_the_login_lifecycle_state() -> None:
     entry = entry_with_logs(0)
     bridge = entry.input_bridge
