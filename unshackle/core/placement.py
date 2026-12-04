@@ -131,26 +131,38 @@ class Placement:
         )
         return sample_name(name, self.title, template_override=self.template_override) if self.sample else name
 
-    def claim(self, folder: Path, stem: str, suffix: str, audio_codec: Audio.Codec | None = None) -> Path:
-        """The final path for ``stem`` and ``suffix`` in ``folder``, which this title then holds."""
+    def claim(
+        self, folder: Path, stem: str, suffix: str, audio_codec: Audio.Codec | None = None, *, tail: str = ""
+    ) -> Path:
+        """The final path for ``stem``, ``tail`` and ``suffix`` in ``folder``, which this title then holds.
+
+        A name over the byte limit loses the end of ``stem`` only: a trailing SAMPLE tag, ``tail``, the audio
+        codec, the counter and ``suffix`` stay, so a path taken twice always gets a new name.
+        """
         folder.mkdir(parents=True, exist_ok=True)
         sep = output_name_separator(self.title, self.template_override)
-        path = folder / fit_utf8_name(stem, suffix)
+        if self.sample and stem.endswith(f"{sep}SAMPLE"):
+            stem, tail = stem.removesuffix(f"{sep}SAMPLE"), f"{sep}SAMPLE{tail}"
+        tag = ""
+        path = folder / fit_utf8_name(stem, f"{tail}{suffix}")
         if audio_codec and path.exists():
-            stem = f"{stem.rstrip()}{sep}{audio_codec.name}"
-            path = folder / fit_utf8_name(stem, suffix)
+            tag = f"{sep}{audio_codec.name}"
+            path = folder / fit_utf8_name(stem.rstrip(), f"{tail}{tag}{suffix}")
         i = 2
         taken = {str(p).casefold() for p in self.used}
         while str(path).casefold() in taken:
-            path = folder / fit_utf8_name(f"{stem.rstrip()}{sep}{i}", suffix)
+            path = folder / fit_utf8_name(stem.rstrip(), f"{tail}{tag}{sep}{i}{suffix}")
             i += 1
         self.used.add(path)
         return path
 
     def track_file(self, folder: Path, track: Any, media_info: MediaInfo, stem: str | None = None) -> Path:
         """The final path of a track file saved on its own, named after ``stem`` or else the title."""
-        stem = track_file_stem(track, stem or self.name(media_info))
-        return self.claim(folder, stem, no_mux_extension(track, track.path, media_info))
+        base = stem or self.name(media_info)
+        suffix = no_mux_extension(track, track.path, media_info)
+        if isinstance(track, Subtitle) and config.subtitle.get("file_name_template"):
+            return self.claim(folder, track_file_stem(track, base), suffix)
+        return self.claim(folder, base, suffix, tail=track_file_suffix(track))
 
 
 def place_output(source: Path, target: Path, policy: str, copy: bool = False) -> Path | None:

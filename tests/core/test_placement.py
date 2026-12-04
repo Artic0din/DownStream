@@ -96,6 +96,27 @@ def test_a_path_taken_twice_gets_a_counter(tmp_path: Path) -> None:
     assert names == ["Some.Movie.2026.mkv", "Some.Movie.2026.2.mkv", "Some.Movie.2026.3.mkv"]
 
 
+def test_a_name_over_the_byte_limit_taken_twice_still_gets_a_counter(tmp_path: Path) -> None:
+    place = placement(tmp_path)
+    stem = "\u5b57" * 84  # 252 UTF-8 bytes, so the name with ".mkv" is over the 255-byte limit
+    first = place.claim(tmp_path, stem, ".mkv")
+    second = place.claim(tmp_path, stem, ".mkv")
+    assert second != first
+    assert second.name.endswith(".2.mkv")
+    assert max(len(p.name.encode()) for p in (first, second)) <= 255
+
+
+def test_a_sample_name_over_the_byte_limit_keeps_its_tags(tmp_path: Path) -> None:
+    title = Movie(id_="movie1", service=type("EXAMPLE", (), {}), name="Long Name " * 30, year=2026)
+    place = placement(tmp_path, title, sample=True)
+    info = MediaInfo(AAC_MP4)
+    output = place.claim(tmp_path, place.name(info), ".mkv")
+    kept = place.track_file(tmp_path, audio(tmp_path / "Audio_a1.mp4", "a1"), info)
+    assert output.name.endswith(".SAMPLE.mkv")
+    assert kept.name.endswith(".SAMPLE.en.AAC.m4a")
+    assert max(len(p.name.encode()) for p in (output, kept)) <= 255
+
+
 def test_a_file_from_an_earlier_run_is_replaced_when_no_codec_tells_them_apart(tmp_path: Path) -> None:
     (tmp_path / "Some.Movie.2026.mkv").touch()
     assert placement(tmp_path).claim(tmp_path, "Some.Movie.2026", ".mkv").name == "Some.Movie.2026.mkv"
