@@ -182,6 +182,15 @@ def test_new_best_quality_downloads_instead_of_skipping(run):
     assert run(height=1080).already_present
 
 
+def test_an_output_skipped_by_the_existing_file_policy_does_not_record(run):
+    run(height=720)
+    assert not run(height=1080, existing_file_policy="skip").completed_files
+    count = len(run.downloads)
+    replaced = run(height=1080, existing_file_policy="replace")
+    assert replaced.completed_files and not replaced.already_present
+    assert len(run.downloads) > count
+
+
 def test_failed_publication_does_not_record(monkeypatch, run):
     # dl publishes each output through placement.place_output
     import unshackle.core.placement as module

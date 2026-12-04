@@ -3089,6 +3089,7 @@ class dl:
                 else:
                     outputs = [(track.path, None) for track in title.tracks.audio if track.path and track.path.exists()]
 
+                all_placed = True  # a receipt says every variant is on disk, so a skipped output blocks it
                 if not skip_mux:
                     for muxed_path, audio_codec in outputs:
                         media_info = MediaInfo.parse(muxed_path)
@@ -3107,6 +3108,7 @@ class dl:
                             record_sidecars=not mux_subtitles,
                         )
                         if not placed:
+                            all_placed = False
                             continue
                         final_path = placed
                         if beside:
@@ -3164,7 +3166,7 @@ class dl:
                 for temp_path in sidecar_original_paths.values():
                     temp_path.unlink(missing_ok=True)
 
-                if archive and receipt_entries and not skip_mux and outputs:
+                if archive and receipt_entries and not skip_mux and outputs and all_placed:
                     archive.record(receipt_entries)
 
                 title_dl_time = time_elapsed_since(dl_start_time)
