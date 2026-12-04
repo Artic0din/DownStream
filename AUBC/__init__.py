@@ -16,17 +16,19 @@ import click
 import requests
 from langcodes import Language
 
-from unshackle.core.manifests import HLS
+from unshackle.core.manifests import DASH, HLS
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.cdm.detect import is_widevine_cdm
+from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
 
 from AUBC.pairing import DevicePairing, LinkedAccount
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
-from provider_http import classify_error, request as provider_request
+from provider_http import ProviderRequestError, classify_error, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -40,13 +42,14 @@ require_positive_int = _PAYLOAD.positive_int
 
 
 class AUBC(Service):
-    """Fetch ABC iview metadata, HLS tracks, and captions."""
+    """Fetch ABC iview metadata, protected DASH or clear HLS tracks, and captions."""
 
     AUTH_METHODS = ("pairing",)
     ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     _sessions = SessionStore.from_config("AUBC")
     SIGNING_KEY = b"android.content.res.Resources"
+    QUALITIES = ("1080", "720", "sd", "sd-low")
     EPISODE_TITLE_RE = re.compile(
         r"^(?:Series\s+|S)(?P<season>\d+)(?:\s+(?:Ep(?:isode)?|E)\s*(?P<number>\d+))?(?:\s+(?P<name>.+))?$",
         re.IGNORECASE,
@@ -70,6 +73,7 @@ class AUBC(Service):
             # let get_titles keep failing closed on it. Colon titles like "Bluey: The Sign"
             # parse with a scheme-shaped prefix and are still free text.
             self.title_type, self.title_id = "query", title
+        self.cdm = ctx.obj.cdm
         super().__init__(ctx)
 
     def authenticate(
@@ -489,30 +493,18 @@ class AUBC(Service):
                 "captions": optional_object(program.get("captions"), "captions"),
             }
         stream_groups = require_object(title_data.get("streams"), "stream groups")
-        hls_streams = next(
-            (
-                require_object(stream_groups[name], f"{name} streams")
-                for name in ("hls-latest", "hls")
-                if name in stream_groups
-            ),
-            None,
-        )
-        if hls_streams is None:
-            raise ValueError("ABC iview returned no HLS streams")
-        manifest_url = next(
-            (
-                self.https_url(hls_streams[quality], "HLS manifest")
-                for quality in ("1080", "720", "sd", "sd-low")
-                if quality in hls_streams and isinstance(hls_streams[quality], str)
-            ),
-            None,
-        )
-        if manifest_url is None:
-            raise ValueError("ABC iview returned no HLS manifest")
-
-        signed_manifest_url = self.sign_manifest_url(manifest_url, title.id)
         language = Language.get(title.language or "en-AU")
-        tracks = HLS.from_url(signed_manifest_url, session=self.session).to_tracks(language=language)
+        try:
+            tracks = self.dash_tracks(stream_groups, title.id, language)
+        except (requests.RequestException, ProviderRequestError, ValueError, SyntaxError) as error:
+            if not {"hls-latest", "hls"} & stream_groups.keys():
+                raise
+            # Transport and parser errors can quote the signed manifest URL; only Molt's own errors are already redacted.
+            reason = error if isinstance(error, ProviderRequestError) else type(error).__name__
+            self.log.warning(f"ABC iview protected DASH is unavailable, using clear HLS: {reason}")
+            tracks = None
+        if tracks is None:
+            tracks = self.hls_tracks(stream_groups, title.id, language)
 
         captions = optional_object(title_data.get("captions"), "captions")
         raw_caption_url = captions.get("src-vtt")
@@ -541,6 +533,137 @@ class AUBC(Service):
                     warn_only=True,
                 )
         return tracks
+
+    def dash_tracks(self, stream_groups: JsonObject, house_number: str, language: Language) -> Tracks | None:
+        # Only the Widevine licence is implemented, so another CDM (or none) takes the clear HLS when offered.
+        if not is_widevine_cdm(self.cdm) and {"hls-latest", "hls"} & stream_groups.keys():
+            return None
+        codecs = self.track_request.codecs
+        # An AVC-only request must not pick the HEVC group the core would then reject.
+        names = ("mpegdash",) if codecs and Video.Codec.HEVC not in codecs else ("mpegdash-h265-cbcs", "mpegdash")
+        groups = [stream_groups[name] for name in names if name in stream_groups]
+        if not groups:
+            return None
+        # A broken group or URL is skipped, so it cannot hide a usable rendition in the other group.
+        quality, manifest_url = next(
+            (
+                (quality, url)
+                for streams in groups
+                if isinstance(streams, dict)
+                for quality in self.QUALITIES
+                if (url := optional_https_url(streams.get(quality))) is not None
+            ),
+            (None, None),
+        )
+        if manifest_url is None:
+            raise ValueError("ABC iview returned no DASH manifest")
+        manifest = DASH.from_url(manifest_url, session=self.session)
+        tracks = manifest.to_tracks(language=language)
+        if quality == "720" and urlsplit(manifest_url).path.endswith("/720.mpd"):
+            tracks = self.probe_1080(manifest_url, manifest, language) or tracks
+        # Fetched here only so a refused key falls back to HLS; it expires in about a minute.
+        self.drm_customdata(house_number)
+        return tracks
+
+    def probe_1080(self, url_720: str, manifest_720: DASH, language: Language) -> Tracks | None:
+        # Some titles list 720p as their best DASH rendition while a full 1080p sibling exists.
+        parsed = urlsplit(url_720)
+        url_1080 = urlunsplit(parsed._replace(path=parsed.path.removesuffix("720.mpd") + "1080.mpd"))
+        try:
+            manifest = DASH.from_url(url_1080, session=self.session)
+            tracks = manifest.to_tracks(language=language)
+        except (requests.RequestException, ValueError, SyntaxError):
+            return None
+        duration = manifest.manifest.get("mediaPresentationDuration")
+        if duration is None or duration != manifest_720.manifest.get("mediaPresentationDuration"):
+            return None
+        return tracks if any(video.height == 1080 for video in tracks.videos) else None
+
+    def hls_tracks(self, stream_groups: JsonObject, house_number: str, language: Language) -> Tracks:
+        hls_streams = next(
+            (
+                require_object(stream_groups[name], f"{name} streams")
+                for name in ("hls-latest", "hls")
+                if name in stream_groups
+            ),
+            None,
+        )
+        if hls_streams is None:
+            raise ValueError("ABC iview returned no HLS streams")
+        manifest_url = next(
+            (
+                self.https_url(hls_streams[quality], "HLS manifest")
+                for quality in self.QUALITIES
+                if quality in hls_streams and isinstance(hls_streams[quality], str)
+            ),
+            None,
+        )
+        if manifest_url is None:
+            raise ValueError("ABC iview returned no HLS manifest")
+
+        signed_manifest_url = self.sign_manifest_url(manifest_url, house_number)
+        return HLS.from_url(signed_manifest_url, session=self.session).to_tracks(language=language)
+
+    def drm_customdata(self, house_number: str) -> str:
+        # The JWT carries only the client ID: a paired account identifier changes neither it nor the key.
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        jwt_response = provider_request(
+            self.session,
+            "POST",
+            self.https_url(endpoints.get("drm_jwt"), "DRM JWT"),
+            service="ABC iview",
+            operation="licence key request",
+            raise_on_outage=True,
+            data={"clientId": require_string(self.config.get("drm_client_id"), "DRM client ID")},
+        )
+        if jwt_response.status_code != 200:
+            raise ValueError("ABC iview refused the DRM key request")
+        jwt = require_string(require_object(jwt_response.json(), "DRM JWT").get("token"), "DRM JWT")
+        key_template = require_string(endpoints.get("drm_key"), "DRM key endpoint")
+        try:
+            key_url = key_template.format(id=house_number)
+        except (KeyError, ValueError):
+            raise ValueError("ABC iview returned an invalid DRM key endpoint") from None
+        key_response = provider_request(
+            self.session,
+            "GET",
+            _PAYLOAD.https_url(
+                key_url,
+                "DRM key",
+                hosts=("api.iview.abc.net.au",),
+                message="ABC iview DRM key URL is not on the approved ABC host",
+            ),
+            service="ABC iview",
+            operation="licence key request",
+            raise_on_outage=True,
+            headers={"Authorization": f"Bearer {jwt}"},
+        )
+        if key_response.status_code != 200:
+            raise ValueError("ABC iview refused the DRM key request")
+        return require_string(require_object(key_response.json(), "DRM key").get("license"), "DRM key")
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
+        response = provider_request(
+            self.session,
+            "POST",
+            _PAYLOAD.https_url(
+                endpoints.get("licence"),
+                "licence",
+                hosts=("widevine.keyos.com",),
+                message="ABC iview licence URL is not on the approved KeyOS host",
+            ),
+            service="ABC iview",
+            operation="licence request",
+            raise_on_outage=True,
+            data=challenge,
+            headers={"customdata": self.drm_customdata(title.id)},
+            # requests strips only Authorization on a cross-host redirect, so the DRM key would follow.
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise ValueError("ABC iview refused the Widevine licence request")
+        return response.content
 
     def sign_manifest_url(self, manifest_url: str, house_number: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")

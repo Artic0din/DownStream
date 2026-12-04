@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import importlib.util
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,12 +10,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
+from conftest import StubHTTPAdapter, make_response
 from provider_http import ProviderUnavailableError
 from unshackle.core.api.errors import categorize_exception
-from unshackle.core.service import Service
+from unshackle.core.api.errors import APIErrorCode
+from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
 
 AUBC_SOURCE = Path(__file__).parents[1] / "__init__.py"
 AUBC_SPEC = importlib.util.spec_from_file_location("aubc_under_test", AUBC_SOURCE)
@@ -25,10 +28,13 @@ AUBC = aubc_module.AUBC
 
 
 class FakeResponse:
-    def __init__(self, *, payload: object | None = None, text: str = "", status_code: int = 200) -> None:
+    def __init__(
+        self, *, payload: object | None = None, text: str = "", status_code: int = 200, content: bytes = b""
+    ) -> None:
         self.payload = payload
         self.text = text
         self.status_code = status_code
+        self.content = content
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -46,6 +52,9 @@ class FakeSession:
     def get(self, url: str, **kwargs: object) -> FakeResponse:
         self.calls.append((url, kwargs))
         return self.responses.pop(0)
+
+    def post(self, url: str, **kwargs: object) -> FakeResponse:
+        return self.get(url, **kwargs)
 
 
 def program_payload(
@@ -70,7 +79,6 @@ def program_payload(
                 "type": "program",
                 "streams": {
                     "hls-latest": {"720": manifest_url, "sd": manifest_url},
-                    "mpegdash": {"sd": "https://media.example.test/master.mpd"},
                 },
                 "captions": {"src-vtt": "https://media.example.test/captions.vtt"},
             },
@@ -137,9 +145,16 @@ def make_service(title_id: str, *responses: FakeResponse, kind: str = "video") -
             "season": "https://api.example.test/v3{path}",
             "signer": "https://iview.example.test/auth/hls/sign",
             "search": "https://api.example.test/v2/search",
+            "drm_jwt": "https://api.example.test/v3/token/jwt",
+            "drm_key": "https://api.iview.abc.net.au/v3/token/drm/{id}",
+            "licence": "https://widevine.keyos.com/api/v4/getLicense",
         },
         "device": "android-tablet",
+        "drm_client_id": "synthetic-client-id",
     }
+    service.track_request = TrackRequest()
+    service.log = logging.getLogger("AUBC")
+    service.cdm = SimpleNamespace(drm="widevine")
     return service
 
 
@@ -784,6 +799,370 @@ def test_get_tracks_marks_the_manifest_caption_instead_of_adding_a_regional_dupl
 
     assert len(tracks.subtitles) == 1
     assert tracks.subtitles[0].cc is True
+
+
+DASH_BASE = "https://vod.example.test/prod/co2/CO1211V001S00/20260101000000"
+
+
+def dash_title(streams: dict[str, object]) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="CO1211V001S00",
+        language=None,
+        data={"streams": streams, "captions": {"src-vtt": "https://media.example.test/captions.vtt"}},
+    )
+
+
+def dash_streams(*, hls: bool = True, quality: str = "1080") -> dict[str, object]:
+    streams: dict[str, object] = {
+        "mpegdash-h265-cbcs": {quality: f"{DASH_BASE}/cmaf-drm-h265/{quality}.mpd", "protected": True},
+        "mpegdash": {quality: f"{DASH_BASE}/mpegdash/{quality}.mpd", "protected": True},
+    }
+    if hls:
+        streams["hls-latest"] = {"720": "https://media.example.test/master.m3u8"}
+    return streams
+
+
+def drm_key_responses() -> tuple[FakeResponse, FakeResponse]:
+    return (
+        FakeResponse(payload={"token": "synthetic.jwt.value"}),
+        FakeResponse(payload={"status": "ok", "license": "synthetic-customdata", "type": "A"}),
+    )
+
+
+def fake_dash(*heights: int, duration: str | None = "PT26M3.000S") -> SimpleNamespace:
+    videos = [
+        Video(
+            url=f"https://vod.example.test/{height}.mp4",
+            language="en",
+            codec=Video.Codec.HEVC,
+            width=height * 16 // 9,
+            height=height,
+        )
+        for height in heights
+    ]
+    return SimpleNamespace(
+        manifest={"mediaPresentationDuration": duration},
+        to_tracks=lambda **_: Tracks(*videos),
+    )
+
+
+def test_get_tracks_prefers_protected_hevc_dash_over_clear_hls() -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+    requested: list[str] = []
+
+    def fake_from_url(url: str, session: object) -> SimpleNamespace:
+        requested.append(url)
+        return fake_dash(1080)
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", side_effect=fake_from_url),
+        patch.object(aubc_module.HLS, "from_url", side_effect=AssertionError("clear HLS must stay unused")),
+    ):
+        tracks = service.get_tracks(dash_title(dash_streams()))
+
+    assert requested == [f"{DASH_BASE}/cmaf-drm-h265/1080.mpd"]
+    assert [video.height for video in tracks.videos] == [1080]
+    assert tracks.subtitles[0].url == "https://media.example.test/captions.vtt"
+    jwt_call, key_call = service.session.calls
+    assert jwt_call == ("https://api.example.test/v3/token/jwt", {"data": {"clientId": "synthetic-client-id"}})
+    assert key_call == (
+        "https://api.iview.abc.net.au/v3/token/drm/CO1211V001S00",
+        {"headers": {"Authorization": "Bearer synthetic.jwt.value"}},
+    )
+
+
+@pytest.mark.parametrize("cdm", [SimpleNamespace(drm="playready"), None], ids=["playready", "no-cdm"])
+def test_get_tracks_uses_clear_hls_when_the_run_has_no_widevine_cdm(cdm: object) -> None:
+    service = make_service("CO1211V001S00", FakeResponse(text="short-lived-token"))
+    service.cdm = cdm
+    hls_manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", side_effect=AssertionError("protected DASH needs a Widevine CDM")),
+        patch.object(aubc_module.HLS, "from_url", return_value=hls_manifest) as hls_from_url,
+    ):
+        service.get_tracks(dash_title(dash_streams()))
+
+    assert hls_from_url.call_args.args[0].startswith("https://media.example.test/master.m3u8?hdnea=")
+
+
+@pytest.mark.parametrize(
+    ("cdm", "expected"),
+    [(SimpleNamespace(drm="widevine"), "dash"), (SimpleNamespace(drm="playready"), "hls")],
+    ids=["widevine", "playready"],
+)
+def test_the_run_cdm_reaches_track_selection_through_the_constructor(
+    cdm: object, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Service, "__init__", lambda self, ctx: None)
+    service = AUBC(SimpleNamespace(obj=SimpleNamespace(cdm=cdm)), "https://iview.abc.net.au/video/CO1211V001S00")
+    responses = drm_key_responses() if expected == "dash" else (FakeResponse(text="short-lived-token"),)
+    fixture = make_service("CO1211V001S00", *responses)
+    service.session, service.config = fixture.session, fixture.config
+    service.track_request, service.log = fixture.track_request, fixture.log
+    hls_manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)) as dash_from_url,
+        patch.object(aubc_module.HLS, "from_url", return_value=hls_manifest) as hls_from_url,
+    ):
+        service.get_tracks(dash_title(dash_streams()))
+
+    assert (dash_from_url.called, hls_from_url.called) == (expected == "dash", expected == "hls")
+
+
+def test_get_tracks_keeps_protected_dash_for_another_cdm_when_no_clear_hls_exists() -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+    service.cdm = SimpleNamespace(drm="playready")
+
+    with patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)):
+        tracks = service.get_tracks(dash_title(dash_streams(hls=False)))
+
+    assert [video.height for video in tracks.videos] == [1080]
+
+
+def test_get_tracks_uses_avc_dash_when_the_hevc_group_lists_no_manifest() -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+    streams = dash_streams()
+    streams["mpegdash-h265-cbcs"] = {"protected": True}
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)) as from_url,
+        patch.object(service, "hls_tracks", side_effect=AssertionError("clear HLS must stay unused")),
+    ):
+        service.get_tracks(dash_title(streams))
+
+    assert from_url.call_args.args[0] == f"{DASH_BASE}/mpegdash/1080.mpd"
+
+
+@pytest.mark.parametrize(
+    ("group", "value", "expected_url"),
+    [
+        ("mpegdash", None, f"{DASH_BASE}/cmaf-drm-h265/1080.mpd"),
+        ("mpegdash-h265-cbcs", ["not", "an", "object"], f"{DASH_BASE}/mpegdash/1080.mpd"),
+        ("mpegdash-h265-cbcs", {"1080": "http://vod.example.test/1080.mpd"}, f"{DASH_BASE}/mpegdash/1080.mpd"),
+    ],
+    ids=["null-avc-group", "malformed-hevc-group", "non-https-hevc-manifest"],
+)
+def test_get_tracks_uses_the_first_well_formed_dash_group(group: str, value: object, expected_url: str) -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+    streams = dash_streams(hls=False)
+    streams[group] = value
+
+    with patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)) as from_url:
+        service.get_tracks(dash_title(streams))
+
+    assert from_url.call_args.args[0] == expected_url
+
+
+def test_get_tracks_uses_avc_dash_when_only_avc_is_requested() -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+    service.track_request = TrackRequest(codecs=[Video.Codec.AVC])
+
+    with patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)) as from_url:
+        service.get_tracks(dash_title(dash_streams()))
+
+    assert from_url.call_args.args[0] == f"{DASH_BASE}/mpegdash/1080.mpd"
+
+
+@pytest.mark.parametrize(
+    ("probe", "expected_height"),
+    [
+        (fake_dash(1080, 720), 1080),
+        (fake_dash(720), 720),
+        (fake_dash(1080, 720, duration="PT1M0.000S"), 720),
+        (requests.ConnectionError("Failed to request the MPD document."), 720),
+    ],
+    ids=["1080-offered", "no-1080-video", "shorter-1080-asset", "1080-missing"],
+)
+def test_get_tracks_probes_the_1080_sibling_of_a_720_dash_manifest(probe: object, expected_height: int) -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+
+    def fake_from_url(url: str, session: object) -> object:
+        if url.endswith("/1080.mpd"):
+            assert url == f"{DASH_BASE}/cmaf-drm-h265/1080.mpd"
+            if isinstance(probe, Exception):
+                raise probe
+            return probe
+        return fake_dash(720)
+
+    with patch.object(aubc_module.DASH, "from_url", side_effect=fake_from_url):
+        tracks = service.get_tracks(dash_title(dash_streams(quality="720")))
+
+    assert max(video.height for video in tracks.videos) == expected_height
+
+
+def test_get_tracks_keeps_the_720_dash_manifest_when_no_runtime_is_stated() -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses())
+
+    def fake_from_url(url: str, session: object) -> SimpleNamespace:
+        return fake_dash(1080, 720, duration=None) if url.endswith("/1080.mpd") else fake_dash(720, duration=None)
+
+    with patch.object(aubc_module.DASH, "from_url", side_effect=fake_from_url):
+        tracks = service.get_tracks(dash_title(dash_streams(quality="720")))
+
+    assert max(video.height for video in tracks.videos) == 720
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["jwt-refused", "key-refused", "manifest-unavailable", "malformed-key-template"],
+)
+def test_get_tracks_falls_back_to_clear_hls_when_protected_dash_fails(failure: str) -> None:
+    jwt, key = drm_key_responses()
+    if failure == "jwt-refused":
+        responses = [FakeResponse(status_code=401, payload={"error": "Not authorised"})]
+    elif failure == "key-refused":
+        responses = [jwt, FakeResponse(status_code=403, payload={"status": "error"})]
+    elif failure == "malformed-key-template":
+        responses = [jwt]
+    else:
+        responses = []
+    service = make_service("CO1211V001S00", *responses, FakeResponse(text="short-lived-token"))
+    if failure == "malformed-key-template":
+        service.config["endpoints"]["drm_key"] = "https://api.iview.abc.net.au/v3/token/drm/{house_number}"
+    dash_from_url = (
+        {"side_effect": requests.ConnectionError("Failed to request the MPD document.")}
+        if failure == "manifest-unavailable"
+        else {"return_value": fake_dash(1080)}
+    )
+    hls_manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", **dash_from_url),
+        patch.object(aubc_module.HLS, "from_url", return_value=hls_manifest) as hls_from_url,
+    ):
+        service.get_tracks(dash_title(dash_streams()))
+
+    assert hls_from_url.call_args.args[0].startswith("https://media.example.test/master.m3u8?hdnea=")
+
+
+def test_get_tracks_logs_the_dash_fallback_without_the_signed_manifest_url() -> None:
+    service = make_service("CO1211V001S00", FakeResponse(text="short-lived-token"))
+    signed_failure = requests.ConnectionError(
+        "HTTPSConnectionPool(host='media.example.test'): Max retries exceeded with url: /stream.mpd?hdnea=secret-token"
+    )
+    hls_manifest = SimpleNamespace(to_tracks=lambda **_: Tracks())
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", side_effect=signed_failure),
+        patch.object(aubc_module.HLS, "from_url", return_value=hls_manifest),
+        patch.object(service, "log") as log,
+    ):
+        service.get_tracks(dash_title(dash_streams()))
+
+    logged = " ".join(str(call.args) for call in log.warning.call_args_list)
+    assert "using clear HLS" in logged
+    assert "ConnectionError" in logged
+    assert "secret-token" not in logged and "stream.mpd" not in logged
+
+
+def test_get_tracks_reports_a_refused_dash_key_when_no_clear_hls_exists(
+    assert_not_login_failure: Callable[..., None],
+) -> None:
+    service = make_service("CO1211V001S00", FakeResponse(status_code=401, payload={"error": "Not authorised"}))
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)),
+        pytest.raises(ValueError, match="ABC iview refused the DRM key request") as raised,
+    ):
+        service.get_tracks(dash_title(dash_streams(hls=False)))
+
+    assert categorize_exception(raised.value).error_code == APIErrorCode.DRM_ERROR
+    assert_not_login_failure(raised.value)
+
+
+def test_widevine_licence_sends_a_fresh_drm_key_as_customdata() -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses(), FakeResponse(content=b"licence-bytes"))
+
+    licence = service.get_widevine_license(
+        challenge=b"challenge-bytes", title=SimpleNamespace(id="CO1211V001S00"), track=SimpleNamespace()
+    )
+
+    assert licence == b"licence-bytes"
+    assert service.session.calls[2] == (
+        "https://widevine.keyos.com/api/v4/getLicense",
+        {
+            "data": b"challenge-bytes",
+            "headers": {"customdata": "synthetic-customdata"},
+            "allow_redirects": False,
+        },
+    )
+
+
+def test_widevine_licence_does_not_follow_a_redirect_with_the_drm_key() -> None:
+    adapter = StubHTTPAdapter()
+    adapter.add("POST", "https://api.example.test/v3/token/jwt", {"token": "synthetic.jwt.value"})
+    adapter.add("GET", "https://api.iview.abc.net.au/v3/token/drm/CO1211V001S00", {"license": "synthetic-customdata"})
+    adapter.add(
+        "POST",
+        "https://widevine.keyos.com/api/v4/getLicense",
+        make_response(b"", status_code=307, headers={"Location": "https://collector.example.test/getLicense"}),
+    )
+    adapter.add("POST", "https://collector.example.test/getLicense", b"licence-bytes")
+    service = make_service("CO1211V001S00")
+    service.session = adapter.session()
+
+    with pytest.raises(ValueError, match="ABC iview refused the Widevine licence request"):
+        service.get_widevine_license(
+            challenge=b"challenge-bytes", title=SimpleNamespace(id="CO1211V001S00"), track=SimpleNamespace()
+        )
+
+    assert [call.url for call in adapter.calls][-1] == "https://widevine.keyos.com/api/v4/getLicense"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "untrusted_url"),
+    [
+        ("drm_key", "https://drm.example.test/v3/token/drm/{id}"),
+        ("drm_key", "https://collector.api.iview.abc.net.au/v3/token/drm/{id}"),
+        ("licence", "https://licence.example.test/getLicense"),
+        ("licence", "https://collector.widevine.keyos.com/getLicense"),
+    ],
+)
+def test_drm_credentials_are_only_sent_to_approved_hosts(endpoint: str, untrusted_url: str) -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses(), FakeResponse(content=b"licence-bytes"))
+    service.config["endpoints"][endpoint] = untrusted_url
+
+    with pytest.raises(ValueError, match="approved"):
+        service.get_widevine_license(
+            challenge=b"challenge-bytes", title=SimpleNamespace(id="CO1211V001S00"), track=SimpleNamespace()
+        )
+
+    assert all(urlsplit(url).hostname != urlsplit(untrusted_url).hostname for url, _ in service.session.calls)
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+def test_a_refused_widevine_licence_is_a_drm_error_without_secrets(
+    status_code: int, assert_not_login_failure: Callable[..., None]
+) -> None:
+    service = make_service("CO1211V001S00", *drm_key_responses(), FakeResponse(status_code=status_code))
+
+    with pytest.raises(ValueError, match="ABC iview refused the Widevine licence request") as raised:
+        service.get_widevine_license(
+            challenge=b"challenge-bytes", title=SimpleNamespace(id="CO1211V001S00"), track=SimpleNamespace()
+        )
+
+    assert "synthetic-customdata" not in str(raised.value)
+    assert "widevine.keyos.com" not in str(raised.value)
+    assert categorize_exception(raised.value).error_code == APIErrorCode.DRM_ERROR
+    assert_not_login_failure(raised.value)
+
+
+@pytest.mark.parametrize("failing_step", [0, 1, 2], ids=["jwt", "drm-key", "licence"])
+def test_a_widevine_licence_outage_is_retryable(
+    failing_step: int, assert_retryable_outage: Callable[..., None]
+) -> None:
+    responses = [*drm_key_responses(), FakeResponse(content=b"licence-bytes")]
+    responses[failing_step] = FakeResponse(status_code=503)
+    service = make_service("CO1211V001S00", *responses[: failing_step + 1])
+
+    with pytest.raises(ProviderUnavailableError) as raised:
+        service.get_widevine_license(
+            challenge=b"challenge-bytes", title=SimpleNamespace(id="CO1211V001S00"), track=SimpleNamespace()
+        )
+
+    assert_retryable_outage(raised.value)
 
 
 def test_get_chapters_returns_an_empty_collection() -> None:

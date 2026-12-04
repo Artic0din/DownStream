@@ -60,7 +60,7 @@ When developing locally, use the absolute path to your checkout instead.
 | --- | --- | --- | --- | --- | --- | --- |
 | `AMZN` | Amazon Prime Video | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `ATVP` | Apple TV+ | ✗ | ✓ | ✗ | ✓ | ✗ |
-| `AUBC` | ABC iview | ✗ | ✗ | ✓ | ✗ | ✗ |
+| `AUBC` | ABC iview | ✓ | ✗ | ✓ | ✗ | ✗ |
 | `BINGE` | Binge | ✓ | ✗ | ✓ | ✗ | ✗ |
 | `DSNP` | Disney+ | ✓ | ✓ | ✓ | ✗ | ✓ |
 | `HAYU` | Hayu | ✓ | ✗ | ✓ | ✓ | ✗ |
@@ -219,6 +219,8 @@ services:
 The first authenticated run displays a code to enter at <https://abc.net.au/linktv>.
 AUBC stores only the linked device and account identifiers with mode `0600`, checks the link before each run, and starts a new pairing after the account remotely unlinks the device.
 ABC currently disables its newer OIDC device-linking flow for the production Android TV app, so this active flow has no renewable OAuth token.
+Playback uses ABC's Widevine-protected DASH, preferring HEVC, and needs a Widevine CDM; its DRM key comes from an anonymous token, so the link does not change it.
+AUBC falls back to clear HLS when a title has no DASH stream, or when its DASH manifest or DRM key request fails.
 Search continues to work without signing in.
 
 ### SBS

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Made ABC iview download Widevine-protected DASH, preferring HEVC and trying a 1080p rendition when a title lists only 720p, and fall back to clear HLS when a title has no DASH stream or its DASH manifest or DRM key request fails (#601).
 - Added SBS On Demand intro and closing-credits chapters from the opening- and closing-credits markers in the playback reply (#561).
 - Made SBS On Demand search also return standalone movies and TV programmes, each linking to a watch page that downloads as a movie, while news series, pages and live streams stay out of the results (#607).
 - Added an optional Amazon Prime Video profile index for paired playback, while keeping the default profile when it is unset (#577).
