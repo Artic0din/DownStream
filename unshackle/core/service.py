@@ -19,7 +19,7 @@ from rich.rule import Rule
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config
 from unshackle.core.approval import ApprovalNotice, format_approval_expiry
-from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState, AuthMethod
 from unshackle.core.console import console, prompt_user, publish_authentication, show_approval, show_qr
 from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
@@ -149,9 +149,9 @@ class Service(TitleSource):
     ANONYMOUS_SEARCH: bool = False  # search() needs no login; a search then skips cookies and authenticate().
     # vault namespace override; when set, key vault read/write uses this tag instead of the service's own.
     VAULT_TAG: str | None = None
-    # Auth methods the service accepts ("cookies"/"credentials"); when None the REST /services
-    # endpoint infers them from authenticate().
-    AUTH_METHODS: tuple[str, ...] | None = None
+    # Auth methods the service accepts ("cookies", "credentials", "pairing"); when None the REST /services
+    # endpoint infers cookies or credentials from authenticate(). Pairing is never inferred: declare it.
+    AUTH_METHODS: tuple[AuthMethod, ...] | None = None
     # Config keys a remote client may supply for a session its own device licenses (a device identity
     # such as an ESN); the server's own values for these keys are withheld from that session.
     CLIENT_CONFIG: tuple[str, ...] = ()
