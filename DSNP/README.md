@@ -31,7 +31,7 @@ User setup: [README](../README.md#dsnp).
    It posts `resource_id` as `playbackId` to `playback`, caches the reply in `self._playback`, parses the `complete` `url` with `HLS.from_url` and `to_tracks`, and runs `_align_title_language` (#302) with no segment filter.
 4. **Licence.** `get_widevine_license` posts raw `challenge` bytes to `license` with `_auth_headers` and `application/octet-stream`.
    `get_playready_license` posts raw `challenge` bytes to `license_playready` with `_auth_headers`, `Content-Type` `text/xml`, `Accept`, and `SOAPAction` (#137).
-5. **Chapters.** `get_chapters` reads `editorial` markers cached in `self._playback` and maps `recap_start`, `recap_end`, `intro_start`, `intro_end`, `up_next`, and `tag_start` by integer `offsetMillis` into sorted `Chapters`, closing `Recap` and `Intro` with unnamed `None` markers (#332).
+5. **Chapters.** `get_chapters` reads `editorial` markers cached in `self._playback` and maps `recap_start`, `recap_end`, `intro_start`, `intro_end`, `FFEC` (or `up_next` when `FFEC` is missing), and `tag_start` by integer `offsetMillis` into sorted `Chapters`, closing `Recap` and `Intro` with unnamed `None` markers; the older `FFEI` and `LFEI` labels stand in for `intro_start` and `intro_end` only when those are missing (#332).
 6. **Search.** `search` (`ANONYMOUS_SEARCH` is not set) queries `search` (`queryType` `ge`) with `_auth_headers`, drops untitled or multi-entity items (#148), deduplicates across containers, and yields `SearchResult` items via `make_search_result` (#147, #547).
 
 ## Title references

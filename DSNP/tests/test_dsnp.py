@@ -2245,6 +2245,75 @@ def test_get_chapters_keeps_a_named_start_when_an_end_shares_its_offset() -> Non
     ]
 
 
+@pytest.mark.parametrize(
+    "editorial",
+    [
+        [{"label": "FFEC", "offsetMillis": 5_462_000}],
+        [
+            {"label": "FFEC", "offsetMillis": 5_462_000},
+            {"label": "up_next", "offsetMillis": 6_088_000},
+            {"label": "LFEC", "offsetMillis": 6_300_000},
+        ],
+        [
+            {"label": "up_next", "offsetMillis": 5_462_000},
+            {"label": "FFEC", "offsetMillis": 5_462_000},
+        ],
+        [
+            {"label": "FFEC", "offsetMillis": -1},
+            {"label": "up_next", "offsetMillis": 5_462_000},
+        ],
+    ],
+    ids=["ffec-only", "ffec-before-up-next", "ffec-equals-up-next", "negative-ffec-falls-back"],
+)
+def test_get_chapters_starts_credits_at_the_first_end_credits_frame(editorial: list[dict[str, object]]) -> None:
+    service = service_with(FakeSession({}))
+    title = Movie(id_="movie-title", service=DSNP, name="Movie", data={})
+    service._playback["movie-title"] = {"stream": {"editorial": editorial}}
+
+    assert [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(title)] == [
+        ("00:00:00.000", None),
+        ("01:31:02.000", "Credits"),
+    ]
+
+
+def test_get_chapters_takes_the_intro_from_older_labels_only_when_newer_ones_are_missing() -> None:
+    service = service_with(FakeSession({}))
+    series = Movie(id_="series-episode", service=DSNP, name="Episode", data={})
+    service._playback["series-episode"] = {
+        "stream": {
+            "editorial": [
+                {"label": "FFEI", "offsetMillis": 62_000},
+                {"label": "intro_start", "offsetMillis": 62_000},
+                {"label": "intro_end", "offsetMillis": 90_000},
+                {"label": "LFEI", "offsetMillis": 91_500},
+                {"label": "FFEC", "offsetMillis": 1_400_000},
+                {"label": "up_next", "offsetMillis": 1_422_000},
+            ]
+        }
+    }
+    older_only = Movie(id_="older-only", service=DSNP, name="Episode", data={})
+    service._playback["older-only"] = {
+        "stream": {
+            "editorial": [
+                {"label": "FFEI", "offsetMillis": 62_000},
+                {"label": "LFEI", "offsetMillis": 91_500},
+            ]
+        }
+    }
+
+    assert [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(series)] == [
+        ("00:00:00.000", None),
+        ("00:01:02.000", "Intro"),
+        ("00:01:30.000", None),
+        ("00:23:20.000", "Credits"),
+    ]
+    assert [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(older_only)] == [
+        ("00:00:00.000", None),
+        ("00:01:02.000", "Intro"),
+        ("00:01:31.500", None),
+    ]
+
+
 def test_get_tracks_rejects_empty_playback_sources() -> None:
     playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
     session = FakeSession({("POST", playback_url): FakeResponse(payload={"stream": {"sources": []}})})

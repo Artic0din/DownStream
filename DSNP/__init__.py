@@ -627,22 +627,31 @@ class DSNP(Service):
         stream = require_object(playback.get("stream"), "playback stream")
         editorial = stream.get("editorial", [])
         # An end marker has no name: it closes the named chapter before it.
-        names: dict[str, str | None] = {
-            "recap_start": "Recap",
-            "recap_end": None,
-            "intro_start": "Intro",
-            "intro_end": None,
-            "up_next": "Credits",
-            "tag_start": "Tag",
-        }
-        markers: dict[int, str | None] = {}
+        # Each chapter uses its first label present: FFEC (first frame of end
+        # credits) comes before up_next, and FFEI/LFEI mirror the intro labels.
+        chapters: tuple[tuple[str | None, tuple[str, ...]], ...] = (
+            ("Recap", ("recap_start",)),
+            (None, ("recap_end",)),
+            ("Intro", ("intro_start", "FFEI")),
+            (None, ("intro_end", "LFEI")),
+            ("Credits", ("FFEC", "up_next")),
+            ("Tag", ("tag_start",)),
+        )
+        offsets: dict[str, list[int]] = {}
         for value in require_list(editorial, "editorial markers"):
             marker = require_object(value, "editorial marker")
             label = optional_string(marker.get("label"))
-            milliseconds = optional_int(marker.get("offsetMillis"))
-            if label in names and milliseconds is not None:
+            milliseconds = _optional_int(marker.get("offsetMillis"), allow_str=True, minimum=0)
+            if label is not None and milliseconds is not None:
+                offsets.setdefault(label, []).append(milliseconds)
+        markers: dict[int, str | None] = {}
+        for name, labels in chapters:
+            label = next((label for label in labels if label in offsets), None)
+            if label is None:
+                continue
+            for milliseconds in offsets[label]:
                 if markers.get(milliseconds) is None:
-                    markers[milliseconds] = names[label]
+                    markers[milliseconds] = name
         return Chapters(Chapter(milliseconds, markers[milliseconds]) for milliseconds in sorted(markers))
 
     def get_widevine_license(

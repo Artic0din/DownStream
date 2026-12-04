@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Made Disney+ start the Credits chapter at the first frame of the end credits instead of at the later Up Next prompt, and take the intro from Disney+'s older intro labels when the newer ones are missing (#580).
 - Added Widevine licensing to Apple TV+, so a Widevine device (`.wvd`) can now download Apple TV+ titles alongside the existing PlayReady support (#603).
 - Made ABC iview download Widevine-protected DASH, preferring HEVC and trying a 1080p rendition when a title lists only 720p, and fall back to clear HLS when a title has no DASH stream or its DASH manifest or DRM key request fails (#601).
 - Added SBS On Demand intro and closing-credits chapters from the opening- and closing-credits markers in the playback reply (#561).
