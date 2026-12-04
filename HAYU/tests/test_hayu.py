@@ -2948,6 +2948,17 @@ def test_search_result_id_opens_the_show(monkeypatch: pytest.MonkeyPatch) -> Non
     assert [title.id for title in titles] == ["30034472282"]
 
 
+@pytest.mark.parametrize("query", ["1883", "29518376363", "below deck"])
+def test_free_text_stays_a_search_query(monkeypatch: pytest.MonkeyPatch, query: str) -> None:
+    # A show named "1883" must not open whichever show has id 1883; search results carry URLs instead.
+    monkeypatch.setattr("HAYU.Service.__init__", lambda *_: None)
+    service = HAYU(click.Context(HAYU.cli), query)
+
+    assert (service.content_type, service.content_id) == ("query", query)
+    with pytest.raises(ValueError, match="not a search query"):
+        service.get_titles()
+
+
 def test_search_returns_nothing_for_a_query_without_shows() -> None:
     service = make_service(
         {
