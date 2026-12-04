@@ -1033,6 +1033,22 @@ const source = [
   pick(services, /^const AUTH_METHOD_NAMES = .*?;$/m),
   pick(services, /^const AUTH_FAILURE_LABELS = .*?;$/m),
   pick(services, /^function authenticationLabel\(.*?^\}/ms),
+  pick(services, /^const setupKey = .*$/m),
+  pick(services, /^const SIGN_IN_ACTIVE = .*$/m),
+  pick(services, /^const SIGN_IN_FINISHED = .*$/m),
+  pick(services, /^let setupSeq = .*$/m),
+  pick(services, /^let setupListSeq = .*$/m),
+  pick(services, /^const setupAction = .*$/m),
+  pick(services, /^const setupRequested = .*$/m),
+  pick(services, /^const setupStartPending = .*$/m),
+  pick(services, /^const setupObserved = .*$/m),
+  pick(services, /^const setupAuthCutoff = .*$/m),
+  pick(services, /^const setupActiveCleared = .*$/m),
+  pick(services, /^function setupEntry\(.*?^\}/ms),
+  pick(services, /^function setupState\(.*?^\}/ms),
+  pick(services, /^function setupSuperseded\(.*?^\}/ms),
+  pick(services, /^function takeSetups\(.*?^\}/ms),
+  pick(services, /^function takeSetup\(.*?^\}/ms),
   pick(services, /^async function startServiceAuthentication\(.*?^\}/ms),
   pick(services, /^async function cancelServiceAuthentication\(.*?^\}/ms),
   pick(services, /^function signInCounts\(.*?^\}/ms),
@@ -1046,6 +1062,7 @@ const source = [
   pick(services, /^function serviceModels\(.*?^\}/ms),
   pick(services, /^function renderServices\(.*?^\}/ms),
   pick(services, /^function revealService\(.*?^\}/ms),
+  pick(services, /^async function loadServices\(.*?^\}/ms),
   pick(services, /^function needingText\(.*?^\}/ms),
   pick(services, /^function paintServicesBadge\(.*?^\}/ms),
   pick(services, /^let servicesCookiesAsked = .*$/m),
@@ -1130,6 +1147,7 @@ const box = {
   toast() {},
   renderSonarrState() {},
   renderUnshackleState() {},
+  paintLights() {},
   paintServers() {},
   paintSonarrs() {},
   api: async () => ({ running: 0, queued: 0, authentication: [], authentication_setups: [setup] }),
@@ -1520,6 +1538,43 @@ const promptState = (input) => {
     console.log(JSON.stringify({ hulu: hulu.map((button) => button.textContent), open, opened,
       noFolder: buttons("sv-HULU").map((button) => button.textContent) }));
   }
+  if (scenario.race) {  // a step names a request to send, or answers an earlier one by its index (null: it failed)
+    const send = { busy: () => box.refreshBusy(), status: () => box.refreshHealth(), load: () => box.loadServices(),
+      start: () => box.startServiceAuthentication("PAIRED", ""), cancel: () => box.cancelServiceAuthentication("PAIRED", "") };
+    const statusBody = (setups) => ({ authentication: { PAIRED: { service: "PAIRED", state: "needs_user_action" } },
+      authentication_methods: { PAIRED: ["pairing"] }, authentication_setups: setups, unshackle: { ok: false }, sonarr: {}, servers: [], sonarrs: [] });
+    const answer = {
+      busy: (setups) => ({ running: 0, queued: 0, authentication: [], authentication_setups: setups }),
+      status: statusBody,
+      load: statusBody,
+      start: (setup) => setup,
+      cancel: (setup) => setup,
+    };
+    const requests = [], labels = [], toasts = [];
+    box.toast = (message, error) => toasts.push([message, !!error]);
+    box.S.authenticationSetups = scenario.shown;
+    box.renderServices();
+    for (const step of scenario.race) {
+      if (typeof step === "string") {
+        const request = { kind: step };
+        box.api = (path) => {
+          if (step === "load" && path === "/api/cookies") return Promise.resolve({ folder: "/cookies", files: {} });
+          if (step === "load" && path === "/api/service-checks") return Promise.resolve({ services: {} });
+          return new Promise((resolve, reject) => Object.assign(request, { resolve, reject }));
+        };
+        request.done = send[step]();
+        requests.push(request);
+        continue;
+      }
+      const [index, value] = step, request = requests[index];
+      if (value === null) request.reject(new Error("Unshackle did not answer"));
+      else request.resolve(answer[request.kind](value));
+      await request.done;
+      const row = find(nodes["#sv-list"], (node) => node.id === "sv-PAIRED") || nodes["#sv-list"];
+      labels.push(find(row, (node) => node.className === "sv-label").textContent);
+    }
+    console.log(JSON.stringify(scenario.toasts ? { labels, toasts } : labels));
+  }
 })().catch((error) => { console.error(error); process.exit(1); });
 """
 
@@ -1619,6 +1674,139 @@ def test_cancelled_authentication_is_rendered_until_the_next_refresh():
         "cancelled": "Sign-in cancelled",
         "refreshed": "Sign-in needed",
     }
+
+
+STARTED = {"service": "PAIRED", "backend": "", "state": "authenticating"}
+WAITING = {"service": "PAIRED", "backend": "", "state": "waiting", "method": "pairing", "prompt": "Approval response"}
+SIGNED_IN = {"service": "PAIRED", "backend": "", "state": "authenticated", "method": "pairing"}
+CANCELLED = {"service": "PAIRED", "backend": "", "state": "cancelled", "method": "pairing"}
+ERRORED = {"service": "PAIRED", "backend": "", "state": "error", "failure": "network"}
+APP_ERRORED = {"service": "PAIRED", "backend": "", "state": "error", "failure": "application"}
+TIMED_OUT = {"service": "PAIRED", "backend": "", "state": "timed_out", "method": "pairing"}
+OTHER_WAITING = {"service": "OTHER", "backend": "", "state": "waiting", "method": "pairing", "prompt": "Other prompt"}
+
+
+def sign_in_race(shown, *steps, toasts=False):
+    """The sign-in row's label after each answer, with requests sent and answered in the order of `steps`."""
+    return run_authentication_ui({"race": steps, "shown": shown, "toasts": toasts})
+
+
+def test_a_status_answer_asked_before_sign_in_does_not_bring_the_button_back():
+    assert sign_in_race([], "status", "start", [1, STARTED], [0, []]) == ["Signing in", "Signing in"]
+
+
+@pytest.mark.parametrize("poll", ["busy", "status", "load"])
+@pytest.mark.parametrize("action, shown, answer, label", [
+    ("start", [], STARTED, "Signing in"),
+    ("cancel", [WAITING], CANCELLED, "Sign-in cancelled"),
+])
+def test_a_poll_asked_while_a_sign_in_action_is_on_its_way_does_not_undo_its_answer(poll, action, shown, answer, label):
+    assert sign_in_race(shown, action, poll, [0, answer], [1, shown]) == [label, label]
+
+
+@pytest.mark.parametrize("steps, labels", [
+    (["start", "busy", [1, [SIGNED_IN]], [0, STARTED]], ["Signed in with pairing", "Signed in with pairing"]),
+    (["start", "busy", [1, [SIGNED_IN]], "busy", [2, []], [0, STARTED]], ["Signed in with pairing", "Sign-in needed", "Sign-in needed"]),
+    (["cancel", "busy", [1, [CANCELLED]], "busy", [2, []], [0, CANCELLED]], ["Sign-in cancelled", "Sign-in needed", "Sign-in needed"]),
+    (["cancel", "busy", [1, [SIGNED_IN]], "busy", [2, []], [0, CANCELLED]], ["Signed in with pairing", "Sign-in needed", "Sign-in needed"]),
+    (["busy", "cancel", [0, [SIGNED_IN]], "busy", [2, []], [1, CANCELLED]], ["Signed in with pairing", "Sign-in needed", "Sign-in needed"]),
+    (["busy", "cancel", [0, [TIMED_OUT]], "busy", [2, []], [1, CANCELLED]], ["Pairing timed out", "Sign-in needed", "Sign-in needed"]),
+    (["busy", "cancel", [0, [CANCELLED]], "busy", [2, []], [1, CANCELLED]], ["Sign-in cancelled", "Sign-in needed", "Sign-in needed"]),
+])
+def test_a_late_sign_in_answer_does_not_show_a_finished_attempt_running(steps, labels):
+    assert sign_in_race([], *steps) == labels
+
+
+def test_one_time_authenticated_poll_is_not_dropped_while_attempt_is_active():
+    assert sign_in_race([], "status", "busy", [1, [WAITING]], [0, [SIGNED_IN]]) == ["Waiting for pairing approval", "Signed in with pairing"]
+    assert sign_in_race([], "start", "busy", [0, STARTED], [1, [SIGNED_IN]]) == ["Signing in", "Signed in with pairing"]
+    assert sign_in_race([WAITING], "status", "busy", [1, []], [0, [SIGNED_IN]]) == ["Sign-in needed", "Signed in with pairing"]
+    assert sign_in_race([ERRORED], "status", "busy", [1, []], [0, [SIGNED_IN]]) == ["Sign-in needed", "Signed in with pairing"]
+    assert sign_in_race([], "status", "busy", [0, [SIGNED_IN]], [1, [WAITING]]) == ["Signed in with pairing", "Signed in with pairing"]
+    assert sign_in_race([WAITING], "status", "cancel", "start", [1, CANCELLED], [2, STARTED], [0, [SIGNED_IN]]) == [
+        "Sign-in cancelled", "Signing in", "Signing in",
+    ]
+    # Round-4 3-way+ race permutations:
+    # 1. Old authenticated held across cancel + empty poll + new start + waiting poll must not complete the new attempt
+    assert sign_in_race([WAITING], "status", "cancel", "busy", [2, []], "start", "busy", [4, [WAITING]], [0, [SIGNED_IN]]) == [
+        "Sign-in needed", "Waiting for pairing approval", "Waiting for pairing approval",
+    ]
+    # 2. Poll dispatched before Start replies delivering timed_out while Cancel is in flight wins over delayed Cancel
+    assert sign_in_race([], "start", "busy", [0, STARTED], "cancel", [1, [TIMED_OUT]], "busy", [3, []], [2, CANCELLED]) == [
+        "Signing in", "Pairing timed out", "Sign-in needed", "Sign-in needed",
+    ]
+    # 3. status, load, and busy all sent before any reply: status(authenticated) -> load([]) -> busy(waiting/error) stays cleared
+    assert sign_in_race([], "status", "load", "busy", [0, [SIGNED_IN]], [1, []], [2, [WAITING]]) == [
+        "Signed in with pairing", "Sign-in needed", "Sign-in needed",
+    ]
+    assert sign_in_race([], "status", "busy", [0, [SIGNED_IN]], [1, [ERRORED]]) == [
+        "Signed in with pairing", "Signed in with pairing",
+    ]
+    # 4. Newer empty poll overtaking one-time authenticated while Start is still pending keeps Signed in
+    assert sign_in_race([], "start", "status", "busy", [2, []], [1, [SIGNED_IN]], [0, STARTED]) == [
+        "Sign-in needed", "Signed in with pairing", "Signed in with pairing",
+    ]
+    # 5. Cancel succeeding while Retry is pending and then failing keeps "Sign-in cancelled"
+    assert sign_in_race([ERRORED], "cancel", "start", [0, CANCELLED], [1, None]) == [
+        "Sign-in cancelled", "Sign-in cancelled",
+    ]
+    # 6. Retry from error state is not suppressed if an in-flight poll reports the previous attempt's timeout first
+    assert sign_in_race([ERRORED], "start", "busy", [1, [TIMED_OUT]], [0, STARTED]) == [
+        "Pairing timed out", "Signing in",
+    ]
+    # 7. One-time timed_out result consumed by an earlier poll survives a newer empty poll
+    assert sign_in_race([WAITING], "status", "busy", [1, []], [0, [TIMED_OUT]]) == [
+        "Sign-in needed", "Pairing timed out",
+    ]
+
+
+@pytest.mark.parametrize("poll", ["busy", "status", "load"])
+def test_a_poll_that_misses_an_in_flight_action_does_not_discard_its_answer(poll):
+    assert sign_in_race([], "start", poll, [1, [OTHER_WAITING]], [0, STARTED]) == ["Sign-in needed", "Signing in"]
+    assert sign_in_race([WAITING], "cancel", poll, [1, [WAITING]], [0, CANCELLED]) == ["Waiting for pairing approval", "Sign-in cancelled"]
+
+
+@pytest.mark.parametrize("older, newer", [("status", "busy"), ("busy", "status"), ("busy", "busy"), ("load", "busy")])
+def test_of_two_polls_answered_in_reverse_the_later_asked_one_decides(older, newer):
+    assert sign_in_race([], older, newer, [1, [WAITING]], [0, []]) == ["Waiting for pairing approval"] * 2
+
+
+@pytest.mark.parametrize("steps, labels", [
+    (["start", "cancel", [1, CANCELLED], [0, STARTED]], ["Sign-in cancelled", "Sign-in cancelled"]),
+    (["start", "cancel", [0, STARTED], [1, CANCELLED]], ["Signing in", "Sign-in cancelled"]),
+    (["cancel", "start", [1, STARTED], [0, CANCELLED]], ["Signing in", "Signing in"]),
+    (["cancel", "start", [0, CANCELLED], [1, STARTED]], ["Sign-in cancelled", "Signing in"]),
+])
+def test_overlapping_start_and_cancel_always_end_on_the_later_action(steps, labels):
+    assert sign_in_race([ERRORED], *steps) == labels
+
+
+def test_superseded_action_failure_does_not_toast_after_a_newer_success():
+    assert sign_in_race([ERRORED], "start", "cancel", [1, CANCELLED], [0, None], toasts=True) == {
+        "labels": ["Sign-in cancelled", "Sign-in cancelled"],
+        "toasts": [],
+    }
+    assert sign_in_race([], "start", [0, None], toasts=True) == {
+        "labels": ["Sign-in needed"],
+        "toasts": [["Unshackle did not answer", True]],
+    }
+
+
+def test_a_retry_shows_its_attempt_after_a_failed_one():
+    assert sign_in_race([], "start", [0, None], "start", [1, STARTED]) == ["Sign-in needed", "Signing in"]
+    assert sign_in_race([ERRORED], "start", "busy", [1, [ERRORED]], [0, STARTED], "busy", [2, [WAITING]]) == [
+        "Sign-in failed · network", "Signing in", "Waiting for pairing approval",
+    ]
+    assert sign_in_race([ERRORED], "cancel", "start", "busy", [2, [ERRORED]], [0, CANCELLED], [1, STARTED]) == [
+        "Sign-in failed · network", "Sign-in cancelled", "Signing in",
+    ]
+    assert sign_in_race([ERRORED], "start", "busy", [1, [ERRORED]], [0, None], toasts=True) == {
+        "labels": ["Sign-in failed · network", "Sign-in failed · network"],
+        "toasts": [["Unshackle did not answer", True]],
+    }
+    assert sign_in_race([ERRORED], "start", "busy", [1, [APP_ERRORED]], [0, STARTED]) == [
+        "Sign-in failed · application", "Sign-in failed · application",
+    ]
 
 
 def test_service_identity_keeps_sign_in_methods_and_marks_a_primary_action_only_where_something_is_wrong():
