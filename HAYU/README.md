@@ -29,6 +29,7 @@ User setup: [README](../README.md#hayu).
    On HTTP `401` or `403`, it resets `_mpx_exp` to `0.0` so `mpx_token()` renews, then retries the challenge once (#598).
 5. **Chapters.** `get_chapters` returns an empty `Chapters()` collection.
 6. **Search.** `search` runs without login (`ANONYMOUS_SEARCH = True`), queries `endpoints.search`, validates the response with `api_payload`, and yields `SearchResult` items (`label="show"`) for `https://www.hayu.com/show/<id>`.
+   Each result's `id` is that show URL, the same value as `url`, so passing it back opens the show (#638).
 
 ## Title references
 

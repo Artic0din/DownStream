@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qsl
 
+import click
 import pytest
 from conftest import RecordedRequest, StubHTTPAdapter, make_response
 from retry_log_filter import FILTER_NAME
@@ -2915,9 +2916,36 @@ def test_search_maps_show_results_anonymously() -> None:
 
     assert len(results) == 1
     assert isinstance(results[0], SearchResult)
-    assert results[0].id == "29518376363"
+    assert results[0].id == "https://www.hayu.com/show/29518376363"
     assert results[0].title == "Below Deck"
     assert results[0].url == "https://www.hayu.com/show/29518376363"
+
+
+def test_search_result_id_opens_the_show(monkeypatch: pytest.MonkeyPatch) -> None:
+    query = "portabilityEcho=true&platform=web"
+    [result] = make_service(
+        {("GET", f"https://api.example/content/search?q=below%20deck&{query}"): search_payload()},
+        title="below deck",
+        content_type="query",
+        content_id="below deck",
+    ).search()
+    monkeypatch.setattr("HAYU.Service.__init__", lambda *_: None)
+    opened = HAYU(click.Context(HAYU.cli), result.id)
+    show = show_payload()
+    show["seasons"] = show["seasons"][:1]
+    service = make_service(
+        {
+            ("GET", f"https://api.example/page/show/29518376363?{query}"): show,
+            ("GET", f"https://api.example/content/season/60663336200?{query}"): season_payload(),
+        },
+        title=opened.title,
+        content_type=opened.content_type,
+        content_id=opened.content_id,
+    )
+
+    titles = service.get_titles()
+
+    assert [title.id for title in titles] == ["30034472282"]
 
 
 def test_search_returns_nothing_for_a_query_without_shows() -> None:

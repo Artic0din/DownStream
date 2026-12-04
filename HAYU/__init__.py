@@ -405,14 +405,14 @@ class HAYU(Service):
         shows = require_object(payload.get("shows"), "search shows")
         for item in require_list(shows.get("items") or [], "search results"):
             result = require_object(item, "search result")
-            show_id = identifier(result.get("id"), "search result ID")
+            url = f"https://www.hayu.com/show/{identifier(result.get('id'), 'search result ID')}"
             yield make_search_result(
                 SearchResult,
-                id_=show_id,
+                id_=url,
                 title=require_string(result.get("title"), "search result title"),
                 description=result.get("description") if isinstance(result.get("description"), str) else None,
                 label="show",
-                url=f"https://www.hayu.com/show/{show_id}",
+                url=url,
                 image=self._show_image(result),
             )
 
