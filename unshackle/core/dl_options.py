@@ -96,6 +96,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "mux_video": ApiOption(None),
     "mux_audio": ApiOption(None),
     "mux_subtitles": ApiOption(None),
+    "existing_file_policy": ApiOption(None),
     "sample": ApiOption(None),
     "include_sample": ApiOption(False),
     "workers": ApiOption(None),

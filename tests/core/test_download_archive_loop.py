@@ -183,7 +183,8 @@ def test_new_best_quality_downloads_instead_of_skipping(run):
 
 
 def test_failed_publication_does_not_record(monkeypatch, run):
-    import unshackle.commands.dl as module
+    # dl publishes each output through placement.place_output
+    import unshackle.core.placement as module
 
     monkeypatch.setattr(module.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
     monkeypatch.setattr(module.shutil, "move", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
@@ -241,7 +242,8 @@ def test_missing_requested_quality_still_fails(run):
 
 
 def test_partial_publication_of_multiple_variants_does_not_record(monkeypatch, run):
-    import unshackle.commands.dl as module
+    # dl publishes each output through placement.place_output
+    import unshackle.core.placement as module
 
     get_tracks = EXAMPLE.get_tracks
     replace_file = module.os.replace

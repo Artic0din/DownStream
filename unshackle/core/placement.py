@@ -1,10 +1,19 @@
-"""Where each file a title produces goes: its folder, its name, and one rule for a name taken twice."""
+"""Where each file a title produces goes: its folder, its name, one rule for a name taken twice, and how a file
+lands there under the existing-file policy."""
 
 from __future__ import annotations
 
+import errno
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
 from pymediainfo import MediaInfo
 
 from unshackle.core.config import config
@@ -14,6 +23,7 @@ from unshackle.core.tracks import Audio, Subtitle, Video
 from unshackle.core.tracks.subtitle_template import render_file_stem
 
 SAMPLE_DIR = "Sample"
+COUNTER_TAIL = re.compile(r"^(.*?)( \(\d+\))$")
 
 
 def template_type(title: Any) -> str:
@@ -105,14 +115,14 @@ class Placement:
         """The final path for ``stem`` and ``suffix`` in ``folder``, which this title then holds."""
         folder.mkdir(parents=True, exist_ok=True)
         sep = config.get_template_separator(template_type(self.title))
-        path = folder / f"{stem}{suffix}"
+        path = folder / fit_utf8_name(stem, suffix)
         if audio_codec and path.exists():
             stem = f"{stem.rstrip()}{sep}{audio_codec.name}"
-            path = folder / f"{stem}{suffix}"
+            path = folder / fit_utf8_name(stem, suffix)
         i = 2
         taken = {str(p).casefold() for p in self.used}
         while str(path).casefold() in taken:
-            path = folder / f"{stem.rstrip()}{sep}{i}{suffix}"
+            path = folder / fit_utf8_name(f"{stem.rstrip()}{sep}{i}", suffix)
             i += 1
         self.used.add(path)
         return path
@@ -121,3 +131,149 @@ class Placement:
         """The final path of a track file saved on its own, named after ``stem`` or else the title."""
         stem = track_file_stem(track, stem or self.name(media_info))
         return self.claim(folder, stem, no_mux_extension(track, track.path, media_info))
+
+
+def place_output(source: Path, target: Path, policy: str, copy: bool = False) -> Path | None:
+    """Move (or copy) ``source`` to ``target`` under an existing-file policy and return where it landed.
+
+    ``replace`` overwrites, ``skip`` leaves an existing ``target`` and returns None, and ``keep_both`` takes
+    the first free ``<stem> (n)<suffix>``. A move consumes ``source`` even when it is skipped. The file is renamed
+    or hard-linked into place from a temp file in the same folder, so no partial file appears at ``target``
+    and a symlink there is replaced, not followed. A directory at ``target`` raises ``IsADirectoryError``.
+    """
+    if target.is_dir() and not target.is_symlink():
+        raise IsADirectoryError(errno.EISDIR, "A directory is in the way of the output file", str(target))
+    if policy == "skip" and (target.exists() or target.is_symlink()):
+        if not copy:
+            source.unlink(missing_ok=True)
+        return None
+    staged: Path | None = None
+    try:
+        if copy:
+            staged = stage_beside(source, target)
+        try:
+            placed = put_file(staged or source, target, policy)
+        except OSError as e:
+            if staged or e.errno != errno.EXDEV:
+                raise
+            staged = stage_beside(source, target)
+            placed = put_file(staged, target, policy)
+    finally:
+        if staged:
+            staged.unlink(missing_ok=True)
+    if not copy:
+        source.unlink(missing_ok=True)
+    return placed
+
+
+def stage_beside(source: Path, target: Path) -> Path:
+    """Copy ``source`` to a hidden temp file in ``target``'s folder, so it can be renamed or linked into place."""
+    fd, name = tempfile.mkstemp(prefix=".unshackle-stage-", suffix=".part", dir=target.parent)
+    os.close(fd)
+    staged = Path(name)
+    try:
+        shutil.copy2(source, staged)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def fit_utf8_name(stem: str, suffix: str, limit: int = 255) -> str:
+    """Trim ``stem`` on UTF-8 boundaries so ``stem + suffix`` fits in ``limit`` bytes, keeping any `` (n)`` tail."""
+    if len(f"{stem}{suffix}".encode()) <= limit:
+        return f"{stem}{suffix}"
+    suffix_bytes = suffix.encode()
+    if len(suffix_bytes) >= limit:
+        suffix = suffix_bytes[: max(0, limit - 1)].decode("utf-8", errors="ignore")
+        suffix_bytes = suffix.encode()
+    if match := COUNTER_TAIL.match(stem):
+        counter = match.group(2)
+        counter_bytes = counter.encode()
+        if len(counter_bytes) + len(suffix_bytes) < limit:
+            stem = match.group(1)
+            suffix = f"{counter}{suffix}"
+            suffix_bytes = counter_bytes + suffix_bytes
+    budget = max(1, limit - len(suffix_bytes))
+    stem_bytes = stem.encode()
+    if len(stem_bytes) > budget:
+        stem = stem_bytes[:budget].decode("utf-8", errors="ignore").rstrip(" .") or "f"
+    return f"{stem}{suffix}"
+
+
+def numbered_candidate(target: Path, n: int) -> Path:
+    """Build ``<stem> (n)<suffix>`` fitting within the 255-byte POSIX/Windows filename limit."""
+    counter = f" ({n})"
+    suffix = target.suffix
+    max_suffix = 255 - len(counter.encode()) - 1
+    suffix_bytes = suffix.encode()
+    if len(suffix_bytes) > max_suffix:
+        suffix = suffix_bytes[:max_suffix].decode("utf-8", errors="ignore")
+    return target.with_name(fit_utf8_name(target.stem, f"{counter}{suffix}"))
+
+
+@contextmanager
+def placement_lock(directory: Path) -> Iterator[None]:
+    """Serialize output placement in ``directory`` across all processes without creating dotfiles on POSIX."""
+    try:
+        import fcntl
+    except ImportError:
+        with FileLock(str(directory / ".unshackle-place.lock")):
+            yield
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except PermissionError:
+        with FileLock(str(directory / ".unshackle-place.lock")):
+            yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def put_file(source: Path, target: Path, policy: str) -> Path | None:
+    """Put ``source`` at ``target`` under ``policy``, leaving ``source`` in place unless renamed into place.
+
+    Raises ``OSError`` with ``EXDEV`` when ``source`` is on another filesystem and must be staged first.
+    """
+    with placement_lock(target.parent):
+        if policy == "replace":
+            os.replace(source, target)
+            return target
+        candidate, n = target, 0
+        while not claim_name(source, candidate):
+            if n == 0 and target.is_dir() and not target.is_symlink():
+                raise IsADirectoryError(errno.EISDIR, "A directory is in the way of the output file", str(target))
+            if policy == "skip":
+                return None
+            n += 1
+            candidate = numbered_candidate(target, n)
+        return candidate
+
+
+def claim_name(source: Path, candidate: Path) -> bool:
+    """Link ``source`` to ``candidate`` only if nothing is there; False when the name is taken.
+
+    Caller holds ``placement_lock(candidate.parent)``, so both ``os.link`` and the no-hardlink ``os.replace``
+    fallback are serialized against concurrent ``replace``, ``skip``, and ``keep_both`` writers.
+    """
+    try:
+        os.link(source, candidate)
+        return True
+    except FileExistsError:
+        return False
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        if e.errno == errno.EXDEV:
+            raise
+    if candidate.exists() or candidate.is_symlink():
+        return False
+    os.replace(source, candidate)
+    return True

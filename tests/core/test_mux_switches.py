@@ -276,19 +276,22 @@ def on_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OnDiskService:
 def test_sidecars_include_a_caption_extracted_after_download_and_are_recorded_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, on_disk: OnDiskService
 ) -> None:
-    def mux_title(title: Episode, placement: Placement, **kwargs: Any) -> tuple[list[Any], dict[Any, list[Path]]]:
-        folder = tmp_path / "out"
-        folder.mkdir(exist_ok=True)
+    def mux_title(title: Episode, **kwargs: Any) -> list[tuple[Path, None]]:
         assert kwargs["embedded_audio"] is True and kwargs["skip_subtitles"] is True
-        return [], kwargs["write_sidecars"]([(None, "Show", folder)])
+        muxed = config.directories.temp / "muxed.mkv"
+        muxed.write_bytes(b"mux")
+        return [(muxed, None)]
 
     monkeypatch.setattr(config, "subtitle", {})
     monkeypatch.setattr("unshackle.commands.dl.mux_title", mux_title)
+    monkeypatch.setattr("unshackle.commands.dl.MediaInfo.parse", lambda *a, **k: SimpleNamespace(general_tracks=[]))
+    monkeypatch.setattr("unshackle.commands.dl.tags.tag_file", lambda *a, **k: None)
+    monkeypatch.setattr(Episode, "get_filename", lambda self, *a, **k: "Show")
     with pytest.raises(Done) as done:
-        run(monkeypatch, caplog, {1: {}}, service=on_disk, to_end=True, mux_subtitles=False)
+        run(monkeypatch, caplog, {1: {}}, service=on_disk, to_end=True, mux_subtitles=False, no_folder=True)
     out = tmp_path / "out"
-    assert done.value.files == [out / "Show.en.srt", out / "Show.en.sdh.srt"]
-    assert [p.read_text() for p in done.value.files] == ["s", "cc"]
+    assert done.value.files == [out / "Show.mkv", out / "Show.en.srt", out / "Show.en.sdh.srt"]
+    assert [p.read_text() for p in done.value.files[1:]] == ["s", "cc"]
 
 
 def test_a_skipped_container_deletes_the_temp_files_and_keeps_the_user_files(

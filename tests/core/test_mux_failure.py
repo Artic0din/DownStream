@@ -11,7 +11,6 @@ from unshackle.core import binaries
 from unshackle.core import temp as temp_module
 from unshackle.core.config import config
 from unshackle.core.mux_step import mux_title
-from unshackle.core.placement import Placement
 from unshackle.core.run_plan import RunStopped
 from unshackle.core.titles import Movie
 from unshackle.core.tracks import Video
@@ -39,7 +38,6 @@ def mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
     movie.tracks.add(video)
     mux_title(
         movie,
-        Placement(movie, root=tmp_path / "out", no_folder=True, no_source=True, sample=False),
         log=logging.getLogger("dl"),
         service_tag="EXAMPLE",
         split_audio=None,
@@ -52,7 +50,6 @@ def mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
         vcodec=[],
         generate_dv=False,
         progress_sink=None,
-        write_sidecars=None,
     )
 
 

@@ -12,7 +12,7 @@ from aiohttp import web
 from unshackle.core.api import api_proxy, handlers, licence_cap
 from unshackle.core.api.download_manager import plan_keys, stamped_keys
 from unshackle.core.api.errors import APIError
-from unshackle.core.config import config
+from unshackle.core.config import EXISTING_FILE_POLICIES, config
 from unshackle.core.dl_options import (
     DEFAULT_DOWNLOAD_PARAMS,
     DL_OPTION_ALIASES,
@@ -189,6 +189,11 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
         value = data.get(key)
         if value is not None and (not isinstance(value, list) or not all(isinstance(v, str) for v in value)):
             raise invalid(f"{key} must be an array of language strings", data)
+
+    # cast_dl_params reads "" as unsent, so an empty policy would otherwise fall back to the config silently
+    policy = data.get("existing_file_policy")
+    if policy is not None and (not isinstance(policy, str) or policy not in EXISTING_FILE_POLICIES):
+        raise invalid(f"Invalid existing_file_policy: must be one of {', '.join(EXISTING_FILE_POLICIES)}", data)
 
     # JSON false, 0 or [5.1] would otherwise read as an empty list or a layout
     for key in PRIORITY_CONFIG:

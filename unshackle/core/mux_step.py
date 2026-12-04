@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -12,18 +12,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import click
-from pymediainfo import MediaInfo
 from rich.padding import Padding
 from rich.progress import Progress, SpinnerColumn, TaskID, TextColumn, TimeRemainingColumn
 
 from unshackle.core.config import config
 from unshackle.core.console import GradientPulseBarColumn, SyncLive, console
-from unshackle.core.placement import Placement
 from unshackle.core.run_plan import RunStopped
 from unshackle.core.temp import low_free_space
 from unshackle.core.titles import Movie
 from unshackle.core.titles.episode import Episode
-from unshackle.core.tracks import Audio, Tracks, Video
+from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 from unshackle.core.tracks.dv_fixup import apply_dv_fixup
 from unshackle.core.tracks.hybrid import Hybrid
 from unshackle.core.tracks.selection import select_hybrid_bases
@@ -99,7 +97,6 @@ def missing_hybrid_error(bases: Sequence[Video], made: int) -> str | None:
 
 def mux_title(
     title: Movie | Episode,
-    placement: Placement,
     *,
     log: logging.Logger,
     service_tag: str,
@@ -113,16 +110,16 @@ def mux_title(
     vcodec: Sequence[Any],
     generate_dv: bool,
     progress_sink: ProgressSink | None,
-    write_sidecars: Callable[[list[tuple[Path | None, str, Path]]], dict[Path | None, list[Path]]] | None,
-) -> tuple[list[MuxOutput], dict[Path | None, list[Path]]]:
-    """Mux the tracks of a title, then delete them; the muxed files and the sidecar files of each.
+    sidecar_subtitles: Sequence[Subtitle] = (),
+) -> list[MuxOutput]:
+    """Mux the tracks of a title, then delete them, except ``sidecar_subtitles``; the muxed files.
 
-    Each output is a muxed file with the audio codec it holds when the audio is split by codec.
+    The caller places each output and saves the sidecar subtitles beside it, then deletes them. Each output is a
+    muxed file with the audio codec it holds when the audio is split by codec.
     A failed mux stops the run with RunStopped, whose reason names the muxer, its exit, its error and the free space
     of a nearly full temp volume, read before the temp files go.
     """
     outputs: list[MuxOutput] = []
-    sidecars: dict[Path | None, list[Path]] = {}
     progress = Progress(
         TextColumn("[progress.description]{task.description}"),
         SpinnerColumn(finished_text=""),
@@ -343,19 +340,9 @@ def mux_title(
                 stopped.reason += low_free_space(stopped)
                 raise stopped
 
-            if write_sidecars:
-                sidecar_targets: list[tuple[Path | None, str, Path]] = []
-                for path, _ in outputs:
-                    media_info = MediaInfo.parse(path)
-                    sidecar_targets.append((path, placement.name(media_info), placement.folder(media_info)))
-                if not sidecar_targets:
-                    sidecar_targets.append((None, str(title), placement.folder(None)))
-
-                with console.status("Saving subtitle sidecar files..."):
-                    sidecars.update(write_sidecars(sidecar_targets))
-
             for track in title.tracks:
-                track.delete()
+                if track not in sidecar_subtitles:
+                    track.delete()
 
             for attachment in title.tracks.attachments:
                 attachment.delete()
@@ -383,4 +370,4 @@ def mux_title(
             except PermissionError:
                 log.warning(f"Failed to delete temp file (in use?): {leftover_path}")
 
-    return outputs, sidecars
+    return outputs
