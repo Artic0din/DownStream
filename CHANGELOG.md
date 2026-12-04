@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made 7plus and 10 search results open when their returned id is passed back to list titles, by returning the title URL as the id instead of the provider's bare id (#552).
 - Stopped Apple TV+ licence requests from following a redirect, which would have resent the licence challenge to the redirect target, and stopped a failed media-playlist request from showing its signed URL; a 429, 5xx, or dropped connection there now reads as a retryable outage (#627).
 - Stopped the SBS On Demand licence request from following a redirect, so the stream's licence authentication stays on the KeyOS licence server and a redirect fails the licence with its HTTP status (#628).
 - Stopped Netflix from tagging a dub as the original language when no audio track is labelled "[Original]": it now takes the primary audio track Netflix marks as native before falling back to the first track (#575).

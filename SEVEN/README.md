@@ -22,6 +22,7 @@ User setup: [README](../README.md#seven).
 5. **Chapters.** `get_chapters` returns an empty `Chapters` collection.
 6. **Search.** `ANONYMOUS_SEARCH` is `True`.
    `search` queries `endpoints.search` with `searchTerm`, `market-id`, `platform-id`, `size`, and `api-version`, mapping items through `search_result`, skipping unmappable entries (#94), and deduplicating URLs.
+   Each result's `id` is its `https://7plus.com.au/<path>` title URL, the same value as `url`, so passing it back opens the title (#552).
 
 ## Title references
 

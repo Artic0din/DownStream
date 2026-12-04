@@ -151,6 +151,7 @@ def test_search_maps_current_site_results_to_canonical_urls() -> None:
         "shows",
         "https://10.com.au/ncis-sydney",
     )
+    assert [result.id for result in results] == [result.url for result in results]
     assert session.calls == [
         ("GET", "https://10.com.au/ncis", {"timeout": 30}),
         ("GET", SEARCH_URL, {"params": {"query": "ncis"}, "timeout": 30}),
@@ -1575,3 +1576,48 @@ def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
     )
     assert serialized_single["cover_url"] == "https://10play.com.au/ip/vs/ep1-direct.jpg"
     assert serialized_single["series_cover_url"] == "https://10.com.au/ip/s3/show-poster.jpg"
+
+
+def test_search_result_ids_open_their_titles() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        "https://10.com.au/ncis",
+        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"}};'),
+    )
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            text=(
+                'const searchLandingPageData = {"term":"ncis","results":['
+                '{"tpId":"101","contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney"}'
+                "]};"
+            )
+        ),
+    )
+    results = list(make_service(title="NCIS", session=session).search())
+    assert [result.url for result in results] == ["https://10.com.au/ncis", "https://10.com.au/ncis-sydney"]
+
+    for result in results:
+        title_session = FakeSession()
+        serve_page(
+            title_session,
+            result.url,
+            (
+                "season-1",
+                season_catalogue(
+                    {
+                        "Episodes": [
+                            episode_card(
+                                "tpv000000first",
+                                "/example-show/episodes/season-1/episode-1/tpv000000first",
+                                "Example Show - First Episode",
+                            )
+                        ]
+                    }
+                ),
+            ),
+        )
+
+        assert len(make_service(title=result.id, session=title_session).get_titles()) == 1

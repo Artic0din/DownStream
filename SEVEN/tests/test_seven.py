@@ -1194,7 +1194,7 @@ def test_search_maps_canonical_show_results() -> None:
 
     assert len(results) == 1
     assert isinstance(results[0], SearchResult)
-    assert results[0].id == "637492"
+    assert results[0].id == "https://7plus.com.au/ncis"
     assert results[0].title == "NCIS"
     assert results[0].label == "SeriesCard"
     assert results[0].url == "https://7plus.com.au/ncis"
@@ -1214,12 +1214,28 @@ def test_search_maps_canonical_show_results() -> None:
     ]
 
 
+def test_search_result_id_opens_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    [result] = make_service(search_payload(), title="NCIS", title_path="", episode_id=None).search()
+    monkeypatch.setattr("SEVEN.Service.__init__", lambda *_: None)
+    opened = SEVEN(click.Context(SEVEN.cli), result.id)
+    service = make_service(
+        series_payload(),
+        title=opened.title,
+        title_path=opened.title_path,
+        episode_id=opened.episode_id,
+    )
+
+    titles = service.get_titles()
+
+    assert titles[0].id == "NCIS01-001"
+    assert service.session.calls[0][0] == "https://content.example/ncis"
+
+
 def test_search_skips_entries_it_cannot_map() -> None:
     valid = search_payload()[0]
     payload = [
         "not an object",
         {"id": "1", "type": "SeriesCard", "contentLink": {"url": "/no-image"}},
-        {**valid, "contentLink": {"url": "/ncis"}, "id": ""},
         valid,
         valid,
     ]

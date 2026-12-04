@@ -351,7 +351,7 @@ class SEVEN(Service):
         self.parse_title_url(url)
         return make_search_result(
             SearchResult,
-            id_=require_string(result.get("id"), "search result ID"),
+            id_=url,
             title=require_string(image.get("altTag"), "search result title"),
             label=require_string(result.get("type"), "search result type"),
             url=url,

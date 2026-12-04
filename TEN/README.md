@@ -21,6 +21,7 @@ User setup: [README](../README.md#ten).
 4. **Chapters.** `get_chapters` returns an empty `Chapters` collection, ignoring unverified DAI `time_events_url` ad cuepoints (#26).
 5. **Search.** `ANONYMOUS_SEARCH` is `True` (#343).
    `search` probes `https://10.com.au/{slug}` via `_page_data` first and then fetches `SEARCH_URL` (`https://10.com.au/search?query=...`) to decode `const searchLandingPageData = `, keeping any valid direct match if `SEARCH_URL` fails (#60).
+   Each result's `id` is its `TITLE_RE` title URL, the same value as `url`, so passing it back opens the title (#552).
 
 ## Title references
 

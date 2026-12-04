@@ -297,7 +297,7 @@ class TEN(Service):
         if self._has_catalogue_metadata(direct_data):
             yield make_search_result(
                 SearchResult,
-                id_=slug,
+                id_=direct_url,
                 title=self.title,
                 label="show",
                 url=direct_url,
@@ -343,7 +343,7 @@ class TEN(Service):
             seen_urls.add(url)
             yield make_search_result(
                 SearchResult,
-                id_=str(entry.get("tpId") or path),
+                id_=url,
                 title=title,
                 description=entry.get("description") if isinstance(entry.get("description"), str) else None,
                 label=entry.get("contentType") if isinstance(entry.get("contentType"), str) else None,
