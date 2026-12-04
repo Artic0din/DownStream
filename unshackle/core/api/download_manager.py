@@ -923,9 +923,9 @@ class DownloadQueueManager:
 
         finally:
             if job.cancel_event.is_set() or job.status == JobStatus.CANCELLED:
-                # cancel_job cancels this task right after its SIGTERM, and a tool that ignored that
-                # SIGTERM must not outlive the worker and its slot
-                worker.kill()
+                # cancel_job cancels this task right after its SIGTERM: let the worker end its remote session,
+                # then kill a tool that ignored that SIGTERM so it cannot outlive the worker and its slot
+                await worker.reap()
             await worker.close()
             self._workers.pop(job.job_id, None)
             job.input_prompt = None

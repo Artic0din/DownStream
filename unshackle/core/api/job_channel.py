@@ -392,6 +392,11 @@ class WorkerProcess:
     async def stop(self, grace: float = 5) -> None:
         """Terminate the worker, wait up to ``grace`` seconds for it, then kill what is left of its group."""
         self.terminate()
+        await self.reap(grace)
+
+    async def reap(self, grace: float = 5) -> None:
+        """Wait up to ``grace`` seconds for a signalled worker to finish its cleanup, then kill what is left of its
+        group."""
         try:
             await asyncio.wait_for(self.process.wait(), timeout=grace)
         except TimeoutError:
