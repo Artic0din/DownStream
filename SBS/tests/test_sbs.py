@@ -948,10 +948,122 @@ def test_get_tracks_rejects_non_https_provider_urls() -> None:
         service.get_tracks(title)
 
 
-def test_get_chapters_returns_an_empty_collection() -> None:
+def chapter_stream(events: object, duration: object = "PT52M10S") -> dict[str, object]:
+    # Mirrors the playback reply of 2026-12-04: a top-level list of {type, time} entries,
+    # ISO-8601 durations, and P0D for an intro that opens the episode.
+    stream = stream_payload()
+    stream["duration"] = duration
+    stream["playbackEvents"] = events
+    return stream
+
+
+def cached_chapters(stream: dict[str, object]) -> list[tuple[str, str | None]]:
+    # No queued replies: get_chapters must read the reply get_tracks cached, not request one.
+    service = make_service()
+    service._streams["2496193091620"] = stream
+    chapters = service.get_chapters(SimpleNamespace(id="2496193091620"))
+    assert isinstance(chapters, Chapters)
+    return [(chapter.timestamp, chapter.name) for chapter in chapters]
+
+
+LIVE_EVENTS = [
+    {"type": "openingCreditsBegin", "time": "P0D"},
+    {"type": "offerSkipOpeningCredits", "time": "PT5S"},
+    {"type": "openingCreditsEnd", "time": "PT40.25S"},
+    {"type": "closingCreditsBegin", "time": "PT50M35S"},
+    {"type": "offerNextEpisode", "time": "PT50M40S"},
+]
+
+
+def test_get_chapters_maps_the_live_playback_events() -> None:
+    assert cached_chapters(chapter_stream(LIVE_EVENTS)) == [
+        ("00:00:00.000", "Intro"),
+        ("00:00:40.250", None),
+        ("00:50:35.000", "Credits"),
+    ]
+
+
+def test_get_chapters_accepts_the_day_and_hour_duration_form() -> None:
+    events = [
+        {"type": "openingCreditsBegin", "time": "P0DT0H1M2S"},
+        {"type": "openingCreditsEnd", "time": "P0DT0H2M"},
+        {"type": "closingCreditsBegin", "time": "PT1H2M3.5S"},
+    ]
+
+    assert cached_chapters(chapter_stream(events, duration="P0DT1H10M")) == [
+        ("00:00:00.000", None),
+        ("00:01:02.000", "Intro"),
+        ("00:02:00.000", None),
+        ("01:02:03.500", "Credits"),
+    ]
+
+
+@pytest.mark.parametrize("bad_time", ["PT", "P", "P1DT", "PT-5S", "PT1.S", "50:35", "pt50m", 3035, None])
+def test_get_chapters_ignores_a_malformed_marker_time(bad_time: object) -> None:
+    events = [*LIVE_EVENTS[:3], {"type": "closingCreditsBegin", "time": bad_time}]
+
+    assert cached_chapters(chapter_stream(events)) == [("00:00:00.000", "Intro"), ("00:00:40.250", None)]
+
+
+def test_get_chapters_drops_markers_past_the_duration() -> None:
+    assert cached_chapters(chapter_stream(LIVE_EVENTS, duration="PT50M")) == [
+        ("00:00:00.000", "Intro"),
+        ("00:00:40.250", None),
+    ]
+
+
+def test_get_chapters_keeps_markers_when_the_duration_is_malformed() -> None:
+    assert len(cached_chapters(chapter_stream(LIVE_EVENTS, duration="fifty minutes"))) == 3
+
+
+@pytest.mark.parametrize("huge_time", ["PT100H", "P5D", f"PT{'9' * 400}S"])
+def test_get_chapters_drops_a_marker_beyond_the_core_timestamp_range(huge_time: str) -> None:
+    events = [*LIVE_EVENTS[:3], {"type": "closingCreditsBegin", "time": huge_time}]
+
+    assert cached_chapters(chapter_stream(events, duration=None)) == [
+        ("00:00:00.000", "Intro"),
+        ("00:00:40.250", None),
+    ]
+
+
+def test_get_chapters_drops_duplicate_and_out_of_order_markers() -> None:
+    events = [
+        {"type": "openingCreditsBegin", "time": "PT1M"},
+        {"type": "openingCreditsBegin", "time": "PT2M"},
+        {"type": "openingCreditsEnd", "time": "PT30S"},
+        {"type": "closingCreditsBegin", "time": "PT50M"},
+        {"type": "closingCreditsBegin", "time": "PT51M"},
+    ]
+
+    assert cached_chapters(chapter_stream(events)) == [
+        ("00:00:00.000", None),
+        ("00:01:00.000", "Intro"),
+        ("00:50:00.000", "Credits"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        None,
+        "openingCreditsBegin",
+        [],
+        ["P0D", {"time": "PT1M"}, {"type": [], "time": "PT1M"}],
+        [{"type": "openingCreditsEnd", "time": "PT40S"}],
+    ],
+)
+def test_get_chapters_is_empty_without_usable_playback_events(events: object) -> None:
+    stream = chapter_stream(events)
+    if events is None:
+        del stream["playbackEvents"]
+
+    assert cached_chapters(stream) == []
+
+
+def test_get_chapters_is_empty_before_the_playback_reply_is_cached() -> None:
     service = make_service()
 
-    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+    assert list(service.get_chapters(SimpleNamespace(id="2496193091620"))) == []
 
 
 @pytest.mark.parametrize(

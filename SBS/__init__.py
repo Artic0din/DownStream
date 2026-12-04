@@ -26,7 +26,7 @@ from unshackle.core.manifests import HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks
 
 from .pairing import (
     AUTH_BASE_URL,
@@ -47,6 +47,12 @@ LICENCE_HOST_SUFFIX = ".keyos.com"
 DEFAULT_IMAGE_ENDPOINT = "https://image.pr.sbsod.com/{id}"
 IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 DAI_STREAM_URL = "https://dai.google.com/ondemand/v1/hls/content/{content_source}/vid/{video}/stream"
+# ISO-8601 durations as the playback reply writes them: PT50M35S, PT40S, and P0D for zero.
+MEDIA_TIME_RE = re.compile(r"P(?!$)(?:(\d+)D)?(?:T(?=\d)(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?")
+# The core's chapter timestamps stop at 99:59:59.999.
+CHAPTER_LIMIT_MS = 100 * 60 * 60 * 1000
+# An end marker has no name: it closes the named chapter before it.
+CHAPTER_EVENTS = {"openingCreditsBegin": "Intro", "openingCreditsEnd": None, "closingCreditsBegin": "Credits"}
 _PAYLOAD = PayloadValidator("SBS")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
@@ -67,6 +73,15 @@ def _subtitle_codec(track_format: str, url: str) -> Subtitle.Codec | None:
         except ValueError:
             continue
     return None
+
+
+def _media_time_ms(value: object) -> int | None:
+    match = MEDIA_TIME_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    days, hours, minutes, seconds = (float(group or 0) for group in match.groups())
+    milliseconds = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000
+    return round(milliseconds) if milliseconds < CHAPTER_LIMIT_MS else None
 
 
 def _is_dai_ad_segment(segment: object) -> bool:
@@ -627,7 +642,26 @@ class SBS(Service):
         return {"type": "widevine", "level": "L1" if level == 1 else "L3"}
 
     def get_chapters(self, title: Title_T) -> Chapters:
-        return Chapters()
+        stream = self._streams.get(str(title.id), {})
+        events = stream.get("playbackEvents")
+        if not isinstance(events, list):
+            return Chapters()
+        duration = _media_time_ms(stream.get("duration"))
+        starts: dict[str, int] = {}
+        for event in events:
+            kind = event.get("type") if isinstance(event, dict) else None
+            if isinstance(kind, str) and kind in CHAPTER_EVENTS:
+                position = _media_time_ms(event.get("time"))
+                if position is not None and (duration is None or position < duration):
+                    starts.setdefault(kind, position)
+        intro = starts.get("openingCreditsBegin")
+        if intro is None or starts.get("openingCreditsEnd", intro) <= intro:
+            starts.pop("openingCreditsEnd", None)
+        markers: dict[int, str | None] = {}
+        for kind, position in starts.items():
+            if markers.get(position) is None:
+                markers[position] = CHAPTER_EVENTS[kind]
+        return Chapters(Chapter(position, markers[position]) for position in sorted(markers))
 
     def _request_stream(self, mpx_media_id: str) -> JsonObject:
         if stream := self._streams.get(mpx_media_id):

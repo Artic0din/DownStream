@@ -9,7 +9,7 @@ User setup: [README](../README.md#sbs).
 
 | File | Owns |
 | --- | --- |
-| `__init__.py` | `class SBS` hooks (`cli`, `authenticate`, `search`, `get_titles`, `get_tracks`, `get_widevine_license`, `get_playready_license`, `get_chapters`), `parse_title_url`, `catalogue_language`, `TransientSessionError`, `_subtitle_codec`, and `_is_dai_ad_segment`. |
+| `__init__.py` | `class SBS` hooks (`cli`, `authenticate`, `search`, `get_titles`, `get_tracks`, `get_widevine_license`, `get_playready_license`, `get_chapters`), `parse_title_url`, `catalogue_language`, `TransientSessionError`, `_subtitle_codec`, `_media_time_ms`, and `_is_dai_ad_segment`. |
 | `pairing.py` | `DevicePairing` (`start`, `poll`), `PairedSession`, `CookieState`, and `refresh_cookie_states` against `AUTH_BASE_URL` (`https://auth.sbs.com.au/`). |
 | `config.yaml` | `endpoints` (`catalogue`, `image`, `playback`, `search`) and public client keys (`search_api_key`, `auth_api_key`). |
 
@@ -19,7 +19,9 @@ User setup: [README](../README.md#sbs).
 2. **Resolve titles.** `get_titles` dispatches `series` URLs to `_get_series_titles` (unauthenticated `GET` on `endpoints.catalogue`, building `Episode` items keyed by `mpxMediaID`) and `watch` URLs to `_request_stream` (`POST` on `endpoints.playback`, mapping `TV_EPISODE`, `NEWS_EPISODE`, or `SPORTS_EPISODE` to `Series` and `MOVIE` or `TV_PROGRAM` to `Movies`).
 3. **Discover tracks.** `get_tracks` calls `_request_stream` (reusing `_streams` cached during `watch` title resolution), prefers `DRM_STREAM` (`GoogleDAI_DRM_HLS`) over `CLEAR_STREAM` (`AES_HLS`), parses HLS with `HLS.from_url(...).to_tracks` using `catalogue_language` or `"unk"`, attaches `_is_dai_ad_segment` as `OnSegmentFilter` on DAI tracks, and appends `textTracks` as `Subtitle` objects on clear streams.
 4. **Licence.** `_drm_tracks` verifies `{system}LicenseURL` ends with `LICENCE_HOST_SUFFIX` (`.keyos.com`) and stores `(system, licence_url, authenticationXML)` in `_licences` by `title.id`, which `get_widevine_license` and `get_playready_license` read via `_licence` to `POST` the raw `challenge` with header `customdata` set to `authenticationXML`.
-5. **Chapters.** `get_chapters` returns an empty `Chapters` collection.
+5. **Chapters.** `get_chapters` reads the top-level `playbackEvents` list from the playback reply `get_tracks` cached, with no new request.
+   `openingCreditsBegin` starts an Intro chapter, `openingCreditsEnd` starts an unnamed chapter after it, and `closingCreditsBegin` starts a Credits chapter.
+   Times are ISO-8601 durations (`PT50M35S`, `P0D`); a malformed time, a marker at or past the reply's `duration`, a repeated event type, or an intro end that is not after the intro start is dropped.
 6. **Search.** `search` paginates `GET` requests to `endpoints.search` with `x-api-key` set to `search_api_key` and `cursor` from `meta.nextCursor`, yielding `TV_SERIES` items as `tv-series/{slug}` URLs and non-live `MOVIE` and `TV_PROGRAM` items as `watch/{mpxMediaID}` URLs.
    `ANONYMOUS_SEARCH` is `False`, so Unshackle runs `authenticate` before `search` even though `endpoints.search` uses only the public `search_api_key`.
 
