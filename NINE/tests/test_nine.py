@@ -13,7 +13,7 @@ from langcodes import Language
 from NINE import NINE
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks
 
 
 CONFIG = {
@@ -191,6 +191,7 @@ def service_with(title: str, session: FakeSession) -> NINE:
     service.title = title
     service.config = CONFIG
     service.session = session
+    service._chapters = {}
     service._license_urls = {}
     service._policy_key = None
     return service
@@ -517,6 +518,21 @@ def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
                         },
                         {"id": "thumbs", "kind": "metadata", "src": "https://media.example.test/thumbs.vtt"},
                     ],
+                    "duration": 1_800_000,
+                    "cue_points": [
+                        {"type": "CODE", "name": "Recap", "time": 12.5},
+                        {"type": "CODE", "name": "Intro Start", "time": 70},
+                        {"type": "CODE", "name": "Chapter 1", "time": 300},
+                        {"type": "CODE", "name": "Credits", "time": 300},
+                        {"type": "CODE", "name": "Chapter 2 internal", "time": 600},
+                        {"type": "CODE", "name": "Credits Start", "time": 1_740.25},
+                        {"type": "CODE", "name": "Intro", "time": 0},
+                        {"type": "AD", "name": "Intro", "time": 20},
+                        {"type": "CODE", "name": "Advertisement", "time": 600},
+                        {"type": "CODE", "name": "Chapter 2", "time": "invalid"},
+                        {"type": "CODE", "name": "Chapter 3", "time": 1_900},
+                        {"type": "CODE", "name": "Chapter 4", "time": 1e308},
+                    ],
                 }
             ),
         }
@@ -544,7 +560,64 @@ def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
         "com.widevine.alpha": "https://license.example.test/widevine",
         "com.microsoft.playready": "https://license.example.test/playready",
     }
+    assert [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(title)] == [
+        ("00:00:00.000", "Intro"),
+        ("00:00:12.500", "Recap"),
+        ("00:01:10.000", "Intro"),
+        ("00:05:00.000", "Chapter 1"),
+        ("00:29:00.250", "Credits"),
+    ]
     assert session.calls[1] == ("GET", playback_url, {"headers": {"Accept": "application/json;pk=policy"}})
+
+
+def test_playback_chapters_skip_unrepresentable_numeric_metadata() -> None:
+    chapters = NINE._playback_chapters(
+        {
+            "duration": 10**400,
+            "cue_points": [
+                {"type": "CODE", "name": "Intro", "time": 10**400},
+                {"type": "CODE", "name": "Chapter 2", "time": 30},
+                {"type": "CODE", "name": "Chapter 3: The Return", "time": 45},
+                {"type": "CODE", "name": "Chapter 4: \ud800", "time": 60},
+            ],
+        }
+    )
+
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", None),
+        ("00:00:30.000", "Chapter 2"),
+        ("00:00:45.000", "Chapter 3: The Return"),
+    ]
+
+
+def test_failed_playback_does_not_replace_cached_chapters() -> None:
+    playback_url = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
+    manifest_url = "https://media.example.test/manifest.mpd"
+    session = FakeSession(
+        {
+            playback_url: FakeResponse(
+                payload={
+                    "sources": [{"type": "application/dash+xml", "src": manifest_url}],
+                    "cue_points": [],
+                }
+            )
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    service._policy_key = "policy"
+    service._chapters["6405468467112"] = Chapters([Chapter(1_000, "Existing")])
+    title = SimpleNamespace(data={"brightcove_id": "6405468467112"}, language=Language.get("en-AU"))
+
+    with (
+        patch("NINE.DASH.from_url", side_effect=ValueError("invalid manifest")),
+        pytest.raises(ValueError, match="invalid manifest"),
+    ):
+        service.get_tracks(title)
+
+    assert [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(title)] == [
+        ("00:00:00.000", None),
+        ("00:00:01.000", "Existing"),
+    ]
 
 
 def test_get_tracks_caches_the_brightcove_policy_key_across_episodes() -> None:

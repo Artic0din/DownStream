@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from collections.abc import Generator
@@ -23,7 +24,7 @@ from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Subtitle, Tracks
+from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks
 
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 import retry_log_filter  # noqa: F401
@@ -69,6 +70,7 @@ class NINE(Service):
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
+        self._chapters: dict[str, Chapters] = {}
         self._license_urls: dict[str, str] = {}
         self._policy_key: str | None = None
         self._access_token: str | None = None
@@ -503,6 +505,7 @@ class NINE(Service):
         )
         playback_response.raise_for_status()
         playback = self._mapping(playback_response.json(), "playback response")
+        chapters = self._playback_chapters(playback)
 
         sources = playback.get("sources")
         if not isinstance(sources, list):
@@ -572,6 +575,7 @@ class NINE(Service):
                 ),
                 warn_only=True,
             )
+        self._chapters[video_id] = chapters
         return tracks
 
     def _request_license(self, system: str, challenge: bytes, content_type: str) -> bytes:
@@ -593,4 +597,80 @@ class NINE(Service):
         return self._request_license("com.microsoft.playready", challenge, "text/xml; charset=utf-8")
 
     def get_chapters(self, title: Title_T) -> Chapters:
-        return Chapters()
+        title_data = getattr(title, "data", None)
+        if not isinstance(title_data, dict):
+            return Chapters()
+        video_id = title_data.get("brightcove_id")
+        if not isinstance(video_id, str):
+            return Chapters()
+        return self._chapters.get(video_id, Chapters())
+
+    @staticmethod
+    def _playback_chapters(playback: JsonObject) -> Chapters:
+        raw_duration = playback.get("duration")
+        duration_ms = 0.0
+        if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool):
+            try:
+                parsed_duration = float(raw_duration)
+            except OverflowError:
+                pass
+            else:
+                if math.isfinite(parsed_duration) and parsed_duration > 0:
+                    duration_ms = parsed_duration
+        raw_cues = playback.get("cue_points")
+        if not isinstance(raw_cues, list):
+            return Chapters()
+
+        names = {
+            "intro": "Intro",
+            "introstart": "Intro",
+            "recap": "Recap",
+            "recapstart": "Recap",
+            "credits": "Credits",
+            "creditsstart": "Credits",
+            "endcredits": "Credits",
+        }
+        chapters: list[Chapter] = []
+        timestamps: set[int] = set()
+        for raw_cue in raw_cues:
+            if not isinstance(raw_cue, dict) or str(raw_cue.get("type", "")).upper() != "CODE":
+                continue
+            raw_name = raw_cue.get("name")
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name.strip()
+            marker = re.sub(r"[^a-z]", "", name.casefold())
+            chapter_name = names.get(marker)
+            if chapter_name is None:
+                chapter_match = re.fullmatch(
+                    r"chapter[ \t]+([0-9]+)([ \t]*[:–—-][ \t]*\S[^\r\n]*)?",
+                    name,
+                    re.IGNORECASE,
+                )
+                if chapter_match is None:
+                    continue
+                chapter_name = name if chapter_match.group(2) else f"Chapter {chapter_match.group(1)}"
+            try:
+                chapter_name.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+
+            raw_time = raw_cue.get("time")
+            if not isinstance(raw_time, (int, float)) or isinstance(raw_time, bool):
+                continue
+            try:
+                seconds = float(raw_time)
+            except OverflowError:
+                continue
+            if not math.isfinite(seconds) or seconds < 0:
+                continue
+            milliseconds = seconds * 1000
+            if not math.isfinite(milliseconds):
+                continue
+            timestamp_ms = round(milliseconds)
+            if (duration_ms and timestamp_ms >= duration_ms) or timestamp_ms in timestamps:
+                continue
+            timestamps.add(timestamp_ms)
+            chapters.append(Chapter(timestamp_ms, chapter_name))
+
+        return Chapters(sorted(chapters, key=lambda chapter: chapter.timestamp))
