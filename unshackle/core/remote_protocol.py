@@ -135,6 +135,7 @@ class SessionCreate(ClientLogin, total=False):
 
     service: str
     title_id: str
+    auth_only: bool
     session_id: str
     profile: str
     service_params: dict[str, Any]
@@ -169,6 +170,7 @@ class SessionCreated(TypedDict, total=False):
     session_id: str
     service: str
     status: str
+    auth_only: bool
     server_account: bool
     server_cdm: bool
     server_cdm_max_height: int | None
@@ -481,6 +483,7 @@ class ChannelAnswer(TypedDict):
 class SessionInfo(TypedDict, total=False):
     session_id: str
     service: str
+    auth_only: bool
     valid: bool
     expires_in: int
     draining: bool

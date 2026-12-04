@@ -24,6 +24,7 @@ class LaunchKeys(TypedDict, total=False):
     - ``client_argv``: the command line that the remote server's dashboard shows for this client.
     - ``proxy_arg``: the ``--proxy`` value as given, before it resolves to a URI.
     - ``proxy_query``: the region part of ``--proxy``.
+    - ``auth_only``: a sign-in-only remote session: the service gets ``AUTH_ONLY_TITLE`` and only signs in.
     """
 
     served: bool
@@ -33,6 +34,7 @@ class LaunchKeys(TypedDict, total=False):
     client_argv: str
     proxy_arg: str | None
     proxy_query: str | None
+    auth_only: bool
 
 
 def launch(ctx: click.Context, keys: LaunchKeys, obj: ContextData | None = None) -> None:

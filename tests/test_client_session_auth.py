@@ -328,7 +328,7 @@ def test_safe_inflate_rejects_non_str_via_isinstance():
             guard(bad)
 
 
-def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail=False):
+def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail=False, provider=None):
     """Run session_create_handler with a service that prompts during login; return the settled remote session."""
     import asyncio
     import base64
@@ -344,6 +344,7 @@ def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail
         _input_bridge = None
         log = None
         cache = None
+        login_cookies = None
 
         def authenticate(self, cookies, credential):
             if answer is not None:
@@ -352,18 +353,23 @@ def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail
                 raise ValueError("bad code")
 
     monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
     monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
     monkeypatch.setattr(handlers, "server_account_for", lambda *args: server_account)
     monkeypatch.setattr(handlers, "next_server_profile", lambda *args: None)
     monkeypatch.setattr(handlers.Services, "load", lambda service: PromptingService)
-    stub_service_build(monkeypatch, PromptingService)
+    stub_service_build(monkeypatch, PromptingService if provider is None else lambda: provider)
     if data.get("cache") == "tokens":
         data["cache"] = {"tokens_default": base64.b64encode(zlib.compress(b"{}")).decode("ascii")}
 
     async def run():
         resp = await handlers.session_create_handler({"service": "EXAMPLE", "title_id": "t", **data})
-        session = get_session_store().peek(json.loads(resp.body)["session_id"])
+        created = json.loads(resp.body)
+        info = json.loads((await handlers.session_info_handler(created["session_id"])).body)
+        assert ("auth_only" in created) == data.get("auth_only", False)
+        assert ("auth_only" in info) == data.get("auth_only", False)
+        session = get_session_store().peek(created["session_id"])
         for _ in range(200):
             if answer is not None and session.input_bridge.status == AuthStatus.PENDING_INPUT:
                 await handlers.session_prompt_post_handler({"response": answer}, session.session_id)
@@ -460,3 +466,261 @@ def test_login_that_outlives_its_session_leaves_no_cache(monkeypatch, tmp_path):
     session = asyncio.run(run())
     assert session.auth_status.value == "authenticated"
     assert not (tmp_path / session.cache_tag).exists()
+
+
+@pytest.mark.parametrize(
+    "data, error",
+    [
+        ([], "service"),
+        ({"service": 1}, "service"),
+        ({"service": " "}, "service"),
+        ({"service": "EX", "auth_only": 1}, "boolean"),
+        ({"service": "EX", "auth_only": None}, "boolean"),
+        *[
+            ({"service": "EX", "auth_only": True, "title_id": title}, "must not provide")
+            for title in (False, 123, "movie")
+        ],
+        *[
+            ({"service": "EX", "title_id": title}, "required parameter: title_id")
+            for title in (None, False, 123, " ", "")
+        ],
+    ],
+)
+async def test_title_mode_validation(data, error):
+    from unshackle.core.api import handlers
+
+    with pytest.raises(handlers.APIError, match=error):
+        await handlers.session_create_handler(data)
+
+
+@pytest.mark.parametrize("mode, client_owned", [("full", False), ("remote_only", True)])
+@pytest.mark.parametrize("title", [None, "", "  "])
+def test_title_free_login_ownership(monkeypatch, tmp_path, mode, client_owned, title):
+    from unshackle.core.api.stats import stats
+
+    monkeypatch.setattr(stats, "mode", mode)
+    session = _run_session(monkeypatch, tmp_path, {"auth_only": True, "title_id": title}, None)
+    assert session.auth_only and session.summary()["auth_only"]
+    assert session.client_auth is client_owned
+    assert bool(session.cache_tag) is client_owned
+
+
+def test_auth_only_click_contract():
+    import click
+
+    from unshackle.core.api import handlers
+
+    @click.command()
+    @click.argument("title")
+    def titled(title: str) -> str:
+        return title
+
+    @click.command()
+    def untitled() -> str:
+        return "ready"
+
+    @click.command()
+    def optional_titled(title: str | None = None) -> str | None:
+        return title
+
+    ctx = click.Context(click.Command("dl"))
+    ctx.params["auth_only"] = True
+    assert handlers.instantiate_service(ctx, SimpleNamespace(cli=titled), "ignored") == ""
+    assert handlers.instantiate_service(ctx, SimpleNamespace(cli=optional_titled), "ignored") == ""
+    assert handlers.instantiate_service(ctx, SimpleNamespace(cli=untitled), "ignored") == "ready"
+
+
+async def test_full_auth_only_requires_local_account_grant(monkeypatch):
+    from unshackle.core.api import handlers
+    from unshackle.core.api.stats import stats
+
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
+    monkeypatch.setattr(handlers, "request_policy", lambda *_: SimpleNamespace(allows=lambda *_: False))
+    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EX")
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *_, **__: (None, []))
+    with pytest.raises(handlers.APIError, match="Server account access is required"):
+        await handlers.session_create_handler({"service": "EX", "auth_only": True})
+
+
+def test_local_account_blocks_client_proxy(monkeypatch):
+    from unshackle.core.api import handlers
+    from unshackle.core.api.stats import stats
+
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
+    data = {"auth_only": True, "proxy": "https://proxy.example"}
+    with pytest.raises(handlers.APIError, match="not a proxy URI"):
+        handlers.resolve_handler_proxy(data, "EX", local_server_auth=True)
+    assert tuple(handlers.resolve_handler_proxy(data, "EX")) == ("https://proxy.example", [])
+
+
+def test_configured_account_without_grant_uses_client_cache(monkeypatch, tmp_path):
+    from unshackle.core.api import handlers
+    from unshackle.core.api.stats import stats
+
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: True)
+    session = _run_session(monkeypatch, tmp_path, {"auth_only": True, "title_id": None}, None)
+    assert session.client_auth and session.cache_tag.startswith("_sessions/")
+
+
+@pytest.mark.parametrize(
+    "configured,granted,reload",
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+    ],
+)
+async def test_auth_only_login_ownership(monkeypatch, tmp_path, configured, granted, reload):
+    import asyncio
+    import json
+
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+    from unshackle.core.api.session_store import get_session_store
+    from unshackle.core.api.stats import stats
+
+    serve = {"users": {"client": {"server_accounts": granted}}, "server_accounts": {"EX": True} if configured else {}}
+    request = SimpleNamespace(headers={"X-Secret-Key": "client"}, remote=None, app={})
+    data = {"service": "EX", "auth_only": True, "no_proxy": True}
+    monkeypatch.setattr(handlers.config, "serve", serve)
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EX")
+    if not configured and not granted:
+        monkeypatch.setattr(
+            handlers, "resolve_handler_proxy", lambda *args, **kwargs: pytest.fail("proxy evaluated before grant")
+        )
+        with pytest.raises(handlers.APIError, match="Server account access is required") as exc:
+            await handlers.session_create_handler(data, request)
+        assert exc.value.error_code == handlers.APIErrorCode.FORBIDDEN
+        return
+
+    original = handlers.resolve_handler_proxy
+
+    def resolve(*args, **kwargs):
+        if reload:
+            handlers.config.serve = {**serve, "server_accounts": {} if configured else {"EX": True}}
+        return original(*args, **kwargs)
+
+    received = []
+    provider = SimpleNamespace(
+        cache=None, log=None, login_cookies=None, authenticate=lambda cookies, credential: received.append(credential)
+    )
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", resolve)
+    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
+    monkeypatch.setattr(handlers, "server_region", lambda: None)
+    monkeypatch.setattr(handlers.Services, "load", lambda *_: type(provider))
+    stub_service_build(monkeypatch, lambda: provider)
+    monkeypatch.setattr(login, "get_cookie_jar", lambda *_: None)
+    monkeypatch.setattr(login, "get_credentials", lambda *_: "server fixture")
+    response = await handlers.session_create_handler(data, request)
+    assert response.status == 200, response.text
+    session_id = json.loads(response.body)["session_id"]
+    store = get_session_store()
+    try:
+        await asyncio.gather(*store._logins)
+        session = store.peek(session_id)
+        assert received == ["server fixture" if granted else None]
+        assert session.client_auth is (not granted)
+        assert (session.cache_tag is None) is granted
+        assert session.server_account == ("default" if configured and granted else None)
+        assert session.service_instance.cache.service_tag == (
+            "_accounts/EX/default" if configured and granted else "EX" if granted else session.cache_tag
+        )
+    finally:
+        await store.delete(session_id)
+
+
+async def test_create_event_includes_auth_only():
+    from unshackle.core.api.events import bus
+    from unshackle.core.api.session_store import SessionStore
+
+    store = SessionStore()
+    seq = bus.seq
+    entry = await store.create("EX", object(), auth_only=True)
+    (event,) = [
+        event["data"]
+        for event in bus.since(seq)
+        if event["event"] == "session"
+        and event["data"]["action"] == "create"
+        and event["data"]["id"] == entry.session_id
+    ]
+    assert event["auth_only"] is True
+
+
+@pytest.mark.parametrize(
+    "mode, profile, existing",
+    [
+        ("full", None, False),
+        ("full", "family", False),
+        ("full", "family", True),
+        ("remote_only", "family", False),
+        ("remote_only", "family", True),
+    ],
+)
+@pytest.mark.parametrize("backend", ["requests", "rnet", "empty"])
+def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, existing, backend):
+    """A full-mode sign-in saves its cookies the way dl does: into the cookie file the server already has."""
+    from http.cookiejar import CookieJar
+
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+    from unshackle.core.api.session_store import get_session_store
+    from unshackle.core.api.stats import stats
+    from unshackle.core.remote_protocol import AuthStatus
+    from unshackle.core.session import RnetSession
+
+    class CookieService:
+        cache = None
+        log = None
+
+        def __init__(self):
+            self.session = RnetSession() if backend == "rnet" else requests.Session()
+
+        @property
+        def login_cookies(self):
+            return self.session.cookies
+
+        def authenticate(self, cookies, credential):
+            jar = CookieJar()
+            if backend != "empty":
+                jar.set_cookie(requests.cookies.create_cookie("sid", "refreshed", domain=".example.com"))
+            self.session.cookies.update(jar)
+
+    cookie_root = tmp_path / "cookies"
+    monkeypatch.setattr(stats, "mode", mode)
+    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
+    direct = cookie_root / "EXAMPLE.txt"
+    if existing:
+        cookie_root.mkdir()
+        direct.write_text(".example.com\tTRUE\t/\tFALSE\t0\tsid\tprevious\n")
+    before = direct.read_bytes() if existing else None
+    provider = CookieService()
+    original_save = login.save_cookies
+    saved_states = []
+
+    def save(path, cookies):
+        original_save(path, cookies)
+        entry = next(entry for entry in get_session_store().list() if entry.service_instance is provider)
+        saved_states.append((entry.auth_status, entry.input_bridge.status))
+
+    monkeypatch.setattr(login, "save_cookies", save)
+    session = _run_session(
+        monkeypatch, tmp_path, {"auth_only": True, "title_id": None, "profile": profile}, None, provider=provider
+    )
+    assert session.auth_status == AuthStatus.AUTHENTICATED
+    assert get_session_store().peek(session.session_id) is None
+    if mode == "remote_only" or backend == "empty" or not existing:
+        assert saved_states == []
+        assert list(cookie_root.rglob("*")) == ([direct] if existing else [])
+        if existing:
+            assert direct.read_bytes() == before
+    else:
+        assert len(saved_states) == 1
+        assert AuthStatus.AUTHENTICATED not in saved_states[0]
+        assert [(c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", profile)] == [("sid", "refreshed")]

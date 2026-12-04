@@ -151,6 +151,7 @@ def test_session_transport_keys_are_the_create_body():
     assert SESSION_TRANSPORT_KEYS == {
         "service",
         "title_id",
+        "auth_only",
         "session_id",
         "profile",
         "service_params",

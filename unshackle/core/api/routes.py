@@ -1986,7 +1986,7 @@ async def session_create(request: web.Request) -> web.Response:
     Make a remote session.
     ---
     summary: Make remote session
-    description: Authenticate with a service, get titles, tracks, and chapters in one call
+    description: Start provider authentication for a title, or for a sign-in-only (auth_only) session
     requestBody:
       required: true
       content:
@@ -1996,12 +1996,17 @@ async def session_create(request: web.Request) -> web.Response:
             additionalProperties: true
             required:
               - service
-              - title_id
             properties:
               service:
                 type: string
+              auth_only:
+                type: boolean
+                default: false
+                description: Start authentication without a title; the titles and tracks routes then answer 400
               title_id:
                 type: string
+                nullable: true
+                description: Required unless `auth_only` is true, and then absent or blank
               session_id:
                 type: string
                 description: |
@@ -2150,6 +2155,9 @@ async def session_create(request: web.Request) -> web.Response:
                   type: string
                 status:
                   type: string
+                auth_only:
+                  type: boolean
+                  description: Present and true for a sign-in-only session
                 server_account:
                   type: boolean
                   description: True when the server authenticated with one of its own accounts
@@ -2177,7 +2185,8 @@ async def session_create(request: web.Request) -> web.Response:
       '403':
         description: |
           SERVER_CDM_CAPPED when `quality` asks for more than the server CDM limit and the client
-          reported no local CDM; FORBIDDEN when another API key or IP has the `session_id`
+          reported no local CDM; FORBIDDEN when another API key or IP has the `session_id`, or when a full-mode
+          `auth_only` session would sign in the server's own login without the `server_accounts` grant
       '404':
         description: SESSION_NOT_FOUND when a DELETE or a newer create ended the `session_id` first
       '401':
@@ -2264,6 +2273,8 @@ async def session_titles(request: web.Request) -> web.Response:
           title, artist, year, totals, artwork, owner and description), without those it does not have.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
+      '400':
+        description: INVALID_INPUT for a sign-in-only (auth_only) session
       '404':
         description: Remote session not found
     """
@@ -2304,6 +2315,8 @@ async def session_tracks(request: web.Request) -> web.Response:
           Tracks and chapters for the title.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
+      '400':
+        description: INVALID_INPUT for a sign-in-only (auth_only) session
       '404':
         description: Remote session or title not found
       '422':
@@ -2610,7 +2623,7 @@ async def session_info(request: web.Request) -> web.Response:
     Get remote session info.
     ---
     summary: Remote session info
-    description: Make sure that the remote session is valid, and get metadata
+    description: Make sure that the remote session is valid, and get metadata; `auth_only` is present and true for a sign-in-only session
     parameters:
       - name: session_id
         in: path

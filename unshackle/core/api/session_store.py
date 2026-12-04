@@ -74,6 +74,7 @@ class SessionEntry:
     server_account: str | None = None  # profile name when the server lent its own account
     licensing: LicensingMode = NO_DEVICE
     client_auth: bool = False  # the login is the client's: it succeeded without a server account
+    auth_only: bool = False  # a sign-in-only session: it has no title, and refuses title and track lookups
     policy: KeyPolicy | None = field(default=None, repr=False)  # the API key policy the session was created with
     input_bridge: InputBridge | None = None
     log_buffer: Any | None = None  # SessionLogBuffer mirroring the service's self.log
@@ -167,6 +168,7 @@ class SessionEntry:
             "auth_status": self.auth_status.value,
             "auth_error": self.auth_error,
             "server_account": self.server_account,
+            **({"auth_only": True} if self.auth_only else {}),
             "server_cdm": self.licensing.server_cdm,
             "server_cdm_max_height": self.licensing.max_height,
             "log_seq": self.log_buffer.last_seq if self.log_buffer else 0,
@@ -307,6 +309,7 @@ class SessionStore:
         policy: KeyPolicy | None = None,
         licensing: LicensingMode = NO_DEVICE,
         client_auth: bool = False,
+        auth_only: bool = False,
         client: dict[str, Any] | None = None,
         input_bridge: InputBridge | None = None,
         log_buffer: Any | None = None,
@@ -347,6 +350,7 @@ class SessionStore:
                 policy=policy,
                 licensing=licensing,
                 client_auth=client_auth,
+                auth_only=auth_only,
                 client=client or {},
                 client_plugins=client_plugins,
                 input_bridge=input_bridge,

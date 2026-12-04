@@ -319,6 +319,9 @@ silently gets no limit. The rate limit never applies to the dashboard key, and n
 session for a listed service ignores the credentials, cookies, and cache the client sends and
 uses one of the server's own profiles from `credentials`. For a service that is not listed the
 server never uses its own accounts: a client that sends nothing authenticates with nothing.
+The one exception is a sign-in-only session (`{"auth_only": true}` to `POST /api/session/create`) on a full-mode
+server: it signs in the server's own profile for the service, with its cookies, credentials and cache, and needs the
+`server_accounts` grant for that service, or the request returns `403 FORBIDDEN`.
 
 ```yaml
 credentials:

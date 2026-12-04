@@ -5,7 +5,7 @@ from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.cookiejar import CookieJar
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 if TYPE_CHECKING:
     from unshackle.core.api.input_bridge import InputBridge
@@ -49,6 +49,8 @@ from unshackle.core.utils.ip_info import get_ip_info, verify_proxy_exit
 # Default (connect, read) timeout for the requests path, mirroring RnetSession's
 # connect_timeout / read_timeout construction defaults. A per-request timeout= wins.
 DEFAULT_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
+# The title a sign-in-only (``auth_only``) remote session gives the service: it signs in and never looks up a title.
+AUTH_ONLY_TITLE: Final[str] = ""
 
 
 class TimeoutSession(requests.Session):
@@ -639,4 +641,4 @@ class Service(TitleSource):
         """
 
 
-__all__ = ("Service", "TrackRequest")
+__all__ = ("AUTH_ONLY_TITLE", "Service", "TrackRequest")

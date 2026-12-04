@@ -490,7 +490,17 @@ The server mounts all these routes, even in `--remote-only` mode. Paths use the
 
 ### Create: request and response
 
-`POST /api/session/create` requires `service` and `title_id`. It also accepts `session_id` (the ID of the remote session,
+`POST /api/session/create` requires `service` and a nonblank `title_id`, or `"auth_only": true` and no `title_id`.
+An `auth_only` session starts a provider login without a title: a service cli that takes a title gets
+`AUTH_ONLY_TITLE = ""` (`unshackle.core.service`), one without a title parameter gets none, and the titles and tracks
+endpoints answer `400 INVALID_INPUT`.
+A service with server accounts keeps its usual grant and cache rules. For any other service, a full-mode `auth_only`
+login signs in the server's own profile: its credentials, cookies and service cache, as `dl` uses them. It needs the
+`server_accounts` grant for the service, ignores the client's uploaded cache, refuses a client proxy URI, keeps the
+cache when the session ends, and writes the login's cookies into the profile's existing cookie file before it reports
+`authenticated`. On a `--remote-only` server an `auth_only` login is the client's, like any other.
+
+`POST /api/session/create` also accepts `session_id` (the ID of the remote session,
 as the canonical text of a version 4 UUID; a create of the same API key and IP with the same ID replaces that remote
 session when the new one is stored, and the server answers the ID of another API key or IP with `403 FORBIDDEN`),
 `credentials`, `cookies` (base64 of zlib-compressed Netscape cookie file), `proxy`,

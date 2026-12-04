@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import functools
+import inspect
 import json
 import logging
 import re
@@ -84,6 +85,7 @@ from unshackle.core.remote_protocol import (
     TracksRequest,
 )
 from unshackle.core.run_plan import SESSION_DL_KEYS, PlanError, served_plan
+from unshackle.core.service import AUTH_ONLY_TITLE
 from unshackle.core.services import Services
 from unshackle.core.session import RnetSession
 from unshackle.core.title_source import service_licence
@@ -244,12 +246,29 @@ def instantiate_service(
 
     Click fills the option defaults, but ``ctx.invoke`` passes the given kwargs uncast, so each value
     goes through its option's type here: JSON or a remote client's str-typed stub can send "1" for an int.
+    A sign-in-only launch (``auth_only`` in the parent params) gets ``AUTH_ONLY_TITLE``, or no title when the
+    cli takes none.
     """
     cli_params = getattr(getattr(service_module, "cli", None), "params", []) or []
     options, ignored = requested_service_options(data or {}, cli_params, transport_keys)
     extras = cast_or_refuse(cli_params, parent_ctx, options)
     warn_ignored(ignored)
+    if parent_ctx.params.get("auth_only"):
+        if not takes_title(service_module.cli, cli_params):
+            return parent_ctx.invoke(service_module.cli, **extras)
+        title = AUTH_ONLY_TITLE
     return parent_ctx.invoke(service_module.cli, title=title, **extras)
+
+
+def takes_title(cli: Any, cli_params: Sequence[click.Parameter]) -> bool:
+    """Whether a service cli takes a ``title``: as a click parameter, or as a keyword of its callback."""
+    if any(p.name == "title" for p in cli_params):
+        return True
+    try:
+        param = inspect.signature(getattr(cli, "callback", cli)).parameters.get("title")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 
 def server_login_material(
@@ -268,6 +287,13 @@ def server_login_material(
     if not client_only and stats.mode != "remote_only":
         return login.get_cookie_jar(normalized_service, profile), login.get_credentials(normalized_service, profile)
     return load_client_cookies(data.get("cookies")), client_credential(data)
+
+
+def save_login_cookies(service: str, profile: str | None, cookies: Any) -> None:
+    """Write a server-side sign-in's cookies into the profile's existing cookie file, as dl does after each title."""
+    cookie_file = login.get_cookie_path(service, profile)
+    if cookie_file and cookies is not None and len(cookies):
+        login.save_cookies(cookie_file, cookies)
 
 
 def client_credential(data: dict[str, Any]) -> Any:
@@ -872,6 +898,9 @@ class SessionLaunch:
     input_bridge: InputBridge
     cache_dir: str
     client_plugins: dict[str, ClientPlugin] | None = None
+    auth_only: bool = False
+    # a sign-in-only session on a full-mode server, which signs in the server's own login, the one dl uses
+    local_server_auth: bool = False
 
 
 class Launched(NamedTuple):
@@ -961,7 +990,11 @@ def launch_served(
 
     anonymous = purpose == SEARCH and getattr(service_module, "ANONYMOUS_SEARCH", False)
     cookies, credential = (
-        (None, None) if anonymous else server_login_material(data, service, account, profile, session is not None)
+        (None, None)
+        if anonymous
+        else server_login_material(
+            data, service, account, profile, session is not None and not session.local_server_auth
+        )
     )
 
     keys: LaunchKeys = {"cookies_supplied": cookies is not None}
@@ -970,6 +1003,8 @@ def launch_served(
         # only what the client sent, and without it the server's identity, whose keys then come only from a vault.
         keys["client_device"] = session.licensing.client_device
         keys["client_identity"] = client_identity
+        if session.auth_only:
+            keys["auth_only"] = True
     parent_ctx = served_parent(
         ContextData(
             config=service_config,
@@ -1009,6 +1044,8 @@ def launch_served(
     if account:
         account_tag = f"_accounts/{service}/{account}"
         service_instance.cache = keyed_cache(account_tag, service_instance, service, api_key, policy)
+    elif session and session.local_server_auth:
+        service_instance.cache = keyed_cache(service, service_instance, service, api_key, policy)
     elif session and licensing:
         service_instance.cache = keyed_cache(
             session.cache_dir,
@@ -2939,14 +2976,23 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
     from unshackle.core.api.session_store import get_session_store, refuse_while_draining
 
     refuse_while_draining()
+    if not isinstance(data, dict):
+        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
     session_id = new_session_id(data)
     service_tag = data.get("service")
     title_id = data.get("title_id")
     profile = client_profile(data)
+    auth_only = data.get("auth_only", False)
 
-    if not service_tag:
+    if not isinstance(service_tag, str) or not service_tag.strip():
         raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
-    if not title_id:
+    if not isinstance(auth_only, bool):
+        raise APIError(APIErrorCode.INVALID_INPUT, "auth_only must be a boolean")
+    if auth_only:
+        if title_id is not None and (not isinstance(title_id, str) or title_id.strip()):
+            raise APIError(APIErrorCode.INVALID_INPUT, "auth_only sessions must not provide title_id")
+        title_id = AUTH_ONLY_TITLE
+    elif not isinstance(title_id, str) or not title_id.strip():
         raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: title_id")
 
     normalized_service = validate_service(service_tag, request)
@@ -2970,7 +3016,11 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
         debug_mode = request.app.get("debug_api", False) if request else False
         return handle_api_exception(
             e,
-            context={"operation": "session_create", "service": service_tag, "title_id": title_id},
+            context={
+                "operation": "session_create",
+                "service": service_tag,
+                **({"auth_only": True} if auth_only else {"title_id": title_id}),
+            },
             debug_mode=debug_mode,
         )
 
@@ -2985,18 +3035,33 @@ async def create_session(
     """Build the service of a remote session, store the session and start its login, unless its client ends it first.
 
     The cache directory has a name of its own, as the create that replaces this one has the same session id.
+    A sign-in-only (``auth_only``) session on a full-mode server, for a service with no server accounts, signs in
+    the server's own login: it needs the ``server_accounts`` grant, and keeps the server's cookies and cache.
     """
     from unshackle.core.api.session_store import get_session_store
+    from unshackle.core.api.stats import stats
 
     normalized_service = pending.service_tag
-    proxy_param, proxy_providers = await asyncio.to_thread(resolve_handler_proxy, data, normalized_service, request)
-
+    auth_only = data.get("auth_only", False)
+    # the login owner is settled before any await, so a config reload cannot change it mid-create
     policy = request_policy(request)
+    server_account = server_account_for(policy, normalized_service)
+    local_server_auth = (
+        auth_only
+        and not server_account
+        and stats.mode != "remote_only"
+        and server_account_spec(normalized_service) is None
+    )
+    if local_server_auth and not policy.allows("server_accounts", normalized_service):
+        raise APIError(APIErrorCode.FORBIDDEN, "Server account access is required")
+    server_login = server_account or local_server_auth
+    proxy_param, proxy_providers = await asyncio.to_thread(
+        resolve_handler_proxy, data, normalized_service, request, local_server_auth
+    )
+
     session_id = pending.session_id
     session_cache_dir = f"_sessions/{api_key_namespace(request)}/{uuid.uuid4()}/{normalized_service}"
-
-    server_account = server_account_for(policy, normalized_service)
-    session_cache_tag = None if server_account else session_cache_dir
+    session_cache_tag = None if server_login else session_cache_dir
     if server_account:
         region = data.get("proxy_region") or data.get("client_region")
         if region is not None and not (isinstance(region, str) and re.fullmatch(r"[A-Za-z]{2}", region)):
@@ -3009,11 +3074,19 @@ async def create_session(
     licensing = session_licensing(policy, normalized_service, data)
     listed_plugins = client_plugins(data.get("plugins"))
     bridge = InputBridge()
-    log_buffer = None if server_account else SessionLogBuffer()
+    log_buffer = None if server_login else SessionLogBuffer()
     service_class_name = getattr(Services.load(normalized_service), "__name__", normalized_service)
 
     purpose = SessionLaunch(
-        (proxy_param, proxy_providers), policy, server_account, licensing, bridge, session_cache_dir, listed_plugins
+        (proxy_param, proxy_providers),
+        policy,
+        server_account,
+        licensing,
+        bridge,
+        session_cache_dir,
+        listed_plugins,
+        auth_only,
+        local_server_auth,
     )
 
     def build_service() -> Launched:
@@ -3040,8 +3113,9 @@ async def create_session(
             cache_tag=session_cache_tag,
             policy=policy,
             licensing=licensing,
-            client_auth=not server_account
+            client_auth=not server_login
             and (cookies is not None or credential is not None or bool(cache_data and session_cache_tag)),
+            auth_only=auth_only,
             # Echoed to every dashboard viewer, so cap what an arbitrary client can push into it.
             client=client if isinstance(client, dict) and len(json.dumps(client, default=str)) <= 4096 else {},
             input_bridge=bridge,
@@ -3060,7 +3134,9 @@ async def create_session(
     async def run_auth() -> None:
         try:
             await asyncio.to_thread(service_instance.authenticate, cookies, credential)
-            if not server_account:
+            if local_server_auth:  # before the client hears "authenticated" and starts a download that reads them
+                await asyncio.to_thread(save_login_cookies, normalized_service, profile, service_instance.login_cookies)
+            if not server_login:
                 session.client_auth = True
             bridge.login_status = AuthStatus.AUTHENTICATED
         except (Exception, SystemExit) as e:
@@ -3079,6 +3155,7 @@ async def create_session(
             session_id=session.session_id,
             service=normalized_service,
             status=AuthStatus.AUTHENTICATING,
+            **({"auth_only": True} if auth_only else {}),
             server_account=server_account,
             **licensing.created_fields(),
         )
@@ -3093,6 +3170,7 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
     fetches titles.
     """
     session = await get_validated_session(session_id, request)
+    refuse_sign_in_only(session)
     require_authenticated(session)
 
     try:
@@ -3205,6 +3283,7 @@ async def session_tracks_handler(
     auth flows (OTP, captcha) before the client requests any tracks.
     """
     session = await get_validated_session(session_id, request)
+    refuse_sign_in_only(session)
     require_authenticated(session)
 
     title_id = data.get("title_id")
@@ -3379,6 +3458,14 @@ def resolve_server_cdm(service: str, profile: str | None, cdm_type: str | None, 
     return None
 
 
+def refuse_sign_in_only(session: SessionEntry) -> None:
+    """Raise for a title or track lookup on a sign-in-only (``auth_only``) remote session, which has no title."""
+    if session.auth_only:
+        raise APIError(
+            APIErrorCode.INVALID_INPUT, "Auth-only sessions do not support title discovery", details={"auth_only": True}
+        )
+
+
 def require_authenticated(session: SessionEntry) -> None:
     """Raise if the remote session has not finished authenticating."""
     status = session.auth_status
@@ -3420,8 +3507,8 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
     if session.auth_status == AuthStatus.AUTHENTICATED:
         reply = PromptReply(status=AuthStatus.AUTHENTICATED)
         # a service can ask for a device approval after login, and the client polls to show it
-        if bridge and (approval := bridge.get_pending_approval()) is not None:
-            reply["approval"] = approval.to_dict()
+        if bridge and (approval := serialize_approval(bridge.get_pending_approval())) is not None:
+            reply["approval"] = approval
         return respond(reply)
 
     if session.auth_status == AuthStatus.FAILED:
@@ -3434,8 +3521,8 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
         return respond(reply)
 
     reply = PromptReply(status=AuthStatus.AUTHENTICATING)
-    if bridge and (approval := bridge.get_pending_approval()) is not None:
-        reply["approval"] = approval.to_dict()
+    if bridge and (approval := serialize_approval(bridge.get_pending_approval())) is not None:
+        reply["approval"] = approval
     return respond(reply)
 
 
@@ -3506,16 +3593,19 @@ def proxy_grant(request: web.Request | None = None) -> api_proxy.ProxyGrant:
 
 
 def resolve_handler_proxy(
-    data: dict[str, Any], normalized_service: str, request: web.Request | None = None
+    data: dict[str, Any], normalized_service: str, request: web.Request | None = None, local_server_auth: bool = False
 ) -> api_proxy.ProxyDecision:
-    """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`."""
+    """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`.
+
+    ``local_server_auth`` is a sign-in on the server's own login, which takes a proxy URI no more than a server account.
+    """
     return api_proxy.decide(
         proxy_grant(request),
         normalized_service,
         data.get("proxy"),
         data.get("client_region"),
         data.get("no_proxy", False),
-        server_account=lambda: server_account_for(request_policy(request), normalized_service),
+        server_account=lambda: local_server_auth or server_account_for(request_policy(request), normalized_service),
     )
 
 
@@ -3962,6 +4052,7 @@ async def session_info_handler(session_id: str, request: web.Request | None = No
         SessionInfo(
             session_id=session.session_id,
             service=session.service_tag,
+            **({"auth_only": True} if session.auth_only else {}),
             valid=True,
             expires_in=get_session_store().ttl,
             draining=get_session_store().draining,
