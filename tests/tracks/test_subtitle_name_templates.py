@@ -354,11 +354,10 @@ def test_unique_path_treats_case_variants_as_collisions(tmp_path: Path) -> None:
     assert second == tmp_path / "EN.2.srt"
 
 
-def test_mux_outputs_with_one_base_and_folder_share_their_sidecars(downloader: dl, tmp_path: Path) -> None:
-    """A split audio mux names each output later, so its targets all read as one base: one set of sidecars."""
+def test_mux_outputs_with_one_base_and_folder_each_get_their_own_sidecars(downloader: dl, tmp_path: Path) -> None:
     subs = [saved_sub(tmp_path, "full")]
     out = tmp_path / "out"
     targets: list[tuple[Any, str, Path]] = [(Path("a.mkv"), BASE, out), (Path("b.mkv"), BASE, out)]
     saved = downloader.output_subtitle_sidecars(subs, targets, "srt")
-    assert saved == {Path("a.mkv"): [out / f"{BASE}.en.srt"], Path("b.mkv"): [out / f"{BASE}.en.srt"]}
-    assert [p.name for p in out.iterdir()] == [f"{BASE}.en.srt"]
+    assert saved == {Path("a.mkv"): [out / f"{BASE}.en.srt"], Path("b.mkv"): [out / f"{BASE}.en.2.srt"]}
+    assert [p.read_text() for p in sorted(out.iterdir())] == ["full", "full"]

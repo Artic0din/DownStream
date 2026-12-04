@@ -713,20 +713,15 @@ class dl:
         Output subtitles as sidecar files beside each (mux output, its base file name, its folder) target,
         converting if needed, and return the files saved for each mux output.
 
-        Each target names its sidecars from its own base, and no two sidecars of the call share a name: the later one
-        gets .2, .3... before its extension. Targets with one base and folder, such as the outputs of a split audio
-        mux, share their sidecars. ``policy`` is the existing-file policy for each sidecar, see ``place_output``.
+        Each target gets its own sidecars, named from its own base, and no two sidecars of the call share a name: the
+        later one gets .2, .3... before its extension. ``policy`` is the existing-file policy for each sidecar, see
+        ``place_output``.
         """
         saved: dict[Path | None, list[Path]] = {}
-        written: dict[tuple[str, Path], list[Path]] = {}
         used: set[Path] = set()
         for muxed_path, base_filename, output_dir in targets:
-            if (base_filename, output_dir) in written:
-                if written[base_filename, output_dir]:
-                    saved[muxed_path] = written[base_filename, output_dir]
-                continue
             output_dir.mkdir(parents=True, exist_ok=True)
-            created_paths = written[base_filename, output_dir] = self.output_target_sidecars(
+            created_paths = self.output_target_sidecars(
                 subtitles, base_filename, output_dir, sidecar_format, original_paths, used, policy=policy
             )
             if created_paths:

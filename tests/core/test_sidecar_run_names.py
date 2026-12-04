@@ -126,3 +126,12 @@ def test_a_template_name_two_titles_share_keeps_both_files(run: Any, tmp_path: P
     folder = tmp_path / "out" / "Example"
     assert subtitle_ids(folder) == {"en.srt": "s1", "en.2.srt": "s2"}
     assert {folder / "en.srt", folder / "en.2.srt"} <= set(done.completed_files)
+
+
+def test_each_split_audio_output_gets_sidecars_named_after_it(run: Any, tmp_path: Path) -> None:
+    codecs = [Audio.Codec.AAC, Audio.Codec.AC3]
+    done = run(audio=tuple(codecs), acodec=codecs, split_audio=True, mux_subtitles=False)
+    folder = tmp_path / "out" / "Example"
+    assert sorted(p.name for p in folder.glob("*.mkv")) == ["Example.S01E01.AC3.mkv", "Example.S01E01.mkv"]
+    assert subtitle_ids(folder) == {"Example.S01E01.AC3.en.srt": "s1", "Example.S01E01.en.srt": "s1"}
+    assert {folder / "Example.S01E01.en.srt", folder / "Example.S01E01.AC3.en.srt"} <= set(done.completed_files)
