@@ -1200,7 +1200,6 @@ class RemoteService(TitleSource):
             **login,
             **route,
             **session_request(params, self._service_params),
-            **locale_fields(params),
             "plugins": session_plugins(getattr(self.ctx.obj, "cdm_for", None) if cdm is not None else None),
         }
         if cdm is not None:
@@ -1233,7 +1232,9 @@ class RemoteService(TitleSource):
         }
 
         create_data["session_id"] = self.lifetime.name()
-        result = cast(SessionCreated, self.client.post(SESSION_CREATE_ROUTE, create_data))
+        # the locale stays out of SessionCreate, whose keys are transport keys: a service's own flat
+        # --language/--country option on the server still takes these values
+        result = cast(SessionCreated, self.client.post(SESSION_CREATE_ROUTE, {**create_data, **locale_fields(params)}))
         if not isinstance(result.get("session_id"), str):
             raise RemoteError("The remote server sent malformed session: no session_id", ClientErrorKind.UNKNOWN)
         self.lifetime.adopt(create_data["session_id"], result["session_id"])

@@ -185,7 +185,8 @@ class Service(TitleSource):
         # A request's --language/--country beat services.<TAG>.default_language/default_country. Every caller hands
         # ctx.obj a config dict of its own, built per run, so writing the result into it never reaches the global
         # config, and self.config stays the dict a loader such as lend_server_device() refills.
-        params = ctx.parent.params if getattr(ctx, "parent", None) else {}
+        parent = getattr(ctx, "parent", None)
+        params = parent.params if parent else {}
         self.config = ctx.obj.config
         self.default_language = params.get("language") or self.config.get("default_language")
         self.default_country = params.get("country") or self.config.get("default_country")
