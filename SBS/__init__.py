@@ -309,9 +309,7 @@ class SBS(Service):
 
     def search(self) -> Generator[SearchResult, None, None]:
         # Unshacklarr's "Find it on SBS" button: the SBS On Demand web app's own content-search
-        # index (its public x-api-key ships in the site's JS, so no login is needed). Only
-        # TV_SERIES items map to URLs this service can list titles for today — movies, one-off
-        # programs and news series live on paths the constructor does not support yet.
+        # index (its public x-api-key ships in the site's JS, so no login is needed).
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         search_url = require_string(endpoints.get("search"), "search endpoint")
         api_key = require_string(self.config.get("search_api_key"), "search API key")
@@ -346,24 +344,36 @@ class SBS(Service):
             cursor = next_cursor
 
     def _search_result(self, item: JsonObject) -> SearchResult | None:
-        # Only TV_SERIES items map to URLs this service can list titles for today — movies,
-        # one-off programs and news series live on paths the constructor does not support yet.
-        if item.get("entityType") != "TV_SERIES":
-            return None
+        # Series list through the catalogue by slug; standalone movies and programmes play
+        # straight from their watch ID. News series, pages and live streams have no such path.
+        entity_type = item.get("entityType")
         title = item.get("title")
-        slug = item.get("slug")
-        if not isinstance(title, str) or not title or not isinstance(slug, str) or not slug:
+        if not isinstance(title, str) or not title:
             return None
-        url = f"https://www.sbs.com.au/ondemand/tv-series/{slug}"
+        label = None
+        if entity_type == "TV_SERIES":
+            slug = item.get("slug")
+            if not isinstance(slug, str) or not slug:
+                return None
+            url = f"https://www.sbs.com.au/ondemand/tv-series/{slug}"
+            seasons = item.get("seasonCount")
+            if isinstance(seasons, int) and not isinstance(seasons, bool) and seasons > 0:
+                label = f"{seasons} season" if seasons == 1 else f"{seasons} seasons"
+        elif entity_type in ("MOVIE", "TV_PROGRAM") and item.get("liveStream") is not True:
+            media_id = item.get("mpxMediaID")
+            if not isinstance(media_id, int) or isinstance(media_id, bool):
+                return None
+            url = f"https://www.sbs.com.au/ondemand/watch/{media_id}"
+            year = item.get("releaseYear")
+            if isinstance(year, int) and not isinstance(year, bool):
+                label = str(year)
+        else:
+            return None
         try:
             self.parse_title_url(url)
         except ValueError:
             return None
         description = item.get("description")
-        seasons = item.get("seasonCount")
-        label = None
-        if isinstance(seasons, int) and not isinstance(seasons, bool) and seasons > 0:
-            label = f"{seasons} season" if seasons == 1 else f"{seasons} seasons"
         return make_search_result(
             SearchResult,
             id_=url,
@@ -443,7 +453,7 @@ class SBS(Service):
                 ]
             )
 
-        if entity_type == "MOVIE":
+        if entity_type in {"MOVIE", "TV_PROGRAM"}:
             return Movies(
                 [
                     Movie(

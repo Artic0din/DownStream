@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Made SBS On Demand search also return standalone movies and TV programmes, each linking to a watch page that downloads as a movie, while news series, pages and live streams stay out of the results (#607).
 - Added an optional Amazon Prime Video profile index for paired playback, while keeping the default profile when it is unset (#577).
 - Gave Apple TV+ stereo audio tracks their bitrate from the master playlist's audio group, so the 32, 64, 128 and 160 kb/s tracks show their bitrate and can be chosen with the audio bitrate options (#602).
 - Made Netflix also request its HDR10 profiles with every UHD manifest, so an HDR10 rendition comes back as a track labelled HDR10 alongside the SDR and Dolby Vision ladders (#565).

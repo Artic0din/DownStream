@@ -9,7 +9,7 @@ from requests.adapters import HTTPAdapter
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.cdm.detect import cdm_type_stub
-from unshackle.core.titles import Series
+from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Tracks, Video
 
 from SBS import SBS
@@ -201,17 +201,81 @@ def test_search_yields_the_live_shape_series() -> None:
     assert kwargs["headers"]["x-api-key"] == "test-api-key"
 
 
+def search_standalone_item(entity_type: str, title: str, slug: str, media_id: int) -> dict[str, object]:
+    # Mirrors the live content-search rows of 2026-12-04: MOVIE and TV_PROGRAM carry a slug and
+    # an integer mpxMediaID; TV_PROGRAM also carries liveStream.
+    item: dict[str, object] = {
+        "id": "bc33b4f0-e5e4-5d51-b43f-846a11a73063",
+        "entityType": entity_type,
+        "slug": slug,
+        "title": title,
+        "description": f"{title} description.",
+        "images": [{"id": "3a3e6107-32d0-514d-89c6-db9de22661a9", "category": "2:3|1280|1920|KEY_ART"}],
+        "duration": "PT1H32M39S",
+        "mpxMediaID": media_id,
+        "releaseYear": 2011,
+    }
+    if entity_type == "TV_PROGRAM":
+        item["liveStream"] = False
+    return item
+
+
+def test_search_yields_standalone_movies_and_programs_as_watch_urls() -> None:
+    service = make_service(
+        search_payload(
+            search_standalone_item("MOVIE", "Mad Bastards", "mad-bastards", 929626179520),
+            search_standalone_item("TV_PROGRAM", "Nicolas Cage", "nicolas-cage-hollywoods-mad-genius", 2503607363604),
+            search_series_item("Rogue Heroes", "rogue-heroes", 2),
+        ),
+        title_kind="query",
+        title_id="mad",
+    )
+
+    results = list(service.search())
+
+    assert [(result.id, result.title, result.label) for result in results] == [
+        ("https://www.sbs.com.au/ondemand/watch/929626179520", "Mad Bastards", "2011"),
+        ("https://www.sbs.com.au/ondemand/watch/2503607363604", "Nicolas Cage", "2011"),
+        ("https://www.sbs.com.au/ondemand/tv-series/rogue-heroes", "Rogue Heroes", "2 seasons"),
+    ]
+    assert results[0].url == "https://www.sbs.com.au/ondemand/watch/929626179520"
+    assert results[0].description == "Mad Bastards description."
+    assert [SBS.parse_title_url(str(result.url)) for result in results[:2]] == [
+        ("watch", "929626179520"),
+        ("watch", "2503607363604"),
+    ]
+
+
 def test_search_skips_entity_types_the_service_cannot_list() -> None:
-    # Movies, one-off programs and news series have site paths this service's constructor and
-    # catalogue endpoints do not support yet — skip them rather than hand back a dead URL.
-    movie = {"entityType": "MOVIE", "slug": "mad-bastards", "title": "Mad Bastards", "releaseYear": 2011}
-    program = {"entityType": "TV_PROGRAM", "slug": "nicolas-cage-hollywoods-mad-genius", "title": "Nicolas Cage"}
+    # News series, pages, live programmes and bare episodes have no title path this service
+    # downloads from search — skip them rather than hand back a dead URL.
     news = {"entityType": "NEWS_SERIES", "slug": "insight", "title": "Insight"}
     page = {"entityType": "PAGE", "slug": "best-of-insight", "title": "The Best of Insight"}
+    sports = {"entityType": "SPORTS_EPISODE", "slug": "tour-stage-1", "title": "Stage 1", "mpxMediaID": 1}
+    live = search_standalone_item("TV_PROGRAM", "SBS News Live", "sbs-news-live", 2503607363605)
+    live["liveStream"] = True
+    no_media_id = search_standalone_item("MOVIE", "Ghost Movie", "ghost-movie", 1)
+    del no_media_id["mpxMediaID"]
+    text_media_id = search_standalone_item("MOVIE", "Text Movie", "text-movie", 1)
+    text_media_id["mpxMediaID"] = "929626179520"
     service = make_service(
-        search_payload(movie, program, news, page, search_series_item("Rogue Heroes", "rogue-heroes", 2)),
+        search_payload(
+            news, page, sports, live, no_media_id, text_media_id, search_series_item("Rogue Heroes", "rogue-heroes", 2)
+        ),
         title_kind="query",
         title_id="insight",
+    )
+
+    assert [result.title for result in service.search()] == ["Rogue Heroes"]
+
+
+def test_search_skips_a_row_whose_entity_type_is_not_a_string() -> None:
+    malformed = search_standalone_item("MOVIE", "Odd Movie", "odd-movie", 1)
+    malformed["entityType"] = ["MOVIE"]
+    service = make_service(
+        search_payload(malformed, search_series_item("Rogue Heroes", "rogue-heroes", 2)),
+        title_kind="query",
+        title_id="rogue",
     )
 
     assert [result.title for result in service.search()] == ["Rogue Heroes"]
@@ -513,6 +577,21 @@ def test_get_titles_maps_current_episode_metadata() -> None:
     assert titles[0].number == 3
     assert titles[0].name == "Beats Beyond Bars"
     assert titles[0].language is None
+
+
+@pytest.mark.parametrize("entity_type", ["MOVIE", "TV_PROGRAM"])
+def test_get_titles_maps_a_standalone_watch_id_to_a_movie(entity_type: str) -> None:
+    stream = stream_payload()
+    stream["entityType"] = entity_type
+    stream["title"] = "Nicolas Cage: Hollywood's Mad Genius"
+    service = make_service(stream, title_id="2503607363604")
+
+    titles = service.get_titles()
+
+    assert isinstance(titles, Movies)
+    assert [(title.id, title.name) for title in titles] == [
+        ("2503607363604", "Nicolas Cage: Hollywood's Mad Genius")
+    ]
 
 
 def test_get_titles_uses_the_series_catalogue_language() -> None:

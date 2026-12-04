@@ -16,11 +16,11 @@ User setup: [README](../README.md#sbs).
 ## Flow
 
 1. **Authenticate.** `authenticate` calls `_ensure_fresh_access_token`, which locks `_sessions` (`SessionStore`), reuses `access_token` while `expires_at` exceeds `TOKEN_EXPIRY_MARGIN` (`60` seconds), renews expired tokens via `_refresh_paired_session`, and falls back to `_pair_interactively` when missing or rejected (`400`, `401`, `403`).
-2. **Resolve titles.** `get_titles` dispatches `series` URLs to `_get_series_titles` (unauthenticated `GET` on `endpoints.catalogue`, building `Episode` items keyed by `mpxMediaID`) and `watch` URLs to `_request_stream` (`POST` on `endpoints.playback`, mapping `TV_EPISODE`, `NEWS_EPISODE`, or `SPORTS_EPISODE` to `Series` and `MOVIE` to `Movies`).
+2. **Resolve titles.** `get_titles` dispatches `series` URLs to `_get_series_titles` (unauthenticated `GET` on `endpoints.catalogue`, building `Episode` items keyed by `mpxMediaID`) and `watch` URLs to `_request_stream` (`POST` on `endpoints.playback`, mapping `TV_EPISODE`, `NEWS_EPISODE`, or `SPORTS_EPISODE` to `Series` and `MOVIE` or `TV_PROGRAM` to `Movies`).
 3. **Discover tracks.** `get_tracks` calls `_request_stream` (reusing `_streams` cached during `watch` title resolution), prefers `DRM_STREAM` (`GoogleDAI_DRM_HLS`) over `CLEAR_STREAM` (`AES_HLS`), parses HLS with `HLS.from_url(...).to_tracks` using `catalogue_language` or `"unk"`, attaches `_is_dai_ad_segment` as `OnSegmentFilter` on DAI tracks, and appends `textTracks` as `Subtitle` objects on clear streams.
 4. **Licence.** `_drm_tracks` verifies `{system}LicenseURL` ends with `LICENCE_HOST_SUFFIX` (`.keyos.com`) and stores `(system, licence_url, authenticationXML)` in `_licences` by `title.id`, which `get_widevine_license` and `get_playready_license` read via `_licence` to `POST` the raw `challenge` with header `customdata` set to `authenticationXML`.
 5. **Chapters.** `get_chapters` returns an empty `Chapters` collection.
-6. **Search.** `search` paginates `GET` requests to `endpoints.search` with `x-api-key` set to `search_api_key` and `cursor` from `meta.nextCursor`, yielding `TV_SERIES` items.
+6. **Search.** `search` paginates `GET` requests to `endpoints.search` with `x-api-key` set to `search_api_key` and `cursor` from `meta.nextCursor`, yielding `TV_SERIES` items as `tv-series/{slug}` URLs and non-live `MOVIE` and `TV_PROGRAM` items as `watch/{mpxMediaID}` URLs.
    `ANONYMOUS_SEARCH` is `False`, so Unshackle runs `authenticate` before `search` even though `endpoints.search` uses only the public `search_api_key`.
 
 ## Title references
@@ -28,7 +28,7 @@ User setup: [README](../README.md#sbs).
 - Watch URL (`WATCH_PATH`, HTTPS on `sbs.com.au` or `www.sbs.com.au`): `https://www.sbs.com.au/ondemand/watch/2000000000001`.
 - TV series URL (`SERIES_PATH`, optional trailing slash): `https://www.sbs.com.au/ondemand/tv-series/example-series`.
 - Free-text strings without `http://`, `https://`, or a network host (including colon titles like `HTTP: The Story of the Web`) become `title_kind = "query"` in `__init__` for `search` and fail closed in `get_titles` (#150).
-- Rejected shapes: `http://` URLs, bare numeric `mpxMediaID` values, and non-series paths for `MOVIE`, `TV_PROGRAM`, `NEWS_SERIES`, and `PAGE` items (`search` skips those `entityType` values for the same reason) (#150).
+- Rejected shapes: `http://` URLs, bare numeric `mpxMediaID` values, and paths other than `watch` and `tv-series`, such as `NEWS_SERIES` and `PAGE` items (`search` skips those `entityType` values and live streams for the same reason) (#150).
 
 ## Authentication and session
 
