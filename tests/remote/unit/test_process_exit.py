@@ -568,6 +568,36 @@ sys.exit(download_worker.main(sys.argv))
 
 
 @posix
+def test_a_worker_whose_parent_is_gone_ends_its_remote_sessions_and_exits(
+    run: Callable[..., Any], tmp_path: Path
+) -> None:
+    """The parent's end closes the worker's stdin. The worker stops as on SIGTERM: it does not linger, nor skip the end."""
+    script = """
+import sys, time
+from unshackle.core import process_exit
+from unshackle.core.api import download_worker
+
+def perform(*args, progress_callback, **kwargs):
+    process_exit.ends.add(lambda: print("session ended", flush=True))
+    print("ready", flush=True)
+    time.sleep(120)
+
+download_worker.perform_download = perform
+sys.exit(download_worker.main(sys.argv))
+"""
+    files = [tmp_path / name for name in ("payload", "result", "progress")]
+    payload = JobPayload("job", "EXAMPLE", "example-1", {"remote": "test"})
+    files[0].write_text(json.dumps(asdict(payload)), encoding="utf-8")
+    process = run("-c", script, *map(str, files), stdin=subprocess.PIPE)
+    wait_line(process, "ready")
+    assert process.stdin is not None
+    process.stdin.close()
+    output, _ = process.communicate(timeout=DEADLINE)
+    assert process.returncode == 128 + signal.SIGTERM, output
+    assert "session ended" in output
+
+
+@posix
 def test_the_only_process_of_a_container_ends_at_the_deadline(run: Callable[..., Any]) -> None:
     """The kernel ignores the default action of a signal of PID 1. unshare ignores SIGTERM, so it is SIGHUP here."""
     inside = ["unshare", "-Urpf", "--kill-child"]

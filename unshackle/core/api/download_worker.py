@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import queue
+import signal
 import sys
 import threading
 import traceback
@@ -126,10 +127,11 @@ def main(argv: list[str]) -> int:
         log.info(f"Worker starting job {payload.job_id} ({payload.service}:{payload.title_id})")
 
         def parent_closed() -> None:
-            # nobody reads this job any more: drop its files, which can hold an approval, and stop
+            # nobody reads this job any more: drop its files, which can hold an approval, and stop as on a cancel,
+            # which also lets a stop already under way end the job's remote sessions
             if isinstance(progress, ProgressFile):
                 progress.discard()
-            os._exit(1)
+            os.kill(os.getpid(), signal.SIGTERM)
 
         relay_prompts(progress, on_parent_close=parent_closed)
         remote = payload.parameters.get("remote")
