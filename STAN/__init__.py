@@ -403,12 +403,14 @@ class STAN(Service):
         return Chapters(parsed)
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        return self._license(challenge, title, track, {})
+        return self._license(challenge, title, track, "Widevine", {})
 
     def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        return self._license(challenge, title, track, PLAYREADY_LICENSE_HEADERS)
+        return self._license(challenge, title, track, "PlayReady", PLAYREADY_LICENSE_HEADERS)
 
-    def _license(self, challenge: bytes, title: Title_T, track: AnyTrack, headers: Mapping[str, str]) -> bytes:
+    def _license(
+        self, challenge: bytes, title: Title_T, track: AnyTrack, drm_system: str, headers: Mapping[str, str]
+    ) -> bytes:
         title_data = require_object(title.data, "title data")
         track_data = require_object(track.data, "track data")
         playback = require_object(track_data.get("stan_playback", title_data.get("playback")), "playback data")
@@ -423,15 +425,18 @@ class STAN(Service):
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
-            if "json" not in response.headers.get("Content-Type", "").lower():
-                return response.content
-            payload = require_object(response.json(), "license response")
-            encoded = require_string(payload.get("license"), "license response")
-            return base64.b64decode(encoded, validate=True)
+            if "json" in response.headers.get("Content-Type", "").lower():
+                payload = require_object(response.json(), "license response")
+                encoded = require_string(payload.get("license"), "license response")
+                return base64.b64decode(encoded, validate=True)
         except requests.HTTPError as error:
             raise ValueError(f"Stan license request failed (HTTP {error.response.status_code})") from None
         except (requests.RequestException, ValueError, TypeError, binascii.Error, json.JSONDecodeError):
             raise ValueError("Stan license request failed") from None
+        # A blank body is no licence for either system; the CDM would only fail later with a vague parse error.
+        if not response.content.strip():
+            raise ValueError(f"Stan {drm_system} license request failed: empty licence response")
+        return response.content
 
     def close(self) -> None:
         # The lease and finalizer registries swap under the auth lock so a

@@ -5443,6 +5443,30 @@ def test_a_raw_licence_response_is_returned_unchanged() -> None:
 
 
 @pytest.mark.parametrize(
+    ("method", "drm_system", "content", "content_type"),
+    [
+        ("get_widevine_license", "Widevine", b"", "application/octet-stream"),
+        ("get_playready_license", "PlayReady", b"", "text/xml; charset=utf-8"),
+        ("get_playready_license", "PlayReady", b" \r\n\t", "text/xml; charset=utf-8"),
+    ],
+)
+def test_an_empty_licence_response_names_the_drm_system(
+    method: str, drm_system: str, content: bytes, content_type: str
+) -> None:
+    instance = service("7777", [StubResponse(None, content=content, content_type=content_type)])
+    title = Movie(
+        "7777",
+        STAN,
+        "Example",
+        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/x", "customData": "x"}}},
+    )
+    track = Video(url="https://stream.example.test/video", language="en")
+
+    with pytest.raises(ValueError, match=rf"Stan {drm_system} license request failed: empty licence response"):
+        getattr(instance, method)(challenge=b"challenge", title=title, track=track)
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "https://user:secret@api.stan.com.au/programs/1.json",
