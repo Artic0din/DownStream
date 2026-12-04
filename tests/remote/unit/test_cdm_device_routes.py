@@ -49,6 +49,20 @@ async def test_inventory_lists_only_devices_in_each_kind_scope(device_paths: Pat
 
 
 @pytest.mark.asyncio
+async def test_inventory_skips_an_allowed_symlink_out_of_the_device_folder(device_paths: Path) -> None:
+    allowed = config.directories.wvds / "shared.wvd"
+    outside = device_paths.parent / "outside.wvd"
+    outside.write_bytes(b"synthetic device")
+    allowed.unlink()
+    allowed.symlink_to(outside)
+    request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "scoped"})
+
+    response = await cdm_devices.list_cdm_devices(request)
+
+    assert {(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]} == {("playready", "other")}
+
+
+@pytest.mark.asyncio
 async def test_inventory_keeps_its_scope_when_config_reloads(
     device_paths: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

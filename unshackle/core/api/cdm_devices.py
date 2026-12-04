@@ -198,16 +198,21 @@ def describe_playready(path: Path) -> dict[str, Any]:
 def list_devices(widevine_scope: frozenset[str] | None, playready_scope: frozenset[str] | None) -> dict[str, Any]:
     """Describe the Widevine and PlayReady device files visible to this caller."""
     devices: list[dict[str, Any]] = []
-    for scope, folder, suffix, describe in (
-        (widevine_scope, config.directories.wvds, ".wvd", describe_widevine),
-        (playready_scope, config.directories.prds, ".prd", describe_playready),
+    for kind, scope, folder, suffix, describe in (
+        ("widevine", widevine_scope, config.directories.wvds, ".wvd", describe_widevine),
+        ("playready", playready_scope, config.directories.prds, ".prd", describe_playready),
     ):
         if not folder.is_dir():
             continue
         for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
             # exact suffix: what serve itself globs, and no recovery copies (.bak)
-            if path.suffix == suffix and (scope is None or path.stem in scope) and path.is_file():
-                devices.append(describe(path))
+            if path.suffix != suffix or (scope is not None and path.stem not in scope):
+                continue
+            try:
+                device = device_path(kind, path.stem)
+            except APIError:  # what test and reprovision refuse, such as a symlink out of the folder
+                continue
+            devices.append(describe(device))
     return {"devices": devices}
 
 
