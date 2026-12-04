@@ -37,6 +37,7 @@ from unshackle.core.authentication import AuthenticationObservation, Authenticat
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
+from unshackle.core.service import TrackRequest
 from unshackle.core.tracks import Audio, Video
 
 
@@ -290,6 +291,7 @@ def make_android_service(*msl_results: object) -> NF:
     service.log = logging.getLogger("NF")
     service.cache = type("Cache", (), {"service_tag": "NF"})()
     service._fallback_credential = None
+    service.track_request = TrackRequest()
     android = AndroidSession(
         msl=FakeAndroidMsl(*msl_results),
         esn="NFANDROID1-PRV-P-SAMSUSM-F711N-12063-TEST",
@@ -328,6 +330,7 @@ def test_authenticate_with_credentials_bootstraps_android_session(
 
     assert isinstance(service._playback, AndroidPlayback)
     assert service._playback.android is bootstrapped
+    assert service._playback.track_request is service.track_request
     assert service._playback.android.user_auth["scheme"] == "USER_ID_TOKEN"
     bootstrap.assert_called_once()
     assert bootstrap.call_args.kwargs["username"] == "user@test.com"
@@ -737,6 +740,73 @@ def test_widevine_l1_keeps_sd_after_hd_cap_and_uhd_timeout() -> None:
 
     assert merged is sd
     assert isinstance(service._playback, AndroidPlayback)
+    assert len(service._playback.android.msl.calls) == 3
+
+
+@pytest.mark.parametrize("qualities", [[1080], [720, 1080]])
+def test_widevine_l1_skips_uhd_for_an_sdr_request_at_1080_or_lower(qualities: list[int]) -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest((3840, 2160), "https://netflix.test/license/uhd", "video-uhd")
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    service._playback.track_request = TrackRequest(qualities=qualities)
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080]
+    assert len(service._playback.android.msl.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "track_request",
+    [
+        TrackRequest(),
+        TrackRequest(qualities=[1080, 2160]),
+        TrackRequest(qualities=[1080], ranges=[Video.Range.DV]),
+        TrackRequest(qualities=[1080], ranges=[Video.Range.HYBRID]),
+        TrackRequest(qualities=[1080], codecs=[Video.Codec.HEVC]),
+    ],
+    ids=["no-quality", "1080-and-2160", "dv-at-1080", "hybrid-at-1080", "h265-at-1080"],
+)
+def test_widevine_l1_keeps_the_uhd_request_when_the_run_may_need_it(track_request: TrackRequest) -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd = android_manifest((1920, 1080), "https://netflix.test/license/hd", "video-hd")
+    uhd = android_manifest((3840, 2160), "https://netflix.test/license/uhd", "video-uhd")
+    service = make_android_service(sd, hd, uhd)
+    service.cdm.security_level = 1
+    service._playback.track_request = track_request
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    assert sorted(video.height for video in tracks.videos) == [720, 1080, 2160]
+    assert len(service._playback.android.msl.calls) == 3
+
+
+def test_widevine_l1_still_requests_uhd_at_1080_when_the_hd_ladder_is_capped() -> None:
+    sd = android_manifest((1280, 720), "https://netflix.test/license/sd", "video-sd")
+    hd_error = ValueError(
+        "Netflix MSL request failed: {'detail': 'manifest/playapi-535: maximum video height exceeded'}"
+    )
+    uhd = android_manifest(
+        (1920, 1080),
+        "https://netflix.test/license/uhd",
+        "video-uhd",
+        content_profile="hevc-main10-L41-dash-cenc",
+    )
+    service = make_android_service(sd, hd_error, uhd)
+    service.cdm.security_level = 1
+    service._playback.track_request = TrackRequest(qualities=[1080])
+    title = type("Title", (), {"data": {"episodeId": 80123456}, "language": None, "id": 80123456})()
+
+    tracks = service.get_tracks(title)
+
+    # The UHD ladder's 1080p HEVC rungs are the only HD left once Netflix caps the H.264 ladder.
+    assert [(video.height, video.codec) for video in tracks.videos if video.height == 1080] == [
+        (1080, Video.Codec.HEVC)
+    ]
     assert len(service._playback.android.msl.calls) == 3
 
 

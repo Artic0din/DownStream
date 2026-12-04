@@ -18,7 +18,9 @@ from pyplayready.system.pssh import PSSH as PlayReadyManifestPssh
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
 from unshackle.core.cdm.detect import is_playready_cdm
+from unshackle.core.service import TrackRequest
 from unshackle.core.titles import Title_T
+from unshackle.core.tracks import Video
 
 from payloads import JsonObject, PayloadValidator
 
@@ -650,9 +652,19 @@ class AndroidPlayback:
     cdm: Any
     config: JsonObject
     log: Any
+    track_request: TrackRequest = field(default_factory=TrackRequest)
 
     def request_manifest(self, title: Title_T) -> JsonObject:
         profiles_config = _require_object(self.config.get("profiles"), "profile configuration")
+        request = self.track_request
+        # Every HEVC and DV profile is in the UHD request, so only an SDR, non-H.265 run capped at 1080p can skip it.
+        sdr_hd_only = (
+            bool(request.qualities)
+            and max(request.qualities) <= 1080
+            and set(request.ranges) == {Video.Range.SDR}
+            and Video.Codec.HEVC not in request.codecs
+        )
+        is_l1 = getattr(self.cdm, "security_level", None) == 1
         base_profiles = sorted(
             {
                 _require_string(value, "profile")
@@ -732,13 +744,14 @@ class AndroidPlayback:
                 return sd_manifest
             if not re.search(r"playapi-535(?!\d)", str(error)):
                 raise
-            if getattr(self.cdm, "security_level", None) != 1:
+            if not is_l1:
                 self.log.warning("Netflix capped this title below the HD ladder; continuing with the SD manifest")
                 return sd_manifest
             self.log.warning("Netflix capped the HD ladder; checking the separate UHD ladder")
 
         enhancement_manifests = [hd_manifest] if hd_manifest is not None else []
-        if getattr(self.cdm, "security_level", None) == 1:
+        # A capped H.264 ladder leaves the UHD ladder's HEVC rungs as the only HD, so only a served HD ladder lets UHD go.
+        if is_l1 and (hd_manifest is None or not sdr_hd_only):
             try:
                 enhancement_manifests.append(fetch_manifest("video_uhd", "UHD manifest"))
             except MslError:

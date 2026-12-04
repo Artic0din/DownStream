@@ -398,6 +398,7 @@ class NF(Service):
             cdm=self.cdm,
             config=self.config,
             log=self.log,
+            track_request=self.track_request,
         )
         return restored
 

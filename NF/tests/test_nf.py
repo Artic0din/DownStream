@@ -32,7 +32,7 @@ from unshackle.core.authentication import AuthenticationFailure, AuthenticationS
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config as unshackle_config
 from unshackle.core.credential import Credential
-from unshackle.core.service import Service
+from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
 from unshackle.core.title_cacher import TitleCacher
 from unshackle.core.titles import Movie, Movies, Series
@@ -173,6 +173,7 @@ def make_service(*responses: FakeResponse, msl: FakeMsl | None = None) -> NF:
     service.default_language = None
     service.default_country = None
     service.cdm = FakeCdm()
+    service.track_request = TrackRequest()
     service._playback = WebPlayback(
         msl=msl if msl is not None else FakeMsl(),  # type: ignore[arg-type]
         esn="NFCDIE-03-TEST",
