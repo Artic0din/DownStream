@@ -35,6 +35,7 @@ from unshackle.core.cdm.loader import default_device
 from unshackle.core.config import (
     cdm_entry_names_device,
     check_filename_replacements,
+    check_positive,
     config,
     resolve_cdm_name,
     resolve_decryption,
@@ -1520,6 +1521,7 @@ class dl:
                             f"Applied service-specific '{config_key}' overrides for {self.service}: {override_value}"
                         )
             config.filename_replacements = check_filename_replacements(config.filename_replacements)
+            check_positive("muxing.concurrency", config.mux_concurrency)
 
         self.cdm_override = ctx.params.get("cdm_name")
         cdm_only = ctx.params.get("cdm_only")

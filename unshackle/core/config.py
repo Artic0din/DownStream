@@ -189,8 +189,6 @@ class Config:
         self.key_vaults: list[dict[str, Any]] = kwargs.get("key_vaults", [])
         self.vault_timeout: float = kwargs.get("vault_timeout", 10.0)
         self.muxing: dict = kwargs.get("muxing") or {}
-        # muxes at once, across every unshackle process that shares the temp root
-        self.mux_concurrency: int = self.muxing.get("concurrency", 4)
         check_positive("muxing.concurrency", self.mux_concurrency)
         self.proxy_providers: dict = kwargs.get("proxy_providers") or {}
         self.remote_services: dict = kwargs.get("remote_services") or {}
@@ -275,6 +273,14 @@ class Config:
         self.debug_keys: bool = kwargs.get("debug_keys", False)
         self.debug_requests: bool = kwargs.get("debug_requests", False)
         self.debug_requests_body_limit: int = max(int(kwargs.get("debug_requests_body_limit") or 0), 0)
+
+    @property
+    def mux_concurrency(self) -> int:
+        """Muxes at once, across every unshackle process that shares the temp root.
+
+        Read from ``muxing`` on each use, so a ``services.<TAG>.muxing`` override that dl merges in applies.
+        """
+        return self.muxing.get("concurrency", 4)
 
     def validate_output_templates(self) -> None:
         """Validate output template configurations and warn about potential issues."""

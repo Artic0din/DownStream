@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any
 from collections.abc import Callable
 
+import click
 import pytest
 import requests
 from aiohttp import web
@@ -375,7 +376,7 @@ def test_whole_file_decryption_honours_decryption_concurrency(
 
 def test_muxes_of_one_title_honour_muxing_concurrency(temp_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gauge = Gauge()
-    monkeypatch.setattr(config, "mux_concurrency", 2)
+    monkeypatch.setattr(config, "muxing", {"concurrency": 2})
 
     def fake_mux(self: Tracks, title: str, *args: Any, **kwargs: Any) -> tuple[Path, int, list[str]]:
         with gauge.hold():
@@ -386,9 +387,50 @@ def test_muxes_of_one_title_honour_muxing_concurrency(temp_root: Path, monkeypat
     assert gauge.peak == 2
 
 
+def start_dl(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Run dl's setup for EXAMPLE, which merges ``services.EXAMPLE`` into the config."""
+    from unshackle.core.services import Services
+
+    monkeypatch.setattr(config, "key_vaults", [])
+    monkeypatch.setattr(config, "output_template", {"movies": "{title}"})
+    monkeypatch.setattr(DL, "get_cdm", lambda self, *a, **k: None)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda tag: tmp_path))
+    monkeypatch.setattr(DL.cli, "_result_callback", DL.cli._result_callback)
+    ctx = click.Context(DL.cli)
+    ctx.invoked_subcommand = "EXAMPLE"
+    ctx.params["remote"] = False
+    DL(ctx=ctx, no_proxy=True, proxy=None, proxy_providers=[])
+
+
+@pytest.mark.usefixtures("example_service")
+def test_a_service_muxing_concurrency_overrides_the_global_one(
+    temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "muxing", {"concurrency": 4})
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"muxing": {"concurrency": 1}}})
+    start_dl(monkeypatch, tmp_path)
+    gauge = Gauge()
+
+    def fake_mux(self: Tracks, title: str, *args: Any, **kwargs: Any) -> tuple[Path, int, list[str]]:
+        with gauge.hold():
+            return Path(f"{title}.mkv"), 0, []
+
+    monkeypatch.setattr(Tracks, "_mux", fake_mux)
+    run_threads(6, lambda i: Tracks().mux(f"title{i}"))
+    assert gauge.peak == 1
+
+
+@pytest.mark.usefixtures("example_service")
+def test_a_bad_service_muxing_concurrency_stops_dl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "muxing", {})
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"muxing": {"concurrency": 0}}})
+    with pytest.raises(SystemExit, match="muxing.concurrency must be a positive whole number, not 0"):
+        start_dl(monkeypatch, tmp_path)
+
+
 def test_samples_honour_muxing_concurrency(temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gauge = Gauge()
-    monkeypatch.setattr(config, "mux_concurrency", 2)
+    monkeypatch.setattr(config, "muxing", {"concurrency": 2})
     monkeypatch.setattr(binaries, "MKVToolNix", Path("mkvmerge"))
 
     def fake_mkvmerge(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
