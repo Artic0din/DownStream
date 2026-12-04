@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made Netflix report a rejected cookie session, and a title that is not available in this region or has a wrong ID, as clear errors when it fetches title details, instead of a raw HTTP error with the request URL or a JSON parse error (#574).
 - Made HBO Max name a show or movie from its own catalogue entry when the page's title alias is missing, instead of failing the whole title (#585).
 - Made Hayu retry a licence request refused with HTTP 401 or 403 once with a fresh playback token, and name the status when the retry is also refused (#573).
 - Added the public TV-app client API keys to the SBS On Demand, 7plus, and ABC iview adapter configs so device pairing works out of the box without copying production `unshackle.yaml` entries.

@@ -416,8 +416,20 @@ class NF(Service):
                 "languages": service_default(self, "default_language") or "en-US",
             },
         )
+        if response.status_code == 401:
+            raise ValueError("Netflix cookie session rejected (HTTP 401 Unauthorized); export fresh Netflix cookies")
         response.raise_for_status()
-        payload = require_object(response.json(), "metadata")
+        try:
+            body = response.json()
+        except ValueError:
+            # Netflix answers a region-blocked or unknown title ID with an HTML page, not JSON.
+            body = None
+        if body is None:
+            # Raised outside the except so the decoder error, which holds the body, is not chained.
+            raise ValueError(
+                "Netflix returned no title metadata: the title is not available in this region, or the title ID is wrong"
+            )
+        payload = require_object(body, "metadata")
         if payload.get("status") == "error":
             raise ValueError(f"Netflix metadata request failed: {payload.get('message', 'unknown error')}")
         video = require_object(payload.get("video"), "video metadata")

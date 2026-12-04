@@ -16,6 +16,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 import pytest
+import requests
 from langcodes import Language
 from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
@@ -39,6 +40,8 @@ from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
 
 class FakeResponse:
+    status_code = 200
+
     def __init__(self, payload: object, text: str = "") -> None:
         self.payload = payload
         self.text = text
@@ -1803,6 +1806,42 @@ def test_constructor_rejects_foreign_urls() -> None:
         pytest.raises(ValueError, match="Netflix title ID or URL"),
     ):
         NF(ctx, "https://example.com/title/80057281")
+
+
+def metadata_response(status_code: int, body: str) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = body.encode()
+    response.url = "https://netflix.test/metadata?movieid=80057281"
+    return response
+
+
+def test_get_titles_reports_a_rejected_cookie_session_without_the_url() -> None:
+    service = make_service(metadata_response(401, ""))
+
+    with pytest.raises(ValueError, match="Netflix cookie session rejected") as caught:
+        service.get_titles()
+
+    assert "://" not in str(caught.value)
+
+
+def test_get_titles_reports_a_non_json_metadata_body_as_region_or_id() -> None:
+    service = make_service(metadata_response(200, "<html><body>Not available</body></html>"))
+
+    with pytest.raises(ValueError, match="not available in this region, or the title ID is wrong") as caught:
+        service.get_titles()
+
+    assert "://" not in str(caught.value)
+
+
+def test_get_titles_does_not_chain_the_metadata_body_to_the_error() -> None:
+    service = make_service(metadata_response(200, "<html><body>Not available</body></html>"))
+
+    with pytest.raises(ValueError, match="no title metadata") as caught:
+        service.get_titles()
+
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
 
 
 def test_get_titles_rejects_a_search_query() -> None:
