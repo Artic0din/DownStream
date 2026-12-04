@@ -366,6 +366,7 @@ class HMAX(Service):
 
             if state is not None:
                 self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+            # HBO Max has no refresh endpoint for paired bearers, so an expired one needs a fresh pairing.
             paired = self._paired_state(self._pair_interactively())
             token, device_id, expires_at = self._session_identity(paired)
             if not self._install_authentication(token, device_id, expires_at=expires_at, paired=True):
@@ -927,6 +928,7 @@ class HMAX(Service):
         schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
         scheme = require_object(schemes.get(self.drm_system), f"{self.drm_system} DRM scheme")
         license_url = self.https_url(scheme.get("licenseUrl"), "licence")
+        # The primary manifest, because HBO Max's fallback manifest caps streams at 720p AVC.
         manifest = require_object(playback.get("manifest"), "playback manifest")
         manifest_url = self.https_url(manifest.get("url"), "manifest")
 

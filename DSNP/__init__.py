@@ -63,6 +63,7 @@ def optional_int(value: object) -> int | None:
 
 def _is_dub_card_segment(segment: object) -> bool:
     # Dubbed titles end every media playlist with the dubbing-studio credit card.
+    # Unshackle fetches EXT-X-MAP only for kept segments, so dropping the segment drops its init map too.
     return "-DUB_CARD/" in str(getattr(segment, "uri", ""))
 
 
@@ -73,6 +74,7 @@ def _supports_uhd_tv_scenario(cdm: object) -> bool:
         level = int(getattr(cdm, "security_level", None) or 0)
     except (TypeError, ValueError):
         return False
+    # Widevine (including L1) and PlayReady below SL3000 get HTTP 403 when licensing higher scenarios.
     return is_playready_cdm(cdm) and level >= 3000
 
 
@@ -697,6 +699,7 @@ class DSNP(Service):
         response.raise_for_status()
         return response.content
 
+    # Attach Authorization per API call rather than on self.session so CDN requests never receive account tokens.
     def _auth_headers(self, **headers: str) -> dict[str, str]:
         if self._auth is None:
             raise EnvironmentError("Disney+ authentication is not initialized")

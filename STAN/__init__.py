@@ -527,6 +527,7 @@ class STAN(Service):
         title_data = require_object(title.data, "title data")
         title_data["playback"] = media
 
+        # videoUrl is already a usable DASH URL, so this path skips the Android TV manifest proxy.
         manifest = DASH.from_url(manifest_url, session=self.session)
         self._unwrap_nested_widevine_pssh(manifest.manifest)
         language = self._audio_language(title_data)

@@ -396,6 +396,7 @@ class TEN(Service):
             raise ValueError("TEN DAI response did not include an HLS manifest")
 
         tracks = HLS.from_url(manifest_url, self.session).to_tracks(language=ORIGINAL_LANGUAGE)
+        # 10 Play muxes audio inside its HLS video variants, so each video track carries the audio language.
         for video in tracks.videos:
             video.data["audio_language"] = ORIGINAL_LANGUAGE
         for track in tracks:

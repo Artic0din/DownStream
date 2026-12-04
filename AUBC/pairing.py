@@ -41,6 +41,7 @@ class LinkedAccount:
     uid: str
 
 
+# ABC disables OIDC linking on its production Android TV app, so pairing must use ctv/link and ctv/status.
 class DevicePairing:
     """Create and poll ABC's active legacy TV-link flow."""
 

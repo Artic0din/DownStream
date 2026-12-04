@@ -766,6 +766,7 @@ class PMTP(Service):
 
     def _replace_asset_type(self, url: str) -> str:
         """Normalize manifest URL and probe `cenc_` when a `cenc_precon_` path is offered."""
+        # Strip the path caps so the manifest lists every rendition the provider offers.
         url = re.sub(r"/l\([^)]*\)/", "/", url)
         url = re.sub(r"/o\([^)]*\)/", "/", url)
         url = url.replace("r(3840x2160)/", "")

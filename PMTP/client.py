@@ -79,6 +79,7 @@ def generate_at_token(app_secret: str) -> str:
     return base64.b64encode(package).decode("utf-8")
 
 
+# No retries: a repeated licence POST can use up another licence, and retry logs would carry signed probe URLs.
 def build_single_shot_session(session: Any, *, user_agent: str | None) -> requests.Session:
     """Build a non-retrying session pinned to the run proxy for licence POSTs and signed probes."""
     client = _TimedSession()
@@ -198,6 +199,7 @@ class ParamountClient:
                 f"Paramount+ {operation} failed with HTTP {response.status_code}", response=response
             )
 
+    # Paramount+ pairing has no renewal endpoint, so the saved cookie is checked instead of renewed.
     def check_login_status(self, status_url: str | None) -> bool:
         headers = {**API_HEADERS, "Cache-Control": "no-cache", "Accept-Encoding": "gzip"}
         # Worded without "login": the API reads that word as a sign-in failure and stops retrying.

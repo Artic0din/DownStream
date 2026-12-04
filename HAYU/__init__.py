@@ -297,6 +297,7 @@ class HAYU(Service):
                 url=APPROVAL_URL,
                 code=pairing.pin,
             )
+            # Persist the approved device credentials before exchanging tokens so a transient error cannot lose approval.
             self._sessions.write(state)
             self._authenticate_paired(state)
 
@@ -408,6 +409,7 @@ class HAYU(Service):
             url = f"https://www.hayu.com/show/{identifier(result.get('id'), 'search result ID')}"
             yield make_search_result(
                 SearchResult,
+                # Use the full show URL as id_ because parse_title rejects bare numeric IDs.
                 id_=url,
                 title=require_string(result.get("title"), "search result title"),
                 description=result.get("description") if isinstance(result.get("description"), str) else None,
@@ -628,6 +630,7 @@ class HAYU(Service):
         try:
             response = self.session.get(self.mpx_template("release_url", media_url=media_url, auth_token=token))
             response.raise_for_status()
+        # Strip RequestException context because release_url and license_url carry the MPX token in the query string.
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
         smil = self._read_smil(response.content)
@@ -873,6 +876,7 @@ class HAYU(Service):
         try:
             response.raise_for_status()
         except RequestException:
+            # Preserve the post-retry 401 or 403 status text on the redacted error so callers detect auth rejection.
             status = f" (HTTP {response.status_code})" if retried else ""
             raise ValueError(f"Hayu licence request failed{status}") from None
         return response.content

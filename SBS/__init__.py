@@ -562,6 +562,7 @@ class SBS(Service):
             raise ValueError("SBS returned no direct HLS stream")
 
         manifest_url = self._https_url(provider.get("url"), "manifest")
+        # unk, not None: the HLS parser can fail on the und fallback for an unknown language.
         tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language or "unk")
 
         for raw_track in require_list(provider.get("textTracks"), "text tracks"):

@@ -777,6 +777,7 @@ class ATVP(Service):
                 track.joc,
                 track.descriptive,
                 track.name,
+                # Include HLS NAME so commentary tracks sharing language, codec, and bitrate are not collapsed as CDN copies.
                 cls._rendition_name(track),
                 # CDN copies share a GROUP-ID; distinct renditions without a known bitrate differ only here.
                 getattr(track.data.get("hls", {}).get("media"), "group_id", None),
@@ -821,6 +822,7 @@ class ATVP(Service):
         values = parse_qs(urlsplit(cls._track_url(track)).query).get("cdn", [])
         return bool(values and values[0].startswith("vod-ap-"))
 
+    # Fetch the media playlist here because Apple omits PlayReady and Widevine key tags from master playlists.
     def _pssh_uri(self, track: AnyTrack, system: str, formats: tuple[str, ...]) -> str:
         response = provider_request(
             self.session,

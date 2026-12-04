@@ -93,6 +93,7 @@ class BINGE(Service):
 
     @staticmethod
     def get_session() -> RnetSession:
+        # Binge playback CloudFront rejects plain requests TLS fingerprints in container runtimes.
         return session("OkHttp4_12")
 
     def __init__(self, ctx: click.Context, title: str) -> None:
@@ -631,6 +632,7 @@ class BINGE(Service):
         raise ValueError("Binge asset is not a movie or episode")
 
     def search(self) -> Generator[SearchResult, None, None]:
+        # Generic DAZN search ignores brand and returns sports, so Binge must query SearchV2.bingev1.
         # Unshacklarr's "Find it on Binge" button — the one that started all this. Binge's
         # catalogue search is the binge-specific index the web app uses (the startup
         # ServiceDictionary's SearchV2.bingev1 path), and it answers without any login, so
@@ -709,6 +711,7 @@ class BINGE(Service):
         seasons = self._tiles(self._rail("Seasons", f"PageType:ShowDetail;ContentType:undefined;ContentId:{asset_id}"))
         episodes: list[Episode] = []
         for season in seasons:
+            # Read only AssetId here because Binge sometimes omits SeasonNumber on Seasons rail tiles.
             season_id = require_string(season.get("AssetId"), "season asset ID")
             season_episodes = self._tiles(
                 self._rail(
@@ -735,6 +738,7 @@ class BINGE(Service):
                 "DrmType": "WIDEVINE",
                 "Format": "MPEG-DASH",
                 "PlayerId": require_string(client.get("player_id"), "player ID"),
+                # Android TV device parameters lift DAZN from 720p to 1080p AVC while web PlayerId keeps L3 licences working.
                 "Platform": "androidtv",
                 "Model": "SHIELD Android TV",
                 "Secure": "true",
@@ -805,6 +809,7 @@ class BINGE(Service):
             self.close()
             raise
 
+    # Resolve original language from the MPD because Binge catalogue payloads omit original language metadata.
     @staticmethod
     def _manifest_language(manifest: DASH) -> Language | None:
         period = next(
@@ -859,6 +864,7 @@ class BINGE(Service):
             operation="licence request",
             raise_on_outage=True,
             data=challenge,
+            # Omit Authorization and x-dazn-device because Widevine L3 licence issuance requires the web header shape.
             headers={
                 "X-BRAND": "binge",
                 "X-DAZNID": require_string(self.dazn_id, "session user"),

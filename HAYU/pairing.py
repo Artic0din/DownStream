@@ -96,6 +96,7 @@ class DevicePairing:
             return None
         if response.status_code >= 400:
             raise HTTPError(f"Hayu pairing status failed with HTTP {response.status_code}")
+        # Preserve numeric key values as exact raw strings so PBKDF2 derives the matching encryption key.
         payload = _object(json.loads(response.text, parse_float=str, parse_int=str), "pairing status")
         key = payload.get("key")
         if key is None or key == "" or self.remaining() <= 0:

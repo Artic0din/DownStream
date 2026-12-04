@@ -60,6 +60,7 @@ COOKIE_EXPIRY_MARGIN_SECONDS = 60
 TV_REQUEST_TIMEOUT_SECONDS = 30
 # OAuth token renewal can report a revoked refresh token as HTTP 400 invalid_grant.
 TV_TOKEN_REJECTION_STATUSES = frozenset({400, 401, 403})
+# Keep bearer rejection to 401 so 400 or 403 entitlement errors never drop the TV session to web stereo.
 TV_BEARER_REJECTION_STATUSES = frozenset({401})
 AUTH_COOKIE_PREFIXES = ("at-", "sess-at-")
 _PAYLOAD = PayloadValidator("Amazon")
@@ -177,6 +178,7 @@ class AMZN(Service):
         super().__init__(ctx)
         headers = require_object(self.config.get("headers"), "header configuration")
         self.session.headers.update({name: require_string(value, f"{name} header") for name, value in headers.items()})
+        # Match the active CDM family because Amazon gates 1080p licence issuance by DRM system and tier.
         self.drm_type = "PlayReady" if is_playready_cdm(ctx.obj.cdm) else "Widevine"
 
     @classmethod
@@ -201,6 +203,7 @@ class AMZN(Service):
     @staticmethod
     def _default_audio_language(playback_urls: JsonObject) -> Language | None:
         # None when Amazon names no single usable default; DASH.to_tracks then needs a language per stream.
+        # Amazon exposes only the playback default track here, which can be a dub on localised titles.
         default_track_id = playback_urls.get("defaultAudioTrackId")
         audio_tracks = playback_urls.get("audioTracks")
         if not isinstance(default_track_id, str) or not isinstance(audio_tracks, list):
@@ -297,6 +300,7 @@ class AMZN(Service):
         response = self._authenticated_request(
             "GET", configuration_url, params={"deviceTypeID": device_type, "deviceID": "Web"}
         )
+        # Restart configuration if this request fell back to browser cookies so stack and marketplace match them.
         if paired_before_configuration and not self._paired_authentication and response.status_code in (200, 403):
             self._configure_account()
             return
@@ -566,6 +570,7 @@ class AMZN(Service):
 
     @classmethod
     def _paired_session_is_ready(cls, state: JsonObject) -> bool:
+        # Skip startup bearer expiry checks because web calls use cookies and TV playback renews tokens lazily.
         expires_at = state.get("expiresAt")
         return (
             cls._paired_cookies_are_fresh(state)
@@ -573,6 +578,7 @@ class AMZN(Service):
             and bool(state["accessToken"])
             and isinstance(expires_at, int)
             and not isinstance(expires_at, bool)
+            # Require TV device identity so legacy paired files without it re-pair once.
             and isinstance(state.get("deviceType"), str)
             and bool(state["deviceType"])
             and isinstance(state.get("deviceSerialNumber"), str)
@@ -594,6 +600,7 @@ class AMZN(Service):
         device = require_object(
             require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
         )
+        # Isolate living-room bearer and manifest requests onto a cookie-free Android TV session.
         tv_http = clone_session(
             self.session,
             headers={
@@ -1208,7 +1215,9 @@ class AMZN(Service):
             "uxLocale": self._ux_locale(),
         }
 
+    # Prefer living-room DASH manifests on paired sessions to unlock EC-3 5.1 and Atmos audio omitted on web.
     def _request_living_room_playback(self, title: Title_T) -> tuple[Response, str] | None:
+        # Re-fetch the playback envelope alongside actor_token on 401 because Amazon binds envelopes to that token.
         for refresh_actor in (False, True):
             actor_token = self._tv_actor_token(force_refresh=refresh_actor)
             try:
@@ -1345,6 +1354,7 @@ class AMZN(Service):
         return playback_urls, session_handoff_token
 
     def _living_room_manifest(self, manifest_url: str) -> DASH:
+        # Classify manifest failures through provider_http so exceptions never leak PVExchangeV1 signed URLs.
         if self._tv_http is None:
             raise RuntimeError("Amazon paired TV playback is unavailable")
         transport_failure: RuntimeError | None = None
@@ -1538,6 +1548,7 @@ class AMZN(Service):
                     headers=tv_headers,
                 )
 
+            # Never fall back to web cookies during licensing because tracks are bound to their manifest family.
             response = request_tv_license()
             if response.status_code in TV_BEARER_REJECTION_STATUSES:
                 response = request_tv_license(refresh_actor=True)

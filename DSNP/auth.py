@@ -148,6 +148,7 @@ class DsnpAuth:
 
     def authenticate(self, *, credential: Credential | None = None) -> None:
         with self.sessions.lock() as session_path:
+            # Reset mutable state inside the session lock so a waiting login cannot clear _session_profile_index mid-save.
             self._authorization = ""
             self._device_authorization = ""
             self._client_key = ""

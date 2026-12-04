@@ -563,6 +563,7 @@ class SEVEN(Service):
             ),
             None,
         )
+        # Prefer DASH: protected 7plus HLS can offer only FairPlay, while DASH carries Widevine.
         if dash_source:
             key_systems = dash_source.get("key_systems")
             if key_systems is not None:
@@ -749,6 +750,7 @@ class SEVEN(Service):
 
     @staticmethod
     def disable_ad_rule(url: str) -> str:
+        # An empty rule parameter turns off 7plus server-side ad stitching.
         parsed = urlsplit(url)
         query = [(name, value) for name, value in parse_qsl(parsed.query, keep_blank_values=True) if name != "rule"]
         query.append(("rule", ""))

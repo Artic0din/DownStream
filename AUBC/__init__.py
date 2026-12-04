@@ -270,6 +270,7 @@ class AUBC(Service):
     def titles_from_program(self, payload: JsonObject) -> Titles_T:
         returned_id = require_string(payload.get("episodeHouseNumber"), "video identity")
         program = self.program(payload)
+        # Single-video programme payloads omit cuePoints, so chapters only exist on show-catalogue episodes.
         title_data = {
             "streams": require_object(program.get("streams"), "stream groups"),
             "captions": optional_object(program.get("captions"), "captions"),
@@ -457,6 +458,7 @@ class AUBC(Service):
         raw_title = require_string(item.get("title"), "episode title")
         match = self.EPISODE_TITLE_RE.fullmatch(raw_title)
         name: str | None
+        # Leave bare numbered titles unnamed instead of falling back to displaySubtitle so filenames match video URLs.
         if match:
             name = match.group("name")
         else:
@@ -552,6 +554,7 @@ class AUBC(Service):
 
     def dash_tracks(self, stream_groups: JsonObject, house_number: str, language: Language) -> Tracks | None:
         # Only the Widevine licence is implemented, so another CDM (or none) takes the clear HLS when offered.
+        # Keep DASH when no HLS fallback exists so Unshackle reports the missing Widevine CDM.
         if not is_widevine_cdm(self.cdm) and {"hls-latest", "hls"} & stream_groups.keys():
             return None
         codecs = self.track_request.codecs
@@ -640,6 +643,7 @@ class AUBC(Service):
             raise_on_outage=True,
             data={"clientId": require_string(self.config.get("drm_client_id"), "DRM client ID")},
         )
+        # Raise ValueError instead of HTTPError so non-200 anonymous DRM replies are not misread as sign-in failures.
         if jwt_response.status_code != 200:
             raise ValueError("ABC iview refused the DRM key request")
         jwt = require_string(require_object(jwt_response.json(), "DRM JWT").get("token"), "DRM JWT")
