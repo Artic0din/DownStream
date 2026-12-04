@@ -93,6 +93,7 @@ from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION
 from unshackle.core.tracks.subtitle_template import TemplateError, render_file_stem, run_templates
 from unshackle.core.tracks.track import Track, assert_fragments_decrypted, fix_data_reference_indexes
 from unshackle.core.utilities import (
+    SDH_MODES,
     find_font_with_fallbacks,
     get_debug_logger,
     get_system_fonts,
@@ -101,7 +102,6 @@ from unshackle.core.utilities import (
     log_event,
     matching_languages,
     partition_exclusions,
-    SDH_MODES,
     resolve_sort_langs,
     sdh_mode_filter,
     suggest_font_packages,

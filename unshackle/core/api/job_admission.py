@@ -13,7 +13,12 @@ from unshackle.core.api import api_proxy, handlers, licence_cap
 from unshackle.core.api.download_manager import plan_keys, stamped_keys
 from unshackle.core.api.errors import APIError
 from unshackle.core.config import config
-from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS, DL_OPTION_ALIASES, DL_OPTION_API_NAMES, EMPTY_IS_A_VALUE
+from unshackle.core.dl_options import (
+    DEFAULT_DOWNLOAD_PARAMS,
+    DL_OPTION_ALIASES,
+    DL_OPTION_API_NAMES,
+    EMPTY_IS_A_VALUE,
+)
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.run_plan import PlanError, api_plan, cast_plan
 from unshackle.core.services import ROUTING_PARAMS, Services
