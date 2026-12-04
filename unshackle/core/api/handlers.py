@@ -289,13 +289,6 @@ def server_login_material(
     return load_client_cookies(data.get("cookies")), client_credential(data)
 
 
-def save_login_cookies(service: str, profile: str | None, cookies: Any) -> None:
-    """Write a server-side sign-in's cookies into the profile's existing cookie file, as dl does after each title."""
-    cookie_file = login.get_cookie_path(service, profile)
-    if cookie_file and cookies is not None and len(cookies):
-        login.save_cookies(cookie_file, cookies)
-
-
 def client_credential(data: dict[str, Any]) -> Any:
     """The Credential a client sent as ``credentials``, or None when it sent no username."""
     from unshackle.core.credential import Credential
@@ -3132,9 +3125,12 @@ async def create_session(
 
     async def run_auth() -> None:
         try:
+            baseline = login.snapshot_login_cookies(cookies) if local_server_auth else None
             await asyncio.to_thread(service_instance.authenticate, cookies, credential)
             if local_server_auth:  # before the client hears "authenticated" and starts a download that reads them
-                await asyncio.to_thread(save_login_cookies, normalized_service, profile, service_instance.login_cookies)
+                await asyncio.to_thread(
+                    login.save_login_cookies, normalized_service, profile, service_instance.login_cookies, baseline
+                )
             if not server_login:
                 session.client_auth = True
             bridge.login_status = AuthStatus.AUTHENTICATED

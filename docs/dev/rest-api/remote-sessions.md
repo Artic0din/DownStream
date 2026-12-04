@@ -497,8 +497,12 @@ endpoints answer `400 INVALID_INPUT`.
 A service with server accounts keeps its usual grant and cache rules. For any other service, a full-mode `auth_only`
 login signs in the server's own profile: its credentials, cookies and service cache, as `dl` uses them. It needs the
 `server_accounts` grant for the service, ignores the client's uploaded cache, refuses a client proxy URI, keeps the
-cache when the session ends, and writes the login's cookies into the profile's existing cookie file before it reports
-`authenticated`. On a `--remote-only` server an `auth_only` login is the client's, like any other.
+cache when the session ends, and saves the login's cookies to the profile's cookie file before it reports
+`authenticated`. With no cookie file it makes `<cookies>/<service>/<profile or default>.txt`. It writes only the
+cookies the login changed, so two logins of one service that overlap each keep the other's refresh, and it replaces the
+file atomically under a per-service lock. An `RnetSession` saves the cookies it loaded from a jar and the ones set by
+name on a real domain, not the ones a server set over the wire.
+On a `--remote-only` server an `auth_only` login is the client's, like any other.
 
 `POST /api/session/create` also accepts `session_id` (the ID of the remote session,
 as the canonical text of a version 4 UUID; a create of the same API key and IP with the same ID replaces that remote

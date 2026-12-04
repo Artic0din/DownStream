@@ -431,6 +431,18 @@ class RnetCookieAdapter(MutableMapping):
                     fresh.value = server_cookie.value
                     self.add(fresh)
 
+    def persistable_jar(self) -> CookieJar:
+        """The stored cookies a server-side sign-in saves to the cookie file.
+
+        That is :attr:`jar` plus each cookie set by name on a real domain. A cookie set by name with
+        no domain lands on localhost and lives only for this session.
+        """
+        jar = CookieJar()
+        for key, cookie in list(self._store.items()):
+            if key in self._from_jar or (cookie.domain or "localhost") != "localhost":
+                jar.set_cookie(cookie)
+        return jar
+
     @property
     def jar(self) -> CookieJar:
         """Return a CookieJar of the cookies that arrived as a CookieJar (requests compat).

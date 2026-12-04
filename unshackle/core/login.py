@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import html
-from http.cookiejar import CookieJar, MozillaCookieJar
+import os
+import tempfile
+import threading
+from collections.abc import Iterable
+from contextlib import suppress
+from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
 from io import StringIO
 from pathlib import Path
+from typing import Any
 
 from unshackle.core.config import config
 from unshackle.core.credential import Credential
@@ -96,6 +102,103 @@ def save_cookies(path: Path, cookies: CookieJar) -> None:
             continue
         cookie_jar.set_cookie(cookie)
     cookie_jar.save(ignore_discard=True, ignore_expires=True)
+
+
+COOKIE_SAVE_LOCKS: dict[str, threading.Lock] = {}
+"""One lock per service, so overlapping sign-ins of one service merge into its cookie file in turn."""
+
+CookieKey = tuple[str, str, str]
+
+
+def cookie_key(cookie: Cookie) -> CookieKey:
+    """(domain, path, name), the row a cookie file holds a cookie in."""
+    return cookie.domain or "", "/" if cookie.path is None else cookie.path, cookie.name
+
+
+def cookie_slot(cookie: Cookie) -> CookieKey:
+    """The key with the domain's leading dot, IPv6 brackets and case removed: rows that hold one cookie for one host."""
+    return (cookie.domain or "").lstrip(".").strip("[]").lower(), cookie_key(cookie)[1], cookie.name
+
+
+def cookie_state(cookie: Cookie) -> tuple:
+    """What a sign-in can change about a cookie: its value, expiry, flags and attributes."""
+    return (
+        cookie.domain or "",
+        cookie.value,
+        cookie.expires,
+        bool(cookie.secure),
+        cookie.domain_specified,
+        cookie.domain_initial_dot,
+        tuple(sorted(cookie._rest.items())),  # type: ignore[attr-defined]
+    )
+
+
+def login_jar(cookies: Any) -> Iterable[Cookie]:
+    """The cookies of a service's ``login_cookies`` that a sign-in saves, each with a name and a domain."""
+    export = getattr(cookies, "persistable_jar", None)
+    jar = export() if callable(export) else getattr(cookies, "jar", cookies)
+    return [c for c in jar if getattr(c, "name", None) and getattr(c, "domain", None)]
+
+
+def snapshot_login_cookies(cookies: Any) -> dict[CookieKey, tuple]:
+    """The state of each cookie a sign-in starts with, the baseline :func:`save_login_cookies` compares against."""
+    return {} if cookies is None else {cookie_key(c): cookie_state(c) for c in login_jar(cookies)}
+
+
+def save_login_cookies(
+    service: str, profile: str | None, cookies: Any, baseline: dict[CookieKey, tuple] | None = None
+) -> None:
+    """Merge a server-side sign-in's cookies into the profile's cookie file, making the file when there is none.
+
+    A cookie is written when the sign-in changed it from ``baseline`` (see :func:`snapshot_login_cookies`), or when
+    the file lacks it and holds no other row for its host, so overlapping sign-ins each keep the other's refresh.
+    A written cookie replaces the rows for its host that the sign-in no longer holds. The file is replaced
+    atomically under a per-service lock, so a failed write leaves the old file.
+    """
+    if cookies is None or not (held := login_jar(cookies)):
+        return
+    baseline = baseline or {}
+    with COOKIE_SAVE_LOCKS.setdefault(service, threading.Lock()):
+        cookie_file = get_cookie_path(service, profile)
+        target = load_cookie_file(cookie_file) if cookie_file else None
+        kept_keys = {cookie_key(c) for c in held}
+        target_keys = {cookie_key(c) for c in target or ()}
+        target_by_slot: dict[CookieKey, list[Cookie]] = {}
+        for existing in target or ():
+            target_by_slot.setdefault(cookie_slot(existing), []).append(existing)
+        updates = [
+            c
+            for c in held
+            if cookie_state(c) != baseline.get(cookie_key(c))
+            or (
+                cookie_key(c) not in target_keys
+                and all(cookie_key(existing) in kept_keys for existing in target_by_slot.get(cookie_slot(c), ()))
+            )
+        ]
+        if not updates:
+            return
+        if cookie_file is None:
+            cookie_file = config.directories.cookies / service / f"{profile or 'default'}.txt"
+            cookie_file.parent.mkdir(parents=True, exist_ok=True)
+        if target is None:
+            target = MozillaCookieJar(cookie_file)
+        for slot in {cookie_slot(c) for c in updates}:
+            for existing in target_by_slot.get(slot, ()):
+                if cookie_key(existing) not in kept_keys:
+                    with suppress(KeyError):
+                        target.clear(existing.domain, existing.path, existing.name)
+        for cookie in updates:
+            target.set_cookie(cookie)
+        with tempfile.NamedTemporaryFile(
+            dir=cookie_file.parent, prefix=f".{cookie_file.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            target.save(filename=str(tmp_path), ignore_discard=True, ignore_expires=True)
+            os.replace(tmp_path, cookie_file)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def get_credentials(service: str, profile: str | None) -> Credential | None:

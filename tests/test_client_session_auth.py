@@ -665,7 +665,7 @@ async def test_create_event_includes_auth_only():
 )
 @pytest.mark.parametrize("backend", ["requests", "rnet", "empty"])
 def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, existing, backend):
-    """A full-mode sign-in saves its cookies the way dl does: into the cookie file the server already has."""
+    """A full-mode sign-in saves its cookies to the profile's cookie file, making the file when there is none."""
     from http.cookiejar import CookieJar
 
     from unshackle.core import login
@@ -701,7 +701,7 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
         direct.write_text(".example.com\tTRUE\t/\tFALSE\t0\tsid\tprevious\n")
     before = direct.read_bytes() if existing else None
     provider = CookieService()
-    original_save = login.save_cookies
+    original_save = login.os.replace
     saved_states = []
 
     def save(path, cookies):
@@ -709,13 +709,13 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
         entry = next(entry for entry in get_session_store().list() if entry.service_instance is provider)
         saved_states.append((entry.auth_status, entry.input_bridge.status))
 
-    monkeypatch.setattr(login, "save_cookies", save)
+    monkeypatch.setattr(login.os, "replace", save)
     session = _run_session(
         monkeypatch, tmp_path, {"auth_only": True, "title_id": None, "profile": profile}, None, provider=provider
     )
     assert session.auth_status == AuthStatus.AUTHENTICATED
     assert get_session_store().peek(session.session_id) is None
-    if mode == "remote_only" or backend == "empty" or not existing:
+    if mode == "remote_only" or backend == "empty":
         assert saved_states == []
         assert list(cookie_root.rglob("*")) == ([direct] if existing else [])
         if existing:
@@ -723,4 +723,339 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
     else:
         assert len(saved_states) == 1
         assert AuthStatus.AUTHENTICATED not in saved_states[0]
+        assert login.get_cookie_path("EXAMPLE", profile) == (
+            direct if existing else cookie_root / "EXAMPLE" / f"{profile or 'default'}.txt"
+        )
         assert [(c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", profile)] == [("sid", "refreshed")]
+
+
+def test_rnet_explicit_domain_persistence(monkeypatch, tmp_path):
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+    from unshackle.core.session import RnetSession
+
+    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    session = RnetSession()
+    session.cookies.set("sid", "val", domain=".example.com")
+    session.cookies.set("tmp", "val")
+    session.cookies["other_tmp"] = "val"
+    login.save_login_cookies("EXAMPLE", None, session.cookies)
+    jar = login.get_cookie_jar("EXAMPLE", None)
+    assert jar is not None
+    assert [(c.name, c.domain) for c in jar] == [("sid", ".example.com")]
+
+
+def _persist_named_cookie(service, name):
+    from unshackle.core import login
+
+    session = requests.Session()
+    session.cookies.set(name, name, domain=".example.com")
+    login.save_login_cookies(service, None, session.cookies)
+
+
+def test_overlapping_cookie_saves(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+
+    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    path = tmp_path / "EXAMPLE.txt"
+    path.write_text(".example.com\tTRUE\t/\tFALSE\t0\tseed\tseed\n")
+    original_load, original_replace = login.load_cookie_file, login.os.replace
+    reading, contender, release = Event(), Event(), Event()
+    active = peak = 0
+    counting = Lock()
+    lock = Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                contender.set()
+                assert lock.acquire(timeout=5)
+
+        def __exit__(self, *args):
+            lock.release()
+
+    monkeypatch.setitem(login.COOKIE_SAVE_LOCKS, "EXAMPLE", ObservedLock())
+
+    def load(path):
+        nonlocal active, peak
+        jar = original_load(path)
+        with counting:
+            active += 1
+            peak = max(peak, active)
+            if reading.is_set():
+                contender.set()
+            reading.set()
+        assert release.wait(5)
+        return jar
+
+    def replace(src, dst):
+        nonlocal active
+        original_replace(src, dst)
+        with counting:
+            active -= 1
+
+    monkeypatch.setattr(login, "load_cookie_file", load)
+    monkeypatch.setattr(login.os, "replace", replace)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(_persist_named_cookie, "EXAMPLE", "first")
+        try:
+            assert reading.wait(5)
+            second = pool.submit(_persist_named_cookie, "EXAMPLE", "second")
+            assert contender.wait(5)
+        finally:
+            release.set()
+        first.result()
+        second.result()
+    assert peak == 1
+    assert {c.name for c in original_load(path)} == {"seed", "first", "second"}
+
+
+def test_independent_service_cookie_saves(monkeypatch, shared_cookie_file):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from unshackle.core import login
+
+    reading, release = Event(), Event()
+    original_load = login.load_cookie_file
+
+    def load(path):
+        if path == shared_cookie_file:
+            reading.set()
+            assert release.wait(10)
+        return original_load(path)
+
+    monkeypatch.setattr(login, "load_cookie_file", load)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(_persist_named_cookie, "EXAMPLE", "one")
+        try:
+            assert reading.wait(5)
+            pool.submit(_persist_named_cookie, "OTHER", "two").result(timeout=5)
+            assert {c.name for c in login.get_cookie_jar("OTHER", None)} == {"two"}
+        finally:
+            release.set()
+        first.result()
+
+
+def test_failed_cookie_save_preserves_original(monkeypatch, tmp_path):
+    from http.cookiejar import MozillaCookieJar
+    from pathlib import Path
+
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+
+    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    path = tmp_path / "EXAMPLE.txt"
+    original = b".example.com\tTRUE\t/\tFALSE\t0\tsid\tprevious\n"
+    path.write_bytes(original)
+    session = requests.Session()
+    session.cookies.set("sid", "new", domain=".example.com")
+
+    def fail(self, filename=None, **kwargs):
+        Path(filename or self.filename).write_bytes(b"partial")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(MozillaCookieJar, "save", fail)
+    with pytest.raises(OSError, match="write failed"):
+        login.save_login_cookies("EXAMPLE", None, session.cookies)
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.fixture
+def shared_cookie_file(monkeypatch, tmp_path):
+    from unshackle.core.config import config
+
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    path = tmp_path / "EXAMPLE.txt"
+    path.write_text("".join(f".example.com\tTRUE\t/\tFALSE\t0\t{name}\told_{name}\n" for name in ("a", "b")))
+    return path
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_shared_cookie_refresh(shared_cookie_file, backend, monkeypatch):
+    from unittest.mock import Mock
+
+    from unshackle.core import login
+    from unshackle.core.session import RnetSession
+
+    initial = login.get_cookie_jar("EXAMPLE", None)
+    baseline = login.snapshot_login_cookies(initial)
+    for name in ("a", "b"):
+        client = requests.Session() if backend == "requests" else RnetSession()
+        client.cookies.update(initial)
+        changes = requests.cookies.RequestsCookieJar()
+        changes.set(name, f"new_{name}", domain=".example.com")
+        client.cookies.update(changes)
+        login.save_login_cookies("EXAMPLE", None, client.cookies, baseline)
+    assert {c.name: c.value for c in login.load_cookie_file(shared_cookie_file)} == {"a": "new_a", "b": "new_b"}
+    replace = Mock(wraps=login.os.replace)
+    monkeypatch.setattr(login.os, "replace", replace)
+    baseline = login.snapshot_login_cookies(client.cookies)
+    login.save_login_cookies("EXAMPLE", None, client.cookies, baseline)
+    replace.assert_not_called()
+    shared_cookie_file.unlink()
+    login.save_login_cookies("EXAMPLE", None, client.cookies, baseline)
+    assert {c.name: c.value for c in login.get_cookie_jar("EXAMPLE", None)} == {"a": "old_a", "b": "new_b"}
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+@pytest.mark.asyncio
+async def test_overlapping_auth_only_refresh(shared_cookie_file, monkeypatch, backend):
+    import asyncio
+    import json
+    from threading import Event
+
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+    from unshackle.core.api.session_store import get_session_store
+    from unshackle.core.api.stats import stats
+    from unshackle.core.remote_protocol import AuthStatus
+    from unshackle.core.session import RnetSession
+
+    class Provider:
+        cache = None
+        log = None
+
+        def __init__(self, name):
+            self.name = name
+            self.session = RnetSession() if backend == "rnet" else requests.Session()
+            self.ready = Event()
+            self.release = Event()
+
+        @property
+        def login_cookies(self):
+            return self.session.cookies
+
+        def authenticate(self, cookies, credential):
+            self.session.cookies.update(cookies)
+            self.ready.set()
+            assert self.release.wait(10)
+            self.session.cookies.set(self.name, f"new_{self.name}", domain=".example.com")
+
+    providers = [Provider(name) for name in ("a", "b")]
+    instances = iter(providers)
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(handlers, "server_account_spec", lambda *args: None)
+    monkeypatch.setattr(handlers.Services, "load", lambda service: Provider)
+    stub_service_build(monkeypatch, lambda: next(instances))
+    store = get_session_store()
+    ids = []
+    try:
+        for provider in providers:
+            response = await handlers.session_create_handler({"service": "EXAMPLE", "auth_only": True})
+            ids.append(json.loads(response.body)["session_id"])
+            assert await asyncio.to_thread(provider.ready.wait, 5)
+        for provider, session_id in zip(providers, ids, strict=True):
+            provider.release.set()
+            async with asyncio.timeout(5):
+                while store.peek(session_id).auth_status == AuthStatus.AUTHENTICATING:
+                    await asyncio.sleep(0.01)
+            assert store.peek(session_id).auth_status == AuthStatus.AUTHENTICATED
+        assert {c.name: c.value for c in login.get_cookie_jar("EXAMPLE", None)} == {"a": "new_a", "b": "new_b"}
+    finally:
+        for provider in providers:
+            provider.release.set()
+        for session_id in ids:
+            await store.delete(session_id)
+
+
+def test_login_preserves_newer_host_cookie(tmp_path, monkeypatch):
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+
+    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    stale = requests.Session()
+    stale.cookies.set("sid", "old", domain=".example.com")
+    login.save_login_cookies("EXAMPLE", None, stale.cookies)
+    baseline = login.snapshot_login_cookies(login.get_cookie_jar("EXAMPLE", None))
+    stale.cookies = login.get_cookie_jar("EXAMPLE", None)
+    latest = requests.Session()
+    latest.cookies.set("sid", "new", domain="example.com")
+    login.save_login_cookies("EXAMPLE", None, latest.cookies, baseline)
+    stale.cookies.set_cookie(requests.cookies.create_cookie("prefs", "1", domain="example.com"))
+    login.save_login_cookies("EXAMPLE", None, stale.cookies, baseline)
+    assert {(c.domain, c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", None)} == {
+        ("example.com", "sid", "new"),
+        ("example.com", "prefs", "1"),
+    }
+
+
+@pytest.mark.parametrize("add_pref", [False, True])
+def test_requests_retains_both_domain_rows(shared_cookie_file, add_pref):
+    from unshackle.core import login
+
+    shared_cookie_file.write_text(
+        "example.com\tFALSE\t/\tFALSE\t0\tsid\tolder\n.example.com\tTRUE\t/\tFALSE\t0\tsid\tlatest\n"
+    )
+    session = requests.Session()
+    session.cookies.update(login.load_cookie_file(shared_cookie_file))
+    baseline = login.snapshot_login_cookies(session.cookies)
+    if add_pref:
+        session.cookies.set("prefs", "1", domain="example.com")
+    login.save_login_cookies("EXAMPLE", None, session.cookies, baseline)
+    assert {(c.domain, c.value) for c in login.load_cookie_file(shared_cookie_file) if c.name == "sid"} == {
+        ("example.com", "older"),
+        (".example.com", "latest"),
+    }
+
+
+def test_save_empty_path_preserves_disk_root(shared_cookie_file):
+    from unshackle.core import login
+    from unshackle.core.session import RnetSession
+
+    shared_cookie_file.write_text(".example.com\tTRUE\t/\tFALSE\t0\tsid\troot_keep\n")
+    session = RnetSession()
+    session.cookies.set("sid", "empty_new", domain="example.com", path="")
+    login.save_login_cookies("EXAMPLE", None, session.cookies)
+    jar = login.load_cookie_file(shared_cookie_file)
+    assert {(c.domain, c.path, c.value) for c in jar} == {
+        (".example.com", "/", "root_keep"),
+        ("example.com", "", "empty_new"),
+    }
+
+
+def test_clear_stale_ipv6_cookie_once_per_slot(monkeypatch, tmp_path):
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+
+    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    session = requests.Session()
+    session.cookies.set("sid", "old", domain="[::1]", path="/")
+    login.save_login_cookies("EXAMPLE", None, session.cookies)
+    session.cookies.clear()
+    for domain in ("::1", ".::1"):
+        session.cookies.set("sid", domain, domain=domain, path="/")
+    login.save_login_cookies("EXAMPLE", None, session.cookies)
+    jar = login.get_cookie_jar("EXAMPLE", None)
+    assert jar is not None
+    assert {(c.domain, c.path, c.name, c.value) for c in jar} == {
+        ("::1", "/", "sid", "::1"),
+        (".::1", "/", "sid", ".::1"),
+    }
+
+
+def test_login_restores_missing_dotted_ipv6_cookie(tmp_path, monkeypatch):
+    from unshackle.core import login
+    from unshackle.core.api import handlers
+
+    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    session = requests.Session()
+    session.cookies.set("sid", "host", domain="::1", path="/")
+    login.save_login_cookies("EXAMPLE", None, session.cookies)
+    session.cookies.set("sid", "dot", domain=".::1", path="/")
+    baseline = login.snapshot_login_cookies(session.cookies)
+
+    login.save_login_cookies("EXAMPLE", None, session.cookies, baseline)
+
+    assert {(c.domain, c.path, c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", None)} == {
+        ("::1", "/", "sid", "host"),
+        (".::1", "/", "sid", "dot"),
+    }
