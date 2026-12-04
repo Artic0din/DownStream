@@ -863,15 +863,19 @@ class NF(Service):
 
     @staticmethod
     def _original_language(manifest: JsonObject) -> Language:
-        audio_tracks = require_list(manifest.get("audio_tracks"), "audio tracks")
-        for audio_value in audio_tracks:
-            audio = require_object(audio_value, "audio track")
+        audio_tracks = [
+            require_object(audio_value, "audio track")
+            for audio_value in require_list(manifest.get("audio_tracks"), "audio tracks")
+        ]
+        for audio in audio_tracks:
             description = optional_string(audio.get("languageDescription")) or ""
             if description.endswith(" [Original]"):
                 return Language.get(require_string(audio.get("language"), "original language"))
+        for audio in audio_tracks:
+            if audio.get("trackType") == "PRIMARY" and audio.get("isNative") is True:
+                return Language.get(require_string(audio.get("language"), "original language"))
         if audio_tracks:
-            audio = require_object(audio_tracks[0], "audio track")
-            return Language.get(require_string(audio.get("language"), "audio language"))
+            return Language.get(require_string(audio_tracks[0].get("language"), "audio language"))
         raise ValueError("Netflix returned no audio language")
 
     def get_chapters(self, title: Title_T) -> Chapters:

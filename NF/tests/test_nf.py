@@ -1143,6 +1143,42 @@ def test_get_tracks_rejects_an_audio_stream_with_no_urls() -> None:
         service.get_tracks(service.get_titles()[0])
 
 
+def audio_track(language: str, description: str, track_type: str, *, native: bool) -> dict[str, object]:
+    track = manifest_payload()["audio_tracks"][0]
+    track.update(language=language, languageDescription=description, trackType=track_type, isNative=native)
+    track["streams"][0]["downloadable_id"] = f"audio-{language}-{track_type}"
+    return track
+
+
+def test_get_tracks_takes_the_native_primary_audio_as_the_original_language() -> None:
+    manifest = manifest_payload()
+    manifest["audio_tracks"] = [
+        audio_track("it", "Italian", "PRIMARY", native=False),
+        audio_track("en", "English - Audio Description", "ASSISTIVE", native=True),
+        audio_track("ko", "Korean", "PRIMARY", native=True),
+    ]
+    service = tracks_service_with(manifest)
+    title = service.get_titles()[0]
+
+    service.get_tracks(title)
+
+    assert title.language == Language.get("ko")
+
+
+def test_get_tracks_prefers_the_original_label_over_the_native_flag() -> None:
+    manifest = manifest_payload()
+    manifest["audio_tracks"] = [
+        audio_track("ko", "Korean", "PRIMARY", native=True),
+        audio_track("en", "English [Original]", "PRIMARY", native=False),
+    ]
+    service = tracks_service_with(manifest)
+    title = service.get_titles()[0]
+
+    service.get_tracks(title)
+
+    assert title.language == Language.get("en")
+
+
 def test_get_tracks_rejects_a_zero_framerate_scale() -> None:
     # A zero scale must fail with a clear error, not a ZeroDivisionError.
     manifest = manifest_payload()

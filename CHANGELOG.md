@@ -71,6 +71,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Netflix from tagging a dub as the original language when no audio track is labelled "[Original]": it now takes the primary audio track Netflix marks as native before falling back to the first track (#575).
 - Made Disney+ films resolve with their release year, so downloaded film names and Radarr matching include it (#611).
 - Restored Paramount+ intro and end-credits chapters, read from the episode data the catalogue already returns (#559).
 - Fixed HBO Max episodes and series posters showing another season's artwork: each episode's image now comes from its own season's reply, and the series poster from the show's reply (#572).
