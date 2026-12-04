@@ -1116,6 +1116,79 @@ def test_playready_license_sends_isexternal_false_for_itunes_purchases() -> None
     assert key["svcId"] == "tvs.vds.9026"
 
 
+def licence_service(streaming_key: dict[str, Any]) -> ATVP:
+    licence_url = "https://play.itunes.apple.com/fps"
+    playlist_url = "https://media.example.test/video.m3u8"
+    playlist = (
+        '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,cHNzaA==",'
+        'KEYFORMAT="com.microsoft.playready"\n#EXTINF:1,\nsegment.mp4\n'
+    )
+    session = FakeSession(
+        {
+            ("GET", playlist_url): FakeResponse(text=playlist, url=playlist_url),
+            ("POST", licence_url): FakeResponse(payload={"streaming-response": {"streaming-keys": [streaming_key]}}),
+        }
+    )
+    service = service_with(session)
+    service._playback["umc.cmc.episode-1"] = {
+        "licence_url": licence_url,
+        "key_parameters": {"adamId": "123", "svcId": "service"},
+        "is_external": True,
+    }
+    return service
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (-1001, "Apple TV+ refused the PlayReady licence (status -1001): the PlayReady PSSH is not valid"),
+        (-1002, "Apple TV+ refused the PlayReady licence (status -1002): the title is not owned in this quality"),
+        (
+            -1021,
+            "Apple TV+ refused the PlayReady licence (status -1021): L1 security is required, or the key used is revoked",
+        ),
+        (-1999, "Apple TV+ refused the PlayReady licence (status -1999)"),
+    ],
+)
+def test_playready_license_names_apple_key_status(status: int, message: str) -> None:
+    service = licence_service({"status": status})
+
+    with pytest.raises(ValueError) as raised:
+        service.get_playready_license(
+            challenge="challenge",
+            title=SimpleNamespace(id="umc.cmc.episode-1"),
+            track=SimpleNamespace(url="https://media.example.test/video.m3u8"),
+        )
+
+    assert str(raised.value) == message
+
+
+@pytest.mark.parametrize("status", [[-1002], {"code": -1002}, "private upstream text"])
+def test_playready_license_rejects_a_malformed_status_without_echoing_it(status: object) -> None:
+    service = licence_service({"status": status, "license": "licence"})
+
+    with pytest.raises(ValueError) as raised:
+        service.get_playready_license(
+            challenge="challenge",
+            title=SimpleNamespace(id="umc.cmc.episode-1"),
+            track=SimpleNamespace(url="https://media.example.test/video.m3u8"),
+        )
+
+    assert str(raised.value) == "Apple TV+ returned invalid PlayReady licence status"
+
+
+def test_playready_license_returns_licence_for_status_zero() -> None:
+    service = licence_service({"status": 0, "license": "licence"})
+
+    licence = service.get_playready_license(
+        challenge="challenge",
+        title=SimpleNamespace(id="umc.cmc.episode-1"),
+        track=SimpleNamespace(url="https://media.example.test/video.m3u8"),
+    )
+
+    assert licence == "licence"
+
+
 def test_get_chapters_returns_an_empty_collection() -> None:
     service = service_with(FakeSession({}))
 

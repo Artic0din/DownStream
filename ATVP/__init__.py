@@ -44,6 +44,12 @@ _PAYLOAD = PayloadValidator("Apple TV+")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
 require_string = _PAYLOAD.string
+# Apple's per-key licence status codes, as the iTunes store path reports them; others are named by number only.
+LICENCE_STATUS_REASONS = {
+    -1001: "the PlayReady PSSH is not valid",
+    -1002: "the title is not owned in this quality",
+    -1021: "L1 security is required, or the key used is revoked",
+}
 
 
 class PlaybackData(TypedDict):
@@ -851,7 +857,13 @@ class ATVP(Service):
         keys = require_list(streaming_response.get("streaming-keys"), "streaming keys")
         if not keys:
             raise ValueError("Apple TV+ returned no PlayReady licence")
-        return require_string(require_object(keys[0], "streaming key").get("license"), "PlayReady licence")
+        key = require_object(keys[0], "streaming key")
+        status = _PAYLOAD.integer(key.get("status", 0), "PlayReady licence status")
+        if status != 0:
+            reason = LICENCE_STATUS_REASONS.get(status)
+            refusal = f"Apple TV+ refused the PlayReady licence (status {status})"
+            raise ValueError(f"{refusal}: {reason}" if reason else refusal)
+        return require_string(key.get("license"), "PlayReady licence")
 
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
