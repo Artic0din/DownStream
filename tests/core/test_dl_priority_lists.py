@@ -403,6 +403,15 @@ def test_a_remote_session_gives_the_range_fallback_flag_to_the_service(sent: dic
     assert served_plan(sent).params["range_fallback"] is expected
 
 
+def test_a_relay_session_is_pooled_per_range_fallback() -> None:
+    def key(**extra: Any) -> tuple:
+        data = {"service": "EXAMPLE", "service_params": {}, "range_": ["HDR10", "SDR"], **extra}
+        return handlers.remote_pool_key(data, "server", {}, None, "t", None)
+
+    assert key(range_fallback=True) != key()
+    assert key(range_fallback=1) == key()  # the session reads only a JSON true as the flag
+
+
 class _Captured(Exception):
     pass
 

@@ -736,12 +736,18 @@ def remote_pool_key(
 ) -> tuple:
     """What opens a remote session for one API key; requests that differ only in episode selection share one.
 
-    The dl selection is part of it, because the relay sends it on to the remote session create.
+    The dl selection and the range fallback flag are part of it, because the relay sends them on to the remote
+    session create.
     """
     from unshackle.core.remote_service import remote_service_params
 
     options = json.dumps(
-        [remote_service_params(info, data), data.get("dl_params"), *(data.get(k) for k in SESSION_DL_KEYS)],
+        [
+            remote_service_params(info, data),
+            data.get("dl_params"),
+            *(data.get(k) for k in SESSION_DL_KEYS),
+            data.get("range_fallback") is True,  # served_plan reads only a JSON true as the flag
+        ],
         sort_keys=True,
         default=str,
     )
