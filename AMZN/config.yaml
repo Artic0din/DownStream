@@ -3,6 +3,9 @@ headers:
 
 device_type: AOAGZA014O5RE
 
+preferences:
+  profile:
+
 pairing:
   device:
     manufacturer: WV

@@ -401,6 +401,38 @@ def test_authenticate_tries_saved_pairing_before_retained_cookies(
     assert service._paired_authentication is True
 
 
+def test_authenticate_rejects_a_malformed_profile_preference_before_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service.config["preferences"] = {"profile": "Kids"}
+    service._ensure_fresh_paired_session = lambda: pytest.fail("pairing must not start")  # type: ignore[method-assign]
+    monkeypatch.setattr("AMZN.Service.authenticate", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(ValueError, match="profile preference must be a non-negative integer"):
+        service.authenticate(browser_cookies())
+
+
+def test_cookie_authentication_ignores_a_malformed_profile_preference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    del service.config["session_file"]
+    service.observe_authentication = authentication_observations.append
+    service.config["preferences"] = {"profile": "Kids"}
+    service._configure_account = lambda: None  # type: ignore[method-assign]
+    monkeypatch.setattr("AMZN.Service.authenticate", lambda *_args, **_kwargs: None)
+
+    service.authenticate(browser_cookies())
+
+    assert service._paired_authentication is False
+
+
 @pytest.mark.parametrize("host", ["atv-ps.primevideo.com", "atv-ps-na.primevideo.com", "atv-ps-eu.primevideo.com"])
 def test_configuration_refuses_a_non_australian_playback_stack(tmp_path: Path, host: str) -> None:
     service = make_service(tmp_path / "amazon.json")

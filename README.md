@@ -148,6 +148,17 @@ With the default `orig` language, AMZN selects Amazon's default audio for the ac
 A title with several audio languages and no usable default needs an explicit language.
 Registered-device UHD and HDR flows are outside the current implementation.
 
+Paired playback uses Amazon's default profile unless a zero-based profile index is configured:
+
+```yaml
+services:
+  AMZN:
+    preferences:
+      profile: 1
+```
+
+Browser-cookie fallback ignores this setting.
+
 ### NF
 
 NF takes either a Widevine or a PlayReady CDM, so both paths stay available.

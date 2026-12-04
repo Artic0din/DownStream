@@ -244,6 +244,8 @@ class AMZN(Service):
         )
         self._retain_cookie_fallback(cookies)
         if self.config.get("session_file"):
+            # Reject a malformed profile preference before pairing asks the user for approval.
+            self._configured_profile_index()
             self._ensure_fresh_paired_session()
         elif not self._install_cookie_fallback():
             raise EnvironmentError("Amazon Prime Video requires browser cookies or services.AMZN.session_file")
@@ -900,10 +902,22 @@ class AMZN(Service):
         tv.access_token, tv.access_expires_at = access_token, access_expires_at
         return access_token
 
+    def _configured_profile_index(self) -> int | None:
+        raw_preferences = self.config.get("preferences")
+        if raw_preferences is not None and not isinstance(raw_preferences, dict):
+            raise ValueError("Amazon preferences must be an object")
+        configured_index = (raw_preferences or {}).get("profile")
+        if configured_index is None:
+            return None
+        if not isinstance(configured_index, int) or isinstance(configured_index, bool) or configured_index < 0:
+            raise ValueError("Amazon profile preference must be a non-negative integer")
+        return configured_index
+
     def _tv_profile_id(self, *, refreshed_access: bool = False) -> str:
         tv = self._tv_session
         if tv is None:
             raise RuntimeError("Amazon paired TV playback is unavailable")
+        configured_index = self._configured_profile_index()
         host = urlsplit(self.endpoints["playback"]).netloc
         response = self._tv_request(
             "GET",
@@ -925,6 +939,12 @@ class AMZN(Service):
             "profiles",
         )
         valid_profiles = [require_object(item, "profile") for item in profiles]
+        if configured_index is not None:
+            if configured_index >= len(valid_profiles):
+                raise ValueError(
+                    f"Amazon profile preference {configured_index} is outside the {len(valid_profiles)} available profiles"
+                )
+            return require_string(valid_profiles[configured_index].get("profileId"), "playback profile ID")
         profile = next((item for item in valid_profiles if item.get("isDefaultProfile")), None)
         profile = profile or (valid_profiles[0] if valid_profiles else None)
         if profile is None:

@@ -755,6 +755,99 @@ def test_profile_lookup_refreshes_a_rejected_access_token() -> None:
     ]
 
 
+PROFILE_LIST = {
+    "resource": {
+        "profiles": [
+            {"profileId": "kids-profile-id", "name": "Kids", "isDefaultProfile": False},
+            {"profileId": "main-profile-id", "name": "Main", "isDefaultProfile": True},
+        ]
+    }
+}
+SAVED_PAIRING = {
+    "accessToken": "access",
+    "cookies": [],
+    "deviceSerialNumber": "tv-id",
+    "deviceType": "tv-type",
+    "expiresAt": 2_000_000_000,
+    "refreshToken": "refresh",
+}
+
+
+def profile_service(preferences: object = None) -> AMZN:
+    service = make_service(
+        FakeResponse(PROFILE_LIST),
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "actor", "expires_in": 3600}}]}),
+    )
+    service.config["preferences"] = preferences
+    service._install_paired_session(SAVED_PAIRING)
+    service._tv_http = service.session
+    return service
+
+
+def requested_actor(service: AMZN) -> str:
+    return service.session.calls[-1][2]["json"]["actor_id"]
+
+
+def test_configured_profile_index_selects_that_profile_over_the_default() -> None:
+    service = profile_service({"profile": 0})
+
+    service._tv_actor_token()
+
+    assert requested_actor(service) == "kids-profile-id"
+
+
+@pytest.mark.parametrize("preferences", [None, {}, {"profile": None}])
+def test_unset_profile_preference_keeps_the_default_profile(preferences: object) -> None:
+    service = profile_service(preferences)
+
+    service._tv_actor_token()
+
+    assert requested_actor(service) == "main-profile-id"
+
+
+@pytest.mark.parametrize(
+    ("preferences", "message"),
+    [
+        ("kids", "preferences must be an object"),
+        ({"profile": -1}, "non-negative integer"),
+        ({"profile": True}, "non-negative integer"),
+        ({"profile": "1"}, "non-negative integer"),
+        ({"profile": 1.0}, "non-negative integer"),
+    ],
+)
+def test_invalid_profile_preference_is_rejected_before_any_request(preferences: object, message: str) -> None:
+    service = profile_service(preferences)
+
+    with pytest.raises(ValueError, match=message):
+        service._tv_actor_token()
+
+    assert service.session.calls == []
+
+
+def test_out_of_range_profile_index_reports_the_count_without_profile_names_or_ids() -> None:
+    service = profile_service({"profile": 2})
+
+    with pytest.raises(ValueError, match=r"^Amazon profile preference 2 is outside the 2 available profiles$") as raised:
+        service._tv_actor_token()
+
+    assert "Kids" not in str(raised.value)
+    assert "Main" not in str(raised.value)
+    assert "profile-id" not in str(raised.value)
+    assert "actor" not in str(raised.value)
+    assert len(service.session.calls) == 1
+
+
+def test_changed_profile_index_does_not_reuse_the_previous_profile_from_saved_state() -> None:
+    first_run = profile_service()
+    first_run._tv_actor_token()
+    next_run = profile_service({"profile": 0})
+
+    next_run._tv_actor_token()
+
+    assert requested_actor(first_run) == "main-profile-id"
+    assert requested_actor(next_run) == "kids-profile-id"
+
+
 def test_living_room_envelope_refreshes_a_rejected_actor_token() -> None:
     service = make_service(
         FakeResponse({}, status_code=401),
