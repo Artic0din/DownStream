@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import PureWindowsPath
+from typing import Any
 
 MAX_CACHE_KEY_DEPTH = 8
 MAX_SESSION_CACHE_KEYS = 256
@@ -66,13 +68,19 @@ def safe_cache_payload(text: str) -> bool:
         root = json.loads(text)
     except (ValueError, RecursionError):
         return False
-    stack = [(root, 0)]
+    # one iterator per open container, so memory follows the payload's depth and not its width
+    stack: list[tuple[Iterator[Any], int]] = [(iter((root,)), 0)]
     while stack:
-        node, depth = stack.pop()
+        nodes, depth = stack[-1]
+        try:
+            node = next(nodes)
+        except StopIteration:
+            stack.pop()
+            continue
         if depth > MAX_CACHE_PAYLOAD_DEPTH:
             return False
         if isinstance(node, list):
-            stack.extend((item, depth + 1) for item in node)
+            stack.append((iter(node), depth + 1))
         elif isinstance(node, dict):
             for key, value in node.items():
                 if key.startswith("py/") and key not in SAFE_PICKLE_TAGS:
@@ -83,5 +91,5 @@ def safe_cache_payload(text: str) -> bool:
                     isinstance(value, list) and value and isinstance(value[0], dict) and value[0].keys() == {"py/type"}
                 ):
                     return False
-                stack.append((value, depth + 1))
+            stack.append((iter(node.values()), depth + 1))
     return True
