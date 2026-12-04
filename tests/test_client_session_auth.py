@@ -755,6 +755,57 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
         assert [(c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", profile)] == [("sid", "refreshed")]
 
 
+def test_a_sign_in_deleted_while_it_runs_saves_no_cookies(monkeypatch, tmp_path):
+    """A DELETE confirmed while the sign-in still runs leaves the profile's cookie file alone."""
+    import asyncio
+    import json
+    import threading
+
+    from unshackle.core.api import handlers
+    from unshackle.core.api.session_store import get_session_store
+    from unshackle.core.api.stats import stats
+    from unshackle.core.config import config
+
+    signed_in = threading.Event()
+
+    class CookieService:
+        _input_bridge = None
+        cache = None
+        log = None
+
+        def __init__(self):
+            self.session = requests.Session()
+
+        @property
+        def login_cookies(self):
+            return self.session.cookies
+
+        def authenticate(self, cookies, credential):
+            assert signed_in.wait(5)
+            self.session.cookies.set_cookie(requests.cookies.create_cookie("sid", "fresh", domain=".example.com"))
+
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
+    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(handlers.Services, "load", lambda service: CookieService)
+    stub_service_build(monkeypatch, CookieService)
+
+    async def run():
+        resp = await handlers.session_create_handler({"service": "EXAMPLE", "auth_only": True, "title_id": None})
+        store = get_session_store()
+        logins = set(store._logins)
+        assert await store.delete(json.loads(resp.body)["session_id"])
+        signed_in.set()
+        await asyncio.gather(*logins)
+
+    asyncio.run(run())
+    assert not (tmp_path / "cookies").exists()
+
+
 def test_rnet_explicit_domain_persistence(monkeypatch, tmp_path):
     from unshackle.core import login
     from unshackle.core.api import handlers

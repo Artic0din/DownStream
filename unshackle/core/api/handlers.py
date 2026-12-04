@@ -3226,7 +3226,9 @@ async def create_session(
         try:
             baseline = login.snapshot_login_cookies(cookies) if local_server_auth else None
             await asyncio.to_thread(service_instance.authenticate, cookies, credential)
-            if local_server_auth:  # before the client hears "authenticated" and starts a download that reads them
+            # before the client hears "authenticated" and starts a download that reads them; a sign-in deleted or
+            # expired while it ran saves nothing
+            if local_server_auth and store.peek(session_id) is session:
                 await asyncio.to_thread(
                     login.save_login_cookies, normalized_service, profile, service_instance.login_cookies, baseline
                 )
