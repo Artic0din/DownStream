@@ -170,3 +170,11 @@ def test_replacing_a_private_cache_keeps_it_private(tmp_path: Path) -> None:
 
     assert target.read_bytes() == b"new"
     assert S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_a_cache_name_at_the_filesystem_limit_still_writes(tmp_path: Path) -> None:
+    target = tmp_path / ("k" * 255)
+
+    cacher.write_cache_file(target, b"data")
+
+    assert target.read_bytes() == b"data"
