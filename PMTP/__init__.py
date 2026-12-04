@@ -732,8 +732,10 @@ class PMTP(Service):
             manifest_error = " - Manifest URL is malformed; cannot fetch tracks."
         except requests.RequestException as exc:
             manifest_error = f" - Manifest request failed ({type(exc).__name__}); cannot fetch tracks."
+        except (ValueError, SyntaxError) as exc:
+            manifest_error = f" - Manifest is invalid ({type(exc).__name__}); cannot fetch tracks."
         if manifest_error:
-            # Fail outside the except handler so requests' raw signed URL never chains via __context__.
+            # Fail outside the except handler so a raw signed URL never chains via __context__.
             self._fail(manifest_error)
 
         if not tracks.videos and not tracks.audio:

@@ -935,6 +935,31 @@ class TestGetTracksUrlGuard:
         formatted = "".join(traceback.format_exception(exc_info.value))
         assert "secret-token" not in formatted
 
+    @pytest.mark.parametrize("stage", ["from_url", "to_tracks"])
+    @pytest.mark.parametrize("parser_error", [ValueError, SyntaxError])
+    @pytest.mark.parametrize(
+        ("manifest", "signed_url"),
+        [
+            ("DASH", "https://vod.example.com/x/stream.mpd?hdnts=secret-token"),
+            ("HLS", "https://vod.example.com/x/master.m3u8?hdnts=secret-token"),
+        ],
+        ids=["dash", "hls"],
+    )
+    def test_manifest_parser_error_is_sanitized(
+        self, manifest: str, signed_url: str, parser_error: type[Exception], stage: str
+    ) -> None:
+        service = self.make_tracks_service()
+        with patch(f"PMTP.{manifest}") as mock_manifest:
+            failing = mock_manifest.from_url if stage == "from_url" else mock_manifest.from_url.return_value.to_tracks
+            failing.side_effect = parser_error(f"cannot parse {signed_url}")
+            with pytest.raises(EnvironmentError, match="Manifest is invalid") as exc_info:
+                service.get_tracks(self.make_title({"streamingUrl": signed_url}))
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        formatted = "".join(traceback.format_exception(exc_info.value))
+        assert "secret-token" not in formatted
+        assert "vod.example.com" not in formatted
+
 
 class TestSearchTermTypes:
     """#167: mixed-type search results must not crash the whole search."""
