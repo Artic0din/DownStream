@@ -73,8 +73,8 @@ from unshackle.core.placement import (
     SAMPLE_DIR,
     Placement,
     fit_utf8_name,
-    place_output,
     output_name_separator,
+    place_output,
     unique_path,
 )
 from unshackle.core.providers.tvdb import SEASON_TYPES
