@@ -268,6 +268,41 @@ def test_a_relayed_login_keeps_its_qr_code_until_the_login_ends(monkeypatch):
 PAIRING_NOTICE = ApprovalNotice("Approve this device", "https://tv.example/pair", "ABCD", "2030-01-01T00:00:00Z")
 
 
+def test_a_relayed_jobs_approval_qr_code_stays_out_of_its_dashboard_view(monkeypatch):
+    import os
+
+    from unshackle.core import remote_channel
+    from unshackle.core.api import download_worker
+    from unshackle.core.api.download_manager import dashboard_job_view
+    from unshackle.core.console import (
+        set_approval_handler,
+        set_authentication_handler,
+        set_notice_handler,
+        set_prompt_handler,
+    )
+
+    code = "https://login.example/approve?code=EXAMPLE"
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: read_fd))
+    job: dict = {}
+    download_worker.relay_prompts(job.update)
+    try:
+        messages = remote_channel.ServerMessages(approval_remote(client=None))
+        messages.relay_approval(ApprovalNotice("Scan to approve", qr=code).to_dict())
+        messages.show_logs([{"seq": 1, "level": "INFO", "message": "Waiting for device approval"}])
+        messages.note_waiting(1)
+
+        assert job["notice"] == "Waiting for device approval"
+        assert job["approval"] == {"message": "Scan to approve", "qr": code}
+        assert code not in json.dumps(dashboard_job_view(job))
+    finally:
+        set_prompt_handler(None)
+        set_notice_handler(None)
+        set_approval_handler(None)
+        set_authentication_handler(None)
+        os.close(write_fd)
+
+
 def approval_remote(client: object, bridge: object = None) -> remote_service.RemoteService:
     import logging
 

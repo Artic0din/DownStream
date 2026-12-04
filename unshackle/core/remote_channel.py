@@ -154,12 +154,14 @@ class ServerMessages:
             if approval == self.approval or (stop is not None and stop.is_set()):
                 return
             previous, self.approval = self.approval, approval
-            if previous is not None and previous.qr and self.service.auth_qr == previous.qr:
-                self.service.auth_qr = None  # the login's qr ends with the approval it came from
-            if approval is not None and approval.qr:
-                self.service.auth_qr = approval.qr  # what /api/remote/logins shows as the login's qr
             bridge = self.service._input_bridge
             if bridge is not None:
+                # auth_qr is what /api/remote/logins shows its owner; elsewhere it is a notice's public qr, so
+                # the approval's qr travels only inside the approval
+                if previous is not None and previous.qr and self.service.auth_qr == previous.qr:
+                    self.service.auth_qr = None  # the login's qr ends with the approval it came from
+                if approval is not None and approval.qr:
+                    self.service.auth_qr = approval.qr
                 bridge.set_approval(approval)
                 return
             if approval is not None and approval.qr:
