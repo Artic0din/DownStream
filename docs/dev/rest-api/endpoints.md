@@ -457,7 +457,7 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `range` | string[] | `["SDR"]` | Dynamic range(s). |
 | `channels` | number | `null` | Audio channel layout. |
 | `no_atmos` | boolean | `false` | Exclude Atmos tracks. |
-| `range_priority` | string[] / string | server's `video.range_priority` | Ranges AUTO tries in order when `range` is not sent. `[]` or `""` clears the server's list. See [`video`](../../reference/configuration/download.md#video). |
+| `range_priority` | string[] / string | server's `video.range_priority` | Ranges AUTO tries in order when `range` is not sent or is `null`. `[]` or `""` clears the server's list. See [`video`](../../reference/configuration/download.md#video). |
 | `vcodec_priority` | string[] / string | server's `video.codec_priority` | Video codecs AUTO prefers in order when `vcodec` is not sent. `OTHER` ranks every unlisted codec. `[]` or `""` clears it. |
 | `acodec_priority` | string[] / string | server's `audio.codec_priority` | Audio formats AUTO prefers in order: `ATMOS` and the `acodec` names. `[]` or `""` clears it. |
 | `audio_quality_priority` | string[] / string | server's `audio.channel_priority` | Channel layouts AUTO prefers in order, bitrate breaking ties. `[]` or `""` clears it. |

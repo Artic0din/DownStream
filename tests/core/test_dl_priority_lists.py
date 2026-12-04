@@ -431,6 +431,33 @@ def test_a_serve_range_counts_as_configured_and_a_sent_one_as_explicit(
     assert sources({**job, "client_keys": ["range"]})[0] == ParameterSource.COMMANDLINE
 
 
+def test_a_null_range_leaves_the_job_range_auto(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core.api.job_admission import job_spec
+
+    class FakeDl:
+        cli = dl_module.dl.cli
+
+        def __init__(self, ctx: click.Context, **kwargs: object) -> None:
+            raise _Captured(ctx.get_parameter_source("range_"))
+
+    monkeypatch.setattr(dl_module, "dl", FakeDl)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
+    monkeypatch.setattr(Services, "load", staticmethod(lambda s: SimpleNamespace()))
+    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+
+    def range_source(body: dict[str, Any]) -> Any:
+        spec = job_spec(
+            {"service": "EXAMPLE", "title_id": "t1", "range_priority": ["HDR10", "SDR"], **body}, None, None
+        )
+        with pytest.raises(_Captured) as exc:
+            download_manager.perform_download("job-1", spec.service, spec.title_id, spec.params)
+        return exc.value.args[0]
+
+    assert range_source({}) == ParameterSource.DEFAULT
+    assert range_source({"range": None}) == ParameterSource.DEFAULT
+    assert range_source({"range": ["SDR"]}) == ParameterSource.COMMANDLINE
+
+
 # /api/download
 
 

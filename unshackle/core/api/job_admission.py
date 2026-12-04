@@ -81,6 +81,8 @@ async def admit_job(data: dict[str, Any], request: web.Request | None = None) ->
 
 
 LANGUAGE_PICKS = frozenset({"lang", "a_lang", "s_lang"})
+# Keys whose null is an unsent value; any other null is sent, so it overrides a default.
+NULL_IS_UNSENT = LANGUAGE_PICKS | {"range"}
 
 
 def job_spec(data: dict[str, Any], server: str | None, request: web.Request | None) -> JobSpec:
@@ -88,8 +90,8 @@ def job_spec(data: dict[str, Any], server: str | None, request: web.Request | No
     remote server of a relayed job. The server stamps ``server_proxy``, so a client value cannot grant it."""
     data = check_parameters(data)
     service = data["service"]
-    # A null language selection is an unsent one, so it never blocks default_language.
-    sent = {k: v for k, v in data.items() if k not in ENVELOPE_KEYS and (v is not None or k not in LANGUAGE_PICKS)}
+    # A null language selection or range is an unsent one, so it never blocks default_language or an AUTO range.
+    sent = {k: v for k, v in data.items() if k not in ENVELOPE_KEYS and (v is not None or k not in NULL_IS_UNSENT)}
     # The service's language and country come only from the request or that service's own config.
     serve_defaults = {
         k: v
