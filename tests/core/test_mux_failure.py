@@ -45,6 +45,7 @@ def mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
         split_audio=None,
         merge_video=None,
         audio_expected=False,
+        embedded_audio=True,
         skip_subtitles=True,
         quality=[],
         range_=[],

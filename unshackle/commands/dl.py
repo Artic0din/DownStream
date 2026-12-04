@@ -289,6 +289,59 @@ def take_unmuxable_audio(tracks: Tracks) -> list[Audio]:
     return kept
 
 
+def mux_switches(
+    muxing: dict[str, Any],
+    no_mux: bool,
+    mux_video: bool | None,
+    mux_audio: bool | None,
+    mux_subtitles: bool | None,
+) -> tuple[bool, bool, bool, bool]:
+    """Resolve ``(no_mux, mux_video, mux_audio, mux_subtitles)``. An unset flag takes its ``muxing.mux_<type>`` config,
+    on by default, and muxing no track type is --no-mux."""
+    resolved = []
+    for kind, flag in (("video", mux_video), ("audio", mux_audio), ("subtitles", mux_subtitles)):
+        setting = muxing.get(f"mux_{kind}")
+        if setting is not None and not isinstance(setting, bool):
+            raise PlanError(f"muxing.mux_{kind} must be true or false, not {setting!r}")
+        resolved.append(flag if flag is not None else setting is not False)
+    video, audio, subtitles = resolved
+    return no_mux or not (video or audio or subtitles), video, audio, subtitles
+
+
+def subtitle_output_mode(mux_subtitles: bool) -> str:
+    """Subtitles not muxed are sidecars; otherwise the ``subtitle.output_mode`` config decides."""
+    return config.subtitle.get("output_mode", "mux") if mux_subtitles else "sidecar"
+
+
+def plan_mux(
+    title: Any, no_mux: bool, mux_video: bool, mux_audio: bool, subtitles_muxed: bool
+) -> tuple[bool, list[Video | Audio]]:
+    """Return whether to skip the mux, and take out of ``title.tracks`` the tracks saved on their own beside it.
+
+    Audio Vivid comes out, and so does the video or audio a switch leaves out of the mux, except for a Song, which
+    has no mux step. When no track is left to mux, every track goes back and the mux is skipped, as with --no-mux.
+    """
+    if mux_skipped(no_mux, title):
+        return True, []
+    tracks = title.tracks
+    videos, audio = tracks.videos, tracks.audio
+    switched = not isinstance(title, Song)
+    standalone: list[Video | Audio] = []
+    if switched and not mux_video:
+        standalone += tracks.videos
+        tracks.videos = []
+    standalone += take_unmuxable_audio(tracks)
+    if switched and not mux_audio:
+        standalone += tracks.audio
+        tracks.audio = []
+    if (standalone or tracks.subtitles) and not (
+        tracks.videos or tracks.audio or (subtitles_muxed and tracks.subtitles)
+    ):
+        tracks.videos, tracks.audio = videos, audio
+        return True, []
+    return False, standalone
+
+
 def cdm_summary(cdm: Any) -> dict[str, Any]:
     """The loaded CDM's DRM system, whether it is remote, its device and any security level, for the load log.
 
@@ -628,6 +681,11 @@ class dl:
             sidecar_path = self.generate_sidecar_subtitle_path(
                 subtitle, base_filename, output_dir, target_codec, source_path=source_path
             )
+            # two subtitles of one language and type: the second gets .2 before its extension, and so on
+            stem, n = sidecar_path.stem, 2
+            while sidecar_path in created_paths:
+                sidecar_path = sidecar_path.with_name(f"{stem}.{n}{sidecar_path.suffix}")
+                n += 1
 
             if not target_codec or subtitle.codec == target_codec:
                 shutil.copy2(source_path, sidecar_path)
@@ -1090,6 +1148,21 @@ class dl:
         "--no-source", is_flag=True, default=False, help="Disable the source tag from the output file name and path."
     )
     @click.option("--no-mux", is_flag=True, default=False, help="Do not mux tracks into a container file.")
+    @click.option(
+        "--mux-video/--no-mux-video",
+        default=None,
+        help="Mux video tracks, or save them as separate files. Defaults to config muxing.mux_video (on).",
+    )
+    @click.option(
+        "--mux-audio/--no-mux-audio",
+        default=None,
+        help="Mux audio tracks, or save them as separate files. Defaults to config muxing.mux_audio (on).",
+    )
+    @click.option(
+        "--mux-subtitles/--no-mux-subtitles",
+        default=None,
+        help="Mux subtitle tracks, or save them as sidecar files. Defaults to config muxing.mux_subtitles (on).",
+    )
     @click.option(
         "--sample",
         type=SAMPLE_RANGE,
@@ -1591,6 +1664,9 @@ class dl:
         no_folder: bool,
         no_source: bool,
         no_mux: bool,
+        mux_video: bool | None,
+        mux_audio: bool | None,
+        mux_subtitles: bool | None,
         sample: tuple[int, int] | None,
         include_sample: bool,
         workers: int | None,
@@ -1623,6 +1699,10 @@ class dl:
             DOWNLOAD_ALL_DRM.clear()
         if no_postscript:
             postscript = NO_POST_SCRIPTS
+        # after the service overrides merged into config.muxing
+        no_mux, mux_video, mux_audio, mux_subtitles = mux_switches(
+            config.muxing, no_mux, mux_video, mux_audio, mux_subtitles
+        )
         if continue_downloads:
             config.continue_downloads = True
         config.sample = sample
@@ -2495,18 +2575,16 @@ class dl:
                 dl_time = time_elapsed_since(dl_start_time)
                 console.print(Padding(f"Track downloads finished in [progress.elapsed]{dl_time}[/]", (0, 5)))
 
-                subtitle_output_mode = config.subtitle.get("output_mode", "mux")
+                sidecar_mode = subtitle_output_mode(mux_subtitles)
                 sidecar_format = config.subtitle.get("sidecar_format", "srt")
-                skip_subtitle_mux = subtitle_output_mode == "sidecar" and (title.tracks.videos or title.tracks.audio)
-                sidecar_subtitles: list[Subtitle] = []
+                skip_subtitle_mux = sidecar_mode == "sidecar" and (title.tracks.videos or title.tracks.audio)
+                sidecars_wanted = sidecar_mode in ("sidecar", "both") and not no_mux
                 sidecar_original_paths: dict[str, Path] = {}
                 sidecar_files: dict[Path | None, list[Path]] = {}
-                if subtitle_output_mode in ("sidecar", "both") and not no_mux:
-                    sidecar_subtitles = [s for s in title.tracks.subtitles if s.path and s.path.exists()]
-                    if sidecar_format == "original":
-                        config.directories.temp.mkdir(parents=True, exist_ok=True)
-                        for subtitle in sidecar_subtitles:
-                            assert subtitle.path is not None
+                if sidecars_wanted and sidecar_format == "original":
+                    config.directories.temp.mkdir(parents=True, exist_ok=True)
+                    for subtitle in title.tracks.subtitles:
+                        if subtitle.path and subtitle.path.exists():
                             original_path = (
                                 config.directories.temp / f"sidecar_original_{subtitle.id}{subtitle.path.suffix}"
                             )
@@ -2669,12 +2747,9 @@ class dl:
                     no_source=no_source,
                     sample=bool(sample),
                 )
-                skip_mux = mux_skipped(no_mux, title)
-                kept_audio = [] if skip_mux else take_unmuxable_audio(title.tracks)
-                if kept_audio and not title.tracks:
-                    title.tracks.audio = kept_audio
-                    kept_audio = []
-                    skip_mux = True
+                skip_mux, standalone = plan_mux(
+                    title, no_mux, mux_video, mux_audio, subtitles_muxed=mux_subtitles and not skip_subtitle_mux
+                )
 
                 if skip_mux:
                     sample_track = next(iter(title.tracks.videos or title.tracks.audio or title.tracks.subtitles), None)
@@ -2703,26 +2778,33 @@ class dl:
                             service_tag=self.service,
                             split_audio=split_audio,
                             merge_video=merge_video,
-                            audio_expected=not video_only and not no_audio,
+                            audio_expected=not video_only and not no_audio and mux_audio,
+                            embedded_audio=mux_audio,
                             skip_subtitles=bool(skip_subtitle_mux),
                             quality=quality,
                             range_=range_,
                             vcodec=vcodec,
                             generate_dv=generate_dv,
                             progress_sink=progress_sink,
+                            # read now, so a Closed Caption extracted after the download is a sidecar too
                             write_sidecars=partial(
                                 self.output_subtitle_sidecars,
-                                sidecar_subtitles,
+                                [s for s in title.tracks.subtitles if s.path and s.path.exists()],
                                 sidecar_format=sidecar_format,
                                 original_paths=sidecar_original_paths or None,
                             )
-                            if sidecar_subtitles
+                            if sidecars_wanted
                             else None,
                         )
                     except RunStopped as stopped:
                         self.log.error(stopped.reason)
                         raise
                     sidecar_files.update(mux_sidecars)
+                    if not mux_subtitles:
+                        # the sidecars are the subtitles of the title, as --no-mux-subtitles asked
+                        for sidecar in (p for paths in mux_sidecars.values() for p in paths):
+                            if sidecar not in self.completed_files:
+                                self.completed_files.append(sidecar)
                     for temp_path in sidecar_original_paths.values():
                         temp_path.unlink(missing_ok=True)
                 else:
@@ -2741,7 +2823,7 @@ class dl:
                                 final_path.unlink()
                             shutil.move(muxed_path, final_path)
                         self.completed_files.append(final_path)
-                        for kept in kept_audio:
+                        for kept in standalone:
                             assert kept.path is not None
                             kept_path = placement.track_file(
                                 final_path.parent, kept, MediaInfo.parse(kept.path), stem=final_path.stem
@@ -2749,8 +2831,11 @@ class dl:
                             shutil.move(kept.path, kept_path)
                             self.completed_files.append(kept_path)
                             sidecar_files.setdefault(muxed_path, []).append(kept_path)
-                            self.log.info(f"Saved {kept_path.name}: no muxer carries Audio Vivid")
-                        kept_audio = []
+                            if isinstance(kept, Audio) and kept.codec == Audio.Codec.AV3A:
+                                self.log.info(f"Saved {kept_path.name}: no muxer carries Audio Vivid")
+                            else:
+                                self.log.info(f"Saved {kept_path.name} beside the muxed file")
+                        standalone = []
                         tags.tag_file(
                             final_path,
                             title,
