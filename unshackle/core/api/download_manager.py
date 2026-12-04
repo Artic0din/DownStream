@@ -628,6 +628,8 @@ class DownloadQueueManager:
         elif job.status == JobStatus.DOWNLOADING:
             job.cancel_event.set()
             job.status = JobStatus.CANCELLED
+            job.approval = None
+            job.input_prompt = None
             log.info(f"Signaled cancellation for downloading job {sanitize_log(job_id)}")
 
             task = self._active_downloads.get(job_id)

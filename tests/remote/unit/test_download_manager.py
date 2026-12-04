@@ -137,6 +137,20 @@ def test_cancel_downloading_job_signals(manager: DownloadQueueManager) -> None:
     assert job.cancel_event.is_set()
 
 
+def test_cancel_downloading_job_clears_its_approval_and_prompt(manager: DownloadQueueManager) -> None:
+    from unshackle.core.approval import ApprovalNotice
+
+    job = manager.create_job("EXAMPLE", "t")
+    job.status = JobStatus.DOWNLOADING
+    job.approval = ApprovalNotice("Pair", code="ABCD", url="https://tv.example").to_dict()
+    job.input_prompt = "Enter the code"
+
+    assert manager.cancel_job(job.job_id) is True
+
+    shown = job.to_dict(include_full_details=True)
+    assert (shown["status"], shown["approval"], shown["input_prompt"]) == ("cancelled", None, None)
+
+
 def test_cleanup_old_jobs_drops_old_terminal_states(manager: DownloadQueueManager) -> None:
     now = datetime.now()
     old = now - timedelta(hours=48)
