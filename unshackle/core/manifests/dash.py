@@ -1243,6 +1243,12 @@ class DASH:
                 if content_range and same_file:
                     _, init_end, total = content_range
                     media_range = f"{init_end + 1}-{'' if total is None else total - 1}"
+            elif same_file and probe_init:
+                # one file with no init range: its init is the bytes before its index, or else the file's head
+                index_start = int((segment_base.get("indexRange") or "0").split("-")[0])
+                init_data = track.get_init_segment(
+                    url=rep_base_url, byte_range=f"0-{index_start - 1}" if index_start else None, session=session
+                )
 
             subsegments: list[tuple[int, int, int]] = []
             index_range = segment_base.get("indexRange")
