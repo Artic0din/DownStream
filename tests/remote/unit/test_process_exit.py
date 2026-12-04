@@ -60,6 +60,8 @@ phase, deadline = sys.argv[3], float(sys.argv[4])
 if phase == "login":
     service._input_bridge = click.UNPROCESSED
     click.UNPROCESSED.request_input = lambda prompt, qr=None: time.sleep(120)
+    click.UNPROCESSED.get_authentication_observation = lambda: None
+    click.UNPROCESSED.set_authentication_observation = lambda observation: None
 
 def stuck(*args):
     Event().wait(120)
