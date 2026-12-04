@@ -22,12 +22,14 @@ from langcodes import Language
 
 from tests.remote.sessions import stub_service_build
 from tests.remote.unit.test_tunnel import wait_until
+from unshackle.core import console as console_module
 from unshackle.core import remote_channel, remote_service
 from unshackle.core.api import handlers, routes, session_store
 from unshackle.core.api.client_presence import LEFT_LIMIT
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import api_key_authentication
 from unshackle.core.api.routes import cors_middleware, no_5xx_middleware, setup_routes
+from unshackle.core.approval import ApprovalNotice
 from unshackle.core.cdm import client_relay
 from unshackle.core.config import config
 from unshackle.core.console import console, qr_text
@@ -328,15 +330,18 @@ def test_a_qr_code_reaches_the_client_terminal_with_its_prompt(
 
 
 @pytest.mark.parametrize("channel", ["socket", "polling"])
-def test_a_qr_code_to_approve_reaches_the_client_with_its_log_line(
+def test_a_qr_code_to_approve_reaches_the_client_with_its_approval(
     server: SimpleNamespace, channel: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The approval and its QR code reach the client as a transient approval, never as a log record."""
     caplog.set_level(logging.INFO)
     payload = "https://login.example/approve?code=EXAMPLE"
     if channel == "polling":
         monkeypatch.setattr(WebSocketChannel, "open", lambda self, timeout=0: False)
     printed: list[Any] = []
     monkeypatch.setattr(console, "print", lambda *a, **k: printed.extend(a))
+    shown: list[ApprovalNotice | None] = []
+    monkeypatch.setattr(console_module, "_approval_handler", shown.append)
 
     expected = qr_text(payload).plain
 
@@ -354,8 +359,10 @@ def test_a_qr_code_to_approve_reaches_the_client_with_its_log_line(
         assert isinstance(service.channel, WebSocketChannel if channel == "socket" else PollingChannel)
     finally:
         service.close()
-    assert "Scan the EXAMPLE code" in example_messages(caplog)
+    assert "Scan the EXAMPLE code" not in caplog.text
+    assert payload not in caplog.text
     assert [p.plain for p in printed if hasattr(p, "plain")] == [qr_text(payload).plain]
+    assert shown == [ApprovalNotice("Scan the EXAMPLE code", qr=payload), None]
 
 
 def test_the_session_channel_carries_what_the_server_starts(

@@ -15,6 +15,7 @@ from tests.remote.unit.test_tunnel import wait_until
 from unshackle.core.api.input_bridge import InputBridge
 from unshackle.core.api.session_log import SessionLogBuffer
 from unshackle.core.api.session_store import SessionEntry
+from unshackle.core.approval import ApprovalNotice
 
 pytestmark = pytest.mark.unit
 
@@ -129,3 +130,29 @@ def test_a_prompt_the_client_refuses_stops_the_service_at_once() -> None:
     worker.join(5)
     assert not worker.is_alive()
     assert "stdin is closed" in str(failed[0])
+
+
+async def test_the_channel_carries_the_device_approval_and_its_end() -> None:
+    entry = entry_with_logs(0)
+    bridge = entry.input_bridge
+    assert bridge is not None
+    bridge.set_approval(ApprovalNotice("Approve this device", code="AB", qr="https://tv.example/pair"))
+    socket = FakeSocket()
+    serving = asyncio.create_task(entry.channel.serve(socket, entry, 0, False))  # type: ignore[arg-type]
+    shown = {"message": "Approve this device", "code": "AB", "qr": "https://tv.example/pair"}
+
+    async def sent(message: dict[str, Any]) -> None:
+        for _ in range(200):
+            if message in socket.sent:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"not sent: {message}")
+
+    await sent({"type": "approval", "approval": shown})
+    status = {"type": "status", "status": "authenticating"}
+    await sent(status)
+    assert socket.sent.index({"type": "approval", "approval": shown}) < socket.sent.index(status)
+    bridge.set_approval(None)
+    await sent({"type": "approval", "approval": None})
+    await socket.close()
+    await serving

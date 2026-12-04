@@ -21,6 +21,7 @@ from unshackle.core.api.job_channel import (
     ProgressSink,
     WorkerProcess,
     apply_progress,
+    sweep_job_dirs,
 )
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.credential import Credential
@@ -119,6 +120,8 @@ class JobStatus(Enum):
 
 
 WORKER_STDERR_LIMIT = 64 * 1024
+# Job fields for the job's owner alone: never in a dashboard event, the dashboard job list or the job history.
+OWNER_ONLY_FIELDS = frozenset({"approval"})
 # Statuses a job can never leave; such jobs are safe to remove or retry.
 TERMINAL_STATUSES = (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
 
@@ -189,6 +192,11 @@ class DownloadJob(JobProgress):
             )
 
         return result
+
+
+def dashboard_job_view(job: dict[str, Any]) -> dict[str, Any]:
+    """A job's detail dict without the fields only the job's owner sees: its transient device approval."""
+    return {key: value for key, value in job.items() if key not in OWNER_ONLY_FIELDS}
 
 
 def history_path() -> Path:
@@ -479,6 +487,7 @@ class DownloadQueueManager:
     """Manages download job queue with configurable concurrency limits."""
 
     def __init__(self, max_concurrent_downloads: int = 2, job_retention_hours: int = 24) -> None:
+        sweep_job_dirs()
         self.max_concurrent_downloads = max_concurrent_downloads
         self.job_retention_hours = job_retention_hours
 
@@ -523,7 +532,7 @@ class DownloadQueueManager:
         self._job_queue.put_nowait(job)
 
         log.info(f"Created download job {job_id} for {sanitize_log(service)}:{sanitize_log(title_id)}")
-        bus.publish("job", {"event": "queued", **job.to_dict(include_full_details=True)})
+        bus.publish("job", {"event": "queued", **dashboard_job_view(job.to_dict(include_full_details=True))})
         return job
 
     def get_job(self, job_id: str) -> DownloadJob | None:
@@ -551,9 +560,9 @@ class DownloadQueueManager:
             del self._subscribers[job_id]
 
     def publish(self, job: DownloadJob, event: str) -> None:
-        """Fan an event carrying the job's full detail dict out to every listener."""
+        """Fan an event carrying the job's full detail dict out to every listener; the dashboard gets no approval."""
         data = job.to_dict(include_full_details=True)
-        bus.publish("job", {"event": event, **data})
+        bus.publish("job", {"event": event, **dashboard_job_view(data)})
         queues = self._subscribers.get(job.job_id)
         if not queues:
             return
@@ -883,6 +892,7 @@ class DownloadQueueManager:
             job.input_prompt = None
             job.notice = None
             job.qr = None
+            job.approval = None
 
     async def cleanup_worker(self) -> None:
         """Job worker that periodically cleans up old jobs."""

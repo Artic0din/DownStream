@@ -123,7 +123,15 @@ def test_the_wire_values_stay_what_older_peers_send():
         "PROMPT_ROUTE": "/api/session/{session_id}/prompt",
         "CHANNEL_ROUTE": "/api/session/{session_id}/channel",
     }
-    assert [m.value for m in protocol.ChannelMessage] == ["prompt", "cdm_call", "log", "status", "drain", "answer"]
+    assert [m.value for m in protocol.ChannelMessage] == [
+        "prompt",
+        "cdm_call",
+        "log",
+        "status",
+        "drain",
+        "answer",
+        "approval",
+    ]
     assert protocol.CHANNEL_SESSION_GONE == 4404
     assert [s.value for s in protocol.AuthStatus] == ["authenticating", "pending_input", "authenticated", "failed"]
     assert {c.name for c in protocol.APIErrorCode} >= {"SESSION_NOT_FOUND", "SERVER_CDM_CAPPED", "SERVER_DRAINING"}

@@ -3,6 +3,7 @@ import time
 from abc import abstractmethod
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -17,7 +18,8 @@ from rich.rule import Rule
 
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config
-from unshackle.core.console import console, prompt_user, show_notice, show_qr
+from unshackle.core.approval import ApprovalNotice, format_approval_expiry
+from unshackle.core.console import console, prompt_user, show_approval, show_qr
 from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
 from unshackle.core.launch import launch_keys
@@ -455,20 +457,34 @@ class Service(TitleSource):
         return prompt_user(prompt, qr)
 
     def wait_for_approval(
-        self, message: str, check: Callable[[], T | None], timeout: float, interval: float = 3.0, qr: str | None = None
+        self,
+        message: str,
+        check: Callable[[], T | None],
+        timeout: float,
+        interval: float = 3.0,
+        qr: str | None = None,
+        *,
+        url: str | None = None,
+        code: str | None = None,
+        expires_at: str | datetime | None = None,
     ) -> T:
         """Show ``message``, then call ``check`` until it returns a value.
 
         Use it for a login that the user approves on another device, such as a pair code.
         ``check`` returns None while the approval is pending, and must return within a few
         seconds. Raises TimeoutError after ``timeout`` seconds, and RuntimeError when the
-        remote session no longer exists. A REST download job shows ``message`` as its ``notice``.
-        *qr* is the text of a QR code for the user to scan; a remote client gets it with the log record of ``message``.
+        remote session no longer exists. *qr* is the text of a QR code for the user to scan.
+        The approval (message, ``url``, ``code``, ``expires_at`` and *qr*) is transient: a remote session or a REST
+        download job gets it as its ``approval`` and the terminal shows it until the wait ends. It never enters a log.
         """
-        self.log.info(message, extra={"qr": qr})
-        if qr and self._input_bridge is None:
-            show_qr(qr)
-        show_notice(message, qr)
+        approval = ApprovalNotice(message, url, code, format_approval_expiry(expires_at), qr)
+        self.log.info("Waiting for device approval")
+        if self._input_bridge is not None:
+            self._input_bridge.set_approval(approval)
+        else:
+            if qr:
+                show_qr(qr)
+            show_approval(approval)
         deadline = time.monotonic() + timeout
         try:
             while True:
@@ -481,7 +497,10 @@ class Service(TitleSource):
                     raise coded(TimeoutError(f"No approval within {timeout:.0f}s"), APIErrorCode.AUTH_FAILED)
                 time.sleep(interval)
         finally:
-            show_notice(None)
+            if self._input_bridge is not None:
+                self._input_bridge.set_approval(None)
+            else:
+                show_approval(None)
 
     def search(self) -> Generator[SearchResult, None, None]:
         """

@@ -1,8 +1,8 @@
 """The messages a remote session's server starts, and the session channel that carries them to the client.
 
-Service threads (prompts and CDM calls in the input bridge, the session log mirror), the drain and the session
-store hand each message to the remote session's :class:`SessionChannel`. While the client holds the channel's
-WebSocket open, the channel sends the message at once. Otherwise the message waits where the polling routes read
+Service threads (prompts, CDM calls and device approvals in the input bridge, the session log mirror), the drain
+and the session store hand each message to the remote session's :class:`SessionChannel`. While the client holds the
+channel's WebSocket open, the channel sends the message at once. Otherwise the message waits where the polling routes read
 it (the input bridge, the log buffer of the remote session, the drain flag), as for a client without the channel.
 """
 
@@ -18,6 +18,7 @@ from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.remote_protocol import (
     CHANNEL_SESSION_GONE,
     ChannelAnswer,
+    ChannelApproval,
     ChannelCdmCall,
     ChannelDrain,
     ChannelLog,
@@ -31,8 +32,9 @@ from unshackle.core.tunnel import HEARTBEAT
 if TYPE_CHECKING:
     from unshackle.core.api.input_bridge import Ask
     from unshackle.core.api.session_store import SessionEntry
+    from unshackle.core.approval import ApprovalNotice
 
-Message = ChannelPrompt | ChannelCdmCall | ChannelLog | ChannelStatus | ChannelDrain
+Message = ChannelPrompt | ChannelCdmCall | ChannelLog | ChannelStatus | ChannelDrain | ChannelApproval
 GONE = object()
 
 
@@ -85,6 +87,11 @@ class SessionChannel:
         if self.queue is not None:
             self.send(log_message(record))
 
+    def approval(self, approval: ApprovalNotice | None) -> None:
+        """Send the device approval the remote session shows now, or None once it ends; the bridge keeps it too."""
+        if self.queue is not None:
+            self.send(approval_message(approval))
+
     def end(self) -> None:
         """Close the channel for good, with the close code that tells the client the remote session is gone."""
         self.ended = True
@@ -94,7 +101,7 @@ class SessionChannel:
         """Attach *ws* until the client or the server closes it.
 
         The client first gets what it missed: the log records after *since*, a drain notice, the prompts and CDM
-        calls the polling routes did not serve, then the login state. A log record can come twice; its ``seq``
+        calls the polling routes did not serve, the device approval it shows, then the login state. A log record can come twice; its ``seq``
         tells the client. A close frame comes to the read loop only when the client starts the close; the loop of
         a socket that the server closes, or that the network loses, ends with another message.
         """
@@ -111,6 +118,8 @@ class SessionChannel:
         backlog.append(drain_message(draining))
         bridge = session.input_bridge
         backlog += [ask_message(ask) for ask in (bridge.claim_for_channel() if bridge else [])]
+        if bridge is not None and (approval := bridge.get_pending_approval()) is not None:
+            backlog.append(approval_message(approval))
         backlog.append(status_message(session))
         for message in backlog:
             queue.put_nowait(message)
@@ -152,6 +161,10 @@ class SessionChannel:
 
 def log_message(record: LogRecord) -> ChannelLog:
     return cast(ChannelLog, {"type": ChannelMessage.LOG, **record})
+
+
+def approval_message(approval: ApprovalNotice | None) -> ChannelApproval:
+    return ChannelApproval(type=ChannelMessage.APPROVAL, approval=approval.to_dict() if approval is not None else None)
 
 
 def ask_message(ask: Ask) -> ChannelPrompt | ChannelCdmCall:

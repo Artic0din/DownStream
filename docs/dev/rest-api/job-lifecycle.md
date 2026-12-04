@@ -164,8 +164,9 @@ full detail:
 | `skipped_subtitles` | list | Subtitles that were skipped as non-fatal failures (when `skip_subtitle_errors` is set). |
 | `skipped_titles` | list | Titles that the run skipped because a requested track or language is missing, each `{title, reason}`. |
 | `input_prompt` | string or `null` | The prompt the service waits on. Answer it with `POST /api/download/jobs/{job_id}/input`. |
-| `notice` | string or `null` | A message the service shows while it waits for an approval on another device, such as a pair code. It needs no answer. |
+| `notice` | string or `null` | A message the service shows while it waits on the user without a prompt. It needs no answer. |
 | `qr` | string or `null` | The text of a QR code that goes with `input_prompt` or `notice`, such as a login URL to scan with a phone. Draw it as a QR code. |
+| `approval` | object or `null` | The device approval the service waits on, such as a pair code: `message`, and when given `url`, `code`, `expires_at` and `qr`. It needs no answer, only the job's owner sees it, and it is never kept. |
 
 The full detail adds `started_time`, `completed_time`, `output_files`, the redacted
 `parameters`, and, for failed jobs, `error_message`, `error_details`, and `error_code`.
@@ -376,9 +377,11 @@ and the stdin answer line:
 The job worker has no terminal. When a service asks the user for input, the job worker writes
 the prompt to `progress.json` as `input_prompt` and waits. The answer from
 `POST /api/download/jobs/{job_id}/input` goes to the job worker on its stdin.
-When a service waits for an approval on another device, the job worker writes the message as
-`notice` and sets it back to `null` when the wait ends. A QR code to scan goes out as `qr`, and
-the end of its prompt or notice sets it back to `null`.
+When a service waits for an approval on another device, the job worker writes it as
+`approval` and sets it back to `null` when the wait ends. A QR code to scan goes out as `qr`, and
+the end of its prompt or notice sets it back to `null`. The job's files sit in an owner-only
+directory that both the server and the job worker hold a lock on. A worker whose server is gone
+removes it and exits, and a server that starts removes the directories that no process holds.
 
 Running each download out-of-process isolates the server from crashes, memory growth,
 and blocking work inside the download engine, and makes hard cancellation (killing the

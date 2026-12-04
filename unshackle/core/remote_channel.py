@@ -1,7 +1,7 @@
 """The messages a remote server starts for a remote session, on the client.
 
 The server starts some messages itself: a login prompt, a call on this machine's CDM, a service log record, a
-login state change and a drain notice. :func:`open_channel` gives :class:`RemoteService` one of two adapters with
+device approval, a login state change and a drain notice. :func:`open_channel` gives :class:`RemoteService` one of two adapters with
 the same methods. :class:`WebSocketChannel` gets the messages on the remote session channel. :class:`PollingChannel` asks
 the server for them, when the channel upgrade is refused or fails, and while the channel is down.
 """
@@ -23,7 +23,8 @@ import aiohttp
 import requests
 from aiohttp import WSMsgType
 
-from unshackle.core.console import prompt_user, show_notice, show_qr
+from unshackle.core.approval import ApprovalNotice
+from unshackle.core.console import prompt_user, show_approval, show_notice, show_qr
 from unshackle.core.remote_protocol import (
     CHANNEL_ROUTE,
     CHANNEL_SESSION_GONE,
@@ -77,6 +78,8 @@ class ServerMessages:
         self.log_lock = Lock()
         self.cdm_lock = Lock()
         self.cdm_sessions: dict[str, bytes] = {}
+        self.approval_lock = Lock()
+        self.approval: ApprovalNotice | None = None  # the device approval this login shows now
 
     def route(self, route: str) -> str:
         return route.format(session_id=self.service.lifetime.require_session())
@@ -125,6 +128,30 @@ class ServerMessages:
         except EOFError:
             raise RemoteError("Remote auth needs interactive input but stdin is closed", ClientErrorKind.AUTH) from None
 
+    def relay_approval(self, raw: object) -> None:
+        """Show the server's device approval, or clear it with None, where this login's user sees it.
+
+        That is the bridge of a serve relaying for a REST client, else the terminal or the job's approval handler.
+        Any thread can relay: the terminal display belongs to this login, not to the thread.
+        """
+        try:
+            approval = ApprovalNotice.from_dict(cast(dict[str, Any], raw)) if raw is not None else None
+        except (TypeError, ValueError):
+            raise RemoteError("Remote auth returned an invalid approval payload", ClientErrorKind.AUTH) from None
+        with self.approval_lock:
+            if approval == self.approval:
+                return
+            self.approval = approval
+            if approval is not None and approval.qr:
+                self.service.auth_qr = approval.qr  # what /api/remote/logins shows as the login's qr
+            bridge = self.service._input_bridge
+            if bridge is not None:
+                bridge.set_approval(approval)
+                return
+            if approval is not None and approval.qr:
+                show_qr(approval.qr)
+            show_approval(approval, owner=self)
+
     def note_waiting(self, seen: int) -> None:
         """Show the last service log lines while the login waits on the user (a pair code, an approval link)."""
         if self.log_seq == seen and self.recent_logs and not cancelled():
@@ -148,6 +175,7 @@ class ServerMessages:
 
     def login_done(self) -> None:
         self.close_cdm_sessions()
+        self.relay_approval(None)
         if self.service.auth_notice is not None or self.service.auth_qr is not None:
             self.service.auth_notice = self.service.auth_qr = None
             show_notice(None)
@@ -192,6 +220,7 @@ class PollingChannel:
         status = resp.get("status")
         seen = self.messages.log_seq
         self.drain_logs()
+        self.messages.relay_approval(resp.get("approval"))
         if status == AuthStatus.AUTHENTICATED:
             return True
         if status == AuthStatus.AUTHENTICATING:
@@ -421,6 +450,12 @@ class WebSocketChannel:
             self.changed.set()
         elif kind == ChannelMessage.DRAIN:
             self.draining_now = bool(data.get("draining"))
+        elif kind == ChannelMessage.APPROVAL:
+            try:
+                self.messages.relay_approval(data.get("approval"))
+            except RemoteError as e:
+                self.failure = e
+                self.changed.set()
         elif kind in (ChannelMessage.PROMPT, ChannelMessage.CDM_CALL) and isinstance(data.get("id"), str):
             ask_id = data["id"]
             if ask_id not in self.answers:

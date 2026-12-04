@@ -270,7 +270,8 @@ progress and log output.
 
 For a login that the user approves on another device (a pair code, a QR code),
 use `self.wait_for_approval(message, check, timeout)`, never a hand-written
-loop. It shows the message, then calls `check` at each interval until `check`
+loop. Pass the pairing URL, code and expiry through the optional `url`, `code` and
+`expires_at` keyword arguments. It shows the approval, then calls `check` at each interval until `check`
 returns a value. `check` returns `None` while the approval is pending.
 
 ```python
@@ -278,13 +279,17 @@ token = self.wait_for_approval(
     f"Open {self.config['endpoints']['pair']} and enter code {code}",
     check=lambda: self.poll_pair_token(code),
     timeout=expires_in,
+    url=self.config["endpoints"]["pair"],
+    code=code,
 )
 ```
 
 It raises `TimeoutError` after `timeout` seconds. Under `serve` mode it also stops
 when the client deletes the remote session, so the loop does not continue on the
-server with no client. The message goes out as a log line, so a remote
-session shows it. A REST download job shows it in its `notice` field until the wait ends.
+server with no client. The approval is transient and stays out of logs: the service log
+gets only `Waiting for device approval`. A remote client reads the structured `approval`
+from `GET /api/session/{id}/prompt` or the session channel, and a REST download job shows
+it in its `approval` field until the wait ends.
 
 For a login that the user scans with a phone, give the text of the QR code as `qr`. Both
 `wait_for_approval` and `request_input` take it. The terminal that shows the message draws

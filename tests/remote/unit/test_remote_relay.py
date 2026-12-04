@@ -10,6 +10,7 @@ from unshackle.core import remote_service
 from unshackle.core.api import handlers
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.key_policy import KeyPolicy
+from unshackle.core.approval import ApprovalNotice
 from unshackle.core.config import config
 from unshackle.core.remote_protocol import APIErrorCode
 
@@ -259,6 +260,98 @@ def test_a_relayed_login_keeps_its_qr_code_until_the_login_ends(monkeypatch):
     assert remote.auth_qr == "https://login.example/scan"
     messages.login_done()
     assert remote.auth_qr is None and shown == [None]
+
+
+PAIRING_NOTICE = ApprovalNotice("Approve this device", "https://tv.example/pair", "ABCD", "2030-01-01T00:00:00Z")
+
+
+def approval_remote(client: object, bridge: object = None) -> remote_service.RemoteService:
+    import logging
+
+    remote = object.__new__(remote_service.RemoteService)
+    remote.client, remote.auth_notice, remote.auth_qr, remote._input_bridge = client, None, None, bridge
+    hold_session(remote)
+    remote.log = logging.getLogger("test")
+    return remote
+
+
+@pytest.mark.parametrize("outcome", ["authenticated", "failed", "invalid", "timeout", "cancelled"])
+def test_remote_login_shows_structured_approval_instead_of_server_logs(monkeypatch, outcome):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    clock = [0.0]
+    monkeypatch.setattr(remote_channel, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Client:
+        polls = 0
+
+        def get(self, endpoint):
+            self.polls += 1
+            clock[0] += 1
+            if self.polls == 1:
+                return {"status": "authenticating", "approval": PAIRING_NOTICE.to_dict()}
+            if outcome == "cancelled":
+                raise KeyboardInterrupt
+            if outcome == "invalid":
+                return {"status": "authenticating", "approval": {"message": "Pair", "extra": "private-fixture"}}
+            if outcome == "timeout":
+                return {"status": "authenticating", "approval": PAIRING_NOTICE.to_dict()}
+            return {"status": outcome}
+
+        def get_optional(self, endpoint):
+            return {"logs": [], "last_seq": 0}
+
+    remote = approval_remote(Client())
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
+
+    if outcome == "authenticated":
+        channel.wait_auth()
+    elif outcome == "cancelled":
+        with pytest.raises(KeyboardInterrupt):
+            channel.wait_auth()
+    else:
+        error = {
+            "invalid": "^Remote auth returned an invalid approval payload$",
+            "timeout": "timed out",
+            "failed": "auth failed",
+        }[outcome]
+        with pytest.raises(remote_service.RemoteError, match=error):
+            channel.wait_auth(timeout=3 if outcome == "timeout" else 600)
+    assert shown == [PAIRING_NOTICE, None]
+    assert channel.messages.approval is None
+
+
+def test_headless_remote_login_routes_approval_through_its_session_bridge(monkeypatch):
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+
+    bridge = InputBridge()
+    monkeypatch.setattr(remote_channel, "show_approval", lambda *a, **k: pytest.fail("used shared console"))
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+
+    class Client:
+        calls = 0
+
+        def get(self, endpoint):
+            self.calls += 1
+            if self.calls == 1:
+                return {"status": "authenticating", "approval": {"message": "Approve this device"}}
+            assert bridge.get_pending_approval() == ApprovalNotice("Approve this device")
+            return {"status": "authenticated"}
+
+        def get_optional(self, endpoint):
+            return {"logs": [], "last_seq": 0}
+
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(approval_remote(Client(), bridge)))
+    channel.wait_auth()
+
+    assert bridge.get_pending_approval() is None
+    assert channel.messages.approval is None
 
 
 async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):

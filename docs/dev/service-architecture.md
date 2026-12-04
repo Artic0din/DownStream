@@ -92,10 +92,11 @@ These are abstract. A service will not load unless it defines all three:
   `get_clearkey_license` (returns `None` by default). See [DRM hooks](#drm-hooks) below.
 - **`request_input(prompt, qr=None)`**: prompts the user. It goes through the remote-dl input
   bridge, the REST download job relay, or the rich console.
-- **`wait_for_approval(message, check, timeout, interval=3.0, qr=None)`**: shows a message, then
-  calls `check` until it returns a value. Use it for a login that the user approves on
-  another device, such as a pair code. A remote-dl session shows the message as a log
-  line, and a REST download job shows it as the job's `notice`. Both methods take `qr`, the
+- **`wait_for_approval(message, check, timeout, interval=3.0, qr=None, *, url=None, code=None, expires_at=None)`**:
+  shows a device approval, then calls `check` until it returns a value. Use it for a login that
+  the user approves on another device, such as a pair code, and pass the pairing URL, code and
+  expiry as `url`, `code` and `expires_at`. A remote session and a REST download job expose the
+  approval as a transient `approval` object while the wait runs; it never enters a log. Both methods take `qr`, the
   text of a QR code to scan, and the terminal or UI that shows the user the message draws it.
   When the login API gives only a PNG, `read_qr_image(data)` in `unshackle.core.console`
   gives the text.

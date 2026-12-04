@@ -14,6 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from unshackle.core.approval import ApprovalNotice
 from unshackle.core.remote_protocol import APIErrorCode, AuthStatus, coded
 
 if TYPE_CHECKING:
@@ -59,6 +60,7 @@ class InputBridge:
 
     channel: SessionChannel | None = field(default=None, init=False, repr=False)
     _asks: dict[str, Ask] = field(default_factory=dict, init=False, repr=False)
+    _approval: ApprovalNotice | None = field(default=None, init=False, repr=False)
     _status: AuthStatus = field(default=AuthStatus.AUTHENTICATING, init=False)
     _cancelled: bool = field(default=False, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -223,10 +225,35 @@ class InputBridge:
                 if ask.owner == CHANNEL and pollable and not ask.answered.is_set():
                     ask.owner = None
 
+    def set_approval(self, approval: ApprovalNotice | None) -> None:
+        """Set or clear the device approval this remote session shows, and send it on an attached channel."""
+        if approval is not None and not isinstance(approval, ApprovalNotice):
+            raise TypeError("Expected an ApprovalNotice")
+        with self._lock:
+            if approval is not None and (
+                self._cancelled or self._status in (AuthStatus.AUTHENTICATED, AuthStatus.FAILED)
+            ):
+                raise RuntimeError("Remote session is no longer active")
+            self._set_approval(approval)
+
+    def _set_approval(self, approval: ApprovalNotice | None) -> None:
+        """Replace the approval and send the change on the channel; call it with the lock held."""
+        if approval == self._approval:
+            return
+        self._approval = approval
+        if self.channel is not None:
+            self.channel.approval(approval)
+
+    def get_pending_approval(self) -> ApprovalNotice | None:
+        """The device approval this remote session shows now, if any."""
+        with self._lock:
+            return self._approval
+
     def cancel(self) -> None:
         """Cancel the bridge, unblocking any waiting service thread."""
         with self._lock:
             self._cancelled = True
+            self._approval = None
             asks = list(self._asks.values())
         for ask in asks:
             ask.picked_up.set()
@@ -255,6 +282,8 @@ class InputBridge:
     def login_status(self, value: AuthStatus) -> None:
         with self._lock:
             self._status = value
+            if value in (AuthStatus.AUTHENTICATED, AuthStatus.FAILED):
+                self._set_approval(None)
 
 
 NO_USER_MESSAGE = "This login needs the user, and only a download job or a remote session can reach the user"
@@ -265,6 +294,10 @@ class NoUserBridge(InputBridge):
 
     def request_input(self, prompt: str, timeout: float = AUTH_INPUT_TIMEOUT, qr: str | None = None) -> str:
         raise coded(RuntimeError(NO_USER_MESSAGE), APIErrorCode.AUTH_FAILED)
+
+    def set_approval(self, approval: ApprovalNotice | None) -> None:
+        if approval is not None:
+            raise coded(RuntimeError(NO_USER_MESSAGE), APIErrorCode.AUTH_FAILED)
 
     def ensure_active(self) -> None:
         raise coded(RuntimeError(NO_USER_MESSAGE), APIErrorCode.AUTH_FAILED)

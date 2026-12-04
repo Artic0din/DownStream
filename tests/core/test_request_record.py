@@ -478,7 +478,7 @@ def worker_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from unshackle.core.api import download_worker
 
     monkeypatch.setattr(download_worker, "perform_download", lambda *a, **kw: [])
-    monkeypatch.setattr(download_worker, "relay_prompts", lambda *a: None)
+    monkeypatch.setattr(download_worker, "relay_prompts", lambda *a, **kw: None)
     payload = tmp_path / "payload.json"
     payload.write_text(json.dumps({"job_id": "j", "service": "EXAMPLE", "title_id": "t"}), encoding="utf-8")
     assert download_worker.main(["w", str(payload), str(tmp_path / "result.json")]) == 0

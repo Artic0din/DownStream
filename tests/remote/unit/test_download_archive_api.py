@@ -36,7 +36,7 @@ def test_worker_takes_the_payload_scope_and_reports_already_present(monkeypatch,
         return []
 
     monkeypatch.setattr(download_worker, "perform_download", perform)
-    monkeypatch.setattr(download_worker, "relay_prompts", lambda *a: None)
+    monkeypatch.setattr(download_worker, "relay_prompts", lambda *a, **kw: None)
     payload = tmp_path / "payload.json"
     progress = tmp_path / "progress.json"
     scope = "api-" + "a" * 64

@@ -7,9 +7,11 @@ answers to the worker's stdin. Both sides read and write these channels only thr
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -21,11 +23,16 @@ from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
+from filelock import FileLock
+
 from unshackle.core import process_exit
+from unshackle.core.approval import ApprovalNotice
+from unshackle.core.temp import LOCK_NAME, claim
 
 log = logging.getLogger("job_channel")
 
 ProgressSink = Callable[[dict[str, Any]], None]
+JOB_DIR_PREFIX = "unshackle_api_job_"
 
 
 @dataclass(kw_only=True)
@@ -50,6 +57,8 @@ class JobProgress:
     input_prompt: str | None = None
     notice: str | None = None
     qr: str | None = None
+    # the device approval the worker waits on (ApprovalNotice.to_dict()); only the job's owner sees it
+    approval: dict[str, str] | None = None
     skipped_subtitles: list[dict[str, Any]] = field(default_factory=list)
     skipped_titles: list[dict[str, Any]] = field(default_factory=list)
     already_present: list[dict[str, Any]] = field(default_factory=list)
@@ -75,6 +84,12 @@ def apply_progress(target: JobProgress, update: dict[str, Any]) -> bool:
     if unknown:
         raise ValueError(f"Unknown job progress key(s): {', '.join(sorted(unknown))}")
     values = dict(update)
+    if values.get("approval") is not None:
+        try:
+            values["approval"] = ApprovalNotice.from_dict(values["approval"]).to_dict()
+        except (TypeError, ValueError):
+            # never echo the value: it is the approval
+            raise ValueError("Bad job progress value for approval") from None
     for name, cast in _NUMBER_FIELDS.items():
         if name in values:
             try:
@@ -104,7 +119,9 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        # owner-only: a progress record can hold a device approval
+        with open(tmp, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            json.dump(payload, handle)
         with _replace_lock:
             for attempt in range(10):
                 try:
@@ -126,6 +143,7 @@ class ProgressFile:
         self.path = path
         self.state = JobProgress()
         self._lock = threading.Lock()
+        self._discarded = False
 
     def __call__(self, update: dict[str, Any]) -> None:
         """Write the record with ``update`` applied; it logs and drops a bad update and never raises.
@@ -136,12 +154,26 @@ class ProgressFile:
             return
         try:
             with self._lock:
+                if self._discarded:
+                    return
                 state = replace(self.state)
                 if apply_progress(state, update):
                     write_json(self.path, vars(state))
                     self.state = state
         except Exception as e:  # noqa: BLE001 - a progress write must never fail the download
             log.error(f"Failed to write progress update: {e}")
+
+    def discard(self) -> None:
+        """Remove the record and the job dir it is in, after a write in flight, and write nothing more.
+
+        A worker that outlives its parent calls it, so the job leaves no device approval behind.
+        """
+        with self._lock:
+            self._discarded = True
+            if self.path.parent.name.startswith(JOB_DIR_PREFIX):
+                shutil.rmtree(self.path.parent, ignore_errors=True)
+            else:
+                remove_files([str(self.path)])
 
 
 @dataclass
@@ -193,13 +225,60 @@ def decode_answer(line: bytes) -> str:
     return json.loads(line.decode("utf-8", errors="replace"))
 
 
+def job_temp_root() -> Path:
+    """The owner-only dir that holds each job's private dir."""
+    from unshackle.core.config import config
+
+    root = config.directories.temp / "api_jobs"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError(f"Job temp path must be a private directory: {root}")
+    root.chmod(0o700)
+    return root
+
+
+def _setup_lock() -> FileLock:
+    """Held while a job dir is made or swept, so a sweep never takes a job dir before its lock is held."""
+    return FileLock(job_temp_root() / ".setup.lock")
+
+
+def create_job_dir(job_id: str) -> tuple[Path, int]:
+    """Make a job's owner-only dir and hold its lock; the worker gets the lock's fd too, so a sweep keeps the
+    dir while either process lives."""
+    with _setup_lock():
+        directory = Path(tempfile.mkdtemp(prefix=f"{JOB_DIR_PREFIX}{job_id}_", dir=job_temp_root()))
+        lock_fd = os.open(directory / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    return directory, lock_fd
+
+
+def sweep_job_dirs() -> None:
+    """Remove the job dirs whose parent and worker are both gone: their files can hold a device approval."""
+    with _setup_lock():
+        for directory in job_temp_root().glob(f"{JOB_DIR_PREFIX}*"):
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            with claim(directory) as free:
+                if free:
+                    shutil.rmtree(directory, ignore_errors=True)
+
+
 class WorkerProcess:
     """One job's worker subprocess: its files, its answer pipe and its exit."""
 
-    def __init__(self, job_id: str, process: asyncio.subprocess.Process, paths: dict[str, str]) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        process: asyncio.subprocess.Process,
+        paths: dict[str, str],
+        directory: Path | None = None,
+        lock_fd: int = -1,
+    ) -> None:
         self.job_id = job_id
         self.process = process
         self.paths = paths
+        self.directory = directory
+        self.lock_fd = lock_fd
         self._output: asyncio.Task[tuple[bytes, bytes]] | None = None
         self._progress_stat: tuple[int, int] | None = None
 
@@ -207,9 +286,10 @@ class WorkerProcess:
     async def spawn(cls, payload: JobPayload) -> WorkerProcess:
         """Write the payload and start ``python -m unshackle.core.api.download_worker`` on it."""
         paths: dict[str, str] = {}
+        directory, lock_fd = create_job_dir(payload.job_id)
         try:
             for name in ("payload", "result", "progress"):
-                fd, paths[name] = tempfile.mkstemp(prefix=f"unshackle_job_{payload.job_id}_", suffix=f"_{name}.json")
+                fd, paths[name] = tempfile.mkstemp(dir=directory, suffix=f"_{name}.json")
                 os.close(fd)
             Path(paths["payload"]).write_text(json.dumps(asdict(payload)), encoding="utf-8")
             process = await asyncio.create_subprocess_exec(
@@ -222,11 +302,12 @@ class WorkerProcess:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                pass_fds=(lock_fd,),
             )
         except BaseException:
-            remove_files(paths.values())
+            remove_job_dir(directory, lock_fd)
             raise
-        worker = cls(payload.job_id, process, paths)
+        worker = cls(payload.job_id, process, paths, directory, lock_fd)
         worker._output = asyncio.create_task(worker._collect())
         return worker
 
@@ -319,9 +400,22 @@ class WorkerProcess:
             with suppress(asyncio.CancelledError):
                 await self._output
         remove_files(self.paths.values())
+        if self.directory is not None:
+            remove_job_dir(self.directory, self.lock_fd)
+            self.directory, self.lock_fd = None, -1
 
 
 def remove_files(paths: Iterable[str]) -> None:
-    for path in paths:
-        with suppress(OSError):
-            os.remove(path)
+    """Remove each file and the temp files an atomic write left beside it."""
+    for raw in paths:
+        path = Path(raw)
+        for candidate in (path, *path.parent.glob(f"{path.name}.*.tmp")):
+            with suppress(OSError):
+                candidate.unlink()
+
+
+def remove_job_dir(directory: Path, lock_fd: int) -> None:
+    with _setup_lock():
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        shutil.rmtree(directory, ignore_errors=True)

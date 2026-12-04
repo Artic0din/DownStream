@@ -1602,8 +1602,8 @@ async def download_job_input(request: web.Request) -> web.Response:
       Submit the answer to the prompt a running job waits on (an OTP code, a PIN, a device-code
       confirmation). The job shows the prompt in its `input_prompt` field and in its SSE `progress`
       events. The job fails if nobody answers within the prompt timeout. A job that waits for an
-      approval on another device shows the message in its `notice` field, which takes no answer. A login
-      to scan with a phone also sets `qr` to the text of the QR code.
+      approval on another device shows a transient object in its `approval` field, which takes no answer
+      and which a client must not keep. A login to scan with a phone also sets `qr` to the text of the QR code.
     parameters:
       - name: job_id
         in: path
@@ -2716,6 +2716,20 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                 prompt:
                   type: string
                   description: Prompt to display to the user (only when status is pending_input)
+                approval:
+                  type: object
+                  description: Transient device approval the login waits on; never keep it in logs or history
+                  properties:
+                    message:
+                      type: string
+                    url:
+                      type: string
+                    code:
+                      type: string
+                    expires_at:
+                      type: string
+                    qr:
+                      type: string
                 cdm_call:
                   type: object
                   additionalProperties: true
@@ -3474,9 +3488,10 @@ async def remote_logins(request: web.Request) -> web.Response:
     summary: Remote logins in progress
     description: >
       The caller's list calls that wait on a remote_services server's login, each with the remote
-      server, service and title, and `notice`: what the login shows the user while it waits on them,
-      such as a URL and pair code to enter on another device, or null. Poll it alongside a remote
-      list-titles, list-tracks or search call; a download job carries the same text as its `notice`.
+      server, service and title, a transient `approval` object while it waits for a device approval,
+      and `notice`: the last lines the login logged while it waits on the user, or null. Poll it
+      alongside a remote list-titles, list-tracks or search call; a download job carries the same
+      approval as its `approval`. Clients must not keep an approval.
     responses:
       '200':
         description: Logins in progress
@@ -3510,6 +3525,21 @@ async def remote_logins(request: web.Request) -> web.Response:
                         type: string
                         nullable: true
                         description: The text of a QR code to scan with the prompt or notice, or null
+                      approval:
+                        type: object
+                        nullable: true
+                        description: Transient device approval; never keep it in logs or history
+                        properties:
+                          message:
+                            type: string
+                          url:
+                            type: string
+                          code:
+                            type: string
+                          expires_at:
+                            type: string
+                          qr:
+                            type: string
     """
     return await remote_logins_handler(request)
 

@@ -9,7 +9,7 @@ import time
 import uuid
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -46,6 +46,7 @@ from unshackle.core.api.session_store import (
     holds,
     session_not_found,
 )
+from unshackle.core.approval import ApprovalNotice
 from unshackle.core.binaries import binary_version
 from unshackle.core.cacher import Cacher
 from unshackle.core.cdm.choice import choose_cdm, drm_system
@@ -571,8 +572,20 @@ class RemoteLogin:
 _remote_logins: dict[str, RemoteLogin] = {}
 
 
+def serialize_approval(approval: ApprovalNotice | Mapping[str, object] | None) -> dict[str, str] | None:
+    """The transient device approval as its JSON object; a payload that is not one is an INVALID_INPUT error."""
+    if approval is None:
+        return None
+    try:
+        if not isinstance(approval, ApprovalNotice):
+            approval = ApprovalNotice.from_dict(approval)
+        return approval.to_dict()
+    except (TypeError, ValueError):
+        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid approval payload") from None
+
+
 async def remote_logins_handler(request: web.Request) -> web.Response:
-    """Answer the request for the caller's remote logins in progress, each with its prompt, notice and QR code."""
+    """Answer the caller's remote logins in progress, each with its prompt, notice, QR code and device approval."""
     owner, admin = caller_key(request), request_policy(request).admin
     logins = []
     for entry in list(_remote_logins.values()):
@@ -588,6 +601,7 @@ async def remote_logins_handler(request: web.Request) -> web.Response:
                 "prompt": ask.prompt if ask else None,
                 "notice": entry.instance.auth_notice,
                 "qr": ask.qr if ask else entry.instance.auth_qr,
+                "approval": serialize_approval(entry.bridge.get_pending_approval()),
             }
         )
     return web.json_response({"logins": logins})
@@ -1971,10 +1985,12 @@ async def dashboard_sessions_handler(request: web.Request) -> web.Response:
 
 
 async def dashboard_jobs_handler(request: web.Request) -> web.Response:
-    """Every download job, not owner-scoped."""
-    from unshackle.core.api.download_manager import get_download_manager
+    """Every download job, not owner-scoped, so without the fields only a job's owner sees."""
+    from unshackle.core.api.download_manager import dashboard_job_view, get_download_manager
 
-    return web.json_response([job.to_dict(include_full_details=True) for job in get_download_manager().list_jobs()])
+    return web.json_response(
+        [dashboard_job_view(job.to_dict(include_full_details=True)) for job in get_download_manager().list_jobs()]
+    )
 
 
 def _poll_cursor(before: int, items: list[dict[str, Any]]) -> int:
@@ -3375,9 +3391,9 @@ def require_authenticated(session: SessionEntry) -> None:
 
 
 async def session_prompt_get_handler(session_id: str, request: web.Request | None = None) -> web.Response:
-    """Poll for pending interactive prompts during authentication, and for CDM calls at any time.
+    """Poll for pending interactive prompts and device approvals during authentication, and for CDM calls at any time.
 
-    Returns the current auth status and any pending prompt that the
+    Returns the current auth status and any pending prompt or transient device approval that the
     remote client should display to the user. A CDM call comes first, because service code can
     wait on the client's CDM after authentication too, for example in get_tracks.
     """
@@ -3401,7 +3417,10 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
             reply["qr"] = ask.qr
         return web.json_response(reply)
 
-    return web.json_response(PromptReply(status=AuthStatus.AUTHENTICATING))
+    reply = PromptReply(status=AuthStatus.AUTHENTICATING)
+    if bridge and (approval := bridge.get_pending_approval()) is not None:
+        reply["approval"] = approval.to_dict()
+    return web.json_response(reply)
 
 
 async def session_prompt_post_handler(

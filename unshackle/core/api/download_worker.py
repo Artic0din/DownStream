@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import queue
 import sys
 import threading
 import traceback
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -22,7 +24,7 @@ from unshackle.core.api.job_channel import (
     decode_answer,
     write_result,
 )
-from unshackle.core.console import set_notice_handler, set_prompt_handler
+from unshackle.core.console import set_approval_handler, set_notice_handler, set_prompt_handler
 from unshackle.core.downloaders import format_speed, set_speed_limit
 from unshackle.core.remote_protocol import APIErrorCode, coded
 
@@ -34,13 +36,14 @@ STOP_DEADLINE = 4.0
 """Shorter than the grace of ``WorkerProcess.stop``."""
 
 
-def relay_prompts(progress_callback: ProgressSink) -> None:
+def relay_prompts(progress_callback: ProgressSink, on_parent_close: Callable[[], None] | None = None) -> None:
     """Send each prompt_user() prompt to the parent as ``input_prompt`` progress, and read the answer from stdin.
 
     The reader uses unbuffered stdin: a daemon thread blocked in ``sys.stdin.buffer`` aborts the interpreter at
     shutdown. Prompts go out one at a time, and a prompt discards answers that arrived before it, such as a late
     answer to a prompt that timed out. A show_notice() message goes out as ``notice`` progress and needs no answer.
-    The QR code text of a prompt or notice goes out with it as ``qr``.
+    The QR code text of a prompt or notice goes out with it as ``qr``. A show_approval() device approval goes out as
+    ``approval`` progress. ``on_parent_close`` runs when stdin ends, which means the parent is gone.
     """
     answers: queue.Queue[str] = queue.Queue()
     one_prompt = threading.Lock()
@@ -48,6 +51,8 @@ def relay_prompts(progress_callback: ProgressSink) -> None:
     def read_answers() -> None:
         for line in io.FileIO(sys.stdin.fileno(), "rb", closefd=False):
             answers.put(decode_answer(line))
+        if on_parent_close is not None:
+            on_parent_close()
 
     threading.Thread(target=read_answers, name="prompt-answers", daemon=True).start()
 
@@ -69,6 +74,9 @@ def relay_prompts(progress_callback: ProgressSink) -> None:
 
     set_prompt_handler(ask)
     set_notice_handler(lambda message, qr: progress_callback({"notice": message, "qr": qr}))
+    set_approval_handler(
+        lambda approval: progress_callback({"approval": approval.to_dict() if approval is not None else None})
+    )
 
 
 def apply_payload_speed_limit(payload: JobPayload) -> None:
@@ -101,7 +109,13 @@ def main(argv: list[str]) -> int:
 
         log.info(f"Worker starting job {payload.job_id} ({payload.service}:{payload.title_id})")
 
-        relay_prompts(progress)
+        def parent_closed() -> None:
+            # nobody reads this job any more: drop its files, which can hold an approval, and stop
+            if isinstance(progress, ProgressFile):
+                progress.discard()
+            os._exit(1)
+
+        relay_prompts(progress, on_parent_close=parent_closed)
         remote = payload.parameters.get("remote")
         with process_exit.unwinding(STOP_DEADLINE, linger=False) if remote else nullcontext():
             output_files = perform_download(

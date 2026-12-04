@@ -568,6 +568,7 @@ layer.
 ```json
 { "status": "authenticated" }
 { "status": "authenticating" }
+{ "status": "authenticating", "approval": { "message": "Open the link and enter the code", "url": "https://tv.example/pair", "code": "ABCD", "expires_at": "2030-01-01T00:00:00Z" } }
 { "status": "pending_input", "prompt": "Enter code: " }
 { "status": "pending_input", "prompt": "Scan the code, then press Enter", "qr": "https://login.example/scan" }
 { "status": "pending_input", "prompt": "...", "cdm_call": { "op": "challenge", "drm": "widevine", "init_data": "...", "license_type": "OFFLINE", "privacy_mode": true, "service_certificate": "..." } }
@@ -600,12 +601,13 @@ Each message is a JSON text frame with a `type` field:
 | `prompt` | server | `id`, `prompt`, `qr` | The service asks the user for input; `qr`, when present, is the text of a QR code to draw with it |
 | `cdm_call` | server | `id`, `call` | The service calls the client's CDM; `call` has the shape of the prompt route's `cdm_call` |
 | `log` | server | `seq`, `level`, `message`, `ts`, `qr` | One record of the service log, with the same redaction as `GET /logs`; `qr`, when present, is the text of a QR code to draw under the message |
+| `approval` | server | `approval` | The device approval the service waits on, as the `approval` of `GET /prompt`, or `null` once the wait ends. It is transient: never log or keep it |
 | `status` | server | `status`, `error` | The login state, as the `status` of `GET /prompt` |
 | `drain` | server | `draining` | The operator started or stopped a drain before a restart |
 | `answer` | client | `id`, `response`, `error` | The answer to the `prompt` or `cdm_call` with this `id`; `error` says why the client cannot answer a prompt, and the service stops at once |
 
 When the client connects, the server first sends the log records after `since`, the drain
-state, the prompts and CDM calls that the client did not answer, and the login state. A log
+state, the prompts and CDM calls that the client did not answer, the device approval it shows, and the login state. A log
 record can arrive twice, after a reconnect; the client skips a `seq` it already has. Each
 prompt and CDM call goes to one path only: the channel, or the prompt routes.
 

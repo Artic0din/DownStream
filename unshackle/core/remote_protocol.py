@@ -351,13 +351,17 @@ class TrackKeys(TypedDict):
 
 
 class PromptReply(TypedDict, total=False):
-    """The login state of a remote session, and the prompt or CDM call that waits for the client."""
+    """The login state of a remote session, and the prompt or CDM call that waits for the client.
+
+    ``approval`` is the device approval the login shows (``ApprovalNotice.to_dict()``): transient, never logged.
+    """
 
     status: str
     prompt: str | None
     qr: str
     cdm_call: dict[str, Any]
     error: str
+    approval: dict[str, str]
 
 
 class PromptAnswer(TypedDict):
@@ -404,6 +408,7 @@ class ChannelMessage(StrEnum):
     STATUS = "status"
     DRAIN = "drain"
     ANSWER = "answer"
+    APPROVAL = "approval"
 
 
 class ChannelPrompt(TypedDict):
@@ -442,6 +447,13 @@ class ChannelDrain(TypedDict):
 
     type: str
     draining: bool
+
+
+class ChannelApproval(TypedDict):
+    """The device approval the remote session shows now (``ApprovalNotice.to_dict()``), or None once it ends."""
+
+    type: str
+    approval: dict[str, str] | None
 
 
 class ChannelAnswer(TypedDict):
