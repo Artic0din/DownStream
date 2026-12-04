@@ -7,7 +7,7 @@ name = "unshackle"
 version = "7.0.0"
 description = "Modular Movie, TV, and Music Archival Software."
 authors = [{ name = "unshackle team" }]
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11.5,<3.15"
 readme = "README.md"
 license = "GPL-3.0-only"
 keywords = [
@@ -30,7 +30,7 @@ dependencies = [
     "Brotli>=1.1.0,<2",
     "click>=8.2,<9",
     "construct>=2.8.8,<3",
-    "filelock>=3.20.3,<4",
+    "filelock>=4.2.1,<5",
     "fonttools>=4.60.2,<5",
     "jsonpickle>=3.0.4,<5",
     "langcodes>=3.4.0,<4",
@@ -80,7 +80,7 @@ unshackle = "unshackle.core.__main__:main"
 [dependency-groups]
 dev = [
     "pre-commit>=3.7.0,<5",
-    "virtualenv>=20.36.1,<22",
+    "virtualenv>=21.14.10,<22",
     "mypy>=1.9.0,<2",
     "mypy-protobuf>=3.6.0,<4",
     "types-protobuf>=4.24.0.20240408,<7",
