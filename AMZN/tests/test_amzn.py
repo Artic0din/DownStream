@@ -3,20 +3,24 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 import click
+import requests
 import yaml
 from langcodes import Language
+from requests.cookies import RequestsCookieJar
 
-from AMZN import AMZN
+from AMZN import AMZN, TVAuthenticationRejected, TV_REQUEST_TIMEOUT_SECONDS
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.manifests import DASH
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movies, Series
-from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
+from unshackle.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 from unshackle.core.utilities import resolve_sort_langs
 
 
@@ -41,6 +45,7 @@ class FakeSession:
         self.responses = list(responses)
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.headers: dict[str, str] = {}
+        self.cookies = RequestsCookieJar()
 
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         self.calls.append(("GET", url, kwargs))
@@ -57,6 +62,13 @@ def make_service(*responses: FakeResponse) -> AMZN:
     service.session = FakeSession(*responses)
     service.config = {
         "device_type": "WEB-DEVICE",
+        "pairing": {
+            "device": {
+                "app_name": "AIV",
+                "app_version": "3.19.5",
+                "user_agent": "Android TV",
+            }
+        },
         "endpoints": {
             "home": "https://www.primevideo.test/",
             "details": "https://www.primevideo.test/gp/video/api/getDetailPage",
@@ -415,7 +427,7 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles(
             language=Language.get("en-US"),
             codec=Subtitle.Codec.WebVTT,
             is_original_lang=True,
-        )
+        ),
     )
     manifest_languages: list[Language] = []
 
@@ -447,6 +459,645 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles(
         "https://playback.primevideo.test/playback/prs/GetVodPlaybackResources",
     )
     assert playback_call[2]["params"]["marketplaceID"] == "marketplace-id"
+
+
+def test_paired_playback_requests_and_licenses_living_room_audio() -> None:
+    access_response = FakeResponse({"access_token": "renewed-access-token", "expires_in": 3600})
+    profile_response = FakeResponse(
+        {"resource": {"profiles": [{"profileId": "primary-profile", "isDefaultProfile": True}]}}
+    )
+    actor_response = FakeResponse(
+        {"device_tokens": [{"actor_access_token": {"token": "actor-token", "expires_in": 3600}}]}
+    )
+    envelope_response = FakeResponse(
+        {
+            "resource": {
+                "actions": [
+                    {"metadata": {"actionType": "Watchlist"}},
+                    {"metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "living-room-envelope"}}},
+                ]
+            }
+        }
+    )
+    playback_response = FakeResponse(
+        {
+            "vodPlaylistedPlaybackUrls": {
+                "result": {
+                    "playbackUrls": {
+                        "audioTracks": [{"audioTrackId": "en-us_dialog_0", "languageCode": "en_US"}],
+                        "defaultAudioTrackId": "en-us_dialog_0",
+                        "intraTitlePlaylist": [
+                            {
+                                "type": "Main",
+                                "manifestMetadata": {"streamingProtocol": "DASH"},
+                                "urls": [{"cdn": "Akamai", "url": "https://media.example.test/tv.mpd"}],
+                            }
+                        ],
+                    }
+                }
+            },
+            "timedTextUrls": {"result": {}},
+            "transitionTimecodes": {"result": {}},
+        }
+    )
+    licence_response = FakeResponse({"widevineLicense": {"license": "base64-license"}})
+    service = make_service(
+        access_response,
+        profile_response,
+        actor_response,
+        envelope_response,
+        playback_response,
+        licence_response,
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "paired-access-token",
+            "cookies": [
+                {
+                    "domain": ".primevideo.com",
+                    "expires": 2_000_000_000,
+                    "name": "at-main-av",
+                    "path": "/",
+                    "secure": True,
+                    "value": "paired-cookie",
+                }
+            ],
+            "deviceSerialNumber": "paired-tv-id",
+            "deviceType": "paired-tv-type",
+            "expiresAt": 0,
+            "refreshToken": "paired-refresh-token",
+        }
+    )
+    service._tv_http = service.session
+    title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
+    manifest = DASH.from_text(
+        """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S">
+          <Period id="main" duration="PT60S">
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+              <Representation id="atmos" codecs="ec-3" bandwidth="768000">
+                <AudioChannelConfiguration
+                  schemeIdUri="tag:dolby.com,2014:dash:audio_channel_configuration:2011" value="F801" />
+                <SupplementalProperty
+                  schemeIdUri="tag:dolby.com,2018:dash:EC3_ExtensionComplexityIndex:2018" value="16" />
+                <BaseURL>atmos.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """,
+        "https://media.example.test/tv.mpd",
+    )
+
+    with patch("AMZN.DASH.from_url", return_value=manifest) as from_url:
+        tracks = service.get_tracks(title)
+
+    licence = service.get_widevine_license(challenge=b"challenge", title=title, track=tracks.audio[0])
+
+    assert licence == "base64-license"
+    assert tracks.audio[0].codec == Audio.Codec.EC3
+    assert tracks.audio[0].channels == 5.1
+    assert tracks.audio[0].joc == 16
+    assert tracks.audio[0].data["amzn"]["playback_family"] == "living_room"
+    from_url.assert_called_once_with(
+        url="https://media.example.test/tv.mpd",
+        session=service.session,
+        timeout=TV_REQUEST_TIMEOUT_SECONDS,
+    )
+    access_call = service.session.calls[0]
+    assert access_call[1] == "https://api.amazon.com/auth/token"
+    assert access_call[2]["json"]["source_token"] == "paired-refresh-token"
+    playback_call = next(call for call in service.session.calls if call[1].endswith("GetVodPlaybackResources"))
+    playback_body = json.loads(playback_call[2]["data"])
+    assert playback_call[2]["params"]["deviceID"] == "paired-tv-id"
+    assert playback_call[2]["params"]["deviceTypeID"] == "paired-tv-type"
+    assert playback_call[2]["headers"]["Authorization"] == "Bearer actor-token"
+    assert playback_body["globalParameters"]["deviceCapabilityFamily"] == "LivingRoomPlayer"
+    assert "vodPlaylistedPlaybackUrlsRequest" in playback_body
+    assert "vodPlaybackUrlsRequest" not in playback_body
+    assert playback_body["vodPlaylistedPlaybackUrlsRequest"]["device"]["streamingTechnologies"]["DASH"][
+        "dynamicRangeFormats"
+    ] == ["None"]
+    licence_call = service.session.calls[-1]
+    assert licence_call[2]["params"]["deviceID"] == "paired-tv-id"
+    assert licence_call[2]["params"]["deviceTypeID"] == "paired-tv-type"
+    assert licence_call[2]["headers"]["Authorization"] == "Bearer actor-token"
+    assert licence_call[2]["json"]["deviceCapabilityFamily"] == "LivingRoomPlayer"
+    assert "sessionHandoff" not in licence_call[2]["json"]
+
+
+def test_playlisted_playback_requires_a_main_title() -> None:
+    playback = {
+        "vodPlaylistedPlaybackUrls": {
+            "result": {
+                "playbackUrls": {
+                    "intraTitlePlaylist": [
+                        {
+                            "type": "Preroll",
+                            "manifestMetadata": {"streamingProtocol": "DASH"},
+                            "urls": [{"url": "https://media.example.test/preroll.mpd"}],
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    with pytest.raises(ValueError, match="no main-title playlist"):
+        AMZN._playback_urls(playback)
+
+
+def test_empty_actor_token_response_is_a_provider_error() -> None:
+    service = make_service(
+        FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}}),
+        FakeResponse({"device_tokens": []}),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+
+    with pytest.raises(ValueError, match="no actor token"):
+        service._tv_actor_token()
+
+
+def test_failed_access_token_refresh_keeps_the_cached_token() -> None:
+    service = make_service(FakeResponse({"access_token": "invalid-access", "expires_in": 0}))
+    service._install_paired_session(
+        {
+            "accessToken": "cached-access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 123,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+
+    with pytest.raises(ValueError, match="access token expiry"):
+        service._tv_access_token(force_refresh=True)
+
+    assert service._tv_session.access_token == "cached-access"
+    assert service._tv_session.access_expires_at == 123
+
+
+def test_failed_actor_token_refresh_keeps_the_cached_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "invalid-actor", "expires_in": 0}}]})
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "cached-actor"
+    service._tv_session.actor_expires_at = 123
+    monkeypatch.setattr(service, "_tv_profile_id", lambda: "profile")
+
+    with pytest.raises(ValueError, match="actor token expiry"):
+        service._tv_actor_token(force_refresh=True)
+
+    assert service._tv_session.actor_token == "cached-actor"
+    assert service._tv_session.actor_expires_at == 123
+
+
+@pytest.mark.parametrize("token_kind", ["access", "actor"])
+def test_tv_token_outages_remain_retryable(
+    token_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
+    service = make_service(FakeResponse({}, status_code=503))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    if token_kind == "actor":
+        monkeypatch.setattr(service, "_tv_profile_id", lambda: "profile")
+
+    request = service._tv_access_token if token_kind == "access" else service._tv_actor_token
+    with pytest.raises(RuntimeError, match="temporarily unavailable") as raised:
+        request(force_refresh=True)
+
+    assert_retryable_outage(raised.value)
+
+
+def test_profile_lookup_refreshes_a_rejected_access_token() -> None:
+    service = make_service(
+        FakeResponse({}, status_code=401),
+        FakeResponse({"access_token": "renewed-access", "expires_in": 3600}),
+        FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}}),
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "actor", "expires_in": 3600}}]}),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "rejected-access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+
+    assert service._tv_actor_token() == "actor"
+    assert [call[1] for call in service.session.calls] == [
+        "https://playback.primevideo.test/lrcedge/getDataByJavaTransform/v1/lr/profiles/profileSelection",
+        "https://api.amazon.com/auth/token",
+        "https://playback.primevideo.test/lrcedge/getDataByJavaTransform/v1/lr/profiles/profileSelection",
+        "https://api.amazon.com/auth/token",
+    ]
+
+
+def test_living_room_envelope_refreshes_a_rejected_actor_token() -> None:
+    service = make_service(
+        FakeResponse({}, status_code=401),
+        FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}}),
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "fresh-actor", "expires_in": 3600}}]}),
+        FakeResponse(
+            {
+                "resource": {
+                    "actions": [{"metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "fresh-envelope"}}}]
+                }
+            }
+        ),
+        FakeResponse({}),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "rejected-actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+
+    playback = service._request_living_room_playback(SimpleNamespace(id="title"))
+
+    assert playback is not None
+    response, envelope = playback
+    assert response.status_code == 200
+    assert envelope == "fresh-envelope"
+    assert service._tv_session.actor_token == "fresh-actor"
+
+
+def test_living_room_envelope_skips_a_trailer_action() -> None:
+    service = make_service(
+        FakeResponse(
+            {
+                "resource": {
+                    "actions": [
+                        {
+                            "type": "TRAILER",
+                            "metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "trailer-envelope"}},
+                        },
+                        {
+                            "type": "PLAYBACK",
+                            "metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "feature-envelope"}},
+                        },
+                    ]
+                }
+            }
+        )
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+
+    envelope = service._living_room_playback_envelope(SimpleNamespace(id="title"), actor_token="actor")
+
+    assert envelope == "feature-envelope"
+
+
+def test_missing_living_room_envelope_uses_web_playback() -> None:
+    details_without_envelope = FakeResponse({"resource": {"actions": [{"metadata": {"actionType": "Watchlist"}}]}})
+    web_metadata = FakeResponse(
+        {
+            "enrichments": {
+                "title": {"playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "web-envelope"}}]}
+            }
+        }
+    )
+    web_playback = FakeResponse({})
+    service = make_service(details_without_envelope, web_metadata, web_playback)
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+
+    response, envelope = service._request_playback(SimpleNamespace(id="title"))
+
+    assert response is web_playback
+    assert envelope == "web-envelope"
+    assert service.session.calls[-1][0] == "POST"
+    body = json.loads(service.session.calls[-1][2]["data"])
+    assert body["globalParameters"]["deviceCapabilityFamily"] == "WebPlayer"
+
+
+def test_living_room_playback_reuses_the_envelope_actor_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(
+        FakeResponse(
+            {"resource": {"actions": [{"metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "envelope"}}}]}}
+        ),
+        FakeResponse({}),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    actor_tokens = iter(["envelope-actor", "replacement-actor"])
+    monkeypatch.setattr(service, "_tv_actor_token", lambda **_kwargs: next(actor_tokens))
+
+    service._request_living_room_playback(SimpleNamespace(id="title"))
+
+    assert [call[2]["headers"]["Authorization"] for call in service.session.calls] == [
+        "Bearer envelope-actor",
+        "Bearer envelope-actor",
+    ]
+
+
+def test_living_room_playback_rejects_tv_authentication_after_one_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(FakeResponse({}, status_code=401), FakeResponse({}, status_code=401))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    envelopes = {"rejected-actor": "rejected-envelope", "refreshed-actor": "refreshed-envelope"}
+    monkeypatch.setattr(
+        service,
+        "_living_room_playback_envelope",
+        lambda _title, *, actor_token: envelopes[actor_token],
+    )
+    monkeypatch.setattr(
+        service,
+        "_tv_actor_token",
+        lambda *, force_refresh=False: "refreshed-actor" if force_refresh else "rejected-actor",
+    )
+
+    with pytest.raises(TVAuthenticationRejected, match="playback request") as raised:
+        service._request_living_room_playback(SimpleNamespace(id="title"))
+
+    assert [
+        (
+            call[2]["headers"]["Authorization"],
+            json.loads(call[2]["data"])["globalParameters"]["playbackEnvelope"],
+        )
+        for call in service.session.calls
+    ] == [
+        ("Bearer rejected-actor", "rejected-envelope"),
+        ("Bearer refreshed-actor", "refreshed-envelope"),
+    ]
+    assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
+
+
+@pytest.mark.parametrize("status_code", [400, 403])
+def test_living_room_playback_request_errors_do_not_trigger_authentication_fallback(
+    status_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = make_service(FakeResponse({}, status_code=status_code))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    monkeypatch.setattr(service, "_living_room_playback_envelope", lambda _title, **_kwargs: "envelope")
+    monkeypatch.setattr(service, "_tv_actor_token", lambda **_kwargs: "actor")
+
+    with pytest.raises(RuntimeError, match=rf"playback request failed \(HTTP {status_code}\)"):
+        service._request_living_room_playback(SimpleNamespace(id="title"))
+
+    assert len(service.session.calls) == 1
+
+
+def test_web_manifest_uses_web_licence_after_a_tv_session_is_installed() -> None:
+    service = make_service(FakeResponse({"widevineLicense": {"license": "web-license"}}))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    title = SimpleNamespace(id="title")
+    track = SimpleNamespace(
+        data={
+            "amzn": {
+                "playback_envelope": "web-envelope",
+                "playback_family": "web",
+                "session_handoff_token": "handoff",
+            }
+        }
+    )
+
+    licence = service.get_widevine_license(challenge=b"challenge", title=title, track=track)
+
+    assert licence == "web-license"
+    assert service.session.calls[-1][2]["json"]["deviceCapabilityFamily"] == "WebPlayer"
+
+
+def test_living_room_licence_refreshes_a_rejected_actor_token() -> None:
+    service = make_service(
+        FakeResponse({}, status_code=401),
+        FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}}),
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "fresh-actor", "expires_in": 3600}}]}),
+        FakeResponse({"widevineLicense": {"license": "living-room-license"}}),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "rejected-actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "envelope", "playback_family": "living_room"}})
+
+    licence = service.get_widevine_license(challenge=b"challenge", title=SimpleNamespace(id="title"), track=track)
+
+    assert licence == "living-room-license"
+    licence_calls = [call for call in service.session.calls if call[1].endswith("GetWidevineLicense")]
+    assert [call[2]["headers"]["Authorization"] for call in licence_calls] == [
+        "Bearer rejected-actor",
+        "Bearer fresh-actor",
+    ]
+
+
+def test_living_room_licence_outages_remain_retryable(
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
+    service = make_service(FakeResponse({}, status_code=503))
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "envelope", "playback_family": "living_room"}})
+
+    with pytest.raises(RuntimeError, match="temporarily unavailable") as raised:
+        service.get_widevine_license(challenge=b"challenge", title=SimpleNamespace(id="title"), track=track)
+
+    assert_retryable_outage(raised.value)
+
+
+def test_tv_transport_errors_do_not_expose_the_registered_device_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service()
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "secret-tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+
+    def fail(*_args: object, **_kwargs: object) -> FakeResponse:
+        raise requests.ConnectionError("failed https://provider.test/?deviceID=secret-tv-id")
+
+    assert service._tv_http is not None
+    monkeypatch.setattr(service._tv_http, "get", fail)
+
+    with pytest.raises(RuntimeError, match="temporarily unavailable") as error:
+        service._tv_profile_id()
+
+    assert "secret-tv-id" not in str(error.value)
+    assert "https://" not in str(error.value)
+
+
+def test_living_room_manifest_transport_errors_do_not_expose_the_signed_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signed_url = "https://media.example.test/tv.mpd?PVExchangeV1=private-signature"
+    playback = {
+        "vodPlaylistedPlaybackUrls": {
+            "result": {
+                "playbackUrls": {
+                    "intraTitlePlaylist": [
+                        {
+                            "type": "Main",
+                            "manifestMetadata": {"streamingProtocol": "DASH"},
+                            "urls": [{"cdn": "Akamai", "url": signed_url}],
+                        }
+                    ]
+                }
+            }
+        },
+        "timedTextUrls": {"result": {}},
+        "transitionTimecodes": {"result": {}},
+    }
+    service = make_service()
+    service._tv_http = requests.Session()
+    monkeypatch.setattr(
+        service,
+        "_request_playback",
+        lambda _title: (FakeResponse(playback), "living-room-envelope"),
+    )
+    title = SimpleNamespace(id="title", language=None, data={})
+    transport_error = requests.ConnectionError(f"GET {signed_url} failed")
+
+    with patch("AMZN.DASH.from_url", side_effect=transport_error) as from_url:
+        with pytest.raises(RuntimeError, match="temporarily unavailable") as raised:
+            service.get_tracks(title)
+
+    from_url.assert_called_once_with(
+        url=signed_url,
+        session=service._tv_http,
+        timeout=TV_REQUEST_TIMEOUT_SECONDS,
+    )
+    assert "private-signature" not in str(raised.value)
+    assert "https://" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+    service._tv_http = None
+    with patch("AMZN.DASH.from_url") as from_url:
+        with pytest.raises(RuntimeError, match="paired TV playback is unavailable"):
+            service.get_tracks(title)
+    from_url.assert_not_called()
 
 
 def _null_blob_service(**playback_overrides: object) -> AMZN:

@@ -12,6 +12,7 @@ import string
 import time
 import uuid
 from collections.abc import Generator
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -22,7 +23,8 @@ from urllib.parse import urljoin, urlsplit
 import click
 from langcodes import Language
 from langcodes.tag_parser import LanguageTagError
-from requests import Response
+from requests import RequestException, Response, Session
+from requests.adapters import HTTPAdapter
 from requests.cookies import create_cookie
 
 from payloads import (
@@ -34,6 +36,7 @@ from payloads import (
     service_default,
     with_artwork,
 )
+from provider_http import classify_error, clone_session, raise_if_outage, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -44,21 +47,39 @@ from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
+from unshackle.core.session import MaxRetriesError, TimeoutHTTPAdapter
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
-from .pairing import DevicePairing, positive_int
+from .pairing import API_BASE, DevicePairing, positive_int
 
 
 PAIRED_HOME_MARKER = 'data-testid="pv-nav-sign-out"'
 SIGNED_OUT_HOME_MARKER = 'data-testid="pv-nav-sign-in"'
 COOKIE_EXPIRY_MARGIN_SECONDS = 60
+TV_REQUEST_TIMEOUT_SECONDS = 30
+TV_AUTH_REJECTION_STATUSES = frozenset({400, 401, 403})
 AUTH_COOKIE_PREFIXES = ("at-", "sess-at-")
 _PAYLOAD = PayloadValidator("Amazon")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
 optional_object = _PAYLOAD.optional_object
 require_string = _PAYLOAD.string
+
+
+@dataclass
+class TVSession:
+    refresh_token: str
+    device_type: str
+    device_id: str
+    access_token: str
+    access_expires_at: int
+    actor_token: str | None = None
+    actor_expires_at: int = 0
+
+
+class TVAuthenticationRejected(RuntimeError):
+    pass
 
 
 # Amazon Channel brands ("Subscribe to BINGE") and the Molt service that carries each brand directly.
@@ -113,8 +134,8 @@ class AMZN(Service):
     """Amazon Prime Video (https://www.primevideo.com).
 
     Accepts a Prime Video title ID or a full Amazon/Prime Video detail URL.
-    Authentication uses Android TV pairing or browser cookies. This web-player
-    integration supports DASH SDR playback; UHD and HDR flows are not included.
+    Authentication uses Android TV pairing or browser cookies. Paired playback
+    uses Amazon's living-room DASH SDR path; UHD and HDR flows are not included.
     """
 
     _sessions = SessionStore.from_config("AMZN")
@@ -146,6 +167,8 @@ class AMZN(Service):
         self.device_id = ""
         self.drm_type = "Widevine"
         self._paired_refresh_token: str | None = None
+        self._tv_session: TVSession | None = None
+        self._tv_http: object | None = None
         self._paired_authentication = False
         self._account_configuration_stale = False
         self._fallback_cookies = CookieJar()
@@ -241,27 +264,31 @@ class AMZN(Service):
         stacks = require_object(self.config.get("stacks"), "playback stack configuration")
         playback_host = require_string(stacks.get(stack), f"{stack} playback stack")
 
+        def playback_stack_url(path: object, label: str) -> str:
+            return _PAYLOAD.https_url(
+                f"https://{playback_host}{path}",
+                label,
+                domains=("primevideo.com",),
+                message=f"Amazon Prime Video has an invalid {label} URL",
+            )
+
         self.endpoints = {
             "home": home_url,
             "details": self._https_url(configured_endpoints.get("details"), "details"),
             "search": self._https_url(configured_endpoints.get("search"), "search"),
             "widgets": self._https_url(configured_endpoints.get("widgets"), "widgets"),
             "metadata": self._https_url(configured_endpoints.get("metadata"), "metadata"),
-            "playback": self._https_url(
-                f"https://{playback_host}{configured_endpoints.get('playback', '')}", "playback"
+            "playback": playback_stack_url(configured_endpoints.get("playback", ""), "playback"),
+            "widevine_license": playback_stack_url(
+                configured_endpoints.get("widevine_license", ""), "Widevine licence"
             ),
-            "widevine_license": self._https_url(
-                f"https://{playback_host}{configured_endpoints.get('widevine_license', '')}",
-                "Widevine licence",
-            ),
-            "playready_license": self._https_url(
-                f"https://{playback_host}{configured_endpoints.get('playready_license', '')}",
-                "PlayReady licence",
+            "playready_license": playback_stack_url(
+                configured_endpoints.get("playready_license", ""), "PlayReady licence"
             ),
         }
         device_type = require_string(self.config.get("device_type"), "browser device type")
         configuration_path = require_string(configured_endpoints.get("configuration"), "configuration endpoint")
-        configuration_url = self._https_url(f"https://{playback_host}{configuration_path}", "configuration")
+        configuration_url = playback_stack_url(configuration_path, "configuration")
         paired_before_configuration = self._paired_authentication
         response = self._authenticated_request(
             "GET", configuration_url, params={"deviceTypeID": device_type, "deviceID": "Web"}
@@ -285,7 +312,7 @@ class AMZN(Service):
                 self.observe_authentication(
                     AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
                 )
-                if self._paired_cookies_are_fresh(state):
+                if self._paired_session_is_ready(state):
                     self._install_paired_session(state)
                     return
                 self.observe_authentication(
@@ -374,6 +401,8 @@ class AMZN(Service):
         self._clear_provider_cookies()
         for cookie in retained:
             self.session.cookies.set_cookie(copy.deepcopy(cookie))
+        self._tv_session = None
+        self._tv_http = None
         self._paired_authentication = False
         self._account_configuration_stale = True
         return True
@@ -441,7 +470,7 @@ class AMZN(Service):
             state = self._sessions.read(from_disk=True)
             if state is not None:
                 refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
-                if refresh_token != rejected_refresh_token and self._paired_cookies_are_fresh(state):
+                if refresh_token != rejected_refresh_token and self._paired_session_is_ready(state):
                     self._install_paired_session(state)
                     return
 
@@ -458,7 +487,7 @@ class AMZN(Service):
         device["device_name"] = f"Unshackle {uuid.uuid4().hex[:8]}"
         pairing = DevicePairing(self.session, device=device)
         pairing.start()
-        return self.wait_for_approval(
+        paired = self.wait_for_approval(
             f"Open {pairing.approval_url} and enter Amazon code {pairing.code}",
             pairing.poll,
             timeout=pairing.expires_in,
@@ -467,13 +496,31 @@ class AMZN(Service):
             code=pairing.code,
             expires_at=pairing.expires_at,
         )
+        extensions = dict(paired.get("extensions")) if isinstance(paired.get("extensions"), dict) else {}
+        device_info = dict(extensions.get("device_info")) if isinstance(extensions.get("device_info"), dict) else {}
+        device_info.setdefault("device_type", require_string(device.get("device_type"), "pairing device type"))
+        device_info.setdefault(
+            "device_serial_number", require_string(device.get("device_serial"), "pairing device serial number")
+        )
+        extensions["device_info"] = device_info
+        return {**paired, "extensions": extensions}
 
     @staticmethod
     def _normalize_paired_session(value: object) -> JsonObject:
         session = require_object(value, "paired session")
         tokens = require_object(session.get("tokens"), "paired tokens")
         bearer = require_object(tokens.get("bearer"), "paired bearer")
+        access_token = require_string(bearer.get("access_token"), "paired access token")
         refresh_token = require_string(bearer.get("refresh_token"), "paired refresh token")
+        expires_at = int(time.time()) + positive_int(bearer.get("expires_in"), "paired access token expiry")
+        extensions = session.get("extensions")
+        if not isinstance(extensions, dict):
+            raise ValueError("Amazon returned no paired device information")
+        device_info = extensions.get("device_info")
+        if not isinstance(device_info, dict):
+            raise ValueError("Amazon returned no paired device information")
+        device_type = require_string(device_info.get("device_type"), "paired device type")
+        device_id = require_string(device_info.get("device_serial_number"), "paired device serial number")
         raw_cookies = require_list(tokens.get("website_cookies"), "paired website cookies")
         cookies: list[JsonObject] = []
         for raw_cookie in raw_cookies:
@@ -495,7 +542,14 @@ class AMZN(Service):
             )
         if not cookies:
             raise ValueError("Amazon paired without website cookies")
-        return {"refreshToken": refresh_token, "cookies": cookies}
+        return {
+            "accessToken": access_token,
+            "refreshToken": refresh_token,
+            "expiresAt": expires_at,
+            "deviceType": device_type,
+            "deviceSerialNumber": device_id,
+            "cookies": cookies,
+        }
 
     @staticmethod
     def _paired_cookies_are_fresh(state: JsonObject) -> bool:
@@ -506,8 +560,51 @@ class AMZN(Service):
             for cookie in cookies
         )
 
+    @classmethod
+    def _paired_session_is_ready(cls, state: JsonObject) -> bool:
+        expires_at = state.get("expiresAt")
+        return (
+            cls._paired_cookies_are_fresh(state)
+            and isinstance(state.get("accessToken"), str)
+            and bool(state["accessToken"])
+            and isinstance(expires_at, int)
+            and not isinstance(expires_at, bool)
+            and isinstance(state.get("deviceType"), str)
+            and bool(state["deviceType"])
+            and isinstance(state.get("deviceSerialNumber"), str)
+            and bool(state["deviceSerialNumber"])
+        )
+
     def _install_paired_session(self, state: JsonObject) -> None:
         self._paired_refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
+        expires_at = state.get("expiresAt")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            raise ValueError("Amazon saved access token expiry must be an integer")
+        self._tv_session = TVSession(
+            refresh_token=self._paired_refresh_token,
+            device_type=require_string(state.get("deviceType"), "saved device type"),
+            device_id=require_string(state.get("deviceSerialNumber"), "saved device serial number"),
+            access_token=require_string(state.get("accessToken"), "saved access token"),
+            access_expires_at=expires_at,
+        )
+        device = require_object(
+            require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
+        )
+        tv_http = clone_session(
+            self.session,
+            headers={
+                "Accept-Language": "en-US",
+                "User-Agent": require_string(device.get("user_agent"), "pairing user agent"),
+            },
+        )
+        source_adapter = self.session.get_adapter("https://") if isinstance(self.session, Session) else None
+        manifest_adapter = TimeoutHTTPAdapter(
+            max_retries=source_adapter.max_retries if isinstance(source_adapter, HTTPAdapter) else 0,
+            timeout=TV_REQUEST_TIMEOUT_SECONDS,
+        )
+        tv_http.mount("https://", manifest_adapter)
+        tv_http.mount("http://", manifest_adapter)
+        self._tv_http = tv_http
         cookies = require_list(state.get("cookies"), "saved website cookies")
         self._clear_provider_cookies()
         for raw_cookie in cookies:
@@ -741,6 +838,179 @@ class AMZN(Service):
         widgets = require_object(require_object(response.json(), "episode page").get("widgets"), "episode widgets")
         return require_object(widgets.get("episodeList"), "episode list")
 
+    def _tv_request(self, method: str, url: str, operation: str, **kwargs: object) -> Response:
+        if self._tv_http is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        return cast(
+            Response,
+            provider_request(
+                self._tv_http,
+                method,
+                url,
+                service="Amazon",
+                operation=operation,
+                raise_on_outage=True,
+                timeout=TV_REQUEST_TIMEOUT_SECONDS,
+                **kwargs,
+            ),
+        )
+
+    @staticmethod
+    def _validate_tv_response(response: Response, operation: str, *, authentication: bool = False) -> None:
+        if authentication and response.status_code in TV_AUTH_REJECTION_STATUSES:
+            raise TVAuthenticationRejected(f"Amazon rejected the paired TV authentication ({operation})")
+        if response.status_code >= 400:
+            raise RuntimeError(f"Amazon {operation} failed (HTTP {response.status_code})")
+
+    def _tv_access_token(self, *, force_refresh: bool = False) -> str:
+        tv = self._tv_session
+        if tv is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        if not force_refresh and tv.access_expires_at > time.time() + COOKIE_EXPIRY_MARGIN_SECONDS:
+            return tv.access_token
+
+        device = require_object(
+            require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
+        )
+        response = self._tv_request(
+            "POST",
+            f"{API_BASE}/auth/token",
+            "pairing renewal",
+            headers={
+                "Content-Type": "application/json",
+            },
+            json={
+                "app_name": require_string(device.get("app_name"), "pairing app name"),
+                "app_version": require_string(device.get("app_version"), "pairing app version"),
+                "source_token": tv.refresh_token,
+                "source_token_type": "refresh_token",
+                "requested_token_type": "access_token",
+            },
+        )
+        self._validate_tv_response(response, "access token request", authentication=True)
+        payload = require_object(response.json(), "access token response")
+        access_token = require_string(payload.get("access_token"), "access token")
+        access_expires_at = int(time.time()) + positive_int(payload.get("expires_in"), "access token expiry")
+        tv.access_token, tv.access_expires_at = access_token, access_expires_at
+        return access_token
+
+    def _tv_profile_id(self, *, refreshed_access: bool = False) -> str:
+        tv = self._tv_session
+        if tv is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        host = urlsplit(self.endpoints["playback"]).netloc
+        response = self._tv_request(
+            "GET",
+            f"https://{host}/lrcedge/getDataByJavaTransform/v1/lr/profiles/profileSelection",
+            "profile request",
+            params={"deviceTypeID": tv.device_type, "deviceID": tv.device_id},
+            headers={
+                "Authorization": f"Bearer {self._tv_access_token(force_refresh=refreshed_access)}",
+                "Accept": "application/json",
+            },
+        )
+        if response.status_code in TV_AUTH_REJECTION_STATUSES and not refreshed_access:
+            return self._tv_profile_id(refreshed_access=True)
+        self._validate_tv_response(response, "profile request", authentication=True)
+        profiles = require_list(
+            require_object(require_object(response.json(), "profile response").get("resource"), "profile resource").get(
+                "profiles"
+            ),
+            "profiles",
+        )
+        valid_profiles = [require_object(item, "profile") for item in profiles]
+        profile = next((item for item in valid_profiles if item.get("isDefaultProfile")), None)
+        profile = profile or (valid_profiles[0] if valid_profiles else None)
+        if profile is None:
+            raise ValueError("Amazon returned no playback profile")
+        return require_string(profile.get("profileId"), "playback profile ID")
+
+    def _tv_actor_token(self, *, force_refresh: bool = False) -> str:
+        tv = self._tv_session
+        if tv is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        if not force_refresh and tv.actor_token and tv.actor_expires_at > time.time() + COOKIE_EXPIRY_MARGIN_SECONDS:
+            return tv.actor_token
+
+        device = require_object(
+            require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
+        )
+        response = self._tv_request(
+            "POST",
+            f"{API_BASE}/auth/token",
+            "actor renewal",
+            headers={"Content-Type": "application/json"},
+            json={
+                "actor_id": self._tv_profile_id(),
+                "app_name": require_string(device.get("app_name"), "pairing app name"),
+                "requested_token_type": "actor_access_token",
+                "source_token_type": "refresh_token",
+                "source_device_tokens": [
+                    {
+                        "device_type": tv.device_type,
+                        "account_refresh_token": {"token": tv.refresh_token},
+                    }
+                ],
+            },
+        )
+        self._validate_tv_response(response, "actor token request", authentication=True)
+        tokens = require_list(
+            require_object(response.json(), "actor token response").get("device_tokens"), "actor tokens"
+        )
+        if not tokens:
+            raise ValueError("Amazon returned no actor token")
+        actor = require_object(require_object(tokens[0], "actor token entry").get("actor_access_token"), "actor token")
+        actor_token = require_string(actor.get("token"), "actor access token")
+        actor_expires_at = int(time.time()) + positive_int(actor.get("expires_in"), "actor token expiry")
+        tv.actor_token, tv.actor_expires_at = actor_token, actor_expires_at
+        return actor_token
+
+    def _living_room_playback_envelope(self, title: Title_T, *, actor_token: str) -> str | None:
+        tv = self._tv_session
+        if tv is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        host = urlsplit(self.endpoints["playback"]).netloc
+        response = self._tv_request(
+            "GET",
+            f"https://{host}/lrcedge/getDataByJavaTransform/v1/lr/detailsPage/detailsPageATF",
+            "living-room details request",
+            params={
+                "itemId": title.id,
+                "presentationScheme": "android-tv-react",
+                "deviceTypeID": tv.device_type,
+                "deviceID": tv.device_id,
+                "roles": "playback-envelope-supported",
+            },
+            headers={
+                "Authorization": f"Bearer {actor_token}",
+                "Accept": "application/json",
+            },
+        )
+        self._validate_tv_response(response, "living-room details request", authentication=True)
+        actions = require_list(
+            require_object(
+                require_object(response.json(), "living-room response").get("resource"), "living-room resource"
+            ).get("actions"),
+            "living-room actions",
+        )
+        for raw_action in actions:
+            action = require_object(raw_action, "living-room action")
+            if any(
+                isinstance(value, str) and "trailer" in value.casefold()
+                for value in (action.get("title"), action.get("label"), action.get("type"))
+            ):
+                continue
+            metadata = action.get("metadata")
+            if not isinstance(metadata, dict):
+                continue
+            experience = metadata.get("playbackExperienceMetadata")
+            if not isinstance(experience, dict):
+                continue
+            envelope = experience.get("playbackEnvelope")
+            if isinstance(envelope, str) and envelope:
+                return envelope
+        return None
+
     def _playback_envelope(self, title: Title_T) -> str:
         request_id = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(20))
         response = self._authenticated_request(
@@ -793,15 +1063,15 @@ class AMZN(Service):
                 message = focus
         raise click.ClickException(f"Amazon did not provide full-title playback: {message}")
 
-    def _playback_body(self, title: Title_T, envelope: str) -> JsonObject:
+    def _streaming_technology(self) -> JsonObject:
         codec = "H264"
         requested_codecs = getattr(getattr(self, "track_request", None), "codecs", [])
         if requested_codecs and requested_codecs != [Video.Codec.AVC]:
-            raise ValueError("Amazon web playback currently supports AVC video only")
+            raise ValueError("Amazon playback currently supports AVC video only")
         requested_ranges = getattr(getattr(self, "track_request", None), "ranges", [Video.Range.SDR])
         if requested_ranges != [Video.Range.SDR]:
-            raise ValueError("Amazon web playback currently supports SDR video only")
-        technology = {
+            raise ValueError("Amazon playback currently supports SDR video only")
+        return {
             "bitrateAdaptations": ["CVBR", "CBR"],
             "codecs": [codec],
             "drmKeyScheme": "SingleKey" if self.drm_type == "PlayReady" else "DualKey",
@@ -815,6 +1085,9 @@ class AMZN(Service):
             "trickplayRepresentations": ["NotInManifestNorStream"],
             "variableAspectRatio": "supported",
         }
+
+    def _playback_body(self, title: Title_T, envelope: str) -> JsonObject:
+        technology = self._streaming_technology()
         return {
             "globalParameters": {
                 "deviceCapabilityFamily": "WebPlayer",
@@ -853,14 +1126,118 @@ class AMZN(Service):
             "vodXrayMetadataRequest": {"xrayDeviceClass": "normal", "xrayPlaybackMode": "playback"},
         }
 
+    def _living_room_playback_body(self, title: Title_T, envelope: str) -> JsonObject:
+        technology = {
+            **self._streaming_technology(),
+            "drmStrength": "L40",
+            "dynamicRangeFormats": ["None"],
+            "edgeDeliveryAuthorizationSchemes": ["PVExchangeV1", "Transparent"],
+        }
+        return {
+            "globalParameters": {
+                "deviceCapabilityFamily": "LivingRoomPlayer",
+                "playbackEnvelope": envelope,
+                "capabilityDiscriminators": {"discriminators": {"software": {}, "version": 1}},
+            },
+            "timedTextUrlsRequest": {"supportedTimedTextFormats": ["TTMLv2", "DFXP"]},
+            "transitionTimecodesRequest": {},
+            "vodPlaylistedPlaybackUrlsRequest": {
+                "device": {
+                    "displayBasedVending": "supported",
+                    "displayHeight": 2304,
+                    "displayWidth": 4096,
+                    "hdcpLevel": "2.2",
+                    "maxVideoResolution": "1080p",
+                    "category": "Tv",
+                    "platform": "Android",
+                    "streamingTechnologies": {"DASH": technology},
+                    "supportedStreamingTechnologies": ["DASH"],
+                },
+                "playbackSettingsRequest": {
+                    "firmware": "UNKNOWN",
+                    "playerType": "xp",
+                    "responseFormatVersion": "1.0.0",
+                    "titleId": title.id,
+                },
+            },
+        }
+
     def _ux_locale(self) -> str:
         # Only the language: the playback region stays the account's Australian fe stack (#447).
         language = service_default(self, "default_language")
         return language.replace("-", "_") if language else "en_EN"
 
+    def _living_room_playback_params(self, title: Title_T) -> JsonObject:
+        tv = self._tv_session
+        if tv is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        return {
+            "deviceID": tv.device_id,
+            "deviceTypeID": tv.device_type,
+            "firmware": 1,
+            "marketplaceID": self.marketplace_id,
+            "titleId": title.id,
+            "uxLocale": self._ux_locale(),
+        }
+
+    def _request_living_room_playback(self, title: Title_T) -> tuple[Response, str] | None:
+        for refresh_actor in (False, True):
+            actor_token = self._tv_actor_token(force_refresh=refresh_actor)
+            try:
+                envelope = self._living_room_playback_envelope(title, actor_token=actor_token)
+            except TVAuthenticationRejected:
+                if refresh_actor:
+                    raise
+                continue
+            if envelope is None:
+                return None
+            response = self._tv_request(
+                "POST",
+                self.endpoints["playback"],
+                "living-room playback request",
+                params=self._living_room_playback_params(title),
+                data=json.dumps(self._living_room_playback_body(title, envelope)),
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {actor_token}",
+                    "Content-Type": "text/plain",
+                },
+            )
+            if response.status_code != 401:
+                self._validate_tv_response(response, "living-room playback request")
+                return response, envelope
+        raise TVAuthenticationRejected("Amazon rejected the paired TV authentication (playback request)")
+
+    def _fallback_from_tv_authentication(self, title: Title_T) -> tuple[Response, str] | None:
+        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
+        if not self._install_cookie_fallback():
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+            self._repair_rejected_paired_session(self._paired_refresh_token)
+            living_room = self._request_living_room_playback(title)
+            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            return living_room
+        self.observe_authentication(
+            AuthenticationObservation(
+                AuthenticationState.FALLBACK,
+                method="pairing",
+                next_method="cookies",
+                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+            )
+        )
+        self._authentication_recovery_request = ("POST", "playback")
+        self._configure_account()
+        return self._request_playback(title)
+
     def _request_playback(self, title: Title_T) -> tuple[Response, str]:
         if getattr(self, "_account_configuration_stale", False):
             self._configure_account()
+        if getattr(self, "_tv_session", None) is not None:
+            try:
+                living_room = self._request_living_room_playback(title)
+            except TVAuthenticationRejected:
+                living_room = self._fallback_from_tv_authentication(title)
+            if living_room is not None:
+                return living_room
 
         def request(envelope: str) -> Response:
             device_type = require_string(self.config.get("device_type"), "browser device type")
@@ -905,16 +1282,28 @@ class AMZN(Service):
                 response = request(envelope)
         return response, envelope
 
-    def get_tracks(self, title: Title_T) -> Tracks:
-        response, envelope = self._request_playback(title)
-        response.raise_for_status()
-        playback = require_object(response.json(), "playback response")
-        if playback.get("globalError"):
-            raise RuntimeError(f"Amazon playback failed: {playback['globalError']}")
-        errors = playback.get("errorsByResource")
-        if errors:
-            raise RuntimeError(f"Amazon playback failed: {errors}")
-        self._complete_cookie_recovery(("POST", "playback"), response)
+    @staticmethod
+    def _playback_urls(playback: JsonObject) -> tuple[JsonObject, str | None]:
+        playlisted = playback.get("vodPlaylistedPlaybackUrls")
+        if isinstance(playlisted, dict):
+            result = require_object(playlisted.get("result"), "playlisted playback result")
+            raw_urls = require_object(result.get("playbackUrls"), "playlisted playback URLs")
+            playlist = require_list(raw_urls.get("intraTitlePlaylist"), "intra-title playlist")
+            main = next(
+                (
+                    require_object(item, "playlist item")
+                    for item in playlist
+                    if isinstance(item, dict) and item.get("type") == "Main"
+                ),
+                None,
+            )
+            if main is None:
+                raise ValueError("Amazon returned no main-title playlist")
+            normalized = dict(raw_urls)
+            normalized["urlMetadata"] = require_object(main.get("manifestMetadata"), "playback URL metadata")
+            normalized["urlSets"] = require_list(main.get("urls"), "manifest URLs")
+            return normalized, None
+
         session_handoff_token = require_string(
             require_object(playback.get("sessionization"), "playback session").get("sessionHandoffToken"),
             "session handoff token",
@@ -925,6 +1314,41 @@ class AMZN(Service):
             ).get("playbackUrls"),
             "playback URL result",
         )
+        return playback_urls, session_handoff_token
+
+    def _living_room_manifest(self, manifest_url: str) -> DASH:
+        if self._tv_http is None:
+            raise RuntimeError("Amazon paired TV playback is unavailable")
+        transport_failure: RuntimeError | None = None
+        response_failure: Response | None = None
+        try:
+            return DASH.from_url(
+                url=manifest_url,
+                session=self._tv_http,
+                timeout=TV_REQUEST_TIMEOUT_SECONDS,
+            )
+        except (RequestException, MaxRetriesError) as error:
+            response = getattr(error, "response", None)
+            if isinstance(response, Response):
+                response_failure = response
+            else:
+                transport_failure = classify_error(error, service="Amazon", operation="manifest request")
+
+        if transport_failure is not None:
+            raise transport_failure
+        if response_failure is None:
+            raise RuntimeError("Amazon manifest request failed")
+        raise_if_outage(response_failure, service="Amazon", operation="manifest request")
+        raise RuntimeError(f"Amazon manifest request failed (HTTP {response_failure.status_code})")
+
+    def get_tracks(self, title: Title_T) -> Tracks:
+        response, envelope = self._request_playback(title)
+        response.raise_for_status()
+        playback = require_object(response.json(), "playback response")
+        if playback.get("globalError") or playback.get("errorsByResource"):
+            raise RuntimeError("Amazon playback failed")
+        self._complete_cookie_recovery(("POST", "playback"), response)
+        playback_urls, session_handoff_token = self._playback_urls(playback)
         metadata = require_object(playback_urls.get("urlMetadata"), "playback URL metadata")
         if metadata.get("streamingProtocol") != "DASH":
             raise ValueError("Amazon returned an unsupported playback protocol")
@@ -938,7 +1362,12 @@ class AMZN(Service):
         if manifest is None:
             raise ValueError("Amazon returned no DASH manifest")
         manifest_url = self._https_url(manifest.get("url"), "manifest")
-        dash = DASH.from_url(url=manifest_url, session=self.session)
+        playback_family = "living_room" if session_handoff_token is None else "web"
+        dash = (
+            self._living_room_manifest(manifest_url)
+            if playback_family == "living_room"
+            else DASH.from_url(url=manifest_url, session=self.session)
+        )
         title.language = (
             title.language or self._default_audio_language(playback_urls) or self._manifest_audio_language(dash)
         )
@@ -947,7 +1376,9 @@ class AMZN(Service):
             track_data = require_object(track.data, "track data")
             amzn_data = require_object(track_data.setdefault("amzn", {}), "Amazon track data")
             amzn_data["playback_envelope"] = envelope
-            amzn_data["session_handoff_token"] = session_handoff_token
+            amzn_data["playback_family"] = playback_family
+            if session_handoff_token is not None:
+                amzn_data["session_handoff_token"] = session_handoff_token
 
         timed_text = require_object(
             optional_object(playback.get("timedTextUrls"), "timed text").get("result", {}), "timed text result"
@@ -1021,22 +1452,38 @@ class AMZN(Service):
         track_data = require_object(track.data, "track data")
         amzn_data = require_object(track_data.get("amzn"), "track licence data")
         envelope = require_string(amzn_data.get("playback_envelope"), "playback envelope")
-        session_handoff_token = require_string(amzn_data.get("session_handoff_token"), "session handoff token")
-        device_type = require_string(self.config.get("device_type"), "browser device type")
+        playback_family = amzn_data.get("playback_family", "web")
+        if playback_family not in {"living_room", "web"}:
+            raise ValueError("Amazon track has an invalid playback family")
         challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
-        # Amazon's web GetWidevineLicense body expects sessionHandoff (value still comes from
-        # sessionization.sessionHandoffToken). sessionHandoffToken as a body key is rejected.
-        body: JsonObject = {
-            "playbackEnvelope": envelope,
-            "licenseChallenge": base64.b64encode(challenge_bytes).decode(),
-            "deviceCapabilityFamily": "WebPlayer",
-            "sessionHandoff": session_handoff_token,
+        body: JsonObject
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "x-gasc-enabled": "true",
+            "x-request-priority": "CRITICAL",
         }
-        if system == "widevine":
-            body["includeHdcpTestKey"] = True
-        response = self.session.post(
-            self.endpoints[f"{system}_license"],
-            params={
+        if playback_family == "living_room":
+            if self._tv_session is None:
+                raise RuntimeError("Amazon paired TV playback is unavailable for this track")
+            body = {
+                "playbackEnvelope": envelope,
+                "licenseChallenge": base64.b64encode(challenge_bytes).decode(),
+                "deviceCapabilityFamily": "LivingRoomPlayer",
+                "packagingFormat": "MPEG_DASH",
+            }
+            params = self._living_room_playback_params(title)
+        else:
+            session_handoff_token = require_string(amzn_data.get("session_handoff_token"), "session handoff token")
+            device_type = require_string(self.config.get("device_type"), "browser device type")
+            # The provider names this sessionization value sessionHandoff in the web licence body.
+            body = {
+                "playbackEnvelope": envelope,
+                "licenseChallenge": base64.b64encode(challenge_bytes).decode(),
+                "deviceCapabilityFamily": "WebPlayer",
+                "sessionHandoff": session_handoff_token,
+            }
+            params = {
                 "deviceID": self.device_id,
                 "deviceTypeID": device_type,
                 "gascEnabled": "true",
@@ -1044,15 +1491,35 @@ class AMZN(Service):
                 "uxLocale": self._ux_locale(),
                 "firmware": 1,
                 "titleId": title.id,
-            },
-            json=body,
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json; charset=utf-8",
-                "x-gasc-enabled": "true",
-                "x-request-priority": "CRITICAL",
-            },
-        )
+            }
+        if system == "widevine":
+            body["includeHdcpTestKey"] = True
+        if playback_family == "living_room":
+
+            def request_tv_license(*, refresh_actor: bool = False) -> Response:
+                tv_headers = {
+                    **headers,
+                    "Authorization": f"Bearer {self._tv_actor_token(force_refresh=refresh_actor)}",
+                }
+                return self._tv_request(
+                    "POST",
+                    self.endpoints[f"{system}_license"],
+                    "licence request",
+                    params=params,
+                    json=body,
+                    headers=tv_headers,
+                )
+
+            response = request_tv_license()
+            if response.status_code in TV_AUTH_REJECTION_STATUSES:
+                response = request_tv_license(refresh_actor=True)
+        else:
+            response = self.session.post(
+                self.endpoints[f"{system}_license"],
+                params=params,
+                json=body,
+                headers=headers,
+            )
         status = getattr(response, "status_code", 200)
         if isinstance(status, int) and status >= 400:
             raise RuntimeError(f"Amazon {system} licence HTTP {status}{self._licence_error_detail(response)}")

@@ -140,7 +140,9 @@ The first run displays Amazon's approval URL and five-character code through the
 Browser cookies provide direct authentication when `session_file` is not configured.
 With `session_file` configured, pairing stays first and current provider cookies provide one fallback after confirmed paired-session rejection.
 A search or list job has no user to approve a pairing: when there is no usable saved pairing, it uses unexpired browser cookies instead of failing.
-Both authentication methods use the web-player DASH SDR path.
+Paired playback uses Amazon's registered living-room DASH SDR path, which exposes 5.1 and Dolby Atmos audio when the title carries those tracks.
+Browser-cookie fallback uses the web-player path and can expose fewer audio formats.
+Sessions saved by an older adapter need one new pairing approval because they do not contain the registered TV identity.
 AMZN supports only accounts on Amazon's Australian (Far East) playback region and refuses any other account.
 With the default `orig` language, AMZN selects Amazon's default audio for the account, which can be a dub, or the manifest's only audio language.
 A title with several audio languages and no usable default needs an explicit language.

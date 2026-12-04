@@ -6,13 +6,16 @@ from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import requests
 from requests.cookies import RequestsCookieJar
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+from unshackle.core.session import TimeoutHTTPAdapter
+from unshackle.core.titles import Title_T
 
-from AMZN import AMZN
+from AMZN import AMZN, TVAuthenticationRejected, TV_REQUEST_TIMEOUT_SECONDS
 
 COOKIE = {
     "Name": "at-main",
@@ -50,6 +53,7 @@ def make_service(session_file: Path) -> AMZN:
             "device": {
                 "app_name": "AIV",
                 "app_version": "3.19.5",
+                "device_type": "android-tv-type",
                 "user_agent": "Android TV",
             }
         },
@@ -78,11 +82,24 @@ def installed_cookie(service: AMZN, name: str) -> str | None:
     return next((cookie.value for cookie in service.session.cookies if cookie.name == name), None)
 
 
-def test_normalize_paired_session_maps_amazon_cookies_to_prime_video() -> None:
+def test_normalize_paired_session_preserves_tv_playback_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("AMZN.time.time", lambda: 1_000)
+
     state = AMZN._normalize_paired_session(paired_payload())
 
-    assert set(state) == {"refreshToken", "cookies"}
+    assert set(state) == {
+        "accessToken",
+        "cookies",
+        "deviceSerialNumber",
+        "deviceType",
+        "expiresAt",
+        "refreshToken",
+    }
+    assert state["accessToken"] == "access"
     assert state["refreshToken"] == "refresh"
+    assert state["expiresAt"] == 4_600
+    assert state["deviceType"] == "android-tv-type"
+    assert state["deviceSerialNumber"] == "device-serial"
     assert state["cookies"] == [
         {
             "domain": ".primevideo.com",
@@ -95,15 +112,12 @@ def test_normalize_paired_session_maps_amazon_cookies_to_prime_video() -> None:
     ]
 
 
-def test_approved_pairing_does_not_need_device_details() -> None:
+def test_approved_pairing_requires_the_registered_tv_identity() -> None:
     payload = paired_payload()
     del payload["extensions"]
 
-    state = AMZN._normalize_paired_session(payload)
-
-    assert state["refreshToken"] == "refresh"
-    assert "deviceType" not in state
-    assert "deviceSerialNumber" not in state
+    with pytest.raises(ValueError, match="paired device information"):
+        AMZN._normalize_paired_session(payload)
 
 
 def test_valid_saved_pairing_is_installed_without_network(tmp_path: Path) -> None:
@@ -130,6 +144,22 @@ def test_saved_pairing_with_an_expired_bearer_is_installed_without_renewal(tmp_p
 
     assert service.session.cookies.get("at-main-av", domain=".primevideo.com") == "cookie-value"
     assert json.loads(session_file.read_text()) == state
+
+
+def test_legacy_saved_pairing_without_tv_identity_uses_browser_cookie_fallback(tmp_path: Path) -> None:
+    session_file = tmp_path / "amazon.json"
+    paired = AMZN._normalize_paired_session(paired_payload())
+    legacy = {"refreshToken": paired["refreshToken"], "cookies": paired["cookies"]}
+    write_saved_session(session_file, legacy)
+    service = make_service(session_file)
+    service._input_bridge = NoUserBridge()
+    service._retain_cookie_fallback(browser_cookies())
+
+    service._ensure_fresh_paired_session()
+
+    assert service._paired_authentication is False
+    assert service._tv_session is None
+    assert installed_cookie(service, "at-main-av") == "browser-cookie"
 
 
 def test_expired_website_cookies_trigger_pairing(tmp_path: Path) -> None:
@@ -204,7 +234,10 @@ def test_repair_pairs_again_and_saves_when_the_saved_session_is_the_rejected_one
 @pytest.mark.parametrize("pairing_clock", ["AMZN.pairing"], indirect=True)
 @pytest.mark.parametrize("duration", [600, 10**30], ids=["valid", "overflow"])
 def test_pairing_waits_with_the_provider_timeout_and_interval(
-    pairing_clock: datetime, duration: int, tmp_path: Path
+    pairing_clock: datetime,
+    duration: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = make_service(tmp_path / "amazon.json")
     code_response = SimpleNamespace(
@@ -216,7 +249,17 @@ def test_pairing_waits_with_the_provider_timeout_and_interval(
             "polling_interval_in_seconds": 3,
         },
     )
-    service.session.post = lambda *_args, **_kwargs: code_response  # type: ignore[method-assign]
+    registered_serials: list[str] = []
+
+    def post(*_args: object, **kwargs: object) -> object:
+        request = kwargs["json"]
+        assert isinstance(request, dict)
+        code_data = request["code_data"]
+        assert isinstance(code_data, dict)
+        registered_serials.append(str(code_data["device_serial"]))
+        return code_response
+
+    monkeypatch.setattr(service.session, "post", post)
     calls: list[tuple[str, object, float, float]] = []
 
     def wait_for_approval(
@@ -233,7 +276,9 @@ def test_pairing_waits_with_the_provider_timeout_and_interval(
         assert expires_at == pairing_clock + timedelta(seconds=duration)
         assert "private-code" not in message
         calls.append((message, poll, timeout, interval))
-        return paired_payload()
+        payload = paired_payload()
+        del payload["extensions"]
+        return payload
 
     service.wait_for_approval = wait_for_approval  # type: ignore[method-assign]
 
@@ -241,7 +286,15 @@ def test_pairing_waits_with_the_provider_timeout_and_interval(
         with pytest.raises(ValueError, match=r"Amazon returned invalid pairing expiry"):
             service._pair_interactively()
         return
-    assert service._pair_interactively() == paired_payload()
+    paired = service._pair_interactively()
+    extensions = paired["extensions"]
+    assert isinstance(extensions, dict)
+    device_info = extensions["device_info"]
+    assert isinstance(device_info, dict)
+    assert device_info["device_type"] == "android-tv-type"
+    device_serial_number = device_info["device_serial_number"]
+    assert isinstance(device_serial_number, str)
+    assert device_serial_number == registered_serials[0]
     message, poll, timeout, interval = calls[0]
     assert "ABCDE" in message
     assert (timeout, interval) == (600, 3)
@@ -359,6 +412,41 @@ def test_configuration_refuses_a_non_australian_playback_stack(tmp_path: Path, h
     service.session.get = lambda *_args, **_kwargs: http_response(200, host)  # type: ignore[method-assign]
 
     with pytest.raises(ValueError, match="not on the Australian"):
+        service._configure_account()
+
+
+def test_configuration_refuses_an_untrusted_playback_stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.config.update(
+        {
+            "device_type": "browser-device",
+            "endpoints": {
+                "home": "https://www.primevideo.test/",
+                "details": "https://www.primevideo.test/details",
+                "search": "https://www.primevideo.test/search",
+                "widgets": "https://www.primevideo.test/widgets",
+                "metadata": "https://www.primevideo.test/metadata",
+                "configuration": "/configuration",
+                "playback": "/playback",
+                "widevine_license": "/widevine",
+                "playready_license": "/playready",
+            },
+            "stacks": {"fe": "untrusted.example"},
+        }
+    )
+    monkeypatch.setattr(
+        service.session,
+        "get",
+        lambda *_args, **_kwargs: http_response(
+            200,
+            '<a data-testid="pv-nav-sign-out">Sign out</a> atv-ps-fe.primevideo.com',
+        ),
+    )
+
+    with pytest.raises(ValueError, match="invalid playback URL"):
         service._configure_account()
 
 
@@ -707,6 +795,7 @@ def test_playback_rebuilds_account_context_after_paired_rejection(tmp_path: Path
     def configure_account() -> None:
         configured.append("cookies")
         service.marketplace_id = "cookie-marketplace"
+        service._account_configuration_stale = False
 
     service._configure_account = configure_account  # type: ignore[attr-defined,method-assign]
     responses = iter([http_response(401), http_response(200)])
@@ -731,6 +820,120 @@ def test_playback_rebuilds_account_context_after_paired_rejection(tmp_path: Path
     ]
     assert configured == ["cookies"]
     assert service._paired_authentication is False
+
+
+def test_registered_tv_playback_rejection_uses_browser_cookie_fallback(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "amazon.json"
+    state = AMZN._normalize_paired_session(paired_payload())
+    write_saved_session(session_file, state)
+    service = make_service(session_file)
+    service.observe_authentication = authentication_observations.append
+    service._retain_cookie_fallback(browser_cookies())
+    service._install_paired_session(state)
+    service.endpoints = {"playback": "https://atv-ps-fe.primevideo.com/playback"}
+    service.marketplace_id = "paired-marketplace"
+    service.device_id = "browser-device-id"
+    service.config["device_type"] = "browser-device-type"
+
+    def reject_tv_playback(_title: Title_T) -> tuple[requests.Response, str]:
+        raise TVAuthenticationRejected("rejected")
+
+    monkeypatch.setattr(
+        service,
+        "_request_living_room_playback",
+        reject_tv_playback,
+    )
+    monkeypatch.setattr(service, "_playback_envelope", lambda _title: "browser-envelope")
+    monkeypatch.setattr(service, "_playback_body", lambda _title, envelope: {"envelope": envelope})
+    configured: list[str] = []
+
+    def configure_account() -> None:
+        configured.append("cookies")
+        service.marketplace_id = "cookie-marketplace"
+        service._account_configuration_stale = False
+
+    monkeypatch.setattr(service, "_configure_account", configure_account)
+    requests_seen: list[tuple[str, str]] = []
+
+    def post(_url: str, **kwargs: object) -> requests.Response:
+        params = kwargs["params"]
+        body = json.loads(str(kwargs["data"]))
+        assert isinstance(params, dict)
+        requests_seen.append((str(params["marketplaceID"]), str(body["envelope"])))
+        return http_response(200)
+
+    monkeypatch.setattr(service.session, "post", post)
+
+    title = cast(Title_T, SimpleNamespace(id="title"))
+    response, envelope = service._request_playback(title)
+
+    assert response.status_code == 200
+    assert envelope == "browser-envelope"
+    assert configured == ["cookies"]
+    assert requests_seen == [("cookie-marketplace", "browser-envelope")]
+    assert service._paired_authentication is False
+    assert service._tv_session is None
+    assert [(item.state.value, item.method, item.next_method) for item in authentication_observations] == [
+        ("session_rejected", "pairing", None),
+        ("fallback", "pairing", "cookies"),
+    ]
+
+
+def test_registered_tv_rejection_repairs_immediately_without_browser_cookies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_file = tmp_path / "amazon.json"
+    state = AMZN._normalize_paired_session(paired_payload(refresh="rejected-refresh"))
+    write_saved_session(session_file, state)
+    service = make_service(session_file)
+    service._install_paired_session(state)
+    monkeypatch.setattr(service, "_pair_interactively", lambda: paired_payload(refresh="repaired-refresh"))
+    responses = iter(
+        [
+            TVAuthenticationRejected("rejected"),
+            (http_response(200), "repaired-envelope"),
+        ]
+    )
+
+    refresh_tokens_seen: list[str | None] = []
+
+    def request_living_room(_title: Title_T) -> tuple[requests.Response, str]:
+        refresh_tokens_seen.append(service._tv_session.refresh_token if service._tv_session else None)
+        result = next(responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(service, "_request_living_room_playback", request_living_room)
+
+    response, envelope = service._request_playback(cast(Title_T, SimpleNamespace(id="title")))
+
+    assert response.status_code == 200
+    assert envelope == "repaired-envelope"
+    assert refresh_tokens_seen == ["rejected-refresh", "repaired-refresh"]
+    assert service._tv_session is not None
+    assert service._tv_session.refresh_token == "repaired-refresh"
+    assert json.loads(session_file.read_text())["refreshToken"] == "repaired-refresh"
+
+
+def test_registered_tv_http_session_uses_tv_headers_without_browser_cookies(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.session.cookies.set("browser-only", "secret", domain=".amazon.com", path="/")
+
+    service._install_paired_session(AMZN._normalize_paired_session(paired_payload()))
+
+    assert service._tv_http is not service.session
+    assert service._tv_http.headers["User-Agent"] == "Android TV"
+    assert list(service._tv_http.cookies) == []
+    adapter = service._tv_http.get_adapter("https://")
+    assert isinstance(adapter, TimeoutHTTPAdapter)
+    assert adapter.default_timeout == TV_REQUEST_TIMEOUT_SECONDS
+    assert adapter.max_retries == service.session.get_adapter("https://").max_retries
 
 
 @pytest.mark.parametrize(
@@ -791,10 +994,10 @@ def test_playback_cookie_fallback_stays_pending_until_payload_validation(
 @pytest.mark.parametrize(
     ("payload", "expected_error"),
     [
-        ({"globalError": "account unavailable"}, "Amazon playback failed: account unavailable"),
+        ({"globalError": "account unavailable"}, "^Amazon playback failed$"),
         (
             {"errorsByResource": {"vodPlaybackUrls": {"errorCode": "PRS.Dependency.Denied"}}},
-            "Amazon playback failed:.*PRS.Dependency.Denied",
+            "^Amazon playback failed$",
         ),
         (None, None),
     ],
