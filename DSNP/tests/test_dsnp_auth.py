@@ -1232,6 +1232,42 @@ def test_authenticate_device_pairing_after_a_failed_restore_drops_the_account_la
     }
 
 
+@pytest.mark.parametrize(
+    ("error", "rejected"),
+    [
+        ({"message": "reworded refusal", "extensions": {"code": "token.service.invalid.grant"}}, True),
+        ({"message": "reworded refusal", "extensions": {"code": "token.service.unauthorized.client"}}, True),
+        ({"message": "reworded refusal", "extensions": {"code": "idp.error.identity.bad-credentials"}}, True),
+        ({"message": "invalid refresh token"}, True),
+        ({"message": "something else", "extensions": {"code": "unrelated.error"}}, False),
+    ],
+)
+def test_authenticate_treats_known_refresh_error_codes_as_a_rejected_session(
+    tmp_path: Path, error: JsonObject, rejected: bool
+) -> None:
+    session_file = session_file_config(tmp_path / "dsnp-session.json", {"refresh_token": "stale-refresh"})
+    session = FakeSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): [
+                FakeResponse(payload={"errors": [error]}),
+                FakeResponse(payload={"extensions": {"sdk": {"token": {"accessToken": "device-session"}}}}),
+            ],
+        }
+    )
+    auth = make_auth(session, session_file=session_file)
+    paired = {"extensions": {"sdk": {"token": {"accessToken": "paired-access", "refreshToken": "paired-refresh"}}}}
+
+    with patch.object(auth, "_device_login", return_value=paired) as device_login:
+        if rejected:
+            auth.authenticate()
+        else:
+            with pytest.raises(ValueError, match="could not restore the saved account"):
+                auth.authenticate()
+
+    assert device_login.called is rejected
+
+
 @pytest.mark.parametrize("duration", [300, 900, 10**30])
 def test_device_pairing_relays_code_and_exchanges_refresh_tokens(
     monkeypatch: pytest.MonkeyPatch, duration: int

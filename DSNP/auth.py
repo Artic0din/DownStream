@@ -38,6 +38,10 @@ TOKEN_RENEWAL_MARGIN_SECONDS = 300
 # Saving a renewed session is optional, so a run that is pairing (it holds the lock for minutes)
 # must not stall the request that triggered the renewal.
 RENEWED_SESSION_SAVE_WAIT_SECONDS = 5.0
+# GraphQL `extensions.code` values Disney+ returns when it refuses a refresh token or its client.
+REJECTED_SESSION_CODES = frozenset(
+    {"token.service.invalid.grant", "token.service.unauthorized.client", "idp.error.identity.bad-credentials"}
+)
 
 REGISTER_DEVICE_QUERY = (
     "mutation registerDevice($input: RegisterDeviceInput!) { "
@@ -66,6 +70,12 @@ REFRESH_TOKEN_QUERY = (
 SWITCH_PROFILE_QUERY = (
     "mutation switchProfile($input: SwitchProfileInput!) { switchProfile(switchProfile: $input) { account { id } } }"
 )
+
+
+class DsnpApiError(ValueError):
+    def __init__(self, message: str, code: str | None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ApprovalWaiter(Protocol):
@@ -348,8 +358,10 @@ class DsnpAuth:
             classified = classify_error(error, service="Disney+", operation="account renewal")
         except ValueError as error:
             message = str(error).strip().casefold()
-            if message == "invalid refresh token" or (
-                "encrypted jwt rejected:" in message and "decryption failed:" in message
+            if (
+                (isinstance(error, DsnpApiError) and error.code in REJECTED_SESSION_CODES)
+                or message == "invalid refresh token"
+                or ("encrypted jwt rejected:" in message and "decryption failed:" in message)
             ):
                 self._rejected_session_method = method
                 self._observe_authentication(
@@ -761,7 +773,9 @@ class DsnpAuth:
         if errors:
             first = _PAYLOAD.object(_PAYLOAD.list(errors, f"{operation} errors")[0], f"{operation} error")
             message = optional_string(first.get("message")) or optional_string(first.get("description"))
-            raise ValueError(message or f"Disney+ {operation} failed")
+            extensions = first.get("extensions")
+            code = optional_string(extensions.get("code")) if isinstance(extensions, dict) else None
+            raise DsnpApiError(message or f"Disney+ {operation} failed", code)
         return payload
 
     @staticmethod
