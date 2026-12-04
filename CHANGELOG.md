@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added an optional Disney+ profile index for credential login, while keeping the default unlocked profile when it is unset.
 - Added 9Now recap, intro, chapter, and credits markers from its existing Brightcove playback response.
 - Returned validated HTTPS artwork URLs (`SearchResult.image`, `title.data["cover_url"]`, and `title.data["series_cover_url"]` for episodes) across all 14 adapters using images already present in each provider's search and catalogue responses without extra HTTP requests (#527).
 - Made Netflix, Disney+, Paramount+, HBO Max, Apple TV+, and Amazon Prime Video honor the per-service `services.<TAG>.default_language` setting, and Disney+ search and Apple TV+ honor `services.<TAG>.default_country`; each keeps its previous locale when the setting is unset, and Paramount+ and Amazon Prime Video still play only from Australia (#550).

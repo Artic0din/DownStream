@@ -121,6 +121,7 @@ class DsnpAuth:
         self._token_expires_at: float | None = None
         self._saved_refresh_token: str | None = None
         self._session_method = "pairing"
+        self._session_profile_index: int | None = None
         self._rejected_session_method: str | None = None
 
     @property
@@ -136,28 +137,24 @@ class DsnpAuth:
             self._observe(observation)
 
     def authenticate(self, *, credential: Credential | None = None) -> None:
-        # Invalidate any prior account's authorization and renewal state before any callback or I/O can fail.
-        self._authorization = ""
-        self._device_authorization = ""
-        self._client_key = ""
-        self._session_refresh_token = None
-        self._token_expires_at = None
-        self._saved_refresh_token = None
-        self._session_method = "pairing"
-        self._rejected_session_method = None
-        self._observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
-        client_id, client_key = self._web_client()
-        self._client_key = client_key
-        self._set_bamsdk_headers(client_id)
-
-        # An explicitly supplied credential identifies the fallback account.
-        # Pairing remains first; credential sessions require a matching label.
-        account_label = credential.username if credential else None
-        # Serialize the restore/login/store sequence per session file so a
-        # concurrent refresh of another account cannot overwrite this login.
         with self.sessions.lock() as session_path:
+            self._authorization = ""
+            self._device_authorization = ""
+            self._client_key = ""
+            self._session_refresh_token = None
+            self._token_expires_at = None
+            self._saved_refresh_token = None
+            self._session_method = "pairing"
+            self._session_profile_index = None
+            self._rejected_session_method = None
+            self._observe_authentication(
+                AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+            )
+            client_id, client_key = self._web_client()
+            self._client_key = client_key
+            self._set_bamsdk_headers(client_id)
+
+            account_label = credential.username if credential else None
             restored = self._restore_session(client_key, account=account_label)
             restored_session = restored is not None
             fresh_credential_login = False
@@ -188,8 +185,10 @@ class DsnpAuth:
                             AuthenticationObservation(AuthenticationState.REPAIRING, method="credentials")
                         )
                     _LOG.info("DSNP authentication path: credential_fallback")
+                    profile_index = self._configured_profile_index()
                     account, operation = self._credential_login(credential, self._access_token(device))
-                    profile_id = self._default_profile(account, operation)
+                    self._session_profile_index = profile_index
+                    profile_id = self._default_profile(account, operation, configured_index=profile_index)
                     authenticated = self._graphql(
                         endpoint_url(self.config, "graphql"),
                         "switchProfile",
@@ -310,6 +309,13 @@ class DsnpAuth:
             stored_account = state.get("account")
             if stored_account is not None and not isinstance(stored_account, str):
                 raise ValueError("invalid stored account")
+            stored_profile_index = state.get("profile_index")
+            if stored_profile_index is not None and (
+                not isinstance(stored_profile_index, int)
+                or isinstance(stored_profile_index, bool)
+                or stored_profile_index < 0
+            ):
+                raise ValueError("invalid stored profile index")
         except (TypeError, ValueError) as error:
             _LOG.warning("DSNP ignored the stored session file: %s", error)
             return None
@@ -319,6 +325,8 @@ class DsnpAuth:
         ):
             # Credential sessions require a matching account label. Pairing
             # predates labels, but a known mismatch must still be rejected.
+            return None
+        if account is not None and method == "credentials" and stored_profile_index != self._configured_profile_index():
             return None
         classified: BaseException | None = None
         try:
@@ -330,6 +338,7 @@ class DsnpAuth:
                 {"input": {"refreshToken": refresh_token}},
                 client_key,
             )
+            self._session_profile_index = stored_profile_index if method == "credentials" else None
             return refreshed, method
         except requests.JSONDecodeError as error:
             raise ValueError("Disney+ could not restore the saved account; retry the run") from error
@@ -392,6 +401,8 @@ class DsnpAuth:
         state: JsonObject = {"refresh_token": refresh_token, "method": method}
         if account is not None:
             state["account"] = account
+        if method == "credentials" and self._session_profile_index is not None:
+            state["profile_index"] = self._session_profile_index
         if not self.sessions.write(state) and evict_on_failure:
             # The failed write left the previous account's session on disk. Drop it unless the
             # write failed after the replace, when the file already holds this login.
@@ -769,12 +780,39 @@ class DsnpAuth:
         extensions = _PAYLOAD.object(payload.get("extensions"), "authentication extensions")
         return _PAYLOAD.object(extensions.get("sdk"), "authentication SDK data")
 
-    @staticmethod
-    def _default_profile(payload: JsonObject, operation: str = "login") -> str:
+    def _configured_profile_index(self) -> int | None:
+        raw_preferences = self.config.get("preferences")
+        if raw_preferences is not None and not isinstance(raw_preferences, Mapping):
+            raise ValueError("Disney+ preferences must be an object")
+        preferences = raw_preferences if isinstance(raw_preferences, Mapping) else {}
+        configured_index = preferences.get("profile")
+        if configured_index is None:
+            return None
+        if not isinstance(configured_index, int) or isinstance(configured_index, bool) or configured_index < 0:
+            raise ValueError("Disney+ profile preference must be a non-negative integer")
+        return configured_index
+
+    def _default_profile(
+        self,
+        payload: JsonObject,
+        operation: str = "login",
+        *,
+        configured_index: int | None,
+    ) -> str:
         data = _PAYLOAD.object(payload.get("data"), "login data")
         login = _PAYLOAD.object(data.get(operation), "login account")
         account = _PAYLOAD.object(login.get("account"), "account")
         profiles = [_PAYLOAD.object(value, "profile") for value in _PAYLOAD.list(account.get("profiles"), "profiles")]
+        if configured_index is not None:
+            if configured_index >= len(profiles):
+                raise ValueError("Disney+ profile preference is outside the available profile list")
+            profile = profiles[configured_index]
+            attributes = _PAYLOAD.object(profile.get("attributes"), "profile attributes")
+            parental = _PAYLOAD.object(attributes.get("parentalControls"), "profile parental controls")
+            if parental.get("isPinProtected") is not False:
+                raise EnvironmentError("The selected Disney+ profile is PIN-protected")
+            return _PAYLOAD.string(profile.get("id"), "profile ID")
+
         unlocked: list[str] = []
         for profile in profiles:
             attributes = _PAYLOAD.object(profile.get("attributes"), "profile attributes")

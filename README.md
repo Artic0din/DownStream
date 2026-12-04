@@ -282,6 +282,17 @@ The session bootstrap login (device pairing or an emailed code) is interactive b
 Later runs refresh the session silently without another interactive login.
 A run longer than the 4-hour access token lifetime renews the token itself, so a long batch keeps working.
 
+Credential login uses Disney+'s default unlocked profile unless a zero-based profile index is configured:
+
+```yaml
+services:
+  DSNP:
+    preferences:
+      profile: 1
+```
+
+The selected profile must not require a PIN.
+
 ### STAN
 
 STAN accepts exported `app.stan.com.au` cookies, or a paired TV session stored in a private session file:

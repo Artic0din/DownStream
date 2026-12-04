@@ -6,7 +6,9 @@ import base64
 import json
 import logging
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -120,7 +122,7 @@ def sdk_payload(access_token: str, refresh_token: str, *, expires_in: int = 14_4
     }
 
 
-def session_file_config(session_file: Path, content: dict[str, str]) -> Path:
+def session_file_config(session_file: Path, content: Mapping[str, object]) -> Path:
     session_file.write_text(json.dumps(content), encoding="utf-8")
     os.chmod(session_file, 0o600)
     return session_file
@@ -187,6 +189,361 @@ def test_dsnp_auth_headers_requires_initialization() -> None:
 
     with pytest.raises(EnvironmentError, match="not initialized"):
         auth.headers()
+
+
+def test_configured_profile_index_selects_that_unlocked_profile(tmp_path: Path) -> None:
+    session = FakeSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): FakeResponse(
+                payload=sdk_payload("device-access", "device-refresh"),
+                headers={"x-bamtech-region": "AU"},
+            ),
+            ("POST", GRAPHQL_URL): [
+                FakeResponse(payload={"data": {"check": {"operations": ["Login"]}}}),
+                FakeResponse(
+                    payload={
+                        "data": {
+                            "login": {
+                                "account": {
+                                    "profiles": [
+                                        {
+                                            "id": "default-profile",
+                                            "attributes": {
+                                                "isDefault": True,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        },
+                                        {
+                                            "id": "selected-profile",
+                                            "attributes": {
+                                                "isDefault": False,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        },
+                                    ]
+                                }
+                            }
+                        },
+                        "extensions": {"sdk": {"token": {"accessToken": "account-access"}}},
+                    }
+                ),
+                FakeResponse(payload=sdk_payload("profile-access", "rotated-refresh")),
+            ],
+        }
+    )
+    session_file = tmp_path / "dsnp-session.json"
+    auth = make_auth(session, session_file=session_file)
+    auth.config["preferences"] = {"profile": 1}
+
+    with patch.object(auth, "_configured_profile_index", side_effect=[1, 0]) as profile_preference:
+        auth.authenticate(credential=Credential("viewer@example.test", "secret"))
+
+    profile_preference.assert_called_once()
+    switch_profile = next(
+        kwargs["json"]
+        for method, url, kwargs in session.calls
+        if method == "POST" and url == GRAPHQL_URL and kwargs["json"]["operationName"] == "switchProfile"
+    )
+    assert switch_profile["variables"] == {"input": {"profileId": "selected-profile"}}
+    saved_session = json.loads(session_file.read_text(encoding="utf-8"))
+    assert saved_session["profile_index"] == 1
+    assert saved_session["refresh_token"] == "rotated-refresh"
+
+
+def test_changed_profile_index_replaces_a_saved_credential_session(tmp_path: Path) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {
+            "refresh_token": "saved-refresh",
+            "method": "credentials",
+            "account": "viewer@example.test",
+            "profile_index": 0,
+        },
+    )
+    session = FakeSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): FakeResponse(
+                payload=sdk_payload("device-access", "device-refresh"),
+                headers={"x-bamtech-region": "AU"},
+            ),
+            ("POST", GRAPHQL_URL): [
+                FakeResponse(payload={"data": {"check": {"operations": ["Login"]}}}),
+                FakeResponse(
+                    payload={
+                        "data": {
+                            "login": {
+                                "account": {
+                                    "profiles": [
+                                        {
+                                            "id": "default-profile",
+                                            "attributes": {
+                                                "isDefault": True,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        },
+                                        {
+                                            "id": "selected-profile",
+                                            "attributes": {
+                                                "isDefault": False,
+                                                "parentalControls": {"isPinProtected": False},
+                                            },
+                                        },
+                                    ]
+                                }
+                            }
+                        },
+                        "extensions": {"sdk": {"token": {"accessToken": "account-access"}}},
+                    }
+                ),
+                FakeResponse(payload=sdk_payload("profile-access", "rotated-refresh")),
+            ],
+        }
+    )
+    auth = make_auth(session, session_file=session_file)
+    auth.config["preferences"] = {"profile": 1}
+
+    auth.authenticate(credential=Credential("viewer@example.test", "secret"))
+
+    register_call = next(kwargs for method, url, kwargs in session.calls if method == "POST" and url == REGISTER_URL)
+    assert register_call["json"]["operationName"] == "registerDevice"
+    switch_profile = next(
+        kwargs["json"]
+        for method, url, kwargs in session.calls
+        if method == "POST" and url == GRAPHQL_URL and kwargs["json"]["operationName"] == "switchProfile"
+    )
+    assert switch_profile["variables"] == {"input": {"profileId": "selected-profile"}}
+    saved_session = json.loads(session_file.read_text(encoding="utf-8"))
+    assert saved_session["profile_index"] == 1
+    assert saved_session["refresh_token"] == "rotated-refresh"
+
+
+def test_restored_credential_session_preserves_its_profile_index_without_credentials(tmp_path: Path) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {
+            "refresh_token": "saved-refresh",
+            "method": "credentials",
+            "account": "viewer@example.test",
+            "profile_index": 0,
+        },
+    )
+    session = FakeSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): [
+                FakeResponse(payload=sdk_payload("restored-access", "rotated-refresh", expires_in=600)),
+                FakeResponse(payload=sdk_payload("renewed-access", "renewed-refresh", expires_in=600)),
+            ],
+        }
+    )
+    auth = make_auth(session, session_file=session_file)
+    auth.config["preferences"] = {"profile": 1}
+
+    with patch("DSNP.auth.time.time", return_value=1_000.0):
+        auth.authenticate()
+
+    saved_session = json.loads(session_file.read_text(encoding="utf-8"))
+    assert saved_session["profile_index"] == 0
+    assert saved_session["refresh_token"] == "rotated-refresh"
+
+    with patch("DSNP.auth.time.time", return_value=2_000.0):
+        assert auth.headers()["Authorization"] == "Bearer renewed-access"
+
+    renewed_session = json.loads(session_file.read_text(encoding="utf-8"))
+    assert renewed_session["profile_index"] == 0
+    assert renewed_session["refresh_token"] == "renewed-refresh"
+
+
+def test_malformed_stored_profile_index_is_rejected_before_refresh(tmp_path: Path) -> None:
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {
+            "refresh_token": "saved-refresh",
+            "method": "credentials",
+            "account": "viewer@example.test",
+            "profile_index": "1",
+        },
+    )
+    session = FakeSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): FakeResponse(payload=sdk_payload("restored-access", "rotated-refresh")),
+        }
+    )
+    auth = make_auth(session, session_file=session_file, input_bridge=NoUserBridge())
+
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        auth.authenticate()
+
+    assert [(method, url) for method, url, _kwargs in session.calls] == [("GET", HOME_URL)]
+
+
+class LockRequestRecorder(SessionStore):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.lock_requests = threading.Semaphore(0)
+
+    @contextmanager
+    def lock(self, *, timeout: float | None = None) -> Iterator[Path | None]:
+        self.lock_requests.release()
+        with super().lock(timeout=timeout) as path:
+            yield path
+
+
+def test_contending_authentication_keeps_the_selected_profile_index(tmp_path: Path) -> None:
+    switching_profile = threading.Event()
+    resume_switch = threading.Event()
+
+    class PausingSession(FakeSession):
+        def post(self, url: str, **kwargs: Any) -> FakeResponse:
+            if kwargs.get("json", {}).get("operationName") == "switchProfile":
+                switching_profile.set()
+                assert resume_switch.wait(5)
+            return super().post(url, **kwargs)
+
+    profiles = [
+        {"id": profile_id, "attributes": {"isDefault": is_default, "parentalControls": {"isPinProtected": False}}}
+        for profile_id, is_default in (("default-profile", True), ("selected-profile", False))
+    ]
+    session = PausingSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): [
+                FakeResponse(
+                    payload=sdk_payload("device-access", "device-refresh"), headers={"x-bamtech-region": "AU"}
+                ),
+                FakeResponse(status_code=500),
+            ],
+            ("POST", GRAPHQL_URL): [
+                FakeResponse(payload={"data": {"check": {"operations": ["Login"]}}}),
+                FakeResponse(
+                    payload={
+                        "data": {"login": {"account": {"profiles": profiles}}},
+                        "extensions": {"sdk": {"token": {"accessToken": "account-access"}}},
+                    }
+                ),
+                FakeResponse(payload=sdk_payload("profile-access", "rotated-refresh")),
+            ],
+        }
+    )
+    session_file = tmp_path / "dsnp-session.json"
+    auth = make_auth(session, session_file=session_file)
+    store = LockRequestRecorder(provider="DSNP", required=True, recover_corrupt=True, path=session_file)
+    auth.sessions = store
+    auth.config["preferences"] = {"profile": 1}
+    credential = Credential("viewer@example.test", "secret")
+    errors: dict[str, Exception] = {}
+
+    def authenticate(name: str) -> None:
+        try:
+            auth.authenticate(credential=credential)
+        except Exception as error:
+            errors[name] = error
+
+    first = threading.Thread(target=authenticate, args=("first",))
+    second = threading.Thread(target=authenticate, args=("second",))
+    first.start()
+    assert switching_profile.wait(5)
+    second.start()
+    assert store.lock_requests.acquire(timeout=5)
+    assert store.lock_requests.acquire(timeout=5)
+    resume_switch.set()
+    first.join(5)
+    second.join(5)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert "first" not in errors
+    assert "second" in errors
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "refresh_token": "rotated-refresh",
+        "method": "credentials",
+        "account": "viewer@example.test",
+        "profile_index": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("profile_preference", "message"),
+    [
+        (True, "non-negative integer"),
+        (-1, "non-negative integer"),
+        (2, "outside the available profile list"),
+    ],
+)
+def test_configured_profile_index_rejects_invalid_values(profile_preference: object, message: str) -> None:
+    auth = make_auth(FakeSession({}))
+    auth.config["preferences"] = {"profile": profile_preference}
+    payload = {
+        "data": {
+            "login": {
+                "account": {
+                    "profiles": [
+                        {
+                            "id": "profile-1",
+                            "attributes": {
+                                "isDefault": True,
+                                "parentalControls": {"isPinProtected": False},
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    with pytest.raises(ValueError, match=message):
+        auth._default_profile(payload, configured_index=auth._configured_profile_index())
+
+
+def test_invalid_profile_preference_fails_before_credential_login() -> None:
+    session = FakeSession(
+        {
+            ("GET", HOME_URL): FakeResponse(text=HOME_TEXT),
+            ("POST", REGISTER_URL): FakeResponse(
+                payload=sdk_payload("device-access", "device-refresh"),
+                headers={"x-bamtech-region": "AU"},
+            ),
+            ("POST", GRAPHQL_URL): [
+                FakeResponse(payload={"data": {"check": {"operations": ["otp"]}}}),
+                FakeResponse(payload={"data": {"requestOtp": {"accepted": True}}}),
+            ],
+        }
+    )
+    auth = make_auth(session)
+    auth.config["preferences"] = {"profile": "1"}
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        auth.authenticate(credential=Credential("viewer@example.test", "secret"))
+
+    operations = [call[2]["json"]["operationName"] for call in session.calls if call[0] == "POST"]
+    assert operations == ["registerDevice"]
+
+
+def test_configured_profile_index_rejects_a_pin_protected_profile() -> None:
+    auth = make_auth(FakeSession({}))
+    auth.config["preferences"] = {"profile": 0}
+    payload = {
+        "data": {
+            "login": {
+                "account": {
+                    "profiles": [
+                        {
+                            "id": "profile-1",
+                            "attributes": {
+                                "isDefault": True,
+                                "parentalControls": {"isPinProtected": True},
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    with pytest.raises(EnvironmentError, match="PIN-protected"):
+        auth._default_profile(payload, configured_index=auth._configured_profile_index())
 
 
 def test_dsnp_auth_failed_reauthentication_clears_previous_bearer() -> None:
