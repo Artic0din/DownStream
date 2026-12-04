@@ -96,6 +96,22 @@ def test_terminal_history_never_persists_approval(
     assert "ABCD" not in history.read_text(encoding="utf-8")
 
 
+def test_terminal_history_masks_an_unregistered_bearer_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+) -> None:
+    from unshackle.core.api import download_manager
+
+    history = tmp_path / "history.jsonl"
+    monkeypatch.setattr(download_manager, "history_path", lambda: history)
+    job = manager.create_job("EXAMPLE", "t")
+    job.error_message = "Licence refused: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.unregistered"
+    job.status = JobStatus.FAILED
+
+    download_manager.record_job_history(job)
+
+    assert "unregistered" not in history.read_text(encoding="utf-8")
+
+
 def test_cancel_queued_job_sets_cancelled_and_signals_event(manager: DownloadQueueManager) -> None:
     job = manager.create_job("EXAMPLE", "t")
     assert manager.cancel_job(job.job_id) is True
@@ -480,6 +496,12 @@ def test_perform_download_casts_service_options(tmp_path: Path, monkeypatch: pyt
             "Playback request rejected: redacted",
         ),
         ("stdout", "Provider refused this episode", "Provider refused this episode"),
+        (
+            "stderr",
+            "Licence refused: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.unregistered",
+            "Licence refused: Authorization: Bearer ***",
+        ),
+        ("stderr", "Segment refused: /v/seg.m4s?token=unregistered", "Segment refused: /v/seg.m4s?token=***"),
         (None, "", "Download failed with exit code 1"),
     ],
 )

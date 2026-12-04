@@ -249,6 +249,8 @@ def test_logged_content_url_is_collapsed_on_disk(debug_log: Path):
         ("https://u:p@h/x", "https://***@h/x"),
         ("https://h/x?token=abc&q=1", "https://h/x?token=***&q=1"),
         ("https://h/x?password=p", "https://h/x?password=***"),
+        ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic ***"),
+        ('{"authorization": "Bearer abc.def"}', '{"authorization": "Bearer ***"}'),
         ("nothing secret here", "nothing secret here"),
     ],
 )

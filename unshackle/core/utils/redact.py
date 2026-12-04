@@ -23,16 +23,23 @@ SENSITIVE_QUERY_PARAM_RE = re.compile(
     r"|device[_-]?(?:code|id|secret)|auth(?:orization)?)=([^&#\s\"']+)"
 )
 
+# an Authorization header echoed into free text ("Authorization: Bearer <token>", {"authorization": "Basic <b64>"})
+# and a bare "Bearer <token>": a downloader or service error line can carry one nobody registered as a secret
+AUTHORIZATION_RE = re.compile(
+    r"(?i)\b(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?|bearer[ \t]+)[^\s\"',;]+"
+)
+
 
 def redact_text(text: str | None, secrets: Iterable[str] = ()) -> str | None:
     """
-    Mask URL userinfo, secret-bearing query parameters, and any known secret
-    strings inside a free-text value before unshackle logs or serializes it.
+    Mask URL userinfo, secret-bearing query parameters, Authorization header values, and any
+    known secret strings inside a free-text value before unshackle logs or serializes it.
     """
     if not isinstance(text, str) or not text:
         return text
     text = URL_USERINFO_RE.sub(f"{REDACTED}@", text)
     text = SENSITIVE_QUERY_PARAM_RE.sub(rf"\1={REDACTED}", text)
+    text = AUTHORIZATION_RE.sub(rf"\1{REDACTED}", text)
     # longest first so substrings don't survive partial replacement
     for secret in sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True):
         text = text.replace(secret, REDACTED)
