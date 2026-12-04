@@ -153,7 +153,9 @@ class ServerMessages:
         with self.approval_lock:
             if approval == self.approval or (stop is not None and stop.is_set()):
                 return
-            self.approval = approval
+            previous, self.approval = self.approval, approval
+            if previous is not None and previous.qr and self.service.auth_qr == previous.qr:
+                self.service.auth_qr = None  # the login's qr ends with the approval it came from
             if approval is not None and approval.qr:
                 self.service.auth_qr = approval.qr  # what /api/remote/logins shows as the login's qr
             bridge = self.service._input_bridge

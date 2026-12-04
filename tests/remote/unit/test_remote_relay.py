@@ -893,6 +893,28 @@ def test_a_session_with_a_local_cdm_still_polls_for_cdm_calls_every_half_second(
     request.join(5)
 
 
+async def test_a_cleared_approval_takes_its_qr_out_of_the_remote_logins(monkeypatch):
+    from unshackle.core import remote_channel
+
+    remote = approval_remote(object())
+    login = handlers.RemoteLogin("owner", "srv", "EXAMPLE", "show", remote)
+    remote._input_bridge = login.bridge
+    monkeypatch.setattr(handlers, "_remote_logins", {login.id: login})
+    monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({}))
+    monkeypatch.setattr(handlers, "caller_key", lambda request: "owner")
+    messages = remote_channel.ServerMessages(remote)
+
+    async def listed() -> dict:
+        return json.loads((await handlers.remote_logins_handler(None)).text)["logins"][0]
+
+    messages.relay_approval({"message": "Scan to approve", "qr": "https://tv.example/scan"})
+    shown = await listed()
+    assert (shown["approval"]["qr"], shown["qr"]) == ("https://tv.example/scan", "https://tv.example/scan")
+    messages.relay_approval(None)
+    shown = await listed()
+    assert (shown["approval"], shown["qr"]) == (None, None)
+
+
 async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
     import threading as th
 
