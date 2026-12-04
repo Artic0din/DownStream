@@ -28,6 +28,8 @@ Anything tied to an account, device, or session is runtime material.
 
 YAGNI: implement only the behaviour the current provider issue and verified operating needs require; add an abstraction, configuration, compatibility layer, or extension point only for a concrete second use case.
 
+Before extending a provider adapter, read the [project non-goals](NON_GOALS.md).
+
 Start every executable behaviour change with a focused failing test, and confirm it fails for the expected reason before editing the implementation.
 Documentation-only and pure file-move changes are exempt only when they leave no behaviour to reproduce; a move that changes imports, resource paths, or service discovery needs the failing test.
 

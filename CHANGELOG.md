@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Documented Molt's provider-adapter non-goals and removed stale Paramount+ sports and quality claims.
 - Added an optional Disney+ profile index for credential login, while keeping the default unlocked profile when it is unset.
 - Added 9Now recap, intro, chapter, and credits markers from its existing Brightcove playback response.
 - Returned validated HTTPS artwork URLs (`SearchResult.image`, `title.data["cover_url"]`, and `title.data["series_cover_url"]` for episodes) across all 14 adapters using images already present in each provider's search and catalogue responses without extra HTTP requests (#527).

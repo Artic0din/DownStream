@@ -399,6 +399,7 @@ If a tool filters output, use a narrower local inspection method against the sam
 
 ### Further reading
 
+- [Project non-goals](NON_GOALS.md): areas excluded from adapter work.
 - [Molt domain glossary](GLOSSARY.md): provider, authentication, media, and library terms.
 - [DEVELOPMENT.md](DEVELOPMENT.md): service layout, shared modules, live evidence boundaries, and per-service provenance.
 - [CONTRIBUTING.md](CONTRIBUTING.md): service contract, validation, and pull request workflow.

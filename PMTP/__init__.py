@@ -80,13 +80,8 @@ class PMTP(Service):
     Service code for Paramount+ streaming service (https://paramountplus.com).
 
     Authorization: Android TV pairing or exported Paramount+ cookies
-    Security Levels:
-    - WV L1 2160p DDP5.1 Atmos, L3: up to 1080p DDP5.1 Atmos
-    - PR SL3000/SL2000: up to 4K DDP5.1 Atmos
 
-    --updated at 05-11-2026
-
-    Use the url from web page for Movies, Tv Show, Single Episode and Sports Playback.
+    Use a web page URL for a movie, TV show, or single episode.
     """
 
     _sessions = SessionStore.from_config("PMTP")

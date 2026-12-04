@@ -115,6 +115,7 @@ The authentication campaign is tracked in [#258](https://github.com/Artic0din/Mo
 
 The archived `Artic0din/unshackled` repository is a behaviour reference only.
 Prefer a maintained current source when one exists; otherwise the service was implemented fresh against the current provider contract.
+Apply the [project non-goals](NON_GOALS.md) before porting capabilities from any reference adapter.
 Do not use code from `Artic0din/unshackled` when a cleaner maintained source or a fresh implementation can replace it.
 
 | Tag | Starting point |
