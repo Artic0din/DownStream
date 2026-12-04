@@ -1351,6 +1351,10 @@ async def download(request: web.Request) -> web.Response:
                 description: >
                   Output directory for this download, relative to the server's downloads
                   directory. A path resolving outside it is rejected (default - None).
+              output_template:
+                type: string
+                nullable: true
+                description: Filename template for this job. Omitting it uses the configured template for each title kind.
               no_cache:
                 type: boolean
                 description: Bypass title cache for this download (default - false)

@@ -207,6 +207,10 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
     if policy is not None and (not isinstance(policy, str) or policy not in EXISTING_FILE_POLICIES):
         raise invalid(f"Invalid existing_file_policy: must be one of {', '.join(EXISTING_FILE_POLICIES)}", data)
 
+    output_template = data.get("output_template")
+    if output_template is not None and (problems := config.output_template_problems(output_template)):
+        raise invalid(f"Invalid output_template: {problems[0]}", data)
+
     # JSON false, 0 or [5.1] would otherwise read as an empty list or a layout
     for key in PRIORITY_CONFIG:
         value = data.get(key)

@@ -74,7 +74,7 @@ from unshackle.core.placement import (
     Placement,
     fit_utf8_name,
     place_output,
-    template_type,
+    output_name_separator,
     unique_path,
 )
 from unshackle.core.providers.tvdb import SEASON_TYPES
@@ -1477,6 +1477,7 @@ class dl:
         help="Override the output directory for this download, instead of the one in config.",
     )
     @click.option("--no-cache", "no_cache", is_flag=True, default=False, help="Bypass title cache for this download.")
+    @click.option("--output-template", type=str, default=None, help="Override the filename template for this download.")
     @click.option(
         "--reset-cache", "reset_cache", is_flag=True, default=False, help="Clear title cache before fetching."
     )
@@ -1542,6 +1543,7 @@ class dl:
         enrich: bool = False,
         daily: bool = False,
         output_dir: Path | None = None,
+        output_template: str | None = None,
         proxy_providers: list[Any] | None = None,
         *_: Any,
         **__: Any,
@@ -1567,9 +1569,6 @@ class dl:
         # re-raising, so later code can tell the title did not complete: cli_result exits 1
         # on it, and the API worker reads it from the outcome.
         self.download_error: BaseException | None = None
-
-        if not config.output_template:
-            raise click.ClickException("No 'output_template' in your unshackle.yaml")
 
         self.service = Services.get_tag(ctx.invoked_subcommand)
         self.vault_service = Services.get_vault_tag(self.service)
@@ -1598,6 +1597,13 @@ class dl:
         enrich = ctx.params.get("enrich", enrich)
         daily = ctx.params.get("daily", daily)
         output_dir = ctx.params.get("output_dir", output_dir)
+        output_template = ctx.params.get("output_template", output_template)
+        if output_template is not None:
+            problems = config.output_template_problems(output_template)
+            if problems:
+                raise click.BadParameter(problems[0], param_hint="--output-template")
+        elif not config.output_template:
+            raise click.ClickException("No 'output_template' in your unshackle.yaml")
 
         self.profile = profile
         self.proxy_requested = bool(proxy)
@@ -1611,6 +1617,7 @@ class dl:
         self.enrich = enrich
         self.daily = daily
         self.output_dir = output_dir
+        self.output_template = output_template
 
         if self.daily and not self.enrich:
             self.log.warning("--daily takes TVDB air dates only with --enrich")
@@ -2433,6 +2440,16 @@ class dl:
                 else:
                     progress_sink({"title": getattr(title, "name", None) or str(title)})
 
+            if self.output_template is not None:
+                template_kind = (
+                    title.template_kind()
+                    if isinstance(title, Episode)
+                    else ("songs" if isinstance(title, Song) else "movies")
+                )
+                problems = config.output_template_problems(self.output_template, template_kind)
+                if problems:
+                    raise click.BadParameter(problems[0], param_hint="output_template")
+
             heading = f"Track {title.listing_number[1]:02}: {title.name}" if isinstance(title, Song) else str(title)
             console.print(Padding(title_rule(heading), (1, 2)))
 
@@ -3016,6 +3033,7 @@ class dl:
                     no_folder=no_folder,
                     no_source=no_source,
                     sample=bool(sample),
+                    template_override=self.output_template,
                 )
                 skip_mux, standalone = plan_mux(
                     title, no_mux, mux_video, mux_audio, subtitles_muxed=mux_subtitles and not skip_subtitle_mux
@@ -3105,7 +3123,13 @@ class dl:
                             session=service.session,
                         )
                         if include_sample:
-                            self.write_sample(final_path, title, media_info, existing_file_policy)
+                            self.write_sample(
+                                final_path,
+                                title,
+                                media_info,
+                                existing_file_policy,
+                                template_override=self.output_template,
+                            )
                         if isinstance(title, Song) and title.synced_lyrics and title.lyrics_suffix:
                             lyrics_path = self.save_lyrics(
                                 title.synced_lyrics,
@@ -3231,7 +3255,15 @@ class dl:
                 return Skip(f"Each selected {kind} track is FairPlay-only: {reason}")
         return outcome
 
-    def write_sample(self, source: Path, title: Title_T, media_info: MediaInfo, policy: str = "replace") -> None:
+    def write_sample(
+        self,
+        source: Path,
+        title: Title_T,
+        media_info: MediaInfo,
+        policy: str = "replace",
+        *,
+        template_override: str | None = None,
+    ) -> None:
         """Cut a 60 second sample from a finished file into a ``Sample`` folder next to it.
 
         The sample starts 2 minutes in. A file shorter than 3 minutes gives its middle 60 seconds.
@@ -3247,7 +3279,7 @@ class dl:
         length = end - start
         if duration < end:
             start = max(0.0, (duration - length) / 2)
-        sep = config.get_template_separator(template_type(title))
+        sep = output_name_separator(title, template_override)
         output = source.parent / SAMPLE_DIR / fit_utf8_name(source.stem, f"{sep}SAMPLE{source.suffix}")
         output.parent.mkdir(exist_ok=True)
         config.directories.temp.mkdir(parents=True, exist_ok=True)

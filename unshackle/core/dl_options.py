@@ -120,6 +120,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "enrich": ApiOption(False),
     "daily": ApiOption(False),
     "output_dir": ApiOption(None),
+    "output_template": ApiOption(None),
     "no_cache": ApiOption(False),
     "reset_cache": ApiOption(False),
     "select_titles": CLI_ONLY,

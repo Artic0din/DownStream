@@ -21,6 +21,7 @@ from unshackle.core.titles import Movie, Song
 from unshackle.core.titles.episode import Episode
 from unshackle.core.tracks import Audio, Subtitle, Video
 from unshackle.core.tracks.subtitle_template import render_file_stem
+from unshackle.core.utils.template_formatter import detect_spacer
 
 SAMPLE_DIR = "Sample"
 COUNTER_TAIL = re.compile(r"^(.*?)( \(\d+\))$")
@@ -31,9 +32,16 @@ def template_type(title: Any) -> str:
     return "series" if isinstance(title, Episode) else "songs" if isinstance(title, Song) else "movies"
 
 
-def sample_name(name: str, title: Any) -> str:
+def output_name_separator(title: Any, template_override: str | None = None) -> str:
+    """The separator of the filename template of the title: a job's ``template_override``, else the config's."""
+    if template_override is not None:
+        return detect_spacer(template_override)
+    return config.get_template_separator(template_type(title))
+
+
+def sample_name(name: str, title: Any, *, template_override: str | None = None) -> str:
     """Return ``name`` with a SAMPLE tag, joined with the separator of the output template of the title."""
-    return f"{name.rstrip()}{config.get_template_separator(template_type(title))}SAMPLE"
+    return f"{name.rstrip()}{output_name_separator(title, template_override)}SAMPLE"
 
 
 def track_file_suffix(track: Any) -> str:
@@ -83,12 +91,22 @@ class Placement:
     then a counter, so no file of the title overwrites another.
     """
 
-    def __init__(self, title: Any, *, root: Path, no_folder: bool, no_source: bool, sample: bool) -> None:
+    def __init__(
+        self,
+        title: Any,
+        *,
+        root: Path,
+        no_folder: bool,
+        no_source: bool,
+        sample: bool,
+        template_override: str | None = None,
+    ) -> None:
         self.title = title
         self.root = root
         self.no_folder = no_folder
         self.no_source = no_source
         self.sample = sample
+        self.template_override = template_override  # a job's own filename template; folders keep the config's
         self.used: set[Path] = set()
 
     @property
@@ -108,13 +126,15 @@ class Placement:
 
     def name(self, media_info: MediaInfo) -> str:
         """The file name of the title, without the extension, with the SAMPLE tag for a sample."""
-        name = self.title.get_filename(media_info, show_service=not self.no_source)
-        return sample_name(name, self.title) if self.sample else name
+        name = self.title.get_filename(
+            media_info, show_service=not self.no_source, template_override=self.template_override
+        )
+        return sample_name(name, self.title, template_override=self.template_override) if self.sample else name
 
     def claim(self, folder: Path, stem: str, suffix: str, audio_codec: Audio.Codec | None = None) -> Path:
         """The final path for ``stem`` and ``suffix`` in ``folder``, which this title then holds."""
         folder.mkdir(parents=True, exist_ok=True)
-        sep = config.get_template_separator(template_type(self.title))
+        sep = output_name_separator(self.title, self.template_override)
         path = folder / fit_utf8_name(stem, suffix)
         if audio_codec and path.exists():
             stem = f"{stem.rstrip()}{sep}{audio_codec.name}"
