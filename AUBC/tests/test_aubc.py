@@ -16,7 +16,7 @@ from unshackle.core.api.errors import categorize_exception
 from unshackle.core.api.errors import APIErrorCode
 from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
-from unshackle.core.titles import Movies, Series
+from unshackle.core.titles import Episode, Movies, Series
 from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
 
 AUBC_SOURCE = Path(__file__).parents[1] / "__init__.py"
@@ -1165,10 +1165,85 @@ def test_a_widevine_licence_outage_is_retryable(
     assert_retryable_outage(raised.value)
 
 
-def test_get_chapters_returns_an_empty_collection() -> None:
-    service = make_service("CO1211V001S00")
+def show_episode_with_cues(cues: object) -> Episode:
+    item = {**catalogue_episode("CO1211V001S00", 1, 1, "Copious Totes"), "cuePoints": cues}
+    service = make_service(
+        "bad-company", FakeResponse(payload=show_payload(selected=season_payload(1, item))), kind="show"
+    )
+    [episode] = service.get_titles()
+    return episode
 
-    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
+
+def test_get_chapters_maps_catalogue_cue_points_in_seconds() -> None:
+    episode = show_episode_with_cues(
+        [
+            {"type": "end-credits", "start": 1507, "end": 1563},
+            {"type": "recap", "start": 0, "end": 42},
+            {"type": "opening-credits", "start": 42, "end": 72},
+        ]
+    )
+
+    chapters = make_service("bad-company", kind="show").get_chapters(episode)
+
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", "Recap"),
+        ("00:00:42.000", "Intro"),
+        ("00:25:07.000", "Credits"),
+    ]
+
+
+def test_get_chapters_skips_malformed_unknown_and_repeated_cue_points() -> None:
+    episode = show_episode_with_cues(
+        [
+            "not-a-cue",
+            {"type": "opening-credits", "start": "30"},
+            {"type": "opening-credits", "start": True},
+            {"type": "opening-credits", "start": -5},
+            {"type": "advert", "start": 600},
+            {"type": "opening-credits", "start": 30, "end": 60},
+            {"type": "recap", "start": 30, "end": 60},
+        ]
+    )
+
+    chapters = make_service("bad-company", kind="show").get_chapters(episode)
+
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", None),
+        ("00:00:30.000", "Intro"),
+    ]
+
+
+def test_get_chapters_skips_cue_points_past_the_chapter_time_limit() -> None:
+    episode = show_episode_with_cues(
+        [
+            {"type": "opening-credits", "start": 30},
+            {"type": "end-credits", "start": 360000},
+        ]
+    )
+
+    chapters = make_service("bad-company", kind="show").get_chapters(episode)
+
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", None),
+        ("00:00:30.000", "Intro"),
+    ]
+
+
+@pytest.mark.parametrize("cues", [None, [], "not-a-list"])
+def test_get_chapters_is_empty_without_catalogue_cue_points(cues: object) -> None:
+    episode = show_episode_with_cues(cues)
+
+    assert list(make_service("bad-company", kind="show").get_chapters(episode)) == []
+
+
+def test_get_chapters_is_empty_for_a_programme_resolved_video() -> None:
+    service = make_service("CO1211V001S00", FakeResponse(payload=program_payload()))
+    [episode] = service.get_titles()
+
+    chapters = service.get_chapters(episode)
+
+    assert isinstance(chapters, Chapters)
+    assert list(chapters) == []
 
 
 def test_artwork_is_populated_across_search_show_movie_and_direct_episode() -> None:

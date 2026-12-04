@@ -27,7 +27,10 @@ User setup: [README](../README.md#aubc).
    `hls_tracks` picks the first group present from `("hls-latest", "hls")` and the highest key present, signs the URL via `sign_manifest_url` (`endpoints.signer`), and calls `HLS.from_url`.
    When `captions["src-vtt"]` is set, it marks an existing matching WebVTT `Subtitle` as `cc = True` or adds a new `Subtitle` (`warn_only=True`).
 4. **Licence.** `get_widevine_license` fetches a fresh DRM key with `drm_customdata` (the key expires about a minute after issue), posts the challenge to `endpoints.licence` with the key in the `customdata` header and `allow_redirects=False`, so a redirect is a refused licence instead of a key sent to another host, and returns the response bytes.
-5. **Chapters.** `get_chapters` returns an empty `Chapters()` collection.
+5. **Chapters.** `catalogue_episode` keeps each catalogue item's `cuePoints` list in `Episode.data["cue_points"]`.
+   `get_chapters` maps each cue's `start`, whole seconds, to a chapter: `recap` to Recap, `opening-credits` to Intro, and `end-credits` to Credits.
+   It skips other types, non-integer or negative starts, and a repeated start, and returns an empty `Chapters()` without cue points.
+   The programme reply has no `cuePoints`, so a `video` URL resolved through `titles_from_program` gets no chapters.
 6. **Search.** `search` runs without login (`ANONYMOUS_SEARCH = True`), queries `endpoints.search` with `keyword`, keeps `show` and `video` entities whose `_links` resolve to URLs accepted by `parse_title_url`, deduplicates URLs, and yields `SearchResult` items whose `id_` is the full `iview.abc.net.au` URL (#149).
 
 ## Title references

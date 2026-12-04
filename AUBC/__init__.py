@@ -24,7 +24,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Subtitle, Tracks, Video
+from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
 from AUBC.pairing import DevicePairing, LinkedAccount
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
@@ -54,6 +54,9 @@ class AUBC(Service):
         r"^(?:Series\s+|S)(?P<season>\d+)(?:\s+(?:Ep(?:isode)?|E)\s*(?P<number>\d+))?(?:\s+(?P<name>.+))?$",
         re.IGNORECASE,
     )
+    CHAPTER_NAMES = {"recap": "Recap", "opening-credits": "Intro", "end-credits": "Credits"}
+    # The core's chapter timestamps stop at 99:59:59.999.
+    CHAPTER_LIMIT_SECONDS = 100 * 60 * 60
 
     @staticmethod
     @click.command(name="AUBC", short_help="https://iview.abc.net.au", help=__doc__)
@@ -467,6 +470,7 @@ class AUBC(Service):
             preferred_types=("thumb", "thumb-titled", "portrait-titled", "portrait"),
             preferred_sources=("video",),
         ) or optional_https_url(item.get("thumbnail"))
+        cue_points = item.get("cuePoints")
         resolved_series_cover = series_cover_url or self._catalogue_image(
             item.get("images"),
             preferred_types=("portrait-titled", "portrait", "thumb-titled", "thumb"),
@@ -480,7 +484,11 @@ class AUBC(Service):
             number=number,
             name=unescape(name) if name else None,
             language=Language.get("en-AU"),
-            data=with_artwork(cover_url=episode_cover_url, series_cover_url=resolved_series_cover),
+            data=with_artwork(
+                {"cue_points": cue_points} if isinstance(cue_points, list) else None,
+                cover_url=episode_cover_url,
+                series_cover_url=resolved_series_cover,
+            ),
             description=description,
         )
 
@@ -693,4 +701,18 @@ class AUBC(Service):
         return urlunsplit((*parsed_manifest[:3], urlencode(manifest_query), parsed_manifest.fragment))
 
     def get_chapters(self, title: Title_T) -> Chapters:
-        return Chapters()
+        cue_points = title.data.get("cue_points") if isinstance(title.data, dict) else None
+        if not isinstance(cue_points, list):
+            return Chapters()
+        names_by_ms: dict[int, str] = {}
+        for cue in cue_points:
+            if not isinstance(cue, dict) or not isinstance(cue.get("type"), str):
+                continue
+            name = self.CHAPTER_NAMES.get(cue["type"])
+            start = cue.get("start")
+            # iview sends whole seconds; bool is an int subclass and is not a time.
+            if name is None or type(start) is not int or not 0 <= start < self.CHAPTER_LIMIT_SECONDS:
+                continue
+            names_by_ms.setdefault(start * 1000, name)
+        # Sorted, so a cue at 0 lands before Chapters adds its own unnamed Chapter(0).
+        return Chapters(Chapter(ms, name) for ms, name in sorted(names_by_ms.items()))
