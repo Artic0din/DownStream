@@ -591,8 +591,69 @@ def test_a_run_redacts_credentials_before_saving_a_failure(tmp_path, monkeypatch
     assert "example-sensitive-value" not in (tmp_path / "runs" / f"{run.id}.log").read_text()
     assert sync.read_inbox()["items"][0]["message"] == "X-Secret-Key: ***"
     assert sent == ["X-Secret-Key: ***"]
-    assert card["cause"].endswith("access_token=***&language=en")
+    assert card["cause"] == "GET https://provider.invalid/play"
     assert card["detail"] == "Authorization: Bearer ***"
+
+
+def test_a_signed_url_keeps_no_query_in_a_run_or_what_it_tells(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    error = "403 Client Error: Forbidden for url: https://cdn.example/seg.mp4?hdnea=fixture"
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", "S02E05")
+    run.say(error)
+    sync.trace(error)
+    run.finish("failed", error, f"Unshackle said: {error}")
+    sent = []
+    monkeypatch.setattr(sync, "deliver", lambda settings, level, title, message, details=None: sent.append(message) or True)
+    sync.notify({}, "error", "Failed", error)
+    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    log = (tmp_path / "runs" / f"{run.id}.log").read_text()
+    for text in (log, card["cause"], card["detail"], sync.read_inbox()["items"][0]["message"], *sent):
+        assert "hdnea" not in text and "fixture" not in text and "https://cdn.example/seg.mp4" in text
+
+
+def test_a_long_failure_line_is_cleaned_before_it_is_cut(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    line = "ProxyError: " + "x" * 450 + " http://user:" + "hdnea-fixture" * 20 + "@proxy.example:8080/seg.mp4?hdnea=fixture"
+    cause = sync.job_cause({"status": "failed", "error_message": "failed", "log": [line]})
+    assert cause.startswith("ProxyError: xxx") and "hdnea" not in cause and "fixture" not in cause
+
+
+def test_a_long_debug_job_line_is_cleaned_before_it_is_cut(tmp_path, monkeypatch):
+    import contextlib
+
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "DEBUG", True)
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual")
+    error = "x" * 1400 + " http://user:" + "hdnea-fixture" * 40 + "@proxy.example:8080/seg.mp4?hdnea=fixture"
+
+    class Serve:
+        name = ""
+
+        def download(self, payload):
+            return "job"
+
+        def job(self, job_id):
+            return {"status": "failed", "error_message": error}
+
+        def cancel(self, job_id):
+            pass
+
+    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    monkeypatch.setattr(sync, "download_slot", lambda name, active_run: contextlib.nullcontext())
+    with pytest.raises(sync.JobFailed):
+        sync.run_job({}, run, poll=0)
+    log = (tmp_path / "runs" / f"{run.id}.log").read_text()
+    assert "debug · job: " in log and "hdnea" not in log and "fixture" not in log
+
+
+def test_a_sign_in_link_keeps_its_query(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "DSNP"}, "auto")
+    message = "Open https://example.invalid/activate?code=PAIR-CODE&device=tv and approve it"
+    run.set_approval({"message": message})
+    assert sync.EpisodeRun.approvals() == [{"run": run.id, "service": "DSNP", "message": message}]
+    setup, _ = sync._transient_authentication_setup({"service": "DSNP", "backend": ""}, {"approval": {"message": message}})
+    assert setup["approval"] == {"message": message}
 
 
 def test_log_in_inside_an_ordinary_word_is_not_a_login_failure():
@@ -3788,7 +3849,7 @@ def test_a_network_error_never_shows_a_discord_webhook_token(tmp_path, monkeypat
     assert sync.no_credentials("unreachable at http://admin:hunter2@sonarr:8989") == "unreachable at http://***@sonarr:8989"
     # a raw @ in the password: masked through the last @ before the host, not the first
     assert sync.no_credentials("at http://admin:pa@ss@sonarr:8989/api") == "at http://***@sonarr:8989/api"
-    assert sync.no_credentials("http://sonarr/api?mail=a@b and https://u:p@h") == "http://sonarr/api?mail=a@b and https://***@h"  # a query is not a password
+    assert sync.no_credentials("http://sonarr/api?mail=a@b and https://u:p@h") == "http://sonarr/api and https://***@h"  # a query is not a password
     assert sync.no_credentials("http://user:sec#r?t@proxy:8080") == "http://***@proxy:8080"  # nor stop at a raw # or ?
     # an @ in the query too: the password mask takes the ?, so the diagnostic hides what follows as the query
     from unshacklarr import web

@@ -1273,6 +1273,19 @@ def test_direct_invalid_field(tmp_path, field, value):
         replace(direct_request(None), **{field: value}).to_normalized_request(tmp_path)
 
 
+def test_direct_title_and_label_keep_a_harmless_query(tmp_path):
+    title = "https://provider.example/show/abc?language=en"
+    label = "Extras from https://provider.example/watch?v=abc"
+    request = replace(direct_request(None), title_id=title, items=(jobs.DirectItemRequest("0", None, label),))
+    normalized = request.to_normalized_request(tmp_path)
+    assert (normalized.title_id, normalized.items[0].label) == (title, label)
+
+
+def test_a_refusal_message_keeps_no_signed_query():
+    refused = jobs.Refused("invalid_request", "Unshackle: HTTP 403 for url: https://cdn.example/seg.mp4?hdnea=fixture")
+    assert refused.message == "Unshackle: HTTP 403 for url: https://cdn.example/seg.mp4"
+
+
 def test_direct_path_symlink_and_traversal(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(tmp_path)

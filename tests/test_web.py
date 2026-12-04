@@ -2054,7 +2054,7 @@ def test_browser_response_errors_redact_sensitive_detail():
 const tr = (text) => text;
 ''' + function + r'''
 const privateValue = "not-for-display-123";
-const body = `Wrong password: retry\nGET /callback?access_token=${privateValue}\nX-Secret-Key: ${privateValue}\nhttp://:${privateValue}@example.invalid`;
+const body = `Wrong password: retry\nGET /callback?access_token=${privateValue}\nDetached ?token=${privateValue} &api-key=${privateValue}\nhttps://example.com:8443?email=a@b&sig=${privateValue}\nhttps://example.com:8443?a@private.test\nhttp://u:p@host?mail=a@private.test/path\nhttp://user:sec?r=t@proxy:8080/path\nX-Secret-Key: ${privateValue}\nhttp://:${privateValue}@example.invalid`;
 const response = { status: 401, statusText: "Unauthorized", text: async () => body };
 responseError(response).then((error) => console.log(JSON.stringify({
   message: error.message,
@@ -2068,7 +2068,12 @@ responseError(response).then((error) => console.log(JSON.stringify({
     result = json.loads(run.stdout)
     assert result["privateValue"] not in result["message"]
     assert result["privateValue"] not in result["detail"]
-    assert "access_token=***" in result["detail"]
+    assert "GET /callback\n" in result["detail"]
+    assert "token=***" in result["detail"]
+    assert "api-key=***" in result["detail"]
+    assert "sig=" not in result["detail"]
+    assert "private.test" not in result["detail"]
+    assert "http://***@proxy:8080/path" in result["detail"]
     assert "X-Secret-Key: ***" in result["detail"]
     assert "http://***@example.invalid" in result["detail"]
     assert result["control"].startswith("Wrong password: retry")
@@ -2087,7 +2092,11 @@ const tr = (text) => text;
 ''' + function + r'''
 const body = "//" + ":".repeat(100000);
 const response = { status: 500, statusText: "Error", text: async () => body };
-responseError(response).then((error) => console.log(error.detail.length));
+const dots = "a?" + ".".repeat(16000) + "a";
+Promise.all([
+  responseError(response),
+  responseError({ status: 500, statusText: "Error", text: async () => dots }),
+]).then(([error]) => console.log(error.detail.length));
 '''
     run = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=1)
     assert run.returncode == 0, run.stderr
@@ -13582,7 +13591,7 @@ def test_cdm_api_masks_config_credentials_in_device_test_errors(tmp_path, monkey
     masked = (
         "Rejected [***] [***] [***]. Upstream rejected ***. "
         "Rejected *** with *** using *** *** *** *** https://***@cdm.invalid "
-        "for tv_sl3000 k19.prd v1.k19 at-1. GET https://cdm.invalid/playready?key=***."
+        "for tv_sl3000 k19.prd v1.k19 at-1. GET https://cdm.invalid/playready."
     )
     conf = tmp_path / "unshackle.yaml"
     prefix = "dl: {}\n---\n" if config_shape == "multiple" else ""
@@ -13681,18 +13690,19 @@ def test_cdm_api_masks_single_char_rotated_credentials(tmp_path, monkeypatch, so
 
 
 @pytest.mark.parametrize(("credential", "error", "masked"), [
-    ("q7", "GET https://[::1]/playready?key=%71%37.", "GET https://[::1]/playready?key=***."),
-    ("q7", "GET https://[::1]:8786/playready?key=%71%37.", "GET https://[::1]:8786/playready?key=***."),
+    ("q7", "GET https://[::1]/playready?key=%71%37.", "GET https://[::1]/playready."),
+    ("q7", "GET https://[::1]:8786/playready?key=%71%37.", "GET https://[::1]:8786/playready."),
     ("q7", "GET https://[::1]/%71%37/playready.", "GET https://[::1]/***/playready."),
     (
         "q7",
         "GET https://user:pass@[::1]/playready?key=%71%37.",
-        "GET https://***@[::1]/playready?key=***.",
+        "GET https://***@[::1]/playready.",
     ),
-    ("secret", "GET https://[::1]/playready?key=%73%65%63%72%65%74.", "GET https://[::1]/playready?key=***."),
-    ("q7", "[https://[::1]:8786/playready?key=%71%37]", "[https://[::1]:8786/playready?key=***]"),
-    ("q7", "[https://cdm.invalid/playready?key=%71%37].", "[https://cdm.invalid/playready?key=***]."),
-], ids=["query", "port", "path", "userinfo", "prose", "bracketed-ipv6", "bracketed-hostname"])
+    ("secret", "GET https://[::1]/playready?key=%73%65%63%72%65%74.", "GET https://[::1]/playready."),
+    ("q7", "GET https://cdm.invalid/playready?hdnea=fixture.", "GET https://cdm.invalid/playready."),
+    ("q7", "[https://[::1]:8786/playready?key=%71%37]", "[https://[::1]:8786/playready]"),
+    ("q7", "[https://cdm.invalid/playready?key=%71%37].", "[https://cdm.invalid/playready]."),
+], ids=["query", "port", "path", "userinfo", "prose", "signed", "bracketed-ipv6", "bracketed-hostname"])
 def test_cdm_api_masks_url_credentials_in_prose(tmp_path, monkeypatch, credential, error, masked):
     from aiohttp import web as aiohttp_web
     from aiohttp.test_utils import TestClient, TestServer
@@ -13738,14 +13748,14 @@ def test_cdm_diagnostic_paths_mask_short_credentials(tmp_path, monkeypatch, sour
     cdm.add(*paths[1:], "tv_sl3000.prd", b"PRD")
     error = (
         "Rejected [q4] [z82] [at]. Upstream rejected q4. "
-        "GET https://cdm.invalid/playready?key=q7. "
+        "GET https://cdm.invalid/playready?key=q7&hdnea=fixture. "
         "GET https://cdm.invalid/%61%74/?key=%71%37#%71%34! "
         "While testing for tv_sl3000 and /at/."
     )
     masked = (
         "Rejected [***] [***] [***]. Upstream rejected ***. "
-        "GET https://cdm.invalid/playready?key=***. "
-        "GET https://cdm.invalid/***/?key=***#***! "
+        "GET https://cdm.invalid/playready. "
+        "GET https://cdm.invalid/***/! "
         "While testing for tv_sl3000 and /***/."
     )
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)

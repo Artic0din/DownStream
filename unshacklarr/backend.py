@@ -333,7 +333,7 @@ class Local:
                 raise UnshackleError(f"Could not ask Unshackle where its files are with {python} ({no_credentials(e)}). Check the Unshackle command in Settings › Connections › Unshackle, then try again.") from e
             lines = out.stdout.rstrip("\n").split("\n")[-6:]  # its first line is empty with no unshackle.yaml yet
             if out.returncode or len(lines) != 6:
-                raise UnshackleError(f"Could not ask Unshackle where its files are: {out.stderr.strip()[-300:]}")
+                raise UnshackleError(f"Could not ask Unshackle where its files are: {no_credentials(out.stderr.strip())[-300:]}")
             cached = self._paths = (command, dict(zip(("config", "cookies", "wvds", "prds", "temp", "cache"), map(Path, lines))))
         return cached[1]
 

@@ -43,7 +43,7 @@ import yaml
 from aiohttp import web
 
 from unshacklarr import __version__, cdm, cookies, files, i18n, jobs, offsite, options, servicecheck
-from unshacklarr.files import CREDENTIALS, PRIVATE, no_credentials, read_json, write_atomic
+from unshacklarr.files import CREDENTIALS, PRIVATE, mask_credentials, no_credentials, read_json, strip_url_secrets, write_atomic
 from unshacklarr import sync as sonarr_sync  # the schedule shows the very downloads the sync will ask for
 from unshacklarr.backend import UnshackleError
 
@@ -7375,8 +7375,9 @@ def mask_passwords(text: str) -> str:
 
 
 def scrubbed(text: str, hosts: set[str] = frozenset()) -> str:
-    text = no_credentials(mask_passwords(text))  # mask_passwords first, while a password that took a ? or # can still be seen
+    text = mask_credentials(mask_passwords(text))  # mask_passwords first, while a password that took a ? or # can still be seen
     text = SECRET_LIKE[0][0].sub(SECRET_LIKE[0][1], text)  # URL queries first: an address in a URL's path takes its "//"
+    text = strip_url_secrets(text, query_placeholder="?…")
     text = SECRET_LIKE[-1][0].sub(SECRET_LIKE[-1][1], text)  # then e-mail addresses: masking their domain would leave the name
     for host in sorted(hosts, key=len, reverse=True):  # before the token rule: a long host label would hide the rest
         name = re.escape(host)

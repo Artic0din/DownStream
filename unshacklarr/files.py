@@ -27,23 +27,102 @@ def shared_or_private(folder: Path) -> int:
 
 
 CREDENTIALS = re.compile(r"//[^/\s]+@")  # http://user:password@host, through the last @ before a path: a password may hold @, ? or #
+CREDENTIALS_WITH_REST = re.compile(r"//([^/\s]+)@((?:[^\s\"<>\\]|\\(?!\"))*)")
 
 
 SENSITIVE_QUERY = re.compile(
-    r"([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)=)[^&#\s]+",
+    r"([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)=)([^&#\s\"<>]+)",
     re.IGNORECASE,
 )
 SENSITIVE_HEADER = re.compile(
     r"\b(Authorization:[ \t]*(?:Bearer|Basic)[ \t]+|(?:X-Api-Key|X-Secret-Key|Api-Key):[ \t]*)\S+|\b((?:Set-)?Cookie:)[ \t]*[^\r\n]+",
     re.IGNORECASE,
 )
+# a query after anything (an absolute URL, a relative one as in "url: /seg.mp4?...", a JSON-escaped one, a bare file
+# name), never the ? ending a sentence; a fragment after a path, or one that carries a value. Strictly linear on any text
+URL_QUERY = re.compile(r"(?<=\S)\?(?:[^\s\"<>\\]|\\(?!\"))+")
+URL_FRAGMENT = re.compile(r"(?<![^\s\"<>#])([^\s\"<>#]+)(#(?:[^\s\"<>\\]|\\(?!\"))*)")
+
+
+def _mask_userinfo(match: re.Match[str]) -> str:
+    seg = match.group(0)[2:-1]
+    before_q, sep, _ = seg.partition("?")
+    if sep and "@" not in before_q and (":" not in before_q or before_q.startswith("[")):
+        return match.group(0)
+    return "//***@"
+
+
+def _mask_userinfo_public(match: re.Match[str]) -> str:
+    seg, after = match.group(1), match.group(2)
+    before_q, sep, after_q = seg.partition("?")
+    if sep:
+        if "@" not in before_q and (":" not in before_q or before_q.startswith("[")):
+            return match.group(0)
+        head = after.split("?", 1)[0]
+        host, colon, port = before_q.rpartition(":")
+        is_host_port = bool(colon and port.isdigit() and "." in host)
+        if is_host_port or ("@" in before_q and "=" in after_q) or "&" in head or "=" in head:
+            return "//***" + after[len(after.rstrip(".,;:!?)'\"]")):]
+    return f"//***@{after}"
+
+
+def _mask_sensitive_query(match: re.Match[str]) -> str:
+    prefix, val = match.group(1), match.group(2)
+    parens = val.count(")") - val.count("(")
+    brackets = val.count("]") - val.count("[")
+    end = len(val)
+    while end:
+        ch = val[end - 1]
+        if ch in ".,;:!?'\"":
+            end -= 1
+        elif ch == ")" and parens > 0:
+            parens -= 1
+            end -= 1
+        elif ch == "]" and brackets > 0:
+            brackets -= 1
+            end -= 1
+        else:
+            break
+    return f"{prefix}***{val[end:]}" if end else f"{prefix}***"
+
+
+def _strip_query(match: re.Match[str], placeholder: str = "") -> str:
+    token = match.group(0)
+    core = token.rstrip(".,;:!?)'\"]")
+    if not core:
+        return token
+    return placeholder + token[len(core):]
+
+
+def _strip_fragment(match: re.Match[str]) -> str:
+    prefix, frag = match.group(1), match.group(2)
+    if "/" not in prefix and "=" not in frag:
+        return match.group(0)
+    return prefix + frag[len(frag.rstrip(".,;:!?)'\"]")):]
+
+
+def mask_credentials(text) -> str:
+    """Credentials in URLs and HTTP metadata masked, the rest as written: what tells whether a value holds a secret."""
+    masked = CREDENTIALS.sub(_mask_userinfo, str(text))
+    masked = SENSITIVE_QUERY.sub(_mask_sensitive_query, masked)
+    return SENSITIVE_HEADER.sub(lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked)
+
+
+def strip_url_secrets(text: str, query_placeholder: str = "") -> str:
+    """Strip URL queries (or replace with `query_placeholder`) and sensitive fragments in linear time."""
+    if "?" in text:
+        text = URL_QUERY.sub(lambda m: _strip_query(m, query_placeholder), text)
+    if "#" in text:
+        text = URL_FRAGMENT.sub(_strip_fragment, text)
+    return text
 
 
 def no_credentials(text) -> str:
-    """A public message with credentials in URLs and HTTP metadata masked."""
-    masked = CREDENTIALS.sub("//***@", str(text))
-    masked = SENSITIVE_QUERY.sub(r"\1***", masked)
-    return SENSITIVE_HEADER.sub(lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked)
+    """A public message: credentials masked, and no URL keeps its query or a fragment that may carry a token."""
+    masked = CREDENTIALS_WITH_REST.sub(_mask_userinfo_public, str(text))
+    masked = SENSITIVE_QUERY.sub(_mask_sensitive_query, masked)
+    masked = SENSITIVE_HEADER.sub(lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked)
+    return strip_url_secrets(masked)
 
 
 PRIVATE_QUERY_KEY = re.compile(
@@ -55,7 +134,7 @@ PRIVATE_QUERY_KEY = re.compile(
 def display_argument(value: str) -> str:
     if PRIVATE_QUERY_KEY.search(unquote(value)):
         return "***"
-    return no_credentials(value)
+    return mask_credentials(value)
 
 
 def read_json(path: Path, empty, strict: bool = False, invalid_raises: bool = False):

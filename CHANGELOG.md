@@ -8,6 +8,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Security
 
+- **Error messages drop the query of every web address.** A signed media link such as `seg.mp4?hdnea=…` reached the
+  run history, the inbox and notifications. Sign-in and device approval links keep theirs.
 - **Signing in through a reverse proxy is changed with the password only.** A session alone could turn it on for any
   address, and that access would have outlived a new password.
 - **Wrong passwords are counted per IPv6 network (/64).** A client could get a fresh limit with each address of its

@@ -23,7 +23,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from unshacklarr.files import no_credentials, shared_or_private, write_atomic
+from unshacklarr.files import mask_credentials, no_credentials, shared_or_private, write_atomic
 
 NAME = re.compile(r"[A-Za-z0-9][\w.@ -]{0,150}")  # device names as seen: letters, digits, _ . - @ and spaces
 SERVICE = re.compile(r"[A-Za-z0-9][\w-]{0,39}")
@@ -289,7 +289,7 @@ def _config_secrets(config: dict) -> set[str]:
             for key, child in item.items():
                 name = squash(key)
                 if (auth_schema and name in ("type", "headername", "method")
-                        and isinstance(child, str) and no_credentials(child) == child):
+                        and isinstance(child, str) and mask_credentials(child) == child):
                     continue
                 pending.append((child, collect_all or credential_field(key), name == "auth"))
         elif isinstance(item, list):
@@ -348,11 +348,11 @@ def _contains_secret(text: str, secrets: set[str]) -> bool:
 
 
 def _has_secret(text: str, secrets: set[str]) -> bool:
-    return _contains_secret(text, secrets) or no_credentials(text) != text
+    return _contains_secret(text, secrets) or mask_credentials(text) != text
 
 
 def _mask_secrets(text: str, secrets: set[str]) -> str:
-    masked = no_credentials(text)
+    masked = mask_credentials(text)
     if text in secrets:
         return "***"
     for value in sorted((value for value in secrets if len(value) >= 4), key=len, reverse=True):
@@ -362,8 +362,8 @@ def _mask_secrets(text: str, secrets: set[str]) -> str:
 
 
 def mask_diagnostic(text: str, secrets: set[str]) -> str:
-    """Mask credentials in prose while keeping short values inside identifiers intact."""
-    masked = _mask_secrets(text, secrets)
+    """Mask credentials and strip URL queries in diagnostic prose while keeping short values inside identifiers intact."""
+    masked = no_credentials(_mask_secrets(text, secrets))
     short = sorted((value for value in secrets if 1 <= len(value) < 4), key=len, reverse=True)
     if not short:
         return masked
@@ -1071,7 +1071,7 @@ def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
             raise CdmError(f"{was} is in use: give its services another device before renaming it")
         host = str(form.get("host") or "").strip()
         old_host = str(field(old, "host") or "") if old is not None else ""
-        if host in (no_credentials(old_host), _mask_secrets(old_host, secrets)):
+        if host in (mask_credentials(old_host), _mask_secrets(old_host, secrets)):
             host = old_host
         if kind != "decrypt_labs" and not re.fullmatch(r"https?://\S+", host):
             raise CdmError("Its address: http(s)://…")

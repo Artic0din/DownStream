@@ -192,11 +192,50 @@ let current = null;
 async function responseError(response) {
   const detail = (await response.text()).trim();
   const reason = response.statusText ? `: ${response.statusText}` : "";
+  const trailOf = (s) => {
+    let i = s.length;
+    while (i > 0 && ".,;:!?)'\"]".includes(s[i - 1])) i--;
+    return s.slice(i);
+  };
   const safeDetail = detail && !/^\s*</.test(detail) ? detail
-    .replace(/\/\/[^:/@\s]*:[^/@\s]+@/g, "//***@")
-    .replace(/([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)=)[^&#\s]+/gi, "$1***")
-    .replace(/\b(Authorization:\s*(?:Bearer|Basic)\s+|(?:X-Api-Key|X-Secret-Key|Api-Key):\s*)\S+|\b((?:Set-)?Cookie:)\s*[^\r\n]+/gi,
-      (_, authorization, cookie) => `${(authorization || cookie).trimEnd()} ***`) : "";
+    .replace(/\/\/([^/\s]+)@((?:[^\s"<>\\]|\\(?!"))*)/g, (m, seg, after) => {
+      const q = seg.indexOf("?");
+      if (q >= 0) {
+        const beforeQ = seg.slice(0, q), afterQ = seg.slice(q + 1);
+        if (!beforeQ.includes("@") && (!beforeQ.includes(":") || beforeQ.startsWith("["))) return m;
+        const head = after.split("?", 1)[0];
+        const colon = beforeQ.lastIndexOf(":"), host = colon >= 0 ? beforeQ.slice(0, colon) : "", port = colon >= 0 ? beforeQ.slice(colon + 1) : "";
+        const isHostPort = host.includes(".") && /^\d+$/.test(port);
+        if (isHostPort || (beforeQ.includes("@") && afterQ.includes("=")) || head.includes("&") || head.includes("=")) {
+          return "//***" + trailOf(after);
+        }
+      }
+      return `//***@${after}`;
+    })
+    .replace(/([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)=)([^&#\s"<>]+)/gi, (_, prefix, val) => {
+      let parens = 0, brackets = 0;
+      for (const ch of val) {
+        if (ch === ")") parens++; else if (ch === "(") parens--;
+        else if (ch === "]") brackets++; else if (ch === "[") brackets--;
+      }
+      let end = val.length;
+      while (end > 0) {
+        const ch = val[end - 1];
+        if (".,;:!?'".includes(ch) || ch === '"') end--;
+        else if (ch === ")" && parens > 0) { parens--; end--; }
+        else if (ch === "]" && brackets > 0) { brackets--; end--; }
+        else break;
+      }
+      return end ? `${prefix}***${val.slice(end)}` : `${prefix}***`;
+    })
+    .replace(/\b(Authorization:[ \t]*(?:Bearer|Basic)[ \t]+|(?:X-Api-Key|X-Secret-Key|Api-Key):[ \t]*)\S+|\b((?:Set-)?Cookie:)[ \t]*[^\r\n]+/gi,
+      (_, authorization, cookie) => `${(authorization || cookie).trimEnd()} ***`)
+    .replace(/(?<=\S)\?(?:[^\s"<>\\]|\\(?!"))+/g, (t) => {
+      const trail = trailOf(t);
+      return trail.length < t.length ? trail : t;
+    })
+    .replace(/(?<![^\s"<>#])([^\s"<>#]+)(#(?:[^\s"<>\\]|\\(?!"))*)/g,
+      (m, prefix, frag) => (!prefix.includes("/") && !frag.includes("=") ? m : prefix + trailOf(frag))) : "";
   // the cause alone when the server gives one: leading with "answered HTTP 403" pushes it out of a narrow field
   const error = new Error(safeDetail ? tr(safeDetail) : tr(`DownStream answered HTTP ${response.status}${reason}. Try again.`));
   error.detail = safeDetail;

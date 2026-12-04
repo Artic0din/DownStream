@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import Literal, NamedTuple, TypeVar, cast, get_args
 from urllib.parse import quote, unquote, urlsplit
 
-from unshacklarr.files import PRIVATE, PRIVATE_QUERY_KEY, check_full_path, no_credentials, write_atomic
+from unshacklarr.files import PRIVATE, PRIVATE_QUERY_KEY, check_full_path, mask_credentials, no_credentials, write_atomic
 
 if sys.platform == "win32":
     import msvcrt
@@ -358,7 +358,7 @@ def direct_output_path(value: str | None, downloads_root: Path) -> Path:
 
 def _public_text(text: str) -> bool:
     decoded = unquote(text)
-    return no_credentials(decoded) == decoded and not re.search(
+    return mask_credentials(decoded) == decoded and not re.search(
         r"\b(?:bearer\s+|(?:password|token|secret|api[_-]?key)\s*[:=])|[\w.+-]+@[\w.-]+\.[\w.-]+", decoded, re.I
     ) and not any(re.search(r"[A-Za-z0-9_+=-]{32,}", part) for part in decoded.split("/"))
 

@@ -15,9 +15,9 @@ import responses
 import yaml
 
 from unshacklarr.backend import Unshackle, UnshackleError
-from unshacklarr.cdm import CdmError, NO_CDM, add, choose, delete, folders, read, remote_delete, remote_save, state
+from unshacklarr.cdm import CdmError, NO_CDM, add, choose, delete, folders, read, remote_delete, remote_save, remote_view, state
 from unshacklarr.cookies import CookieError, from_json, list_all, normalise, parse, save
-from unshacklarr.files import PRIVATE, no_credentials, shared_or_private, write_atomic
+from unshacklarr.files import PRIVATE, display_argument, no_credentials, shared_or_private, write_atomic
 import time
 
 
@@ -176,13 +176,103 @@ def test_public_errors_redact_sensitive_urls_and_headers():
         "Authorization: Bearer three X-Api-Key: four Cookie: session=five"
     )
     shown = no_credentials(message)
-    assert "one" not in shown and "two" not in shown and "three" not in shown and "four" not in shown and "five" not in shown
-    assert "language=en" in shown
+    assert shown == "GET https://example.invalid/path Authorization: Bearer *** X-Api-Key: *** Cookie: ***"
 
 
 def test_public_errors_redact_unshackle_secret_header():
     shown = no_credentials("X-Secret-Key: example-sensitive-value")
     assert shown == "X-Secret-Key: ***"
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("403 Client Error: Forbidden for url: https://cdn.example/seg.mp4?hdnea=fixture", "403 Client Error: Forbidden for url: https://cdn.example/seg.mp4"),
+    ("Max retries exceeded with url: /seg.mp4?hdnea=fixture (Caused by 403)", "Max retries exceeded with url: /seg.mp4 (Caused by 403)"),
+    ('{"url":"https://cdn.example/seg.mp4?hdnea=fixture","next":"y"}', '{"url":"https://cdn.example/seg.mp4","next":"y"}'),
+    ('{"url": "https:\\/\\/cdn.example\\/seg.mp4?hdnea=fixture"}', '{"url": "https:\\/\\/cdn.example\\/seg.mp4"}'),
+    ("https://cdn.example/seg.mp4?-mode=fixture&hdnea=value", "https://cdn.example/seg.mp4"),
+    ("https://cdn.example/seg.mp4?!flag=1&hdnea=fixture", "https://cdn.example/seg.mp4"),
+    ("https://cdn.example/seg.mp4?a=1)hdnea=fixture", "https://cdn.example/seg.mp4"),
+    ("https://cdn.example/seg.mp4?title=O'Connor&hdnea=fixture", "https://cdn.example/seg.mp4"),
+    ("https://[::1]#fixture", "https://[::1]"),
+    ("https://cdn.example/a,b#fixture", "https://cdn.example/a,b"),
+    ("https://cdn.example?email=a@b.example&hdnea=fixture", "https://cdn.example"),
+    ("https://[::1]?email=a@b.example&hdnea=fixture", "https://[::1]"),
+    ('{"url":"https://cdn.example/seg.mp4?token=fixture","next":"y"}', '{"url":"https://cdn.example/seg.mp4","next":"y"}'),
+    ("via http://user:1234?fixture@proxy:8080/seg.mp4?hdnea=fixture", "via http://***@proxy:8080/seg.mp4"),
+    ("(https://cdn.example/seg.mp4?hdnea=fixture).", "(https://cdn.example/seg.mp4)."),
+    ('{"issue":"#320","url":"https://cdn.example/seg.mp4#fixture"}', '{"issue":"#320","url":"https://cdn.example/seg.mp4"}'),
+    ('{"issue":"#320","url":"https://cdn.example/seg.mp4#hdnea=fixture"}', '{"issue":"#320","url":"https://cdn.example/seg.mp4"}'),
+    ("seg.mp4?hdnea=fixture was refused", "seg.mp4 was refused"),
+    ("https://cdn.example/a.m3u8#frag-fixture is gone", "https://cdn.example/a.m3u8 is gone"),
+    ("seg.mp4#hdnea=fixture is gone", "seg.mp4 is gone"),
+    ("via http://user:fixture@proxy:8080/seg.mp4?hdnea=fixture", "via http://***@proxy:8080/seg.mp4"),
+])
+def test_public_errors_drop_any_url_query_and_token_fragment(message, expected):
+    shown = no_credentials(message)
+    assert "hdnea" not in shown and "fixture" not in shown and shown == expected
+
+
+@pytest.mark.parametrize("message", [
+    "unshackle serve did not answer (no JSON): is the address right?",
+    "RTLP lists no episodes for this series: is its URL still right?\nIt is first tried at 20:00.",
+    "Is it another programme of that title? Pick it again (or is it out yet?) for episode #3",
+])
+def test_public_errors_keep_a_question_ending_prose(message):
+    assert no_credentials(message) == message
+
+
+def test_public_url_rules_are_linear():
+    from unshacklarr.files import mask_credentials
+    start = time.monotonic()
+    no_credentials("a/" * 50000 + " " + "c#" * 50000 + " " + "x" * 50000)
+    no_credentials("?" * 50000 + " a?" + "!" * 50000 + " " + "a'" * 25000)
+    mask_credentials("?token=a" + ")" * 50000)
+    assert time.monotonic() - start < 1
+    assert display_argument("http://user:1234?pass@proxy:8080") == "http://***@proxy:8080"
+    assert display_argument("http://user:pa'ss)1@proxy:8080") == "http://***@proxy:8080"
+    assert no_credentials("http://user:pa'ss)1@proxy:8080/seg.mp4?hdnea=fixture") == "http://***@proxy:8080/seg.mp4"
+    assert "secret" not in no_credentials("https://example.com:8443?email=a@b&sig=secret")
+    assert "private.test" not in no_credentials("https://example.com:8443?email=a@private.test")
+    assert "private.test" not in no_credentials("https://example.com:8443?a@private.test")
+    assert "private.test" not in no_credentials("https://example.com:008443?a@private.test")
+    assert "private.test" not in no_credentials("http://u:p@host?mail=a@private.test/path")
+    assert no_credentials("http://user:sec?r=t@proxy:8080/path") == "http://***@proxy:8080/path"
+    assert "secret" not in no_credentials("http://u:p@host?mail=a@b.com/x&sig=secret")
+
+
+def test_local_paths_error_redacts_long_signed_query_before_slicing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unshacklarr import backend
+    local = backend.Local(tmp_path / "serve.log")
+    monkeypatch.setattr(backend, "unshackle_python", lambda cmd: ("python", None))
+    long_stderr = "failed at https://cdn.example/seg.mp4?hdnea=" + ("x" * 400)
+    monkeypatch.setattr(backend.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=long_stderr))
+    with pytest.raises(backend.UnshackleError) as exc:
+        local.paths("unshackle")
+    assert "hdnea" not in str(exc.value) and "xxxx" not in str(exc.value) and "https://cdn.example/seg.mp4" in str(exc.value)
+
+
+def test_a_displayed_argument_keeps_a_harmless_query():
+    assert display_argument("https://provider.example/show?language=en") == "https://provider.example/show?language=en"
+    assert display_argument("https://provider.example/show?token=fixture") == "***"
+
+
+def test_a_remote_cdm_address_keeps_a_harmless_query():
+    from unshacklarr.files import mask_credentials, no_credentials
+    host = lambda address: remote_view({"name": "remote", "type": "widevine", "host": address})["host"]
+    assert host("https://cdm.example/api?language=en") == "https://cdm.example/api?language=en"
+    assert host("https://cdm.example/api?token=fixture") == "https://cdm.example/api?token=***"
+    assert host("https://cdm.example/api?token=)fixture-secret") == "https://cdm.example/api?token=***"
+    assert mask_credentials("(https://cdm.example/api?token=fixture)") == "(https://cdm.example/api?token=***)"
+    assert mask_credentials("http://user:1234?name=value@proxy:8080") == "http://***@proxy:8080"
+    assert display_argument("http://user:1234?part=fixture@proxy:8080") == "http://***@proxy:8080"
+    assert no_credentials("https://cdn.example/seg.mp4?ids[]=1&hdnea=fixture") == "https://cdn.example/seg.mp4"
+    for prefix in (";", ",", "'"):
+        assert no_credentials(f"https://cdn.example/seg.mp4?{prefix}hdnea=fixture") == "https://cdn.example/seg.mp4"
+    assert no_credentials("https://cdn.example/o'neill/seg.mp4#token=secret") == "https://cdn.example/o'neill/seg.mp4"
+    assert no_credentials("[https://cdn.example/seg.mp4#token=secret]") == "[https://cdn.example/seg.mp4]"
+    from unshacklarr import cdm
+    assert cdm.mask_diagnostic("abcd?efgh", {"abcd?efgh"}) == "***"
 
 
 def test_cookie_files_are_read_saved_and_kept_in_their_folder(tmp_path):
@@ -672,7 +762,7 @@ def test_local_serve_startup_error_redacts_credentials(tmp_path, monkeypatch):
         local.start(broken_command(tmp_path))
     message = str(err.value)
     assert "super-secret" not in message and "tok123" not in message
-    assert "https://***@proxy.example/bin/python?token=***" in message
+    assert message.endswith("cannot launch https://***@proxy.example/bin/python")
     assert local.process is None
 
 
@@ -2737,7 +2827,8 @@ def test_cdm_reports_syntax_errors_in_later_yaml_documents(tmp_path):
 def test_cdm_masks_encoded_credentials_in_bare_diagnostic_urls(host):
     from unshacklarr import cdm
 
-    assert cdm.mask_diagnostic(f"https://{host}/playready?key=%71%37", {"q7"}) == f"https://{host}/playready?key=***"
+    assert cdm.mask_diagnostic(f"https://{host}/playready?key=%71%37", {"q7"}) == f"https://{host}/playready"
+    assert cdm.mask_diagnostic(f"https://{host}/playready?hdnea=fixture", set()) == f"https://{host}/playready"
 
 
 def test_cdm_masks_single_char_credentials_without_corrupting_identifiers():

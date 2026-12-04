@@ -3,7 +3,6 @@ and the tracks of the latest listed episode. Nothing is downloaded and no licenc
 cannot start a pairing, so a session that needs a person comes back as a sign-in failure (AUTH_FAILED)."""
 
 import json
-import re
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -19,10 +18,6 @@ SERIES_TRIED = 10  # series of a service tried before it is called failing: a ti
 STAGE_TIMEOUT = 120  # seconds a stage may take, however its request behaves
 STAGES = {"search": "Search", "list": "Listing", "tracks": "Tracks"}
 SIGNED_OUT = ("AUTH_FAILED", "HTTP_401")  # the session needs a person, whatever the title
-# a query after anything (an absolute URL, a relative one as in "url: /seg.mp4?...", a JSON-escaped one, a bare file
-# name) and a fragment after a path: no_credentials leaves some signed queries (?hdnea=, #320)
-URL_QUERY = re.compile(r"([^\s?#]+)\?\S*")
-URL_FRAGMENT = re.compile(r"([^\s?#]*/[^\s?#]*)#\S*|([^\s?#]+)#\S*=\S*")  # after a path, or one that carries a value
 
 _running = threading.Lock()
 
@@ -35,8 +30,7 @@ class BadReply(Exception):
 def failure(error: Exception) -> dict:
     """A failed stage as it is kept and shown: a code and a short summary, without credentials or a URL's query."""
     code = getattr(error, "error_code", "") or (f"HTTP_{error.status}" if getattr(error, "status", 0) else "ERROR")
-    scrubbed = URL_FRAGMENT.sub(lambda m: m[1] or m[2], URL_QUERY.sub(r"\1", no_credentials(error)))
-    return {"ok": False, "code": code, "message": scrubbed[:200]}
+    return {"ok": False, "code": code, "message": no_credentials(error)[:200]}
 
 
 def attempt(work):

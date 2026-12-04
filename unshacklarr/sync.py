@@ -2292,7 +2292,7 @@ def job_cause(job: dict) -> str:
         log = job.get("log")
         text = "\n".join([job.get("error_details") or "", stderr, "\n".join(map(str, log)) if isinstance(log, list) else str(log or "")])
         if found := ERROR_LINE.findall(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text[-50_000:])):
-            message = found[-1].strip()[:500]
+            message = no_credentials(found[-1].strip())[:500]
     if "Traceback (most recent call last):" in message:
         final_traceback = message.rsplit("Traceback (most recent call last):", 1)[-1]
         final_traceback = re.split(r"^Worker failed with error:", final_traceback, maxsplit=1, flags=re.M)[0]
@@ -2941,7 +2941,7 @@ def follow_job(backend, payload: dict, run: EpisodeRun | None, poll: float, job_
         if DEBUG and run and status != last_status:
             snapshot = json.dumps({k: v for k, v in job.items()
                                    if k not in ("log", "track_progress", "parameters", "approval", "action_needed", "notice", "authentication")})
-            trace("job: " + without_approval(snapshot, secret_approval_fragments)[:1500], debug=True)
+            trace("job: " + no_credentials(without_approval(snapshot, secret_approval_fragments))[:1500], debug=True)
         if status != last_status and run:
             run.raw(f"\r\x1b[2K\x1b[36m{status}\x1b[0m {job.get('current_title') or job.get('title') or ''}\r\n".encode())
             last_status = status
