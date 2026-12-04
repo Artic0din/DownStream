@@ -1000,6 +1000,77 @@ def test_get_tracks_keeps_distinct_renditions_in_a_real_mixed_cdn_manifest() -> 
     assert len(tracks.subtitles) == 1
 
 
+APPLE_AUDIO_GROUPS_MASTER = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-64",NAME="English",LANGUAGE="en",CHANNELS="2",URI="stereo-64.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="English",LANGUAGE="en",CHANNELS="2",URI="stereo-160.m3u8?cdn=vod-ap-aoc.tv.apple.com"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="English",LANGUAGE="en",CHANNELS="2",URI="stereo-160.m3u8?cdn=vod-ak-aoc.tv.apple.com"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos",NAME="English",LANGUAGE="en",CHANNELS="16/JOC",URI="atmos.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="audio-stereo-64"
+video-64.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="audio-stereo-160"
+video-160.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS="avc1.64001f,ec-3",RESOLUTION=1280x720,AUDIO="audio-atmos"
+video-atmos.m3u8
+"""
+
+
+def test_get_tracks_takes_audio_bitrate_from_the_apple_group_id() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
+    playable = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": "https://media.example.test/master.m3u8",
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=response_data({"playables": [playable]}))})
+    service = service_with(session)
+    title = SimpleNamespace(id="umc.cmc.episode-1", language=Language.get("en"))
+    manifest = HLS.from_text(APPLE_AUDIO_GROUPS_MASTER, "https://media.example.test/master.m3u8")
+
+    with patch("ATVP.HLS.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    bitrates = {track.data["hls"]["media"].group_id: track.bitrate for track in tracks.audio}
+    assert bitrates == {"audio-stereo-64": 64_000, "audio-stereo-160": 160_000, "audio-atmos": None}
+    assert len(tracks.audio) == 3
+    assert all(track.channels == 2.0 for track in tracks.audio if track.bitrate)
+    assert "cdn=vod-ap-" in next(track.url for track in tracks.audio if track.bitrate == 160_000)
+
+
+@pytest.mark.parametrize("group_id", ["audio-atmos-2448", "audio-ac3-5"])
+def test_get_tracks_reads_a_bitrate_only_from_stereo_group_ids(group_id: str) -> None:
+    track = audio_track("audio-en", None)
+    track.data["hls"] = {"media": SimpleNamespace(group_id=group_id, name="English")}
+
+    tracks = get_tracks_with([track])
+
+    assert tracks.audio[0].bitrate is None
+
+
+def test_get_tracks_keeps_distinct_audio_groups_whose_bitrate_is_unknown() -> None:
+    apple = audio_track("audio-surround-a", "vod-ap-aoc.tv.apple.com")
+    other = audio_track("audio-surround-b", "vod-ak-aoc.tv.apple.com")
+    apple.data["hls"] = {"media": SimpleNamespace(group_id="audio-surround-a", name="English")}
+    other.data["hls"] = {"media": SimpleNamespace(group_id="audio-surround-b", name="English")}
+
+    tracks = get_tracks_with([apple, other])
+
+    assert {track.data["hls"]["media"].group_id for track in tracks.audio} == {"audio-surround-a", "audio-surround-b"}
+
+
+def test_get_tracks_keeps_an_audio_bitrate_the_parser_already_set() -> None:
+    track = audio_track("audio-en", None)
+    track.bitrate = 96_000
+    track.data["hls"] = {"media": SimpleNamespace(group_id="audio-stereo-160", name="English")}
+
+    tracks = get_tracks_with([track])
+
+    assert tracks.audio[0].bitrate == 96_000
+
+
 def test_get_tracks_rejects_unentitled_content() -> None:
     playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
     session = FakeSession(

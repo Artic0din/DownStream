@@ -701,6 +701,9 @@ class ATVP(Service):
                 "is_external": True,
             }
         tracks = HLS.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        for audio in tracks.audio:
+            # Before CDN grouping: rate-less stereo groups would otherwise collapse into one alternate set.
+            audio.bitrate = audio.bitrate or self._group_bitrate(audio)
         return Tracks(self._prefer_apple_cdn(tracks), manifest_url=tracks.manifest_url)
 
     def _itunes_playback(self, playable: JsonObject) -> tuple[str, PlaybackData]:
@@ -772,6 +775,8 @@ class ATVP(Service):
                 track.descriptive,
                 track.name,
                 cls._rendition_name(track),
+                # CDN copies share a GROUP-ID; distinct renditions without a known bitrate differ only here.
+                getattr(track.data.get("hls", {}).get("media"), "group_id", None),
             )
         if isinstance(track, Subtitle):
             return (
@@ -785,6 +790,13 @@ class ATVP(Service):
                 cls._rendition_name(track),
             )
         raise TypeError(f"Apple TV+ returned an unexpected track type: {type(track).__name__}")
+
+    @staticmethod
+    def _group_bitrate(track: Audio) -> int | None:
+        """Apple's EXT-X-MEDIA has no BANDWIDTH; stereo GROUP-IDs end in the kb/s rate (`audio-stereo-160`)."""
+        media = track.data.get("hls", {}).get("media")
+        match = re.search(r"-stereo-(\d+)$", getattr(media, "group_id", None) or "")
+        return int(match[1]) * 1000 if match else None
 
     @staticmethod
     def _rendition_name(track: AnyTrack) -> str | None:
