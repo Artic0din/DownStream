@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 import socket
-from dataclasses import dataclass
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit

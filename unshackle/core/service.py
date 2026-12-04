@@ -16,10 +16,10 @@ from requests.adapters import HTTPAdapter, Retry
 from rich.padding import Padding
 from rich.rule import Rule
 
-from unshackle.core.cacher import Cacher
-from unshackle.core.config import config
 from unshackle.core.approval import ApprovalNotice, format_approval_expiry
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState, AuthMethod
+from unshackle.core.cacher import Cacher
+from unshackle.core.config import config
 from unshackle.core.console import console, prompt_user, publish_authentication, show_approval, show_qr
 from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
