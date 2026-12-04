@@ -15,6 +15,7 @@ from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.audio import Audio
 from unshackle.core.tracks.chapter import Chapter
 from unshackle.core.tracks.chapters import Chapters
+from unshackle.core.tracks.subtitle import Subtitle
 from unshackle.core.tracks.tracks import Tracks, at_resolution, select_videos
 from unshackle.core.tracks.video import HDR10_RANGES, HYBRID_BASE_RANGES, Video
 from unshackle.core.utilities import (
@@ -27,6 +28,7 @@ from unshackle.core.utilities import (
     orig_token,
     plain_subtitle_tags,
     resolve_sort_langs,
+    sdh_mode_filter,
 )
 
 log = logging.getLogger("download")
@@ -97,6 +99,7 @@ class TrackSelection:
     require_subs: list[str]
     forced_subs: bool
     forced_subs_only: bool
+    sdh_mode: str
     exact_lang: bool
     video_only: bool
     audio_only: bool
@@ -112,6 +115,23 @@ class TrackSelection:
     worst: bool
     best_available: bool
     generate_dv: bool
+
+    def rejects_caption(self, caption: Subtitle, title: Title_T) -> bool:
+        """Whether ``sdh_mode: instead`` drops an extracted Closed Caption that the subtitle selection leaves out.
+
+        It goes under -fso, under a -sl exclusion of its language, and when -sl picks another variant over it.
+        """
+        if self.forced_subs_only:
+            return True
+        excluded = resolve_sort_langs(self.s_lang_excl, title.language, exact=self.exact_lang)
+        if excluded and matched_language_tags(excluded, [caption.language], self.exact_lang, every_variant=True):
+            return True
+        if not self.s_lang or "all" in self.s_lang:
+            return False
+        s_lang = resolve_sort_langs(self.s_lang, title.language, exact=self.exact_lang)
+        return str(caption.language) not in plain_subtitle_tags(
+            s_lang, [*title.tracks.subtitles, caption], self.exact_lang
+        )
 
     def select(self, title: Title_T, subtitles_unsupported: bool) -> Kept | Skip:
         """Narrow title.tracks to the tracks the flags ask for, or return the reason to skip the title.
@@ -184,6 +204,7 @@ class TrackSelection:
                     t.language
                     for t in title.tracks.subtitles
                     if (t.forced if self.forced_subs_only else self.forced_subs or not t.forced)
+                    and (self.sdh_mode != "off" or not (t.sdh or t.cc))
                 ],
             ),
         ):
@@ -448,6 +469,9 @@ class TrackSelection:
                             return Skip(gate_failure)
 
                 fsl = resolve_sort_langs(self.forced_s_lang, title.language, exact=self.exact_lang)
+                if keep_subtitles and self.sdh_mode == "off":
+                    # before -sl picks a variant, so it falls back to a plain track, not an SDH or CC one it then drops
+                    title.tracks.select_subtitles(sdh_mode_filter(self.sdh_mode, title.tracks.subtitles))
                 if keep_subtitles and s_excl_r:
                     # applies to forced subs too: an excluded language is unwanted in any form
                     drop = matched_language_tags(
@@ -502,6 +526,7 @@ class TrackSelection:
                             every_variant=True,
                         )
                         title.tracks.select_subtitles(lambda x: not (x.forced and str(x.language) in drop))
+                    title.tracks.select_subtitles(sdh_mode_filter(self.sdh_mode, title.tracks.subtitles))
                     if self.forced_subs_only:
                         title.tracks.select_subtitles(lambda x: x.forced)
                         if not title.tracks.subtitles:

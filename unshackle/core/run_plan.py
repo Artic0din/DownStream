@@ -14,7 +14,7 @@ from unshackle.core.downloaders import parse_speed_limit
 from unshackle.core.providers.anilist import parse_anilist_ref
 from unshackle.core.providers.tvdb import SEASON_TYPES
 from unshackle.core.remote_protocol import APIErrorCode, SessionCreate
-from unshackle.core.utilities import inherited_exclusions, kind_only_conflict, partition_exclusions
+from unshackle.core.utilities import SDH_MODES, inherited_exclusions, kind_only_conflict, partition_exclusions
 
 ID_PROVIDER_KEYS = {"tmdb": "tmdb_api_key", "tvdb": "tvdb_api_key", "omdb": "omdb_api_key"}
 PLAN_API_NAMES = {**DL_OPTION_API_NAMES, "cdm_name": "cdm", "server": "remote"}
@@ -118,6 +118,9 @@ def check_options(params: Mapping[str, Any]) -> None:
     tvdb_order = (params.get("tvdb_order") or config.tvdb_order or "").lower()
     if tvdb_order and tvdb_order not in SEASON_TYPES:
         raise PlanError(f"tvdb_order must be one of {', '.join(SEASON_TYPES)}, not {tvdb_order!r}")
+    sdh_mode = params.get("sdh_mode") or config.subtitle.get("sdh_mode", "in_addition")
+    if sdh_mode not in SDH_MODES:
+        raise PlanError(f"subtitle.sdh_mode must be one of {', '.join(SDH_MODES)}, not {sdh_mode!r}")
     if params.get("enrich") and not any(params.get(k) for k in ("tmdb_id", "imdb_id", "tvdb_id", "anilist_id")):
         raise PlanError("--enrich requires --tmdb, --imdb, --tvdb, or --anilist to provide a metadata source.")
     if params.get("sample") and params.get("include_sample"):

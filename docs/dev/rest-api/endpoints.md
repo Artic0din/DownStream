@@ -469,6 +469,7 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `forced_subs` | boolean | `false` | Include forced subtitles. |
 | `forced_subs_only` | boolean | `false` | Download forced subtitles and no other subtitle; implies `forced_subs`. Not valid with `no_subs`, `video_only`, `audio_only` or `chapters_only`. |
 | `forced_s_lang` | string[] | `[]` | Forced subtitle language(s); implies `forced_subs`. |
+| `sdh_mode` | string | `subtitle.sdh_mode`, else `in_addition` | SDH and CC subtitles: `off` drops them and skips Closed Caption extraction, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. |
 | `exact_lang` | boolean | `false` | A language tag without a region never falls back to another variant. A tag with a region is always exact. |
 | `sub_format` | string | `null` | Output subtitle format. |
 | `sub_font` | string | `null` | Font for subtitles converted to ASS; implies `sub_format` ASS. With another `sub_format` the request returns `400`. |

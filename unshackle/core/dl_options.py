@@ -57,6 +57,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "forced_subs": ApiOption(False, remote="flag"),
     "forced_subs_only": ApiOption(False),
     "forced_s_lang": ApiOption([]),
+    "sdh_mode": ApiOption(None),
     "exact_lang": ApiOption(False, remote="flag"),
     "sub_format": ApiOption(None),
     "sub_font": ApiOption(None),

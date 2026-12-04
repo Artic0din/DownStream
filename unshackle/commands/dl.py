@@ -99,7 +99,9 @@ from unshackle.core.utilities import (
     log_event,
     matching_languages,
     partition_exclusions,
+    SDH_MODES,
     resolve_sort_langs,
+    sdh_mode_filter,
     suggest_font_packages,
     time_elapsed_since,
 )
@@ -863,6 +865,12 @@ class dl:
         help="Languages wanted for forced subtitles, implies -fs. Keeps forced subs only in these languages. Prefix a value with '-' to exclude it, e.g. 'all,-es'.",
     )
     @click.option(
+        "--sdh-mode",
+        type=click.Choice(SDH_MODES),
+        default=None,
+        help="SDH and CC subtitles: 'off' drops them and skips Closed Caption extraction, 'instead' takes them in place of the plain track of their language, 'in_addition' keeps both. Default: subtitle.sdh_mode in the config, else in_addition.",
+    )
+    @click.option(
         "--exact-lang",
         is_flag=True,
         default=False,
@@ -1555,6 +1563,7 @@ class dl:
         forced_subs: bool,
         forced_subs_only: bool,
         forced_s_lang: list[str],
+        sdh_mode: str | None,
         exact_lang: bool,
         sub_format: Subtitle.Codec | str | None,
         sub_font: str | None,
@@ -1652,6 +1661,9 @@ class dl:
 
         if audio_description_only:
             audio_description = True
+
+        # check_options has refused a config value outside SDH_MODES at both front doors
+        sdh_mode = sdh_mode or config.subtitle.get("sdh_mode", "in_addition")
 
         if forced_s_lang or fsl_excl or forced_subs_only:
             # services read forced_subs from raw ctx params, so the implication must be pushed there too
@@ -1988,6 +2000,7 @@ class dl:
             require_subs=require_subs,
             forced_subs=forced_subs,
             forced_subs_only=forced_subs_only,
+            sdh_mode=sdh_mode,
             exact_lang=exact_lang,
             video_only=video_only,
             audio_only=audio_only,
@@ -2159,7 +2172,8 @@ class dl:
 
             # a plain track covers an SDH track only when it is the same variant, as -sl selects them,
             # so en-US SDH is stripped next to a plain en-GB: -sl en-US would otherwise keep only the SDH
-            if config.subtitle.get("strip_sdh", True):
+            # off drops every SDH track, so a stripped copy would only leak its cues under --no-mux
+            if config.subtitle.get("strip_sdh", True) and sdh_mode != "off":
                 plain_langs = [x.language for x in title.tracks.subtitles if not x.sdh and not x.forced]
                 for subtitle in title.tracks.subtitles:
                     if subtitle.sdh and not matching_languages(subtitle.language, plain_langs, exact=True):
@@ -2567,7 +2581,7 @@ class dl:
                         if has_decrypted:
                             self.log.info("Decrypted tracks")
 
-                if not no_subs and not service.NO_SUBTITLES and not video_only and not no_video:
+                if not no_subs and not service.NO_SUBTITLES and not video_only and not no_video and sdh_mode != "off":
                     for video_track_n, video_track in enumerate(title.tracks.videos):
                         has_manifest_cc = bool(getattr(video_track, "closed_captions", None))
                         has_eia_cc = (
@@ -2598,8 +2612,13 @@ class dl:
                                 )
                                 if cc:
                                     cc.cc = True
-                                    title.tracks.add(cc)
-                                    self.log.info(f"Extracted a Closed Caption from Video track {video_track_n + 1}")
+                                    if sdh_mode == "instead" and selection.rejects_caption(cc, title):
+                                        cc.delete()
+                                    else:
+                                        title.tracks.add(cc)
+                                        self.log.info(
+                                            f"Extracted a Closed Caption from Video track {video_track_n + 1}"
+                                        )
                                 else:
                                     self.log.info(f"No Closed Captions were found in Video track {video_track_n + 1}")
                             except OSError:
@@ -2607,6 +2626,11 @@ class dl:
                                     "Cannot extract Closed Captions as the ccextractor executable was not found..."
                                 )
                                 break
+                    # an extracted CC replaces the plain track of its language under "instead"
+                    keep_sub = sdh_mode_filter(sdh_mode, title.tracks.subtitles)
+                    for displaced in [s for s in title.tracks.subtitles if not keep_sub(s)]:
+                        displaced.delete()
+                    title.tracks.select_subtitles(keep_sub)
 
                 # Now repack the decrypted tracks
                 if progress_sink and any(getattr(t, "needs_repack", False) for t in title.tracks):
