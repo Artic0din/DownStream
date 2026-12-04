@@ -80,13 +80,22 @@ async def admit_job(data: dict[str, Any], request: web.Request | None = None) ->
     return await asyncio.to_thread(job_spec, {**data, "service": service}, server, request)
 
 
+LANGUAGE_PICKS = frozenset({"lang", "a_lang", "s_lang"})
+
+
 def job_spec(data: dict[str, Any], server: str | None, request: web.Request | None) -> JobSpec:
     """The blocking part of :func:`admit_job`, for a request with a resolved service tag; ``server`` names the
     remote server of a relayed job. The server stamps ``server_proxy``, so a client value cannot grant it."""
     data = check_parameters(data)
     service = data["service"]
-    sent = {k: v for k, v in data.items() if k not in ENVELOPE_KEYS}
-    serve_defaults = {k: v for k, v in (config.serve or {}).items() if k in DEFAULT_DOWNLOAD_PARAMS and v is not None}
+    # A null language selection is an unsent one, so it never blocks default_language.
+    sent = {k: v for k, v in data.items() if k not in ENVELOPE_KEYS and (v is not None or k not in LANGUAGE_PICKS)}
+    # The service's language and country come only from the request or that service's own config.
+    serve_defaults = {
+        k: v
+        for k, v in (config.serve or {}).items()
+        if k in DEFAULT_DOWNLOAD_PARAMS and k not in ("language", "country") and v is not None
+    }
     # A relayed job gets no local service overrides, so none of its keys may count as defaults.
     service_defaults = {} if server else service_dl_defaults(service)
     check_defaults("serve", serve_defaults, {**service_defaults, **sent}, data)
@@ -98,6 +107,9 @@ def job_spec(data: dict[str, Any], server: str | None, request: web.Request | No
         **sent,
         "client_keys": sorted(sent),
     }
+    # A relayed job counts every key as typed, so dl cannot tell that no language was chosen.
+    if server and params.get("language") and not (LANGUAGE_PICKS & sent.keys()):
+        params["lang"] = [params["language"]]
     merged = {**params, "service": service, "title_id": data["title_id"]}
     check_plan(merged)
     enforce_download_gates(merged, request)

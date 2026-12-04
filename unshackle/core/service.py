@@ -39,7 +39,7 @@ from unshackle.core.session import (
     record_requests,
 )
 from unshackle.core.title_cacher import TitleCacher
-from unshackle.core.title_source import TitleSource
+from unshackle.core.title_source import CacheIdentity, TitleSource
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
 from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.tracks.tracks import at_resolution
@@ -160,6 +160,9 @@ class Service(TitleSource):
     GEOFENCE: tuple[str, ...] = ()  # list of ip regions required to use the service. empty list == no specific region.
     GEOBLOCK: tuple[str, ...] = ()  # ip regions where the service refuses to work; everything else is allowed.
     ANONYMOUS_SEARCH: bool = False  # search() needs no login; a search then skips cookies and authenticate().
+    # The run's --language/--country, else services.<TAG>.default_language/default_country; set in __init__.
+    default_language: str | None = None
+    default_country: str | None = None
     # vault namespace override; when set, key vault read/write uses this tag instead of the service's own.
     VAULT_TAG: str | None = None
     # Auth methods the service accepts ("cookies", "credentials", "pairing"); when None the REST /services
@@ -179,7 +182,14 @@ class Service(TitleSource):
     def __init__(self, ctx: click.Context) -> None:
         console.print(Padding(Rule(f"[rule.text]Service: {self.__class__.__name__}"), (1, 2)))
 
+        # A request's --language/--country beat services.<TAG>.default_language/default_country. Every caller hands
+        # ctx.obj a config dict of its own, built per run, so writing the result into it never reaches the global
+        # config, and self.config stays the dict a loader such as lend_server_device() refills.
+        params = ctx.parent.params if getattr(ctx, "parent", None) else {}
         self.config = ctx.obj.config
+        self.default_language = params.get("language") or self.config.get("default_language")
+        self.default_country = params.get("country") or self.config.get("default_country")
+        self.config.update(default_language=self.default_language, default_country=self.default_country)
 
         self.log = logging.getLogger(self.__class__.__name__)
 
@@ -617,6 +627,28 @@ class Service(TitleSource):
             reset_cache=reset_cache,
         )
         return self.apply_title_map(titles)
+
+    def cache_identity(self) -> CacheIdentity:
+        """The cache identity of ``TitleSource``, with the resolved language and country in its region."""
+        return super().cache_identity()._replace(region=self.title_cache_region)
+
+    @property
+    def title_cache_region(self) -> str | None:
+        """The region part of the title cache key: the proxy region plus the resolved language and country.
+
+        One locale's titles never answer another's, such as ``fr``/``FR`` reading a cached ``de``/``DE`` list,
+        or language-only ``fr`` colliding with country-only ``FR`` after lowercasing.
+        """
+        if not self.default_language and not self.default_country:
+            return self.current_region
+        parts = []
+        if self.current_region:
+            parts.append(f"r-{self.current_region}")
+        if self.default_language:
+            parts.append(f"l-{self.default_language}")
+        if self.default_country:
+            parts.append(f"c-{self.default_country}")
+        return "_".join(parts)
 
     def apply_title_map(self, titles: Titles_T) -> Titles_T:
         """

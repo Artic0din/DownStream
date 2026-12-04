@@ -8,9 +8,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from unshackle.core.api import licence_cap
+from unshackle.core.api.errors import APIError, APIErrorCode
+from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.cdm.choice import drm_system
 from unshackle.core.cdm.loader import device_system
-from unshackle.core.config import config
+from unshackle.core.config import config, normalize_service_locale
 from unshackle.core.launch import load_service_config
 from unshackle.core.services import Services
 from unshackle.core.utils.collections import ci_get, merge_dict
@@ -194,9 +196,13 @@ class KeyPolicy:
         the key's value too, so a client cannot pick the server's identity back through the profile it names.
         """
         service_config = load_service_config(service)
-        block = self.service_config(service)
+        block = copy.deepcopy(self.service_config(service))
         if block:
-            merge_dict(copy.deepcopy(block), service_config)
+            try:
+                normalize_service_locale(block, f"service_config.{service}")
+            except ValueError as e:
+                raise APIError(APIErrorCode.INTERNAL_ERROR, f"This API key's {sanitize_log(str(e))}") from None
+            merge_dict(block, service_config)
             scalars = {key for key, value in block.items() if not isinstance(value, (dict, list))}
             for name, section in service_config.items():
                 if isinstance(section, dict) and name not in block:

@@ -53,7 +53,7 @@ from unshackle.core.cacher import Cacher, write_cache_file
 from unshackle.core.cdm.choice import choose_cdm, drm_system
 from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
 from unshackle.core.cdm.loader import default_device, device_system
-from unshackle.core.config import config
+from unshackle.core.config import SERVICE_LOCALE_KEYS, config
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
 from unshackle.core.drm import cbcs, custom_drm, device_licensed, real_kids, whole_file_cipher
 from unshackle.core.drm.discovery import ensure_track_drm
@@ -100,7 +100,7 @@ from unshackle.core.tunnel import (
     tunnel_proxy,
 )
 from unshackle.core.utilities import call_licence, declared_kwargs
-from unshackle.core.utils.click_types import SEASON_RANGE, ContextData
+from unshackle.core.utils.click_types import SEASON_RANGE, SERVICE_COUNTRY, SERVICE_LANGUAGE, ContextData
 from unshackle.core.utils.hdr10plus import probed_tracks
 from unshackle.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_secrets, redact_text
 from unshackle.core.utils.service_params import FLAT_DL_KEYS, cast_service_options, service_options
@@ -135,6 +135,57 @@ LIST_HANDLER_TRANSPORT_KEYS = {
     "cache",
     "dl_params",
 }
+
+
+def service_locale_option_names(service_module: Any, data: dict[str, Any]) -> set[str]:
+    """The ``language``/``country`` names a service's own click options claim on a flat request."""
+    if isinstance(data.get("service_params"), dict):
+        return set()
+    params = getattr(getattr(service_module, "cli", None), "params", ())
+    return {p.name for p in params if getattr(p, "name", None) in ("language", "country")}
+
+
+def loaded_service_locale_option_names(service: str, data: dict[str, Any]) -> set[str]:
+    """:func:`service_locale_option_names` of the service ``service``; none for a tag that does not load."""
+    if isinstance(data.get("service_params"), dict) or not ({"language", "country"} & data.keys()):
+        return set()
+    try:
+        service_module = Services.load(service)
+    except KeyError:
+        return set()
+    return service_locale_option_names(service_module, data)
+
+
+def remote_locale_option_names(info: dict, data: dict[str, Any]) -> set[str]:
+    """The ``language``/``country`` names a remote server's service options claim on a flat request."""
+    if isinstance(data.get("service_params"), dict):
+        return set()
+    names = set()
+    for attr in ("cli_params", "options"):
+        for opt in info.get(attr) or ():
+            name = opt.get("name") if isinstance(opt, dict) else None
+            if name in ("language", "country"):
+                names.add(name)
+    return names
+
+
+def request_locale(data: dict[str, Any], skip_keys: AbstractSet[str] = frozenset()) -> dict[str, str | None]:
+    """The request's ``language`` and ``country``, normalized; an invalid one is ``400 INVALID_PARAMETERS``.
+
+    A key in ``skip_keys`` belongs to the service's own flat ``--language``/``--country`` option, so a value that is
+    no locale goes to that option's parser instead. The service falls back to ``services.<TAG>.default_language`` /
+    ``default_country`` for an absent one.
+    """
+    locale: dict[str, str | None] = {}
+    for key, kind in (("language", SERVICE_LANGUAGE), ("country", SERVICE_COUNTRY)):
+        value = data.get(key)
+        try:
+            locale[key] = None if value is None or value == "" else kind.convert(value, None, None)
+        except click.BadParameter as e:
+            if key not in skip_keys:
+                raise APIError(APIErrorCode.INVALID_PARAMETERS, f"Invalid {key}: {sanitize_log(e.message)}") from None
+            locale[key] = None
+    return locale
 
 
 def load_full_cdm(service: str, profile: str | None, cdm_type: str | None = None, app_config: Any = None) -> Any | None:
@@ -181,15 +232,18 @@ def served_parent(
     proxy: str | None,
     profile: str | None = None,
     flat: AbstractSet[str] = frozenset(),
+    locale: dict[str, str | None] | None = None,
 ) -> click.Context:
     """The parent context of a served service, with the dl options of :func:`served_plan` for the request ``data``.
 
-    A dl option value that the plan refuses is a ``400 INVALID_PARAMETERS``.
+    ``locale`` is the request's :func:`request_locale`. A dl option value that the plan refuses is a
+    ``400 INVALID_PARAMETERS``.
     """
     try:
         plan = served_plan(data, proxy, profile, flat)
     except PlanError as e:
         raise APIError(APIErrorCode.INVALID_PARAMETERS, e.message) from None
+    plan.params.update(locale or {})
     return served_context(obj, plan, keys)
 
 
@@ -498,7 +552,12 @@ def relay_error(exc: Any, service: str) -> APIError:
 
 
 def relay_service(
-    data: dict[str, Any], server: str, profile: str | None, title_id: str, request: web.Request | None = None
+    data: dict[str, Any],
+    server: str,
+    profile: str | None,
+    title_id: str,
+    request: web.Request | None = None,
+    skip_locale: AbstractSet[str] = frozenset(),
 ) -> Any:
     """A RemoteService for ``data["service"]`` on a ``remote_services`` server, with this server's login files."""
     from unshackle.core.remote_service import make_remote_service
@@ -511,6 +570,7 @@ def relay_service(
         {"client_argv": relay_label(data)},
         proxy_param,
         profile,
+        locale=request_locale(data, skip_locale),
     )
     ctx = click.Context(click.Command(data["service"]), parent=parent_ctx, obj=parent_ctx.obj)
     # this process is long-lived and serves local services too, so the remote's overrides stay out of config
@@ -540,13 +600,18 @@ def refuse_stopped_relay(request: web.Request | None) -> None:
 
 
 def setup_remote_service(
-    data: dict[str, Any], server: str, profile: str | None, title_id: str, request: web.Request | None = None
+    data: dict[str, Any],
+    server: str,
+    profile: str | None,
+    title_id: str,
+    request: web.Request | None = None,
+    skip_locale: AbstractSet[str] = frozenset(),
 ) -> Any:
     """Open and authenticate a remote session and fetch its titles; the caller must close() it."""
     from unshackle.core.remote_service import RemoteError
 
     refuse_stopped_relay(request)
-    service_instance = relay_service(data, server, profile, title_id, request)
+    service_instance = relay_service(data, server, profile, title_id, request, skip_locale)
     login = RemoteLogin(caller_key(request), server, data["service"], title_id, service_instance)
     service_instance._input_bridge = login.bridge
     _remote_logins[login.id] = login
@@ -680,6 +745,7 @@ def remote_pool_key(
         sort_keys=True,
         default=str,
     )
+    locale = request_locale(data, remote_locale_option_names(info, data))
     return (
         caller_key(request),
         server,
@@ -690,6 +756,8 @@ def remote_pool_key(
         data.get("client_region"),
         bool(data.get("no_proxy")),
         options,
+        locale["language"],
+        locale["country"],
     )
 
 
@@ -796,7 +864,9 @@ async def lease_remote_service(
             if lease.error is not None:
                 raise lease.error
             if lease.service is None:
-                lease.service = await asyncio.to_thread(setup_remote_service, data, server, profile, title_id, request)
+                skip_locale = remote_locale_option_names(info, data)
+                setup = partial(setup_remote_service, skip_locale=skip_locale) if skip_locale else setup_remote_service
+                lease.service = await asyncio.to_thread(setup, data, server, profile, title_id, request)
             elif fresh_titles:
                 lease.service._titles = None
     except BaseException as exc:
@@ -932,6 +1002,7 @@ def launch_served(
             profile = None if account == "default" else account
 
     service_module = Services.load(service)
+    locale = request_locale(data, service_locale_option_names(service_module, data))
     key_config = policy.cdm_config()
     licensing = session.licensing if session else None
     client_identity = False
@@ -946,8 +1017,12 @@ def launch_served(
         def lend_server_device() -> Any:
             """The server's device, with the server's own config back in the dict the service holds as ``self.config``."""
             if service_config is not server_config:
+                # the request's language and country still beat the server's defaults
+                requested = {
+                    k: service_config.get(k) for k in SERVICE_LOCALE_KEYS if locale[k.removeprefix("default_")]
+                }
                 service_config.clear()
-                service_config.update(server_config)
+                service_config.update(server_config, **requested)
             return load_full_cdm(service, profile, None, key_config)
 
         cdm = client_device_cdm(data, session.input_bridge, lend_server_device)
@@ -1012,6 +1087,7 @@ def launch_served(
         # cache, where a session runs on a cache directory of its own.
         profile if session else None,
         SESSION_TRANSPORT_KEYS if session else frozenset(),
+        locale,
     )
 
     if purpose == SEARCH:
@@ -1500,6 +1576,7 @@ async def search_handler(data: dict[str, Any], request: web.Request | None = Non
     """Answer the request to find titles."""
     service_tag = data.get("service")
     query = data.get("query")
+    request_locale(data)
 
     if not service_tag:
         raise APIError(APIErrorCode.INVALID_INPUT, "Missing required 'service' field")
@@ -1547,11 +1624,18 @@ async def list_titles_handler(data: dict[str, Any], request: web.Request | None 
     server, info, data = await relay_target(data, request)
     normalized_service = info["tag"] if info else validate_service(service_tag, request)
     if not normalized_service:
+        request_locale(data)
         raise APIError(
             APIErrorCode.INVALID_SERVICE,
             f"Invalid or unavailable service: {service_tag}",
             details={"service": service_tag},
         )
+    request_locale(
+        data,
+        remote_locale_option_names(info, data)
+        if server and info
+        else loaded_service_locale_option_names(normalized_service, data),
+    )
 
     request_cache = RequestCache()
     lease = None
@@ -1596,11 +1680,18 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
     server, info, data = await relay_target(data, request)
     normalized_service = info["tag"] if info else validate_service(service_tag, request)
     if not normalized_service:
+        request_locale(data)
         raise APIError(
             APIErrorCode.INVALID_SERVICE,
             f"Invalid or unavailable service: {service_tag}",
             details={"service": service_tag},
         )
+    request_locale(
+        data,
+        remote_locale_option_names(info, data)
+        if server and info
+        else loaded_service_locale_option_names(normalized_service, data),
+    )
 
     request_cache = RequestCache()
     lease = None
@@ -2989,11 +3080,13 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
 
     normalized_service = validate_service(service_tag, request)
     if not normalized_service:
+        request_locale(data)
         raise APIError(
             APIErrorCode.INVALID_SERVICE,
             f"Invalid or unavailable service: {service_tag}",
             details={"service": service_tag},
         )
+    request_locale(data, loaded_service_locale_option_names(normalized_service, data))
 
     try:
         address = request.remote if request else None

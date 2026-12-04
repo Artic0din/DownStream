@@ -516,7 +516,8 @@ answers CDM calls; a plugin `cdm_type` gets no relay), `cdm_system_id` and `cdm_
 (the identity config keys the service lists in `client_config`), `plugins` (the version of each DRM plugin of the
 client and the values of the plugin device attributes that the plugin names in `device_facts`; see
 [endpoints](endpoints.md#post-apisessioncreate)), `client` (a freeform identity
-object the dashboard shows as sent), and the track-selection hints `range_`, `vcodec`,
+object the dashboard shows as sent), `language` and `country` (as on [`/api/search`](endpoints.md#post-apisearch); an invalid
+one is `400 INVALID_PARAMETERS`), and the track-selection hints `range_`, `vcodec`,
 `quality`, `best_available`, `generate_dv`, `range_fallback`, plus arbitrary service CLI options
 (`additionalProperties: true`).
 

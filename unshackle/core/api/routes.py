@@ -1098,6 +1098,16 @@ async def download(request: web.Request) -> web.Response:
                 items:
                   type: string
                 description: Language for video and audio (use 'orig' for original; a '-' prefix excludes, e.g. ["all", "-es"]) (default - ["orig"])
+              language:
+                type: string
+                nullable: true
+                description: >-
+                  Language tag the service uses, such as en-GB. Without lang, a_lang or s_lang it also selects the
+                  tracks (default - services.<TAG>.default_language)
+              country:
+                type: string
+                nullable: true
+                description: Two-letter country code the service uses, such as AU (default - services.<TAG>.default_country)
               v_lang:
                 type: array
                 items:

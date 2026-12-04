@@ -14,6 +14,17 @@ Per-service configuration, keyed by the service tag in any case (for example `EX
   `dl`, `search` and a REST API download job apply it. The other REST API routes and a `--remote` remote session do not.
 - **`title_map`**: an exact-match rename map applied to fetched titles (source name →
   desired name), so a service that names a title differently from your library still matches.
+- **`default_language`** and **`default_country`**: the language and country this service uses
+  for search, title and track listing, and downloads, such as `en-GB` and `AU`.
+  The language is a BCP 47 tag, and the country is a two-letter ISO 3166-1 code; unshackle refuses the config otherwise.
+  Quote a language YAML reads as a boolean, such as `'no'` for Norwegian.
+  An API key's own `service_config` block takes the same check.
+  The `serve:` download defaults never set them.
+  A `--language` or `--country` option on `dl` or `search`, or a `language` or `country` field on a REST API call, overrides them for that run.
+  The service reads the result as `self.default_language` and `self.default_country`, and in `self.config`.
+  One service's values never apply to another service.
+  When a download sets no `-l`, `-al` or `-sl`, `default_language` also selects the tracks, as `-l` would.
+  `--language` outranks `dl.lang` there, and `dl.lang` outranks `default_language`.
 - **`dl`**: per-service download defaults, using the same keys as the global
   [`dl`](download.md#dl) block. A service's own options go in the global `dl` block, see
   [service option defaults](download.md#service-option-defaults). Set `remote: true` to send the `dl` and `search` runs of that
@@ -49,6 +60,9 @@ services:
       "My Show: The Movie": "My Show Presents The Movie"
     preferences:
       language: ko
+  EXAMPLE2:
+    default_language: en-GB
+    default_country: GB
 ```
 
 ## `credentials`

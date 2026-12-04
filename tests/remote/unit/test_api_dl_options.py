@@ -113,6 +113,8 @@ def test_every_dl_option_reaches_dl_result():
         "no_cache",
         "cdm_name",
         "import_file",
+        "language",
+        "country",
     }
 
 

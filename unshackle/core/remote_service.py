@@ -622,6 +622,11 @@ def remote_service_params(info: dict, data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def locale_fields(params: dict[str, Any]) -> dict[str, Any]:
+    """The run's ``--language`` / ``--country`` for a server request; an unset one lets the server use its default."""
+    return {key: params[key] for key in ("language", "country") if params.get(key)}
+
+
 def make_remote_service(
     ctx: click.Context,
     server_name: str | None,
@@ -1041,7 +1046,7 @@ class RemoteService(TitleSource):
         """Search on the server, which logs in to the service itself with the login material sent here."""
         params = self.ctx.parent.params if self.ctx.parent else {}
         profile = params.get("profile")
-        data: dict[str, Any] = {"service": self.service_tag, "query": self.title_id}
+        data: dict[str, Any] = {"service": self.service_tag, "query": self.title_id, **locale_fields(params)}
         if profile:
             data["profile"] = profile
         if not self._anonymous_search:
@@ -1195,6 +1200,7 @@ class RemoteService(TitleSource):
             **login,
             **route,
             **session_request(params, self._service_params),
+            **locale_fields(params),
             "plugins": session_plugins(getattr(self.ctx.obj, "cdm_for", None) if cdm is not None else None),
         }
         if cdm is not None:
