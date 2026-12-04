@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import m3u8
 import pytest
 import requests
 import session_files
@@ -23,7 +24,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
 from unshackle.core.titles import Movie, Movies, Series
-from unshackle.core.tracks import Audio, Tracks, Video
+from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 
 
 CONFIG = {
@@ -2164,6 +2165,55 @@ def test_get_tracks_keeps_the_title_language_when_the_manifest_agrees() -> None:
 
     assert str(title.language) == "en"
     assert {str(track.language) for track in tracks.videos} == {"en"}
+
+
+# Shape of the live media playlists: the dubbing-studio card is one block at
+# the very end, after a discontinuity, with its own init maps.
+DUB_CARD_MEDIA_PLAYLIST = """#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:6
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MAP:URI="r/main/init.mp4"
+#EXTINF:6.0,
+r/main/seg-1.mp4
+#EXTINF:6.0,
+r/main/seg-2.mp4
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="r/card-DUB_CARD/init-1.mp4"
+#EXTINF:6.0,
+r/card-DUB_CARD/seg-1.mp4
+#EXT-X-MAP:URI="r/card-DUB_CARD/init-2.mp4"
+#EXTINF:6.0,
+r/card-DUB_CARD/seg-2.mp4
+#EXT-X-ENDLIST
+"""
+
+
+def test_get_tracks_drops_the_dub_card_block_from_every_track() -> None:
+    playback_url = "https://disney.playback.edge.bamgrid.com/v7/playback/ctr-regular"
+    manifest_url = "https://media.example.test/master.m3u8"
+    session = FakeSession(
+        {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
+    )
+    service = service_with(session)
+    title = Movie(id_="movie-1", service=DSNP, name="Example Movie", data={"resource_id": "movie-resource"})
+    tracks = Tracks(
+        Video(url="https://media.example.test/video.m3u8", language=Language.get("en")),
+        Audio(url="https://media.example.test/audio.m3u8", language=Language.get("en"), channels=2.0),
+        Subtitle(url="https://media.example.test/subs.m3u8", language=Language.get("en")),
+    )
+    manifest = SimpleNamespace(to_tracks=lambda **kwargs: tracks)
+    playlist = m3u8.loads(DUB_CARD_MEDIA_PLAYLIST, uri="https://media.example.test/video.m3u8")
+
+    with patch("DSNP.HLS.from_url", return_value=manifest):
+        returned = service.get_tracks(title)
+
+    assert [type(track) for track in returned] == [Video, Audio, Subtitle]
+    for track in returned:
+        kept = [segment for segment in playlist.segments if not track.OnSegmentFilter(segment)]
+        assert [segment.uri for segment in kept] == ["r/main/seg-1.mp4", "r/main/seg-2.mp4"]
+        # Unshackle fetches a map only for kept segments, so the card's maps go with them.
+        assert {segment.init_section.uri for segment in kept} == {"r/main/init.mp4"}
 
 
 def test_session_file_inside_the_repository_is_rejected() -> None:

@@ -61,6 +61,11 @@ def optional_int(value: object) -> int | None:
     return _optional_int(value, allow_str=True)
 
 
+def _is_dub_card_segment(segment: object) -> bool:
+    # Dubbed titles end every media playlist with the dubbing-studio credit card.
+    return "-DUB_CARD/" in str(getattr(segment, "uri", ""))
+
+
 def _supports_uhd_tv_scenario(cdm: object) -> bool:
     """Whether Disney+ accepted this CDM family for its licensable UHD TV path."""
 
@@ -588,6 +593,8 @@ class DSNP(Service):
         )
         self._playback[str(title.id)] = playback
         tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language)
+        for track in tracks:
+            track.OnSegmentFilter = _is_dub_card_segment
         self._align_title_language(title, tracks)
         return tracks
 

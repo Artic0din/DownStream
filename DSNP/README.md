@@ -28,7 +28,7 @@ User setup: [README](../README.md#dsnp).
    `get_titles` then fetches `page`.
    When an `episodes` container exists, `_episodes` paginates `season` (`offset`) in `_season_items`, fetches `_language` (`player_experience`) once on the first episode (#97), and returns `Series`, and otherwise `get_titles` returns `Movies` via `_playback_action(page)`, because a film page carries its playback action on `data.page.actions` while its details container lists none (#610).
 3. **Discover tracks.** `get_tracks` picks `tv-drm-ctr-h265-hdr10-atmos` when `_supports_uhd_tv_scenario` confirms PlayReady SL3000+ and `ctr-regular` otherwise (#137, #489).
-   It posts `resource_id` as `playbackId` to `playback`, caches the reply in `self._playback`, parses the `complete` `url` with `HLS.from_url` and `to_tracks`, and runs `_align_title_language` (#302) with no segment filter.
+   It posts `resource_id` as `playbackId` to `playback`, caches the reply in `self._playback`, parses the `complete` `url` with `HLS.from_url` and `to_tracks`, sets `_is_dub_card_segment` as every track's `OnSegmentFilter`, and runs `_align_title_language` (#302).
 4. **Licence.** `get_widevine_license` posts raw `challenge` bytes to `license` with `_auth_headers` and `application/octet-stream`.
    `get_playready_license` posts raw `challenge` bytes to `license_playready` with `_auth_headers`, `Content-Type` `text/xml`, `Accept`, and `SOAPAction` (#137).
 5. **Chapters.** `get_chapters` reads `editorial` markers cached in `self._playback` and maps `recap_start`, `recap_end`, `intro_start`, `intro_end`, `FFEC` (or `up_next` when `FFEC` is missing), and `tag_start` by integer `offsetMillis` into sorted `Chapters`, closing `Recap` and `Intro` with unnamed `None` markers; the older `FFEI` and `LFEI` labels stand in for `intro_start` and `intro_end` only when those are missing (#332).
@@ -64,7 +64,9 @@ Rejected shapes include `http://` URLs, non-`disneyplus.com` hosts, `/video/` or
 - `get_tracks` posts playback attributes to `playback` and fetches an HLS master playlist (`HLS.from_url`) from the first source's `complete` `url`.
 - PlayReady CDMs with `security_level` at or above `3000` (`_supports_uhd_tv_scenario`, `level >= 3000`) request `tv-drm-ctr-h265-hdr10-atmos` (`3840x2160` `h.264` and `h.265` HDR10 with `ATMOS` and `DTS_X`), whereas Widevine (L1, L2, and L3) and lower PlayReady tiers stay on `ctr-regular` (`1280x720`) because Disney+ returns HTTP `403` on Widevine licences for higher scenarios (#137, #489).
 - `_language` reads `originalLanguage`, then `audioSelection` (`default`), and falls back to viewer `targetLanguage` with `language_inferred` set (#137), which `_align_title_language` replaces when the manifest carries one concrete audio language (#302).
-  Playback sets `assetInsertionStrategy` to `"SGAI"` and adds no segment filter.
+  Playback sets `assetInsertionStrategy` to `"SGAI"`.
+- `_is_dub_card_segment` drops the dubbing-studio credit card that ends every media playlist of a dubbed title (video, audio and subtitles): segments whose URI contains `-DUB_CARD/`.
+  Unshackle fetches an `EXT-X-MAP` only for a kept segment, so the card's init maps are dropped with it (#569).
 
 ## Configuration
 
