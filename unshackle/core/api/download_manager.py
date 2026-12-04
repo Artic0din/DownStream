@@ -24,6 +24,7 @@ from unshackle.core.api.job_channel import (
     sweep_job_dirs,
 )
 from unshackle.core.api.sanitize import sanitize_log
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState, failure_after
 from unshackle.core.credential import Credential
 from unshackle.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_path, redact_text
 
@@ -120,8 +121,9 @@ class JobStatus(Enum):
 
 
 WORKER_STDERR_LIMIT = 64 * 1024
-# Job fields for the job's owner alone: never in a dashboard event, the dashboard job list or the job history.
-OWNER_ONLY_FIELDS = frozenset({"approval"})
+# Job fields for the job's owner alone: never in a dashboard event or the dashboard job list. Of these, the job
+# history keeps only a terminal authentication state.
+OWNER_ONLY_FIELDS = frozenset({"approval", "authentication"})
 # Statuses a job can never leave; such jobs are safe to remove or retry.
 TERMINAL_STATUSES = (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
 
@@ -195,8 +197,27 @@ class DownloadJob(JobProgress):
 
 
 def dashboard_job_view(job: dict[str, Any]) -> dict[str, Any]:
-    """A job's detail dict without the fields only the job's owner sees: its transient device approval."""
+    """A job's detail dict without the fields only the job's owner sees: its device approval and login state."""
     return {key: value for key, value in job.items() if key not in OWNER_ONLY_FIELDS}
+
+
+def finalize_job_authentication(job: DownloadJob) -> None:
+    """Replace an in-flight authentication state with the secret-free terminal result of the job's status."""
+    if job.authentication is None:
+        return
+    current = AuthenticationObservation.from_dict(job.authentication)
+    if current.is_terminal:
+        return
+    method = current.active_method
+    if job.status is JobStatus.CANCELLED:
+        ended = AuthenticationObservation(AuthenticationState.CANCELLED, method=method)
+    elif job.status is JobStatus.COMPLETED:
+        ended = AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method)
+    elif job.status is JobStatus.FAILED:
+        ended = AuthenticationObservation(AuthenticationState.ERROR, method=method, failure=failure_after(current))
+    else:
+        return
+    job.authentication = ended.to_dict()
 
 
 def history_path() -> Path:
@@ -241,6 +262,8 @@ def record_job_history(job: DownloadJob) -> None:
     job.history_recorded = True
     details = job.to_dict(include_full_details=True)
     entry = {"owner": owner_id(job.owner_key), **{name: details[name] for name in HISTORY_FIELDS}}
+    if job.authentication is not None and AuthenticationObservation.from_dict(job.authentication).is_terminal:
+        entry["authentication"] = job.authentication
     try:
         path = history_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -770,6 +793,7 @@ class DownloadQueueManager:
                     )
                 finally:
                     job.completed_time = datetime.now()
+                    finalize_job_authentication(job)
                     record_job_history(job)
                     self.publish_terminal(job)
                     if job.job_id in self._active_downloads:

@@ -1604,6 +1604,7 @@ async def download_job_input(request: web.Request) -> web.Response:
       events. The job fails if nobody answers within the prompt timeout. A job that waits for an
       approval on another device shows a transient object in its `approval` field, which takes no answer
       and which a client must not keep. A login to scan with a phone also sets `qr` to the text of the QR code.
+      Its owner-only `authentication` field reports redacted lifecycle states and fixed failure classes.
     parameters:
       - name: job_id
         in: path
@@ -2730,6 +2731,27 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                       type: string
                     qr:
                       type: string
+                authentication:
+                  type: object
+                  description: Redacted authentication lifecycle state with no free-text fields
+                  properties:
+                    state:
+                      type: string
+                      enum: [ready, session_present, session_expired, session_rejected, renewing, repairing, fallback, waiting, authenticated, timed_out, cancelled, error]
+                    method:
+                      type: string
+                      enum: [pairing, cookies, credentials]
+                    available_methods:
+                      type: array
+                      items:
+                        type: string
+                        enum: [pairing, cookies, credentials]
+                    next_method:
+                      type: string
+                      enum: [pairing, cookies, credentials]
+                    failure:
+                      type: string
+                      enum: [authentication_rejected, entitlement, region, concurrency, network, manifest, drm, licence, application]
                 cdm_call:
                   type: object
                   additionalProperties: true
@@ -3491,7 +3513,8 @@ async def remote_logins(request: web.Request) -> web.Response:
       server, service and title, a transient `approval` object while it waits for a device approval,
       and `notice`: the last lines the login logged while it waits on the user, or null. Poll it
       alongside a remote list-titles, list-tracks or search call; a download job carries the same
-      approval as its `approval`. Clients must not keep an approval.
+      approval as its `approval`. Clients must not keep an approval. Each login also has a redacted
+      `authentication` lifecycle state with fixed methods and failure classes, or null.
     responses:
       '200':
         description: Logins in progress
@@ -3540,6 +3563,10 @@ async def remote_logins(request: web.Request) -> web.Response:
                             type: string
                           qr:
                             type: string
+                      authentication:
+                        type: object
+                        nullable: true
+                        description: Redacted authentication lifecycle state; see the session prompt response
     """
     return await remote_logins_handler(request)
 

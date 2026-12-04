@@ -16,6 +16,8 @@ from unshackle.core.api.input_bridge import InputBridge
 from unshackle.core.api.session_log import SessionLogBuffer
 from unshackle.core.api.session_store import SessionEntry
 from unshackle.core.approval import ApprovalNotice
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.remote_protocol import AuthStatus
 
 pytestmark = pytest.mark.unit
 
@@ -154,5 +156,31 @@ async def test_the_channel_carries_the_device_approval_and_its_end() -> None:
     assert socket.sent.index({"type": "approval", "approval": shown}) < socket.sent.index(status)
     bridge.set_approval(None)
     await sent({"type": "approval", "approval": None})
+    await socket.close()
+    await serving
+
+
+async def test_the_channel_carries_the_login_lifecycle_state() -> None:
+    entry = entry_with_logs(0)
+    bridge = entry.input_bridge
+    assert bridge is not None
+    bridge.set_authentication_observation(AuthenticationObservation(AuthenticationState.WAITING, method="pairing"))
+    socket = FakeSocket()
+    serving = asyncio.create_task(entry.channel.serve(socket, entry, 0, False))  # type: ignore[arg-type]
+    waiting = {"type": "authentication", "authentication": {"state": "waiting", "method": "pairing"}}
+
+    async def sent(message: dict[str, Any]) -> None:
+        for _ in range(200):
+            if message in socket.sent:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"not sent: {message}")
+
+    await sent(waiting)
+    status = {"type": "status", "status": "authenticating"}
+    await sent(status)
+    assert socket.sent.index(waiting) < socket.sent.index(status)
+    bridge.login_status = AuthStatus.AUTHENTICATED
+    await sent({"type": "authentication", "authentication": {"state": "authenticated", "method": "pairing"}})
     await socket.close()
     await serving

@@ -40,8 +40,9 @@ from rich.rule import Rule
 from rich.spinner import Spinner
 
 from unshackle.core import login, process_exit
+from unshackle.core.authentication import AuthenticationObservation
 from unshackle.core.config import config
-from unshackle.core.console import SyncLive, console
+from unshackle.core.console import SyncLive, console, publish_authentication
 from unshackle.core.constants import AnyTrack, DownloadCancelled, RunCancel
 from unshackle.core.credential import Credential
 from unshackle.core.drm import CustomDRM, cbcs, custom_drm, real_kids
@@ -921,6 +922,10 @@ class RemoteService(TitleSource):
     """This client's own server CDM choice; None leaves it to the server."""
     _fairplay_bridge = False
     """The last tracks reply said the service on the server has the FairPlay bridge hook."""
+    _input_bridge: Any = None
+    """The bridge a serve relaying for a REST client sets, as it does for a Service."""
+    auth_observation: AuthenticationObservation | None = None
+    """The redacted login lifecycle state the server last reported; a terminal one outlives its login."""
 
     def __init__(
         self,
@@ -955,7 +960,6 @@ class RemoteService(TitleSource):
         self.server_vault = ServerVault(self)
         self._segment_filters: dict[str, Callable[[Any], bool]] = {}
         self._sample_decrypt_tracks: set[str] = set()
-        self._input_bridge: Any = None  # a serve relaying for a REST client sets one, as it does for a Service
         # what a login waiting on the user (a pair code, an approval link) last showed; None otherwise
         self.auth_notice: str | None = None
         self.auth_qr: str | None = None
@@ -1249,6 +1253,14 @@ class RemoteService(TitleSource):
             self.client.in_flight = channel.in_flight
         self.drain_server_logs()
 
+    def set_authentication_observation(self, observation: AuthenticationObservation | None) -> None:
+        """Pass one redacted lifecycle state of this login to its owner: the serve's session bridge, else a job."""
+        self.auth_observation = observation
+        if self._input_bridge is not None:
+            self._input_bridge.set_authentication_observation(observation)
+        else:
+            publish_authentication(observation)
+
     @property
     def local_cdm(self) -> Any:
         """The CDM device dl loaded on this machine, or None. dl may later swap its own copy for a stub."""
@@ -1389,6 +1401,8 @@ class RemoteService(TitleSource):
         """
         grants = self.licence_path()
         self._segment_filters.clear()
+        if self.auth_observation is not None:
+            self.set_authentication_observation(None)  # the new login reports its own end
         if not self.wait_for_server(accepting=True):
             return False
         try:

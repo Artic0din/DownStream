@@ -28,6 +28,7 @@ from tests.remote.unit.test_remote_loopback import (
     KEY,
     OTHER_KEY,
     StubService,
+    answering_bridge,
     gate_channel,
     make_client,
     on_loop,
@@ -345,7 +346,7 @@ def test_a_user_who_types_a_code_keeps_the_session_that_the_channel_failed_to_op
             assert typed.wait(DEADLINE)
             return CODE
 
-        service._input_bridge = SimpleNamespace(request_input=ask)
+        service._input_bridge = answering_bridge(ask)
         monkeypatch.setitem(config.serve, "session_ttl", 3)
         login = in_thread(service.authenticate)
         try:

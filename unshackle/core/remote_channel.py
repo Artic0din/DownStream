@@ -1,7 +1,7 @@
 """The messages a remote server starts for a remote session, on the client.
 
 The server starts some messages itself: a login prompt, a call on this machine's CDM, a service log record, a
-device approval, a login state change and a drain notice. :func:`open_channel` gives :class:`RemoteService` one of two adapters with
+device approval, a login lifecycle state, a login state change and a drain notice. :func:`open_channel` gives :class:`RemoteService` one of two adapters with
 the same methods. :class:`WebSocketChannel` gets the messages on the remote session channel. :class:`PollingChannel` asks
 the server for them, when the channel upgrade is refused or fails, and while the channel is down.
 """
@@ -24,6 +24,12 @@ import requests
 from aiohttp import WSMsgType
 
 from unshackle.core.approval import ApprovalNotice
+from unshackle.core.authentication import (
+    AuthenticationFailure,
+    AuthenticationObservation,
+    AuthenticationState,
+    failure_after,
+)
 from unshackle.core.console import prompt_user, show_approval, show_notice, show_qr
 from unshackle.core.remote_protocol import (
     CHANNEL_ROUTE,
@@ -61,6 +67,7 @@ SEND_TIMEOUT = 10.0
 CDM_CLOSE_TIMEOUT = 5.0
 KEPT_ANSWERS = 64
 LEVELS = logging.getLevelNamesMapping()
+NETWORK_ERRORS = frozenset({ClientErrorKind.CONNECT, ClientErrorKind.TIMEOUT, ClientErrorKind.TUNNEL_CLOSED})
 
 
 def server_qr(value: object) -> str | None:
@@ -78,7 +85,7 @@ class ServerMessages:
         self.log_lock = Lock()
         self.cdm_lock = Lock()
         self.cdm_sessions: dict[str, bytes] = {}
-        self.approval_lock = Lock()
+        self.approval_lock = Lock()  # also orders the lifecycle states this login relays
         self.approval: ApprovalNotice | None = None  # the device approval this login shows now
 
     def route(self, route: str) -> str:
@@ -152,6 +159,47 @@ class ServerMessages:
                 show_qr(approval.qr)
             show_approval(approval, owner=self)
 
+    def relay_observation(self, raw: object) -> None:
+        """Pass the server's redacted login lifecycle state, or None to clear it, to this login's owner."""
+        try:
+            observation = AuthenticationObservation.from_dict(cast(dict[str, Any], raw)) if raw is not None else None
+        except (TypeError, ValueError):
+            raise RemoteError(
+                "Remote auth returned an invalid authentication observation", ClientErrorKind.AUTH
+            ) from None
+        with self.approval_lock:
+            if observation != self.service.auth_observation:
+                self.service.set_authentication_observation(observation)
+
+    def end_login(self, state: AuthenticationState, failure: AuthenticationFailure | None = None) -> None:
+        """Record how this login ended, unless the server or the session bridge already reported its end."""
+        bridge = self.service._input_bridge
+        ended = bridge.get_authentication_observation() if bridge is not None else None
+        with self.approval_lock:
+            if ended is not None and ended.is_terminal:
+                self.service.auth_observation = ended
+                return
+            current = self.service.auth_observation
+            if current is not None and current.is_terminal:
+                return
+            if state is AuthenticationState.ERROR and failure is None:
+                failure = failure_after(current)
+            method = current.active_method if current is not None else None
+            self.service.set_authentication_observation(
+                AuthenticationObservation(state, method=method, failure=failure)
+            )
+
+    def login_raised(self, error: BaseException) -> None:
+        """Record the end of a login that *error* stopped, as a redacted state with no error text."""
+        if isinstance(error, KeyboardInterrupt) or cancelled():
+            self.end_login(AuthenticationState.CANCELLED)
+        elif isinstance(error, TimeoutError):
+            self.end_login(AuthenticationState.TIMED_OUT)
+        elif isinstance(error, RemoteError) and error.kind in NETWORK_ERRORS:
+            self.end_login(AuthenticationState.ERROR, AuthenticationFailure.NETWORK)
+        else:
+            self.end_login(AuthenticationState.ERROR, AuthenticationFailure.APPLICATION)
+
     def note_waiting(self, seen: int) -> None:
         """Show the last service log lines while the login waits on the user (a pair code, an approval link)."""
         if self.log_seq == seen and self.recent_logs and not cancelled():
@@ -176,6 +224,9 @@ class ServerMessages:
     def login_done(self) -> None:
         self.close_cdm_sessions()
         self.relay_approval(None)
+        current = self.service.auth_observation
+        if current is not None and not current.is_terminal:
+            self.service.set_authentication_observation(None)
         if self.service.auth_notice is not None or self.service.auth_qr is not None:
             self.service.auth_notice = self.service.auth_qr = None
             show_notice(None)
@@ -210,7 +261,11 @@ class PollingChannel:
                 require_run()
                 if (step or self.auth_step)():
                     return
+            self.messages.end_login(AuthenticationState.TIMED_OUT)
             raise RemoteError("Remote authentication timed out", ClientErrorKind.AUTH)
+        except BaseException as e:
+            self.messages.login_raised(e)
+            raise
         finally:
             self.messages.login_done()
 
@@ -221,11 +276,14 @@ class PollingChannel:
         seen = self.messages.log_seq
         self.drain_logs()
         self.messages.relay_approval(resp.get("approval"))
+        if "authentication" in resp:  # an older server never sends it
+            self.messages.relay_observation(resp["authentication"])
         if status == AuthStatus.AUTHENTICATED:
             return True
         if status == AuthStatus.AUTHENTICATING:
             self.messages.note_waiting(seen)
         if status == AuthStatus.FAILED:
+            self.messages.end_login(AuthenticationState.ERROR)
             raise RemoteError(
                 f"Remote auth failed: {resp.get('error', 'Authentication failed on server')}", ClientErrorKind.AUTH
             )
@@ -450,9 +508,12 @@ class WebSocketChannel:
             self.changed.set()
         elif kind == ChannelMessage.DRAIN:
             self.draining_now = bool(data.get("draining"))
-        elif kind == ChannelMessage.APPROVAL:
+        elif kind in (ChannelMessage.APPROVAL, ChannelMessage.AUTHENTICATION):
             try:
-                self.messages.relay_approval(data.get("approval"))
+                if kind == ChannelMessage.APPROVAL:
+                    self.messages.relay_approval(data.get("approval"))
+                else:
+                    self.messages.relay_observation(data.get("authentication"))
             except RemoteError as e:
                 self.failure = e
                 self.changed.set()
@@ -504,6 +565,7 @@ class WebSocketChannel:
         if self.status == AuthStatus.AUTHENTICATED:
             return True
         if self.status == AuthStatus.FAILED:
+            self.messages.end_login(AuthenticationState.ERROR)
             raise RemoteError(
                 f"Remote auth failed: {self.error or 'Authentication failed on server'}", ClientErrorKind.AUTH
             )

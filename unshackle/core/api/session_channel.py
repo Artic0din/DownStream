@@ -1,9 +1,10 @@
 """The messages a remote session's server starts, and the session channel that carries them to the client.
 
-Service threads (prompts, CDM calls and device approvals in the input bridge, the session log mirror), the drain
-and the session store hand each message to the remote session's :class:`SessionChannel`. While the client holds the
-channel's WebSocket open, the channel sends the message at once. Otherwise the message waits where the polling routes read
-it (the input bridge, the log buffer of the remote session, the drain flag), as for a client without the channel.
+Service threads (prompts, CDM calls, device approvals and login states in the input bridge, the session log
+mirror), the drain and the session store hand each message to the remote session's :class:`SessionChannel`. While
+the client holds the channel's WebSocket open, the channel sends the message at once. Otherwise the message waits
+where the polling routes read it (the input bridge, the log buffer of the remote session, the drain flag), as for a
+client without the channel.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from unshackle.core.remote_protocol import (
     CHANNEL_SESSION_GONE,
     ChannelAnswer,
     ChannelApproval,
+    ChannelAuthentication,
     ChannelCdmCall,
     ChannelDrain,
     ChannelLog,
@@ -33,8 +35,11 @@ if TYPE_CHECKING:
     from unshackle.core.api.input_bridge import Ask
     from unshackle.core.api.session_store import SessionEntry
     from unshackle.core.approval import ApprovalNotice
+    from unshackle.core.authentication import AuthenticationObservation
 
-Message = ChannelPrompt | ChannelCdmCall | ChannelLog | ChannelStatus | ChannelDrain | ChannelApproval
+Message = (
+    ChannelPrompt | ChannelCdmCall | ChannelLog | ChannelStatus | ChannelDrain | ChannelApproval | ChannelAuthentication
+)
 GONE = object()
 
 
@@ -92,6 +97,11 @@ class SessionChannel:
         if self.queue is not None:
             self.send(approval_message(approval))
 
+    def authentication(self, observation: AuthenticationObservation | None) -> None:
+        """Send the redacted login lifecycle state, or None once it clears; the bridge keeps it too."""
+        if self.queue is not None:
+            self.send(authentication_message(observation))
+
     def end(self) -> None:
         """Close the channel for good, with the close code that tells the client the remote session is gone."""
         self.ended = True
@@ -101,8 +111,8 @@ class SessionChannel:
         """Attach *ws* until the client or the server closes it.
 
         The client first gets what it missed: the log records after *since*, a drain notice, the prompts and CDM
-        calls the polling routes did not serve, the device approval it shows, then the login state. A log record can come twice; its ``seq``
-        tells the client. A close frame comes to the read loop only when the client starts the close; the loop of
+        calls the polling routes did not serve, the device approval it shows, where the login stands, then the login
+        state. A log record can come twice; its ``seq`` tells the client. A close frame comes to the read loop only when the client starts the close; the loop of
         a socket that the server closes, or that the network loses, ends with another message.
         """
         if self.ended:
@@ -120,6 +130,8 @@ class SessionChannel:
         backlog += [ask_message(ask) for ask in (bridge.claim_for_channel() if bridge else [])]
         if bridge is not None and (approval := bridge.get_pending_approval()) is not None:
             backlog.append(approval_message(approval))
+        if bridge is not None and (observation := bridge.get_authentication_observation()) is not None:
+            backlog.append(authentication_message(observation))
         backlog.append(status_message(session))
         for message in backlog:
             queue.put_nowait(message)
@@ -165,6 +177,13 @@ def log_message(record: LogRecord) -> ChannelLog:
 
 def approval_message(approval: ApprovalNotice | None) -> ChannelApproval:
     return ChannelApproval(type=ChannelMessage.APPROVAL, approval=approval.to_dict() if approval is not None else None)
+
+
+def authentication_message(observation: AuthenticationObservation | None) -> ChannelAuthentication:
+    return ChannelAuthentication(
+        type=ChannelMessage.AUTHENTICATION,
+        authentication=observation.to_dict() if observation is not None else None,
+    )
 
 
 def ask_message(ask: Ask) -> ChannelPrompt | ChannelCdmCall:

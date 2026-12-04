@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from unshackle.core.approval import ApprovalNotice
+from unshackle.core.authentication import (
+    AuthenticationObservation,
+    AuthenticationState,
+    AuthMethod,
+    failure_after,
+)
 from unshackle.core.remote_protocol import APIErrorCode, AuthStatus, coded
 
 if TYPE_CHECKING:
@@ -61,6 +67,7 @@ class InputBridge:
     channel: SessionChannel | None = field(default=None, init=False, repr=False)
     _asks: dict[str, Ask] = field(default_factory=dict, init=False, repr=False)
     _approval: ApprovalNotice | None = field(default=None, init=False, repr=False)
+    _authentication_observation: AuthenticationObservation | None = field(default=None, init=False, repr=False)
     _status: AuthStatus = field(default=AuthStatus.AUTHENTICATING, init=False)
     _cancelled: bool = field(default=False, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -100,6 +107,12 @@ class InputBridge:
         try:
             # cancel() and an answer both set the event, so a single wait returns on signal-or-cancel
             if not ask.answered.wait(timeout=timeout):
+                with self._lock:
+                    self._set_authentication_observation(
+                        AuthenticationObservation(
+                            AuthenticationState.TIMED_OUT, method=self._active_authentication_method()
+                        )
+                    )
                 raise coded(TimeoutError(f"No client response for prompt within {timeout}s"), APIErrorCode.AUTH_FAILED)
             with self._lock:
                 self._require_active()
@@ -230,9 +243,7 @@ class InputBridge:
         if approval is not None and not isinstance(approval, ApprovalNotice):
             raise TypeError("Expected an ApprovalNotice")
         with self._lock:
-            if approval is not None and (
-                self._cancelled or self._status in (AuthStatus.AUTHENTICATED, AuthStatus.FAILED)
-            ):
+            if approval is not None and self._is_ended():
                 raise RuntimeError("Remote session is no longer active")
             self._set_approval(approval)
 
@@ -249,11 +260,48 @@ class InputBridge:
         with self._lock:
             return self._approval
 
+    def set_authentication_observation(self, observation: AuthenticationObservation | None) -> None:
+        """Set or clear the redacted login lifecycle state of this remote session, and send it on a channel."""
+        if observation is not None and not isinstance(observation, AuthenticationObservation):
+            raise TypeError("Expected an AuthenticationObservation")
+        with self._lock:
+            if observation is not None and self._is_ended():
+                raise RuntimeError("Remote session is no longer active")
+            self._set_authentication_observation(observation)
+
+    def _set_authentication_observation(self, observation: AuthenticationObservation | None) -> None:
+        """Replace the lifecycle state and send the change on the channel; call it with the lock held."""
+        if observation == self._authentication_observation:
+            return
+        self._authentication_observation = observation
+        if self.channel is not None:
+            self.channel.authentication(observation)
+
+    def get_authentication_observation(self) -> AuthenticationObservation | None:
+        """The redacted login lifecycle state of this remote session, if any."""
+        with self._lock:
+            return self._authentication_observation
+
+    def _is_ended(self) -> bool:
+        """True once the session was cancelled or failed; call it with the lock held.
+
+        An authenticated session stays open: services report mid-run recovery and may ask for a new device
+        approval after login.
+        """
+        return self._cancelled or self._status is AuthStatus.FAILED
+
+    def _active_authentication_method(self) -> AuthMethod | None:
+        observation = self._authentication_observation
+        return observation.active_method if observation is not None else None
+
     def cancel(self) -> None:
         """Cancel the bridge, unblocking any waiting service thread."""
         with self._lock:
             self._cancelled = True
             self._approval = None
+            self._set_authentication_observation(
+                AuthenticationObservation(AuthenticationState.CANCELLED, method=self._active_authentication_method())
+            )
             asks = list(self._asks.values())
         for ask in asks:
             ask.picked_up.set()
@@ -284,6 +332,21 @@ class InputBridge:
             self._status = value
             if value in (AuthStatus.AUTHENTICATED, AuthStatus.FAILED):
                 self._set_approval(None)
+                self._finish_authentication_observation(value)
+
+    def _finish_authentication_observation(self, value: AuthStatus) -> None:
+        """Replace an in-flight lifecycle state with the login's terminal one; call it with the lock held."""
+        current = self._authentication_observation
+        if current is not None and current.is_terminal:
+            return
+        method = self._active_authentication_method()
+        if value is AuthStatus.AUTHENTICATED:
+            observation = AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method)
+        else:
+            observation = AuthenticationObservation(
+                AuthenticationState.ERROR, method=method, failure=failure_after(current)
+            )
+        self._set_authentication_observation(observation)
 
 
 NO_USER_MESSAGE = "This login needs the user, and only a download job or a remote session can reach the user"

@@ -100,6 +100,10 @@ These are abstract. A service will not load unless it defines all three:
   text of a QR code to scan, and the terminal or UI that shows the user the message draws it.
   When the login API gives only a PNG, `read_qr_image(data)` in `unshackle.core.console`
   gives the text.
+- **`observe_authentication(observation)`**: reports where the login stands as an
+  `AuthenticationObservation` from `unshackle.core.authentication`: a fixed state, the auth methods,
+  and for a failure a fixed class, never free text. A remote session and a REST download job show
+  it to their owner as `authentication`; `wait_for_approval` reports a `timed_out` pairing itself.
 - **Event callbacks**: `on_segment_downloaded`, `on_track_downloaded`,
   `on_track_decrypted`, `on_track_repacked`, `on_track_multiplex` let a service react to
   pipeline events.

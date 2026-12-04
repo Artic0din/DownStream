@@ -131,6 +131,7 @@ def test_the_wire_values_stay_what_older_peers_send():
         "drain",
         "answer",
         "approval",
+        "authentication",
     ]
     assert protocol.CHANNEL_SESSION_GONE == 4404
     assert [s.value for s in protocol.AuthStatus] == ["authenticating", "pending_input", "authenticated", "failed"]

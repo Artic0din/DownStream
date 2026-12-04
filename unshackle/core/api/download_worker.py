@@ -24,7 +24,13 @@ from unshackle.core.api.job_channel import (
     decode_answer,
     write_result,
 )
-from unshackle.core.console import set_approval_handler, set_notice_handler, set_prompt_handler
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.console import (
+    set_approval_handler,
+    set_authentication_handler,
+    set_notice_handler,
+    set_prompt_handler,
+)
 from unshackle.core.downloaders import format_speed, set_speed_limit
 from unshackle.core.remote_protocol import APIErrorCode, coded
 
@@ -43,10 +49,17 @@ def relay_prompts(progress_callback: ProgressSink, on_parent_close: Callable[[],
     shutdown. Prompts go out one at a time, and a prompt discards answers that arrived before it, such as a late
     answer to a prompt that timed out. A show_notice() message goes out as ``notice`` progress and needs no answer.
     The QR code text of a prompt or notice goes out with it as ``qr``. A show_approval() device approval goes out as
-    ``approval`` progress. ``on_parent_close`` runs when stdin ends, which means the parent is gone.
+    ``approval`` progress, and a publish_authentication() login state as ``authentication`` progress; a prompt
+    nobody answers ends that state as timed out. ``on_parent_close`` runs when stdin ends: the parent is gone.
     """
     answers: queue.Queue[str] = queue.Queue()
     one_prompt = threading.Lock()
+    observation: AuthenticationObservation | None = None
+
+    def report_authentication(update: AuthenticationObservation | None) -> None:
+        nonlocal observation
+        observation = update
+        progress_callback({"authentication": update.to_dict() if update is not None else None})
 
     def read_answers() -> None:
         for line in io.FileIO(sys.stdin.fileno(), "rb", closefd=False):
@@ -64,6 +77,8 @@ def relay_prompts(progress_callback: ProgressSink, on_parent_close: Callable[[],
             try:
                 return answers.get(timeout=AUTH_INPUT_TIMEOUT)
             except queue.Empty:
+                method = observation.active_method if observation is not None else None
+                report_authentication(AuthenticationObservation(AuthenticationState.TIMED_OUT, method=method))
                 # not a retryable NETWORK_ERROR: a retry only waits on another prompt
                 raise coded(
                     TimeoutError(f"No client answer to the authentication prompt within {AUTH_INPUT_TIMEOUT:.0f}s"),
@@ -77,6 +92,7 @@ def relay_prompts(progress_callback: ProgressSink, on_parent_close: Callable[[],
     set_approval_handler(
         lambda approval: progress_callback({"approval": approval.to_dict() if approval is not None else None})
     )
+    set_authentication_handler(report_authentication)
 
 
 def apply_payload_speed_limit(payload: JobPayload) -> None:

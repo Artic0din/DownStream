@@ -42,6 +42,7 @@ from rich.text import Text, TextType
 from rich.theme import Theme
 
 from unshackle.core.approval import ApprovalNotice
+from unshackle.core.authentication import AuthenticationObservation
 from unshackle.core.config import config
 from unshackle.core.themes import DEFAULT_THEME, PALETTES, apply_help_theme, resolve_palette
 
@@ -610,6 +611,21 @@ def show_notice(message: str | None, qr: str | None = None) -> None:
         _notice_handler(message, qr)
 
 
+_authentication_handler: Callable[[AuthenticationObservation | None], None] | None = None
+
+
+def set_authentication_handler(handler: Callable[[AuthenticationObservation | None], None] | None) -> None:
+    """Route redacted authentication observations to the active session or job."""
+    global _authentication_handler
+    _authentication_handler = handler
+
+
+def publish_authentication(observation: AuthenticationObservation | None) -> None:
+    """Publish a redacted authentication observation when a lifecycle consumer is active."""
+    if _authentication_handler is not None:
+        _authentication_handler(observation)
+
+
 _approval_handler: Callable[[ApprovalNotice | None], None] | None = None
 _approval_live: SyncLive | None = None
 _approval_renderables: dict[object, Padding] = {}
@@ -678,8 +694,10 @@ __all__ = (
     "print_listing",
     "print_wide",
     "prompt_user",
+    "publish_authentication",
     "read_qr_image",
     "set_approval_handler",
+    "set_authentication_handler",
     "set_notice_handler",
     "set_prompt_handler",
     "show_approval",

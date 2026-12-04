@@ -585,7 +585,7 @@ def serialize_approval(approval: ApprovalNotice | Mapping[str, object] | None) -
 
 
 async def remote_logins_handler(request: web.Request) -> web.Response:
-    """Answer the caller's remote logins in progress, each with its prompt, notice, QR code and device approval."""
+    """Answer the caller's remote logins in progress, with each prompt, notice, QR code, approval and auth state."""
     owner, admin = caller_key(request), request_policy(request).admin
     logins = []
     for entry in list(_remote_logins.values()):
@@ -602,6 +602,11 @@ async def remote_logins_handler(request: web.Request) -> web.Response:
                 "notice": entry.instance.auth_notice,
                 "qr": ask.qr if ask else entry.instance.auth_qr,
                 "approval": serialize_approval(entry.bridge.get_pending_approval()),
+                "authentication": (
+                    observation.to_dict()
+                    if (observation := entry.bridge.get_authentication_observation()) is not None
+                    else None
+                ),
             }
         )
     return web.json_response({"logins": logins})
@@ -3394,33 +3399,40 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
     """Poll for pending interactive prompts and device approvals during authentication, and for CDM calls at any time.
 
     Returns the current auth status and any pending prompt or transient device approval that the
-    remote client should display to the user. A CDM call comes first, because service code can
-    wait on the client's CDM after authentication too, for example in get_tracks.
+    remote client should display to the user, with the redacted authentication lifecycle state.
+    A CDM call comes first, because service code can wait on the client's CDM after authentication
+    too, for example in get_tracks.
     """
     session = await get_validated_session(session_id, request)
 
     bridge = session.input_bridge
+
+    def respond(reply: PromptReply) -> web.Response:
+        if bridge and (observation := bridge.get_authentication_observation()) is not None:
+            reply["authentication"] = observation.to_dict()
+        return web.json_response(reply)
+
     if bridge and (cdm_call := bridge.get_pending_cdm_call()):
-        return web.json_response(
+        return respond(
             PromptReply(status=AuthStatus.PENDING_INPUT, prompt=bridge.get_pending_prompt(), cdm_call=cdm_call)
         )
 
     if session.auth_status == AuthStatus.AUTHENTICATED:
-        return web.json_response(PromptReply(status=AuthStatus.AUTHENTICATED))
+        return respond(PromptReply(status=AuthStatus.AUTHENTICATED))
 
     if session.auth_status == AuthStatus.FAILED:
-        return web.json_response(PromptReply(status=AuthStatus.FAILED, error=session.auth_error or "unknown error"))
+        return respond(PromptReply(status=AuthStatus.FAILED, error=session.auth_error or "unknown error"))
 
     if bridge and (ask := bridge.get_pending_ask()) and ask.prompt:
         reply = PromptReply(status=AuthStatus.PENDING_INPUT, prompt=ask.prompt)
         if ask.qr:
             reply["qr"] = ask.qr
-        return web.json_response(reply)
+        return respond(reply)
 
     reply = PromptReply(status=AuthStatus.AUTHENTICATING)
     if bridge and (approval := bridge.get_pending_approval()) is not None:
         reply["approval"] = approval.to_dict()
-    return web.json_response(reply)
+    return respond(reply)
 
 
 async def session_prompt_post_handler(

@@ -19,7 +19,8 @@ from rich.rule import Rule
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config
 from unshackle.core.approval import ApprovalNotice, format_approval_expiry
-from unshackle.core.console import console, prompt_user, show_approval, show_qr
+from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.console import console, prompt_user, publish_authentication, show_approval, show_qr
 from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
 from unshackle.core.launch import launch_keys
@@ -456,6 +457,15 @@ class Service(TitleSource):
             return self._input_bridge.request_input(prompt, qr=qr)
         return prompt_user(prompt, qr)
 
+    def observe_authentication(self, observation: AuthenticationObservation) -> None:
+        """Publish one redacted authentication lifecycle snapshot to the owning session or job."""
+        if not isinstance(observation, AuthenticationObservation):
+            raise TypeError("Expected an AuthenticationObservation")
+        if self._input_bridge is not None:
+            self._input_bridge.set_authentication_observation(observation)
+        else:
+            publish_authentication(observation)
+
     def wait_for_approval(
         self,
         message: str,
@@ -494,6 +504,9 @@ class Service(TitleSource):
                 if result is not None:
                     return result
                 if time.monotonic() + interval >= deadline:
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.TIMED_OUT, method="pairing")
+                    )
                     raise coded(TimeoutError(f"No approval within {timeout:.0f}s"), APIErrorCode.AUTH_FAILED)
                 time.sleep(interval)
         finally:

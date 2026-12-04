@@ -167,6 +167,7 @@ full detail:
 | `notice` | string or `null` | A message the service shows while it waits on the user without a prompt. It needs no answer. |
 | `qr` | string or `null` | The text of a QR code that goes with `input_prompt` or `notice`, such as a login URL to scan with a phone. Draw it as a QR code. |
 | `approval` | object or `null` | The device approval the service waits on, such as a pair code: `message`, and when given `url`, `code`, `expires_at` and `qr`. It needs no answer, only the job's owner sees it, and it is never kept. |
+| `authentication` | object or `null` | Where the service's login stands: `state`, and when given `method`, `available_methods`, `next_method` and `failure`, each from a fixed list with no free text. Only the job's owner sees it. When the job ends, an unfinished state becomes the job's end (`authenticated`, `cancelled` or `error`), and the job history keeps that final state. |
 
 The full detail adds `started_time`, `completed_time`, `output_files`, the redacted
 `parameters`, and, for failed jobs, `error_message`, `error_details`, and `error_code`.

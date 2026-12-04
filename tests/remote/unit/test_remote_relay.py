@@ -325,6 +325,185 @@ def test_remote_login_shows_structured_approval_instead_of_server_logs(monkeypat
     assert channel.messages.approval is None
 
 
+def test_remote_login_relays_redacted_authentication_observations(monkeypatch):
+    from unshackle.core import remote_channel
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+
+    observed = []
+    monkeypatch.setattr(remote_service, "publish_authentication", observed.append)
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    responses = iter(
+        [
+            {
+                "status": "authenticating",
+                "authentication": {"state": "session_present", "method": "pairing"},
+            },
+            {
+                "status": "authenticated",
+                "authentication": {"state": "authenticated", "method": "pairing"},
+            },
+        ]
+    )
+
+    class Client:
+        def get(self, endpoint):
+            return next(responses)
+
+        def get_optional(self, endpoint):
+            return {"logs": [], "last_seq": 0}
+
+    remote = approval_remote(Client())
+    remote_channel.PollingChannel(remote_channel.ServerMessages(remote)).wait_auth()
+
+    assert observed == [
+        AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing"),
+        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"),
+    ]
+
+
+def test_remote_login_rejects_unstructured_authentication_observation_without_echoing_it(monkeypatch):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_service, "publish_authentication", lambda observation: None)
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+
+    class Client:
+        def get(self, endpoint):
+            return {
+                "status": "authenticating",
+                "authentication": {"state": "waiting", "message": "private material"},
+            }
+
+        def get_optional(self, endpoint):
+            return {"logs": [], "last_seq": 0}
+
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(approval_remote(Client())))
+    with pytest.raises(remote_service.RemoteError) as exc_info:
+        channel.wait_auth()
+    assert exc_info.value.message == "Remote auth returned an invalid authentication observation"
+    assert "private material" not in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    "failure_kind, expected_state, expected_failure",
+    [
+        ("CONNECT", "error", "network"),
+        ("CANCEL", "cancelled", None),
+    ],
+)
+def test_remote_login_classifies_transport_failure_and_cancellation(
+    monkeypatch,
+    failure_kind,
+    expected_state,
+    expected_failure,
+):
+    from unshackle.core import remote_channel
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+
+    observed = []
+    monkeypatch.setattr(remote_service, "publish_authentication", observed.append)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+
+    class Client:
+        def get(self, endpoint):
+            if failure_kind == "CANCEL":
+                raise KeyboardInterrupt
+            raise remote_service.RemoteError("Remote transport unavailable", failure_kind)
+
+        def get_optional(self, endpoint):
+            return {"logs": [], "last_seq": 0}
+
+    remote = approval_remote(Client())
+    remote.auth_observation = AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
+
+    expected_exception = KeyboardInterrupt if failure_kind == "CANCEL" else remote_service.RemoteError
+    with pytest.raises(expected_exception):
+        channel.wait_auth()
+
+    payload = observed[-1].to_dict()
+    assert payload["state"] == expected_state
+    assert payload.get("failure") == expected_failure
+    assert payload["method"] == "pairing"
+
+
+@pytest.mark.parametrize("terminal", ["timed_out", "cancelled"])
+def test_remote_login_preserves_its_session_bridges_terminal_result(monkeypatch, terminal):
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+
+    bridge = InputBridge()
+    waiting = AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
+    bridge.set_authentication_observation(waiting)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+
+    if terminal == "timed_out":
+        bridge.request_input = lambda prompt, qr=None: InputBridge.request_input(bridge, prompt, timeout=0)
+        expected_exception = TimeoutError
+    else:
+        bridge.cancel()
+        expected_exception = RuntimeError
+
+    class Client:
+        def get(self, endpoint):
+            return {"status": "pending_input", "prompt": "Continue"}
+
+        def get_optional(self, endpoint):
+            return {"logs": [], "last_seq": 0}
+
+    remote = approval_remote(Client(), bridge)
+    remote.auth_observation = waiting
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
+
+    with pytest.raises(expected_exception):
+        channel.wait_auth()
+
+    assert remote.auth_observation == bridge.get_authentication_observation()
+    assert remote.auth_observation is not None
+    assert remote.auth_observation.state.value == terminal
+
+
+def test_reopening_a_session_clears_its_previous_authentication_result():
+    from unshackle.core.api.input_bridge import InputBridge
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+
+    bridge = InputBridge()
+    previous = AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
+    bridge.set_authentication_observation(previous)
+    remote = approval_remote(SimpleNamespace(), bridge)
+    remote._segment_filters = {"track": object()}
+    remote.auth_observation = previous
+    remote.wait_for_server = lambda accepting: False
+
+    assert remote.reopen() is False
+    assert remote.auth_observation is None
+    assert bridge.get_authentication_observation() is None
+
+
+async def test_the_session_channel_relays_the_login_lifecycle_state():
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+
+    bridge = InputBridge()
+    remote = approval_remote(SimpleNamespace(session=SimpleNamespace(headers={})), bridge)
+    remote.service_tag = "EXAMPLE"
+    messages = remote_channel.ServerMessages(remote)
+    channel = remote_channel.WebSocketChannel(messages, remote_channel.PollingChannel(messages))
+
+    await channel.receive(None, {"type": "authentication", "authentication": {"state": "waiting", "method": "pairing"}})
+    assert bridge.get_authentication_observation() == AuthenticationObservation(
+        AuthenticationState.WAITING, method="pairing"
+    )
+
+    await channel.receive(None, {"type": "authentication", "authentication": {"state": "waiting", "note": "private"}})
+    assert channel.failure is not None
+    assert channel.failure.message == "Remote auth returned an invalid authentication observation"
+
+
 def test_headless_remote_login_routes_approval_through_its_session_bridge(monkeypatch):
     from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
@@ -357,11 +536,16 @@ def test_headless_remote_login_routes_approval_through_its_session_bridge(monkey
 async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
     import threading as th
 
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+
     class Remote:
         auth_notice = None
         auth_qr = None
 
     login = handlers.RemoteLogin("owner", "srv", "OTHER", "show", Remote())
+    login.bridge.set_authentication_observation(
+        AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
+    )
     monkeypatch.setattr(handlers, "_remote_logins", {login.id: login})
     monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({}))
     caller = {"key": "owner"}
@@ -379,6 +563,7 @@ async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
     listed = json.loads((await handlers.remote_logins_handler(None)).text)["logins"]
     assert listed[0]["prompt"] == "Enter the code sent to your email"
     assert listed[0]["qr"] == "https://login.example/scan"
+    assert listed[0]["authentication"] == {"state": "waiting", "method": "pairing"}
 
     caller["key"] = "someone-else"
     assert json.loads((await handlers.remote_logins_handler(None)).text)["logins"] == []

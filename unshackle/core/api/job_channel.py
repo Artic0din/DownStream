@@ -27,6 +27,7 @@ from filelock import FileLock
 
 from unshackle.core import process_exit
 from unshackle.core.approval import ApprovalNotice
+from unshackle.core.authentication import AuthenticationObservation
 from unshackle.core.temp import LOCK_NAME, claim
 
 log = logging.getLogger("job_channel")
@@ -59,6 +60,8 @@ class JobProgress:
     qr: str | None = None
     # the device approval the worker waits on (ApprovalNotice.to_dict()); only the job's owner sees it
     approval: dict[str, str] | None = None
+    # the redacted login lifecycle state (AuthenticationObservation.to_dict()); only the job's owner sees it
+    authentication: dict[str, Any] | None = None
     skipped_subtitles: list[dict[str, Any]] = field(default_factory=list)
     skipped_titles: list[dict[str, Any]] = field(default_factory=list)
     already_present: list[dict[str, Any]] = field(default_factory=list)
@@ -90,6 +93,11 @@ def apply_progress(target: JobProgress, update: dict[str, Any]) -> bool:
         except (TypeError, ValueError):
             # never echo the value: it is the approval
             raise ValueError("Bad job progress value for approval") from None
+    if values.get("authentication") is not None:
+        try:
+            values["authentication"] = AuthenticationObservation.from_dict(values["authentication"]).to_dict()
+        except (TypeError, ValueError):
+            raise ValueError("Bad job progress value for authentication") from None
     for name, cast in _NUMBER_FIELDS.items():
         if name in values:
             try:

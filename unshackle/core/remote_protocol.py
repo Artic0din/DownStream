@@ -354,6 +354,7 @@ class PromptReply(TypedDict, total=False):
     """The login state of a remote session, and the prompt or CDM call that waits for the client.
 
     ``approval`` is the device approval the login shows (``ApprovalNotice.to_dict()``): transient, never logged.
+    ``authentication`` is the redacted login lifecycle state (``AuthenticationObservation.to_dict()``).
     """
 
     status: str
@@ -362,6 +363,7 @@ class PromptReply(TypedDict, total=False):
     cdm_call: dict[str, Any]
     error: str
     approval: dict[str, str]
+    authentication: dict[str, Any]
 
 
 class PromptAnswer(TypedDict):
@@ -409,6 +411,7 @@ class ChannelMessage(StrEnum):
     DRAIN = "drain"
     ANSWER = "answer"
     APPROVAL = "approval"
+    AUTHENTICATION = "authentication"
 
 
 class ChannelPrompt(TypedDict):
@@ -454,6 +457,13 @@ class ChannelApproval(TypedDict):
 
     type: str
     approval: dict[str, str] | None
+
+
+class ChannelAuthentication(TypedDict):
+    """The redacted login lifecycle state (``AuthenticationObservation.to_dict()``), or None once it clears."""
+
+    type: str
+    authentication: dict[str, Any] | None
 
 
 class ChannelAnswer(TypedDict):

@@ -28,6 +28,7 @@ from unshackle.core.api import handlers, routes, session_store
 from unshackle.core.api.client_presence import LEFT_LIMIT
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import api_key_authentication
+from unshackle.core.api.input_bridge import InputBridge
 from unshackle.core.api.routes import cors_middleware, no_5xx_middleware, setup_routes
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.cdm import client_relay
@@ -187,6 +188,13 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
         loop.close()
 
 
+def answering_bridge(answer: Callable[..., str]) -> InputBridge:
+    """The input bridge of a serve relaying for a REST client, whose user gives *answer* to each prompt."""
+    bridge = InputBridge()
+    bridge.request_input = answer  # type: ignore[method-assign]
+    return bridge
+
+
 def make_client(url: str, cdm: Any = None) -> RemoteService:
     """A client whose first candidate header is not the one the server reads, so it must move to the second."""
     obj = SimpleNamespace(cdm=cdm, cdm_entry=False, proxy_providers=[])
@@ -194,7 +202,7 @@ def make_client(url: str, cdm: Any = None) -> RemoteService:
     parent.params = {"no_proxy": True}
     ctx = click.Context(click.Command("EXAMPLE"), parent=parent, obj=obj)
     service = RemoteService(ctx, "EXAMPLE", "example-1", url, KEY, {"_auth_headers": ["X-Api-Key", "X-Secret-Key"]})
-    service._input_bridge = SimpleNamespace(request_input=lambda prompt, qr=None: CODE)
+    service._input_bridge = answering_bridge(lambda prompt, qr=None: CODE)
     return service
 
 
@@ -293,6 +301,7 @@ def test_a_remote_session_runs_end_to_end_over_http(
         b'{"status": "authenticating"}',
         b'{"status": "pending_input", "prompt": "Enter the EXAMPLE code"}',
         b'{"status": "authenticated"}',
+        b'{"status": "authenticated", "authentication": {"state": "authenticated"}}',
         b'{"status": "accepted"}',
     }
     assert b'{"status": "pending_input", "prompt": "Enter the EXAMPLE code"}' in prompts
@@ -609,7 +618,7 @@ def test_a_prompt_the_client_cannot_answer_fails_the_login_at_once(server: Simpl
         raise RuntimeError("the EXAMPLE caller left")
 
     service = make_client(server.url)
-    service._input_bridge = SimpleNamespace(request_input=refuse)
+    service._input_bridge = answering_bridge(refuse)
     failed: list[BaseException] = []
 
     def login() -> None:
