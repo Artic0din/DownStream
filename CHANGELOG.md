@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made Hayu device pairing wait until the pairing code's own expiry, measured on Hayu's clock, instead of a fixed 10 minutes, so a code is no longer abandoned early or polled after it has expired (#605).
 - Made Netflix report a rejected cookie session, and a title that is not available in this region or has a wrong ID, as clear errors when it fetches title details, instead of a raw HTTP error with the request URL or a JSON parse error (#574).
 - Made HBO Max name a show or movie from its own catalogue entry when the page's title alias is missing, instead of failing the whole title (#585).
 - Made Hayu retry a licence request refused with HTTP 401 or 403 once with a fresh playback token, and name the status when the retry is also refused (#573).

@@ -2,8 +2,10 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import uuid
 from collections.abc import Callable
+from email.utils import formatdate
 from http.cookiejar import CookieJar
 from pathlib import Path
 from unittest.mock import patch
@@ -13,15 +15,16 @@ import pytest
 from conftest import RecordedRequest, StubHTTPAdapter, make_response
 from retry_log_filter import FILTER_NAME
 from provider_http import ProviderTransportError, ProviderUnavailableError
-from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, InputBridge, NoUserBridge
 import requests
 import HAYU as hayu_module
+import HAYU.pairing as pairing_module
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import unpad
 from langcodes import Language
 from requests import HTTPError
 from requests.cookies import RequestsCookieJar, create_cookie
-from unshackle.core.authentication import AuthenticationFailure, AuthenticationState
+from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.search_result import SearchResult
 from unshackle.core.services import load_service
 from unshackle.core.titles import Series
@@ -36,9 +39,10 @@ GLT_COOKIE = f"glt_{API_KEY}"
 
 
 class FakeResponse:
-    def __init__(self, payload: object, status_code: int = 200) -> None:
+    def __init__(self, payload: object, status_code: int = 200, headers: dict[str, str] | None = None) -> None:
         self.payload = payload
         self.status_code = status_code
+        self.headers = headers or {}
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -685,6 +689,233 @@ def test_paired_authorization_matches_the_android_tv_crypto() -> None:
     encryption_key = hashlib.pbkdf2_hmac("sha256", b"pairing-key", b"hayu.2.0", 1000, dklen=32)
     plaintext = AES.new(encryption_key, AES.MODE_CBC, b"I" * 16).decrypt(base64.b64decode(encoded_ciphertext))
     assert unpad(plaintext, AES.block_size) == b"paired-device|1700000000000"
+
+
+PROVIDER_NOW = 1_800_000_000
+PIN_EXPIRY_MS = 1_800_000_300_000
+PAIRING_DEVICE_ID = "11111111-2222-3333-4444-555555555555"
+PAIRING_POLL_URL = "https://api.example/device/pairing?platform=androidtv&did=paired-device"
+
+
+class FakeClock:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, host_now: float, *, sleep_overshoot: float = 0) -> None:
+        self.host_now = host_now
+        self.ticks = 0.0
+        monkeypatch.setattr(pairing_module.time, "time", lambda: self.host_now + self.ticks)
+        monkeypatch.setattr(pairing_module.time, "monotonic", lambda: self.ticks)
+        monkeypatch.setattr(pairing_module.time, "sleep", lambda seconds: self.advance(seconds + sleep_overshoot))
+
+    def advance(self, seconds: float) -> None:
+        self.ticks += seconds
+
+
+def start_pairing(clock: FakeClock, *, payload: dict[str, object], headers: dict[str, str]) -> DevicePairing:
+    register_url = "https://api.example/device/register"
+    pairing = DevicePairing(
+        FakeSession({("POST", register_url): FakeResponse(payload, headers=headers)}),
+        register_url,
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+    pairing.start()
+    return pairing
+
+
+def make_pairing_service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pin_expiry_ms: int) -> HAYU:
+    service = make_service(
+        {
+            ("POST", f"https://api.example/device/{PAIRING_DEVICE_ID}?platform=androidtv"): FakeResponse(
+                {"did": "paired-device", "pin": "ABC123", "pinExpiry": pin_expiry_ms},
+                headers={"Date": formatdate(PROVIDER_NOW, usegmt=True)},
+            ),
+        }
+    )
+    service.config["session_file"] = str(tmp_path / "hayu-session.json")
+    service.log = logging.getLogger("HAYU")
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(PAIRING_DEVICE_ID))
+    return service
+
+
+@pytest.mark.parametrize(
+    ("host_now", "pin_expiry_ms", "clock_offset", "expires_at", "remaining"),
+    [
+        (PROVIDER_NOW + 60, PIN_EXPIRY_MS, -60, 1_800_000_360, 300),
+        (PROVIDER_NOW - 60, PIN_EXPIRY_MS, 60, 1_800_000_240, 300),
+        (PROVIDER_NOW, PIN_EXPIRY_MS, 0, 1_800_000_300, 300),
+        (PROVIDER_NOW - 60, (PROVIDER_NOW - 30) * 1000, 60, 1_799_999_910, 0),
+    ],
+    ids=["host-ahead", "host-behind", "no-skew", "host-behind-provider-expired"],
+)
+def test_pairing_deadline_follows_the_provider_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    host_now: int,
+    pin_expiry_ms: int,
+    clock_offset: int,
+    expires_at: int,
+    remaining: int,
+) -> None:
+    pairing = start_pairing(
+        FakeClock(monkeypatch, host_now),
+        payload={"did": "paired-device", "pin": "ABC123", "pinExpiry": pin_expiry_ms},
+        headers={"Date": formatdate(PROVIDER_NOW, usegmt=True)},
+    )
+
+    assert (pairing.clock_offset, pairing.expires_at, pairing.remaining()) == (clock_offset, expires_at, remaining)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Date": "not a date"},
+        {"Date": "Fri, 15 Jan 2027 08:00:00 -0000"},
+        {"Date": formatdate(PROVIDER_NOW + 60 + 301, usegmt=True)},
+        {"Date": formatdate(PROVIDER_NOW + 60 - 301, usegmt=True)},
+    ],
+    ids=["missing", "unparseable", "no-zone", "far-ahead", "far-behind"],
+)
+def test_pairing_deadline_uses_the_host_clock_without_a_usable_date_header(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+) -> None:
+    pairing = start_pairing(
+        FakeClock(monkeypatch, PROVIDER_NOW + 60),
+        payload={"did": "paired-device", "pin": "ABC123", "pinExpiry": PIN_EXPIRY_MS},
+        headers=headers,
+    )
+
+    assert (pairing.clock_offset, pairing.expires_at, pairing.remaining()) == (0, 1_800_000_300, 240)
+
+
+@pytest.mark.parametrize(
+    "pin_expiry",
+    [
+        None,
+        "1800000300000",
+        True,
+        1.8000003e12,
+        0,
+        -1,
+        (PROVIDER_NOW + 1_900) * 1000,
+        (PROVIDER_NOW + 10 * 365 * 86_400) * 1000,
+        10**400,
+        PROVIDER_NOW + 300,
+    ],
+    ids=[
+        "missing",
+        "string",
+        "bool",
+        "float",
+        "zero",
+        "negative",
+        "past-the-lock-wait",
+        "years-away",
+        "oversized",
+        "seconds-not-milliseconds",
+    ],
+)
+def test_pairing_keeps_the_fixed_wait_without_a_valid_pin_expiry(
+    monkeypatch: pytest.MonkeyPatch, pin_expiry: object
+) -> None:
+    payload: dict[str, object] = {"did": "paired-device", "pin": "ABC123"}
+    if pin_expiry is not None:
+        payload["pinExpiry"] = pin_expiry
+    pairing = start_pairing(
+        FakeClock(monkeypatch, PROVIDER_NOW),
+        payload=payload,
+        headers={"Date": formatdate(PROVIDER_NOW, usegmt=True)},
+    )
+
+    assert (pairing.expires_at, pairing.remaining()) == (None, 600)
+
+
+def test_pairing_with_an_already_expired_code_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = start_pairing(
+        FakeClock(monkeypatch, PROVIDER_NOW + 400),
+        payload={"did": "paired-device", "pin": "ABC123", "pinExpiry": PIN_EXPIRY_MS},
+        headers={"Date": formatdate(PROVIDER_NOW + 400, usegmt=True)},
+    )
+
+    assert (pairing.expires_at, pairing.remaining()) == (1_800_000_300, 0)
+
+
+def test_pairing_poll_rejects_a_key_that_arrives_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = FakeClock(monkeypatch, PROVIDER_NOW)
+    pairing = start_pairing(
+        clock,
+        payload={"did": "paired-device", "pin": "ABC123", "pinExpiry": PIN_EXPIRY_MS},
+        headers={"Date": formatdate(PROVIDER_NOW, usegmt=True)},
+    )
+    clock.advance(295)
+
+    def late_key(_url: str, **_kwargs: object) -> FakeResponse:
+        clock.advance(6)
+        return FakeResponse({"did": "paired-device", "key": "pairing-key"})
+
+    monkeypatch.setattr(pairing.session, "get", late_key)
+
+    assert pairing.poll() is None
+
+
+def test_interactive_pairing_waits_until_the_provider_deadline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    service = make_pairing_service(monkeypatch, tmp_path, PIN_EXPIRY_MS)
+    service.session.responses[("GET", PAIRING_POLL_URL)] = {"did": "paired-device", "key": "pairing-key"}
+    service.session.responses[("POST", "https://api.example/device/auth?platform=androidtv")] = {
+        "token": "paired-playback-token",
+        "expire": 4_102_444_800,
+    }
+    waits: list[tuple[object, object]] = []
+
+    def approve(_message: str, check: Callable[[], object], **kwargs: object) -> object:
+        waits.append((kwargs.get("timeout"), kwargs.get("interval")))
+        return check()
+
+    FakeClock(monkeypatch, PROVIDER_NOW + 60)
+    monkeypatch.setattr(service, "wait_for_approval", approve)
+
+    service._pair_interactively()
+
+    assert waits == [(300, 5)]
+
+
+def test_authenticate_times_out_an_expired_code_without_polling_or_showing_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    service = make_pairing_service(monkeypatch, tmp_path, (PROVIDER_NOW - 30) * 1000)
+    service.session.responses[("GET", PAIRING_POLL_URL)] = FakeResponse({}, status_code=404)
+    bridge = InputBridge()
+    notices: list[object] = []
+    monkeypatch.setattr(bridge, "set_approval", notices.append)
+    service._input_bridge = bridge
+    observations: list[AuthenticationObservation] = []
+    service.observe_authentication = observations.append
+    FakeClock(monkeypatch, PROVIDER_NOW - 60)
+
+    with pytest.raises(TimeoutError, match=r"^No approval within 0s$"):
+        service.authenticate()
+
+    assert observations[-1] == AuthenticationObservation(AuthenticationState.TIMED_OUT, method="pairing")
+    assert [method for method, _url, _kwargs in service.session.calls] == ["POST"]
+    assert notices == []
+
+
+def test_authenticate_stops_polling_at_the_provider_deadline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    service = make_pairing_service(monkeypatch, tmp_path, PIN_EXPIRY_MS)
+    observations: list[AuthenticationObservation] = []
+    service.observe_authentication = observations.append
+    clock = FakeClock(monkeypatch, PROVIDER_NOW - 60, sleep_overshoot=2)
+    polls: list[tuple[float, object]] = []
+
+    def pending(_url: str, **kwargs: object) -> FakeResponse:
+        polls.append((clock.ticks, kwargs.get("timeout")))
+        return FakeResponse({}, status_code=404)
+
+    monkeypatch.setattr(service.session, "get", pending)
+    monkeypatch.setattr("unshackle.core.service.show_approval", lambda _approval: None)
+
+    with pytest.raises(TimeoutError, match=r"^No approval within 300s$"):
+        service.authenticate()
+
+    assert polls == [(7 * poll, 10) for poll in range(42)] + [(294, 6)]
+    assert observations[-1] == AuthenticationObservation(AuthenticationState.TIMED_OUT, method="pairing")
 
 
 def test_pairing_poll_treats_hayus_not_ready_response_as_pending() -> None:

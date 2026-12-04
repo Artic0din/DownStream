@@ -285,10 +285,14 @@ class HAYU(Service):
                 self.endpoint("pair_poll", did="{did}"),
             )
             pairing.start()
+            timeout = pairing.remaining()
+            if timeout <= 0:
+                self.observe_authentication(AuthenticationObservation(AuthenticationState.TIMED_OUT, method="pairing"))
+                raise TimeoutError("No approval within 0s")
             state = self.wait_for_approval(
                 f"Open {APPROVAL_URL}, sign in, and enter code {pairing.pin}",
                 pairing.poll,
-                timeout=600,
+                timeout=timeout,
                 interval=5,
                 url=APPROVAL_URL,
                 code=pairing.pin,

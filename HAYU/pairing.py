@@ -5,18 +5,27 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import time
+from email.utils import parsedate_to_datetime
 
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad
 from requests import HTTPError, Session
 
-from payloads import JsonObject, PayloadValidator
+from payloads import JsonObject, PayloadValidator, optional_int
 from provider_http import poll_request, raise_if_outage, request
+from session_files import SESSION_LOCK_TIMEOUT_SECONDS
 
 
 POLL_TIMEOUT_SECONDS = 10
+DEFAULT_APPROVAL_TIMEOUT_SECONDS = 600
+# A Date header further off than this is more likely a stale or proxied response than host clock drift.
+MAX_CLOCK_OFFSET_SECONDS = 300
+# Hayu's codes last 15 minutes. A later deadline is bad data, and the wait holds the session lock,
+# so it must end before a concurrent run's lock wait does, leaving time to register and save.
+MAX_APPROVAL_TIMEOUT_SECONDS = SESSION_LOCK_TIMEOUT_SECONDS - 60
 
 
 class PairingDeniedError(ValueError):
@@ -35,6 +44,9 @@ class DevicePairing:
         self.poll_url = poll_url
         self.did = ""
         self.pin = ""
+        self.clock_offset = 0.0
+        self.expires_at: float | None = None
+        self.deadline = math.inf
 
     def start(self) -> None:
         response = request(
@@ -52,8 +64,25 @@ class DevicePairing:
         payload = _object(response.json(), "pairing registration")
         self.did = _string(payload.get("did"), "pairing device id")
         self.pin = _string(payload.get("pin"), "pairing code")
+        now = time.time()
+        self.clock_offset = _provider_clock_offset(response.headers.get("Date"), now)
+        pin_expiry = optional_int(payload.get("pinExpiry"), minimum=1)
+        provider_now = now + self.clock_offset
+        earliest_expiry_ms = (provider_now - MAX_CLOCK_OFFSET_SECONDS) * 1000
+        latest_expiry_ms = (provider_now + MAX_APPROVAL_TIMEOUT_SECONDS) * 1000
+        window = DEFAULT_APPROVAL_TIMEOUT_SECONDS
+        if pin_expiry is not None and earliest_expiry_ms <= pin_expiry <= latest_expiry_ms:
+            self.expires_at = pin_expiry / 1000 - self.clock_offset
+            window = self.expires_at - now
+        self.deadline = time.monotonic() + window
+
+    def remaining(self) -> float:
+        return max(self.deadline - time.monotonic(), 0.0)
 
     def poll(self) -> JsonObject | None:
+        remaining = self.remaining()
+        if remaining <= 0:
+            return None
         response = poll_request(
             self.session,
             "GET",
@@ -61,7 +90,7 @@ class DevicePairing:
             service="Hayu",
             operation="pairing status",
             allow_redirects=False,
-            timeout=POLL_TIMEOUT_SECONDS,
+            timeout=min(POLL_TIMEOUT_SECONDS, remaining),
         )
         if response is None or response.status_code == 404:
             return None
@@ -69,9 +98,20 @@ class DevicePairing:
             raise HTTPError(f"Hayu pairing status failed with HTTP {response.status_code}")
         payload = _object(json.loads(response.text, parse_float=str, parse_int=str), "pairing status")
         key = payload.get("key")
-        if key is None or key == "":
+        if key is None or key == "" or self.remaining() <= 0:
             return None
         return {"did": self.did, "key": _string(key, "pairing key")}
+
+
+def _provider_clock_offset(date_header: str | None, now: float) -> float:
+    try:
+        provider_time = parsedate_to_datetime(date_header)
+    except (TypeError, ValueError):
+        return 0.0
+    if provider_time.tzinfo is None:
+        return 0.0
+    offset = provider_time.timestamp() - now
+    return offset if abs(offset) <= MAX_CLOCK_OFFSET_SECONDS else 0.0
 
 
 def authorize_paired_device(

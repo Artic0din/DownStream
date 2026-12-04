@@ -128,6 +128,7 @@ def fake_pairing(url: str, expires_at: datetime | None, epoch: int) -> SimpleNam
         code=code,
         pin=code,
         expires_in=ttl,
+        remaining=lambda: ttl,
         expires_at=expires_at,
         expiry=epoch,
         interval=1,
