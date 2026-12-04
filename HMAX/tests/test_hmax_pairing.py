@@ -478,7 +478,7 @@ def test_rejected_paired_request_keeps_recovery_pending_after_transport_failure(
         patch.object(service, "_ensure_fresh_paired_session", side_effect=repair),
         patch.object(service.session, "get", side_effect=responses),
     ):
-        with pytest.raises(RequestException, match="provider unavailable"):
+        with pytest.raises(ProviderUnavailableError, match="RequestException"):
             service._authenticated_request("GET", "https://default.prd.api.hbomax.com/content")
         assert "authenticated" not in [item.state.value for item in authentication_observations]
 
@@ -486,6 +486,33 @@ def test_rejected_paired_request_keeps_recovery_pending_after_transport_failure(
 
     assert authentication_observations[-1].state.value == "authenticated"
     assert authentication_observations[-1].method == "pairing"
+
+
+def test_transport_error_on_the_re_paired_licence_retry_does_not_leak_the_signed_url(tmp_path: Path) -> None:
+    signed_url = "https://license.example.test/widevine?auth=synthetic-licence-token"
+    old_token = jwt(int(time.time()) + 3600, "old")
+    service = service_with(tmp_path / "hmax.json", FakeSession([]))
+    service._paired = True
+    service._paired_token = old_token
+    service._paired_expires_at = int(time.time()) + 3600
+    service._api_headers = {"Authorization": f"Bearer {old_token}"}
+    failure = RequestsConnectionError(f"Max retries exceeded with url: {signed_url}")
+
+    with (
+        patch.object(service, "_ensure_fresh_paired_session"),
+        patch.object(service.session, "post", side_effect=[FakeResponse(status_code=401), failure]) as post,
+    ):
+        with pytest.raises(ProviderUnavailableError, match="ConnectionError") as raised:
+            service.get_widevine_license(
+                challenge=b"challenge", title=None, track=SimpleNamespace(data={"hmax_license_url": signed_url})
+            )
+
+    assert post.call_count == 2
+    assert "license.example.test" not in str(raised.value)
+    assert "auth=" not in str(raised.value)
+    assert "synthetic-licence-token" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 def test_proactive_cookie_transition_cannot_complete_stale_pairing_recovery(

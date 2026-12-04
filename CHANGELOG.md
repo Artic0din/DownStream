@@ -65,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped HBO Max connection, timeout, proxy and TLS failures on its API and licence requests from showing the request URL and its licence token; a dropped connection or timeout now reads as a retryable outage instead of a sign-in failure (#597).
 - Stopped Paramount+ error messages from carrying whole provider replies: they now show the HTTP status and a short provider message, and a reply that is not JSON reports a clear error (#579).
 - Stopped HBO Max licence and API failures from printing the request URL and its licence `auth=` token; the errors keep the HTTP status, and a 429 or 5xx reads as a retryable outage (#587).
 - Fixed Disney+ films failing with "Disney+ title is not playable": the playback action is now read from the film page, where Disney+ returns it, instead of the empty details container.

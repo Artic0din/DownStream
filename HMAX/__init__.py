@@ -26,7 +26,7 @@ from payloads import (
     service_default,
     with_artwork,
 )
-from provider_http import raise_if_outage
+from provider_http import raise_if_outage, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -468,8 +468,9 @@ class HMAX(Service):
         headers = {**self._api_headers, **extra_headers}
         if json_factory is not None:
             kwargs["json"] = json_factory()
-        request = getattr(self.session, method.lower())
-        response = request(url, headers=headers, **kwargs)
+        response = provider_request(
+            self.session, method, url, service="HBO Max", operation="request", headers=headers, **kwargs
+        )
         if not paired or not self._authentication_rejected(response):
             pending_method = getattr(self, "_authentication_recovery_method", None)
             if pending_method and 200 <= response.status_code < 300:
@@ -483,11 +484,15 @@ class HMAX(Service):
         headers = {**self._api_headers, **extra_headers}
         if json_factory is not None:
             kwargs["json"] = json_factory()
-        method = "pairing" if self._paired else "cookies"
-        self._authentication_recovery_method = method
-        retried = request(url, headers=headers, **kwargs)
+        recovery_method = "pairing" if self._paired else "cookies"
+        self._authentication_recovery_method = recovery_method
+        retried = provider_request(
+            self.session, method, url, service="HBO Max", operation="request", headers=headers, **kwargs
+        )
         if 200 <= retried.status_code < 300:
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
+            self.observe_authentication(
+                AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=recovery_method)
+            )
             self._authentication_recovery_method = None
         return retried
 

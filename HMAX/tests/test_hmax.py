@@ -16,7 +16,7 @@ from requests.cookies import RequestsCookieJar
 from yaml import safe_load
 
 from HMAX import HMAX, playready_max_security_level
-from provider_http import ProviderRequestError
+from provider_http import ProviderRequestError, ProviderTransportError, ProviderUnavailableError
 from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -1635,3 +1635,37 @@ def test_sign_in_refusals_without_a_reason_phrase_stay_sign_in_failures(status_c
     assert "auth=" not in str(raised.value)
     assert "synthetic-licence-token" not in str(raised.value)
     assert categorize_exception(raised.value).error_code == APIErrorCode.AUTH_FAILED
+
+
+@pytest.mark.parametrize(
+    ("transport_error", "expected", "kind"),
+    [
+        (requests.ConnectionError, ProviderUnavailableError, "ConnectionError"),
+        (requests.Timeout, ProviderUnavailableError, "Timeout"),
+        (requests.exceptions.ProxyError, ProviderTransportError, "ProxyError"),
+        (requests.exceptions.SSLError, ProviderTransportError, "SSLError"),
+    ],
+)
+@pytest.mark.parametrize("hook", ["get_widevine_license", "get_playready_license"])
+def test_licence_transport_errors_keep_their_kind_but_not_the_signed_url(
+    hook: str,
+    transport_error: type[requests.RequestException],
+    expected: type[ProviderRequestError],
+    kind: str,
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
+    service = service_with("show/show-id", FakeSession({}))
+    failure = transport_error(f"Max retries exceeded with url: {SIGNED_URL}")
+
+    with patch.object(service.session, "post", side_effect=failure):
+        with pytest.raises(expected, match=kind) as raised:
+            getattr(service, hook)(
+                challenge=b"challenge", title=None, track=SimpleNamespace(data={"hmax_license_url": SIGNED_URL})
+            )
+
+    for text in (str(raised.value), str(raised.value.__cause__), str(raised.value.__context__)):
+        assert "license.example.test" not in text
+        assert "auth=" not in text
+        assert "synthetic-licence-token" not in text
+    if expected is ProviderUnavailableError:
+        assert_retryable_outage(raised.value)
