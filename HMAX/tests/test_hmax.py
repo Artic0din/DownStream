@@ -1510,6 +1510,68 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     assert serialized_movie["cover_url"] == "https://images.cdn.prd.api.discomax.com/movie-poster.jpeg"
 
 
+def test_get_titles_resolves_images_within_each_season_response() -> None:
+    # Live season replies restart their image IDs, so i:0 and i:1 name different images in each reply.
+    def image(image_id: str, name: str) -> dict[str, Any]:
+        return {
+            "id": image_id,
+            "type": "image",
+            "attributes": {"kind": "default", "src": f"https://images.example.test/{name}.jpeg"},
+        }
+
+    def episode(episode_id: str, season: int, number: int, image_id: str) -> dict[str, Any]:
+        return {
+            "id": episode_id,
+            "type": "video",
+            "attributes": {"videoType": "EPISODE", "seasonNumber": season, "episodeNumber": number},
+            "relationships": {
+                "show": {"data": {"id": "show-id"}},
+                "edit": {"data": {"id": f"edit-{episode_id}"}},
+                "images": {"data": [{"id": image_id, "type": "image"}]},
+            },
+        }
+
+    series = episode_payload()
+    series["included"] = [item for item in series["included"] if item.get("type") != "video"] + [
+        {
+            "id": "show-id",
+            "type": "show",
+            "relationships": {"images": {"data": [{"id": "i:1", "type": "image"}]}},
+        },
+        episode("episode-1", 1, 1, "i:0"),
+        image("i:0", "season-1-episode-1"),
+        image("i:1", "series-poster"),
+    ]
+    season_two = {
+        "data": {"meta": {"itemsTotalPages": 1}},
+        "included": [
+            episode("episode-3", 2, 1, "i:0"),
+            episode("episode-4", 2, 2, "i:1"),
+            image("i:0", "season-2-episode-1"),
+            image("i:1", "season-2-episode-2"),
+        ],
+    }
+    session = FakeSession(
+        {
+            ("GET", "https://api.example.test/cms/routes/show/show-id?include=default"): FakeResponse(payload=series),
+            (
+                "GET",
+                "https://api.example.test/cms/collections/episodes-collection"
+                "?include=default&pf[show.id]=show-id&pf[seasonNumber]=2",
+            ): FakeResponse(payload=season_two),
+        }
+    )
+
+    titles = service_with("show/show-id", session).get_titles()
+
+    assert {title.id: title.data["cover_url"] for title in titles} == {
+        "episode-1": "https://images.example.test/season-1-episode-1.jpeg",
+        "episode-3": "https://images.example.test/season-2-episode-1.jpeg",
+        "episode-4": "https://images.example.test/season-2-episode-2.jpeg",
+    }
+    assert {title.data["series_cover_url"] for title in titles} == {"https://images.example.test/series-poster.jpeg"}
+
+
 @pytest.mark.parametrize(
     ("attributes", "configured", "expected"),
     [

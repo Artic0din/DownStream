@@ -668,18 +668,21 @@ class HMAX(Service):
         title_name = self._title_name(included)
 
         if self.content_type == "show":
-            season_items = self._other_seasons(included)
-            included.extend(season_items)
+            season_replies = self._other_seasons(included)
             included_map = {(item.get("type"), item.get("id")): item for item in included}
             series_cover_url = self._image_url(
                 included_map.get(("show", self.content_id)),
                 included_map,
                 POSTER_IMAGE_KINDS,
             )
-            videos_by_id = {
-                require_string(item.get("id"), "video ID"): item for item in included if self._belongs_to_content(item)
-            }
-            videos = list(videos_by_id.values())
+            # Image IDs such as i:0 restart in every reply, so each video
+            # resolves its images against the reply it came from.
+            videos_by_id: dict[str, tuple[JsonObject, dict[tuple[object, object], JsonObject]]] = {}
+            for reply in [included, *season_replies]:
+                reply_map = {(item.get("type"), item.get("id")): item for item in reply}
+                for item in reply:
+                    if self._belongs_to_content(item):
+                        videos_by_id[require_string(item.get("id"), "video ID")] = (item, reply_map)
             # A season-filtered collection fetch is the episodes rail, so
             # every video it returns is an episode by provenance — extras
             # carry no seasonNumber and never appear there. An
@@ -689,16 +692,16 @@ class HMAX(Service):
             # extras, which share the same shape, so unclassifiable items
             # there are skipped instead of aborting a complete series
             # (Kody review on #217).
-            episode_ids = {item.get("id") for item in season_items}
+            episode_ids = {item.get("id") for reply in season_replies for item in reply}
             episodes: list[Episode] = []
-            for item in videos:
+            for item, reply_map in videos_by_id.values():
                 video_type = self._video_type(item)
                 if video_type == "EPISODE":
                     episodes.append(
                         self._episode(
                             item,
                             title_name,
-                            cover_url=self._image_url(item, included_map, STILL_IMAGE_KINDS),
+                            cover_url=self._image_url(item, reply_map, STILL_IMAGE_KINDS),
                             series_cover_url=series_cover_url,
                         )
                     )
@@ -763,7 +766,7 @@ class HMAX(Service):
             return item_name
         raise ValueError(f"HBO Max returned no title for {self.content_id}")
 
-    def _other_seasons(self, included: list[JsonObject]) -> list[JsonObject]:
+    def _other_seasons(self, included: list[JsonObject]) -> list[list[JsonObject]]:
         for item in included:
             if item.get("type") != "collection":
                 continue
@@ -779,7 +782,7 @@ class HMAX(Service):
 
             selected = set(require_list(season_filter.get("initiallySelectedOptionIds", []), "selected seasons"))
             collection_id = require_string(item.get("id"), "episode collection ID")
-            seasons: list[JsonObject] = []
+            seasons: list[list[JsonObject]] = []
             for value in require_list(season_filter.get("options"), "season options"):
                 option = require_object(value, "season option")
                 if option.get("id") in selected:
@@ -796,9 +799,11 @@ class HMAX(Service):
                 response = self._authenticated_request("GET", url)
                 raise_for_status(response, "season request")
                 payload = require_object(response.json(), "season response")
-                seasons.extend(
-                    require_object(entry, "season item")
-                    for entry in require_list(payload.get("included"), "season included")
+                seasons.append(
+                    [
+                        require_object(entry, "season item")
+                        for entry in require_list(payload.get("included"), "season included")
+                    ]
                 )
                 # Pages past the end return 200 with no meta, so the page
                 # count read from page 1 is the only reliable stop.
@@ -810,9 +815,11 @@ class HMAX(Service):
                     response = self._authenticated_request("GET", f"{url}&page[items.number]={page}")
                     raise_for_status(response, "season request")
                     page_payload = require_object(response.json(), "season page response")
-                    seasons.extend(
-                        require_object(entry, "season item")
-                        for entry in require_list(page_payload.get("included"), "season page included")
+                    seasons.append(
+                        [
+                            require_object(entry, "season item")
+                            for entry in require_list(page_payload.get("included"), "season page included")
+                        ]
                     )
             return seasons
         return []
