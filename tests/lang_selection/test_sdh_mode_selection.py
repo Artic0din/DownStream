@@ -145,6 +145,15 @@ def test_an_unknown_config_mode_stops_the_run(monkeypatch: pytest.MonkeyPatch) -
     check_options({"sdh_mode": "off"})
 
 
+def test_an_unknown_service_override_mode_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """services.<TAG>.subtitle merges into config.subtitle after check_options, so the run checks it again."""
+    monkeypatch.setattr(config, "subtitle", {"sdh_mode": "insted"})
+    with pytest.raises(PlanError, match="subtitle.sdh_mode must be one of off, instead, in_addition, not 'insted'"):
+        kept_subs(monkeypatch, caplog, sdh_mode=None)
+
+
 def test_the_api_casts_and_rejects_sdh_mode() -> None:
     assert cast_dl_params(dl.cli, {"sdh_mode": "off"})["sdh_mode"] == "off"
     assert cast_dl_params(dl.cli, {})["sdh_mode"] is None

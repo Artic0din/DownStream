@@ -77,7 +77,7 @@ from unshackle.core.proxies.resolve import (
     resolve_proxy_value,
 )
 from unshackle.core.remote_protocol import APIErrorCode, coded
-from unshackle.core.run_plan import PlanError, RunOutcome, RunStopped, bitrate_range, check_options
+from unshackle.core.run_plan import PlanError, RunOutcome, RunStopped, bitrate_range, check_options, sdh_mode_of
 from unshackle.core.service import grow_session_pool
 from unshackle.core.services import ROUTING_PARAMS, Services
 from unshackle.core.temp import low_free_space, processing_slot, temp_root, with_task_temp
@@ -1777,8 +1777,8 @@ class dl:
         if audio_description_only:
             audio_description = True
 
-        # check_options has refused a config value outside SDH_MODES at both front doors
-        sdh_mode = sdh_mode or config.subtitle.get("sdh_mode", "in_addition")
+        # again after the service overrides merged into config.subtitle, which check_options ran before
+        sdh_mode = sdh_mode_of(sdh_mode)
 
         if forced_s_lang or fsl_excl or forced_subs_only:
             # services read forced_subs from raw ctx params, so the implication must be pushed there too

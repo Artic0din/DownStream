@@ -108,6 +108,16 @@ def bitrate_range(value: str | None, flag: str, example: str) -> tuple[int, int]
     return min(low, high), max(low, high)
 
 
+def sdh_mode_of(flag: str | None) -> str:
+    """The SDH mode a run uses: the flag, else ``subtitle.sdh_mode``, else in_addition; refused outside SDH_MODES."""
+    from unshackle.core.config import config
+
+    sdh_mode = flag or config.subtitle.get("sdh_mode", "in_addition")
+    if sdh_mode not in SDH_MODES:
+        raise PlanError(f"subtitle.sdh_mode must be one of {', '.join(SDH_MODES)}, not {sdh_mode!r}")
+    return sdh_mode
+
+
 def check_options(params: Mapping[str, Any]) -> None:
     """Refuse the dl option values and combinations that dl cannot run, from cast params by dl click name."""
     from unshackle.core.config import config
@@ -123,9 +133,7 @@ def check_options(params: Mapping[str, Any]) -> None:
         run_templates(config.subtitle, params)
     except TemplateError as e:
         raise PlanError(str(e)) from None
-    sdh_mode = params.get("sdh_mode") or config.subtitle.get("sdh_mode", "in_addition")
-    if sdh_mode not in SDH_MODES:
-        raise PlanError(f"subtitle.sdh_mode must be one of {', '.join(SDH_MODES)}, not {sdh_mode!r}")
+    sdh_mode_of(params.get("sdh_mode"))
     if params.get("enrich") and not any(params.get(k) for k in ("tmdb_id", "imdb_id", "tvdb_id", "anilist_id")):
         raise PlanError("--enrich requires --tmdb, --imdb, --tvdb, or --anilist to provide a metadata source.")
     if params.get("sample") and params.get("include_sample"):
