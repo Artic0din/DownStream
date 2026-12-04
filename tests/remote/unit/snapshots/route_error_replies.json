@@ -120,6 +120,20 @@
   },
   "status": 403
  },
+ "GET /api/cdm/devices no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
  "GET /api/config no key": {
   "body": {
    "message": "Secret Key is Empty.",
@@ -866,6 +880,34 @@
   "status": 401
  },
  "GET /api/tunnel/check no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
+ "POST /api/cdm/devices/reprovision no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
+ "POST /api/cdm/devices/test no key": {
   "body": {
    "message": "Secret Key is Empty.",
    "status": 401
