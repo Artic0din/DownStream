@@ -502,15 +502,23 @@ class AUBC(Service):
             }
         stream_groups = require_object(title_data.get("streams"), "stream groups")
         language = Language.get(title.language or "en-AU")
+        dash_error: BaseException | None = None
         try:
             tracks = self.dash_tracks(stream_groups, title.id, language)
         except (requests.RequestException, ProviderRequestError, ValueError, SyntaxError) as error:
             if not {"hls-latest", "hls"} & stream_groups.keys():
-                raise
-            # Transport and parser errors can quote the signed manifest URL; only Molt's own errors are already redacted.
-            reason = error if isinstance(error, ProviderRequestError) else type(error).__name__
-            self.log.warning(f"ABC iview protected DASH is unavailable, using clear HLS: {reason}")
+                dash_error = (
+                    classify_error(error, service="ABC iview", operation="DASH manifest request")
+                    if isinstance(error, requests.RequestException)
+                    else error
+                )
+            else:
+                # Transport and parser errors can quote the signed manifest URL; only Molt's own errors are already redacted.
+                reason = error if isinstance(error, ProviderRequestError) else type(error).__name__
+                self.log.warning(f"ABC iview protected DASH is unavailable, using clear HLS: {reason}")
             tracks = None
+        if dash_error is not None:
+            raise dash_error from None
         if tracks is None:
             tracks = self.hls_tracks(stream_groups, title.id, language)
 
@@ -565,8 +573,16 @@ class AUBC(Service):
         )
         if manifest_url is None:
             raise ValueError("ABC iview returned no DASH manifest")
-        manifest = DASH.from_url(manifest_url, session=self.session)
-        tracks = manifest.to_tracks(language=language)
+        invalid_manifest = False
+        try:
+            manifest = DASH.from_url(manifest_url, session=self.session)
+            tracks = manifest.to_tracks(language=language)
+        except requests.RequestException:
+            raise
+        except (ValueError, SyntaxError):
+            invalid_manifest = True
+        if invalid_manifest:
+            raise ValueError("ABC iview returned an invalid DASH manifest") from None
         if quality == "720" and urlsplit(manifest_url).path.endswith("/720.mpd"):
             tracks = self.probe_1080(manifest_url, manifest, language) or tracks
         # Fetched here only so a refused key falls back to HLS; it expires in about a minute.

@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped ABC iview protected-DASH manifest failures from showing a signed manifest URL when no clear-HLS fallback is available.
 - Made Hayu search results open when their returned id is passed back to list titles, by returning the show URL as the id instead of Hayu's bare show id (#638).
 - Made 7plus and 10 search results open when their returned id is passed back to list titles, by returning the title URL as the id instead of the provider's bare id (#552).
 - Stopped Apple TV+ licence requests from following a redirect, which would have resent the licence challenge to the redirect target, and stopped a failed media-playlist request from showing its signed URL; a 429, 5xx, or dropped connection there now reads as a retryable outage (#627).

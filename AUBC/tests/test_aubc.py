@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 from conftest import StubHTTPAdapter, make_response
-from provider_http import ProviderUnavailableError
+from provider_http import ProviderTransportError, ProviderUnavailableError
 from unshackle.core.api.errors import categorize_exception
 from unshackle.core.api.errors import APIErrorCode
 from unshackle.core.service import Service, TrackRequest
@@ -1055,6 +1055,90 @@ def test_get_tracks_logs_the_dash_fallback_without_the_signed_manifest_url() -> 
     assert "using clear HLS" in logged
     assert "ConnectionError" in logged
     assert "secret-token" not in logged and "stream.mpd" not in logged
+
+
+@pytest.mark.parametrize("failure", [requests.ConnectionError, requests.HTTPError], ids=["connection", "http-503"])
+def test_dash_only_transport_failures_keep_the_signed_manifest_url_out_of_the_error(
+    failure: type[requests.RequestException],
+    assert_retryable_outage: Callable[..., None],
+) -> None:
+    signed_url = "https://media.example.test/stream.mpd?hdnea=secret-token"
+    response = requests.Response()
+    response.status_code = 503
+    response.url = signed_url
+    error = failure(f"request failed for {signed_url}", response=response)
+    service = make_service("CO1211V001S00")
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", side_effect=error),
+        pytest.raises(ProviderUnavailableError) as raised,
+    ):
+        service.get_tracks(dash_title(dash_streams(hls=False)))
+
+    assert "secret-token" not in str(raised.value)
+    assert "stream.mpd" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert_retryable_outage(raised.value)
+
+
+def test_dash_only_parser_failure_keeps_the_signed_manifest_url_out_of_the_error() -> None:
+    signed_url = "https://media.example.test/stream.mpd?hdnea=secret-token"
+    service = make_service("CO1211V001S00")
+
+    with (
+        patch.object(aubc_module.DASH, "from_url", side_effect=ValueError(f"invalid MPD at {signed_url}")),
+        pytest.raises(ValueError, match="ABC iview returned an invalid DASH manifest") as raised,
+    ):
+        service.get_tracks(dash_title(dash_streams(hls=False)))
+
+    assert "secret-token" not in str(raised.value)
+    assert "stream.mpd" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_dash_only_invalid_url_is_classified_as_a_transport_failure() -> None:
+    signed_url = "https://media.example.test/stream.mpd?hdnea=secret-token"
+    service = make_service("CO1211V001S00")
+    streams = dash_streams(hls=False)
+    streams["mpegdash-h265-cbcs"] = {"1080": signed_url, "protected": True}
+
+    with (
+        patch.object(
+            aubc_module.DASH,
+            "from_url",
+            side_effect=requests.exceptions.InvalidURL(f"invalid URL {signed_url}"),
+        ) as from_url,
+        pytest.raises(ProviderTransportError, match="InvalidURL") as raised,
+    ):
+        service.get_tracks(dash_title(streams))
+
+    assert from_url.call_args.args[0] == signed_url
+    assert "secret-token" not in str(raised.value)
+    assert "stream.mpd" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_dash_only_track_conversion_failure_keeps_the_signed_manifest_url_out_of_the_error() -> None:
+    signed_url = "https://media.example.test/stream.mpd?hdnea=secret-token"
+    service = make_service("CO1211V001S00")
+
+    def fail_to_tracks(**_: object) -> Tracks:
+        raise ValueError(f"invalid MPD at {signed_url}")
+
+    manifest = SimpleNamespace(to_tracks=fail_to_tracks)
+    with (
+        patch.object(aubc_module.DASH, "from_url", return_value=manifest),
+        pytest.raises(ValueError, match="ABC iview returned an invalid DASH manifest") as raised,
+    ):
+        service.get_tracks(dash_title(dash_streams(hls=False)))
+
+    assert "secret-token" not in str(raised.value)
+    assert "stream.mpd" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 def test_get_tracks_reports_a_refused_dash_key_when_no_clear_hls_exists(
