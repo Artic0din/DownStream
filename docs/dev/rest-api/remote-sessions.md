@@ -580,7 +580,7 @@ layer.
   requests run, and every poll counts against its API rate limit (`serve.tiers`). A client with a
   local CDM already polls every 0.5 seconds to relay CDM calls, so the approval adds no request. A
   client without one polls every 15 seconds, so it costs at most 240 requests an hour, and a request
-  that ends within 15 seconds costs none. The notice can then appear up to 15 seconds after the wait
+  that ends within 15 seconds costs none. The approval can then appear up to 15 seconds after the wait
   begins.
 - `AUTH_INPUT_TIMEOUT = 600.0` seconds. An `AUTHENTICATING` remote session expires in the store after
   the larger of `session_ttl` and this value, or when its client is gone. A remote session that waits on a prompt stays `AUTHENTICATING`.

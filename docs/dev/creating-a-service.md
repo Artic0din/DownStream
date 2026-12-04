@@ -276,7 +276,7 @@ returns a value. `check` returns `None` while the approval is pending.
 
 ```python
 token = self.wait_for_approval(
-    f"Open {self.config['endpoints']['pair']} and enter code {code}",
+    "Open the provider and enter the code.",
     check=lambda: self.poll_pair_token(code),
     timeout=expires_in,
     url=self.config["endpoints"]["pair"],
