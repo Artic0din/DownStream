@@ -166,6 +166,14 @@ def test_second_run_skips_and_force_downloads(run):
     assert forced.completed_files and not forced.already_present
 
 
+@pytest.mark.parametrize("switch", ["mux_video", "mux_audio", "mux_subtitles"])
+def test_a_run_that_leaves_a_type_out_of_the_mux_does_not_satisfy_a_muxed_rerun(run, switch):
+    first = run(**{switch: False})
+    assert first.completed_files and not first.already_present
+    second = run()
+    assert second.completed_files and not second.already_present
+
+
 def test_new_best_quality_downloads_instead_of_skipping(run):
     run(height=720)
     count = len(run.downloads)

@@ -153,8 +153,9 @@ range or codec does not match. All selected variants must have receipts to skip 
 A higher resolution does not satisfy an explicitly lower request.
 
 Receipts are written only after a full movie/episode has been muxed and its output files have
-been published. Samples, `--skip-dl`, `--no-mux`, track-only and omitted-track modes do not check
-or update the archive. Unknown video metadata, non-string/non-integer IDs, music, stereoscopic
+been published. Samples, `--skip-dl`, `--no-mux`, a track type left out of the mux
+(`--no-mux-video`, `--no-mux-audio`, `--no-mux-subtitles` or `muxing.mux_<type>: false`),
+track-only and omitted-track modes do not check or update the archive. Unknown video metadata, non-string/non-integer IDs, music, stereoscopic
 and generated/hybrid video outputs also fall back to normal downloading. So does
 `--skip-subtitle-errors`, which can publish incomplete output. `--include-sample` still records
 the complete output, not the sample.
