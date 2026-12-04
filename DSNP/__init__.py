@@ -401,7 +401,7 @@ class DSNP(Service):
                     id_=self.title_id,
                     service=type(self),
                     name=name,
-                    year=self._year(visuals),
+                    year=self._year(visuals) or self._year(page.get("visuals")),
                     language=language,
                     data=with_artwork(
                         {
@@ -533,15 +533,18 @@ class DSNP(Service):
         )
 
     @staticmethod
-    def _year(visuals: JsonObject) -> int | None:
+    def _year(visuals: object) -> int | None:
+        if not isinstance(visuals, dict):
+            return None
         parts = visuals.get("metastringParts")
-        if not isinstance(parts, dict):
-            return None
-        years = require_object(parts, "metadata strings").get("releaseYearRange")
-        if not isinstance(years, dict):
-            return None
-        years = require_object(years, "release years")
-        return optional_int(years.get("startYear"))
+        nested = parts.get("releaseYearRange") if isinstance(parts, dict) else None
+        # Live film details carry a bare year string; metastringParts nests it as startYear.
+        for years in (visuals.get("releaseYearRange"), nested):
+            if isinstance(years, dict):
+                years = years.get("startYear")
+            if (year := _optional_int(years, allow_str=True, minimum=1)) is not None:
+                return year
+        return None
 
     def get_tracks(self, title: Title_T) -> Tracks:
         title_data = require_object(title.data, "title data")

@@ -1593,6 +1593,7 @@ def test_get_titles_returns_movie_metadata() -> None:
                 payload={
                     "data": {
                         "page": {
+                            "visuals": {"metastringParts": {"releaseYearRange": {"startYear": "2016"}}},
                             "actions": movie_page_actions("movie-resource", "movie-avail"),
                             "containers": [
                                 {
@@ -1600,7 +1601,7 @@ def test_get_titles_returns_movie_metadata() -> None:
                                     "visuals": {
                                         "title": "Moana",
                                         "description": {"full": "An ocean adventure."},
-                                        "metastringParts": {"releaseYearRange": {"startYear": "2016"}},
+                                        "releaseYearRange": "2016",
                                     },
                                     "actions": [],
                                 }
@@ -1622,6 +1623,52 @@ def test_get_titles_returns_movie_metadata() -> None:
     assert titles[0].year == 2016
     assert titles[0].language == Language.get("en")
     assert titles[0].data == {"resource_id": "movie-resource", "language_inferred": False}
+
+
+@pytest.mark.parametrize(
+    ("details_visuals", "page_visuals", "year"),
+    [
+        ({"releaseYearRange": "2007"}, {}, 2007),
+        ({"releaseYearRange": {"startYear": "2007"}}, {}, 2007),
+        ({}, {"metastringParts": {"releaseYearRange": {"startYear": "2007"}}}, 2007),
+        ({"releaseYearRange": "TBA"}, {}, None),
+        ({"releaseYearRange": "0", "metastringParts": {"releaseYearRange": {"startYear": "2007"}}}, {}, 2007),
+        ({}, {}, None),
+    ],
+    ids=["details-string", "details-object", "page-only", "non-numeric", "zero-falls-back", "missing"],
+)
+def test_get_titles_reads_a_film_year_from_the_live_page(
+    details_visuals: dict[str, Any], page_visuals: dict[str, Any], year: int | None
+) -> None:
+    title_id = "21cdf36d-d3ba-49f6-9dc6-b9d4e2a8be85"
+    page_url = f"https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{title_id}"
+    language_url = "https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/movie-avail"
+    session = FakeSession(
+        {
+            ("GET", page_url): FakeResponse(
+                payload={
+                    "data": {
+                        "page": {
+                            "visuals": page_visuals,
+                            "actions": movie_page_actions("movie-resource", "movie-avail"),
+                            "containers": [
+                                {
+                                    "type": "details",
+                                    "visuals": {"title": "The Simpsons Movie", **details_visuals},
+                                    "actions": [],
+                                }
+                            ],
+                        }
+                    }
+                }
+            ),
+            ("GET", language_url): player_experience("en"),
+        }
+    )
+
+    titles = service_with(session, title_id).get_titles()
+
+    assert titles[0].year == year
 
 
 def test_get_titles_paginates_series_episodes() -> None:
