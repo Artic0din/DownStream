@@ -27,7 +27,7 @@ Every service implements title listing, track discovery, chapters, and title sea
 
 ### Prerequisites
 
-- Python 3.11 to 3.14 (CI uses 3.13)
+- Python 3.11.5 to 3.14 (CI uses 3.13)
 - [uv](https://docs.astral.sh/uv/)
 - A working Unshackle 7 install, with a Widevine (`.wvd`) or PlayReady (`.prd`) CDM for the services that need one
 
