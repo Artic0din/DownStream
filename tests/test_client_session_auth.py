@@ -551,7 +551,7 @@ def test_local_account_blocks_client_proxy(monkeypatch):
     monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
     data = {"auth_only": True, "proxy": "https://proxy.example"}
     with pytest.raises(handlers.APIError, match="not a proxy URI"):
-        handlers.resolve_handler_proxy(data, "EX", local_server_auth=True)
+        handlers.resolve_handler_proxy(data, "EX", server_login=True)
     assert tuple(handlers.resolve_handler_proxy(data, "EX")) == ("https://proxy.example", [])
 
 
@@ -634,6 +634,32 @@ async def test_auth_only_login_ownership(monkeypatch, tmp_path, configured, gran
         )
     finally:
         await store.delete(session_id)
+
+
+@pytest.mark.parametrize("revoked_mid_create", [False, True])
+async def test_server_account_refuses_client_proxy_across_reload(monkeypatch, revoked_mid_create):
+    from unshackle.core.api import handlers
+    from unshackle.core.api.stats import stats
+
+    serve = {"users": {"client": {"server_accounts": True}}, "server_accounts": {"EX": True}}
+    request = SimpleNamespace(headers={"X-Secret-Key": "client"}, remote=None, app={})
+    data = {"service": "EX", "auth_only": True, "proxy": "http://8.8.8.8:8080"}
+    monkeypatch.setattr(handlers.config, "serve", serve)
+    monkeypatch.setattr(stats, "mode", "full")
+    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EX")
+    monkeypatch.setattr(handlers.Services, "load", lambda *_: object)
+    monkeypatch.setattr(handlers, "launch_served", lambda *_: pytest.fail("server account launched with client proxy"))
+    original = handlers.resolve_handler_proxy
+
+    def resolve(*args, **kwargs):
+        if revoked_mid_create:  # a config reload lands after the create chose the server account
+            handlers.config.serve = {**serve, "users": {"client": {"server_accounts": False}}}
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", resolve)
+    with pytest.raises(handlers.APIError, match="not a proxy URI") as exc:
+        await handlers.session_create_handler(data, request)
+    assert exc.value.error_code == handlers.APIErrorCode.FORBIDDEN
 
 
 async def test_create_event_includes_auth_only():

@@ -3048,7 +3048,7 @@ async def create_session(
         raise APIError(APIErrorCode.FORBIDDEN, "Server account access is required")
     server_login = server_account or local_server_auth
     proxy_param, proxy_providers = await asyncio.to_thread(
-        resolve_handler_proxy, data, normalized_service, request, local_server_auth
+        resolve_handler_proxy, data, normalized_service, request, server_login
     )
 
     session_id = pending.session_id
@@ -3588,11 +3588,12 @@ def proxy_grant(request: web.Request | None = None) -> api_proxy.ProxyGrant:
 
 
 def resolve_handler_proxy(
-    data: dict[str, Any], normalized_service: str, request: web.Request | None = None, local_server_auth: bool = False
+    data: dict[str, Any], normalized_service: str, request: web.Request | None = None, server_login: bool | None = None
 ) -> api_proxy.ProxyDecision:
     """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`.
 
-    ``local_server_auth`` is a sign-in on the server's own login, which takes a proxy URI no more than a server account.
+    ``server_login`` is a remote session's settled answer to whether it signs in a server login (a server account or
+    the server's own login), which takes no proxy URI; without it the caller's key decides.
     """
     return api_proxy.decide(
         proxy_grant(request),
@@ -3600,7 +3601,9 @@ def resolve_handler_proxy(
         data.get("proxy"),
         data.get("client_region"),
         data.get("no_proxy", False),
-        server_account=lambda: local_server_auth or server_account_for(request_policy(request), normalized_service),
+        server_account=lambda: (
+            server_account_for(request_policy(request), normalized_service) if server_login is None else server_login
+        ),
     )
 
 
