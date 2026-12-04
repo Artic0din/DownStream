@@ -70,6 +70,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Restored Paramount+ intro and end-credits chapters, read from the episode data the catalogue already returns (#559).
 - Fixed HBO Max episodes and series posters showing another season's artwork: each episode's image now comes from its own season's reply, and the series poster from the show's reply (#572).
 - Stopped HBO Max connection, timeout, proxy and TLS failures on its API and licence requests from showing the request URL and its licence token; a dropped connection or timeout now reads as a retryable outage instead of a sign-in failure (#597).
 - Stopped Paramount+ error messages from carrying whole provider replies: they now show the HTTP status and a short provider message, and a reply that is not JSON reports a clear error (#579).

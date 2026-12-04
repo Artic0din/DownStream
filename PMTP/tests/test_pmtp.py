@@ -585,6 +585,51 @@ class TestEpisodeConstruction:
         assert titles[0].year is None
 
 
+class TestChapters:
+    """Chapters come from the catalogue item's millisecond playbackEvents; duration is in seconds."""
+
+    def chapters(self, **fields: object) -> list[tuple[str, str | None]]:
+        service = make_service()
+        item = {"contentId": "cid-1", "seriesTitle": "Show", "seasonNum": 1, "episodeNum": 1, **fields}
+        episode = service._build_episode(item)
+        return [(chapter.timestamp, chapter.name) for chapter in service.get_chapters(episode)]
+
+    def test_credits_and_intro_come_from_the_playback_events(self) -> None:
+        events = {
+            "endCreditChapterTimeMs": 2554510,
+            "openCreditStartTime": 344470,
+            "openCreditEndTimeMs": 354650,
+            "previewStartTimeMs": 2600000,
+            "previewEndTimeMs": 2610000,
+        }
+        assert self.chapters(duration=2700, playbackEvents=events) == [
+            ("00:00:00.000", None),
+            ("00:05:44.470", "Intro"),
+            ("00:05:54.650", None),
+            ("00:42:34.510", "Credits"),
+        ]
+
+    @pytest.mark.parametrize("value", [None, "2554510", True, {}, -1])
+    def test_unusable_credits_marker_adds_no_chapter(self, value: object) -> None:
+        assert self.chapters(playbackEvents={"endCreditChapterTimeMs": value}) == []
+
+    def test_intro_needs_both_ends(self) -> None:
+        events = {"endCreditChapterTimeMs": 2554510, "openCreditStartTime": 344470, "openCreditEndTimeMs": None}
+        assert self.chapters(playbackEvents=events) == [("00:00:00.000", None), ("00:42:34.510", "Credits")]
+
+    def test_a_marker_past_the_title_end_adds_no_chapter(self) -> None:
+        events = {"endCreditChapterTimeMs": 2554510, "openCreditStartTime": 344470, "openCreditEndTimeMs": 354650}
+        assert self.chapters(duration=2000, playbackEvents=events) == [
+            ("00:00:00.000", None),
+            ("00:05:44.470", "Intro"),
+            ("00:05:54.650", None),
+        ]
+
+    @pytest.mark.parametrize("fields", [{}, {"playbackEvents": None}, {"playbackEvents": []}])
+    def test_title_without_playback_events_has_no_chapters(self, fields: dict[str, object]) -> None:
+        assert self.chapters(**fields) == []
+
+
 def test_cli_requires_a_title() -> None:
     with pytest.raises(click.MissingParameter, match="title"):
         PMTP.cli.make_context("PMTP", [])

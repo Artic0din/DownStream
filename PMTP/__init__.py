@@ -18,7 +18,7 @@ from unshackle.core.manifests import DASH, HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks import Chapter, Chapters, Tracks
 from unshackle.core.utilities import is_close_match
 
 import retry_log_filter  # noqa: F401
@@ -779,7 +779,26 @@ class PMTP(Service):
         return url
 
     def get_chapters(self, title: Title_T) -> Chapters:
-        return Chapters([])
+        events = title.data.get("playbackEvents")
+        if not isinstance(events, dict):
+            return Chapters()
+        duration = optional_int(title.data.get("duration"), minimum=1)
+
+        def marker(key: str) -> int | None:
+            # Every marker is integer milliseconds, openCreditStartTime included; duration is seconds.
+            value = optional_int(events.get(key), minimum=0)
+            return value if value is not None and (duration is None or value < duration * 1000) else None
+
+        # Preview markers are left out: they bracket preview and ad transitions, not programme content.
+        markers: dict[int, str | None] = {}
+        intro_start, intro_end = marker("openCreditStartTime"), marker("openCreditEndTimeMs")
+        if intro_start is not None and intro_end is not None and intro_start < intro_end:
+            markers[intro_start] = "Intro"
+            markers[intro_end] = None
+        credits = marker("endCreditChapterTimeMs")
+        if credits is not None and markers.get(credits) is None:
+            markers[credits] = "Credits"
+        return Chapters(Chapter(milliseconds, markers[milliseconds]) for milliseconds in sorted(markers))
 
     def _get_irdeto_session(self, content_id: str) -> str:
         if content_id in self._session_cache:

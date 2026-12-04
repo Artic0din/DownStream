@@ -25,7 +25,7 @@ User setup: [README](../README.md#pmtp).
 3. **Discover tracks.** `get_tracks` reads `streamingUrl` from `title.data`, validates it with `parse_secure_url`, normalizes path filters and probes `cenc_` candidates in `_replace_asset_type`, parses `.mpd` with `DASH.from_url` or `.m3u8` with `HLS.from_url` on `self.session`, and runs `_align_title_language`.
 4. **Licence.** `get_widevine_license` and `get_playready_license` call `_post_license`, which caches a per-`contentId` `ls_session` JWT from `_get_irdeto_session` (`endpoints.irdeto_session` on `self.session`) in `_session_cache` and POSTs `challenge` once via `self.client` (`single_shot=True`) to `endpoints.wv_license` or `endpoints.pr_license` with `Authorization: Bearer <token>`, `X-DEVICE-CAPS`, and `CrmId`/`AccountId`/`SubContentType`/`ContentId`/`at` query parameters.
    `get_widevine_license` unwraps JSON `license` when present or returns `response.content`, while `get_playready_license` validates via `ParamountClient.check_status` and returns `response.content`.
-5. **Chapters.** `get_chapters` returns an empty `Chapters([])` collection.
+5. **Chapters.** `get_chapters` reads `playbackEvents` from `title.data` (kept from the catalogue item, no extra request): an `Intro` range from `openCreditStartTime` to `openCreditEndTimeMs` and `Credits` at `endCreditChapterTimeMs`, all integer milliseconds, skipping preview markers and values past the item's `duration` (seconds).
 6. **Search.** `search` (`ANONYMOUS_SEARCH = False`) calls `_authenticated_get` on `endpoints.search` with `term`, `termCount`, and `_locale()`, skips `term_type` values other than `"movie"` and `"show"` (#205), resolves URLs against `regions.INTL.base_url`, and yields `SearchResult` items via `make_search_result`.
 
 ## Title references
@@ -100,7 +100,7 @@ Rejected or hazardous shapes for Unshacklarr and Sonarr:
 
 | File | Covers |
 | --- | --- |
-| `tests/test_pmtp.py` | `TITLE_RE`, `generate_at_token`, `_replace_asset_type` and `cenc_` probe redaction, `_get_irdeto_session`, Widevine/PlayReady licences, episode/clip building, pagination/config fallbacks, `_align_title_language`, artwork, and `default_language`. |
+| `tests/test_pmtp.py` | `TITLE_RE`, `generate_at_token`, `_replace_asset_type` and `cenc_` probe redaction, `_get_irdeto_session`, Widevine/PlayReady licences, episode/clip building, pagination/config fallbacks, `_align_title_language`, `get_chapters`, artwork, and `default_language`. |
 | `tests/test_pmtp_client.py` | `ParamountClient` routing and redaction, single-jar `RnetCookieAdapter` rollback, null-safe `catalogue.py` extractors, and pre-fetch `parse_secure_url` checks. |
 | `tests/test_pmtp_pairing.py` | `authenticate` precedence, bootstrap and mid-run `401` cookie fallback, `LoginStatusForbiddenError` `403` preservation, `NoUserBridge` fallback, `DevicePairing`, and `SessionStore` write warnings. |
 
