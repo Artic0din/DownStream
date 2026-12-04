@@ -20,6 +20,7 @@ import requests
 import yaml
 from requests.cookies import RequestsCookieJar
 
+from DSNP import auth as auth_module
 from DSNP.auth import DsnpAuth
 from payloads import JsonObject
 from provider_http import ProviderUnavailableError
@@ -544,6 +545,75 @@ def test_configured_profile_index_rejects_a_pin_protected_profile() -> None:
 
     with pytest.raises(EnvironmentError, match="PIN-protected"):
         auth._default_profile(payload, configured_index=auth._configured_profile_index())
+
+
+def kids_profiles_payload(*profiles: tuple[str, bool, bool]) -> JsonObject:
+    return {
+        "data": {
+            "login": {
+                "account": {
+                    "profiles": [
+                        {
+                            "id": profile_id,
+                            "attributes": {
+                                "isDefault": is_default,
+                                "kidsModeEnabled": kids,
+                                "parentalControls": {"isPinProtected": False},
+                            },
+                        }
+                        for profile_id, is_default, kids in profiles
+                    ]
+                }
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize("query", [auth_module.LOGIN_QUERY, auth_module.LOGIN_ACTION_GRANT_QUERY])
+def test_login_queries_request_the_kids_mode_flag(query: str) -> None:
+    assert "kidsModeEnabled" in query
+
+
+def test_automatic_profile_choice_skips_a_kids_default_profile(caplog: pytest.LogCaptureFixture) -> None:
+    auth = make_auth(FakeSession({}))
+    payload = kids_profiles_payload(("kids-default", True, True), ("adult", False, False))
+
+    with caplog.at_level(logging.WARNING, logger="DSNP"):
+        assert auth._default_profile(payload, configured_index=None) == "adult"
+
+    assert caplog.records == []
+
+
+def test_automatic_profile_choice_returns_an_adult_default_before_later_profiles() -> None:
+    auth = make_auth(FakeSession({}))
+    payload = kids_profiles_payload(("adult-default", True, False))
+    payload["data"]["login"]["account"]["profiles"].append({"id": "malformed"})
+
+    assert auth._default_profile(payload, configured_index=None) == "adult-default"
+
+
+def test_configured_kids_profile_is_used_with_one_warning(caplog: pytest.LogCaptureFixture) -> None:
+    auth = make_auth(FakeSession({}))
+    payload = kids_profiles_payload(("adult", True, False), ("kids", False, True))
+
+    with caplog.at_level(logging.WARNING, logger="DSNP"):
+        assert auth._default_profile(payload, configured_index=1) == "kids"
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "The configured Disney+ profile is a kids profile, so the catalogue is restricted"
+    ]
+
+
+def test_all_kids_account_keeps_the_default_profile_and_warns(caplog: pytest.LogCaptureFixture) -> None:
+    auth = make_auth(FakeSession({}))
+    payload = kids_profiles_payload(("kids-1", False, True), ("kids-default", True, True))
+
+    with caplog.at_level(logging.WARNING, logger="DSNP"):
+        assert auth._default_profile(payload, configured_index=None) == "kids-default"
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Every unlocked Disney+ profile is a kids profile, so the catalogue is restricted"
+    ]
 
 
 def test_dsnp_auth_failed_reauthentication_clears_previous_bearer() -> None:

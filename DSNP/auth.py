@@ -49,7 +49,7 @@ REGISTER_DEVICE_QUERY = (
 )
 LOGIN_QUERY = (
     "mutation login($input: LoginInput!) { login(login: $input) { account { profiles { id attributes { "
-    "isDefault parentalControls { isPinProtected } } } } } }"
+    "isDefault kidsModeEnabled parentalControls { isPinProtected } } } } } }"
 )
 CHECK_EMAIL_QUERY = "query Check($email: String!) { check(email: $email) { operations nextOperation } }"
 REQUEST_OTP_QUERY = "mutation requestOtp($input: RequestOtpInput!) { requestOtp(requestOtp: $input) { accepted } }"
@@ -60,7 +60,7 @@ AUTHENTICATE_OTP_QUERY = (
 LOGIN_ACTION_GRANT_QUERY = (
     "mutation loginWithActionGrant($input: LoginWithActionGrantInput!) { "
     "loginWithActionGrant(login: $input) { account { profiles { id attributes { "
-    "isDefault parentalControls { isPinProtected } } } } } }"
+    "isDefault kidsModeEnabled parentalControls { isPinProtected } } } } } }"
 )
 REQUEST_LICENSE_PLATE_QUERY = "mutation requestLicensePlate { requestLicensePlate { licensePlate expiresInSeconds } }"
 REFRESH_TOKEN_QUERY = (
@@ -825,17 +825,31 @@ class DsnpAuth:
             parental = _PAYLOAD.object(attributes.get("parentalControls"), "profile parental controls")
             if parental.get("isPinProtected") is not False:
                 raise EnvironmentError("The selected Disney+ profile is PIN-protected")
+            if attributes.get("kidsModeEnabled") is True:
+                _LOG.warning("The configured Disney+ profile is a kids profile, so the catalogue is restricted")
             return _PAYLOAD.string(profile.get("id"), "profile ID")
 
-        unlocked: list[str] = []
+        unlocked: list[tuple[str, JsonObject]] = []
         for profile in profiles:
             attributes = _PAYLOAD.object(profile.get("attributes"), "profile attributes")
             parental = _PAYLOAD.object(attributes.get("parentalControls"), "profile parental controls")
             if parental.get("isPinProtected") is False:
                 profile_id = _PAYLOAD.string(profile.get("id"), "profile ID")
-                if attributes.get("isDefault") is True:
+                # Return before reading later profiles, as before kids filtering, so one bad entry cannot block login.
+                if attributes.get("isDefault") is True and attributes.get("kidsModeEnabled") is not True:
                     return profile_id
-                unlocked.append(profile_id)
-        if unlocked:
-            return unlocked[0]
-        raise EnvironmentError("Disney+ has no unlocked profile available")
+                unlocked.append((profile_id, attributes))
+        if not unlocked:
+            raise EnvironmentError("Disney+ has no unlocked profile available")
+        candidates = [
+            (profile_id, attributes)
+            for profile_id, attributes in unlocked
+            if attributes.get("kidsModeEnabled") is not True
+        ]
+        if not candidates:
+            _LOG.warning("Every unlocked Disney+ profile is a kids profile, so the catalogue is restricted")
+            candidates = unlocked
+        return next(
+            (profile_id for profile_id, attributes in candidates if attributes.get("isDefault") is True),
+            candidates[0][0],
+        )

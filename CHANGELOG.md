@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Made Disney+ skip kids profiles when it picks a profile automatically, and warn when the configured profile or every unlocked profile is a kids profile, because the catalogue is then restricted (#570).
 - Made Netflix skip its separate UHD manifest request on the Android L1 path for SDR runs limited to 1080p or lower without H.265, saving one request per title (#576).
 - Made Hayu device pairing wait until the pairing code's own expiry, measured on Hayu's clock, instead of a fixed 10 minutes, so a code is no longer abandoned early or polled after it has expired (#605).
 - Made Netflix report a rejected cookie session, and a title that is not available in this region or has a wrong ID, as clear errors when it fetches title details, instead of a raw HTTP error with the request URL or a JSON parse error (#574).
