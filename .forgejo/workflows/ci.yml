@@ -16,8 +16,8 @@ jobs:
       - name: Tests
         run: |
           # uv at a pinned version, its archive checked against the sum its release publishes
-          curl -fsSLo /tmp/uv.tgz https://github.com/astral-sh/uv/releases/download/0.12.22/uv-x86_64-unknown-linux-gnu.tar.gz
-          echo "b9980552309f09c15172b8be828555e375097f16deb459795ce7bfd200380f0b  /tmp/uv.tgz" | sha256sum -c -
+          curl -fsSLo /tmp/uv.tgz https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee  /tmp/uv.tgz" | sha256sum -c -
           tar xzf /tmp/uv.tgz -C /tmp && export PATH="/tmp/uv-x86_64-unknown-linux-gnu:$PATH"
           uv sync --locked --group test
           TZ=Europe/Paris uv run --group test pytest -q
