@@ -6,6 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (API_KEY, HEADERS, PASSWORD, SIGN_IN_PROMPT, SONARR_URL, UNSHACKLE_URL, FakeUnshackle, assert_accessible,
@@ -57,23 +58,26 @@ def test_a_refused_cookie_file_keeps_the_sheet_open_with_the_reason(downstream, 
     assert not list((tmp_path / "cookies").glob("*.txt"))
 
 
-def test_a_refused_proxy_shows_in_melbourne_time(downstream, tmp_path, page: Page):
-    """The browser here is in Paris (TZ=Europe/Paris): the time is still Melbourne's, as the operator reads it."""
-    at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=2)
+@pytest.mark.parametrize("days", [0, 2])
+def test_a_refused_proxy_shows_in_melbourne_time(downstream, tmp_path, page: Page, days):
+    """The browser here is in Paris (TZ=Europe/Paris): 07:00 in Melbourne is the evening before there. Today it shows
+    as a time, before today as a day, each as Melbourne has it."""
+    now = datetime.now(MELBOURNE)
+    here = (now - timedelta(days=days)).replace(hour=7, minute=0, second=0, microsecond=0)
     server = downstream(configured(tmp_path))
-    server.web.UNSHACKLE.proxy_refused = at.isoformat()
+    server.web.UNSHACKLE.proxy_refused = here.astimezone(timezone.utc).isoformat()
     server.log_in(page)
     page.goto(f"{server.url}/#/services")
-    here = at.astimezone(MELBOURNE)
-    expect(page.get_by_text(f"{here.day} {here:%b}", exact=True)).to_be_visible()
+    shown = "07:00" if not days else f"{here.day} {here:%b}" + (f" {here.year}" if here.year != now.year else "")
+    expect(page.locator(".proxies .s")).to_have_text(shown)
 
 
 def waiting_on(page: Page, message: str) -> None:
-    """/api/busy as it is while unshackle serve waits on a device approval: a service and no run."""
-    def busy(route):
-        setups = [{"service": "ATVP", "backend": "", "state": "authenticating", "approval": {"message": message}}]
-        route.fulfill(json={**route.fetch().json(), "authentication_setups": setups, "approvals": [{"service": "ATVP", "message": message}]})
-    page.route(re.compile(r"/api/busy$"), busy)
+    """/api/busy as it is while unshackle serve waits on a device approval: a service and no run. Answered here, not
+    fetched: a poll after the test's server stopped would fail inside Playwright's route."""
+    setups = [{"service": "ATVP", "backend": "", "state": "authenticating", "approval": {"message": message}}]
+    page.route(re.compile(r"/api/busy$"), lambda route: route.fulfill(
+        json={"authentication_setups": setups, "approvals": [{"service": "ATVP", "message": message}]}))
 
 
 def test_a_sign_in_waiting_on_a_device_shows_its_link_and_code(downstream, tmp_path, page: Page):
@@ -160,12 +164,14 @@ def test_an_encrypted_backup_asks_for_its_passphrase(downstream, tmp_path, page:
 def test_an_approval_in_unshackles_own_words_shows_every_line(downstream, tmp_path, page: Page):
     """The current core words an approval itself, over lines of its own, with no Open: or Code: line."""
     waiting_on(page, "Sign in to Stan on your TV\nGo to stan.com.au/activate and enter 7KQ2-X9")
-    visit(downstream, tmp_path, page, "services")
+    server = visit(downstream, tmp_path, page, "services")
     page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
     sheet = page.get_by_role("dialog")
     expect(sheet.get_by_text("Sign in to Stan on your TV")).to_be_visible()
     expect(sheet.get_by_text("Go to stan.com.au/activate and enter 7KQ2-X9")).to_be_visible()
     expect(sheet.get_by_role("button", name="Copy Code")).to_have_count(0)
+    sheet.get_by_role("button", name="Cancel").click()
+    wait_until(lambda: not server.unshackle.sessions, 15)
 
 
 def live(page: Page):
