@@ -80,6 +80,9 @@ Every change worth knowing, newest first. The format follows
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
   the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
   folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
+- **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
+  and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
+  and the series hidden from the Schedule, shown again with one switch. (#460)
 - **Catch-Up and Stats in the new interface.** Catch-Up lists the missing episodes of the managed series by series,
   aired in the last 7, 30 or 90 days or ever, to pick and download together; a refusal says why and keeps the
   selection. Stats adds up the download history: the last 30 days, eight weeks, and each service. (#461)
