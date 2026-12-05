@@ -66,6 +66,8 @@ function tools(root) {
   }
 
   async function load() {
+    const ask = restartNext;
+    restartNext = false;  // asked once, even if this screen is left before it answers
     const [status, logs, cookies] = await Promise.all([api('/api/status?full=1'), api('/api/unshackle/log').catch(e => e),
       api('/api/cookies').catch(() => ({ used: [] })), S || state().catch(() => {})]).catch(e => [e]);
     if (!alive) return;
@@ -74,8 +76,7 @@ function tools(root) {
     [log, logErr] = logs instanceof Error ? ['', logs.message] : [logs.log, ''];
     used = [...cookies.used].sort((a, b) => svc(a).localeCompare(svc(b)));
     draw();
-    if (restartNext && U.mode === 'local' && U.ok) restart();
-    restartNext = false;
+    if (ask && U.mode === 'local' && U.ok) restart();
   }
 
   async function restart() {
@@ -93,12 +94,14 @@ function tools(root) {
 
   // A row's action: its button says what it is doing, then the row's note says what came of it
   async function upkeep(button, path, word, done) {
-    const label = button.innerHTML, note = button.closest('.cell').querySelector('[data-note]');
-    button.setAttribute('aria-disabled', 'true');
+    const label = button.innerHTML, name = button.getAttribute('aria-label'), note = button.closest('.cell').querySelector('[data-note]');
+    Object.entries({ 'aria-disabled': 'true', 'aria-busy': 'true', 'aria-label': word }).forEach(([k, v]) => button.setAttribute(k, v));
     button.innerHTML = working(word);
     const answer = await api(path, {}).catch(e => e);
     if (!alive) return;
     button.removeAttribute('aria-disabled');
+    button.removeAttribute('aria-busy');
+    button.setAttribute('aria-label', name);
     button.innerHTML = label;
     const bad = answer instanceof Error, text = bad ? answer.message : answer?.freed_bytes ? `Freed ${size(answer.freed_bytes)}` : done;
     Object.assign(note, { hidden: false, className: `s ${bad ? 'bad' : 'ok-t'}`, textContent: text });
@@ -119,8 +122,9 @@ function tools(root) {
         const answer = await api('/api/unshackle/log').catch(e => e);
         if (!alive) return;
         if (answer instanceof Error) [log, logErr] = ['', answer.message];
-        else root.querySelector('.ulog').textContent = log = answer.log;  // the log is the server's plain text: never markup
-        if (logErr) draw();
+        else [log, logErr] = [answer.log, ''], say('Log reloaded');
+        const box = root.querySelector('.ulog');  // gone if the screen was redrawn meanwhile
+        if (logErr || !box) draw(); else box.textContent = log;  // the log is the server's plain text: never markup
         return LATE;
       });
     }
@@ -129,6 +133,7 @@ function tools(root) {
         const answer = await api(`/api/unshackle/jobs/${encodeURIComponent(b.dataset.cancel)}/cancel`, {}).catch(e => e);
         if (!alive) return;
         if (!(answer instanceof Error)) return say('Cancelled'), load();
+        b.closest('.cell').querySelector('.s.bad')?.remove();
         b.closest('.cell').querySelector('.s').insertAdjacentHTML('afterend', `<div class="s bad">${esc(answer.message)}</div>`);
         say(answer.message);
         return LATE;
@@ -180,14 +185,15 @@ function yaml(root) {
     const acts = `<button type="button" class="btn yv-btn" data-versions ${locked ? 'disabled' : ''}>Versions</button>
       <button type="button" class="btn primary" data-save ${dirty ? '' : 'disabled'}>Save</button>`;
     const editor = locked ? '<div class="group sk editor-sk" aria-hidden="true"></div>' : `<div class="group edwrap"><textarea class="field mt editor" id="yaml-ed" spellcheck="false"
-      autocapitalize="off" autocorrect="off" autocomplete="off" wrap="off" aria-label="unshackle.yaml" ${note.state === 'invalid' ? 'aria-invalid="true"' : ''}>${esc(text)}</textarea>
+      autocapitalize="off" autocorrect="off" autocomplete="off" wrap="off" aria-label="unshackle.yaml" ${note.state === 'invalid' ? 'aria-invalid="true"' : ''}>\n${esc(text)}</textarea>
       <div class="edbar"><span class="mt ell">${esc(Y.path)}</span><span class="num" data-caret>Line 1, Column 1</span>
       <span class="edited" ${text === Y.text ? 'hidden' : ''}>Edited</span></div></div>`;
     paint(root, `${back('#/settings/unshackle', 'Unshackle')}${head('unshackle.yaml', acts)}${top()}<div class="yaml"><div>${editor}</div>
       <aside class="yv-side" aria-labelledby="yv-h"><div class="sec"><h2 id="yv-h">Versions</h2></div>${locked ? skeleton(3) : versions()}</aside></div>`);
   }
-  // After a sheet: its banner takes focus once the sheet has closed, else the editor
-  const settle = d => d.addEventListener('close', () => alive && (root.querySelector('.callout') || root.querySelector('#yaml-ed'))?.focus(), { once: true });
+  // After a sheet that answered: a banner that needs acting on takes focus, else the editor; cancelled, focus stays on its opener
+  const settle = d => d.addEventListener('close', () => alive && d.returnValue === 'ok'
+    && (note.state !== 'saved' && root.querySelector('.callout') || root.querySelector('#yaml-ed'))?.focus(), { once: true });
 
   function open() {
     const d = withPassword('unshackle.yaml', 'Open', async password => {
@@ -228,6 +234,7 @@ function yaml(root) {
         [text, note] = [typed, { state: answer.status === 409 ? 'conflict' : /too large/.test(answer.message) ? 'large' : 'invalid', msg: answer.message }];
       } else {
         [Y, text, shown, note] = [{ ...Y, text: typed, base: answer.base, versions: answer.versions }, typed, null, { state: 'saved', at: Date.now(), restart: answer.restart }];
+        say('unshackle.yaml saved');
       }
       draw();
     }, changes(Y.text, typed)));

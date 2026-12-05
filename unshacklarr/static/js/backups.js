@@ -135,7 +135,7 @@ export function render(root) {
       }
       if (!alive) return LATE;
       refuse('');
-      for (const k of ['backup_every_days', 'backup_keep']) form[k].defaultValue = form[k].value;
+      for (const k of ['backup_every_days', 'backup_keep']) form[k].defaultValue = v[k];  // what was saved, not typed since
       say('Saved');
       return LATE;
     }).then(() => { if (alive) button.disabled = !autoEdited(form); });

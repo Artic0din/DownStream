@@ -285,3 +285,34 @@ def test_a_number_that_is_not_whole_is_not_saved(downstream, tmp_path, page: Pag
     automatic.get_by_role("button", name="Save").click()
     expect(page.get_by_role("alert")).to_contain_text("Every takes a whole number from 0 to 30.")
     assert server.config()["settings"]["backup_every_days"] == 7
+
+
+def test_the_password_leaves_the_page_with_its_sheet(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/unshackle/yaml")
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label("Password").fill("wrong")
+    sheet.get_by_role("button", name="Open").click()
+    expect(sheet.get_by_text("Wrong password")).to_be_visible()  # the retry draws the typed password back in
+    password(page)
+    assert page.evaluate("document.querySelectorAll('[type=password]').length") == 0
+    assert PASSWORD not in page.content()
+
+
+def test_a_leading_blank_line_and_a_save_as_the_design_has_it(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/unshackle/yaml")
+    yaml = tmp_path / YAML_PATH
+    yaml.write_text("\n" + yaml.read_text())
+    password(page)
+    editor = page.get_by_role("textbox", name="unshackle.yaml")
+    expect(editor).to_have_value(yaml.read_text())  # the parser drops a textarea's first newline: not the file's
+    editor.fill(editor.input_value() + "# kept\n")
+    page.get_by_role("button", name="Save", exact=True).click()
+    password(page, action="Save")
+    expect(page.locator("#live")).to_have_text("unshackle.yaml saved")
+    expect(editor).to_be_focused()
+    assert yaml.read_text().startswith("\n")
+    editor.fill(editor.input_value() + "# again\n")
+    page.get_by_role("button", name="Save", exact=True).click()
+    page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
+    closed(page)
+    expect(page.get_by_role("button", name="Save", exact=True)).to_be_focused()  # cancelled: back where it was asked

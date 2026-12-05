@@ -307,6 +307,7 @@ export function withPassword(title, action, work, before = '') {
       } });
     const pw = d.querySelector('[name="password"]'), go = d.querySelector('.primary'), check = () => go.setAttribute('aria-disabled', String(!pw.value));
     pw.addEventListener('input', check);  // every refused try counts toward the lockout: nothing is sent empty
+    d.addEventListener('close', () => pw.remove(), { once: true });  // the password goes with its sheet, typed or drawn back in
     check();
     if (err) pw.select();
     return d;

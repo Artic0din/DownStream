@@ -244,7 +244,7 @@ export function render(root) {
           oops(error);
           return LATE;
         }
-        say('Other devices signed out');
+        if (alive) say('Other devices signed out');  // left meanwhile: nothing is said on the screen now shown
         return LATE;
       });
     }
