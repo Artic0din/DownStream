@@ -96,6 +96,8 @@ def run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         cmd.already_present = []
         cmd.skipped_titles = []
         cmd.skipped_subtitles = []
+        cmd.archive_scope = "cli"
+        cmd.archive_cache = tmp_path / "cache"
         kwargs: dict[str, Any] = {}
         for name, param in inspect.signature(dl.result).parameters.items():
             if name in DEFAULT_DOWNLOAD_PARAMS:
@@ -164,3 +166,19 @@ def test_the_policy_meets_only_a_sidecar_from_before_the_run(
     (folder / "Example.S01E01.en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nold\n")
     run(subs=("s", "t"), mux_subtitles=False, existing_file_policy=policy)
     assert subtitle_ids(folder) == expected
+
+
+def test_a_receipt_needs_every_sidecar_written_by_the_run(run: Any, tmp_path: Path) -> None:
+    """A stale sidecar that skip left is not this run's output, so a later replace run downloads again."""
+    config.subtitle["output_mode"] = "sidecar"
+    folder = tmp_path / "out" / "Example"
+    folder.mkdir(parents=True)
+    (folder / "Example.S01E01.en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nold\n")
+
+    skipped = run(existing_file_policy="skip", skip_existing=True)
+    assert folder / "Example.S01E01.mkv" in skipped.completed_files
+    assert subtitle_ids(folder) == {"Example.S01E01.en.srt": "old"}
+
+    replaced = run(existing_file_policy="replace", skip_existing=True)
+    assert not replaced.already_present
+    assert subtitle_ids(folder) == {"Example.S01E01.en.srt": "s1"}

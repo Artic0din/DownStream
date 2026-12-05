@@ -739,6 +739,7 @@ class dl:
         original_paths: dict[str, Path] | None = None,
         used: set[Path] | None = None,
         policy: str = "replace",
+        skipped: list[Path] | None = None,
     ) -> list[Path]:
         """
         Output subtitles as sidecar files named from ``base_filename`` in ``output_dir``, converting if needed, and
@@ -746,10 +747,11 @@ class dl:
 
         A name in ``used`` gets .2, .3... before its extension. Conversion runs on a temp copy, so each subtitle's own
         file stays untouched and mkvmerge can still mux it. ``policy`` is the existing-file policy for each sidecar,
-        see ``place_output``.
+        see ``place_output``; a sidecar it left as it was goes into ``skipped``.
         """
         created_paths: list[Path] = []
         used = set() if used is None else used
+        skipped = [] if skipped is None else skipped
         config.directories.temp.mkdir(parents=True, exist_ok=True)
 
         for subtitle in subtitles:
@@ -808,6 +810,7 @@ class dl:
             if placed:
                 created_paths.append(placed)
             elif sidecar_path.exists():
+                skipped.append(sidecar_path)
                 self.log.info(f"Skipped {sidecar_path.name}: it already exists")
 
         return created_paths
@@ -825,6 +828,7 @@ class dl:
         *,
         record_sidecars: bool = False,
         used_names: set[Path] | None = None,
+        skipped: list[Path] | None = None,
     ) -> tuple[Path | None, list[Path]]:
         """Place one muxed output under ``policy``, then its sidecar subtitles and standalone tracks beside it.
 
@@ -834,13 +838,16 @@ class dl:
         Sidecar sources are only copied, so a later output still has them. ``standalone`` tracks go with the first
         output and are emptied then; the caller deletes whatever no output took. ``record_sidecars`` adds the
         sidecars to the completed files, for subtitles the user left out of the mux. A sidecar name already in
-        ``used_names``, the names the run took, gets .2, .3... before its extension.
+        ``used_names``, the names the run took, gets .2, .3... before its extension. Each file the policy left as
+        it was goes into ``skipped``.
         """
+        skipped = [] if skipped is None else skipped
         placed = place_output(muxed_path, final_path, policy)
         if placed:
             placement.used.add(placed)
             self.completed_files.append(placed)
         else:
+            skipped.append(final_path)
             self.log.info(f"Skipped {final_path.name}: it already exists")
         named = placed or final_path
         beside: list[Path] = []
@@ -854,6 +861,7 @@ class dl:
                     original_paths=original_paths or None,
                     used=used_names,
                     policy=policy,
+                    skipped=skipped,
                 )
             if beside:
                 self.log.info(f"Saved {len(beside)} sidecar subtitle files")
@@ -864,6 +872,7 @@ class dl:
             kept_target = placement.track_file(named.parent, kept, MediaInfo.parse(kept.path), stem=named.stem)
             kept_path = place_output(kept.path, kept_target, policy)
             if not kept_path:
+                skipped.append(kept_target)
                 self.log.info(f"Skipped {kept_target.name}: it already exists")
                 continue
             placement.used.add(kept_path)
@@ -3093,7 +3102,8 @@ class dl:
                 else:
                     outputs = [(track.path, None) for track in title.tracks.audio if track.path and track.path.exists()]
 
-                all_placed = True  # a receipt says every variant is on disk, so a skipped output blocks it
+                # a receipt says this run wrote every output, sidecars too, so a file skip left blocks it
+                skipped_outputs: list[Path] = []
                 if not skip_mux:
                     for muxed_path, audio_codec in outputs:
                         media_info = MediaInfo.parse(muxed_path)
@@ -3111,9 +3121,9 @@ class dl:
                             standalone,
                             record_sidecars=not mux_subtitles,
                             used_names=run_file_names,
+                            skipped=skipped_outputs,
                         )
                         if not placed:
-                            all_placed = False
                             continue
                         final_path = placed
                         if beside:
@@ -3171,7 +3181,7 @@ class dl:
                 for temp_path in sidecar_original_paths.values():
                     temp_path.unlink(missing_ok=True)
 
-                if archive and receipt_entries and not skip_mux and outputs and all_placed:
+                if archive and receipt_entries and not skip_mux and outputs and not skipped_outputs:
                     archive.record(receipt_entries)
 
                 title_dl_time = time_elapsed_since(dl_start_time)
