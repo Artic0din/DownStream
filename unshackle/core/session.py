@@ -1122,6 +1122,7 @@ class RnetSession:
         client = self.ensure_client()
         for origin, header in exported.items():
             self.set_cookie_header(client, origin, header)
+            self._origins.add(origin)
 
     def build_url(self, url: str, params: Any | None = None) -> str:
         """Encode params into the URL (rnet ignores the params kwarg).
@@ -1251,7 +1252,7 @@ class RnetSession:
         if parsed_origin.scheme and parsed_origin.netloc:
             self._origins.add(f"{parsed_origin.scheme}://{parsed_origin.netloc}")
 
-        kwargs.setdefault("allow_redirects", True)
+        kwargs.setdefault("allow_redirects", self._client_kwargs.get("allow_redirects", True))
 
         # Remove kwargs rnet doesn't understand
         stream = kwargs.pop("stream", None)  # rnet responses are always lazy
