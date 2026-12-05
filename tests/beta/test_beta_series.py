@@ -764,3 +764,12 @@ def test_a_featured_series_without_art_is_a_quiet_card(downstream, tmp_path, scr
     card_box, copy = screen.locator(".feature").bounding_box(), screen.locator(".feature .copy").bounding_box()
     assert card_box["height"] <= copy["height"] + 1, (card_box, copy)
     assert_accessible(screen)
+
+
+def test_a_series_name_is_not_drawn_as_the_downstream_wordmark(downstream, tmp_path, screen):
+    server = signed_in(downstream, tmp_path, screen)
+    changed(screen, "state", airing(iso(NOW + timedelta(days=2))))
+    screen.goto(f"{server.url}/#/series")
+    expect(screen.locator(".feature #ft-h")).to_have_css("mask-image", "none")
+    screen.goto(f"{server.url}/#/series/900001")
+    expect(screen.locator(".hero #view-h")).to_have_css("mask-image", "none")

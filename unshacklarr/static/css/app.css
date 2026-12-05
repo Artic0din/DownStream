@@ -230,9 +230,9 @@ dialog[open]::backdrop { background: var(--scrim); }
 .auth .back { justify-self: start; margin-bottom: calc(-1 * var(--s3)); }
 .auth .sec { margin: var(--s2) 0 0; }
 .auth fieldset > .fnote { margin-top: var(--s2); }
-.logo { display: block; width: 264px; max-width: 100%; aspect-ratio: 1676 / 206; margin: 0 auto; background: currentColor;
+.wordmark { display: block; width: 264px; max-width: 100%; aspect-ratio: 1676 / 206; margin: 0 auto; background: currentColor;
   mask: url(../wordmark.svg) center / contain no-repeat; }
-@media (forced-colors: active) { .logo { background: CanvasText; } }  /* a forced background would hide it */
+@media (forced-colors: active) { .wordmark { background: CanvasText; } }  /* a forced background would hide it */
 .steps { display: flex; justify-content: center; gap: 6px; }
 .steps i { width: 6px; height: 6px; border-radius: 3px; background: var(--label-3); }
 .steps i.on { width: 20px; background: var(--label); }
@@ -246,7 +246,7 @@ dialog[open]::backdrop { background: var(--scrim); }
     padding: var(--s5) var(--s3); border-radius: var(--r-card);
     --mat-bg: light-dark(color-mix(in oklch, var(--elevated) 94%, transparent), color-mix(in oklch, var(--elevated) 82%, transparent)); }
   .brand { padding: 0 var(--s2) var(--s5); }
-  .brand .logo { width: 150px; margin: 0; }
+  .brand .wordmark { width: 150px; margin: 0; }
   .side a { position: relative; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 var(--s3); border-radius: var(--r-field);
     font: 500 var(--t-sub)/1 var(--font); color: var(--label); }
   .side a .ic { width: 20px; height: 20px; color: var(--label-2); }

@@ -38,7 +38,7 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
   return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
-const LOGO = '<span class="logo" role="img" aria-label="DownStream"></span>';
+const LOGO = '<span class="wordmark" role="img" aria-label="DownStream"></span>';
 // Said from inside the open sheet or question: the page behind one is inert, and nothing there is read out. The announcer
 // follows them: seated again when one closes or is drawn afresh, so what was said a moment before is still heard.
 function seat() {
