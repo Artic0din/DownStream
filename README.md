@@ -585,7 +585,7 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | Address | Module | Stylesheet |
 | --- | --- | --- |
 | `#/series` | `series.js` | `app.css` |
-| `#/series/<tvdb>`, with `/setup` or `/episodes` | `detail.js` | `app.css` |
+| `#/series/<tvdb>`, with `/setup` or `/episodes` | `detail.js` | `app.css` and `detail.css` |
 | `#/schedule` | `schedule.js` | `app.css` |
 | `#/downloads`, `#/downloads/waiting`, `#/downloads/log/<run>` | `downloads.js` | `app.css` |
 | `#/downloads/catchup` | `catchup.js` | `catchup.css` |

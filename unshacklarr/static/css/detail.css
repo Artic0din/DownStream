@@ -1,0 +1,9 @@
+/* A series' screens (#451): what only they draw. Where to Watch on its Set-Up (#489) */
+.sec .jump { align-self: center; }
+.sec .jump .ic { rotate: none; }
+.sec .jump::after { content: ""; position: absolute; inset: -4px 0; }  /* 44px to press, 36px to see */
+.mono.sm { width: 32px; height: 32px; border-radius: var(--r-thumb); font-size: 12px; }
+.wrow .s { overflow-wrap: anywhere; }
+.regfind { margin-bottom: var(--s4); }
+.subh { margin: var(--s5) 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
+[data-where] .group > .inline-err + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
