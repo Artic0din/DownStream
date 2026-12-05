@@ -659,8 +659,10 @@ It imports what it shares from `app`:
   A card that waits for an answer has a `prompt`: `{ id, text, service, run }`.
   The queue and approvals are not among them: `/api/busy` has those.
   One stream (`/api/runs/live`) serves every listener and the navigation's badges; signing out closes it.
-  The Downloads badge counts the questions and approvals waiting and the audio questions `/api/busy` reports;
+  The Downloads badge counts the questions and approvals waiting and the audio questions `/api/counts` reports;
   the Services badge counts the services in use whose sign-in needs the user.
+  The navigation asks `/api/counts`, never `/api/busy`: `/api/busy` gives a finished sign-in's result once, to the screen that follows it.
+  A screen that reads the sign-ins itself hands them over with `signIns(authentication)`, and the Services badge follows.
   Wide, the sidebar also counts the series, and the downloads running and queued.
 
 `app.css` holds the shared classes: rows (`.group` of `.cell`, `.fcell` or `.banner`; `.cell.lead`, `.go`, `.destructive`; a `button.cell` or `a.cell` acts),

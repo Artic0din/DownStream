@@ -7751,12 +7751,26 @@ async def stats(_):
     return web.json_response(stats_of(cards, datetime.now(timezone.utc)))
 
 
+def audio_questions() -> int:
+    """The audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them."""
+    return sum(1 for i in sonarr_sync.read_inbox()["items"]
+               if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done"))
+
+
+async def counts(_):
+    """What the page's navigation counts, asked on every view and as downloads go on. Unlike /api/busy it asks Unshackle
+    nothing and reads no sign-in's result: that is given once, to the screen that follows the sign-in."""
+    return web.json_response({"running": len(sonarr_sync.EpisodeRun.active), "queued": len(sonarr_sync.waiting),
+                              "approvals": sonarr_sync.EpisodeRun.approvals(),
+                              "audio_questions": await asyncio.to_thread(audio_questions)})
+
+
 async def busy(_):
     """How many downloads run and wait now: the menu's Activity says so, whatever page is open."""
-    remote_logins, setups, inbox = await asyncio.gather(
+    remote_logins, setups, questions = await asyncio.gather(
         asyncio.to_thread(UNSHACKLE.logins),
         asyncio.to_thread(sonarr_sync.authentication_setups),
-        asyncio.to_thread(sonarr_sync.read_inbox),
+        asyncio.to_thread(audio_questions),
     )
     remote_approvals = [
         {"service": login["service"], "message": login["approval"]["message"]}
@@ -7776,10 +7790,7 @@ async def busy(_):
     ]
     return web.json_response({"running": len(sonarr_sync.EpisodeRun.active), "queued": len(sonarr_sync.waiting),
                               "approvals": approvals, "authentication": authentication,
-                              "authentication_setups": setups,
-                              # the audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them
-                              "audio_questions": sum(1 for i in inbox["items"]
-                                                     if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done"))})
+                              "authentication_setups": setups, "audio_questions": questions})
 
 
 async def health_of_series(_):
@@ -8982,6 +8993,7 @@ app.add_routes([
     web.get("/api/runs", runs),
     web.get("/api/health", health_of_series),
     web.get("/api/busy", busy),
+    web.get("/api/counts", counts),
     web.get("/api/runs/live", runs_live),
     web.get("/api/stats", stats),
     web.get("/api/networks", networks),

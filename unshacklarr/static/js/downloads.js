@@ -107,12 +107,15 @@ const more = () => `<nav class="group ways narrow-only" aria-label="More downloa
   ? goRow('#/downloads/waiting', 'Waiting to Import', `<span class="num">${S.leftovers.length}</span>`) : ''}${goRow('#/downloads/catchup', 'Catch-Up')}
   ${goRow('#/downloads/upgrades', 'Upgrades')}${goRow('#/downloads/languages', 'Languages', badge(S.questions),
     S.questions ? `aria-label="${needing('Languages', S.questions)}"` : '')}${goRow('#/downloads/stats', 'Stats')}</nav>`;
+// Wide, Languages is the one place inside Downloads the sidebar doesn't list: in the title bar, seen without scrolling
+const jump = () => `<a class="jump fwd wide-only" href="#/downloads/languages" ${S.questions ? `aria-label="${needing('Languages', S.questions)}"` : ''}>
+  ${ic('lang')}Languages${badge(S.questions)}${ic('chev')}</a>`;
 function head() {
   const state = S.syncing ? 'busy' : S.synced ? 'done' : 'idle', on = s => s === state ? 'on' : '';
-  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><button class="btn sync" type="button" data-sync
+  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><div class="tb-acts">${jump()}<button class="btn sync" type="button" data-sync
     ${S.syncing ? 'aria-disabled="true"' : ''}><span class="swap" aria-hidden="true">${ic('sync', on('idle'))}<span class="${on('busy')}"><span class="spin">
     </span></span>${ic('check', on('done'))}</span><span class="swap lbl"><span class="${on('idle')}">Sync Now</span><span class="${on('busy')}">Syncing</span>
-    <span class="${on('done')}">Synced</span></span></button></div>${S.syncing ? '' : note('sync')}${note('load')}`;  // running after all: no error
+    <span class="${on('done')}">Synced</span></span></button></div></div>${S.syncing ? '' : note('sync')}${note('load')}`;  // running after all: no error
 }
 const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>Now</h2></div><div class="jobs">${
