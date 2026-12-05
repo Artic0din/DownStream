@@ -592,10 +592,12 @@ sys.exit(download_worker.main(sys.argv))
     files[0].write_text(json.dumps(asdict(payload)), encoding="utf-8")
     process = run("-c", script, *map(str, files), stdin=subprocess.PIPE)
     wait_line(process, "ready")
-    assert process.stdin is not None
+    assert process.stdin is not None and process.stdout is not None
     process.stdin.close()
-    output, _ = process.communicate(timeout=DEADLINE)
-    assert process.returncode == 128 + signal.SIGTERM, output
+    # not communicate(): before Python 3.13 it flushes the stdin this closed and raises ValueError
+    returncode = process.wait(DEADLINE)  # the few lines it prints fit the pipe
+    output = process.stdout.read()
+    assert returncode == 128 + signal.SIGTERM, output
     assert "session ended" in output
 
 
