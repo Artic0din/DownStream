@@ -232,6 +232,7 @@ function regionSheet(done) {
     S.config = await save(S.config, 'tmdb_countries', [...form.querySelectorAll('.tick:checked')].map(x => x.value));
   } });
   const form = d.querySelector('form');
+  form.addEventListener('keydown', e => e.key === 'Enter' && e.target.type === 'search' && e.preventDefault());  // finds: never Save
   form.addEventListener('input', e => {
     const q = e.target.type === 'search' && e.target.value.trim().toLowerCase();
     if (q !== false) form.querySelectorAll('[data-regions] label').forEach(l => { l.hidden = !!q && !l.textContent.toLowerCase().includes(q); });
@@ -263,7 +264,7 @@ function setUp(root, s, u) {
     const mine = ++looks, at = root.querySelector('[data-where]');
     fill(at, whereToWatch(s, null));
     api(`/api/suggest/${s.tmdbId}?network=${encodeURIComponent(s.network || '')}`).catch(e => e)
-      .then(W => mine === looks && fill(at, whereToWatch(s, W)));
+      .then(W => mine === looks && (fill(at, whereToWatch(s, W)), W instanceof Error && say(W.message)));
   };
   if (s.tmdbId) look();
   const draw = () => {

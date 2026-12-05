@@ -86,6 +86,7 @@ def test_a_refused_lookup_shows_the_servers_words_and_tries_again(downstream, tm
         screen.goto(f"{server.url}/#/series/900002")
     assert refused.value.status == 502
     expect(region(screen).get_by_text(refused.value.text())).to_be_visible()  # "TMDB answered 503", as the server words it
+    expect(screen.locator("#live")).to_have_text(refused.value.text())  # said too, as its Loading was
     assert_accessible(screen)
     del server.tmdb.refused[TMDB]
     region(screen).get_by_role("button", name="Try Again").click()
@@ -169,3 +170,13 @@ def test_a_service_listing_several_titles_names_each(downstream, tmp_path, scree
     expect(region(screen).get_by_text("The Long Field: Specials · tv.apple.com · Stream")).to_be_visible()
     region(screen).get_by_role("button", name="Use Apple TV+: The Long Field: Specials").click()
     expect(screen.get_by_label("Series", exact=True)).to_have_value(titles[1][1])
+
+
+def test_enter_in_the_country_search_finds_and_saves_nothing(downstream, tmp_path, screen):
+    server = set_up(downstream, tmp_path, screen)
+    region(screen).get_by_role("button", name="Region: United States").click()
+    sheet = screen.get_by_role("dialog", name="Region")
+    sheet.get_by_label("Find a Country").fill("austral")
+    sheet.get_by_label("Find a Country").press("Enter")
+    expect(sheet.get_by_role("checkbox", name="Australia")).to_be_visible()  # the sheet stays open on what was found
+    assert server.config().get("tmdb_countries") is None
