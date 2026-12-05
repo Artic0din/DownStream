@@ -1339,8 +1339,9 @@ async def service_profiles(request):
 
 
 async def saved_config(_):
-    """The config as /api/state gives it, without asking Sonarr: Settings opens to put a wrong Sonarr address right."""
-    return web.json_response({"config": public_config(await asyncio.to_thread(read_config))})
+    """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
+    address right, and Backups to restore what broke."""
+    return web.json_response({"config": public_config(await asyncio.to_thread(read_config)), "backups": await asyncio.to_thread(backups_info)})
 
 
 async def save_config(request):

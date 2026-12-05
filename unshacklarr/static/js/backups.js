@@ -1,6 +1,7 @@
 // Backups: how often and how many are kept (PUT /api/config), where they are sent (POST /api/backup/offsite, the password,
-// then one sent at once to test it), and those saved, each downloaded with the password
-import { LATE, S, api, banner, busy, day, esc, failed, field, glyph, ic, paint, save, say, size, skeleton, state, time, values, when, withPassword } from 'app';
+// then one sent at once to test it), and those saved, each downloaded with the password. Read from GET /api/config, which
+// answers without Sonarr: a backup is what puts things right when they broke.
+import { LATE, api, banner, busy, day, esc, failed, field, glyph, ic, paint, save, say, size, skeleton, time, values, when, withPassword } from 'app';
 
 const STALE = 'These settings were changed elsewhere since this page was loaded. Reload the page, then make your change again.';
 const OFFSITE = ['backup_remote_url', 'backup_remote_user', 'backup_remote_secret', 'backup_remote_bucket', 'backup_remote_region', 'backup_passphrase'];
@@ -56,11 +57,11 @@ export function render(root) {
     </div></div>`);
   }
 
-  const take = () => [config, saved] = [S.config, S.backups];
+  const take = answer => [config, saved] = [answer.config, answer.backups];
   async function load() {
     try {
-      await state();
-      if (alive) take(), draw();
+      const answer = await api('/api/config');
+      if (alive) take(answer), draw();
     } catch (e) {
       if (alive) paint(root, failed('Backups', 'Can’t Load Backups', e.message));
     }
@@ -91,10 +92,15 @@ export function render(root) {
         if (answer.status !== 400) throw answer;  // 403 marks the password; a check's refusal goes over the page
         return refuse(answer.message);
       }
-      if (await state().then(() => true, () => false)) take();
+      const fresh = await api('/api/config').catch(() => null);
+      if (fresh) take(fresh);
       else [config, saved] = [{ ...config, settings: answer.settings }, { ...saved, offsite: answer.sent }];
       if (!alive) return;
+      const auto = root.querySelector('form[data-auto]'), typed = ['backup_every_days', 'backup_keep'].map(k => auto[k].value);
       draw();
+      const again = root.querySelector('form[data-auto]');  // Every and Keep, edited and not yet saved, stay as typed
+      ['backup_every_days', 'backup_keep'].forEach((k, i) => { again[k].value = typed[i]; });
+      again.querySelector('.formfoot .btn').disabled = !autoEdited(again);
       say(!settings.backup_remote ? 'Saved' : answer.sent.ok ? 'Saved and sent' : answer.sent.error);
     });
   }
@@ -117,6 +123,8 @@ export function render(root) {
       const v = offsite(form);
       return send(v, v.backup_remote ? 'Save and Send a Backup' : 'Save Offsite', v.backup_remote ? 'Save and Send' : 'Save');
     }
+    const wrong = form.querySelector(':invalid');  // unfinished, not whole or out of range: never saved as Never or rounded
+    if (wrong) return refuse(`${wrong.labels[0].textContent} takes a whole number from ${wrong.min} to ${wrong.max}.`);
     busy(button, 'Saving', async () => {
       const v = values(form);
       try {

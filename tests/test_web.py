@@ -12186,7 +12186,8 @@ def test_direct_remote_schema_validation(tmp_path, monkeypatch):
 
 
 def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
-    """Settings is where a wrong Sonarr address is put right, so it loads without Sonarr (#453)."""
+    """Settings is where a wrong Sonarr address is put right, so it loads without Sonarr (#453); Backups too, as a backup
+    restores what broke (#463)."""
     from aiohttp.test_utils import TestClient, TestServer
     web = reloaded_web(tmp_path, monkeypatch)
     web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"},
@@ -12210,6 +12211,7 @@ def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
     assert answer["settings"]["sonarr_url"] == "http://sonarr.test:8989" and answer["settings"]["sonarr_api_key_set"] is True
     assert answer["versions"]["settings"]  # what a save sends back as its base
     assert "a-sonarr-secret" not in text and "auth" not in answer
+    assert json.loads(text)["backups"] == {"count": 0, "folder": str(web.BACKUPS_DIR), "latest": None, "saved": [], "offsite": {}}  # Backups too (#463)
 
 
 def test_a_service_used_only_as_a_fallback_is_in_use(tmp_path, monkeypatch):

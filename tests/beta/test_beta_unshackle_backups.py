@@ -240,3 +240,48 @@ def test_an_answer_after_leaving_draws_nothing(downstream, tmp_path, page: Page)
     page.wait_for_timeout(300)
     expect(page.get_by_role("heading", name="Backups", level=1)).to_be_visible()
     expect(page.get_by_role("heading", name="Maintenance")).to_have_count(0)
+
+
+def test_saved_backups_download_while_sonarr_is_down(downstream, tmp_path, page: Page):
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(status=502, content_type="text/plain", body="Sonarr is unreachable"))
+    visit(downstream, tmp_path, page, "settings/backups", tools=False, backup=True)
+    page.get_by_role("button", name=re.compile("^Download the backup of")).click()
+    with page.expect_download() as download:
+        password(page, action="Download")
+    assert download.value.suggested_filename.startswith("downstream-")
+
+
+def test_an_offsite_save_keeps_the_schedule_being_edited(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/backups", tools=False)
+    automatic = page.locator("form[data-auto]")
+    automatic.get_by_label("Every").fill("14")
+    page.get_by_text("WebDAV", exact=True).click()
+    page.get_by_label("Folder URL").fill(DAV_URL)
+    page.get_by_label("User").fill(DAV_USER)
+    page.get_by_label("Password", exact=True).fill(DAV_PASSWORD)
+    page.get_by_label("Passphrase").fill("a long beta passphrase")
+    page.get_by_role("button", name="Save and Send").click()
+    password(page, action="Save and Send")
+    expect(page.get_by_text(re.compile(r"^Sent "))).to_be_visible()
+    expect(automatic.get_by_label("Every")).to_have_value("14")  # not saved yet, and not lost
+    expect(automatic.get_by_role("button", name="Save")).to_be_enabled()
+    assert server.config()["settings"].get("backup_every_days") != 14
+
+
+def test_a_number_that_is_not_whole_is_not_saved(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/backups", tools=False)
+    automatic = page.locator("form[data-auto]")
+    before = server.config()["settings"].get("backup_keep")
+    automatic.get_by_label("Keep").fill("3.5")
+    automatic.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("alert")).to_contain_text("Keep takes a whole number from 1 to 365.")
+    assert server.config()["settings"].get("backup_keep") == before
+    automatic.get_by_label("Every").fill("7")
+    automatic.get_by_label("Keep").fill("5")
+    automatic.get_by_role("button", name="Save").click()
+    expect(automatic.get_by_role("button", name="Save")).to_be_disabled()
+    automatic.get_by_label("Every").fill("")
+    automatic.get_by_label("Every").press_sequentially("-")  # unfinished: the browser gives it as empty, which is Never
+    automatic.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("alert")).to_contain_text("Every takes a whole number from 0 to 30.")
+    assert server.config()["settings"]["backup_every_days"] == 7
