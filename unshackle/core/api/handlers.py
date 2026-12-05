@@ -24,6 +24,7 @@ from aiohttp import web
 
 from unshackle.core import login, plugins
 from unshackle.core.api import api_proxy, licence_cap, server_keys
+from unshackle.core.api.client_presence import ClientState
 from unshackle.core.api.compression import InflateLimitError, safe_inflate
 from unshackle.core.api.errors import APIError, categorize_exception, handle_api_exception
 from unshackle.core.api.input_bridge import InputBridge, NoUserBridge
@@ -77,7 +78,6 @@ from unshackle.core.remote_protocol import (
     LicenseRequest,
     LicensingMode,
     Licensor,
-    LogsReply,
     PromptAnswer,
     PromptReply,
     SegmentFilterReply,
@@ -1262,14 +1262,11 @@ def choose_session_cdm(policy: KeyPolicy, service: str, data: dict[str, Any]) ->
 
 
 def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> LicensingMode:
-    """The licensing mode of a new remote session, before the service is built.
-
-    An older client that sends no ``cdm_relay`` gets no client device outside a capped session.
-    """
+    """The licensing mode of a new remote session, before the service is built."""
     use_server_cdm, max_height = choose_session_cdm(policy, service, data)
     if use_server_cdm:
         return LicensingMode(Licensor.SERVER_CDM, max_height)
-    if data.get("cdm_type") and (max_height is not None or data.get("cdm_relay") is True):
+    if data.get("cdm_type"):
         return LicensingMode(Licensor.CLIENT_DEVICE, max_height, policy.allows("server_vault", service))
     return LicensingMode(Licensor.NO_DEVICE, max_height)
 
@@ -2182,8 +2179,8 @@ async def dashboard_session_logs_handler(request: web.Request) -> web.Response:
     """One remote session's mirrored service log, for an operator watching a failing auth.
 
     Reads through ``peek``: a dashboard poll must not refresh the session's idle timer, and
-    ``SessionLogBuffer.since`` is a cursor read, so this never takes records from the client
-    draining the same buffer through ``/api/session/{id}/logs``.
+    ``SessionLogBuffer.since`` is a cursor read, so this never takes records from the client's
+    remote session channel.
     """
     from unshackle.core.api.session_store import get_session_store
 
@@ -3060,7 +3057,7 @@ def client_device_cdm(
 
     level = data.get("cdm_security_level")
     level = level if is_whole_number(level) else None
-    if not (data.get("cdm_relay") is True and input_bridge is not None) or plugins.get(data.get("cdm_type")):
+    if input_bridge is None or plugins.get(data.get("cdm_type")):
         return cdm_type_stub(str(data.get("cdm_type")), level)
 
     from pywidevine import DeviceTypes
@@ -3081,8 +3078,17 @@ def client_device_cdm(
     )
 
 
+CLIENT_OUTDATED_MESSAGE = "This client is older than the server accepts: update unshackle to the latest dev build"
+
+
 def new_session_id(data: dict[str, Any]) -> str:
-    """The id of the remote session to make: the one its client named, as a canonical UUID version 4, else a new one."""
+    """The id of the remote session to make: the one its client named, as a canonical UUID version 4, else a new one.
+
+    A sign-in client of the prompt routes names none. A client that sends the ``cdm_relay`` flag of the polling flow
+    is older than the server accepts, and so is one that names no id and then never attaches the channel.
+    """
+    if "cdm_relay" in data:
+        raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
     if "session_id" not in data:
         return str(uuid.uuid4())
     named = data["session_id"]
@@ -3133,8 +3139,7 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
 
     try:
         address = request.remote if request else None
-        named = "session_id" in data
-        pending = PendingCreate(session_id, normalized_service, caller_key(request), address, named)
+        pending = PendingCreate(session_id, normalized_service, caller_key(request), address, "session_id" in data)
         async with get_session_store().creating(pending):
             return await create_session(data, request, title_id, profile, pending)
     except APIError:
@@ -3472,7 +3477,6 @@ async def session_tracks_handler(
             session_headers=session_headers,
             session_cookies=cookie_values(session_cookies),
             session_cookie_jar=session_cookies,
-            server_cdm=session.licensing.server_cdm,
             server_cdm_type=server_cdm_type,
             sample_decrypt_tracks=[
                 str(t.id) for t in [*tracks.videos, *tracks.audio] if service_instance.decrypts_samples(t)
@@ -3623,7 +3627,7 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
     A CDM call comes first, because service code can wait on the client's CDM after authentication
     too, for example in get_tracks.
     """
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
 
     bridge = session.input_bridge
 
@@ -3673,7 +3677,7 @@ async def session_prompt_post_handler(
     The remote client calls this after collecting user input (OTP code,
     PIN, or device-code confirmation) to unblock the server auth thread.
     """
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
 
     response_text = data.get("response")
     if response_text is None:
@@ -3691,26 +3695,14 @@ async def session_prompt_post_handler(
     return web.json_response({"status": "accepted"})
 
 
-async def session_logs_handler(session_id: str, since: int = 0, request: web.Request | None = None) -> web.Response:
-    """Drain the remote session's service log records newer than *since*.
-
-    Gives a remote client the service's server-side ``self.log`` output for
-    its own remote session - the reason an auth, title, or manifest step
-    failed. Works in every auth state, because a failed session is exactly
-    when the client needs the logs.
-    """
-    session = await get_validated_session(session_id, request)
-    buffer = session.log_buffer
-    logs = buffer.since(since) if buffer else []
-    return web.json_response(LogsReply(session_id=session_id, logs=logs, last_seq=logs[-1]["seq"] if logs else since))
-
-
-async def get_validated_session(session_id: str, request: web.Request | None) -> Any:
+async def get_validated_session(session_id: str, request: web.Request | None, needs_channel: bool = True) -> Any:
     """Fetch a remote session and make sure that the caller owns it.
 
     Ownership is bound to the authenticating X-Secret-Key rather than the source IP:
     behind a reverse proxy every caller shares the proxy's address, so the IP check
-    (kept as defence in depth) cannot distinguish users on its own.
+    (kept as defence in depth) cannot distinguish users on its own. With ``needs_channel``, the handler
+    refuses a remote session whose client never attached the remote session channel. A sign-in-only
+    (``auth_only``) session needs none: its client signs in through the prompt routes.
     """
     from unshackle.core.api.session_store import get_session_store
 
@@ -3720,6 +3712,8 @@ async def get_validated_session(session_id: str, request: web.Request | None) ->
         raise session_not_found(session_id)
     if request is not None and not holds(session, caller_key(request), request.remote):
         raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
+    if needs_channel and not session.auth_only and session.presence.state in (ClientState.AWAITED, ClientState.POLLING):
+        raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
     session.presence.seen()
     return session
 
@@ -4193,18 +4187,13 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
 
 async def session_info_handler(session_id: str, request: web.Request | None = None) -> web.Response:
     """Make sure that the remote session is valid, and get the remote session info."""
-    session = await get_validated_session(session_id, request)
-
-    from unshackle.core.api.session_store import get_session_store
-
+    session = await get_validated_session(session_id, request, needs_channel=False)
     return web.json_response(
         SessionInfo(
             session_id=session.session_id,
             service=session.service_tag,
             **({"auth_only": True} if session.auth_only else {}),
             valid=True,
-            expires_in=get_session_store().ttl,
-            draining=get_session_store().draining,
             track_count=len(session.tracks),
             title_count=len(session.title_map),
         )
@@ -4222,7 +4211,7 @@ async def session_delete_handler(session_id: str, request: web.Request | None = 
     ended = store.end_pending(session_id, caller_key(request), request.remote if request else None)
     if ended and store.peek(session_id) is None:
         return web.json_response(SessionClosed(status="ok"))
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
 
     session.end()
     cache_tag = session.cache_tag
@@ -4240,7 +4229,7 @@ async def session_channel_handler(session_id: str, request: web.Request) -> web.
     """Attach the caller's session channel, which carries the messages the server starts for the remote session."""
     from unshackle.core.api.session_store import get_session_store
 
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
     ws = web.WebSocketResponse(heartbeat=HEARTBEAT)
     await ws.prepare(request)  # a request that is not a WebSocket upgrade fails here
     await session.channel.serve(ws, session, _since(request), get_session_store().draining)

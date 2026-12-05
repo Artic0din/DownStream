@@ -28,6 +28,7 @@ from requests.cookies import RequestsCookieJar, create_cookie
 from requests.structures import CaseInsensitiveDict
 
 from unshackle.core.config import config
+from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, log_event
 from unshackle.core.utils import run_proxy
 
@@ -149,7 +150,7 @@ class RnetResponseHeaders(MutableMapping):
 class RnetResponse:
     """Wraps rnet.BlockingResponse with a requests-compatible API.
 
-    A ``with`` block gives this response and closes it at the end. Read the body inside the block:
+    A ``with`` block gives this response and closes it at the end. Read a ``stream=True`` body inside the block:
     a body left unread cannot be read after it.
     """
 
@@ -675,8 +676,12 @@ class MaxRetriesError(Exception):
         self.__cause__ = cause
 
 
-# the innermost io error text in rnet's wreq::Error debug form, e.g. "stream closed because of a broken pipe"
-RNET_ERROR_TEXT_RE = re.compile(r'error: "([^"]+)"')
+RNET_ERROR_TEXT_RE = re.compile(r', (?:error|message|source): (?:"([^"]+)"|(\w+)(?= \}))')
+"""The innermost error of rnet's wreq::Error debug text: a quoted text, or a bare kind that ends its struct."""
+
+NETWORK_ERRORS = (rnet.ConnectionError, rnet.ConnectionResetError, rnet.TimeoutError, rnet.RequestError, rnet.BodyError)
+STATUS_CODES = {429: APIErrorCode.RATE_LIMITED, 503: APIErrorCode.SERVICE_UNAVAILABLE}
+CUT_BODY = "hyper::Error(Body"
 
 
 def failure_response(exc: BaseException) -> Any:
@@ -700,7 +705,23 @@ def failure_reason(exc: BaseException) -> str:
     if isinstance(status, int):
         return f"{status} {getattr(response, 'reason', '') or ''}".strip()
     texts = RNET_ERROR_TEXT_RE.findall(str(inner))
-    return f"{type(inner).__name__} ({texts[-1]})" if texts else type(inner).__name__
+    return f"{type(inner).__name__} ({''.join(texts[-1])})" if texts else type(inner).__name__
+
+
+def failure_code(exc: BaseException) -> APIErrorCode | None:
+    """The API error code of a request failure: 429, 503 or an rnet transport error, else None.
+
+    rnet raises DecodingError for a cut body and for a broken content encoding, so only a body that hyper failed to read
+    is a network fault. A proxy failure stays uncoded, so that categorize_exception reports it as INVALID_PROXY.
+    """
+    status = getattr(failure_response(exc), "status_code", None)
+    if isinstance(status, int):
+        return STATUS_CODES.get(status)
+    text = str(exc)
+    if "proxy" in text.lower():
+        return None
+    cut_body = isinstance(exc, rnet.DecodingError) and CUT_BODY in text
+    return APIErrorCode.NETWORK_ERROR if cut_body or isinstance(exc, NETWORK_ERRORS) else None
 
 
 MANIFEST_SUFFIXES = (".mpd", ".m3u8")
@@ -943,12 +964,7 @@ class RnetSession:
         self.max_backoff = max_backoff
         self.status_forcelist = status_forcelist or list(STATUS_FORCELIST)
         self.allowed_methods = allowed_methods or set(RETRY_METHODS)
-        self.catch_exceptions = catch_exceptions or (
-            rnet.ConnectionError,
-            rnet.ConnectionResetError,  # sibling of ConnectionError; mid-request resets are retryable
-            rnet.TimeoutError,
-            rnet.RequestError,
-        )
+        self.catch_exceptions = catch_exceptions or (*NETWORK_ERRORS, rnet.DecodingError)
         self.log = logging.getLogger(self.__class__.__name__)
 
         client_kwargs: dict[str, Any] = {}
@@ -1189,17 +1205,22 @@ class RnetSession:
         url: str,
         attempt: int,
         record: bool,
-        body: bool,
+        read: bool,
         sent: tuple[str, Any] | None,
         kwargs: dict[str, Any],
     ) -> RnetResponse:
         """Send one HTTP attempt. With debug_requests on, log it, and when ``record`` is set write its debug-log entry.
 
-        ``body`` writes the response body to a body file, and ``sent`` the request body.
+        ``read`` reads the whole body of a 2xx response in the attempt, so a body cut short fails the attempt, and
+        writes the body to a body file. Any other response keeps its status and a lazy body. ``sent`` writes the
+        request body.
         """
         started = time.monotonic()
         try:
             response = self.absorb_cookies(RnetResponse(client.request(rnet_method, url, **kwargs)))
+            headers_at = time.monotonic()
+            if read and response.ok:
+                _ = response.content
         except Exception as e:
             if record:
                 record_request(method, url, attempt, duration=time.monotonic() - started, error=e, sent=sent)
@@ -1220,9 +1241,7 @@ class RnetSession:
             )
             self.log.debug(log_msg)
         if record:
-            record_request(
-                method, url, attempt, duration=time.monotonic() - started, response=response, body=body, sent=sent
-            )
+            record_request(method, url, attempt, duration=headers_at - started, response=response, body=read, sent=sent)
         return response
 
     def request(self, method: str, url: str, **kwargs: Any) -> RnetResponse:
@@ -1231,7 +1250,8 @@ class RnetSession:
         This method retries only the methods in allowed_methods. Any other method gets one try.
         A max_retries kwarg overrides the HTTP session retry budget for this call alone, where 0
         means one try with no retries. Once the budget is spent, this method raises
-        MaxRetriesError with the last failure as its cause. A record_request=False kwarg keeps
+        MaxRetriesError with the last failure as its cause, and with its API error code when it
+        retried. With max_retries=0 the caller owns the retries and the code. A record_request=False kwarg keeps
         this call out of the debug_requests debug-log entries.
         """
         client = self.ensure_client()
@@ -1255,7 +1275,7 @@ class RnetSession:
         kwargs.setdefault("allow_redirects", self._client_kwargs.get("allow_redirects", True))
 
         # Remove kwargs rnet doesn't understand
-        stream = kwargs.pop("stream", None)  # rnet responses are always lazy
+        read = not kwargs.pop("stream", None)
 
         data = kwargs.pop("data", None)
         if data is not None:
@@ -1275,11 +1295,10 @@ class RnetSession:
             kwargs["headers"] = dict(kwargs["headers"])
 
         record = kwargs.pop("record_request", True) and config.debug_requests
-        body = record and not stream
         sent = rnet_sent(kwargs, self.headers) if record else None
 
         if method_upper not in self.allowed_methods:
-            return self.send_attempt(client, rnet_method, method_upper, url, 1, record, body, sent, kwargs)
+            return self.send_attempt(client, rnet_method, method_upper, url, 1, record, read, sent, kwargs)
 
         last_exception: Exception | None = None
         response: RnetResponse | None = None
@@ -1287,7 +1306,7 @@ class RnetSession:
         for attempt in range(max_retries + 1):
             try:
                 response = self.send_attempt(
-                    client, rnet_method, method_upper, url, attempt + 1, record, body, sent, kwargs
+                    client, rnet_method, method_upper, url, attempt + 1, record, read, sent, kwargs
                 )
 
                 if response.status_code not in self.status_forcelist:
@@ -1312,9 +1331,11 @@ class RnetSession:
                 break
 
         attempts = f" after {max_retries + 1} attempts" if max_retries else ""
-        raise MaxRetriesError(
+        error = MaxRetriesError(
             f"{method_upper} {parsed_origin.hostname} failed{attempts}: {failure}", cause=last_exception
         )
+        code = failure_code(last_exception) if max_retries and last_exception else None
+        raise coded(error, code) if code else error
 
     def get(self, url: str, **kwargs: Any) -> RnetResponse:
         return self.request("GET", url, **kwargs)

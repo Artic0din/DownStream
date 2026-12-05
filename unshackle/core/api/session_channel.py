@@ -3,8 +3,8 @@
 Service threads (prompts, CDM calls, device approvals and login states in the input bridge, the session log
 mirror), the drain and the session store hand each message to the remote session's :class:`SessionChannel`. While
 the client holds the channel's WebSocket open, the channel sends the message at once. Otherwise the message waits
-where the polling routes read it (the input bridge, the log buffer of the remote session, the drain flag), as for a
-client without the channel.
+(in the input bridge, the log buffer of the remote session, the drain flag) until the client attaches the channel
+again; a prompt route of a sign-in client without the channel serves the input bridge's asks.
 """
 
 from __future__ import annotations
@@ -95,11 +95,11 @@ class SessionChannel:
         return True
 
     def offer(self, ask: Ask) -> bool:
-        """Send a prompt or CDM call that service code waits on; False when the polling routes must serve it."""
+        """Send a prompt or CDM call that service code waits on; False when the prompt routes must serve it."""
         return self.send(ask_message(ask))
 
     def log(self, record: LogRecord) -> None:
-        """Send one record of the service log mirror; the buffer keeps it for the logs route too."""
+        """Send one record of the service log mirror; the buffer keeps it for the next attach too."""
         loop, queue = self.loop, self.queue
         if loop is None or queue is None:
             return
@@ -138,7 +138,7 @@ class SessionChannel:
         """Attach *ws* until the client or the server closes it.
 
         The client first gets what it missed: the log records after *since*, a drain notice, the prompts and CDM
-        calls the polling routes did not serve, the device approval it shows and where the login stands (a clear of
+        calls the prompt routes did not serve, the device approval it shows and where the login stands (a clear of
         either that it missed too), then the login state. A log record can come twice; its ``seq`` tells the client.
         A close frame comes to the read loop only when the client starts the close; the loop of a socket that the
         server closes, or that the network loses, ends with another message.

@@ -69,7 +69,6 @@ from unshackle.core.api.handlers import (
     session_info_handler,
     session_keys_handler,
     session_license_handler,
-    session_logs_handler,
     session_prompt_get_handler,
     session_prompt_post_handler,
     session_samples_handler,
@@ -89,7 +88,6 @@ from unshackle.core.remote_protocol import (
     HEALTH_ROUTE,
     KEYS_ROUTE,
     LICENSE_ROUTE,
-    LOGS_ROUTE,
     PROMPT_ROUTE,
     SAMPLES_ROUTE,
     SEARCH_ROUTE,
@@ -2296,8 +2294,9 @@ async def session_create(request: web.Request) -> web.Response:
                   this request answers. The canonical text of a version 4 UUID; the server answers any other value with
                   INVALID_INPUT. A create of the same API key and IP with the same ID replaces the remote session of
                   that ID. The server answers the ID of another API key or IP with FORBIDDEN. Without it the server
-                  makes the ID. A remote session with this ID ends when its client sends no request and opens no
-                  channel within 150 seconds.
+                  makes the ID, for a sign-in client of the prompt routes; such a session gets CLIENT_OUTDATED (426)
+                  from every route that needs the channel, and only the session TTL ends it. A remote session with a
+                  named ID ends when its client sends no request and opens no channel within 150 seconds.
               credentials:
                 type: object
                 additionalProperties: true
@@ -2379,11 +2378,6 @@ async def session_create(request: web.Request) -> web.Response:
                 description: |
                   Security level of the client's local CDM, in the device's own numbers
                   (Widevine 1 to 3, PlayReady 150 to 3000)
-              cdm_relay:
-                type: boolean
-                description: |
-                  True when the client answers CDM calls, so the service sees a stand-in for its
-                  device instead of the server's. A plugin `cdm_type` gets no relay
               cdm_system_id:
                 type: integer
                 description: System ID of the client's Widevine device
@@ -2475,6 +2469,8 @@ async def session_create(request: web.Request) -> web.Response:
         description: SESSION_NOT_FOUND when a DELETE or a newer create ended the `session_id` first
       '401':
         description: Authentication failed
+      '426':
+        description: CLIENT_OUTDATED when the body has `cdm_relay`
     """
     data = await json_body(request, MAX_LOGIN_BODY_BYTES)
     return await session_create_handler(data, request)
@@ -2561,6 +2557,8 @@ async def session_titles(request: web.Request) -> web.Response:
         description: INVALID_INPUT for a sign-in-only (auth_only) session
       '404':
         description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     return await session_titles_handler(session_id, request)
@@ -2607,6 +2605,8 @@ async def session_tracks(request: web.Request) -> web.Response:
         description: >-
           DRM_ERROR when a track of the title needs a DRM plugin that the client did not list in
           `plugins` when it created the remote session, or the client sent no `plugins` list.
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2650,6 +2650,8 @@ async def session_segments(request: web.Request) -> web.Response:
           arrives as the error body with status 200.
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2690,6 +2692,8 @@ async def session_segment_filter(request: web.Request) -> web.Response:
           Absolute URIs of the unwanted segments, or null when the track has no segment filter
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2733,6 +2737,8 @@ async def session_samples(request: web.Request) -> web.Response:
         description: The API key has no server_cdm grant for the service
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     frame = await request.clone(client_max_size=2 * cbcs.SAMPLE_BATCH_BYTES).read()
     return await session_samples_handler(
@@ -2803,6 +2809,8 @@ async def session_license(request: web.Request) -> web.Response:
           arrives as the error body with status 200.
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2849,6 +2857,8 @@ async def session_bad_key(request: web.Request) -> web.Response:
         description: The remote session was not served that pair
       '404':
         description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2896,6 +2906,8 @@ async def session_keys(request: web.Request) -> web.Response:
         description: An empty object, whatever the server stored
       '404':
         description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2960,7 +2972,10 @@ async def session_channel(request: web.Request) -> web.StreamResponse:
       A WebSocket that a --remote client holds open for its remote session. The server sends each message it
       starts as a JSON text frame with a type field - prompt and cdm_call (each with an id), log, status, and drain
       (with draining true or false).
-      The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}.
+      The call of a cdm_call has an op - challenge (with drm, init_data, license_type, privacy_mode and
+      service_certificate), keys (with the CDM session and license) or close (with the CDM session).
+      The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}; a CDM
+      call's response is a JSON object as text, or {"error": ...} for an op the client does not know.
       On attach the server first sends the log records after since, the drain state, the waiting prompts and
       CDM calls, then the login state. The remote session does not expire while the channel is open. When the
       server removes the remote session, it closes the channel with code 4404. A client more than 1000 log records
@@ -3070,61 +3085,6 @@ async def session_prompt_get(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     return await session_prompt_get_handler(session_id, request)
-
-
-@api_handler
-@categorized
-async def session_logs(request: web.Request) -> web.Response:
-    """
-    Drain the remote session's service log records.
-    ---
-    summary: Get session logs
-    description: The service's server-side log output for this remote session, newer than the given sequence number
-    parameters:
-      - name: session_id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: since
-        in: query
-        required: false
-        schema:
-          type: integer
-          default: 0
-        description: Return only records with a sequence number greater than this
-    responses:
-      '200':
-        description: Log records, oldest first
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                logs:
-                  type: array
-                  items:
-                    type: object
-                    properties:
-                      seq:
-                        type: integer
-                      level:
-                        type: string
-                      message:
-                        type: string
-                      ts:
-                        type: number
-                last_seq:
-                  type: integer
-      '404':
-        description: Remote session not found
-    """
-    session_id = request.match_info["session_id"]
-    try:
-        since = int(request.query.get("since", 0))
-    except ValueError:
-        since = 0
-    return await session_logs_handler(session_id, since, request)
 
 
 @api_handler
@@ -3281,7 +3241,7 @@ async def dashboard_sessions(request: web.Request) -> web.Response:
                     type: integer
                   auth_status:
                     type: string
-                    enum: [authenticated, authenticating, pending_input, failed]
+                    enum: [authenticated, authenticating, failed]
                   auth_error:
                     type: string
                     nullable: true
@@ -3503,7 +3463,7 @@ async def dashboard_session_logs(request: web.Request) -> web.Response:
       server's log level. This is where the real reason for a failed authentication sits, in
       full, while the remote session summary carries only a truncated `auth_error`.
       Reading this does not refresh the remote session's idle timer and does not take records
-      from the client draining the same buffer through `/api/session/{session_id}/logs`.
+      from the client's session channel.
       Poll when the remote session summary's `log_seq` changes.
     tags: [Dashboard]
     parameters:
@@ -3954,10 +3914,9 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", LICENSE_ROUTE, session_license, True),
     ("POST", KEYS_ROUTE, session_keys, True),
     ("POST", BAD_KEY_ROUTE, session_bad_key, True),
-    ("GET", LOGS_ROUTE, session_logs, True),
+    ("GET", CHANNEL_ROUTE, session_channel, True),
     ("GET", PROMPT_ROUTE, session_prompt_get, True),
     ("POST", PROMPT_ROUTE, session_prompt_submit, True),
-    ("GET", CHANNEL_ROUTE, session_channel, True),
     ("GET", SESSION_ROUTE, session_info, True),
     ("DELETE", SESSION_ROUTE, session_delete, True),
 ]
