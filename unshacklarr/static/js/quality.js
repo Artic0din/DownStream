@@ -1,8 +1,6 @@
 // Quality (#458): the quality ladders and who uses which, the upgrade settings, and the release groups; and a ladder's editor
 import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, img, paint, save, say, skeleton, state, svc } from 'app';
 import { plural } from './series.js';
-// shortcut: the module loads its own stylesheet until the shell loads it with the module (#488); taken out then
-await new Promise(done => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/css/quality.css', onload: done, onerror: done })));
 
 const CODECS = [['', 'Any Codec'], ['AVC', 'H.264'], ['HEVC', 'H.265'], ['AV1', 'AV1'], ['VP9', 'VP9'], ['VP8', 'VP8'], ['VC1', 'VC-1']];
 const RANGES = [['', 'Any Range'], ['SDR', 'SDR'], ['HDR10', 'HDR10'], ['HDR10P', 'HDR10+'], ['DV', 'Dolby Vision'], ['HLG', 'HLG'], ['HYBRID', 'Dolby Vision + HDR10']];

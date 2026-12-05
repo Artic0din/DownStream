@@ -344,6 +344,14 @@ def seed_downloads(data: Path) -> None:
         (waiting / f"Harbor.Lights.{folder[-6:]}.1080p.WEB-DL.mkv").write_bytes(bytes(4096))
 
 
+def ask_audio(episode: int = 1003) -> str:
+    """An audio question waiting in the inbox, as sync.py asks it of a file from another source; the answer's key."""
+    import unshacklarr.sync  # as the test's server loaded it again
+    ep = {"id": episode, "series": {"title": "Harbor Lights"}, "seasonNumber": 1, "episodeNumber": episode % 1000}
+    unshacklarr.sync.ask_audio(ep, {"service": "ATVP"}, "fr", {"path": f"/tv/Harbor Lights/S01E0{episode % 1000}.mkv"})
+    return f"audio:{episode}"
+
+
 def save_config(page: Page, url: str, units: dict):
     """PUT /api/config as the page saves: the config as /api/state gave it, the units named here replaced (a series
     unit "series:<tvdb>" set to None stops managing it), and only those named as changed."""

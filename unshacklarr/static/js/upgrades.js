@@ -3,8 +3,6 @@
 import { S, LATE, api, busy, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
 import { amb, fill, plural, queue } from './series.js';
 import { ladderOf, mini } from './quality.js';
-// shortcut: the module loads its own stylesheet until the shell loads it with the module (#488); taken out then
-await new Promise(done => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/css/upgrades.css', onload: done, onerror: done })));
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const head = (acts = '') => `<div class="titlebar pg sub"><h1 class="large" id="view-h">Upgrades</h1><div class="tb-acts" data-k="acts">${acts}</div></div>`;
