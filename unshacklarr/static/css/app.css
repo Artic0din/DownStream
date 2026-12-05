@@ -361,7 +361,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .ask .wait { display: flex; align-items: center; gap: 8px; font: 500 var(--t-foot)/1.3 var(--font); color: var(--label-2); }
 @container stage (min-width: 640px) { .ask .band { aspect-ratio: 16 / 6; } .ask .copy { padding: 0 var(--s6) var(--s6); } }
 .act-code { display: grid; gap: var(--s2); }
-.act-code .code { font: 700 1.75rem/1.1 var(--mono); letter-spacing: 0.06em; }
 /* Now, the queue and the paused jobs */
 .jobs { display: grid; gap: var(--s4); }
 .job { display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; gap: var(--s3); align-items: center; }

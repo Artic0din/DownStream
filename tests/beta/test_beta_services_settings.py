@@ -89,6 +89,7 @@ def test_a_sign_in_waiting_on_a_device_shows_its_link_and_code(downstream, tmp_p
     sheet = page.get_by_role("dialog")
     expect(sheet.get_by_role("link", name="www.stan.com.au/activate")).to_have_attribute("href", "https://www.stan.com.au/activate")
     expect(sheet.get_by_text("7KQ2-X9", exact=True)).to_be_visible()
+    expect(sheet.get_by_text("7KQ2-X9", exact=True)).to_have_css("font-variant-numeric", "tabular-nums")  # digits in columns
     expect(sheet.get_by_text("Waiting for approval")).to_be_visible()
     page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")  # faded in
     assert_accessible(page)
@@ -265,6 +266,25 @@ def test_a_test_answered_after_settings_was_left_stays_quiet(downstream, tmp_pat
     expect(live(page)).not_to_have_text("Sonarr is restarting")
 
 
+@pytest.mark.parametrize("answer", [{}, {"status": 502, "content_type": "text/plain", "body": "DownStream is restarting"}])
+def test_a_save_answered_after_settings_was_left_stays_quiet(downstream, tmp_path, page: Page, answer):
+    held = []
+    page.route(re.compile(r"/api/config$"), lambda route: held.append(route) if route.request.method == "PUT" else route.fallback())
+    visit(downstream, tmp_path, page, "settings")
+    page.get_by_role("region", name="Unshackle").get_by_label("Cache Folder").fill("/srv/cache-1")
+    page.get_by_role("button", name="Save").click()
+    while not held:
+        page.wait_for_timeout(20)
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Services\b")).click()
+    expect(page.get_by_role("region", name="Apple TV+")).to_be_visible()
+    if answer:
+        held[0].fulfill(**answer)
+    else:
+        held[0].continue_()
+    page.wait_for_timeout(300)
+    expect(live(page)).to_have_text("")
+
+
 def test_the_heading_keeps_focus_once_its_screen_has_loaded(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "settings")
     expect(page.get_by_role("region", name="Sonarr")).to_be_visible()
@@ -398,6 +418,22 @@ def test_restoring_another_file_starts_afresh(downstream, tmp_path, page: Page):
     sheet.get_by_role("button", name="Restore").click()
     expect(sheet).to_be_hidden()
     expect(live(page)).to_have_text("Backup restored")
+
+
+def test_the_same_file_chosen_again_is_read_again(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    (tmp_path / "plain.yaml").write_text(page.request.post(f"{server.url}/api/backup", headers=HEADERS, data={"password": PASSWORD}).json()["text"])
+    page.get_by_role("button", name="Restore From Backup").click()
+    sheet = page.get_by_role("dialog")
+    page.evaluate("() => { File.prototype.text = () => Promise.reject(new DOMException('gone', 'NotReadableError')); }")  # on a drive not mounted yet
+    for unreadable in (True, False):
+        with page.expect_file_chooser() as chooser:
+            sheet.get_by_role("button", name="Choose File").click()
+        chooser.value.set_files(tmp_path / "plain.yaml")
+        expect(sheet.locator("[data-file]")).to_contain_text("This file can’t be read" if unreadable else " KB")
+        page.evaluate("delete File.prototype.text")  # mounted: the same file can be read now
+    sheet.get_by_label("Password").fill(PASSWORD)
+    expect(sheet.get_by_role("button", name="Restore")).not_to_have_attribute("aria-disabled", "true")
 
 
 def test_a_slow_file_does_not_take_the_place_of_the_one_chosen_after_it(downstream, tmp_path, page: Page):
@@ -585,6 +621,25 @@ def test_an_ended_sign_in_is_not_waiting(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "services")
     expect(page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In")).to_be_visible()
     expect(page.get_by_text("Sign-in waiting for you")).to_have_count(0)
+
+
+def test_a_redraw_keeps_focus_on_the_screen_and_leaves_it_elsewhere(downstream, tmp_path, page: Page):
+    running = []
+    page.route(re.compile(r"/api/service-checks$"), lambda route: route.fulfill(
+        json={"running": route.request.method == "POST" or bool(running), "services": {}}))
+    visit(downstream, tmp_path, page, "services")
+    add = page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Add Cookies")
+    series = page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).first
+    expect(add).to_be_visible()  # loaded, with no check running
+    # a button the redraw takes away leaves focus on the heading; a link outside the screen keeps it
+    for focused, kept in ((add, page.get_by_role("heading", name="Services")), (series, series)):
+        running.append(True)
+        with page.expect_request(lambda r: r.method == "GET" and r.url.endswith("/api/service-checks")):  # the first poll
+            page.get_by_role("button", name="Check All").click()
+        focused.focus()
+        running.clear()
+        expect(page.locator("[data-checkall]")).to_have_text("Check All", timeout=5_000)  # drawn again
+        expect(kept).to_be_focused()
 
 
 def test_leaving_the_screen_ends_its_sign_in_and_loads_nothing_more(downstream, tmp_path, page: Page):
