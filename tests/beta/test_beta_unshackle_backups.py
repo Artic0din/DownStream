@@ -51,7 +51,7 @@ def test_core_path_unshackle_its_yaml_and_backups(downstream, tmp_path, screen: 
     expect(page.get_by_text("dovi_tool")).to_be_visible()
     assert_accessible(page)
     page.get_by_role("button", name="Clear Temporary Files").click()
-    expect(page.get_by_text("Freed 340.0 MB")).to_be_visible()
+    expect(page.locator("main").get_by_text("Freed 340.0 MB")).to_be_visible()  # also said, by the announcer
     assert server.unshackle.maintenance == ["clear-temp"]
     page.get_by_role("button", name="Cancel Harbor Lights S01E03").click()
     expect(page.get_by_text("No Jobs")).to_be_visible()
@@ -144,7 +144,7 @@ def test_upkeep_and_a_cache_refused_say_so_on_their_row(downstream, tmp_path, pa
     page.get_by_role("alertdialog", name="Clear Unshackle’s Cache?").get_by_role("button", name="Cancel").click()
     assert server.unshackle.maintenance == []
     page.get_by_role("button", name="Refresh Service List").click()
-    expect(page.get_by_text("Reloaded")).to_be_visible()
+    expect(page.locator("main").get_by_text("Reloaded")).to_be_visible()
     assert server.unshackle.maintenance == ["refresh-services"]
     expect(page.get_by_text("3 errors since serve started")).to_have_count(0)  # Disney+ is not in use here
 

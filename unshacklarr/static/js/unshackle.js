@@ -108,7 +108,7 @@ function tools(root) {
   root.addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (!b) return;
-    if (b.matches('[data-again]')) return load();
+    if (b.matches('[data-again]')) return busy(b, 'Trying Again', load);
     if (b.matches('[data-restart]')) return restart();
     const k = b.dataset.upkeep, t = b.dataset.cache;
     if (k === 'clear-cache' && !await confirmed('Clear Unshackle’s Cache?', 'Clear Cache', 'Services sign in and fetch their keys again on the next download.')) return;
