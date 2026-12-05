@@ -3,6 +3,7 @@ and badges, and a phone's ways to the places inside Downloads, Services and Sett
 
 A place whose screen is not built yet opens the shell's own Can't Load state: the tests that follow it expect that.
 """
+import json
 import re
 
 from playwright.sync_api import Page, expect
@@ -16,8 +17,11 @@ UNDER = {"Downloads": ["Catch-Up", "Upgrades", "Stats"], "Services": ["Devices"]
 PLACES = [("#/series", "Series", "Series"), ("#/series/900001/episodes", "Series", "Series"), ("#/schedule", "Schedule", "Schedule"),
           ("#/downloads/catchup", "Catch-Up", "Downloads"), ("#/downloads/languages", "Downloads", "Downloads"),
           ("#/services/devices", "Devices", "Services"), ("#/settings/quality/new", "Settings", "Settings"),
-          ("#/settings/unshackle/yaml", "Settings", "Settings")]
-TITLES = ["Series", "Series", "Schedule", "Catch-Up", "Languages", "Devices", "Quality", "Unshackle"]  # each route's own name, in the tab's title
+          ("#/settings/unshackle/yaml", "Settings", "Settings"), ("#/downloads", "Downloads", "Downloads"),
+          ("#/downloads/upgrades", "Upgrades", "Downloads"), ("#/downloads/stats", "Stats", "Downloads"), ("#/services", "Services", "Services"),
+          ("#/settings", "Settings", "Settings"), ("#/settings/audio", "Settings", "Settings"), ("#/settings/backups", "Settings", "Settings")]
+TITLES = ["Series", "Series", "Schedule", "Catch-Up", "Languages", "Devices", "Quality", "Unshackle",  # each route's own name, in the tab's title
+          "Downloads", "Upgrades", "Stats", "Services", "Settings", "Audio", "Backups"]
 
 
 def wide(page: Page) -> bool:
@@ -87,6 +91,30 @@ def test_the_navigation_counts_what_waits_on_you(downstream, tmp_path, screen):
     expect(place(screen, "Services")).to_have_accessible_name("Services")
 
 
+def test_the_downloads_waiting_on_a_question_or_an_approval_count(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    cards = [{"id": "r1", "prompt": {"id": "p1", "text": "Enter the code", "service": "ATVP", "run": "r1"}}, {"id": "r2"}, {"id": "r3"}]
+    screen.route(re.compile(r"/api/runs/live$"), lambda route: route.fulfill(body=f"data: {json.dumps(cards)}\n\n", content_type="text/event-stream"))
+    approval = {"run": "r2", "service": "ATVP", "message": "Approve the sign-in on your phone"}
+    screen.route(re.compile(r"/api/counts$"), lambda route: route.fulfill(json={"running": 3, "queued": 0, "approvals": [approval], "audio_questions": 0}))
+    screen.goto(f"{server.url}/#/settings")  # a screen that draws no downloads of its own
+    expect(place(screen, "Downloads")).to_have_accessible_name("Downloads, 2 need you")  # r1's question, r2's approval; r3 waits on nothing
+
+
+def test_the_counts_show_on_a_screen_opened_straight(downstream, tmp_path, screen):
+    """Opened on a screen that reads no state of its own: the navigation asks for the counts it draws from."""
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    state = screen.request.get(f"{server.url}/api/state").json()
+    state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": True}
+    screen.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+    screen.goto(f"{server.url}/#/settings")
+    expect(screen.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+    expect(place(screen, "Services")).to_have_accessible_name("Services, 1 needs you")
+    expect(place(screen, "Series")).to_have_accessible_name("Series, 2" if wide(screen) else "Series")
+
+
 def test_a_count_asked_for_while_one_is_out_is_asked_again(downstream, tmp_path, screen):
     """The answer on its way may be older than what asked again: it is not the last word."""
     server = downstream(configured(tmp_path))
@@ -122,10 +150,12 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
         expect(rows).to_be_hidden()
         jump = screen.get_by_role("main").get_by_role("link", name="Languages, 1 needs you")  # the one place the sidebar doesn't list
         expect(jump).to_have_attribute("href", "#/downloads/languages")
+        expect(jump.get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
     else:
         for name, href in [("Catch-Up", "catchup"), ("Upgrades", "upgrades"), ("Languages, 1 needs you", "languages"), ("Stats", "stats")]:
             expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute("href", f"#/downloads/{href}")
+        expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
         rows.get_by_role("link", name=re.compile("^Languages")).click()
         expect(screen.get_by_role("heading", name="Can’t Load Languages")).to_be_visible()

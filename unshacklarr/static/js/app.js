@@ -404,7 +404,7 @@ async function route() {
     history.replaceState(null, '', '#/series');
     return route();
   }
-  const [pattern, label, file, style] = found, match = location.hash.match(pattern), mine = ++turn;
+  const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
   ask();
   let screen, worn = style;
   try {  // the module and its stylesheet together: the screen first draws with both in
@@ -420,8 +420,9 @@ async function route() {
   leave();  // first: the sheet the change of view closes tells a screen that knows it has gone
   leave = () => {};
   show(changed => {
+    if (mine !== turn) return;  // a newer view came while this one waited to be drawn: it draws instead
     wear(worn);
-    app.innerHTML = shell(location.hash);
+    app.innerHTML = shell(hash);
     counts();
     document.title = `${label} – DownStream`;
     const main = app.querySelector('main');
@@ -432,6 +433,7 @@ async function route() {
       main.innerHTML = failed(label, `Can’t Load ${label}`, NOT_LOADED);
     }
     if (changed) focusOn(main.querySelector('h1'));
+    if (!asked) state().catch(() => {});  // the navigation's counts, on a screen that never asks for them
   });
 }
 
