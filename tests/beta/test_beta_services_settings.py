@@ -370,6 +370,29 @@ def test_restoring_another_file_starts_afresh(downstream, tmp_path, page: Page):
     expect(live(page)).to_have_text("Backup restored")
 
 
+def test_a_slow_file_does_not_take_the_place_of_the_one_chosen_after_it(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    text = page.request.post(f"{server.url}/api/backup", headers=HEADERS, data={"password": PASSWORD}).json()["text"]
+    (tmp_path / "slow.yaml").write_text("an: older backup\n")
+    (tmp_path / "plain.yaml").write_text(text)
+    page.get_by_role("button", name="Restore From Backup").click()
+    sheet = page.get_by_role("dialog")
+    page.evaluate("""() => { const read = File.prototype.text; window.slow = [];  // slow.yaml is on a drive that stalls
+      File.prototype.text = function () { return this.name === 'slow.yaml' ? new Promise(go => window.slow.push(go)).then(() => read.call(this)) : read.call(this); }; }""")
+    for name in ("slow.yaml", "plain.yaml"):
+        with page.expect_file_chooser() as chooser:
+            sheet.get_by_role("button", name="Choose File").click()
+        chooser.value.set_files(tmp_path / name)
+    expect(sheet.get_by_text("plain.yaml")).to_be_visible()
+    page.evaluate("window.slow.forEach(go => go())")  # the stalled read ends last
+    page.wait_for_timeout(200)
+    expect(sheet.get_by_text("plain.yaml")).to_be_visible()
+    sheet.get_by_label("Password").fill(PASSWORD)
+    with page.expect_request(re.compile(r"/api/restore$")) as sent:
+        sheet.get_by_role("button", name="Restore").click()
+    assert sent.value.post_data_json["text"] == text  # the file the sheet names is the one restored
+
+
 def with_fallback(tmp_path) -> dict:
     """Harbor Lights on Apple TV+, falling back to Disney+, which no series has as its own."""
     config = configured(tmp_path)
@@ -460,6 +483,26 @@ def test_a_sign_in_that_fails_says_why(downstream, tmp_path, page: Page):
     sheet.get_by_role("button", name="Done").click()
     expect(sheet).to_be_hidden()
     expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
+
+
+def test_a_sign_in_that_fails_says_why_on_a_poll_that_crossed_the_answer(downstream, tmp_path, page: Page):
+    held = []
+    page.route(re.compile(r"/api/busy$"), lambda route: held.append(route) if held == [None] else route.continue_())
+    server = visit(downstream, tmp_path, page, "services")
+    answered_with(server, {"authentication": {"state": "error", "failure": "authentication_rejected", "method": "credentials"}})
+    page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("000000")
+    held.append(None)  # the next poll is asked before the answer and answered after it
+    for _ in range(50):
+        if len(held) == 2:
+            break
+        page.wait_for_timeout(100)
+    with page.expect_response(re.compile(r"/authentication/ATVP/input$")):
+        sheet.get_by_role("button", name="Send").click()
+    held.pop().continue_()
+    held.clear()
+    expect(sheet.get_by_role("alert")).to_have_text("Authentication rejected", timeout=5_000)  # the server says it once
 
 
 def test_the_same_question_again_can_be_answered_again_or_cancelled(downstream, tmp_path, page: Page):

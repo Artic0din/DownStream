@@ -158,12 +158,12 @@ export function render(root) {
     check = needs(d, () => file);
     d.querySelector('[data-choose]').addEventListener('click', () => input.click());
     input.addEventListener('change', async () => {  // another file starts afresh: no refusal or passphrase of the last
-      const read = await chosen(input).catch(e => e);
-      if (!read) return;
+      const picked = input.files[0], read = await chosen(input).catch(e => e);
+      if (!read || input.files[0] !== picked) return;  // a read that ends after another file was chosen is not that file
       d.querySelector('#sheet-err')?.remove();
       d.querySelector('[name="passphrase"]')?.closest('.fcell').remove();
       file = read instanceof Error ? null : read;
-      d.querySelector('[data-file]').innerHTML = `<div>${esc(input.files[0].name)}</div>${file
+      d.querySelector('[data-file]').innerHTML = `<div>${esc(picked.name)}</div>${file
         ? `<div class="s">${Math.ceil(file.size / 1024)} KB</div>` : `<div class="s bad">${esc(read.message)}</div>`}`;
       if (!file) say(read.message);
       check();

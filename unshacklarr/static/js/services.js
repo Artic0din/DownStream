@@ -169,15 +169,15 @@ export function render(root) {
     while (!end && alive && !quit) {
       const n = sent, now = await api('/api/busy').catch(() => null);
       if (!alive || quit) break;
-      if (now && n === sent) {  // a poll that failed is asked again, and so is one that crossed an answer
+      if (now) {  // a poll that failed is asked again
         const setup = now.authentication_setups.find(s => s.service === t), approval = now.approvals.find(a => a.service === t && !a.run);
         const asked = setup?.prompt || approval?.message || '';
-        if (!setup || ENDED.includes(setup.state)) end = setup || {};
-        else if (asked && asked !== shown) {
+        if (!setup || ENDED.includes(setup.state)) end = setup || {};  // said once, so heard even by a poll that crossed an answer
+        else if (n === sent && asked && asked !== shown) {  // what such a poll asks may be the question just answered
           shown = asked;
           ask(setup.prompt, approval?.message);
         }
-        moved();
+        if (end || n === sent) moved();
       }
       if (!end) await new Promise(go => { wake = go; setTimeout(go, 1000); });
     }
