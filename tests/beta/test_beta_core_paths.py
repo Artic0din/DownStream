@@ -128,7 +128,6 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     expect(sign_in).to_be_visible()
 
 
-@pending(451, "series")
 def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
@@ -157,7 +156,6 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     wait_until(lambda: 900001 not in server.config()["series"])
 
 
-@pending(451, "episodes")
 def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)

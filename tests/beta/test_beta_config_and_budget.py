@@ -38,7 +38,6 @@ def assert_no_key_lost(server, kept: dict) -> None:
     assert "•••" not in (server.data / "config.yaml").read_text()  # a secret is left out of the save, never sent masked
 
 
-@pytest.mark.xfail(strict=True, raises=NOT_BUILT_YET, reason="#451 delivers the series save")
 def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     server, kept = rich_install(downstream, tmp_path, page)
     changed = ("series", 900001, "title")
@@ -77,8 +76,6 @@ def test_the_new_ui_is_at_most_1800_lines():
     assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="#451 delivers the screen a first visit lands on: until then its module is a failed file")
 def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page):
     server = downstream(configured(tmp_path))
     server.log_in(page)
