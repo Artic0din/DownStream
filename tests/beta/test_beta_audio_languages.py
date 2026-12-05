@@ -279,3 +279,61 @@ def test_a_poll_answered_after_stop_does_not_bring_the_check_back(downstream, tm
     screen.wait_for_timeout(300)
     expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
     expect(screen.get_by_role("progressbar")).to_have_count(0)
+
+
+def test_hidden_track_fields_are_not_saved(downstream, tmp_path, screen):
+    open_at(downstream, tmp_path, screen, "settings/audio", **AUDIO)
+    screen.get_by_text("Add the Track").click()
+    box(screen, "As Sonarr Sees It").fill("/tv")
+    screen.get_by_text("Download Again").click()  # its fields hidden: what they hold is not what Save sends
+    expect(screen.get_by_role("button", name="Save")).to_be_disabled()
+
+
+def test_a_folder_that_cannot_be_listed_offers_no_way_up_to_itself(downstream, tmp_path, screen):
+    open_at(downstream, tmp_path, screen, "settings/audio", upgrade_mode="add_track")
+    box(screen, "As DownStream Sees It").fill("library")  # not a full path: the server refuses it
+    screen.get_by_role("button", name="Browse DownStream’s folders").click()
+    sheet = screen.get_by_role("dialog", name="As DownStream Sees It")
+    expect(sheet.get_by_role("button", name="Try Again")).to_be_visible()
+    expect(sheet.get_by_role("button", name="Up a folder")).to_have_count(0)
+    expect(sheet.get_by_role("button", name="Choose")).to_have_attribute("aria-disabled", "true")
+
+
+def test_use_these_keeps_focus_in_the_library_folders(downstream, tmp_path, screen):
+    guess = {"roots": ["/tv"], "ok": False, "sonarr_path": "/tv/x.mkv", "local_path": "/library/x.mkv", "why": "",
+             "guess": {"sonarr_root": "/tv", "local_root": str(tmp_path)}}
+    answer(screen, "library/check", guess)
+    open_at(downstream, tmp_path, screen, "settings/audio", upgrade_mode="add_track")
+    screen.get_by_role("main").get_by_role("button", name="Check", exact=True).click()
+    screen.get_by_role("button", name="Use These").focus()
+    screen.keyboard.press("Enter")
+    expect(screen.get_by_role("main").get_by_role("button", name="Check", exact=True)).to_be_focused()
+
+
+def test_an_answer_refused_keeps_focus_on_its_question(downstream, tmp_path, screen):
+    answer(screen, "audio-upgrade/1004", BUSY, 429, "POST")
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    ask_audio(1004, watched=True)
+    screen.reload()
+    question = screen.get_by_role("region", name=QUESTION)
+    question.get_by_role("button", name="Add the Audio, Harbor Lights S01E04").focus()
+    screen.keyboard.press("Enter")
+    expect(question.get_by_role("alert")).to_have_text(BUSY)
+    expect(question.get_by_role("heading", name=QUESTION)).to_be_focused()
+
+
+def test_a_check_done_at_once_says_what_it_found(downstream, tmp_path, screen):
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    expect(screen.get_by_role("heading", name="Not Checked Yet")).to_be_visible()
+    answer(screen, "languages/check", {"running": True}, method="POST")
+    answer(screen, "languages", scan())  # a small library: done before it is first asked
+    screen.get_by_role("button", name="Check Languages").focus()
+    screen.keyboard.press("Enter")
+    expect(screen.get_by_text("0 episodes without their audio", exact=True)).to_be_attached()
+    expect(screen.get_by_role("button", name="Check", exact=True)).to_be_focused()
+
+
+def test_languages_say_they_are_loading(downstream, tmp_path, screen):
+    screen.route(re.compile(r"/api/languages$"), lambda route: None)  # never answered
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    expect(screen.get_by_text("Loading languages", exact=True)).to_be_attached()

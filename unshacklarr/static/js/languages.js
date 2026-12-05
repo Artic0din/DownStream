@@ -37,7 +37,7 @@ export function render(root) {
     return `<section class="stage card ask" aria-labelledby="aq-${a.episode}" data-audio="${a.episode}">${s.fanart || s.poster
       ? `<div class="amb" aria-hidden="true">${img(s.fanart || s.poster)}</div>` : ''}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
       <div class="copy"><div class="who">${glyph('warn', 'ask')}Needs Your Answer</div><div class="ttl"><b>${esc(title)}</b> · ${sx} · ${esc(svc(a.service))}</div>
-      <h2 class="q long" id="aq-${a.episode}">${esc(a.text)}</h2>${note(at.error)}${at.gone
+      <h2 class="q long" id="aq-${a.episode}" tabindex="-1">${esc(a.text)}</h2>${note(at.error)}${at.gone
         ? `<div class="wait" role="status"><span class="spin" aria-hidden="true"></span>${esc(at.gone)}</div>`
         : `<form class="acts">${button('add', 'Add the Audio', 'primary')}${button('whole', 'Download Again')}</form>`}</div></section>`;
   }
@@ -75,7 +75,7 @@ export function render(root) {
   }
 
   function view() {
-    if (!L) return err.load ? back + failed('Languages', 'Can’t Load Languages', err.load) : head() + skeleton(4);
+    if (!L) return err.load ? back + failed('Languages', 'Can’t Load Languages', err.load) : head() + skeleton(4) + '<span class="sr" role="status">Loading languages</span>';
     const asks = questions.map(question).join('');
     if (!set) {
       return head() + asks + empty('gear', 'No Languages Set', 'Languages checks each file’s audio against the languages in Settings › Audio.',
@@ -131,7 +131,8 @@ export function render(root) {
       delete err.go;
       if (error) return refused(error);
       say('Checking');
-      await load('[data-stop]');
+      L.scan.running = true;  // a small library's check may be done before it is first asked: still said, and focus kept
+      await load('[data-stop], [data-check]');
     });
   }
 

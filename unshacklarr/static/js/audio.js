@@ -10,12 +10,13 @@ const named = (text, one = false) => {
 };
 const missing = prefer => `When ${esc(named(prefer, true) || codes(prefer).join(', ') || 'Preferred Audio')} Is Missing`;
 const back = `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>`;
-const head = (on = false) => `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Audio</h1>
-  <button class="btn primary" form="f-audio" ${on ? '' : 'disabled'}>Save</button></div>`;
+const head = () => `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Audio</h1>
+  <button class="btn primary" form="f-audio" disabled>Save</button></div>`;
 const sec = (id, title) => `<div class="sec"><h2 id="${id}">${title}</h2></div>`;
 const seg = (legend, name, choices, value, attrs = '') => `<fieldset class="fcell" ${attrs}><legend>${legend}</legend><div class="seg">${choices.map(([v, label]) =>
   `<label><input type="radio" name="${name}" value="${v}" ${v === value ? 'checked' : ''}>${label}</label>`).join('')}</div></fieldset>`;
 const CODE = 'spellcheck="false" autocapitalize="off" autocomplete="off"';
+const TRACK = ['add_track_other_source', 'library_sonarr_root', 'library_local_root'];  // shown with Add the Track only
 const ROOTS = { sonarr: ['library_sonarr_root', 'As Sonarr Sees It', 'Sonarr’s'], local: ['library_local_root', 'As DownStream Sees It', 'DownStream’s'] };
 const checkButton = (off = false) => `<span class="trail"><button class="btn sm" type="button" data-libcheck ${off ? 'disabled' : ''}>Check</button></span>`;
 
@@ -53,7 +54,11 @@ export function render(root) {
   }
 
   // What Save sends: every setting shown, as typed; on while one differs from what is saved
-  const edits = () => values(form);
+  const edits = () => {
+    const v = values(form);
+    if (v.upgrade_mode !== 'add_track') TRACK.forEach(k => delete v[k]);
+    return v;
+  };
   const changed = () => Object.entries(edits()).some(([k, v]) => v !== String(config.settings[k] ?? ''));
   const ready = () => { root.querySelector('[form="f-audio"]').disabled = !changed(); };
 
@@ -62,8 +67,8 @@ export function render(root) {
     form.querySelector('[data-libs]').insertAdjacentHTML('beforeend', checked(r));
   }
   // Whether DownStream finds a real episode file of Sonarr's with the folders typed; an edit meanwhile makes the answer late
-  async function check() {
-    const mine = ++checks, had = root.contains(document.activeElement), v = edits();
+  async function check(had = root.contains(document.activeElement)) {
+    const mine = ++checks, v = values(form);
     library('busy');
     say('Checking the library folders');
     const r = await api(`/api/library/check?${new URLSearchParams({ sonarr_root: v.library_sonarr_root, local_root: v.library_local_root })}`).catch(e => e);
@@ -79,9 +84,9 @@ export function render(root) {
   function browse(side) {
     const [name, title] = ROOTS[side], input = form[name];
     let turn = 0, shown = null;
-    const open = (body, path) => {
-      const d = sheet(title, `<div class="pathbar">${path && path !== '/' ? `<button class="icon-btn" type="button" data-to="${esc(path.replace(/[\\/][^\\/]*$/, '') || '/')}"
-        aria-label="Up a folder">${ic('back')}</button>` : ''}<span class="mt ell" title="${esc(path)}">${esc(path || '/')}</span></div>${body}`, {
+    const open = (body, path, parent = null) => {  // parent: the server's, once it has listed the folder
+      const d = sheet(title, `<div class="pathbar">${parent ? `<button class="icon-btn" type="button" data-to="${esc(parent)}"
+        aria-label="Up a folder">${ic('back', 'b')}</button>` : ''}<span class="mt ell" title="${esc(path)}">${esc(path || '/')}</span></div>${body}`, {
         action: 'Choose',
         submit: () => {
           input.value = shown;
@@ -89,7 +94,7 @@ export function render(root) {
           say(`${title}: ${shown}`);
         },
       });
-      d.querySelector('.bar-h .primary').setAttribute('aria-disabled', String(shown === null));
+      d.querySelector('.bar-h .primary').setAttribute('aria-disabled', String(!shown));
       d.querySelector('form').addEventListener('click', e => {
         const to = e.target.closest('[data-to]');
         if (to) go(to.dataset.to);
@@ -109,7 +114,8 @@ export function render(root) {
       }
       shown = got.path;
       open(`<div class="group">${got.dirs.map(dir => `<button class="cell lead go" type="button" data-to="${esc(dir)}">${ic('folder', 'fold')}
-        <span class="ell">${esc(dir.split(/[\\/]/).pop())}</span>${ic('chev', 'chev')}</button>`).join('') || '<div class="cell"><span class="quiet">No Folders Here</span></div>'}</div>`, got.path);
+        <span class="ell">${esc(dir.split(/[\\/]/).pop() || dir)}</span>${ic('chev', 'chev')}</button>`).join('') || '<div class="cell"><span class="quiet">No Folders Here</span></div>'}</div>`,
+        got.path, got.parent);
       d.querySelector('.group .cell.go, .pathbar .icon-btn')?.focus();
     }
     go(input.value.trim());
@@ -160,8 +166,9 @@ export function render(root) {
     if ('libuse' in d && guess) {
       form.library_sonarr_root.value = guess.sonarr_root;
       form.library_local_root.value = guess.local_root;
+      const had = root.contains(document.activeElement);  // before the input below takes the focused button away
       form.library_local_root.dispatchEvent(new Event('input', { bubbles: true }));
-      check();
+      check(had);
     }
   });
 
