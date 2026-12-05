@@ -5977,12 +5977,12 @@ def test_a_series_brings_its_art_story_and_airing_to_the_page():
                     {"coverType": "clearlogo", "remoteUrl": "https://art/l.png"}]}
     entry = web.series_entry(s)
     assert {k: entry[k] for k in ("poster", "fanart", "clearlogo", "overview", "genres", "certification", "seasonCount",
-                                  "nextAiring", "airTime")} == {
+                                  "nextAiring")} == {
         "poster": "https://art/p.jpg", "fanart": "https://art/f.jpg", "clearlogo": "https://art/l.png", "overview": "Spies.",
-        "genres": ["Drama", "Thriller"], "certification": "TV-MA", "seasonCount": 6, "nextAiring": "2026-12-10T10:00:00Z",
-        "airTime": "21:00"}
+        "genres": ["Drama", "Thriller"], "certification": "TV-MA", "seasonCount": 6, "nextAiring": "2026-12-10T10:00:00Z"}
+    assert "airTime" not in entry  # the network's time: the page shows a managed series' own release time instead
     bare = web.series_entry({"id": 1, "tvdbId": 2, "title": "Slow Horses"})  # what Sonarr hasn't: none, never made up
-    assert [bare[k] for k in ("fanart", "clearlogo", "overview", "genres", "certification", "seasonCount", "nextAiring", "airTime")] == [None] * 8
+    assert [bare[k] for k in ("fanart", "clearlogo", "overview", "genres", "certification", "seasonCount", "nextAiring")] == [None] * 7
 
 
 def test_an_episode_brings_its_runtime_and_still(tmp_path, monkeypatch):

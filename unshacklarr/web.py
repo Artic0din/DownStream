@@ -1076,7 +1076,6 @@ def series_entry(s: dict) -> dict:
             "certification": s.get("certification"),
             "seasonCount": stats.get("seasonCount"),
             "nextAiring": s.get("nextAiring"),  # UTC; the page shows a managed series' own release time instead
-            "airTime": s.get("airTime"),  # the network's local time, as Sonarr writes it
             # Sonarr 5: the episode order it numbers the series in (aired, DVD, Netflix…), and the ones it has
             "order": str(s.get("seasonType") or "official"),
             "orders": {str(t.get("type")): str(t.get("name") or t.get("type")) for t in s.get("seasonTypes") or [] if t.get("type")},
