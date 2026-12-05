@@ -67,13 +67,18 @@ function follow(watch, s, sent, fn) {
     fn(cards = c, ended);
   });
 }
-// retry: as the failed attempt was asked (its numbering, Replace anyway and audio, which the server keeps)
+// retry: as the failed attempt was asked (its numbering, Replace anyway and audio, which the server keeps and gives a whole
+// request the first it finds), so each episode is asked by itself; what was queued before a refusal stays queued
 const download = (ids, button, sent, done, { sonarr = '', retry = false } = {}) => busy(button, 'Downloading', async () => {
-  const at = button.closest('.acts, .titlebar, .ep') || button;
+  const at = button.closest('.acts, .titlebar, .ep') || button, queued = [];
   unoops(at);
-  const error = await api('/api/download', { episodeIds: ids, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) }).then(() => null, e => e);
-  if (error) oops(at, error.message);
-  else { ids.forEach(id => sent.add(id)); say(`${plural(ids.length, 'episode', 'episodes')} queued`); done(); }
+  for (const episodeIds of retry ? ids.map(id => [id]) : [ids]) {
+    const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) }).then(() => null, e => e);
+    if (error) { oops(at, error.message); break; }
+    queued.push(...episodeIds);
+  }
+  queued.forEach(id => sent.add(id));
+  if (queued.length) { say(`${plural(queued.length, 'episode', 'episodes')} queued`); done(); }
   return LATE;
 });
 let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered
@@ -186,6 +191,8 @@ function setUp(root, s, u) {
   const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, accept: false };
   const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
   const asked = () => `${st.service} ${st.title.trim()}`;  // what a search or a check was of: an answer to another form is dropped
+  // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
+  const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
   const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
   const left = (err = '') => `<button class="cell" type="button" data-pick><span class="t">Service</span><span class="trail">${st.service
     ? esc(svc(st.service)) : 'Choose'}${ic('chev', 'chev')}</span></button>${field('title', 'Series', { value: st.title, err,
@@ -252,7 +259,7 @@ function setUp(root, s, u) {
       const of = asked();
       busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
         unoops(t.parentElement);
-        const show = { ...u, service: st.service, title: st.title.trim() };
+        const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
         const p = await api('/api/probe', { show, seriesId: where.id, title: s.title, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }).catch(e => e);
         if (of !== asked()) return LATE;
         if (p instanceof Error) oops(t.parentElement, p.message);
@@ -261,11 +268,11 @@ function setUp(root, s, u) {
       });
     }
     if (t?.matches('[data-save]')) {
-      // Another page or service: the old one's numbering and release time are not its. Accepted: the numbering, stamped
-      // with the episode order Sonarr numbers in now (sync.py order_changed)
-      const moved = st.service !== u?.service || st.title.trim() !== u?.title;
-      const numbering = st.accept ? { season_map: { ...(moved ? {} : u?.season_map), ...st.probe.season_map }, sonarr_order: s.order }
-        : moved ? { season_map: {} } : {};
+      // Accepted: the numbering, stamped with the episode order Sonarr numbers in now (sync.py order_changed) unless episode
+      // numbering stays that set-up never showed: its order stays the one to check
+      const unseen = u?.season_offset || u?.episode_offset || Object.keys(u?.episode_map || {}).length;
+      const numbering = { ...moved(), ...(st.accept ? { season_map: { ...(moved() ? {} : u?.season_map), ...st.probe.season_map },
+        ...(unseen ? {} : { sonarr_order: s.order }) } : {}) };
       const hour = st.service !== u?.service ? { release_time: '', release_day: 0 } : {};
       saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbering, ...hour }, u ? 'Saved' : `Managing ${s.title}`,
         `#/series/${s.tvdbId}`, true);

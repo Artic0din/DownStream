@@ -365,6 +365,14 @@ def test_retry_repeats_the_numbering_of_the_attempt_it_retries(downstream, tmp_p
     wait_until(lambda: jobs_for(server, "S02E04"), 10)
 
 
+def test_retrying_every_missing_episode_retries_each_as_it_was_asked(downstream, tmp_path, page):
+    ran(tmp_path, "failed", 3, numbering={"season_map": {"1": 2}})  # S01E04's own numbering; S01E03 was never tried
+    server = opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("button", name="Retry", exact=True).click()
+    wait_until(lambda: jobs_for(server, "S02E04") and jobs_for(server, "S01E03"), 15)
+    assert not jobs_for(server, "S02E03")
+
+
 def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
 
@@ -401,12 +409,27 @@ def test_a_new_page_or_service_keeps_no_numbering_or_release_of_the_old_one(down
     server = opened(downstream, tmp_path, page, "/900001/setup", config)
     picked(page, "Disney+")
     page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
-    page.get_by_role("button", name="Check").click()
+    with page.expect_request(re.compile(r"/api/probe$")) as check:  # checked as it will be saved: a map it needs is then suggested
+        page.get_by_role("button", name="Check").click()
+    assert check.value.post_data_json["show"]["season_map"] == {}
     expect(page.get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900001]["service"] == "DSNP")
     saved = server.config()["series"][900001]
     assert not {"season_map", "sonarr_order", "release_day", "release_time"} & saved.keys(), saved
+
+
+def test_accepting_numbering_keeps_the_order_of_episode_numbering_it_did_not_show(downstream, tmp_path, page):
+    config = configured(tmp_path)  # an episode set by hand for the DVD order stays as it is: its order stays the one to check
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "season_map": {1: 3}, "episode_map": {"S01E03": "S01E07"},
+                                "sonarr_order": "dvd", "since": (NOW - timedelta(days=60)).isoformat()}
+    server = opened(downstream, tmp_path, page, "/900002/setup", config)
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("button", name="Accept").click()
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["series"][900002]["season_map"] == {1: 2})
+    assert server.config()["series"][900002]["sonarr_order"] == "dvd"
+    assert server.web.sonarr_sync.order_changed(server.config()["series"][900002], server.sonarr.series(2))  # still held
 
 
 def test_an_older_state_never_replaces_a_newer_one(downstream, tmp_path, page):
