@@ -12100,3 +12100,53 @@ def test_direct_remote_schema_validation(tmp_path, monkeypatch):
         web.direct_request(direct_body() | {"options": {"--remote": True, "--server": "missing"}})
     with pytest.raises(web.web.HTTPBadRequest):
         web.direct_request(direct_body() | {"options": {"--server": "relay"}})
+
+
+def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
+    """Settings is where a wrong Sonarr address is put right, so it loads without Sonarr (#453)."""
+    from aiohttp.test_utils import TestClient, TestServer
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+                      "settings": {"sonarr_url": "http://sonarr.test:8989", "sonarr_api_key": "a-sonarr-secret"}})
+
+    def offline(*args, **kwargs):
+        raise requests.ConnectionError("offline")
+    monkeypatch.setattr(requests.Session, "request", offline)
+    page = {"X-Unshackle": "1"}
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            denied = (await client.get("/api/config")).status
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            state, config = await client.get("/api/state"), await client.get("/api/config")
+            return denied, state.status, config.status, await config.text()
+
+    denied, state, status, text = asyncio.run(go())
+    assert (denied, state, status) == (401, 502, 200)
+    answer = json.loads(text)["config"]
+    assert answer["settings"]["sonarr_url"] == "http://sonarr.test:8989" and answer["settings"]["sonarr_api_key_set"] is True
+    assert answer["versions"]["settings"]  # what a save sends back as its base
+    assert "a-sonarr-secret" not in text and "auth" not in answer
+
+
+def test_a_service_used_only_as_a_fallback_is_in_use(tmp_path, monkeypatch):
+    """A fallback downloads too, so it needs its own cookies or sign-in: Services lists it (#453)."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "series": {
+        1: {"service": "ATVP", "title": "a", "fallback": {"service": "STAN", "title": "b"}},
+        2: {"service": "ATVP", "title": "c", "fallback": {"service": "NF"}}}})  # no title: never downloaded from
+    monkeypatch.setattr(web, "cookies_folder", lambda: tmp_path)
+    monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [])
+    assert web.cookie_state()["used"] == ["ATVP", "STAN"]
+
+
+def test_the_services_in_use_are_listed_without_a_cookies_folder(tmp_path, monkeypatch):
+    """Straight after a remote set-up the cookies folder is unseen: the services in use don't depend on it (#453)."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "series": {1: {"service": "ATVP", "title": "a", "fallback": {"service": "STAN", "title": "b"}}}})
+    monkeypatch.setitem(web.UNSHACKLE.settings, "unshackle_mode", "remote")
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "cookies_dir", "")
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "unshackle_config_dir", "")
+    answer = json.loads(asyncio.run(web.list_cookies(None)).text)
+    assert answer["used"] == ["ATVP", "STAN"]
+    assert answer["folder"] is None and answer["error"].startswith("DownStream cannot see Unshackle's Cookies folder")
