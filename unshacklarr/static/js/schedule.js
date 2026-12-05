@@ -1,6 +1,6 @@
 // Schedule (#460): Sonarr's calendar a week at a time from today, at each managed series' own release time where it has
 // one; the next sync and the late episodes it will try again; the series hidden from it. Read only: Episodes downloads.
-import { S, api, day, empty, epLine, esc, glyph, ic, img, sheet, skeleton, state, time } from 'app';
+import { S, api, day, empty, epLine, esc, glyph, ic, img, say, sheet, skeleton, state, time } from 'app';
 import { amb, logo, weekday } from './series.js';
 
 /* ---------- Days ---------- */
@@ -75,8 +75,8 @@ export function render(root) {
   let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), gone = false;
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Schedule</h1><button class="btn" type="button" data-sheet disabled>
     Hidden <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
-    <button class="icon-btn" type="button" data-week="-1" aria-label="Earlier Week">${ic('back')}</button><span class="pg num" aria-live="polite" data-span></span>
-    <button class="icon-btn" type="button" data-week="1" aria-label="Later Week">${ic('back', 'fwd')}</button></div>
+    <button class="icon-btn" type="button" data-week="-1" aria-label="Earlier Week">${ic('back', 'b')}</button><span class="pg num" aria-live="polite" data-span></span>
+    <button class="icon-btn" type="button" data-week="1" aria-label="Later Week">${ic('back', 'b fwd')}</button></div>
     <button class="btn sm" type="button" data-week="0">This Week</button></div><div data-body></div>`;
   const body = root.querySelector('[data-body]');
   // What had focus may be gone or off now: the heading takes it
@@ -104,7 +104,7 @@ export function render(root) {
       if (mine === asked && !gone) data = { cal, sch };
     } catch (e) {
       if (mine !== asked || gone) return;
-      error = e.message;
+      say(error = e.message);  // the heading that takes the focus is the screen's own
     }
     if (mine === asked && !gone) draw();
   }
@@ -135,7 +135,7 @@ export function render(root) {
     if (b?.dataset.week) {
       start = b.dataset.week === '0' ? today : key(date(start, 7 * b.dataset.week));
       load();
-      if (b.hidden) root.querySelector('[data-week="1"]').focus();  // This Week, gone once pressed
+      if (b.hidden || !b.isConnected) root.querySelector('[data-week="1"]').focus();  // This Week or the empty week's own, gone once pressed
     }
     if (b?.hasAttribute('data-again')) load();
     if (b?.hasAttribute('data-sheet')) shown();

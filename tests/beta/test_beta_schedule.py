@@ -85,6 +85,7 @@ def test_loading_then_a_sonarr_that_cant_be_reached_then_try_again(downstream, t
     held[0].fulfill(status=502, body=DOWN, content_type="text/plain")
     expect(screen.get_by_role("heading", name="Can’t Load the Schedule")).to_be_visible()
     expect(screen.get_by_text(DOWN)).to_be_visible()  # the server's words, as written
+    expect(screen.locator("#live")).to_have_text(DOWN)  # and said: the heading that takes the focus is the screen's own
     expect(screen.get_by_role("button", name="Later Week")).to_be_disabled()
     assert_accessible(screen)
     screen.unroute(re.compile(r"/api/calendar\?"))
@@ -99,9 +100,18 @@ def test_a_week_with_nothing_airing_and_nothing_late(downstream, tmp_path, scree
     schedule(downstream, tmp_path, screen)
     expect(screen.get_by_role("heading", name="Nothing Airs This Week")).to_be_visible()
     expect(screen.get_by_role("region", name="Next Sync").get_by_text("Nothing is late")).to_be_visible()
-    screen.get_by_role("main").get_by_role("button", name="Later Week").last.click()  # the empty state's own
+    screen.get_by_role("main").get_by_role("button", name="Later Week").last.press("Enter")  # the empty state's own
     expect(screen.get_by_role("heading", name="Nothing Airs That Week")).to_be_visible()
+    expect(screen.get_by_role("group", name="Week").get_by_role("button", name="Later Week")).to_be_focused()  # to go on from
     assert_accessible(screen)
+
+
+def test_next_sync_is_beside_the_days_from_1024px(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 1024, "height": 800})
+    schedule(downstream, tmp_path, page)
+    expect(page.get_by_role("heading", name="Next Sync")).to_be_visible()
+    days, sync = page.locator(".sched > .days").bounding_box(), page.get_by_role("region", name="Next Sync").bounding_box()
+    assert sync["x"] >= days["x"] + days["width"]
 
 
 def test_up_next_alone_this_week(downstream, tmp_path, screen):
