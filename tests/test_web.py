@@ -12230,6 +12230,28 @@ def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
     assert json.loads(text)["backups"] == {"count": 0, "folder": str(web.BACKUPS_DIR), "latest": None, "saved": [], "offsite": {}}  # Backups too (#463)
 
 
+def test_an_unreadable_backups_folder_leaves_the_saved_config_readable(tmp_path, monkeypatch):
+    """Settings opens on /api/config: a backups folder it cannot list is Backups' to report, not Settings' (#463)."""
+    from aiohttp.test_utils import TestClient, TestServer
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+
+    def unreadable():
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(web, "saved_backups", unreadable)
+    page = {"X-Unshackle": "1"}
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            config = await client.get("/api/config")
+            return config.status, await config.json()
+
+    status, answer = asyncio.run(go())
+    assert status == 200 and answer["config"]["versions"]["settings"]
+    assert answer["backups"] == {"error": f"Can’t read the backups folder {web.BACKUPS_DIR}: Permission denied"}
+
+
 def test_a_service_used_only_as_a_fallback_is_in_use(tmp_path, monkeypatch):
     """A fallback downloads too, so it needs its own cookies or sign-in: Services lists it (#453)."""
     web = reloaded_web(tmp_path, monkeypatch)

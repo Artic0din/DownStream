@@ -61,6 +61,7 @@ export function render(root) {
   async function load() {
     try {
       const answer = await api('/api/config');
+      if (answer.backups.error) throw new Error(answer.backups.error);  // the folder unreadable: said, not shown as none
       if (alive) take(answer), draw();
     } catch (e) {
       if (alive) paint(root, failed('Backups', 'Can’t Load Backups', e.message));
@@ -93,7 +94,7 @@ export function render(root) {
         return refuse(answer.message);
       }
       const fresh = await api('/api/config').catch(() => null);
-      if (fresh) take(fresh);
+      if (fresh && !fresh.backups.error) take(fresh);
       else [config, saved] = [{ ...config, settings: answer.settings }, { ...saved, offsite: answer.sent }];
       if (!alive) return;
       const auto = root.querySelector('form[data-auto]'), typed = ['backup_every_days', 'backup_keep'].map(k => auto[k].value);

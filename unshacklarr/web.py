@@ -1340,8 +1340,12 @@ async def service_profiles(request):
 
 async def saved_config(_):
     """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
-    address right, and Backups to restore what broke."""
-    return web.json_response({"config": public_config(await asyncio.to_thread(read_config)), "backups": await asyncio.to_thread(backups_info)})
+    address right, and Backups to restore what broke. A backups folder it cannot list is Backups' to say, not Settings'."""
+    try:
+        backups = await asyncio.to_thread(backups_info)
+    except OSError as e:
+        backups = {"error": f"Can’t read the backups folder {BACKUPS_DIR}: {e.strerror or e}"}
+    return web.json_response({"config": public_config(await asyncio.to_thread(read_config)), "backups": backups})
 
 
 async def save_config(request):

@@ -316,3 +316,14 @@ def test_a_leading_blank_line_and_a_save_as_the_design_has_it(downstream, tmp_pa
     page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
     closed(page)
     expect(page.get_by_role("button", name="Save", exact=True)).to_be_focused()  # cancelled: back where it was asked
+
+
+def test_a_backups_folder_it_cannot_read_is_said(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings", tools=False)
+    expect(page.get_by_role("heading", name="Settings", level=1)).to_be_visible()
+    words = page.request.get(f"{server.url}/api/config").json()
+    page.route(re.compile(r"/api/config$"), lambda route: route.fulfill(
+        json={**words, "backups": {"error": "Can’t read the backups folder /data/backups: Permission denied"}}))
+    page.goto(f"{server.url}/#/settings/backups")
+    expect(page.get_by_role("heading", name="Can’t Load Backups")).to_be_visible()
+    expect(page.get_by_text("Can’t read the backups folder /data/backups: Permission denied")).to_be_visible()
