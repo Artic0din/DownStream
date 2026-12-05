@@ -3875,12 +3875,13 @@ def cache_folder() -> Path:
 
 def clear_service_cache(tag: str) -> int:
     """Empty one service's folder of Unshackle's cache (its logins, tokens and sessions): the bytes freed."""
-    if tag not in {s["tag"] for s in UNSHACKLE.services()}:
+    services = {s["tag"]: s for s in UNSHACKLE.services()}
+    if tag not in services:
         raise web.HTTPNotFound(text="Unknown service. Reload the page or check Settings › Services & Devices › Services.")
     if ((read_config().get("service_defaults") or {}).get(tag) or {}).get("backend"):
         raise web.HTTPBadRequest(text=f"{tag} downloads on another Unshackle server: clear its cache there")
     if any(j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in UNSHACKLE.jobs()):
-        raise web.HTTPConflict(text=f"A {tag} download is running: clear its cache once it is done")
+        raise web.HTTPConflict(text=f"{service_name(services[tag])} is downloading: clear its cache once it is done")
     folder = cache_folder() / tag
     freed, deleting, done = 0, False, False
     try:

@@ -6615,7 +6615,7 @@ def test_clear_cache_empties_one_service_only(tmp_path, monkeypatch):
         (cache / f).write_text("x" * 10)
     web.sonarr_sync.SETTINGS["cache_dir"] = str(cache)
     jobs = []
-    monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [{"tag": "NF"}, {"tag": "DSNP"}])
+    monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [{"tag": "NF", "url": "https://www.netflix.com"}, {"tag": "DSNP"}])
     monkeypatch.setattr(web.UNSHACKLE, "jobs", lambda: jobs)
     web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
 
@@ -6623,16 +6623,16 @@ def test_clear_cache_empties_one_service_only(tmp_path, monkeypatch):
         async with TestClient(TestServer(web.app)) as client:
             async def post(tag):
                 r = await client.post(f"/api/unshackle/cache/{tag}/clear", headers={"X-Unshackle": "1"})
-                return r.status, (await r.json() if r.status == 200 else None)
+                return r.status, (await r.json() if r.status == 200 else await r.text())
             out = [(await post("XX"))[0]]
             jobs.append({"service": "NF", "status": "downloading"})
-            out.append((await post("NF"))[0])
+            out.append(await post("NF"))  # the service as people call it, as the Unshackle screen lists it
             out.append((cache / "NF" / "ESN.json").exists())
             jobs.clear()
             out.append(await post("NF"))
             return out
 
-    assert asyncio.run(go()) == [404, 409, True, (200, {"freed_bytes": 20})]
+    assert asyncio.run(go()) == [404, (409, "Netflix is downloading: clear its cache once it is done"), True, (200, {"freed_bytes": 20})]
     assert list((cache / "NF").iterdir()) == [] and (cache / "DSNP" / "tokens.json").exists()
 
 
