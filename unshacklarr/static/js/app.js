@@ -234,7 +234,7 @@ function badge() {
   const n = runs?.filter(card => card.prompt).length;
   for (const link of app.querySelectorAll('nav a[href="#/downloads"]')) {
     link.querySelector('.dot')?.remove();
-    if (n) link.insertAdjacentHTML('beforeend', `<span class="dot num" aria-hidden="true">${n}</span>`);
+    if (n) link.insertAdjacentHTML('beforeend', `<span class="dot num" aria-hidden="true"> ${n}</span>`);
     link.setAttribute('aria-label', n ? `Downloads, ${n} need${n === 1 ? 's' : ''} you` : 'Downloads');
   }
 }
