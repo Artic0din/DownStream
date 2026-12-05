@@ -309,3 +309,51 @@ def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstrea
     expect(wide.get_by_role("main")).to_contain_text("S01E04", timeout=10_000)
 
 
+def test_the_steps_after_a_download_and_a_question_for_digits(downstream, tmp_path, wide):
+    joining = {**LIVE[1], "parts": None}  # add_audio: one part, so none counted
+    muxing = {**LIVE[2], "live": {"phase": "muxing"}, "mux": {"done": 1_050_000_000, "total": 1_000_000_000}}  # mkvmerge's count ran over
+    streams(wide, [ASKING, joining, muxing])
+    answer(wide, "runs", [ASKING, joining, muxing])
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_text("Joining", exact=True)).to_be_visible()
+    expect(wide.get_by_role("progressbar", name="Harbor Lights S01E06")).to_have_attribute("aria-valuenow", "100")
+    expect(wide.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_have_attribute("inputmode", "numeric")
+    assert_accessible(wide)
+
+
+def test_waiting_to_import_sits_where_the_design_puts_it(downstream, tmp_path, screen):
+    streams(screen, [LIVE[0]])
+    answer(screen, "runs", [LIVE[0], FAILED])
+    downloads(downstream, tmp_path, screen, seed=True)
+    if screen.viewport_size["width"] == 390:  # its link, a section's gap below Now
+        link = screen.get_by_role("link", name=re.compile("^Waiting to Import"))
+        assert link.evaluate("a => getComputedStyle(a.parentElement).marginTop") == "32px"
+    else:  # beside Now, level with it
+        now, waiting = (screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Waiting to Import"))
+        assert now == waiting
+
+
+def test_the_details_the_design_draws(downstream, tmp_path, wide):
+    stopped = {**FAILED, "id": "20261205-080000-000000-900001-S01E01", "sxxeyy": "S01E01", "outcome": "stopped"}
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING, FAILED, stopped])
+    answer(wide, "state", {"service_names": {"ATVP": "Apple TV+"}, "series": [
+        {"tvdbId": 900001, "title": "Harbor Lights", "fanart": "/apple-touch-icon.png", "poster": "/apple-touch-icon.png"}]})
+    answer(wide, "leftovers/import", DOWNLOADING, status=409)
+    downloads(downstream, tmp_path, wide, seed=True)
+    band = wide.locator(".band").first
+    assert "linear-gradient" in band.evaluate("b => getComputedStyle(b, '::after').backgroundImage")  # the copy's ground
+    square = wide.locator(f'[data-key="h:{stopped["id"]}"] .glyph use')
+    assert square.evaluate("u => getComputedStyle(u).fill") != "none"  # Stopped: a filled square
+    row = wide.locator(f'[data-key="h:{FAILED_RUN}"]')
+    row.hover()
+    assert row.evaluate("r => getComputedStyle(r).backgroundColor") != "rgba(0, 0, 0, 0)"
+    wide.get_by_role("button", name="Import Harbor Lights S01E02").click()
+    note = wide.get_by_role("region", name="Waiting to Import").get_by_text(DOWNLOADING)
+    expect(note).to_be_visible()
+    assert note.evaluate("n => getComputedStyle(n).marginTop") == "10px"
+    wide.set_viewport_size({"width": 390, "height": 844})
+    wide.goto(wide.url.split("#")[0] + f"#/downloads/log/{FAILED_RUN}")
+    status = wide.locator(".titlebar .status")
+    expect(status).to_be_visible()
+    assert status.evaluate("s => getComputedStyle(s).marginTop") == "6px"

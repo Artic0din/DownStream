@@ -43,9 +43,10 @@ function stage(key, c, icon, who, service, text, rest) {
     data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}Stop</button></div>${note(`s:${c.id}`)}</div></section>`;
 }
 const askCard = c => stage(`q-${c.prompt.id}`, c, 'ask', 'Needs Your Answer', c.prompt.service, c.prompt.text, `<form data-answer="${esc(c.id)}" novalidate>
-  <input class="field" name="answer" aria-labelledby="q-${c.prompt.id}" autocomplete="one-time-code"><button class="btn primary">Send</button></form>
-  ${note(`a:${c.id}`)}`);
-// A download's sign-in approval (/api/busy): it goes on once approved elsewhere
+  <input class="field" name="answer" aria-labelledby="q-${c.prompt.id}" autocomplete="one-time-code" ${/\b\d+-digit\b/i.test(c.prompt.text)
+    ? 'inputmode="numeric"' : ''}><button class="btn primary">Send</button></form>${note(`a:${c.id}`)}`);
+// A download's sign-in approval (/api/busy): it goes on once approved elsewhere. Its code shows with or without a link;
+// Copy Code only where the browser can copy (https, or this machine): DownStream is often opened at http://<address>.
 function approvalCard(a, c) {
   const m = activation(a.message), bits = (m.url ? `<a class="link" href="${esc(m.url)}" target="_blank" rel="noreferrer">${
     esc(m.url.replace(/^https?:\/\//, ''))}</a>` : '') + (m.code ? `<div class="code">${esc(m.code)}</div>` : '') + (m.code && navigator.clipboard?.writeText
@@ -54,11 +55,13 @@ function approvalCard(a, c) {
     <div class="wait"><span class="spin" aria-hidden="true"></span>Waiting for approval</div>`);
 }
 // Percent, tracks and serve's speed text, or the step after the download; nothing sends a time left, so none is shown
-const FINISHING = { joining: c => `Joining ${c.parts} parts`, renaming: () => 'Renaming', importing: () => 'Importing' };
+// (an audio track added to a file has one part, so none counted); mkvmerge's count can run past its total
+const FINISHING = { joining: c => c.parts ? `Joining ${c.parts} parts` : 'Joining', renaming: () => 'Renaming', importing: () => 'Importing' };
 function jobRow(c) {
   const L = c.live || {}, muxing = String(L.phase || '').startsWith('mux'), finishing = FINISHING[c.step]?.(c);
-  const p = muxing ? c.mux && 100 * c.mux.done / c.mux.total : L.progress, moving = !finishing && p != null;
-  const stat = finishing ? [finishing] : muxing ? [c.mux ? `Muxing · ${gb(c.mux.done, 2)} of ${gb(c.mux.total, 2)} GB` : 'Muxing']
+  const raw = muxing ? c.mux && 100 * c.mux.done / c.mux.total : L.progress, p = raw == null ? raw : Math.min(100, Math.max(0, raw));
+  const moving = !finishing && p != null;
+  const stat = finishing ? [finishing] : muxing ? [c.mux ? `Muxing · ${gb(Math.min(c.mux.done, c.mux.total), 2)} of ${gb(c.mux.total, 2)} GB` : 'Muxing']
     : moving ? [[`${Math.floor(p)}%`, L.total_tracks ? `${L.completed_tracks} of ${L.total_tracks} tracks` : ''].filter(Boolean).join(' · '), L.speed] : [];
   return `<div class="job" data-key="n:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div><div class="s">${epLine(c)}</div>
     <div class="bar ${moving ? '' : 'busy'}" role="progressbar" aria-label="${esc(name(c))}" ${moving
@@ -98,7 +101,7 @@ const leftoverRows = () => S.leftovers.map(i => `<div class="leftrow" data-key="
   ${day(i.since * 1000)}</div>${note(`f:${i.folder}`)}<div class="btnrow"><button class="btn sm" type="button" data-import="${esc(i.folder)}"
   aria-label="Import ${esc(label(i))}">Import</button><button class="btn sm danger" type="button" data-delete="${esc(i.folder)}"
   aria-label="Delete ${esc(label(i))}">${ic('trash')}Delete</button></div></div>`).join('');
-const waitingRegion = (body, top) => `<section aria-labelledby="wti" data-key="wait">${top
+const waitingRegion = (body, top) => `<section ${top ? '' : 'class="wide-only"'} aria-labelledby="wti" data-key="wait">${top
   ? '<div class="titlebar"><h1 class="large" id="wti" tabindex="-1">Waiting to Import</h1>' : '<div class="sec"><h2 id="wti">Waiting to Import</h2>'}</div>${body}</section>`;
 
 /* ---------- Views ---------- */
@@ -127,7 +130,7 @@ function list(open) {
   const left = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting),
     S.leftovers.length && `<div class="group narrow-only" data-key="wlink"><a class="cell go" href="#/downloads/waiting"><span>Waiting to Import</span>
       <span class="trail"><span class="num">${S.leftovers.length}</span>${ic('chev', 'chev')}</span></a></div>`];
-  const right = [S.leftovers.length && `<div class="wide-only" data-key="wait">${waitingRegion(`<div class="group">${leftoverRows()}</div>`)}</div>`,
+  const right = [S.leftovers.length && waitingRegion(`<div class="group">${leftoverRows()}</div>`),
     history.length && `<section aria-labelledby="hist" data-key="hist"><div class="sec"><h2 id="hist">History</h2></div>
       <div class="group">${historyRows(history, open)}</div></section>`];
   return `${head()}<div class="dl" data-key="dl"><div>${left.filter(Boolean).join('')}</div><div>${right.filter(Boolean).join('')}</div></div>`;

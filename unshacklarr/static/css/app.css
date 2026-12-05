@@ -297,6 +297,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .sync .swap:not(.lbl) > .on { opacity: 1; scale: 1; filter: none; }
 .btn.sync[aria-disabled="true"] { color: var(--label-2); }
 .navrow + .titlebar, .navrow + section > .titlebar { padding-top: var(--s2); }  /* a screen pushed from Downloads */
+.titlebar h1 + .status { margin-top: 6px; }
 /* Question cards: dark in both themes, lit by the series' art */
 .stage { position: relative; isolation: isolate; color-scheme: dark; color: var(--label); background: var(--bg); overflow: hidden; container: stage / inline-size; }
 .card { border-radius: var(--r-card); box-shadow: 0 18px 40px -14px oklch(0 0 0 / 0.45), 0 0 0 0.5px oklch(1 0 0 / 0.08); }
@@ -306,6 +307,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .band { position: relative; z-index: -1; aspect-ratio: 16 / 7; }
 .band img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 35%;
   -webkit-mask-image: linear-gradient(#000 35%, transparent); mask-image: linear-gradient(#000 35%, transparent); }
+.band::after { content: ""; position: absolute; inset: 0; background: linear-gradient(transparent 40%, oklch(0 0 0 / 0.5)); }
 .stage .copy { position: relative; padding: 0 var(--s4) var(--s4); margin-top: -36px; text-shadow: 0 1px 14px oklch(0 0 0 / 0.6); }
 .stage:not(:has(.band)) .copy { margin-top: 0; padding-top: var(--s5); }
 .stage .copy > * + * { margin-top: var(--s2); }
@@ -350,6 +352,8 @@ dialog[open]::backdrop { background: var(--scrim); }
 .app .hrow a.t:focus-visible { outline: 0; box-shadow: none; }
 .hrow:has(a.t:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; z-index: 1; }
 .hrow.sel, .logp { background: var(--control-2); }
+@media (hover: hover) { .hrow:not(.sel):hover { background: color-mix(in oklch, var(--control-2) 50%, transparent); } }
+.glyph use[href="#i-stop"] { fill: currentColor; stroke: none; }  /* Stopped: a filled square, as on the Stop buttons */
 .hrow.sel .chev { rotate: 90deg; }
 .logp { position: relative; padding: 0 var(--s4) var(--s4); }
 .logp .log { border-radius: var(--r-field); background: var(--surface); }
@@ -360,6 +364,8 @@ dialog[open]::backdrop { background: var(--scrim); }
 .leftrow + .leftrow::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
 .leftrow .t { font-weight: 600; } .leftrow .code { font-weight: 400; color: var(--label-2); }
 .leftrow .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); }
+.leftrow .fnote { margin-top: 10px; }
+.dl .group.narrow-only { margin-top: var(--s7); }
 .btnrow { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); }
 @container main (min-width: 760px) {
   .dl { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.9fr); gap: var(--s7); align-items: start; }
