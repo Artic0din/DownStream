@@ -268,8 +268,8 @@ function onClick(e) {
   if ('sync' in d) sync();
   if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${d.stop}/stop`, {}));
   if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));
-  if (d.unqueue) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
-  if (d.retry) act(b, 'Retrying', `h:${c.id}`, () => api('/api/download', { episodeIds: [c.episodeId], retry: true,
+  if (d.unqueue && c) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
+  if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/download', { episodeIds: [c.episodeId], retry: true,
     ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }));
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
@@ -298,7 +298,7 @@ export function render(main, p) {
     S.live = cards;
     changed ? refresh() : draw();  // one started or ended: the queue, the history and the folder changed with it
   });
-  const tick = setInterval(() => (S.syncing || S.live.length) && refresh(), 3000);  // approvals and a sync's end have no stream
+  const tick = setInterval(() => (S.syncing || S.live.length) && refresh(), 5000);  // approvals and a sync's end have no stream
   return () => {
     root = null;
     stopLive();

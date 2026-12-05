@@ -117,5 +117,5 @@ def test_sync_now_shows_a_sync_running_until_it_ends(downstream, tmp_path, scree
     expect(screen.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
     assert_accessible(screen)
     answer(screen, "log", {"running": False, "updated": None})  # the newest route answers first
-    expect(screen.get_by_role("button", name="Synced")).to_be_visible(timeout=5_000)
-    expect(screen.get_by_role("button", name="Sync Now")).to_be_visible(timeout=5_000)
+    expect(screen.get_by_role("button", name="Synced")).to_be_visible(timeout=10_000)
+    expect(screen.get_by_role("button", name="Sync Now")).to_be_visible(timeout=10_000)
