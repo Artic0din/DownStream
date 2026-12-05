@@ -17,6 +17,7 @@ PLACES = [("#/series", "Series", "Series"), ("#/series/900001/episodes", "Series
           ("#/downloads/catchup", "Catch-Up", "Downloads"), ("#/downloads/languages", "Downloads", "Downloads"),
           ("#/services/devices", "Devices", "Services"), ("#/settings/quality/new", "Settings", "Settings"),
           ("#/settings/unshackle/yaml", "Settings", "Settings")]
+TITLES = ["Series", "Series", "Schedule", "Catch-Up", "Languages", "Devices", "Quality", "Unshackle"]  # each route's own name, in the tab's title
 
 
 def wide(page: Page) -> bool:
@@ -46,11 +47,11 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         expect(place(screen, name)).to_be_visible()
     for group, names in UNDER.items():
         expect(nav(screen).get_by_role("group", name=group).get_by_role("link")).to_have_count(len(names) if wide(screen) else 0)
-    for hash, side, tab in PLACES:
+    for (hash, side, tab), title in zip(PLACES, TITLES, strict=True):
         go(screen, hash)
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name(re.compile(rf"^{side if wide(screen) else tab}\b"))
         expect(nav(screen).locator("[aria-current]")).to_have_count(1)
-        expect(screen).to_have_title(re.compile(r" – DownStream$"))
+        expect(screen).to_have_title(f"{title} – DownStream")
     go(screen, "#/downloads/catchup")
     expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()  # until its build lands
     assert_accessible(screen)
@@ -77,10 +78,37 @@ def test_the_navigation_counts_what_waits_on_you(downstream, tmp_path, screen):
     place(screen, "Settings").click()
     expect(place(screen, "Downloads")).to_have_accessible_name("Downloads")
     expect(place(screen, "Downloads").locator(".dot")).to_have_count(0)
-    screen.route(re.compile(r"/api/busy$"), lambda route: route.fulfill(json={
-        "running": 1, "queued": 2, "approvals": [], "authentication": [], "authentication_setups": [], "audio_questions": 0}))
+    screen.route(re.compile(r"/api/counts$"), lambda route: route.fulfill(json={"running": 1, "queued": 2, "approvals": [], "audio_questions": 0}))
     place(screen, "Series").click()
     expect(place(screen, "Downloads")).to_have_accessible_name("Downloads, 3" if wide(screen) else "Downloads")  # running and queued
+
+    place(screen, "Services").click()  # which reads the sign-ins afresh: Apple TV+ is signed in after all
+    expect(screen.get_by_role("heading", name="Services", exact=True)).to_be_visible()
+    expect(place(screen, "Services")).to_have_accessible_name("Services")
+
+
+def test_a_count_asked_for_while_one_is_out_is_asked_again(downstream, tmp_path, screen):
+    """The answer on its way may be older than what asked again: it is not the last word."""
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    seen, counts = [], {"running": 0, "queued": 0, "approvals": [], "audio_questions": 0}
+    screen.route(re.compile(r"/api/counts$"), lambda route: seen.append(route) if not seen else route.fulfill(json=counts))
+    screen.goto(f"{server.url}/#/series")
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    place(screen, "Settings").click()  # asks again while the first is out
+    expect(screen.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+    screen.wait_for_timeout(300)  # the run stream's first message has asked too
+    seen[0].fulfill(json={**counts, "audio_questions": 1})  # as it was when first asked
+    expect(place(screen, "Downloads")).to_have_accessible_name("Downloads")
+
+
+def test_settings_opens_with_no_audio_languages_saved(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    config["settings"]["audio_accept"] = False  # as a restored backup can hold it
+    server = downstream(config)
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/settings")
+    expect(screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Audio\b"))).to_be_visible()
 
 
 def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, screen):
@@ -92,6 +120,9 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
     if wide(screen):  # the sidebar lists them
         expect(screen.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
         expect(rows).to_be_hidden()
+        jump = screen.get_by_role("main").get_by_role("link", name="Languages, 1 needs you")  # the one place the sidebar doesn't list
+        expect(jump).to_have_attribute("href", "#/downloads/languages")
+        assert_accessible(screen)
     else:
         for name, href in [("Catch-Up", "catchup"), ("Upgrades", "upgrades"), ("Languages, 1 needs you", "languages"), ("Stats", "stats")]:
             expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute("href", f"#/downloads/{href}")

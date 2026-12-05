@@ -169,6 +169,8 @@ export function state() {
     counts();
   });
 }
+// The sign-ins as a screen has just read them, newer than S has them: the navigation's Services count follows
+export function signIns(authentication) { if (S) S.authentication = authentication, counts(); }
 export const svc = tag => S?.service_names[tag] || tag;  // a service's name; its tag until S has loaded
 
 // One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
@@ -320,11 +322,13 @@ function watch() {
 }
 
 /* ---------- The navigation's badges ---------- */
-let busyNow = null, asking = null, askedAt = 0;  // /api/busy last answered, the ask out, when asked
+let busyNow = null, asking = null, again = false, askedAt = 0;  // /api/counts last answered, the ask out, one more wanted, when asked
 // shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view
 function ask() {
   askedAt = Date.now();
-  asking ??= api('/api/busy').then(answer => { busyNow = answer; counts(); }, () => {}).finally(() => { asking = null; });
+  if (asking) return void (again = true);  // the answer on its way may be older than what asks now: asked again once it lands
+  asking = api('/api/counts').then(answer => { busyNow = answer; counts(); }, () => {})
+    .finally(() => { asking = null; if (again) again = false, ask(); });
 }
 // What waits on the user; sign-ins of the services in use (web.py services_in_use)
 function counts() {

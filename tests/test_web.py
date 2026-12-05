@@ -1937,6 +1937,22 @@ def test_busy_counts_the_audio_questions_still_waiting_for_an_answer(tmp_path, m
     assert json.loads(asyncio.run(web.busy(None)).body)["audio_questions"] == 2
 
 
+def test_counts_leaves_a_finished_sign_in_to_the_screen_that_follows_it(tmp_path, monkeypatch):
+    """The navigation asks on every view: its numbers ask Unshackle nothing and read no sign-in's result, given once."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    asked = []
+    monkeypatch.setattr(web.UNSHACKLE, "logins", lambda: asked.append("logins") or [])
+    monkeypatch.setattr(web.sonarr_sync, "authentication_setups", lambda: asked.append("setups") or [])
+    monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", {"a", "b"})
+    monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "approvals", lambda: [{"run": "a", "service": "DSNP", "message": "Approve CODE"}])
+    monkeypatch.setattr(web.sonarr_sync, "waiting", {7: {}})
+    web.sonarr_sync.inbox_add("warning", "Audio to add", "x", action={
+        "kind": "confirm-audio", "id": "audio:1", "episode": 1, "service": "STAN", "label": "x", "text": "x"})
+    assert json.loads(asyncio.run(web.counts(None)).body) == {
+        "running": 2, "queued": 1, "approvals": [{"run": "a", "service": "DSNP", "message": "Approve CODE"}], "audio_questions": 1}
+    assert asked == []
+
+
 def test_a_broadcast_schedule_is_checked_on_save(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
     import unshacklarr.sync

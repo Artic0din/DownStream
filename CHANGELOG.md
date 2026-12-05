@@ -57,7 +57,8 @@ Every change worth knowing, newest first. The format follows
 - **The new interface's navigation reaches every screen.** The tab bar adds Schedule; the sidebar lists Catch-Up,
   Upgrades and Stats under Downloads and Devices under Services; on a phone, Downloads, Services and Settings end with
   rows to the screens inside them. The Downloads badge also counts the audio questions waiting, which `/api/busy` now
-  reports as `audio_questions`. (#488)
+  reports as `audio_questions`. The navigation's numbers come from a new `/api/counts`, which asks Unshackle nothing.
+  (#488)
 
 - **Services and Settings in the new web interface.** Services shows each service a managed series uses, how its last
   check went, its cookies and its sign-in, with a device approval's link and code. Settings holds the Sonarr and
