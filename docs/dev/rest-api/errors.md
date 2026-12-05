@@ -121,6 +121,7 @@ while the server restarts.
 | `FORBIDDEN` | 403 | The action is not allowed. Raised by server-side gates (per-key restrictions on CDM or credential overrides) and by remote session IP binding. |
 | `SERVER_CDM_CAPPED` | 403 | The server CDM does not license live above the `server_cdm_max_height` of the API key. `details.reason` is `server_cdm_max_height` (with `details.max_height`), `client_device`, for a remote session where the client's own device licenses, or `server_device`, for a remote session that runs on the server's device. A remote client licenses the track with its own device, except for `server_device`: then only its own vaults can supply the key. |
 | `GEOFENCE` | 403 | The title is not available in the applicable region. |
+| `CLIENT_OUTDATED` | 426 | The remote client is older than the server accepts: its create has `cdm_relay`, or it calls a service route of a remote session without the remote session channel. Update the client. |
 | `NOT_FOUND` | 404 | A requested resource (title, history entry, and so on) does not exist. |
 | `NO_CONTENT` | 404 | The request was valid but produced nothing: no matching titles, tracks, episodes, or keys. |
 | `JOB_NOT_FOUND` | 404 | The referenced download job does not exist. |
@@ -148,7 +149,7 @@ while the server restarts.
 | `INTERNAL_ERROR` | 422 | An unexpected server-side error. This is the fallback for any exception the server could not categorise, and for an exception that no handler caught. |
 | `DOWNLOAD_ERROR` | 422 | The download process itself failed. |
 | `WORKER_ERROR` | 422 | The download worker subprocess errored out. |
-| `NETWORK_ERROR` | 424 | A network connectivity problem (connection, timeout, DNS, TLS). Retryable. |
+| `NETWORK_ERROR` | 424 | A network connectivity problem (connection, timeout, DNS, TLS, or a response body that ended early). Retryable. |
 | `SERVICE_UNAVAILABLE` | 424 | The service is temporarily unavailable or under maintenance. Retryable. |
 
 !!! note "Fallback status"
@@ -170,7 +171,9 @@ exception that is not an `APIError` bubbles up, the server gives it a code in tw
 
 1. **The code the failure names.** An unshackle core failure states its own code: a region
    check gives `GEOFENCE`, a proxy that fails gives `INVALID_PROXY`, a login that needs
-   an absent user gives `AUTH_FAILED`, and a DRM failure gives `DRM_ERROR`. The server
+   an absent user gives `AUTH_FAILED`, and a DRM failure gives `DRM_ERROR`. A request that
+   fails on each retry gives `NETWORK_ERROR` for a connection fault or a body that ended early,
+   `RATE_LIMITED` for a `429` and `SERVICE_UNAVAILABLE` for a `503`. The server
    reads this code first, so the wording of the message does not change it.
 2. **The keywords of the message.** A failure that names no code, such as the plain text
    that a service raises, gets a code from the words in its message, checked in order:
@@ -180,7 +183,7 @@ exception that is not an `APIError` bubbles up, the server gives it a code in tw
 | `geofence`, `geoblock`, `geo-block`, `geolocation`, `region`, `not available in`, `territory` | `GEOFENCE` (403) | no |
 | `proxy` | `INVALID_PROXY` (400) | no |
 | `auth`, `login`, `credential`, `unauthorized`, `forbidden`, `token` | `AUTH_FAILED` (401) | no |
-| `connection`, `timeout`, `network`, `unreachable`, `socket`, `dns`, `resolve` (or `ConnectionError`, `TimeoutError`, `URLError`, `SSLError`) | `NETWORK_ERROR` (424) | yes |
+| `connection`, `timeout`, `network`, `unreachable`, `socket`, `dns`, `resolve`, `incompletebody`, `unexpectedeof` (or `ConnectionError`, `TimeoutError`, `URLError`, `SSLError`, `BodyError`) | `NETWORK_ERROR` (424) | yes |
 | `not found`, `404`, `does not exist`, `invalid id` | `NOT_FOUND` (404) | no |
 | `rate limit`, `too many requests`, `429`, `throttle` | `RATE_LIMITED` (429) | yes |
 | `drm`, `license`, `widevine`, `playready`, `decrypt` | `DRM_ERROR` (422) | no |

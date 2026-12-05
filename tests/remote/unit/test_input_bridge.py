@@ -277,7 +277,7 @@ async def test_prompt_handler_returns_session_owned_approval(monkeypatch: pytest
     bridge.set_approval(ApprovalNotice("Approve this device"))
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
 
-    async def get_session(session_id: str, request=None):
+    async def get_session(session_id: str, request=None, needs_channel: bool = True):
         assert session_id == "session-a"
         return session
 
@@ -298,7 +298,7 @@ async def test_prompt_handler_returns_the_approval_of_an_authenticated_session(m
     bridge.set_approval(ApprovalNotice("Approve this device again"))
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATED, auth_error=None)
 
-    async def get_session(session_id: str, request=None):
+    async def get_session(session_id: str, request=None, needs_channel: bool = True):
         return session
 
     monkeypatch.setattr(handlers, "get_validated_session", get_session)
@@ -321,7 +321,7 @@ async def test_prompt_handler_returns_only_the_session_owned_authentication_obse
     )
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
 
-    async def get_session(session_id: str, request=None):
+    async def get_session(session_id: str, request=None, needs_channel: bool = True):
         assert session_id == "session-a"
         return session
 
@@ -354,7 +354,7 @@ def polled_session(monkeypatch: pytest.MonkeyPatch, bridge: InputBridge) -> None
 
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
 
-    async def get_session(session_id: str, request=None):
+    async def get_session(session_id: str, request=None, needs_channel: bool = True):
         return session
 
     monkeypatch.setattr(handlers, "get_validated_session", get_session)

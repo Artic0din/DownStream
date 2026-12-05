@@ -198,7 +198,7 @@ class PendingCreate:
     service_tag: str
     owner_key: str = field(repr=False)
     creator_ip: str | None
-    named: bool = False
+    named: bool = True
     ended: bool = False
 
     def require_live(self) -> None:
@@ -355,7 +355,7 @@ class SessionStore:
                 client_plugins=client_plugins,
                 input_bridge=input_bridge,
                 log_buffer=log_buffer,
-                presence=ClientPresence(named=pending is not None and pending.named),
+                presence=ClientPresence(named=pending is None or pending.named),
             )
             self._sessions[session_id] = entry
             _publish("create", entry)

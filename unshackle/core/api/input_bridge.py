@@ -29,7 +29,8 @@ if TYPE_CHECKING:
 # Seconds the server waits for a remote client to answer an input prompt before giving up.
 AUTH_INPUT_TIMEOUT = 600.0
 CDM_CALL_TIMEOUT = 60.0
-# A listening client polls every few seconds, so a CDM call nobody fetches in this time has no client behind it.
+# A client whose channel dropped attaches it again within seconds, so a CDM call nobody takes in this time has no
+# client behind it.
 CDM_PICKUP_TIMEOUT = 10.0
 
 CDM_CALL_FALLBACK_PROMPT = (
