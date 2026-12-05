@@ -673,10 +673,25 @@ class TestGetTitlesDispatch:
         assert service.get_titles() == "video-result"
         assert called["video"] == "abc123"
 
-    def test_non_matching_url_returns_none(self) -> None:
+    def test_a_pasted_link_with_surrounding_whitespace_still_opens(self) -> None:
         service = self.make_titles_service()
-        service.title = "not a url"
-        assert service.get_titles() is None
+        service.title = " https://www.paramountplus.com/shows/landman/\n"
+        service._get_series = lambda p1: ("series", p1)
+        assert service.get_titles() == ("series", "landman")
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "https://www.intl.paramountplus.com/collections/landman/",
+            "https://www.intl.paramountplus.com/collections/landman/?next=https://www.paramountplus.com/shows/other/",
+            "c3",
+        ],
+    )
+    def test_unsupported_title_names_the_accepted_shapes(self, title: str) -> None:
+        service = self.make_titles_service()
+        service.title = title
+        with pytest.raises(ValueError, match="/shows/video/"):
+            service.get_titles()
 
 
 class TestTitleErrorReplies:
@@ -1004,6 +1019,30 @@ class TestSearchTermTypes:
             ]
         )
         assert [r.title for r in service.search()] == ["Landman"]
+
+    def test_every_result_opens_and_unsupported_paths_are_skipped(self) -> None:
+        service = self.make_search_service(
+            [
+                {"term_type": "show", "path": "/collections/landman/", "title": "Landman Collection", "cms_id": "c4"},
+                {
+                    "term_type": "show",
+                    "path": "/collections/landman/?next=https://www.paramountplus.com/shows/other/",
+                    "title": "Redirecting Collection",
+                    "cms_id": "c5",
+                },
+                {"term_type": "movie", "movie_content_id": "abc123", "title": "Film", "cms_id": "c1"},
+                {"term_type": "show", "path": "/shows/landman/", "title": "Landman", "cms_id": "c3"},
+            ]
+        )
+        results = list(service.search())
+        assert [r.title for r in results] == ["Film", "Landman"]
+
+        opener = make_service(_get_movie=lambda p1: ("movie", p1), _get_series=lambda p1: ("series", p1))
+        opened = []
+        for result in results:
+            opener.title = result.id
+            opened.append(opener.get_titles())
+        assert opened == [("movie", "abc123"), ("series", "landman")]
 
     @pytest.mark.parametrize(
         "response",

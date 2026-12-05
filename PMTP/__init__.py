@@ -204,11 +204,14 @@ class PMTP(Service):
                 # Sports, collections, other term types, and terms without an ID or path have no URL.
                 continue
             content_url = urljoin(self.region_config["base_url"], content_slug)
+            if not re.match(self.TITLE_RE, content_url):
+                # A show path can name a collection, which get_titles cannot open.
+                continue
             available_features = result.get("premiumFeatures", [])
             # search api usually returns correct premium features but result for some content doesn't have correct info, check tracks of content manually.
             yield make_search_result(
                 SearchResult,
-                id_=content_url or result["cms_id"],
+                id_=content_url,
                 title=result["title"],
                 description=f"Available features: {', '.join(available_features)}"
                 if available_features
@@ -502,21 +505,18 @@ class PMTP(Service):
 
     def get_titles(self) -> Titles_T:
         """Get title(s) from URL."""
-        match = re.search(self.TITLE_RE, self.title)
+        match = re.match(self.TITLE_RE, self.title.strip())
         if not match:
-            return None
+            raise ValueError(
+                "Expected a paramountplus.com /movies/... URL, a /shows/<slug> URL, or a /shows/video/<id> URL"
+            )
 
-        content_type = match.group("type")
         p1 = match.group("p1")
-        is_video_url = "/video/" in self.title
-
-        if content_type == "movies":
+        if match.group("type") == "movies":
             return self._get_movie(p1)
-        if content_type == "shows" and not is_video_url:
-            return self._get_series(p1)
-        if content_type == "shows" and is_video_url:
+        if "/video/" in self.title:
             return self._single_video(p1)
-        return None
+        return self._get_series(p1)
 
     def _single_video(self, content_id: str) -> Series:
         video_cid_url = self.endpoints["single_video"].format(content_id=content_id)
