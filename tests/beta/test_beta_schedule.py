@@ -4,14 +4,18 @@ import re
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import airing_this_week, assert_accessible, configured, wait_until
+from beta_harness import airing, airing_this_week, assert_accessible, configured, wait_until
 
 DOWN = "Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. (Connection refused)"
 
 
-def schedule(downstream, tmp_path, page: Page):
-    server = downstream(configured(tmp_path))
+def schedule(downstream, tmp_path, page: Page, series: dict | None = None, more=()):
+    config = configured(tmp_path)
+    config["series"][900001].update(series or {})
+    server = downstream(config)
     airing_this_week(server.sonarr)
+    for row in more:
+        airing(server.sonarr, *row)
     server.log_in(page)
     page.goto(f"{server.url}/#/schedule")
     return server
@@ -118,3 +122,38 @@ def test_a_refused_hide_turns_its_switch_back(downstream, tmp_path, screen):
     expect(shown.get_by_role("switch", name="The Long Field")).to_be_checked()
     assert server.config().get("hidden_series", []) == []
     assert_accessible(screen)
+
+
+def test_an_episode_out_days_before_it_airs_is_in_the_week_it_comes_out(downstream, tmp_path, screen):
+    # airs ten days from now, after the week shown; its service has it four days before, within it
+    schedule(downstream, tmp_path, screen, {"release_day": -4, "release_time": "06:00"}, [(1, 8, 10)])
+    expect(screen.get_by_role("heading", name="Next Sync")).to_be_visible()
+    expect(screen.get_by_text("S01E08 · Episode 8")).to_be_visible()
+
+
+def test_an_episode_waiting_to_import_is_not_up_next(downstream, tmp_path, screen):
+    change(screen, "calendar", lambda body: [{**e, "waitingImport": e["sxxeyy"] == "S01E06"} for e in body])
+    schedule(downstream, tmp_path, screen)
+    expect(screen.get_by_role("region", name="Harbor Lights").get_by_text("S01E07 · Episode 7")).to_be_visible()
+    expect(screen.get_by_role("link", name=re.compile(r"Harbor Lights S01E06 · Episode 6 Waiting to Import"))).to_be_visible()
+
+
+def test_a_hide_refused_after_later_ones_were_asked_leaves_the_switch_as_saved(downstream, tmp_path, screen):
+    first, answers = [], []
+    screen.route(re.compile(r"/api/hidden$"), lambda route: route.continue_() if first else first.append(route))
+    screen.on("response", lambda r: r.url.endswith("/api/hidden") and answers.append(r.status))
+    server = schedule(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="Next Sync")).to_be_visible()
+    screen.get_by_role("button", name=re.compile(r"^Hidden")).click()
+    switch = screen.get_by_role("dialog", name="Shown in Schedule").get_by_role("switch", name="The Long Field")
+    for _ in range(3):  # hidden, shown, hidden
+        switch.click()
+    screen.wait_for_timeout(300)  # saves sent at once would both be answered by now
+    first[0].fulfill(status=500, body="config.yaml can't be written", content_type="text/plain")
+    for _ in range(150):  # the page's own waits: the later saves pass through this test's route
+        if len(answers) == 3:
+            break
+        screen.wait_for_timeout(20)
+    assert answers == [500, 200, 200]  # one at a time, in the order asked
+    assert server.config().get("hidden_series") == [900002]
+    expect(switch).not_to_be_checked()

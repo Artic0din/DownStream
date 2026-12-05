@@ -233,8 +233,8 @@ def test_path_schedule(downstream, tmp_path, page):
     server = downstream(configured(tmp_path))
     airing_this_week(server.sonarr)
     server.log_in(page)
-    start = (NOW - timedelta(days=1)).date().isoformat()  # the page asks from the day before its week, for nine days
-    week = page.request.get(f"{server.url}/api/calendar?start={start}&days=9").json()
+    start = (NOW - timedelta(days=2)).date().isoformat()  # the page asks from two days before its week, for 24 days
+    week = page.request.get(f"{server.url}/api/calendar?start={start}&days=24").json()
     found = {(e["series"], e["sxxeyy"]): e for e in week}
     assert found["Harbor Lights", "S01E06"]["managed"] and not found["Harbor Lights", "S01E06"]["hasFile"]  # Up Next
     assert not found["The Long Field", "S01E06"]["managed"]  # Not Managed

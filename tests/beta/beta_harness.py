@@ -148,11 +148,16 @@ THIS_WEEK = [(1, 6, 1, None), (2, 6, 2, None), (1, 7, 3, "season")]
 def airing_this_week(sonarr: FakeSonarr) -> None:
     """Episodes to come in the next days: Harbor Lights' next two (its second a season finale) and one of The Long Field,
     which is not managed. Harbor Lights' S01E04 aired three days ago and is missing: the late episode the sync tries again."""
-    for sid, n, days, finale in THIS_WEEK:
-        aired = NOW + timedelta(days=days)
-        sonarr.added.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
-                             "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
-                             "hasFile": False, "monitored": True, "episodeFileId": 0, **({"finaleType": finale} if finale else {})})
+    for row in THIS_WEEK:
+        airing(sonarr, *row)
+
+
+def airing(sonarr: FakeSonarr, sid: int, n: int, days: int, finale: str | None = None) -> None:
+    """One more episode of a series' first season, airing that many days from now."""
+    aired = NOW + timedelta(days=days)
+    sonarr.added.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
+                         "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
+                         "hasFile": False, "monitored": True, "episodeFileId": 0, **({"finaleType": finale} if finale else {})})
 
 
 class FakeUnshackle:

@@ -24,6 +24,7 @@ function span(k) {  // 5–11 Dec, or 29 Dec–4 Jan
 
 /* ---------- Cards and rows ---------- */
 const LAZY = 'decoding="async" loading="lazy"';
+const EARLY = 14;  // the most days a service has an episode before it airs (sync.py EARLY_DAYS_MAX)
 const FINALE = { season: 'Season Finale', series: 'Series Finale', midseason: 'Mid-Season Finale' };  // TVDB's finaleType
 const series = e => S?.series.find(s => s.tvdbId === e.tvdbId) || { title: e.series };
 const thumb = s => s.fanart ? `<div class="thumb">${img(s.fanart, '', LAZY)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
@@ -54,12 +55,11 @@ const sync = (when, rows) => `<section class="sync" aria-labelledby="ns-h"><div 
 const loading = thisWeek => `${thisWeek ? '<div class="sk feature-sk" aria-hidden="true"></div>' : ''}<div class="sched" aria-hidden="true"><div class="days">
   <div class="sec"><i class="sk"></i></div><div class="airs">${'<div class="air"><div class="thumb sk"></div><div><i class="sk"></i><i class="sk"></i></div></div>'
   .repeat(4)}</div></div>${sync('', skeleton(2))}</div><span class="sr" role="status">Loading the schedule</span>`;
-// The server's days are its own zone's, by airing: a day more each side holds Melbourne's week, a release the day after
-// included. Up Next is this week's only: its episode leaves the days, and a day with nothing else goes with it
+// Up Next is this week's only, the first still to arrive: its episode leaves the days, and a day with nothing else goes with it
 function week(cal, sch, start, thisWeek) {
   const hidden = S.config.hidden_series, end = key(date(start, 7));
   const shown = cal.filter(e => at(e) && key(at(e)) >= start && key(at(e)) < end && !hidden.includes(e.tvdbId)).sort((a, b) => at(a) - at(b));
-  const next = thisWeek && shown.find(e => e.managed && !e.hasFile && at(e) > Date.now());
+  const next = thisWeek && shown.find(e => e.managed && !e.hasFile && !e.waitingImport && at(e) > Date.now());
   const rest = shown.filter(e => e !== next), days = [...new Set(rest.map(e => key(at(e))))];
   const body = days.length ? days.map(k => `<section class="day" aria-labelledby="d-${k}"><div class="sec"><h2 id="d-${k}">${heading(k)}</h2></div>
     <div class="airs">${rest.filter(e => key(at(e)) === k).map(air).join('')}</div></section>`).join('')
@@ -72,7 +72,7 @@ function week(cal, sch, start, thisWeek) {
 
 export function render(root) {
   const today = key(Date.now());
-  let start = today, data = null, error = '', asked = 0, toggled = 0, applied = 0, gone = false;
+  let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), gone = false;
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Schedule</h1><button class="btn" type="button" data-sheet disabled>
     Hidden <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
     <button class="icon-btn" type="button" data-week="-1" aria-label="Earlier Week">${ic('back')}</button><span class="pg num" aria-live="polite" data-span></span>
@@ -93,12 +93,14 @@ export function render(root) {
   };
   let known = false;  // /api/state loaded this visit: the series' art and the hidden list
   const ready = () => known || state().then(() => { known = true; });
+  // The server's days are its own zone's, by airing, and a release is from the day after its airing to EARLY days before
+  // it: the week by release is in the airings from two days before it to EARLY and a day after it
   async function load() {
     const mine = ++asked;
     data = null, error = '';
     draw();
     try {
-      const [cal, sch] = await Promise.all([api(`/api/calendar?start=${key(date(start, -1))}&days=9`), api('/api/schedule'), ready()]);
+      const [cal, sch] = await Promise.all([api(`/api/calendar?start=${key(date(start, -2))}&days=${10 + EARLY}`), api('/api/schedule'), ready()]);
       if (mine === asked && !gone) data = { cal, sch };
     } catch (e) {
       if (mine !== asked || gone) return;
@@ -106,21 +108,19 @@ export function render(root) {
     }
     if (mine === asked && !gone) draw();
   }
-  // Each switch is saved at once; one refused turns back, and the server's words show under the list
-  async function hide(input) {
-    const mine = ++toggled, hidden = !input.checked, form = input.form;
+  // Each switch is saved at once, one save at a time in the order asked, so the last answer is how it is saved. Each
+  // answer puts the switch as saved; a refusal's words show under the list
+  function hide(input) {
+    const tvdbId = +input.dataset.tvdb, hidden = !input.checked, form = input.form;
     form.querySelector('#sheet-err')?.remove();
-    try {
-      const list = await api('/api/hidden', { tvdbId: +input.dataset.tvdb, hidden });
-      if (gone || mine < applied) return;  // an older answer than the one shown
-      applied = mine;
-      S.config.hidden_series = list;
-      if (data) draw();
-    } catch (e) {
+    saving = saving.then(async () => {
+      const error = await api('/api/hidden', { tvdbId, hidden }).then(list => { S.config.hidden_series = list; }, e => e);
       if (gone) return;
-      input.checked = hidden;
-      form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(e.message)}</p>`);
-    }
+      input.checked = !S.config.hidden_series.includes(tvdbId);
+      form.querySelector('#sheet-err')?.remove();
+      if (error) form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
+      else if (data) draw();
+    });
   }
   function shown() {
     const list = [...S.series].sort((a, b) => a.title.localeCompare(b.title)), hidden = S.config.hidden_series;
