@@ -214,7 +214,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     expect(log).to_contain_text(OVERWRITING)
     expect(log).not_to_contain_text(OVERWRITTEN)  # a bare \r wrote over it
     expect(log).not_to_contain_text("\x1b[")
-    screen.go_back()
+    nav(screen, "Downloads").click()  # back to the list: a wide window opens the log in place, with no step to go back
     screen.get_by_role("button", name="Sync Now").click()  # takes S01E04, the one aired within auto_days
     screen.get_by_role("textbox", name=JOB_PROMPT).fill("123456")  # answer the download's question
     screen.get_by_role("button", name="Send").click()
