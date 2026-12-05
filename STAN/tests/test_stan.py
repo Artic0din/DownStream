@@ -6795,7 +6795,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             )
         ],
     )
-    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+    assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://streamcoimg-a.akamaihd.net/movie-poster.jpg"
     )
 
@@ -6830,6 +6830,6 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             ),
         ],
     )
-    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == "https://streamcoimg-a.akamaihd.net/ep1-still.jpg"
     assert serialized_ep["series_cover_url"] == "https://streamcoimg-a.akamaihd.net/series-poster.jpg"

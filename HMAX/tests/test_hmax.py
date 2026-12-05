@@ -1489,7 +1489,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             }
         ),
     )
-    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    serialized_ep = serialize_title(show_svc.get_titles()[0], show_svc)
     assert serialized_ep["cover_url"] == "https://images.cdn.prd.api.discomax.com/ep-still.jpeg"
     assert serialized_ep["series_cover_url"] == "https://images.cdn.prd.api.discomax.com/show-poster.jpeg"
 
@@ -1536,7 +1536,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             }
         ),
     )
-    serialized_movie = serialize_title(movie_svc.get_titles()[0])
+    serialized_movie = serialize_title(movie_svc.get_titles()[0], movie_svc)
     assert serialized_movie["cover_url"] == "https://images.cdn.prd.api.discomax.com/movie-poster.jpeg"
 
 

@@ -1544,9 +1544,8 @@ def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
             }
         ),
     )
-    serialized_ep = serialize_title(
-        make_service(title="https://10.com.au/australian-survivor", session=series_session).get_titles()[0]
-    )
+    series_svc = make_service(title="https://10.com.au/australian-survivor", session=series_session)
+    serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == "https://10play.com.au/ip/vs/ep1-still.jpg?image-profile=image_small"
     assert serialized_ep["series_cover_url"] == (
         "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait"
@@ -1568,12 +1567,11 @@ def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
             }
         ),
     )
-    serialized_single = serialize_title(
-        make_service(
-            title="https://10.com.au/australian-survivor/episodes/season-1/episode-1/tpv12345",
-            session=ep_session,
-        ).get_titles()[0]
+    single_svc = make_service(
+        title="https://10.com.au/australian-survivor/episodes/season-1/episode-1/tpv12345",
+        session=ep_session,
     )
+    serialized_single = serialize_title(single_svc.get_titles()[0], single_svc)
     assert serialized_single["cover_url"] == "https://10play.com.au/ip/vs/ep1-direct.jpg"
     assert serialized_single["series_cover_url"] == "https://10.com.au/ip/s3/show-poster.jpg"
 

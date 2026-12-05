@@ -1565,7 +1565,7 @@ def test_authenticate_accepts_a_playready_cdm() -> None:
 def test_authenticate_rejects_a_cdm_that_is_neither_widevine_nor_playready() -> None:
     service = make_service()
     service.cdm.is_playready = False
-    service.cdm.drm = "clearkey"
+    service.cdm.drm_system = "clearkey"
 
     with pytest.raises(ValueError, match="Netflix currently requires a Widevine or PlayReady CDM"):
         service.authenticate(_web_cookie_jar(), None)
@@ -1952,7 +1952,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
         }
     }
     series_svc = make_service(FakeResponse(series_meta))
-    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/ep-hd.jpg"
     assert serialized_ep["series_cover_url"] == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/box-lg.jpg"
 
@@ -1968,7 +1968,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     movie_svc = make_service(FakeResponse(movie_meta))
     movie_svc.title = "80230399"
     assert (
-        serialize_title(movie_svc.get_titles()[0])["cover_url"]
+        serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"]
         == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-box.jpg"
     )
 
@@ -1983,7 +1983,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     }
     bad_movie_svc = make_service(FakeResponse(bad_movie_meta))
     bad_movie_svc.title = "80230399"
-    assert serialize_title(bad_movie_svc.get_titles()[0])["cover_url"] is None
+    assert serialize_title(bad_movie_svc.get_titles()[0], bad_movie_svc)["cover_url"] is None
 
     stills_only_movie_meta = {
         "video": {
@@ -1996,7 +1996,7 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     stills_only_svc = make_service(FakeResponse(stills_only_movie_meta))
     stills_only_svc.title = "80230399"
     assert (
-        serialize_title(stills_only_svc.get_titles()[0])["cover_url"]
+        serialize_title(stills_only_svc.get_titles()[0], stills_only_svc)["cover_url"]
         == "https://occ-0-7262-2567.1.nflxso.net/dnm/api/v6/movie-still.jpg"
     )
 

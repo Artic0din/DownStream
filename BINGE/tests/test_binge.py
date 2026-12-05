@@ -2162,7 +2162,8 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
         FakeResponse({"Tiles": [{"AssetId": "season1234"}]}),
         FakeResponse({"Tiles": [ep1]}),
     )
-    serialized_ep = serialize_title(make_service("show123456", show_sess).get_titles()[0])
+    show_svc = make_service("show123456", show_sess)
+    serialized_ep = serialize_title(show_svc.get_titles()[0], show_svc)
     assert serialized_ep["cover_url"] == "https://image.discovery.indazn.com/jp/v2/jp/image?id=ep_still_123&quality=85"
     assert (
         serialized_ep["series_cover_url"]
@@ -2186,7 +2187,8 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
             }
         ),
     )
-    assert serialize_title(make_service("movie12345", movie_sess).get_titles()[0])["cover_url"] == (
+    movie_svc = make_service("movie12345", movie_sess)
+    assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://image.discovery.indazn.com/jp/v2/jp/image?id=movie-poster-1&quality=85"
     )
 
@@ -2195,9 +2197,8 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
     event_ep["Event"]["PortraitImage"] = {"Id": "event-show-poster"}  # type: ignore[index]
     direct_sess = FakeSession()
     direct_sess.add("GET", CONFIG["endpoints"]["event"], FakeResponse(event_ep))
-    serialized_direct = serialize_title(
-        make_service("https://binge.com.au/watch/ArticleId:ep12345678", direct_sess).get_titles()[0]
-    )
+    direct_svc = make_service("https://binge.com.au/watch/ArticleId:ep12345678", direct_sess)
+    serialized_direct = serialize_title(direct_svc.get_titles()[0], direct_svc)
     assert (
         serialized_direct["cover_url"]
         == "https://image.discovery.indazn.com/jp/v2/jp/image?id=direct_still_1&quality=85"

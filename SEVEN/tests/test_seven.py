@@ -2170,7 +2170,7 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
     first_ep = series["items"][0]["items"][0]["items"][0]["items"][0]  # type: ignore[index]
     first_ep["cardData"]["image"] = {"url": "https://imagemap.swm.digital/image/NCIS01-001"}
     series_svc = make_service(series, title="https://7plus.com.au/ncis", title_path="ncis", episode_id=None)
-    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert (
         serialized_ep["cover_url"]
         == "https://images.swm.digital/image?u=https%3A%2F%2Fimagemap.swm.digital%2Fimage%2FNCIS01-001"
@@ -2181,7 +2181,7 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
     direct["items"][0]["image"] = {"url": "https://imagemap.swm.digital/image/MTYS05-006"}  # type: ignore[index]
     direct["items"][0]["videoMetadata"]["image"] = {"show16x9": "https://images.example/mighty-ships.jpg"}  # type: ignore[index]
     direct_svc = make_service(direct)
-    serialized_direct = serialize_title(direct_svc.get_titles()[0])
+    serialized_direct = serialize_title(direct_svc.get_titles()[0], direct_svc)
     assert (
         serialized_direct["cover_url"]
         == "https://images.swm.digital/image?u=https%3A%2F%2Fimagemap.swm.digital%2Fimage%2FMTYS05-006"
@@ -2191,4 +2191,6 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
     movie = content_payload(player_id="MOVI01-001", show_type="Movie")
     movie["pageMetaData"] = {"objectGraphImage": {"url": "https://images.example/movie-poster.jpg"}}
     movie_svc = make_service(movie, title="https://7plus.com.au/my-movie", title_path="my-movie", episode_id=None)
-    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == "https://images.example/movie-poster.jpg"
+    assert (
+        serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == "https://images.example/movie-poster.jpg"
+    )

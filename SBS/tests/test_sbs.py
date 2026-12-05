@@ -1123,7 +1123,7 @@ def test_artwork_is_populated_across_search_series_and_direct_stream() -> None:
         {"id": "45e58f2f-2820-5ecf-a0df-b058b0fa9d6c", "category": "16:9|3840|2160|KEY_ART"}
     ]
     series_svc = make_service(series, title_kind="series", title_id="alone")
-    serialized_ep = serialize_title(series_svc.get_titles()[0])
+    serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == "https://image.pr.sbsod.com/45e58f2f-2820-5ecf-a0df-b058b0fa9d6c"
     assert serialized_ep["series_cover_url"] == "https://image.pr.sbsod.com/1ac009b7-6bf4-5e7d-b723-a3ef9a99f05a"
 
@@ -1132,13 +1132,15 @@ def test_artwork_is_populated_across_search_series_and_direct_stream() -> None:
         {"id": "45e58f2f-2820-5ecf-a0df-b058b0fa9d6c", "category": "16:9|3840|2160|KEY_ART"},
         {"id": "49e6b3df-802c-5ecf-afc8-4be1504850aa", "category": "2:3|1280|1920|KEY_ART"},
     ]
-    direct_ep = serialize_title(make_service(ep_stream).get_titles()[0])
+    direct_svc = make_service(ep_stream)
+    direct_ep = serialize_title(direct_svc.get_titles()[0], direct_svc)
     assert direct_ep["cover_url"] == "https://image.pr.sbsod.com/45e58f2f-2820-5ecf-a0df-b058b0fa9d6c"
     assert direct_ep["series_cover_url"] == "https://image.pr.sbsod.com/49e6b3df-802c-5ecf-afc8-4be1504850aa"
 
     movie_stream = stream_payload()
     movie_stream["entityType"] = "MOVIE"
     movie_stream["images"] = [{"id": "49e6b3df-802c-5ecf-afc8-4be1504850aa", "category": "2:3|1280|1920|KEY_ART"}]
-    assert serialize_title(make_service(movie_stream).get_titles()[0])["cover_url"] == (
+    movie_svc = make_service(movie_stream)
+    assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://image.pr.sbsod.com/49e6b3df-802c-5ecf-afc8-4be1504850aa"
     )

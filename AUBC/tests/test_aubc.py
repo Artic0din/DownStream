@@ -13,6 +13,7 @@ from conftest import StubHTTPAdapter, make_response
 from provider_http import ProviderTransportError, ProviderUnavailableError
 from unshackle.core.api.errors import categorize_exception
 from unshackle.core.api.errors import APIErrorCode
+from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import load_service
 from unshackle.core.titles import Episode, Movies, Series
@@ -149,7 +150,7 @@ def make_service(title_id: str, *responses: FakeResponse, kind: str = "video") -
     }
     service.track_request = TrackRequest()
     service.log = logging.getLogger("AUBC")
-    service.cdm = SimpleNamespace(drm="widevine")
+    service.cdm = cdm_type_stub("widevine")
     return service
 
 
@@ -866,7 +867,7 @@ def test_get_tracks_prefers_protected_hevc_dash_over_clear_hls() -> None:
     )
 
 
-@pytest.mark.parametrize("cdm", [SimpleNamespace(drm="playready"), None], ids=["playready", "no-cdm"])
+@pytest.mark.parametrize("cdm", [cdm_type_stub("playready"), None], ids=["playready", "no-cdm"])
 def test_get_tracks_uses_clear_hls_when_the_run_has_no_widevine_cdm(cdm: object) -> None:
     service = make_service("CO1211V001S00", FakeResponse(text="short-lived-token"))
     service.cdm = cdm
@@ -883,7 +884,7 @@ def test_get_tracks_uses_clear_hls_when_the_run_has_no_widevine_cdm(cdm: object)
 
 @pytest.mark.parametrize(
     ("cdm", "expected"),
-    [(SimpleNamespace(drm="widevine"), "dash"), (SimpleNamespace(drm="playready"), "hls")],
+    [(cdm_type_stub("widevine"), "dash"), (cdm_type_stub("playready"), "hls")],
     ids=["widevine", "playready"],
 )
 def test_the_run_cdm_reaches_track_selection_through_the_constructor(
@@ -908,7 +909,7 @@ def test_the_run_cdm_reaches_track_selection_through_the_constructor(
 
 def test_get_tracks_keeps_protected_dash_for_another_cdm_when_no_clear_hls_exists() -> None:
     service = make_service("CO1211V001S00", *drm_key_responses())
-    service.cdm = SimpleNamespace(drm="playready")
+    service.cdm = cdm_type_stub("playready")
 
     with patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)):
         tracks = service.get_tracks(dash_title(dash_streams(hls=False)))
@@ -1370,14 +1371,14 @@ def test_artwork_is_populated_across_search_show_movie_and_direct_episode() -> N
     ]
     show_svc = make_service("bluey", FakeResponse(payload=show), kind="show")
     ep = show_svc.get_titles()[0]
-    serialized_ep = serialize_title(ep)
+    serialized_ep = serialize_title(ep, show_svc)
     assert serialized_ep["cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/ep_still.jpg"
     assert serialized_ep["series_cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg"
 
     movie_payload = program_payload(movie=True)
     movie_payload["thumbnail"] = "https://cdn.iview.abc.net.au/thumbs/i/movie_poster.jpg"
     movie_svc = make_service("ZW4899A001S00", FakeResponse(payload=movie_payload))
-    serialized_movie = serialize_title(movie_svc.get_titles()[0])
+    serialized_movie = serialize_title(movie_svc.get_titles()[0], movie_svc)
     assert serialized_movie["cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/movie_poster.jpg"
 
     direct_ep_payload = program_payload(href="programs/bluey/CO1211V001S00")
@@ -1388,11 +1389,11 @@ def test_artwork_is_populated_across_search_show_movie_and_direct_episode() -> N
         {"url": "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg", "type": "portrait-titled"}
     ]
     direct_svc = make_service("CO1211V001S00", FakeResponse(payload=direct_ep_payload), FakeResponse(payload=cat_show))
-    serialized_direct = serialize_title(direct_svc.get_titles()[0])
+    serialized_direct = serialize_title(direct_svc.get_titles()[0], direct_svc)
     assert serialized_direct["cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/direct_ep_still.jpg"
     assert serialized_direct["series_cover_url"] == "https://cdn.iview.abc.net.au/thumbs/i/X0_show_portrait.jpg"
 
     bad_movie = program_payload(movie=True)
     bad_movie["thumbnail"] = "http://not-https.example/movie.jpg"
     bad_movie_svc = make_service("ZW4899A001S00", FakeResponse(payload=bad_movie))
-    assert serialize_title(bad_movie_svc.get_titles()[0])["cover_url"] is None
+    assert serialize_title(bad_movie_svc.get_titles()[0], bad_movie_svc)["cover_url"] is None

@@ -814,6 +814,6 @@ def test_artwork_is_populated_across_search_show_and_episode_page() -> None:
             }
         ),
     )
-    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    serialized_ep = serialize_title(show_svc.get_titles()[0], show_svc)
     assert serialized_ep["cover_url"] == "https://imageresizer.static9.net.au/sig/1280x0/ep1.png"
     assert serialized_ep["series_cover_url"] == "https://imageresizer.static9.net.au/sig/1280x0/series.png"

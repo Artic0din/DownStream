@@ -20,6 +20,7 @@ from requests.cookies import RequestsCookieJar
 from DSNP import DSNP
 from DSNP.auth import DsnpAuth
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.credential import Credential
 from unshackle.core.service import Service
 from unshackle.core.services import load_service
@@ -1997,7 +1998,7 @@ def test_playback_requests_uhd_ladder_for_high_security_cdm() -> None:
         {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
     )
     service = service_with(session)
-    service._cdm = SimpleNamespace(drm="playready", security_level=3000)
+    service._cdm = cdm_type_stub("playready", 3000)
     title = Movie(
         id_="movie-1",
         service=DSNP,
@@ -2027,7 +2028,7 @@ def test_other_cdms_keep_the_licensable_regular_scenario(drm: str, security_leve
         {("POST", playback_url): FakeResponse(payload={"stream": {"sources": [{"complete": {"url": manifest_url}}]}})}
     )
     service = service_with(session)
-    service._cdm = SimpleNamespace(drm=drm, security_level=security_level)
+    service._cdm = cdm_type_stub(drm, security_level)
     title = Movie(
         id_="movie-1",
         service=DSNP,
@@ -2455,7 +2456,8 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             ),
         }
     )
-    serialized_ep = serialize_title(service_with(series_sess, show_id).get_titles()[0])
+    series_svc = service_with(series_sess, show_id)
+    serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == (
         "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
         "ep-still-id-1/compose?aspectRatio=1.78&format=jpeg&width=1280"
@@ -2486,7 +2488,8 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
             ): player_experience("en"),
         }
     )
-    assert serialize_title(service_with(movie_sess, movie_id).get_titles()[0])["cover_url"] == (
+    movie_svc = service_with(movie_sess, movie_id)
+    assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/"
         "movie-poster-id-1/compose?aspectRatio=0.67&format=jpeg&width=600"
     )

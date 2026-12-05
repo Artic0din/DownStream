@@ -39,7 +39,7 @@ OBSERVATION = AuthenticationObservation(AuthenticationState.AUTHENTICATED, metho
 
 def _authenticated_bridge() -> InputBridge:
     bridge = InputBridge()
-    bridge.status = AuthStatus.AUTHENTICATED
+    bridge.login_status = AuthStatus.AUTHENTICATED
     return bridge
 
 
@@ -70,7 +70,7 @@ def test_observation_still_stops_a_cancelled_session(tag: str) -> None:
 @pytest.mark.parametrize("tag", OBSERVING_AFTER_LOGIN)
 def test_observation_still_stops_a_failed_session(tag: str) -> None:
     bridge = InputBridge()
-    bridge.status = AuthStatus.FAILED
+    bridge.login_status = AuthStatus.FAILED
 
     with pytest.raises(RuntimeError, match="no longer active"):
         _service(tag, bridge).observe_authentication(OBSERVATION)

@@ -3182,7 +3182,7 @@ def test_artwork_is_populated_across_search_show_and_season_paths() -> None:
         content_type="show",
         content_id="2021",
     )
-    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    serialized_ep = serialize_title(show_svc.get_titles()[0], show_svc)
     assert serialized_ep["cover_url"] == "https://loudic.akamaized.net/BelowDeck_S1E1_still.jpg"
     assert serialized_ep["series_cover_url"] == "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg"
 
@@ -3195,6 +3195,6 @@ def test_artwork_is_populated_across_search_show_and_season_paths() -> None:
         content_type="season",
         content_id="1111",
     )
-    serialized_season_ep = serialize_title(season_svc.get_titles()[0])
+    serialized_season_ep = serialize_title(season_svc.get_titles()[0], season_svc)
     assert serialized_season_ep["cover_url"] == "https://loudic.akamaized.net/BelowDeck_S1E1_still.jpg"
     assert serialized_season_ep["series_cover_url"] == "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg"

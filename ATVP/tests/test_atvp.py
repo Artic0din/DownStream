@@ -2806,7 +2806,7 @@ def test_artwork_is_populated_across_search_purchases_series_movie_and_episode()
         )
     )
     show_svc.title_id = show["id"]
-    serialized_ep = serialize_title(show_svc.get_titles()[0])
+    serialized_ep = serialize_title(show_svc.get_titles()[0], show_svc)
     assert serialized_ep["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/ep1/800x450.jpg"
     assert (
         serialized_ep["series_cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/series/800x1200CA.TVA23C01.jpg"
@@ -2838,7 +2838,7 @@ def test_artwork_is_populated_across_search_purchases_series_movie_and_episode()
         )
     )
     movie_svc.title_id = "umc.cmc.movie1"
-    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+    assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://is1-ssl.mzstatic.com/image/thumb/movie/800x1200CA.jpg"
     )
 
@@ -2870,7 +2870,7 @@ def test_artwork_is_populated_across_search_purchases_series_movie_and_episode()
         )
     )
     single_svc.title_id = "umc.cmc.ep1"
-    serialized_single = serialize_title(single_svc.get_titles()[0])
+    serialized_single = serialize_title(single_svc.get_titles()[0], single_svc)
     assert serialized_single["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/single-ep/800x450.jpg"
     assert serialized_single["series_cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/single-show/800x1200.jpg"
 

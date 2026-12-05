@@ -1971,7 +1971,7 @@ def test_artwork_is_populated_across_search_movie_series_and_single_video() -> N
         region_config=region_config,
         endpoints=endpoints,
     )
-    assert serialize_title(movie_svc.get_titles()[0])["cover_url"] == (
+    assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://wwwimage-intl.pplusstatic.com/base/files/movie_asset/movie-poster.jpg"
     )
 
@@ -2000,7 +2000,7 @@ def test_artwork_is_populated_across_search_movie_series_and_single_video() -> N
         region_config=region_config,
         endpoints=endpoints,
     )
-    serialized_ep = serialize_title(video_svc.get_titles()[0])
+    serialized_ep = serialize_title(video_svc.get_titles()[0], video_svc)
     assert serialized_ep["cover_url"] == "https://thumbnails.cbsig.net/ep1-still.jpg"
     assert serialized_ep["series_cover_url"] == (
         "https://wwwimage-intl.pplusstatic.com/base/files/show_asset/snw-poster.jpg"
