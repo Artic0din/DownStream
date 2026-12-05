@@ -1326,6 +1326,27 @@ def test_every_icon_the_page_names_is_served_before_login(tmp_path, monkeypatch)
     assert all(body == (STATIC / path.lstrip("/")).read_bytes() for path, (_, _, body) in served.items())
 
 
+def test_the_logo_the_sign_in_screen_draws_is_served_before_login(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    web.reset_password("a-password")
+    masks = re.findall(r"mask: url\(\.\.(/[^)]+)\)", (STATIC / "css" / "app.css").read_text())  # ../: from /css/ to the root
+    assert masks == ["/wordmark.svg"]
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            r = await client.get(masks[0])
+            return r.status, r.content_type, await r.read()
+
+    status, kind, body = asyncio.run(go())
+    assert (status, kind) == (200, "image/svg+xml")
+    assert body == (STATIC / masks[0].lstrip("/")).read_bytes() and b"<path " in body  # the file itself, with a shape in it
+
+
 def test_a_service_is_named_as_people_know_it():
     from unshacklarr.web import service_name
     name = lambda tag, help_="", url="": service_name({"tag": tag, "help": help_, "url": url})
