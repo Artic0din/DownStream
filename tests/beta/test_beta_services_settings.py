@@ -105,7 +105,7 @@ def test_a_refused_save_keeps_the_edits_and_says_why(downstream, tmp_path, page:
     sonarr = page.get_by_role("region", name="Sonarr")
     sonarr.get_by_label("URL").fill("http://sonarr.elsewhere.test:8989")  # its key belongs to the old address
     page.get_by_role("button", name="Save").click()
-    refusal = page.get_by_text("A new Sonarr URL needs its API key too")
+    refusal = page.get_by_role("main").get_by_text("A new Sonarr URL needs its API key too")  # not the screen reader's copy
     expect(refusal).to_be_visible()
     assert server.config()["settings"]["sonarr_url"] == SONARR_URL
     expect(sonarr.get_by_label("URL")).to_have_value("http://sonarr.elsewhere.test:8989")
