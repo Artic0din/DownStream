@@ -921,13 +921,14 @@ def probe_attempt(child: jobs.JobChild, backend_name: str | None = None) -> jobs
     return observe_attempt(record, child.attempt_job_id)
 
 
-def pause_job(batch: str, pause: bool) -> None:
-    """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity."""
+def pause_job(batch: str, pause: bool, reason: jobs.FailureClassification | None = None) -> None:
+    """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity, with why when it
+    paused itself (reason, kept in jobs.json until it is resumed)."""
     with jobs_lock:
         store = job_store()
         job = store.get_job(batch)
         if job and job.state in jobs.ACTIVE_JOB_STATES:
-            store.set_job_paused(batch, pause)
+            store.set_job_paused(batch, pause, reason=reason)
         (paused_jobs.add if pause or pause_all_active else paused_jobs.discard)(batch)
         for card in list(waiting.values()):
             if card.get("batch") == batch:
@@ -938,20 +939,13 @@ def pause_job(batch: str, pause: bool) -> None:
         slots.notify_all()
 
 
-def pause_reason(job: jobs.DownstreamJob) -> dict[str, str] | None:
-    """Why a paused job paused itself: the shared failure (the proxy, access, the CDM, the folder) of the episode that
-    ran last, which the episodes after it would meet too. None while it runs, and once an episode ran after it."""
-    ran = [child.failure for child in job.children if child.state not in ("waiting", "cancelled")]
-    failure = ran[-1] if ran else None
-    return {"scope": failure.scope, "code": failure.code} if job.state == "paused" and failure and failure.scope == "shared" else None
-
-
 def queued_cards() -> list[dict]:
     """The episodes waiting their turn; those of a job that paused itself say why (pause), as jobs.json has it."""
     cards = list(waiting.values())
     held = {card["batch"] for card in cards if card.get("paused") and card.get("batch")}
     try:
-        reasons = {job.id: why for job in job_store().load() if job.id in held and (why := pause_reason(job))} if held else {}
+        reasons = {job.id: {"scope": why.scope, "code": why.code} for job in (job_store().load() if held else ())
+                   if job.id in held and (why := job.pause_reason)}  # Resume takes it away
     except jobs.JobStoreError as error:  # unreadable: the queue is shown without its reasons
         print(no_credentials(error), flush=True)
         reasons = {}
@@ -2105,7 +2099,7 @@ class EpisodeRun:
                 if hold_siblings:
                     paused_jobs.add(batch)
             if hold_siblings:
-                pause_job(batch, True)
+                pause_job(batch, True, failure)
 
     def finish(self, outcome: str, cause: str = "", detail: str = "", *, auth_failed: bool = False) -> None:
         if asked := self.card.pop("prompt", None):  # failed or stopped mid-question: nobody can answer it now
@@ -6171,7 +6165,7 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
 
                 if error and batch and PROXY_DOWN.search(cause or "") and batch not in paused_jobs:
                     # the proxy failed on every try: its job waits for it to be fixed instead of failing all the rest
-                    pause_job(batch, True)
+                    pause_job(batch, True, jobs.FailureClassification("shared", "proxy"))
                     run.say(f"\r\n\x1b[33m{label}: the proxy failed {PROXY_RETRIES + 1} times: the job is paused. Resume it once the proxy works\x1b[0m")
                     notify(settings, "warning", f"Job paused: the proxy failed ({ep['series']['title']})",
                            f"{cause[:200]}\nFix the proxy, then resume the job in Activity and retry this episode.")

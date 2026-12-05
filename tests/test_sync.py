@@ -7023,9 +7023,10 @@ def test_a_job_pauses_when_its_proxy_keeps_failing(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "download_request", lambda show, config, sx, out, *a, **k: {"service": "RTLP", "title_id": "t", "wanted": [sx], "output_dir": str(out)})
     monkeypatch.setattr(sync, "notify", lambda settings, level, title, message, **k: said.append(title))
-    monkeypatch.setattr(sync, "pause_job", lambda batch, pause: paused.append((batch, pause)))  # not a real pause: the test would wait
+    monkeypatch.setattr(sync, "pause_job", lambda batch, pause, reason=None: paused.append((batch, pause, reason)))  # not a real pause: the test would wait
     sync.sync(sync.read_file(), {}, [episode(111, 2, n) for n in (5, 6)], manual=True, kind="manual")
-    assert paused and paused[0][1] is True and any("Job paused: the proxy failed" in t for t in said)
+    assert paused and paused[0][1:] == (True, sync.jobs.FailureClassification("shared", "proxy"))
+    assert any("Job paused: the proxy failed" in t for t in said)
 
 
 def test_a_video_track_says_its_codec(tmp_path, monkeypatch):
@@ -9420,6 +9421,49 @@ def test_an_episode_added_to_a_job_that_paused_itself_says_why(tmp_path, monkeyp
     assert sync.add_to_job(PAUSED_JOB, episode(111, 2, 7), {"service": "RTLP"})
     assert queued(web)["paused"] is True
     assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_after_its_failed_episode_is_retried(tmp_path, monkeypatch):
+    from unshacklarr import web
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB)
+    run.finish("failed", "proxy check failed")  # it paused itself
+    store.retry_items(PAUSED_JOB, [items[0].id])  # Retry on E05 before Resume: E05 waits again, its failure gone
+    assert store.get_job(PAUSED_JOB).state == "paused"
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_when_a_retried_episode_fails_after_a_later_one(tmp_path, monkeypatch):
+    from unshacklarr import jobs, web
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    store.fail_child(PAUSED_JOB, items[0].id, jobs.FailureClassification("child", "manifest"))  # E05 fails on its own
+    store.start_child_attempt(PAUSED_JOB, items[1].id, "attempt-2")
+    store.complete_child(PAUSED_JOB, items[1].id)  # E06 is imported
+    store.retry_items(PAUSED_JOB, [items[0].id])
+    store.start_child_attempt(PAUSED_JOB, items[0].id, "attempt-3")  # E05 again, run after E06 though listed before it
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB)
+    run.finish("failed", "proxy check failed")  # it paused itself
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_while_its_next_episode_downloads(tmp_path, monkeypatch):
+    from unshacklarr import web
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    store.start_child_attempt(PAUSED_JOB, items[1].id, "attempt-2")  # E06 starts while E05 is imported
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB)
+    run.finish("failed", "No space left on device")  # E05's import: the folder is full, E07 would meet it too
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == {"scope": "shared", "code": "storage"}
+    store.mark_child_downloading(PAUSED_JOB, items[1].id)  # E06 goes on meanwhile
+    assert queued(web).get("pause") == {"scope": "shared", "code": "storage"}
     sync.pause_job(PAUSED_JOB, False)
 
 

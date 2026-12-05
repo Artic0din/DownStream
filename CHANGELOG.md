@@ -58,8 +58,8 @@ Every change worth knowing, newest first. The format follows
   wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
   and Settings follow in their own changes. (#449)
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
-  the queue, jobs that paused themselves and why (still said after a restart), what waits in the downloads folder to
-  import, and the history with each run's log, opened under its row on a wide window. (#452)
+  the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
+  folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)
