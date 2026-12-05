@@ -105,7 +105,7 @@ function head() {
   return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><button class="btn sync" type="button" data-sync
     ${S.syncing ? 'aria-disabled="true"' : ''}><span class="swap" aria-hidden="true">${ic('sync', on('idle'))}<span class="${on('busy')}"><span class="spin">
     </span></span>${ic('check', on('done'))}</span><span class="swap lbl"><span class="${on('idle')}">Sync Now</span><span class="${on('busy')}">Syncing</span>
-    <span class="${on('done')}">Synced</span></span></button></div>${note('sync')}${note('load')}`;
+    <span class="${on('done')}">Synced</span></span></button></div>${S.syncing ? '' : note('sync')}${note('load')}`;  // running after all: no error
 }
 const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>Now</h2></div><div class="jobs">${
@@ -221,16 +221,20 @@ function closeLog() {
 }
 
 /* ---------- The server ---------- */
-let asking = null, rerun = false;
+// The refresh out (a new object each: one asked before the screen was left, a session that ended say, is never the
+// latest), another asked meanwhile, a sync asked for and not yet answered, and the timer that takes Synced away
+let asking = null, rerun = false, posting = false, syncedTimer = 0;
 async function refresh() {
   if (asking) return void (rerun = true);
-  asking = Promise.all(['/api/runs', '/api/busy', '/api/leftovers', '/api/log'].map(path => api(path)));
+  const mine = asking = {}, latest = () => asking === mine;
   try {
-    const [runs, busyNow, waiting, log] = await asking, ended = S.syncing && !log.running;
-    Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items, syncing: log.running, synced: S.synced || ended });
+    const [runs, busyNow, waiting] = await Promise.all([api('/api/runs'), api('/api/busy'), api('/api/leftovers'),
+      api('/api/log').then(log => latest() && syncState(log))]);  // a sync shows as soon as its answer comes
+    if (!latest()) return;
+    Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items });
     delete S.err.load;
-    if (ended) setTimeout(() => { S.synced = false; draw(); }, 2000);
   } catch (e) {
+    if (!latest()) return;
     S.err.load = e.message;  // shown under the heading, or as the whole screen while nothing has loaded
   }
   asking = null;
@@ -240,7 +244,19 @@ async function refresh() {
     refresh();
   }
 }
-// One action of a row or a card: its button busy meanwhile, and the server's words under it when refused
+// Syncing while /api/log says so, then Synced for 2 s; not decided while a press of Sync Now waits for its answer
+function syncState(log) {
+  if (posting || S.syncing === log.running) return;
+  if (S.syncing) {
+    S.synced = true;
+    clearTimeout(syncedTimer);
+    syncedTimer = setTimeout(() => { S.synced = false; draw(); }, 2000);
+  }
+  S.syncing = log.running;
+  draw();
+}
+// One action of a row or a card: its button busy meanwhile, and the server's words under it when refused. A row still
+// there afterwards (the same question asked again, a job held by Pause All, a refresh refused) gives its button back.
 const act = (button, label, key, call) => busy(button, label, async () => {
   try {
     await call();
@@ -252,14 +268,20 @@ const act = (button, label, key, call) => busy(button, label, async () => {
   }
   delete S.err[key];
   await refresh();
+  if (button.isConnected) return LATE;
 });
 async function sync() {
   delete S.err.sync;
-  // 409: one is running already, which is what was asked for
-  await api('/api/sync', {}).catch(e => e.status === 409 || (S.err.sync = e.message));
-  S.syncing = !S.err.sync;
+  posting = S.syncing = true;  // from the press: a second press asks for nothing
   draw();
-  say(S.err.sync || 'Syncing');
+  // 409: one is running already, which is what was asked for. Any answer, or none, is checked against /api/log.
+  const error = await api('/api/sync', {}).then(() => null, e => e.status === 409 ? null : e);
+  posting = false;
+  S.syncing = !error;
+  if (error) S.err.sync = error.message;
+  await refresh();
+  draw();
+  say(S.syncing ? 'Syncing' : S.err.sync);
 }
 function onClick(e) {
   const b = e.target.closest('button'), d = b?.dataset ?? {};
@@ -288,10 +310,9 @@ export function render(main, p) {
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
   S.state ??= api('/api/state').then(state => {  // service names and series art: without them, the tags and plain tiles show
-    S.names = state.service_names;
-    S.art = Object.fromEntries(state.series.map(s => [s.tvdbId, s]));
+    Object.assign(S, { names: state.service_names, art: Object.fromEntries(state.series.map(s => [s.tvdbId, s])), state: true });
     draw();
-  }, () => {});
+  }, () => { S.state = null; });  // refused: asked again on the next visit
   refresh();
   const stopLive = live(cards => {
     const changed = cards.map(c => c.id).join() !== S.live.map(c => c.id).join();
@@ -301,6 +322,11 @@ export function render(main, p) {
   const tick = setInterval(() => (S.syncing || S.live.length) && refresh(), 5000);  // approvals and a sync's end have no stream
   return () => {
     root = null;
+    asking = null;  // what is still out is not the next visit's: it asks afresh
+    rerun = posting = false;
+    if (S.state !== true) S.state = null;
+    clearTimeout(syncedTimer);
+    S.synced = false;
     stopLive();
     clearInterval(tick);
     closeLog();

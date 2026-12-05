@@ -6,7 +6,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from beta_harness import assert_accessible, configured, seed_downloads
+from beta_harness import FAILED_RUN, HEADERS, PASSWORD, assert_accessible, configured, seed_downloads
 
 DOWNLOADING = "This episode is downloading now: try again once it is done"  # web.py leftovers, 409
 APPROVAL = "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234"  # an older core, as sync.py approval_from_job
@@ -119,3 +119,98 @@ def test_sync_now_shows_a_sync_running_until_it_ends(downstream, tmp_path, scree
     answer(screen, "log", {"running": False, "updated": None})  # the newest route answers first
     expect(screen.get_by_role("button", name="Synced")).to_be_visible(timeout=10_000)
     expect(screen.get_by_role("button", name="Sync Now")).to_be_visible(timeout=10_000)
+
+
+# ---------- What the screen does when an answer is not what it expects ----------
+ASKING = {**LIVE[0], "prompt": {"id": "p1", "text": "Enter the 6-digit code sent to your phone", "service": "ATVP", "run": LIVE[0]["id"]}}
+FAILED = {**EPISODE, "id": FAILED_RUN, "sxxeyy": "S01E03", "outcome": "failed", "episodeId": 1003, "cause": "session expired",
+          "ended": "2026-12-05T09:01:00+00:00"}
+
+
+@pytest.fixture
+def wide(page: Page) -> Page:
+    """The page at a desktop's width, for what does not change with it."""
+    page.set_viewport_size({"width": 1280, "height": 800})
+    return page
+
+
+def streams(page: Page, cards: list) -> None:
+    """The live stream sends these downloads."""
+    page.route(re.compile(r"/api/runs/live$"), lambda route: route.fulfill(body=f"data: {json.dumps(cards)}\n\n", content_type="text/event-stream"))
+
+
+def test_after_signing_in_again_downloads_loads_its_rows_and_names(downstream, tmp_path, wide):
+    streams(wide, [ASKING])
+    downloads(downstream, tmp_path, wide, "#/settings", seed=True)
+    expect(wide.get_by_role("heading", level=1)).to_be_visible()
+    wide.context.clear_cookies()  # the session ends: Downloads' first requests are refused, and the page goes to sign-in
+    wide.get_by_role("navigation").first.get_by_role("link", name=re.compile("^Downloads")).click()
+    wide.get_by_label("Password").fill(PASSWORD)
+    wide.get_by_role("button", name="Sign In").click()
+    expect(wide.get_by_role("heading", name="History")).to_be_visible()
+    expect(wide.get_by_role("button", name="Import Harbor Lights S01E02")).to_be_visible()
+    expect(wide.get_by_role("region", name=ASKING["prompt"]["text"]).get_by_text("Apple TV+")).to_be_visible()  # the service's name
+
+
+def test_an_answer_sent_to_a_question_asked_again_gives_its_button_back(downstream, tmp_path, wide):
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING])
+    answer(wide, r"runs/[^/]+/input", {"sent": True})
+    downloads(downstream, tmp_path, wide)
+    wide.get_by_role("textbox", name=ASKING["prompt"]["text"]).fill("111111")
+    wide.get_by_role("button", name="Send").click()
+    send = wide.locator("form[data-answer] button")
+    expect(send).to_have_text("Send")
+    expect(send).not_to_have_attribute("aria-busy", "true")
+
+
+def test_a_press_of_sync_now_sends_one_sync(downstream, tmp_path, wide):
+    quiet(wide)
+    posted = []
+    wide.route(re.compile(r"/api/sync$"), lambda route: posted.append(route))  # answered below
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    wide.get_by_role("button", name="Sync Now").click()
+    syncing = wide.get_by_role("button", name="Syncing")
+    expect(syncing).to_have_attribute("aria-disabled", "true")
+    syncing.click(force=True)
+    wide.wait_for_timeout(300)
+    assert len(posted) == 1
+    answer(wide, "log", {"running": True, "updated": None})
+    posted[0].fulfill(content_type="application/json", body=json.dumps({"running": True}))
+    expect(syncing).to_be_visible()
+
+
+def test_a_sync_running_shows_before_the_rest_has_loaded(downstream, tmp_path, wide):
+    quiet(wide)
+    answer(wide, "log", {"running": True, "updated": None})
+    wide.route(re.compile(r"/api/runs$"), lambda route: None)  # never answers
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+
+
+def test_a_sync_whose_answer_was_lost_shows_it_running(downstream, tmp_path, wide):
+    quiet(wide)
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    wide.route(re.compile(r"/api/sync$"), lambda route: route.abort())  # it started, but its answer never came back
+    answer(wide, "log", {"running": True, "updated": None})
+    wide.get_by_role("button", name="Sync Now").click()
+    expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+    wide.wait_for_timeout(300)
+    expect(wide.get_by_text("DownStream stopped answering")).to_have_count(0)
+
+
+def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstream, tmp_path, wide):
+    server = downstream(configured(tmp_path))
+    server.log_in(wide)
+    wide.goto(f"{server.url}/#/downloads")
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    wide.wait_for_timeout(1_000)
+    server.web.run_sync(kind="auto")  # the schedule's sync: E04, aired 3 days ago, is missing
+    wide.request.post(f"{server.url}/api/download", data={"episodeIds": [1003]}, headers=HEADERS)  # another client asks for E03
+    expect(wide.get_by_role("button", name="Syncing")).to_be_visible(timeout=10_000)  # heard of through the runs it started
+    expect(wide.get_by_role("main")).to_contain_text("S01E03", timeout=10_000)
+    expect(wide.get_by_role("main")).to_contain_text("S01E04", timeout=10_000)
+
+
