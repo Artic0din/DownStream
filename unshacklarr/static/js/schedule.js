@@ -72,7 +72,7 @@ function week(cal, sch, start, thisWeek) {
 
 export function render(root) {
   const today = key(Date.now());
-  let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), gone = false;
+  let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), last = new Map(), gone = false;
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Schedule</h1><button class="btn" type="button" data-sheet disabled>
     Hidden <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
     <button class="icon-btn" type="button" data-week="-1" aria-label="Earlier Week">${ic('back', 'b')}</button><span class="pg num" aria-live="polite" data-span></span>
@@ -108,18 +108,23 @@ export function render(root) {
     }
     if (mine === asked && !gone) draw();
   }
-  // Each switch is saved at once, one save at a time in the order asked, so the last answer is how it is saved. Each
-  // answer puts the switch as saved; a refusal's words show under the list
+  // Each switch is saved at once, one save at a time in the order asked, so the last answer is how it is saved. The
+  // answer to a switch's last save puts it as saved, in the sheet open now (it may be drawn again since); a refusal's
+  // words show under the list
   function hide(input) {
-    const tvdbId = +input.dataset.tvdb, hidden = !input.checked, form = input.form;
-    form.querySelector('#sheet-err')?.remove();
+    const tvdbId = +input.dataset.tvdb, hidden = !input.checked, mine = (last.get(tvdbId) || 0) + 1;
+    last.set(tvdbId, mine);
+    input.form.querySelector('#sheet-err')?.remove();
     saving = saving.then(async () => {
       const error = await api('/api/hidden', { tvdbId, hidden }).then(list => { S.config.hidden_series = list; }, e => e);
       if (gone) return;
-      input.checked = !S.config.hidden_series.includes(tvdbId);
-      form.querySelector('#sheet-err')?.remove();
-      if (error) form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
-      else if (data) draw();
+      if (!error && data) draw();
+      if (mine !== last.get(tvdbId)) return;  // a later save of this switch has its say
+      const now = document.querySelector(`dialog.sheet input[data-tvdb="${tvdbId}"]`), form = now?.form;
+      if (now) now.checked = !S.config.hidden_series.includes(tvdbId);
+      form?.querySelector('#sheet-err')?.remove();
+      if (error && form?.closest('dialog').open) form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
+      else if (error) say(error.message);
     });
   }
   function shown() {

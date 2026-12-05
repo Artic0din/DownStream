@@ -167,3 +167,58 @@ def test_a_hide_refused_after_later_ones_were_asked_leaves_the_switch_as_saved(d
     assert answers == [500, 200, 200]  # one at a time, in the order asked
     assert server.config().get("hidden_series") == [900002]
     expect(switch).not_to_be_checked()
+
+
+def held_saves(page: Page) -> list:
+    """Every POST /api/hidden, held until the test lets it through."""
+    held = []
+    page.route(re.compile(r"/api/hidden$"), lambda route: held.append(route))
+    return held
+
+
+def sent(page: Page, held: list, n: int) -> None:
+    for _ in range(150):
+        if len(held) >= n:
+            return
+        page.wait_for_timeout(20)
+    raise AssertionError(f"{len(held)} of {n} saves sent")
+
+
+def test_a_click_while_an_earlier_save_answers_still_toggles_the_switch(downstream, tmp_path, screen):
+    held = held_saves(screen)
+    server = schedule(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="Next Sync")).to_be_visible()
+    screen.get_by_role("button", name=re.compile(r"^Hidden")).click()
+    switch = screen.get_by_role("dialog", name="Shown in Schedule").get_by_role("switch", name="The Long Field")
+    switch.click()  # hidden
+    switch.click()  # shown, waiting behind the first save
+    sent(screen, held, 1)
+    held[0].continue_()
+    sent(screen, held, 2)
+    expect(switch).to_be_checked()  # as last asked, not as the first save left it
+    switch.click()  # hidden
+    held[1].continue_()
+    sent(screen, held, 3)
+    held[2].continue_()
+    wait_until(lambda: server.config().get("hidden_series") == [900002])
+    expect(switch).not_to_be_checked()
+
+
+def test_a_save_answered_after_the_sheet_is_opened_again_shows_in_it(downstream, tmp_path, screen):
+    held = held_saves(screen)
+    server = schedule(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="Next Sync")).to_be_visible()
+    hidden = screen.get_by_role("button", name=re.compile(r"^Hidden"))
+    hidden.click()
+    shown = screen.get_by_role("dialog", name="Shown in Schedule")
+    shown.get_by_role("switch", name="The Long Field").click()
+    sent(screen, held, 1)
+    shown.get_by_role("button", name="Done").click()
+    hidden.click()
+    held[0].continue_()
+    wait_until(lambda: server.config().get("hidden_series") == [900002])
+    expect(shown.get_by_role("switch", name="The Long Field")).not_to_be_checked()
+    shown.get_by_role("switch", name="Harbor Lights").click()
+    sent(screen, held, 2)
+    held[1].fulfill(status=500, body="config.yaml can't be written", content_type="text/plain")
+    expect(shown.get_by_role("alert")).to_have_text("config.yaml can't be written")
