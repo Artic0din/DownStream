@@ -8,6 +8,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Security
 
+- **cryptography 51.0.0.** Its wheels carry OpenSSL 4.1.1, which includes the December 2026 security fixes.
+  The app uses cryptography for push notifications and offsite backups.
 - **Error messages drop the query of every web address.** A signed media link such as `seg.mp4?hdnea=…` reached the
   run history, the inbox and notifications. Sign-in and device approval links keep theirs.
 - **Signing in through a reverse proxy is changed with the password only.** A session alone could turn it on for any
