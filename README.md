@@ -578,10 +578,10 @@ DOWNSTREAM_DATA=/tmp/downstream uv run downstream
 ```
 
 The page starts at `unshacklarr/static/index.html`, with no framework and no build step.
-Its style is `static/css/app.css` and its script `static/js/app.js`;
+Its style is `static/css/app.css`, with a screen's own rules in `static/css/<screen>.css`, and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
 `#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
-which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
+which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs, and `ask(ids)`, which asks for downloads as Catch-Up does too.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 It imports what it shares from `app`:
 
