@@ -2,7 +2,8 @@
 # to GitHub's container registry as ghcr.io/<owner>/downstream:latest and :<commit> (and the same under
 # ghcr.io/<owner>/unshacklarr, the name before the rename). A version tag
 # (v0.2.0) puts :0.2.0 on the image main built for that commit (tools/ci/retag.sh), built only if
-# there is none, then its GitHub release is made, its notes from CHANGELOG.md. No secret to add:
+# there is none, then its GitHub release is made, its notes from CHANGELOG.md. The beta UI's branch
+# (feat/beta-ui-rebuild) is pushed as :beta and :<commit>, never :latest. No secret to add:
 # the workflow's own token may write packages and releases.
 name: CI
 on:
@@ -30,7 +31,7 @@ jobs:
 
   image:
     needs: test
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/beta-ui-rebuild' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -46,7 +47,9 @@ jobs:
           for image in "$owner/downstream" "$owner/unshacklarr"; do
             case "$GITHUB_REF" in
               refs/tags/v*) tags="$tags,$image:${GITHUB_REF#refs/tags/v}" ;;  # a release: its version only
-              *) tags="$tags,$image:latest,$image:${GITHUB_SHA::12}" ;;
+              refs/heads/feat/beta-ui-rebuild) tags="$tags,$image:beta,$image:${GITHUB_SHA::12}" ;;  # the beta UI: never :latest
+              refs/heads/main) tags="$tags,$image:latest,$image:${GITHUB_SHA::12}" ;;
+              *) echo "No image tags for $GITHUB_REF" >&2; exit 1 ;;  # the job's `if` ignores case, this does not: a ref that is none of these
             esac
           done
           case "$GITHUB_REF" in refs/tags/v*) echo "release=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT" ;; esac
