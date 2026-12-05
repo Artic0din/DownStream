@@ -162,6 +162,7 @@ def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
+    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
     screen.get_by_role("link", name=re.compile("Harbor Lights")).click()
     screen.get_by_role("link", name="All Episodes").click()
     expect(heading(screen, "Episodes")).to_be_visible()

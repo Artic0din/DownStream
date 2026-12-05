@@ -309,6 +309,24 @@ def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstrea
     expect(wide.get_by_role("main")).to_contain_text("S01E04", timeout=10_000)
 
 
+def test_a_queued_episode_can_be_taken_out_of_the_queue(downstream, tmp_path, screen):
+    queued = {**EPISODE, "id": "waiting-2004", "sxxeyy": "S02E04", "waiting": True, "episodeId": 2004, "batch": "job-2", "outcome": "running"}
+    asked = []
+    answer(screen, "runs", [queued])
+
+    def remove(route):
+        asked.append(route.request.url)
+        answer(screen, "runs", [])  # taken out: the server's list no longer has it
+        route.fulfill(content_type="application/json", body="{}")
+    screen.route(re.compile(r"/api/queue/\d+/remove"), remove)
+    downloads(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="Queued")).to_be_visible()
+    assert_accessible(screen)
+    screen.get_by_role("button", name="Remove Harbor Lights S02E04 from the queue").click()
+    expect(screen.get_by_role("heading", name="Queued")).to_have_count(0)
+    assert [url.split("/api/")[1] for url in asked] == ["queue/2004/remove"]
+
+
 def test_the_steps_after_a_download_and_a_question_for_digits(downstream, tmp_path, wide):
     joining = {**LIVE[1], "parts": None}  # add_audio: one part, so none counted
     muxing = {**LIVE[2], "live": {"phase": "muxing"}, "mux": {"done": 1_050_000_000, "total": 1_000_000_000}}  # mkvmerge's count ran over
