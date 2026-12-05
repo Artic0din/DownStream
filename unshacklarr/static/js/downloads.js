@@ -145,7 +145,7 @@ function logScreen(h) {  // none: still loading, or a run no longer kept (folded
 }
 const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div class="group">${leftoverRows()}</div>`
   : S.runs ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
-const narrow = () => root.closest('.app').clientWidth < 800;
+const narrow = () => root?.closest('.app').clientWidth < 800;  // no root: the screen was left before an answer came
 function view() {
   const pushed = params.view === 'waiting' ? 'Waiting to Import' : params.run && narrow() ? 'Log' : '';
   if (!S.runs && S.err.load) return (pushed ? back : '') + failed(pushed || 'Downloads', 'Can’t Load Downloads', S.err.load);
@@ -299,7 +299,8 @@ async function sync() {
 }
 function onClick(e) {
   const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {};
-  if (link && !narrow()) {  // wide: the run's log opens or closes under its row, in place; the address follows
+  // wide: the run's log opens or closes under its row, in place, and the address follows; a modified click opens a tab
+  if (link && !narrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
     history.replaceState(null, '', link.hash);
     params = { run: link.hash.split('/log/')[1] };

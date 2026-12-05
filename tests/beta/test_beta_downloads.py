@@ -209,6 +209,10 @@ def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wid
     expect(row).to_be_focused()
     assert wide.evaluate("location.hash") == "#/downloads"
     expect(field).to_have_value("4815")
+    with wide.context.expect_page() as tab:  # a modified click still opens the log in a tab of its own
+        row.click(modifiers=["ControlOrMeta"])
+    assert tab.value.url.endswith(f"#/downloads/log/{FAILED_RUN}")
+    assert wide.evaluate("location.hash") == "#/downloads"
 
 
 @pytest.mark.parametrize("where", ["#/downloads/waiting", f"#/downloads/log/{FAILED_RUN}"], ids=["waiting", "log"])
@@ -237,6 +241,24 @@ def test_a_retry_from_a_phones_log_goes_back_to_downloads(downstream, tmp_path, 
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     expect(page.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
     assert page.evaluate("location.hash") == "#/downloads"
+
+
+def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    held = []
+    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    answer(page, "runs", [FAILED])
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
+    page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    page.evaluate("location.hash = '#/'")  # left before the server answers
+    page.wait_for_function("document.title.startsWith('Series')")
+    assert held, "the retry was not asked"
+    held[0].fulfill(content_type="application/json", body="{}")
+    page.wait_for_timeout(300)
+    assert page.evaluate("location.hash") == "#/series"  # not pulled back to Downloads
+    page.evaluate("location.hash = '#/downloads'")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))).to_be_visible()
+    expect(page.get_by_role("main")).not_to_contain_text("null")
 
 
 def test_the_log_of_a_run_no_longer_kept_says_so(downstream, tmp_path, page):
