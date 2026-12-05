@@ -15,7 +15,7 @@ from beta_harness import (API_KEY, CONNECTIONS, HEADERS, JOB_PROMPT, MOVED_DOWNL
                           OVERWRITTEN, PASSWORD,
                           SETUP_CODE, SIGN_IN_PROMPT, SONARR_KEY, SONARR_URL, UNSHACKLE_KEY, UNSHACKLE_URL,
                           WAITING_TO_DELETE, WAITING_TO_IMPORT, assert_accessible, configured, connections, jobs_for,
-                          save_config, seed_downloads, wait_until)
+                          save_config, seed_downloads, seed_history, wait_until)
 
 
 def pending(issue: int, what: str):
@@ -327,4 +327,29 @@ def test_7_settings(downstream, tmp_path, screen):
     wait_until(lambda: 900001 in server.config()["series"])  # back, as the backup has it
     assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
     expect(screen.get_by_role("dialog")).to_be_hidden()  # closed once the restored settings show: a scan mid-fade fails
+    assert_accessible(screen)
+
+
+@pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
+def test_8_catch_up_and_stats(downstream, tmp_path, screen):
+    seed_history(tmp_path)
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/downloads/catchup")  # its ways in are the navigation's (#488)
+    expect(heading(screen, "Catch-Up")).to_be_visible()
+    screen.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
+    expect(screen.get_by_role("checkbox", name=re.compile("Episode 3"))).to_have_count(0)  # aired 20 days ago
+    screen.get_by_role("checkbox", name=re.compile("^Harbor Lights Episode 4 S01E04")).check()
+    expect(screen.get_by_text("1 Selected")).to_be_visible()
+    with screen.expect_request(re.compile(r"/api/download$")) as asked:
+        screen.get_by_role("button", name="Download").click()
+    assert asked.value.post_data_json == {"episodeIds": [1004]}
+    expect(screen.locator("#live")).to_have_text("1 episode queued")
+    expect(screen.get_by_role("checkbox", name=re.compile("Episode 4"))).to_have_count(0)  # queued: not offered again
+    wait_until(lambda: jobs_for(server, "S01E04"), 15)
+    assert_accessible(screen)
+    screen.goto(f"{server.url}/#/downloads/stats")
+    expect(heading(screen, "Stats")).to_be_visible()
+    expect(screen.get_by_role("region", name="Last 30 Days")).to_contain_text("75%")
+    expect(screen.get_by_role("region", name="By Service").get_by_role("row", name=re.compile(r"^Apple TV\+"))).to_be_visible()
     assert_accessible(screen)

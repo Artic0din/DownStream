@@ -15,7 +15,7 @@ from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, PASTED_TITLE, 
 
 STATIC = Path(unshacklarr.__file__).parent / "static"
 OWN_CODE = {".html", ".css", ".js", ".json"}  # as #447 counts; the catalogs it deletes count until then
-MAX_LINES = 2_650  # the kit and the four core sets of screens, as #447 adds them up; a later screen brings its own lines there
+MAX_LINES = 2_859  # the kit and the four core sets of screens, as #447 adds them up, and Catch-Up and Stats (#461, 235)
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
 MAX_FIRST_LOAD = 100 * 1024
 

@@ -16,7 +16,8 @@ const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads',
   ['#/services', 'Services', 'key'], ['#/settings', 'Settings', 'gear']];
 // Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
 const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
-  [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'],
+  [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'], [/^#\/downloads\/catchup$/, 'Downloads', 'catchup.js'],
+  [/^#\/downloads\/stats$/, 'Downloads', 'stats.js'], [/^#\/services$/, 'Services', 'services.js'],
   [/^#\/settings$/, 'Settings', 'settings.js']];
 
 /* ---------- Markup ---------- */

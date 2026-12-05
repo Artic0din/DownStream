@@ -534,3 +534,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 }
 @container main (min-width: 920px) { .cols .ep { grid-template-columns: 160px minmax(0, 1fr) auto; } }
 @media (prefers-reduced-motion: reduce) { .line i, .poster { transition: none; } .tile:active .poster { scale: none; } }
+
+/* A screen pushed from Downloads: wide, its back is the sidebar's, so its title sits where a section's does */
+@container app (min-width: 800px) { .navrow.narrow-only + .titlebar { padding-top: var(--s8); } }

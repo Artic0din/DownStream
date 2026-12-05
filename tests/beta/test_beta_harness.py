@@ -9,7 +9,7 @@ from beta_harness import (API_KEY, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LO
                           MOVED_DOWNLOADS, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
                           UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, configured, connections,
-                          jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
+                          jobs_for, leaves, rich, save_config, seed_downloads, seed_history, wait_until)
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
@@ -225,6 +225,26 @@ def test_path_7_settings(downstream, tmp_path, page):
     assert 900001 not in yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"]
     assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
     assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
+
+
+def test_path_8_catch_up_and_stats(downstream, tmp_path, page):
+    seed_history(tmp_path)
+    config = configured(tmp_path)
+    config["series"][900002] = {"service": "ATVP", "title": "https://tv.apple.com/show/the-long-field"}
+    server = downstream(config)
+    server.log_in(page)
+    missing = lambda days="": [(m["series"], m["sxxeyy"]) for m in page.request.get(f"{server.url}/api/missing?days={days}").json()["items"]]  # noqa: E731
+    # oldest first, of both managed series; aired within 7 days, only the E04s
+    assert missing() == [("Harbor Lights", "S01E03"), ("The Long Field", "S01E03"), ("Harbor Lights", "S01E04"), ("The Long Field", "S01E04")]
+    assert missing(7) == [("Harbor Lights", "S01E04"), ("The Long Field", "S01E04")]
+    stats = page.request.get(f"{server.url}/api/stats").json()
+    assert stats["month"] == {"downloaded": 3, "failed": 1, "kept": 0, "success": 75, "average": 400}
+    assert [(v["service"], v["downloaded"], v["failed"], v["success"], v["average"]) for v in stats["services"]] == [
+        ("ATVP", 4, 0, 100, 345), ("DSNP", 0, 1, 0, None)]
+    assert len(stats["weeks"]) == 8 and stats["since"]
+    r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1004]}, headers=HEADERS)  # the picked ones, together
+    assert r.ok, r.text()
+    wait_until(lambda: jobs_for(server, "S01E04"), 15)
 
 
 def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):

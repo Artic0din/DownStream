@@ -70,6 +70,9 @@ Every change worth knowing, newest first. The format follows
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
   the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
   folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
+- **Catch-Up and Stats in the new interface.** Catch-Up lists the missing episodes of the managed series by series,
+  aired in the last 7, 30 or 90 days or ever, to pick and download together; a refusal says why and keeps the
+  selection. Stats adds up the download history: the last 30 days, eight weeks, and each service. (#461)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)
