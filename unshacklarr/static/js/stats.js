@@ -1,9 +1,6 @@
 // Stats (#461): what the download history adds up to (GET /api/stats): the last 30 days, eight weeks, and each service.
 import { S, api, day, empty, esc, failed, ic, paint, skeleton, state, svc, when } from 'app';
 
-// shortcut: the module adds its own stylesheet until the shell loads it with the module (#488); dropped at that merge
-await new Promise(done => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/css/stats.css', onload: done, onerror: done })));
-
 const back = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const head = `${back}<div class="titlebar"><h1 class="large" id="view-h">Stats</h1></div>`;
 const dur = s => s == null ? '—' : s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`;

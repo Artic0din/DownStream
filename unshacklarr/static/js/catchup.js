@@ -3,9 +3,6 @@
 import { S, api, busy, day, empty, esc, failed, glyph, ic, img, LATE, paint, say, skeleton, state } from 'app';
 import { amb, ask, fill, liveRuns, plural } from './series.js';
 
-// shortcut: the module adds its own stylesheet until the shell loads it with the module (#488); dropped at that merge
-await new Promise(done => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/css/catchup.css', onload: done, onerror: done })));
-
 const DAYS = [['', 'All Time'], ['7', 'Last 7 Days'], ['30', 'Last 30 Days'], ['90', 'Last 90 Days']];
 const back = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const bar = `<div class="selbar material" role="toolbar" aria-label="Selection"><span data-count role="status">Select Episodes</span>
