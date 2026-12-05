@@ -83,6 +83,9 @@ Every change worth knowing, newest first. The format follows
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
   the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
   folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
+- **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
+  and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
+  and the series hidden from the Schedule, shown again with one switch. (#460)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)

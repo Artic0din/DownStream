@@ -8,10 +8,10 @@ from datetime import datetime, timedelta, timezone
 import yaml
 
 from beta_harness import (API_KEY, CONNECTIONS, DAV_URL, FREED, LOG_LINE, offsite, tooled, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
-                          MOVED_DOWNLOADS, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
+                          MOVED_DOWNLOADS, NOW, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
-                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, ask_audio, configured, connections,
-                          jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
+                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, ask_audio, configured,
+                          connections, jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
@@ -252,6 +252,26 @@ def test_path_7_settings(downstream, tmp_path, page):
     assert 900001 not in yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"]
     assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
     assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
+
+
+def test_path_schedule(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    airing_this_week(server.sonarr)
+    server.log_in(page)
+    start = (NOW - timedelta(days=2)).date().isoformat()  # the page asks from two days before its week, for 24 days
+    week = page.request.get(f"{server.url}/api/calendar?start={start}&days=24").json()
+    found = {(e["series"], e["sxxeyy"]): e for e in week}
+    assert found["Harbor Lights", "S01E06"]["managed"] and not found["Harbor Lights", "S01E06"]["hasFile"]  # Up Next
+    assert not found["The Long Field", "S01E06"]["managed"]  # Not Managed
+    assert found["Harbor Lights", "S01E07"]["finale"] == "season"
+    late = page.request.get(f"{server.url}/api/schedule").json()
+    assert late["nextSync"] and [(e["series"], e["sxxeyy"], e["run"]) for e in late["missing"]] == [("Harbor Lights", "S01E04", None)]
+
+    r = page.request.post(f"{server.url}/api/hidden", data={"tvdbId": 900002, "hidden": True}, headers=HEADERS)
+    assert (r.ok, r.json(), server.config()["hidden_series"]) == (True, [900002], [900002])  # saved at once
+    assert page.request.get(f"{server.url}/api/state").json()["config"]["hidden_series"] == [900002]  # what the page reads
+    r = page.request.post(f"{server.url}/api/hidden", data={"tvdbId": 900002, "hidden": False}, headers=HEADERS)
+    assert (r.ok, server.config()["hidden_series"]) == (True, [])
 
 
 def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):

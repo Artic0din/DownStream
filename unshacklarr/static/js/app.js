@@ -20,7 +20,7 @@ const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', '
 const ROUTES = [
   [/^#\/series$/, 'Series', 'series.js'],
   [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js', 'detail.css'],
-  [/^#\/schedule$/, 'Schedule', 'schedule.js'],
+  [/^#\/schedule$/, 'Schedule', 'schedule.js', 'schedule.css'],
   [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'],
   [/^#\/downloads\/catchup$/, 'Catch-Up', 'catchup.js', 'catchup.css'],
   [/^#\/downloads\/upgrades$/, 'Upgrades', 'upgrades.js', 'upgrades.css'],
