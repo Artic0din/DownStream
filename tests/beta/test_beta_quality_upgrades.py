@@ -53,7 +53,9 @@ def test_upgrades_check_then_download_replacing_the_file(downstream, tmp_path, s
     expect(screen.get_by_text("1 Selected")).to_be_visible()
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
-    screen.get_by_role("button", name="Download").click()
+    with screen.expect_request(re.compile(r"/api/download$")) as sent:
+        screen.get_by_role("button", name="Download").click()
+    assert sent.value.post_data_json["replace"] is True  # a download that replaces the file, not one beside it
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
     expect(pick(screen, "Episode 1")).to_have_count(0)  # queued: no longer to pick
     expect(pick(screen, "Episode 2")).to_be_visible()
@@ -126,6 +128,7 @@ def test_deleting_a_ladder_in_use_says_who_stops_using_it(downstream, tmp_path, 
     dialog.get_by_role("button", name="Delete").click()
     expect(heading(page, "Quality")).to_be_visible()
     assert server.config()["settings"]["quality_ladder"] == ""
+    assert "1080p" not in [lad["name"] for lad in server.config()["quality_ladders"]]
 
 
 def test_a_ladder_refused_keeps_its_edits_under_the_servers_words(downstream, tmp_path, page):
@@ -181,12 +184,36 @@ def test_upgrades_says_what_it_did_not_check_and_why(downstream, tmp_path, page)
     assert_accessible(page)
 
 
+def test_a_season_on_a_service_with_a_ladder_is_checked(downstream, tmp_path, page):
+    config = both(upgradable(tmp_path))
+    config["settings"]["quality_ladder"] = ""
+    config["service_defaults"] = {"DSNP": {"ladder": "1080p"}}
+    config["series"][900001]["season_pages"] = {"2": {"url": "harbor-lights-2", "service": "DSNP"}}
+    opened(downstream, tmp_path, page, "downloads/upgrades", config)
+    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 1"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights "))).to_have_count(0)
+
+
 def test_upgrades_checked_with_none_found_says_so(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "downloads/upgrades")
     server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
     page.reload()
     expect(heading(page, "No Upgrades")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
+    assert_accessible(page)
+
+
+def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_path, page):
+    server = opened(downstream, tmp_path, page, "downloads/upgrades")
+    server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "stopped": True}))
+    page.reload()
+    expect(heading(page, "Check Stopped")).to_be_visible()
+    server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
+    server.web.upgrade_scan.update(errors=1)
+    page.reload()
+    expect(heading(page, "Check Incomplete")).to_be_visible()
+    expect(page.get_by_text("Some episodes couldn’t be checked.")).to_be_visible()
+    expect(heading(page, "No Upgrades")).to_have_count(0)
     assert_accessible(page)
 
 
@@ -199,6 +226,7 @@ def test_a_running_check_shows_progress_and_stops(downstream, tmp_path, page):
     assert_accessible(page)
     page.get_by_role("button", name="Stop").click()
     expect(page.get_by_text("Stopping")).to_be_visible(timeout=SLOW)
+    assert server.web.upgrade_scan["stop"] is True  # asked of the server; the check's own loop is not run here
     server.web.upgrade_scan.update(running=False, series="")
     expect(heading(page, "Not Checked Yet")).to_be_visible(timeout=SLOW)  # stopped before it found anything
 

@@ -19,8 +19,8 @@ const managed = C => (S.series || []).filter(s => C.series[s.tvdbId]?.service);
 let uid = 0;
 
 // The ladder a series downloads with, as sync.py ladder_of finds it: its own, its service's, the default; off or unknown: none
-export function ladderOf(C, tvdb) {
-  const u = C.series[tvdb] || {}, name = u.ladder || C.service_defaults[u.service]?.ladder || C.settings.quality_ladder || '';
+export function ladderOf(C, u = {}) {
+  const name = u.ladder || C.service_defaults[u.service]?.ladder || C.settings.quality_ladder || '';
   return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
 }
 function usedBy(C, name) {
@@ -74,7 +74,7 @@ function quality(C, groups) {
   const services = [...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))), series = managed(C), title = id => S.series.find(s => s.tvdbId === id)?.title ?? id;
   const svcRows = services.map(t => `<div class="cell"><span>${esc(svc(t))}</span>${inline(`Ladder for ${svc(t)}`, choices('Same as Default'),
     C.service_defaults[t]?.ladder, `data-svc="${esc(t)}"`)}</div>`).join('');
-  const serRows = series.map(s => { const u = C.series[s.tvdbId], eff = ladderOf(C, s.tvdbId);
+  const serRows = series.map(s => { const u = C.series[s.tvdbId], eff = ladderOf(C, u);
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
       <div class="ser-ctl">${inline(`Ladder for ${s.title}`, choices(`Same as ${svc(u.service)}`), u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
       type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
@@ -167,10 +167,11 @@ export function render(root, { ladder }) {
     });
     form.addEventListener('submit', e => {
       e.preventDefault();
+      form.inert = true;  // what is typed while it saves would be drawn over by the saved config
       saving(button, edits(form, C), 'Saving', () => {
         page(groups);
         say('Saved');
-      });
+      }).finally(() => { form.inert = false; });
     });
   }
 
@@ -231,10 +232,11 @@ export function render(root, { ladder }) {
       e.preventDefault();
       if (button.disabled) return;
       const mine = { ...was, name: name(), steps: steps.map(norm) }, ladders = fresh ? [...C.quality_ladders, mine] : C.quality_ladders.map((l, k) => k === i ? mine : l);
+      form.inert = true;
       saving(button, { ...(fresh || mine.name === was.name ? {} : renamed(C, was.name, mine.name)), quality_ladders: ladders }, 'Saving', () => {
         location.hash = '#/settings/quality';
         say(`${mine.name} saved`);
-      });
+      }).finally(() => { form.inert = false; });
     });
   }
 

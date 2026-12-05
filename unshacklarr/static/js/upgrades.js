@@ -27,13 +27,16 @@ export function render(root) {
     return `<section class="scard" aria-labelledby="${id}"><div class="${art ? 'stage' : 'noart'} sc-h">${art ? `${amb(s)}<div class="sc-art">${img(s.fanart)}</div>` : ''}
       <div class="sc-in">${art ? '' : `<span class="mini none sc-ph" aria-hidden="true">${ic('series')}</span>`}<div class="sc-name"><h2 class="sc-t" id="${id}">${s?.clearlogo
         ? img(s.clearlogo, list[0].series) : `<span class="tt">${esc(list[0].series)}</span>`}</h2>
-      <div class="sc-n">${plural(list.length, 'Episode', 'Episodes')} · ${esc(list[0].ladder)}</div></div>${can > 1 ? `<button class="btn sm" type="button" data-all="${list[0].tvdbId}"
+      <div class="sc-n">${plural(list.length, 'Episode', 'Episodes')} · ${esc([...new Set(list.map(i => i.ladder))].join(', '))}</div></div>
+      ${can > 1 ? `<button class="btn sm" type="button" data-all="${list[0].tvdbId}"
         aria-label="Select All of ${esc(list[0].series)}">Select All</button>` : ''}</div></div><div class="sc-rows">${list.map(row).join('')}</div></section>`;
   }
   const bySeries = () => [...Map.groupBy(U.items, i => i.tvdbId).values()];
   // The series a check passes over, worked out from the config as upgrade_candidates does (web.py): upgrades off, or no ladder
+  // for it nor for a season on a page of its own, which may be on another service (sync.py season_page)
+  const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
   const skipped = () => (S?.series || []).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
-    .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !ladderOf(S.config, s.tvdbId) && 'No Ladder']).filter(([, why]) => why);
+    .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
   const never = () => !U.items.length && !U.checked && !U.scan.running;
 
   function draw() {
@@ -47,10 +50,13 @@ export function render(root) {
     keep('scan', sc.running ? `<div class="scan" role="status"><div class="scan-t">${spin(sc.stopping ? 'Stopping' : `Checking ${esc(sc.series)}`)}
       <span class="num quiet">${sc.done} of ${sc.total}</span></div><div class="bar" role="progressbar" aria-label="Upgrades check" aria-valuenow="${sc.done}"
       aria-valuemin="0" aria-valuemax="${sc.total}" style="--p:${sc.total ? sc.done / sc.total : 0}"><i></i></div></div>`
-      : `${err ? `<p class="fnote bad stamp">${ic('alert')}${esc(err)}</p>` : ''}${U.checked ? `<p class="quiet stamp">${U.stopped ? 'Stopped' : 'Checked'} ${when(U.checked)}</p>` : ''}`);
+      : `${err ? `<p class="fnote bad stamp">${ic('alert')}${esc(err)}</p>` : ''}${sc.errors
+        ? `<p class="fnote bad stamp">${ic('alert')}Some episodes couldn’t be checked.</p>` : ''}
+      ${U.checked ? `<p class="quiet stamp">${U.stopped ? 'Stopped' : 'Checked'} ${when(U.checked)}</p>` : ''}`);
     keep('refused', refused ? `<div class="group callout"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Queued</div>
       <div class="s">${esc(refused)}</div></div><span></span></div></div>` : '');
     keep('list', U.items.length ? `<div class="scards">${bySeries().map(card).join('')}</div>` : sc.running ? ''
+      : U.stopped || sc.errors ? empty('up', U.stopped ? 'Check Stopped' : 'Check Incomplete')  // not every file was asked
       : U.checked ? empty('check', 'No Upgrades', 'Every file is on the best step its service has.')
       : empty('up', 'Not Checked Yet', '', '<button class="btn primary" type="button" data-check>Check for Upgrades</button>'));
     keep('skipped', list.length ? `<section aria-labelledby="up-sk"><div class="sec"><h2 id="up-sk">Not Checked <span class="n num">${list.length}</span></h2></div>
