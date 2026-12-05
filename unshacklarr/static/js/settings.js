@@ -137,7 +137,7 @@ export function render(root) {
   }
 
   function restore() {
-    let file = null, check;
+    let file = null, check, picks = 0;
     const d = sheet('Restore From Backup', `<input type="file" accept=".yaml,.yml,.enc" hidden><div class="group"><div class="cell"><div data-file>Backup</div>
       <div class="trail"><button class="btn sm" type="button" data-choose>Choose File</button></div></div></div>
       <div class="group" data-secrets>${password()}</div>`, {
@@ -160,8 +160,10 @@ export function render(root) {
     check = needs(d, () => file);
     d.querySelector('[data-choose]').addEventListener('click', () => input.click());
     input.addEventListener('change', async () => {  // another file starts afresh: no refusal or passphrase of the last
-      const picked = input.files[0], read = await chosen(input).catch(e => e);
-      if (!read || input.files[0] !== picked) return;  // a read that ends after another file was chosen is not that file
+      const picked = input.files[0], mine = ++picks, reading = chosen(input).catch(e => e);
+      input.value = '';  // taken: the same file chosen again, fixed on disk meanwhile, is read again
+      const read = await reading;
+      if (!read || mine !== picks) return;  // a read that ends after another file was chosen is not that file
       d.querySelector('#sheet-err')?.remove();
       d.querySelector('[name="passphrase"]')?.closest('.fcell').remove();
       file = read instanceof Error ? null : read;

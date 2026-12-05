@@ -592,7 +592,7 @@ It imports what it shares from `app`:
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
-- `paint(root, html)` draws a whole screen again, once it has loaded, and keeps focus on its heading when the heading had it.
+- `paint(root, html)` draws a whole screen again, once it has loaded; focus inside the screen goes to its heading, and focus elsewhere stays.
 - `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
   `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
   `unmark(input)` takes the input's error back, as the next edit should.
