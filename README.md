@@ -581,12 +581,14 @@ The page starts at `unshacklarr/static/index.html`, with no framework and no bui
 Its style is `static/css/app.css` and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
 `#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
-which takes the words, dates and art it shares with the library from `./series.js`.
+which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 It imports what it shares from `app`:
 
 - `esc(value)` escapes text for markup, and `ic(name, cls)` draws the icon `#i-<name>` of `index.html`.
   `glyph(cls, icon)` draws an icon in a round badge: `ok`, `warn` or `bad`, with `lg` for the large one.
+  `img(src, alt, attrs)` draws an image, or nothing without a `src`; `attrs` is markup added to the tag, such as `loading="lazy"`.
+  `epLine(sxxeyy, title)` words an episode as `S01E02 · Pilot`, escaped, without Sonarr's `TBA`.
 - `activation(message)` reads an approval or a sign-in into `{ text, url, code }`: the server's words, every line, and the link and code an older Unshackle sends on lines of their own.
   `url` is a web address or absent.
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
@@ -597,6 +599,10 @@ It imports what it shares from `app`:
   `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
   `unmark(input)` takes the input's error back, as the next edit should.
 - `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
+  `day(at, options)` words other parts of the day, such as `{ weekday: 'short' }`; `when(at)` is the time today, else the day.
+- `S` is `/api/state` as last loaded, `null` until then; `state()` loads it again, and an answer older than the one kept is dropped.
+  `svc(tag)` names a service as `S` has it, or gives the tag until `S` has loaded.
+- `values(form)` reads a form's fields into an object, by name.
 - `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
 - `chosen(input)` reads the file a file input holds into `{ name, size, text }`, or `null` when none is chosen; a file that can't be read throws, worded.
 - `say(text)` reads the text out to a screen reader, from inside a sheet when one is open, and still when that sheet closes or is replaced straight after.
@@ -630,7 +636,9 @@ It imports what it shares from `app`:
 `app.css` holds the shared classes: rows (`.group` of `.cell`, `.fcell` or `.banner`; `.cell.lead`, `.go`, `.destructive`; a `button.cell` or `a.cell` acts),
 buttons (`.btn` with `.primary`, `.sm`, `.lg`, `.block` or `.danger`, and `.icon-btn` with an `aria-label`),
 status (`.status` and `.glyph` with `.ok`, `.warn` or `.bad`; `.glyph.lg`),
-and layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`).
+layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`),
+the stage, dark in both themes and lit by a series' art (`.stage` with `.card`, `.amb` and `.band` holding an image, `.copy` and `.acts`),
+a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, and an approval's `.act-code` with its `.link` and `.code`.
 
 #### Make a release
 

@@ -1,27 +1,13 @@
 // Series (#451): every Sonarr series, managed and not, with what each is doing. detail.js draws one of them;
 // the words, dates and art the two share are here.
-import { api, empty, esc, failed, glyph, ic, live, paint, say } from 'app';
-
-export let S = null;  // /api/state as last loaded: a series' screen draws from it at once while a fresh one loads
-let asked = 0, got = 0;
-export function state() {
-  const mine = ++asked;
-  return api('/api/state').then(answer => {
-    if (mine < got) return;  // asked before the one already shown: older
-    S = answer;
-    got = mine;
-  });
-}
+import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, say, state, svc } from 'app';
 
 /* ---------- Words, dates and art ---------- */
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 export const code = e => `S${String(e.seasonNumber).padStart(2, '0')}E${String(e.episodeNumber).padStart(2, '0')}`;
 export const pct = p => `${Math.floor(p || 0)}%`;  // floor: 99.6% is not done
 export const progress = c => Number(c.live?.progress) || 0;  // a number, whatever the stream carries
-export const svc = tag => S.service_names[tag] || tag;
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
-export const img = (src, alt = '') => src ? `<img src="${esc(src)}" alt="${esc(alt)}">` : '';
-export const day = (d, o) => d.toLocaleDateString('en-AU', o);
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
@@ -38,7 +24,7 @@ export const upcoming = r => r?.at > new Date();  // a release time already gone
 function soon({ date, time }) {
   const now = new Date(), n = Math.round((date - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
   if (n >= 0 && n <= 6) return `${n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : day(date, { weekday: 'short' })} ${time}`;
-  return thisYear(date) ? weekday(date) : day(date, { day: 'numeric', month: 'short', year: 'numeric' });
+  return thisYear(date) ? weekday(date) : day(date);
 }
 // The next episode to come: of season 1 and up (as the server counts what is missing), the earliest airing
 export const nextEp = eps => eps.filter(e => e.seasonNumber > 0 && e.airDateUtc && !aired(e)).sort((a, b) => a.airDateUtc.localeCompare(b.airDateUtc))[0];
@@ -48,7 +34,6 @@ export function episodesOf(s) {
   const { id, sonarr } = home(s);
   return api(`/api/series/${id}/episodes${sonarr ? `?sonarr=${encodeURIComponent(sonarr)}` : ''}`);
 }
-export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
 // art: a clearlogo is drawn for a dark stage, so where there is none the name is written
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
