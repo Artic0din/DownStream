@@ -131,6 +131,7 @@ def test_a_refused_hide_turns_its_switch_back(downstream, tmp_path, screen):
     expect(shown.get_by_role("alert")).to_have_text("config.yaml can't be written")
     expect(shown.get_by_role("switch", name="The Long Field")).to_be_checked()
     assert server.config().get("hidden_series", []) == []
+    shown.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")  # faded in: axe reads it opaque
     assert_accessible(screen)
 
 
