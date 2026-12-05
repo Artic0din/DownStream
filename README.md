@@ -589,7 +589,10 @@ It imports what it shares from `app`:
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
-- `field(name, label, { value, type, err, note, attrs })` draws an input with its label, its error or note linked to it.
+- `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
+  `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
+- `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
+- `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
 - `say(text)` reads the text out to a screen reader.
 - `api(path, body, method)` calls the server, JSON both ways: GET without a body, POST with one.
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).

@@ -161,6 +161,7 @@ label.cell { cursor: pointer; }
   font-variant-numeric: tabular-nums; }
 .field::placeholder { color: var(--label-2); opacity: 1; }
 .field[readonly] { color: var(--label-2); }
+textarea.field { min-height: 120px; padding: 10px var(--s3); resize: vertical; font: 400 var(--t-foot)/1.5 var(--mono); }
 .app .field[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad); }
 .fnote { display: flex; gap: 6px; align-items: flex-start; font-size: var(--t-foot); color: var(--label-2); }
 .fnote.bad { color: var(--bad); }
@@ -281,3 +282,37 @@ dialog[open]::backdrop { background: var(--scrim); }
   .sk { animation: none; }
   dialog, dialog[open], .sheet[open] { transition-property: opacity, overlay, display; transition-duration: 120ms; transition-timing-function: linear; }
 }
+
+/* ---------- Services ---------- */
+.svc-grid { display: grid; gap: var(--s4); align-items: start; }
+.svc { display: grid; gap: var(--s3); padding: var(--s4); border-radius: var(--r-group); background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); }
+.svc-h { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s3); align-items: start; }
+.mono { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-field); background: var(--control); color: var(--on-control);
+  font: 700 var(--t-sub)/1 var(--font); letter-spacing: -0.01em; }
+.svc h2 { font: 600 var(--t-body)/1.25 var(--font); }
+.svc .status { margin-top: var(--s1); }
+.svc .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); }
+.svc .s.bad { color: var(--bad); }
+.svc .ck { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s3); align-items: center; padding-top: var(--s3);
+  border-top: 0.5px solid var(--sep); font-size: var(--t-sub); }
+.svc .acts { display: flex; flex-wrap: wrap; gap: var(--s2); padding-top: var(--s1); }
+[data-err]:not(:empty) { margin-bottom: var(--s4); }
+.proxies { margin-bottom: var(--s4); }
+.msg { padding: var(--s4) var(--s4) 0; font-weight: 600; }
+.signin .fcell > label { font: 600 var(--t-body)/1.3 var(--font); color: var(--label); }
+.cell.act-code { grid-template-columns: minmax(0, 1fr); justify-items: start; gap: var(--s2); }
+.act-code .link { color: var(--label); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: from-font; }
+.act-code .code { font: 700 var(--t-title1)/1.1 var(--mono); letter-spacing: 0.06em; font-variant-numeric: tabular-nums; }
+.sheet .stack { margin-top: var(--s4); }
+@container main (min-width: 760px) { .svc-grid { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); } }
+
+/* ---------- Settings ---------- */
+.settings .out { margin-top: var(--s7); }
+.savebar { position: sticky; z-index: 3; bottom: 86px; display: flex; justify-content: flex-end; margin-top: var(--s6); pointer-events: none; }
+.savebar .btn { pointer-events: auto; min-width: 140px; box-shadow: 0 10px 28px -8px oklch(0 0 0 / 0.35); }
+.savebar .btn:disabled { background: linear-gradient(var(--control-2), var(--control-2)) var(--bg); }
+.settings > .fnote { margin-top: var(--s4); justify-content: flex-end; }
+/* narrow: the full-width Save floats over the form only once there is something to save */
+@container app (width < 800px) { .savebar .btn { width: 100%; } .savebar .btn:disabled { visibility: hidden; } }
+@container app (min-width: 800px) { .savebar { bottom: var(--s5); } }
+@container main (min-width: 760px) { .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s8); align-items: start; } }

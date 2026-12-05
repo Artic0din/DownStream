@@ -232,14 +232,12 @@ def test_5_downloads(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-@pending(453, "services")
 def test_6_services(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     server.web.UNSHACKLE.proxy_refused = "2026-12-01T00:00:00+00:00"  # serve refused its proxies to this key
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
-    nav(screen, "Services").click()
+    nav(screen, "Services").click()  # from wherever a signed-in visit lands
     expect(heading(screen, "Services")).to_be_visible()
     apple = screen.get_by_role("region", name=re.compile("ATVP|Apple TV"))
     apple.get_by_role("button", name="Add Cookies").click()
@@ -265,13 +263,11 @@ def test_6_services(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-@pending(453, "settings")
 def test_7_settings(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
-    nav(screen, "Settings").click()
+    nav(screen, "Settings").click()  # from wherever a signed-in visit lands
     expect(heading(screen, "Settings")).to_be_visible()
     sonarr = screen.get_by_role("region", name="Sonarr")
     sonarr.get_by_role("button", name="Test").click()
@@ -306,4 +302,5 @@ def test_7_settings(downstream, tmp_path, screen):
     screen.get_by_role("dialog").get_by_role("button", name="Restore").click()
     wait_until(lambda: 900001 in server.config()["series"])  # back, as the backup has it
     assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
+    expect(screen.get_by_role("dialog")).to_be_hidden()  # closed once the restored settings show: a scan mid-fade fails
     assert_accessible(screen)

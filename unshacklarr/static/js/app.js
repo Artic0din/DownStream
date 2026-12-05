@@ -27,12 +27,23 @@ export const activation = msg => ({ text: msg.split('\n')[0], url: (msg.match(/^
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2><p>${esc(text)}</p>${action}</div>`;
 let uid = 0;
-// A real input with its visible label; its error, or else its note, is linked to it
-export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '' } = {}) {
+// A real input (type 'textarea': a text area) with its visible label; its error, or else its note, is linked to it.
+// trail: a control beside the input, such as Copy.
+export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '', trail = '' } = {}) {
   const id = `f${++uid}`;
   const sub = err ? `<p class="fnote bad" id="${id}n">${ic('alert')}${esc(err)}</p>` : note ? `<p class="fnote" id="${id}n">${esc(note)}</p>` : '';
-  return `<div class="fcell"><label for="${id}">${esc(label)}</label><input class="field" id="${id}" name="${name}" type="${type}"
-    value="${esc(value)}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}>${sub}</div>`;
+  const at = `class="field" id="${id}" name="${name}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}`;
+  const input = type === 'textarea' ? `<textarea ${at} spellcheck="false">${esc(value)}</textarea>` : `<input ${at} type="${type}" value="${esc(value)}">`;
+  return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
+}
+// A day and a time as people say them here, in Melbourne: "3 Dec" (the year only when it is not this one), "13:12"
+const HERE = { timeZone: 'Australia/Melbourne' }, year = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, year: 'numeric' });
+export const day = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) });
+export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
+// Copied, and said so; the clipboard needs a secure page (https or this machine), so elsewhere it rejects
+export async function copy(text) {
+  await navigator.clipboard.writeText(text);
+  say('Copied');
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
 const MARK = `<div class="mark" aria-hidden="true">${ic('mark')}</div>`;
@@ -377,8 +388,6 @@ function setUp(start) {
   const where = { type: 'url', attrs: 'autocomplete="off" spellcheck="false"' };
   const key = what => ({ type: 'password', note: found[`${what}_api_key_set`] ? 'Found in the environment' : '', attrs: 'autocomplete="off"' });
   const mode = m => `data-mode="${m}" ${S.unshackle_mode === m ? '' : 'hidden'}`;
-  const day = at => new Date(at).toLocaleDateString(undefined,
-    { day: 'numeric', month: 'short', ...(new Date(at).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) });
   const choice = (value, title, sub) => `<label class="cell lead"><input class="tick" type="radio" name="backup" value="${esc(value)}"
     ${S.backup === value ? 'checked' : ''} ${linked('backup')}><div><div class="t">${esc(title)}</div><div class="s">${esc(sub)}</div></div><span></span></label>`;
   const outcome = (name, c) => c.ok

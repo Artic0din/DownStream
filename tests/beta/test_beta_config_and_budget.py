@@ -54,7 +54,6 @@ def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     assert_no_key_lost(server, kept)
 
 
-@pytest.mark.xfail(strict=True, raises=NOT_BUILT_YET, reason="#453 delivers the settings save")
 def test_saving_settings_loses_no_key(downstream, tmp_path, page: Page):
     server, kept = rich_install(downstream, tmp_path, page)
     changed = ("settings", "sonarr_downloads")
