@@ -44,7 +44,7 @@ const values = form => Object.fromEntries(new FormData(form));
 const off = button => button.matches('[aria-disabled="true"], [aria-busy="true"]');
 
 // A button at work shows a spinner for its label; it keeps focus, a second press does nothing, and its form's other
-// buttons wait. The work ends in a new view, which replaces them; or it returns LATE, and they are as they were.
+// buttons wait. The work ends in a new view, which replaces them; or it returns LATE or throws, and they are as they were.
 export async function busy(button, label, work) {
   if (off(button)) return;
   const text = button.innerHTML;
@@ -53,11 +53,15 @@ export async function busy(button, label, work) {
   button.setAttribute('aria-label', label);
   button.innerHTML = '<span class="spin"></span>';
   others.forEach(b => b.setAttribute('aria-disabled', 'true'));
-  if (await work() !== LATE) return;
-  button.removeAttribute('aria-busy');
-  button.removeAttribute('aria-label');
-  button.innerHTML = text;
-  others.forEach(b => b.removeAttribute('aria-disabled'));
+  let late = true;
+  try { late = await work() === LATE; } finally {
+    if (late) {
+      button.removeAttribute('aria-busy');
+      button.removeAttribute('aria-label');
+      button.innerHTML = text;
+      others.forEach(b => b.removeAttribute('aria-disabled'));
+    }
+  }
 }
 
 /* ---------- The server ---------- */
@@ -181,9 +185,8 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
     const button = e.submitter || form.querySelector('.primary');
     button && busy(button, button.textContent.trim(), async () => {
       try { await submit(form); } catch (error) {  // refused: an error of the form, which no field of it can claim
-        form.querySelector('#sheet-err')?.remove();
-        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err">${ic('alert')}${esc(error.message)}</p>`);
-        say(error.message);
+        form.querySelector('#sheet-err')?.remove();  // an alert of its own: the page's announcer is inert behind a sheet
+        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
         return LATE;
       }
       if (form.isConnected) d.close('ok');
@@ -225,8 +228,10 @@ function watch() {
     badge();
     watchers.forEach(fn => fn(runs));
   };
-  // the browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended)
-  mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && watch(), 5000);
+  // The browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended):
+  // a call finds which. An ended session goes to sign-in there; anything else, the stream is tried again.
+  const again = () => mine === stream && watch();
+  mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && api('/api/busy').then(again, again), 5000);
 }
 
 // The Downloads links count the downloads waiting for an answer: the one number the stream carries that needs the user

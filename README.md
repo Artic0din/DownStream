@@ -595,7 +595,7 @@ It imports what it shares from `app`:
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).
   A session that ended goes to sign-in, and the call never settles.
 - `busy(button, label, work)` shows a spinner on the button while `await work()` runs, and holds its form's other buttons.
-  Work that draws a new view leaves it; work that returns `LATE` gives the button back.
+  Work that draws a new view leaves it; work that returns `LATE`, or throws, gives the button back.
 - `sheet(title, body, { action, cancel, submit })` opens a form in a sheet (from the bottom on a phone, centred when wide) and returns its `<dialog>`.
   Its `action` button runs `await submit(form)`, busy meanwhile.
   Resolved, the sheet closes with `returnValue` `'ok'`; thrown, the error's message shows under the form, as written, and the sheet stays.

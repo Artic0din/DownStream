@@ -93,7 +93,8 @@ def test_a_sheet_shows_a_refusal_as_written_then_closes_once_done(downstream, tm
     expect(dialog).to_be_visible()
     wait_until(lambda: screen.evaluate("typeof go === 'function'"))
     screen.evaluate("go(); go = null")
-    expect(dialog.get_by_text(REFUSED, exact=True)).to_be_visible()  # an error of the form, the server's own words
+    # an error of the form, the server's own words, and an alert in the sheet: the page's announcer is inert behind it
+    expect(dialog.get_by_role("alert")).to_have_text(REFUSED)
     expect(save).not_to_have_attribute("aria-busy", "true")
     assert screen.evaluate("calls") == 1
     assert server.config()["settings"]["sonarr_downloads"] != MOVED_DOWNLOADS
@@ -137,13 +138,14 @@ def test_saving_a_unit_keeps_every_other_key_and_sends_no_secret(downstream, tmp
     expect(screen.get_by_role("navigation").first).to_be_visible()
     config = screen.evaluate("""async ([downloads, title]) => {
       const { api, save } = await import('app'), { config } = await api('/api/state');
-      const saved = await save(config, 'settings', { sonarr_downloads: downloads });
+      const first = await save(config, 'settings', { sonarr_downloads: downloads });
+      const saved = await save(first, 'settings', { sonarr_downloads: downloads });  // on the versions the first answered
       return save(saved, 'series:900001', { title });
     }""", [MOVED_DOWNLOADS, PASTED_TITLE])
     kept[("settings", "sonarr_downloads")], kept[("series", 900001, "title")] = MOVED_DOWNLOADS, PASTED_TITLE
     after = leaves(server.config())
     assert {p: (v, after.get(p)) for p, v in kept.items() if after.get(p) != v} == {}  # no key lost, no value changed
-    assert [body["changed"] for body in sent] == [["settings"], ["series:900001"]]
+    assert [body["changed"] for body in sent] == [["settings"], ["settings"], ["series:900001"]]
     assert not [k for body in sent for k in SECRETS if k in body.get("settings", {})]  # left out: the server keeps its own
     secrets = {v for p, v in kept.items() if p[-1] in SECRETS} | {SONARR_KEY, UNSHACKLE_KEY}
     assert not [s for body in sent for s in (*secrets, "•••") if s in json.dumps(body, ensure_ascii=False)]  # nor masked
@@ -168,6 +170,16 @@ def test_a_stale_save_is_refused_and_a_series_can_be_let_go(downstream, tmp_path
 
 
 # every EventSource the page opens, and whether it was closed
+def test_a_button_whose_work_fails_is_given_back(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    heard = screen.evaluate("""async () => { const { busy } = await import('app');
+      return busy(document.querySelector('[data-edit]'), 'Saving', async () => { throw new Error('No answer'); }).catch(e => e.message); }""")
+    assert heard == "No answer"  # its screen still hears of it
+    edit = screen.get_by_role("button", name="Edit")
+    expect(edit).to_have_text("Edit")
+    expect(edit).not_to_have_attribute("aria-busy", "true")
+
+
 STREAMS = """window.streams = []; const Opened = window.EventSource;
 window.EventSource = class extends Opened {
   constructor(...a) { super(...a); streams.push(this); }
@@ -204,3 +216,17 @@ def test_an_approval_is_read_into_its_line_its_link_and_its_code(downstream, tmp
     assert screen.evaluate(read, "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234") == {
         "text": "Approve this device", "url": "https://example.test/activate", "code": "ABCD-1234"}
     assert screen.evaluate(read, "Sign in to continue") == {"text": "Sign in to continue", "url": None, "code": None}
+
+
+def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.clock.install()
+    screen.add_init_script(STREAMS)
+    screen.route("**/api/runs/live", lambda route: route.fulfill(status=401))  # the server's answer to a session that ended
+    screen.goto(server.url)
+    expect(screen.get_by_role("navigation").first).to_be_visible()
+    assert screen.request.post(f"{server.url}/api/logout", headers=HEADERS).ok
+    wait_until(lambda: screen.evaluate("streams[0]?.readyState === EventSource.CLOSED"))
+    screen.clock.fast_forward(5_000)  # the wait before the stream is tried again
+    expect(screen.get_by_role("heading", name="DownStream")).to_be_visible()  # sign-in, with nothing pressed
