@@ -49,9 +49,14 @@ export async function copy(text) {
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
 const MARK = `<div class="mark" aria-hidden="true">${ic('mark')}</div>`;
-// Said from inside an open sheet or question: the page behind one is inert, and nothing there is read out
+// Said from inside the open sheet or question: the page behind one is inert, and nothing there is read out. The announcer
+// follows them: seated again when one closes or is drawn afresh, so what was said a moment before is still heard.
+function seat() {
+  const host = [...app.querySelectorAll(':scope > dialog[open]')].at(-1) || document.body;
+  if (announcer.parentNode !== host) host.append(announcer);
+}
 export function say(text) {
-  (app.querySelector(':scope > dialog[open]') || document.body).append(announcer);
+  seat();
   announcer.textContent = '';
   setTimeout(() => { announcer.textContent = text; }, 50);
 }
@@ -178,6 +183,7 @@ function modal(kind) {
   if (!d) {
     d = app.appendChild(Object.assign(document.createElement('dialog'), { className: kind }));
     d.addEventListener('close', () => document.activeElement === document.body && focusOn(app.querySelector('main h1')));
+    d.addEventListener('close', seat);
     d.addEventListener('cancel', e => d.querySelector('[aria-busy="true"]') && e.preventDefault());  // its answer needs it open
   }
   if (!d.open) d.returnValue = '';
@@ -194,6 +200,7 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
   d.innerHTML = `<div class="grab" aria-hidden="true"></div><form novalidate><div class="bar-h"><span>${cancel
     ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 id="sheet-t" tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
+  seat();  // an open sheet drawn afresh has just lost the announcer
   const form = d.querySelector('form');
   form.addEventListener('click', e => {
     const close = e.target.closest('[data-close]');

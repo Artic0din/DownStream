@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # pinned: on ubuntu-latest's newer image, playwright install --with-deps asks apt for font packages it no longer has
+    runs-on: ubuntu-24.04
     steps:
       # actions pinned by commit: a tag can be moved, a commit cannot
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0

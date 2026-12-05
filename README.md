@@ -594,7 +594,7 @@ It imports what it shares from `app`:
   `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
 - `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
 - `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
-- `say(text)` reads the text out to a screen reader, from inside a sheet when one is open.
+- `say(text)` reads the text out to a screen reader, from inside a sheet when one is open, and still when that sheet closes or is replaced straight after.
 - `api(path, body, method)` calls the server, JSON both ways: GET without a body, POST with one.
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).
   A session that ended goes to sign-in, and the call never settles.
@@ -603,10 +603,11 @@ It imports what it shares from `app`:
   A button or link with `aria-disabled="true"` or `aria-busy="true"` takes no press: the shell stops the click, so a screen need not check.
 - `sheet(title, body, { action, cancel, submit })` opens a form in a sheet (from the bottom on a phone, centred when wide) and returns its `<dialog>`.
   Its `action` button runs `await submit(form)`, busy meanwhile.
-  Resolved, the sheet closes with `returnValue` `'ok'`; thrown, the error's message shows under the form, as written, and the sheet stays.
+  Resolved, the sheet closes with `returnValue` `'ok'`, unless `submit` opened a new sheet, which stays; thrown, the error's message shows under the form, as written, and the sheet stays.
   A button with `data-close`, of any type, closes it with its `value`; Cancel and Esc leave `''`.
   While it is busy, none of them closes it.
   The dialog's `close` event tells the screen, and calling `sheet()` while one is open replaces what it shows.
+  Every sheet on a screen is the same `<dialog>`, so listen for `close` with `{ once: true }`.
   A change of view closes it first, so the screen always hears.
 - `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
