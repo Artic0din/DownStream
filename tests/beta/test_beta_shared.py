@@ -9,6 +9,8 @@ import re
 
 from playwright.sync_api import Page, expect
 
+from unshacklarr.sync import approval_from_job
+
 from beta_harness import (DROPPED_BY_THE_SERVER, HEADERS, MOVED_DOWNLOADS, PASTED_TITLE, SONARR_KEY, UNSHACKLE_KEY,
                           assert_accessible, configured, leaves, rich, wait_until)
 
@@ -210,12 +212,73 @@ def test_one_live_stream_feeds_every_listener_and_the_badge_until_sign_out(downs
     assert screen.evaluate("streams.length === 1 && streams[0].closed") is True
 
 
-def test_an_approval_is_read_into_its_line_its_link_and_its_code(downstream, tmp_path, screen):
+def test_an_approval_keeps_the_servers_words_with_its_link_and_code_apart(downstream, tmp_path, screen):
     kit(downstream, tmp_path, screen)
-    read = "async message => (await import('app')).activation(message)"  # the lines sync.py approval_from_job writes
-    assert screen.evaluate(read, "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234") == {
-        "text": "Approve this device", "url": "https://example.test/activate", "code": "ABCD-1234"}
-    assert screen.evaluate(read, "Sign in to continue") == {"text": "Sign in to continue", "url": None, "code": None}
+    read = "async message => (await import('app')).activation(message)"
+    older = approval_from_job({"action_needed": {"code": "ABCD-1234", "url": "https://example.test/activate"}})["message"]
+    assert screen.evaluate(read, older) == {"text": "Approve this device", "url": "https://example.test/activate", "code": "ABCD-1234"}
+    current = approval_from_job({"approval": {"message": "Link a device\nUse code ABCD-1234"}})["message"]
+    assert screen.evaluate(read, current) == {"text": current, "url": None, "code": None}  # every line of the core's own words
+    unsafe = approval_from_job({"action_needed": {"code": "1234", "url": "javascript:alert(1)", "message": "Approve"}})["message"]
+    assert screen.evaluate(read, unsafe) == {"text": "Approve\nOpen: javascript:alert(1)", "url": None, "code": "1234"}  # no link
+
+
+def test_a_busy_button_holds_its_form_and_keeps_its_name(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    seen = screen.evaluate("""async () => { const { busy, LATE, ic } = await import('app'), main = document.querySelector('main');
+      main.insertAdjacentHTML('beforeend', `<form><button type="button" class="icon-btn" aria-label="Stop Harbor Lights S01E04">${ic('stop')}</button>
+        <button type="button" class="btn">Import</button></form>`);
+      const [stop, other] = main.querySelectorAll('form button');
+      let pressed = 0, go;
+      other.addEventListener('click', () => pressed++);
+      const done = busy(stop, 'Stopping', () => new Promise(resolve => { go = resolve; }));
+      other.click();
+      const held = [pressed, stop.getAttribute('aria-label')];
+      go(LATE); await done; other.click();
+      return [...held, pressed, stop.getAttribute('aria-label')]; }""")
+    assert seen == [0, "Stopping", 1, "Stop Harbor Lights S01E04"]  # held while it works, then its own name again
+
+
+def test_a_section_that_failed_shows_its_label_as_text(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    drawn = screen.evaluate("""async () => { const { failed } = await import('app'), box = document.createElement('div');
+      box.innerHTML = failed('Tom & <b>Jerry</b>', 'Can’t Load', 'No answer');
+      return [box.querySelector('h1').textContent, box.querySelectorAll('b').length]; }""")
+    assert drawn == ["Tom & <b>Jerry</b>", 0]
+
+
+def test_saving_a_list_section_replaces_the_list(downstream, tmp_path, screen):
+    server = downstream(rich(tmp_path))
+    server.log_in(screen)
+    screen.goto(server.url)
+    expect(screen.get_by_role("navigation").first).to_be_visible()
+    assert server.config()["tmdb_countries"] != ["AU"]
+    saved = screen.evaluate("""async () => { const { api, save } = await import('app'), { config } = await api('/api/state');
+      return (await save(config, 'tmdb_countries', ['AU'])).tmdb_countries; }""")
+    assert saved == ["AU"] and server.config()["tmdb_countries"] == ["AU"]
+
+
+def test_a_sheet_carries_what_is_said_and_a_change_of_view_closes_it(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    screen.evaluate("window.kit = {}")
+    screen.get_by_role("button", name="Edit").click()
+    expect(screen.get_by_role("dialog", name="Cookies")).to_be_visible()
+    screen.evaluate("import('app').then(({ say }) => say('Copied'))")  # the page behind a sheet is inert: it is said in the sheet
+    expect(screen.get_by_role("dialog").get_by_role("status")).to_have_text("Copied")
+    screen.evaluate("import('app').then(({ sheet }) => { window.opened = sheet('Second', '<p>Its body</p>'); })")  # takes its place
+    expect(screen.get_by_role("dialog")).to_have_count(1)
+    expect(screen.get_by_role("dialog", name="Second")).to_be_visible()
+    screen.evaluate("opened.addEventListener('close', () => { window.heard = true; })")
+    screen.evaluate("location.hash = '#/downloads'")
+    wait_until(lambda: screen.evaluate("window.heard === true"))  # its screen hears of it before it goes
+
+
+def test_a_question_left_by_a_change_of_view_is_answered_no(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    screen.locator("main").get_by_role("button", name="Delete").click()
+    expect(screen.get_by_role("alertdialog")).to_be_visible()
+    screen.evaluate("void answer.then(said => { window.said = said; }); location.hash = '#/downloads'")
+    wait_until(lambda: screen.evaluate("window.said === false"))
 
 
 def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp_path, screen):
