@@ -15,8 +15,8 @@ from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, PASTED_TITLE, 
 
 STATIC = Path(unshacklarr.__file__).parent / "static"
 OWN_CODE = {".html", ".css", ".js", ".json"}  # as #447 counts; the catalogs it deletes count until then
-MAX_LINES = 2_972  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (94),
-# and Catch-Up and Stats (#461, 228); a later screen brings its own lines there
+MAX_LINES = 2_991  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (108),
+# and Catch-Up and Stats (#461, 233); a later screen brings its own lines there
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
 # 100 KB, and the 5,490 bytes the shell grew in #488 (the sidebar's places, a route and a stylesheet for each screen
 # to come, the rows and badges), rounded up to 6 KB. Back to 100 KB once the core screens' styles leave app.css.

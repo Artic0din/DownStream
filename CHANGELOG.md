@@ -8,6 +8,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Security
 
+- **cryptography 51.0.0.** Its wheels carry OpenSSL 4.1.1, which includes the December 2026 security fixes.
+  The app uses cryptography for push notifications and offsite backups.
 - **Error messages drop the query of every web address.** A signed media link such as `seg.mp4?hdnea=…` reached the
   run history, the inbox and notifications. Sign-in and device approval links keep theirs.
 - **Signing in through a reverse proxy is changed with the password only.** A session alone could turn it on for any
@@ -55,7 +57,8 @@ Every change worth knowing, newest first. The format follows
 - **The new interface's navigation reaches every screen.** The tab bar adds Schedule; the sidebar lists Catch-Up,
   Upgrades and Stats under Downloads and Devices under Services; on a phone, Downloads, Services and Settings end with
   rows to the screens inside them. The Downloads badge also counts the audio questions waiting, which `/api/busy` now
-  reports as `audio_questions`. (#488)
+  reports as `audio_questions`. The navigation's numbers come from a new `/api/counts`, which asks Unshackle nothing.
+  (#488)
 
 - **Services and Settings in the new web interface.** Services shows each service a managed series uses, how its last
   check went, its cookies and its sign-in, with a device approval's link and code. Settings holds the Sonarr and

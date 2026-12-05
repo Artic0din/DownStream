@@ -190,8 +190,9 @@
     if (p === "/api/runs") return runs();
     if (p === "/api/health") return copy(R["/api/state"].health);
     if (p === "/api/runs/clear") { mem.cleared = true; keep(); return { deleted: R["/api/runs"].length }; }
-    if (p === "/api/busy") return { running: liveCards().length, queued: sim.filter((x) => x.card.waiting).length, approvals: [],
-      authentication: copy(R["/api/busy"].authentication || []), authentication_setups: copy(setups()) };
+    const tally = () => ({ running: liveCards().length, queued: sim.filter((x) => x.card.waiting).length, approvals: [] });
+    if (p === "/api/busy") return { ...tally(), authentication: copy(R["/api/busy"].authentication || []), authentication_setups: copy(setups()) };
+    if (p === "/api/counts") return { ...tally(), audio_questions: 0 };  // the navigation's: no audio question waits in the demo
     if ((m = p.match(/^\/api\/unshackle\/authentication\/([^/]+)(\/input)?$/))) {  // a sign-in started, cancelled or answered here
       const service = decodeURIComponent(m[1]), backend = body?.backend || "";
       mem.setups = setups().filter((x) => x.service !== service || (x.backend || "") !== backend);
