@@ -298,7 +298,14 @@ class WorkerProcess:
     async def spawn(cls, payload: JobPayload) -> WorkerProcess:
         """Write the payload and start ``python -m unshackle.core.api.download_worker`` on it."""
         paths: dict[str, str] = {}
-        directory, lock_fd = create_job_dir(payload.job_id)
+        # another serve's sweep can hold the setup lock: wait for it in a thread, not on the event loop
+        setup = asyncio.ensure_future(asyncio.to_thread(create_job_dir, payload.job_id))
+        try:
+            directory, lock_fd = await asyncio.shield(setup)
+        except asyncio.CancelledError:
+            # the thread still makes the dir, which would stay locked until serve exits
+            setup.add_done_callback(_remove_made_job_dir)
+            raise
         try:
             for name in ("payload", "result", "progress"):
                 fd, paths[name] = tempfile.mkstemp(dir=directory, suffix=f"_{name}.json")
@@ -471,3 +478,8 @@ def remove_job_dir(directory: Path, lock_fd: int) -> None:
         if lock_fd >= 0:
             os.close(lock_fd)
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def _remove_made_job_dir(made: asyncio.Future[tuple[Path, int]]) -> None:
+    if not made.cancelled() and made.exception() is None:
+        remove_job_dir(*made.result())

@@ -345,6 +345,47 @@ def test_worker_process_holds_job_temp_directory_lock(tmp_path: Path, monkeypatc
     assert not directory.exists()
 
 
+def test_spawn_waits_for_the_setup_lock_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import fcntl
+    import os
+    import threading
+    import time
+
+    from unshackle.core.api import job_channel
+    from unshackle.core.api.job_channel import JOB_DIR_PREFIX, JobPayload, WorkerProcess
+
+    async def no_worker(*args: object, **kwargs: object) -> None:
+        raise OSError("no worker in this test")
+
+    monkeypatch.setattr(job_channel, "job_temp_root", lambda: tmp_path)
+    monkeypatch.setattr(job_channel.asyncio, "create_subprocess_exec", no_worker)
+    # another serve's sweep holds the setup lock for a while
+    held = os.open(tmp_path / ".setup.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    release = threading.Timer(0.5, os.close, (held,))
+    release.start()
+
+    async def run() -> float:
+        spawn = asyncio.create_task(WorkerProcess.spawn(JobPayload("job", "EXAMPLE", "example-1", {})))
+        start = time.monotonic()
+        await asyncio.sleep(0.01)
+        stalled = time.monotonic() - start
+        spawn.cancel()
+        with pytest.raises((asyncio.CancelledError, OSError)):
+            await spawn
+        deadline = time.monotonic() + 5
+        while any(tmp_path.glob(f"{JOB_DIR_PREFIX}*")) or time.monotonic() - start < 0.6:
+            assert time.monotonic() < deadline, "the cancelled spawn left its job dir"
+            await asyncio.sleep(0.01)
+        return stalled
+
+    try:
+        assert asyncio.run(run()) < 0.25
+    finally:
+        release.join()
+
+
 class _CapturedCtx(Exception):
     pass
 
