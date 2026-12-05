@@ -529,6 +529,36 @@ async def test_cancelling_a_worker_stops_its_native_tool_with_its_slot(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="serve job workers are POSIX processes")
+@pytest.mark.parametrize("queued", [True, False], ids=["cancel-cancels-the-run", "run-sees-the-cancel"])
+async def test_no_job_takes_a_cancelled_workers_slot_while_its_native_tool_runs(
+    temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    """A tool that ignores SIGTERM and holds the worker's output open dies as soon as the worker frees its slot."""
+    tool = ["sh", "-c", "trap '' TERM; exec sleep 60"]
+    manager, job, run, tool_pid = await start_fake_worker(temp_root, tmp_path, monkeypatch, tool, "{}")
+    if queued:
+        manager._active_downloads[job.job_id] = run
+
+    def next_job_runs_alone() -> bool:
+        with processing_slot("decrypt", 1):
+            deadline = time.monotonic() + 0.5  # the kill, and the reap of the orphaned tool
+            while alive(tool_pid):
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.01)
+            return True
+
+    try:
+        assert manager.cancel_job(job.job_id)
+        assert await asyncio.to_thread(next_job_runs_alone), "a second job took the slot while mp4decrypt ran"
+        done, _ = await asyncio.wait({run}, timeout=20)
+        assert run in done
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(tool_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="serve job workers are POSIX processes")
 async def test_shutdown_stops_a_native_tool_that_ignores_sigterm(
     temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

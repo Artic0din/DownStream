@@ -36,6 +36,8 @@ log = logging.getLogger("job_channel")
 
 ProgressSink = Callable[[dict[str, Any]], None]
 JOB_DIR_PREFIX = "unshackle_api_job_"
+EXIT_POLL = 0.005
+"""How often ``WorkerProcess.reap`` looks for the worker's exit: the longest a tool can outlive the worker's slot."""
 
 
 @dataclass(kw_only=True)
@@ -397,9 +399,12 @@ class WorkerProcess:
     async def reap(self, grace: float = 5) -> None:
         """Wait up to ``grace`` seconds for a signalled worker to finish its cleanup, then kill what is left of its
         group."""
-        try:
-            await asyncio.wait_for(self.process.wait(), timeout=grace)
-        except TimeoutError:
+        # not process.wait(): before Python 3.14 a wait begun before the exit also waits for the worker's pipes,
+        # which a tool that ignored SIGTERM holds open after the worker's exit has freed its slot
+        deadline = time.monotonic() + grace
+        while self.process.returncode is None and time.monotonic() < deadline:
+            await asyncio.sleep(EXIT_POLL)
+        if self.process.returncode is None:
             log.warning(f"Worker process for job {self.job_id} did not exit, killing")
         self.kill()
         await self.process.wait()
