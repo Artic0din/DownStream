@@ -584,6 +584,8 @@ A screen exports `render(root, params)`, draws its heading first and returns its
 It imports what it shares from `app`:
 
 - `esc(value)` escapes text for markup, and `ic(name, cls)` draws the icon `#i-<name>` of `index.html`.
+  `glyph(cls, icon)` draws an icon in a round badge: `ok`, `warn` or `bad`, with `lg` for the large one.
+- `activation(message)` reads an approval or a sign-in into `{ text, url, code }`: its first line, its link and its code.
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.

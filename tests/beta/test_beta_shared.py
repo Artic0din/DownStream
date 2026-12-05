@@ -196,3 +196,11 @@ def test_one_live_stream_feeds_every_listener_and_the_badge_until_sign_out(downs
     screen.evaluate("import('app').then(({ api }) => { api('/api/state'); })")  # the next call finds the session ended
     expect(screen.get_by_role("heading", name="DownStream")).to_be_visible()  # sign-in
     assert screen.evaluate("streams.length === 1 && streams[0].closed") is True
+
+
+def test_an_approval_is_read_into_its_line_its_link_and_its_code(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    read = "async message => (await import('app')).activation(message)"  # the lines sync.py approval_from_job writes
+    assert screen.evaluate(read, "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234") == {
+        "text": "Approve this device", "url": "https://example.test/activate", "code": "ABCD-1234"}
+    assert screen.evaluate(read, "Sign in to continue") == {"text": "Sign in to continue", "url": None, "code": None}

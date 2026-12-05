@@ -21,7 +21,9 @@ const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/downloads$/, 'Down
 /* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 export const ic = (name, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
-const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
+export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
+// An approval or a sign-in as sync.py approval_from_job writes it: its first line, then the link and the code apart
+export const activation = msg => ({ text: msg.split('\n')[0], url: (msg.match(/^Open: (\S+)/m) || [])[1], code: (msg.match(/^Code: (\S+)/m) || [])[1] });
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2><p>${esc(text)}</p>${action}</div>`;
 let uid = 0;
