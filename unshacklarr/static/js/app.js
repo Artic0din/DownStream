@@ -11,13 +11,29 @@ const NOT_LOADED = 'This screen didn’t load. Try again.';
 const ADDRESS = /^https?:\/\/[^\s/]+(\/\S*)?$/i;  // as the server checks its URLs
 export const LATE = Symbol('late');  // what work returns when it drew nothing new: its answer came late, or was refused
 
-// The sections the navigation lists: hash, label, icon
-const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads', 'down'],
-  ['#/services', 'Services', 'key'], ['#/settings', 'Settings', 'gear']];
-// Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
-const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
-  [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'],
-  [/^#\/settings$/, 'Settings', 'settings.js']];
+// The navigation: hash, label, icon, and the places under a section only the sidebar lists
+const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
+  [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/stats', 'Stats', 'stats']]],
+  ['#/services', 'Services', 'key', [['#/services/devices', 'Devices', 'chip']]], ['#/settings', 'Settings', 'gear']];
+// Each route: its screen's name, its module, and its own stylesheet under css/ (a core screen's styles are in app.css).
+// Its named groups are the screen's params. A screen not built yet opens the shell's Can't Load.
+const ROUTES = [
+  [/^#\/series$/, 'Series', 'series.js'],
+  [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
+  [/^#\/schedule$/, 'Schedule', 'schedule.js'],
+  [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'],
+  [/^#\/downloads\/catchup$/, 'Catch-Up', 'catchup.js', 'catchup.css'],
+  [/^#\/downloads\/upgrades$/, 'Upgrades', 'upgrades.js', 'upgrades.css'],
+  [/^#\/downloads\/stats$/, 'Stats', 'stats.js', 'stats.css'],
+  [/^#\/downloads\/languages$/, 'Languages', 'languages.js', 'languages.css'],
+  [/^#\/services$/, 'Services', 'services.js'],
+  [/^#\/services\/devices$/, 'Devices', 'devices.js', 'devices.css'],
+  [/^#\/settings$/, 'Settings', 'settings.js'],
+  [/^#\/settings\/quality(?:\/(?<ladder>new|\d+))?$/, 'Quality', 'quality.js', 'quality.css'],
+  [/^#\/settings\/audio$/, 'Audio', 'audio.js', 'audio.css'],
+  [/^#\/settings\/unshackle(?:\/(?<view>yaml))?$/, 'Unshackle', 'unshackle.js', 'unshackle.css'],
+  [/^#\/settings\/backups$/, 'Backups', 'backups.js', 'backups.css'],
+];
 
 /* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -30,6 +46,12 @@ export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? tit
 // writes as Open: and Code: lines, come apart from them; a link is a web address or it stays in the words.
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
   url: (msg.match(/^Open: (https?:\/\/\S+)$/m) || [])[1], code: (msg.match(/^Code: (\S+)$/m) || [])[1] });
+// A row to another screen: its name, what it shows of it (markup)
+export const goRow = (href, label, trail = '', attrs = '') => `<a class="cell go" href="${href}" ${attrs}><span>${esc(label)}</span>
+  <span class="trail">${trail}${ic('chev', 'chev')}</span></a>`;
+// A link's badge: n things waiting on the user, as its aria-label says (needing); spaced as that name is
+export const badge = n => n ? `<span class="dot num" aria-hidden="true"> ${n}</span>` : '';
+export const needing = (name, n) => `${name}, ${n} need${n === 1 ? 's' : ''} you`;
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}${action}</div>`;
 let uid = 0;
@@ -137,15 +159,19 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
 }
 
 export let S = null;  // /api/state as last loaded: a screen draws from it at once while a fresh one loads
-let asked = 0, got = 0;
+let asked = 0, got = 0, signed = 0;  // signed: the last state() asked before a screen read the sign-ins afresh
 export function state() {
   const mine = ++asked;
   return api('/api/state').then(answer => {
     if (mine < got) return;  // asked before the one already shown: older
+    if (mine <= signed) answer.authentication = S.authentication;  // its sign-ins are older than a screen's since
     S = answer;
     got = mine;
+    counts();
   });
 }
+// The sign-ins as a screen has just read them, newer than S has them: the navigation's Services count follows
+export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, counts(); }
 export const svc = tag => S?.service_names[tag] || tag;  // a service's name; its tag until S has loaded
 
 // One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
@@ -185,6 +211,7 @@ export function unmark(el) {
 // input every edit; focus goes to the first field in error, else what `at` names, else the new view's heading.
 function auth(title, body, { submit, act, input } = {}, at = '') {
   show(changed => {
+    wear(null);
     app.innerHTML = `<div class="scroll"><main class="auth" id="main"><form class="col" novalidate>${body}</form></main></div>`;
     document.title = `${title} – DownStream`;
     const form = app.querySelector('form');
@@ -283,8 +310,10 @@ export function live(fn) {
 function watch() {
   const mine = stream = new EventSource('/api/runs/live');
   mine.onmessage = e => {
+    const before = runs?.map(card => card.id).join();
     runs = JSON.parse(e.data);
-    badge();
+    if (runs.map(card => card.id).join() !== before || Date.now() - askedAt > 5000) ask();
+    counts();
     watchers.forEach(fn => fn(runs));
   };
   // The browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended):
@@ -293,24 +322,45 @@ function watch() {
   mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && api('/api/busy').then(again, again), 5000);
 }
 
-// The Downloads links count the downloads waiting for an answer: the one number the stream carries that needs the user
-function badge() {
-  const n = runs?.filter(card => card.prompt).length;
-  for (const link of app.querySelectorAll('nav a[href="#/downloads"]')) {
-    link.querySelector('.dot')?.remove();
-    if (n) link.insertAdjacentHTML('beforeend', `<span class="dot num" aria-hidden="true"> ${n}</span>`);
-    link.setAttribute('aria-label', n ? `Downloads, ${n} need${n === 1 ? 's' : ''} you` : 'Downloads');
+/* ---------- The navigation's badges ---------- */
+let busyNow = null, asking = null, again = false, askedAt = 0;  // /api/counts last answered, the ask out, one more wanted, when asked
+// shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view
+function ask() {
+  askedAt = Date.now();
+  if (asking) return void (again = true);  // the answer on its way may be older than what asks now: asked again once it lands
+  const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})
+    .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });  // signed out meanwhile: dropped
+}
+// What waits on the user; sign-ins of the services in use (web.py services_in_use)
+function counts() {
+  const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
+  const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
+    ...Object.values(c.season_pages || {}).map(p => p.service)]));
+  const need = { '#/downloads': waits + (b?.audio_questions ?? 0),
+    '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length };
+  const plain = { '#/series': S?.series?.length, '#/downloads': b && b.running + b.queued };
+  for (const link of app.querySelectorAll(':is(.side, .tabbar) a')) {
+    link.querySelector('.dot, .n')?.remove();
+    const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
+    const n = !w && link.closest('.side') && plain[href];  // a plain count: the sidebar's only, where nothing waits
+    if (w || n) link.setAttribute('aria-label', w ? needing(name, w) : `${name}, ${n}`);
+    else link.removeAttribute('aria-label');
+    link.insertAdjacentHTML('beforeend', w ? badge(w) : n ? `<span class="n num" aria-hidden="true"> ${n}</span>` : '');
   }
 }
 
 /* ---------- Shell and routes ---------- */
 let turn = 0, leave = () => {};
 
-function shell(label) {
-  const links = SECTIONS.map(([href, name, icon]) =>
-    `<a href="${href}" ${name === label ? 'aria-current="page"' : ''}>${ic(icon)}<span>${name}</span></a>`).join('');
-  return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${links}</nav>
-    <div class="scroll"><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${links}</nav>`;
+// The sidebar marks the place listed nearest the hash, the tab bar its section
+function shell(hash) {
+  const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = SECTIONS.find(within), here = tab?.[3]?.find(within) || tab;
+  const link = (place, at) => `<a href="${place[0]}" ${place === at ? 'aria-current="page"' : ''}>${ic(place[2])}<span>${place[1]}</span></a>`;
+  const side = SECTIONS.map(s => link(s, here) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
+    s[3].map(k => link(k, here)).join('')}</div>` : '')).join('');
+  const tabs = SECTIONS.map(s => link(s, tab)).join('');
+  return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${side}</nav>
+    <div class="scroll"><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
 }
 
 // A section's error state. Sign Out lives in Settings, so it stays reachable while Settings can't be drawn.
@@ -324,28 +374,57 @@ export const failed = (label, title, message) => `<div class="titlebar"><h1 clas
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
 
+// A screen's own stylesheet, at its version's address (the import map has it): added switched off (media "not all"),
+// it loads without touching the screen still showing. Resolves once loaded; one that fails is dropped, to be asked again.
+const stylesheets = new Map();
+function styles(name) {
+  if (!name) return null;
+  if (!stylesheets.has(name)) {
+    const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', media: 'not all', href: import.meta.resolve(`/css/${name}`) });
+    link.ready = new Promise((resolve, reject) => {
+      link.onload = resolve;
+      link.onerror = () => {
+        stylesheets.delete(name);
+        link.remove();
+        reject(new Error(`${name} did not load`));
+      };
+    });
+    stylesheets.set(name, link);
+    document.head.append(link);
+  }
+  return stylesheets.get(name).ready;
+}
+// Only the screen showing has its stylesheet on: two screens' rules never meet, whatever was visited first
+function wear(name) {
+  stylesheets.forEach((link, key) => { link.media = key === name ? 'all' : 'not all'; });
+}
+
 async function route() {
-  const found = ROUTES.map(([pattern, label, file]) => [location.hash.match(pattern), label, file]).find(([m]) => m);
+  const found = ROUTES.find(([pattern]) => pattern.test(location.hash));
   if (!found) {
     history.replaceState(null, '', '#/series');
     return route();
   }
-  const [match, label, file] = found, mine = ++turn;
-  let screen;
-  try {
-    screen = await import(`./${file}`);
+  const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
+  ask();
+  let screen, worn = style;
+  try {  // the module and its stylesheet together: the screen first draws with both in
+    [screen] = await Promise.all([import(`./${file}`), styles(style)]);
   } catch {  // page files need no session: ask whether the server answers at all, and whether the session ended meanwhile
     const session = await api('/api/session').catch(e => ({ error: e.message }));
     if (mine !== turn || shown !== 'app') return;
     if (session.logged_in === false) return signIn();
+    worn = null;
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
   leave();  // first: the sheet the change of view closes tells a screen that knows it has gone
   leave = () => {};
   show(changed => {
-    app.innerHTML = shell(label);
-    badge();
+    if (mine !== turn) return;  // a newer view came while this one waited to be drawn: it draws instead
+    wear(worn);
+    app.innerHTML = shell(hash);
+    counts();
     document.title = `${label} – DownStream`;
     const main = app.querySelector('main');
     try {
@@ -355,6 +434,7 @@ async function route() {
       main.innerHTML = failed(label, `Can’t Load ${label}`, NOT_LOADED);
     }
     if (changed) focusOn(main.querySelector('h1'));
+    if (!asked) state().catch(() => {});  // the navigation's counts, on a screen that never asks for them
   });
 }
 
@@ -403,7 +483,7 @@ function signIn(err = '', password = '') {
   leave();
   leave = () => {};
   stream?.close();
-  stream = runs = null;
+  stream = runs = busyNow = asking = null;
   watchers.clear();
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
     { type: 'password', value: password, err, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {

@@ -580,9 +580,34 @@ DOWNSTREAM_DATA=/tmp/downstream uv run downstream
 The page starts at `unshacklarr/static/index.html`, with no framework and no build step.
 Its style is `static/css/app.css` and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
-`#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
-which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
+`ROUTES` in `app.js` names every screen's address, module and stylesheet:
+
+| Address | Module | Stylesheet |
+| --- | --- | --- |
+| `#/series` | `series.js` | `app.css` |
+| `#/series/<tvdb>`, with `/setup` or `/episodes` | `detail.js` | `app.css` |
+| `#/schedule` | `schedule.js` | `app.css` |
+| `#/downloads`, `#/downloads/waiting`, `#/downloads/log/<run>` | `downloads.js` | `app.css` |
+| `#/downloads/catchup` | `catchup.js` | `catchup.css` |
+| `#/downloads/upgrades` | `upgrades.js` | `upgrades.css` |
+| `#/downloads/stats` | `stats.js` | `stats.css` |
+| `#/downloads/languages` | `languages.js` | `languages.css` |
+| `#/services` | `services.js` | `app.css` |
+| `#/services/devices` | `devices.js` | `devices.css` |
+| `#/settings` | `settings.js` | `app.css` |
+| `#/settings/quality`, with `/new` or `/<ladder>` | `quality.js` | `quality.css` |
+| `#/settings/audio` | `audio.js` | `audio.css` |
+| `#/settings/unshackle`, with `/yaml` | `unshackle.js` | `unshackle.css` |
+| `#/settings/backups` | `backups.js` | `backups.css` |
+
+`detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
+Its params are the address's named groups (`tvdb`, `view`, `run`, `ladder`).
+A module or stylesheet that doesn't load, such as a screen not built yet, shows that screen's Can't Load.
+The core screens' styles are in `app.css`, always on.
+Every other screen keeps its styles in `static/css/<name>.css`: the shell loads it together with the module,
+at its version's address, and the screen first draws once both are in.
+Only the open screen's stylesheet is on, so a screen's rules never meet another's.
 It imports what it shares from `app`:
 
 - `esc(value)` escapes text for markup, and `ic(name, cls)` draws the icon `#i-<name>` of `index.html`.
@@ -593,6 +618,8 @@ It imports what it shares from `app`:
   `url` is a web address or absent.
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
+- `goRow(href, label, trail, attrs)` draws a row to another screen; `trail` is markup on its right, such as a count, and `attrs` is markup added to the link.
+  `badge(n)` draws the amber count of `n` things waiting on the user, or nothing for 0; the link's `aria-label` says it, with `needing(name, n)`: `Languages, 1 needs you`.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
 - `paint(root, html)` draws a whole screen again, once it has loaded; focus inside the screen goes to its heading, and focus elsewhere stays.
 - `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
@@ -631,7 +658,12 @@ It imports what it shares from `app`:
 - `live(fn)` calls `fn(cards)` with the downloads running now, at once when known and on every change, and returns the function that stops it.
   A card that waits for an answer has a `prompt`: `{ id, text, service, run }`.
   The queue and approvals are not among them: `/api/busy` has those.
-  One stream (`/api/runs/live`) serves every listener and the Downloads badge, which counts the questions waiting; signing out closes it.
+  One stream (`/api/runs/live`) serves every listener and the navigation's badges; signing out closes it.
+  The Downloads badge counts the questions and approvals waiting and the audio questions `/api/counts` reports;
+  the Services badge counts the services in use whose sign-in needs the user.
+  The navigation asks `/api/counts`, never `/api/busy`: `/api/busy` gives a finished sign-in's result once, to the screen that follows it.
+  A screen that reads the sign-ins itself hands them over with `signIns(authentication)`, and the Services badge follows.
+  Wide, the sidebar also counts the series, and the downloads running and queued.
 
 `app.css` holds the shared classes: rows (`.group` of `.cell`, `.fcell` or `.banner`; `.cell.lead`, `.go`, `.destructive`; a `button.cell` or `a.cell` acts),
 buttons (`.btn` with `.primary`, `.sm`, `.lg`, `.block` or `.danger`, and `.icon-btn` with an `aria-label`),

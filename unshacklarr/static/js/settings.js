@@ -1,9 +1,12 @@
 // Settings: the connections to Sonarr and Unshackle and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, ic, paint, save, say, sheet, skeleton, values } from 'app';
+import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, goRow, ic, paint, save, say, sheet, skeleton, values } from 'app';
 
 const KEYS = ['sonarr_api_key', 'unshackle_api_key'];  // saved, never shown: sent only when typed
 const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], unshackle: ['unshackle_mode', 'unshackle_url', 'unshackle_api_key', 'unshackle_command'] };
 const MASK = '••••••••••';
+const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
+// A language code's English name ("orig": the series' own); a code the browser doesn't know, as written
+const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
 const password = (label = 'Password') => field('password', label, { type: 'password', attrs: 'autocomplete="current-password"' });
 const title = '<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Settings</h1></div>';
 const sec = (id, name, extra = '') => `<div class="sec"><h2 ${id ? `id="${id}"` : ''}>${name}</h2>${extra}</div>`;
@@ -78,11 +81,15 @@ export function render(root) {
         ${put('unshackle_downloads', 'Downloads Folder', { of: 'Unshackle', attrs: `placeholder="${esc(C.downloads)}"` })}
         ${put('unshackle_command', 'Command', { attrs: 'placeholder="unshackle"' })}
         ${put('cookies_dir', 'Cookies Folder')}${put('cache_dir', 'Cache Folder')}${put('unshackle_config_dir', 'Config Folder')}
-        ${test('unshackle', 'Unshackle')}</div></section>
+        ${test('unshackle', 'Unshackle')}${goRow('#/settings/unshackle', 'Tools and Log')}</div></section>
       <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}</div></section>
+      <section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
+        ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off')}</span>`)}
+        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}</div></section>
     </div><div>
       <section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>
-      <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}</div></section>
+      <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}
+        ${goRow('#/settings/backups', 'Automatic Backups', C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off')}</div></section>
       <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div>
     </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
     modes(root.querySelector('form'));

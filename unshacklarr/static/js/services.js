@@ -1,5 +1,5 @@
 // Services: each service a managed series uses, how its last check went, its sign-in and its cookies
-import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, ic, paint, say, sheet, skeleton, when } from 'app';
+import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
 
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
 const ENDED = ['authenticated', 'timed_out', 'cancelled', 'error'];  // backend.py TERMINAL_AUTHENTICATION_STATES
@@ -8,6 +8,8 @@ const wait = ms => new Promise(go => setTimeout(go, ms));
 const ending = s => (s.failure || s.state).replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 // A sheet that only tells: the server's words, and Done
 const told = (title, text) => sheet(title, `<p class="fnote bad" role="alert">${ic('alert')}${esc(text)}</p>`, { cancel: '', action: 'Done' });
+// A phone's way to Devices, at the end of Services in every state: wide, the sidebar lists it
+const more = `<nav class="group ways narrow-only" aria-label="More services">${goRow('#/services/devices', 'Devices')}</nav>`;
 const kept = f => f.unreadable ? 'Unreadable' : f.expired ? 'Expired' : f.expires ? `Expires ${day(f.expires * 1000)}` : 'Session';
 
 export function render(root) {
@@ -18,7 +20,7 @@ export function render(root) {
   const checkAll = (state = '') => state === 'running'
     ? '<button class="btn" type="button" data-checkall aria-busy="true"><span class="spin" aria-hidden="true"></span>Checking</button>'
     : `<button class="btn" type="button" data-checkall ${state === 'off' ? 'aria-disabled="true"' : ''}>Check All</button>`;
-  root.innerHTML = `${head(checkAll('off'))}<div class="svc-grid">${skeleton(3)}${skeleton(3)}${skeleton(2)}</div>
+  root.innerHTML = `${head(checkAll('off'))}<div class="svc-grid">${skeleton(3)}${skeleton(3)}${skeleton(2)}</div>${more}
     <span class="sr" role="status">Loading services</span>`;
 
   // A refusal of what was just pressed, in the server's words, under the heading: an alert, so it is heard
@@ -64,13 +66,13 @@ export function render(root) {
   function draw(at = '') {
     if (!S.cookies.used.length) {
       return paint(root, `${head()}${empty('key', 'No Services in Use', 'Services appear here once a series is managed.',
-        '<a class="btn primary" href="#/series">Go to Series</a>')}`);
+        '<a class="btn primary" href="#/series">Go to Series</a>')}${more}`);
     }
     const refused = S.unshackle.proxy_refused;
     paint(root, `${head(checkAll(S.checks.running ? 'running' : ''))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
       <div class="banner">${glyph('warn lg', 'shield')}<div><div class="t">Unshackle Refused Its Proxies</div><div class="s">${when(refused)}</div></div>
       <button class="btn sm" type="button" data-allow>Allow</button></div></div>` : ''}
-      <div class="svc-grid">${S.cookies.used.toSorted((a, b) => name(a).localeCompare(name(b))).map(card).join('')}</div>`);
+      <div class="svc-grid">${S.cookies.used.toSorted((a, b) => name(a).localeCompare(name(b))).map(card).join('')}</div>${more}`);
     const target = at ? root.querySelector(at) : null;
     if (target?.matches('h1')) target.tabIndex = -1;
     target?.focus();
@@ -85,12 +87,13 @@ export function render(root) {
       [status, cookies, checks, now, S] = await Promise.all([api('/api/status?auth=1'), api('/api/cookies'), api('/api/service-checks'),
         api('/api/busy'), names.then(n => ({ names: n }))]);
     } catch (e) {
-      if (alive) paint(root, failed('Services', 'Can’t Load Services', e.message));
+      if (alive) paint(root, failed('Services', 'Can’t Load Services', e.message) + more);
       return;
     }
     if (!alive) return;
-    if (!status.unshackle.ok) return paint(root, failed('Services', 'Can’t Reach Unshackle', status.unshackle.error));
+    if (!status.unshackle.ok) return paint(root, failed('Services', 'Can’t Reach Unshackle', status.unshackle.error) + more);
     Object.assign(S, { unshackle: status.unshackle, auth: status.authentication, methods: status.authentication_methods, cookies, checks, busy: now });
+    signIns(status.authentication);
     draw(at);
     if (checks.running) follow();
   }

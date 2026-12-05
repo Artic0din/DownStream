@@ -1096,8 +1096,9 @@ page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
 def page_build() -> tuple[dict[str, str], str]:
     """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
     its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
-    ones with the new page. The import map sends "app" and every script, /js/<name>.js, to its version's address too: a
-    screen loaded on demand is the current one, and a screen that imports "./app.js" gets the page's own shell."""
+    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
+    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
+    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
     global page_cache
     files = [HERE / "static" / "index.html", *(HERE / "static" / p.lstrip("/") for p in sorted(PAGE_FILES))]
     stamp = tuple((f.stat().st_mtime_ns, f.stat().st_size) for f in files)
@@ -1106,8 +1107,8 @@ def page_build() -> tuple[dict[str, str], str]:
         html = files[0].read_text(encoding="utf8")
         for path, version in versions.items():
             html = html.replace(f'"{path}"', f'"{path}?v={version}"')
-        scripts = {path: f"{path}?v={version}" for path, version in sorted(versions.items()) if path.startswith("/js/")}
-        imports = json.dumps({"imports": {"app": scripts["/js/app.js"], **scripts}})
+        addresses = {path: f"{path}?v={version}" for path, version in sorted(versions.items())}
+        imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}})
         html = re.sub(r'<script type="importmap">.*?</script>', lambda _: f'<script type="importmap">{imports}</script>', html, count=1)
         page_cache = (stamp, versions, html)
     return page_cache[1], page_cache[2]
@@ -7750,11 +7751,26 @@ async def stats(_):
     return web.json_response(stats_of(cards, datetime.now(timezone.utc)))
 
 
+def audio_questions() -> int:
+    """The audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them."""
+    return sum(1 for i in sonarr_sync.read_inbox()["items"]
+               if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done"))
+
+
+async def counts(_):
+    """What the page's navigation counts, asked on every view and as downloads go on. Unlike /api/busy it asks Unshackle
+    nothing and reads no sign-in's result: that is given once, to the screen that follows the sign-in."""
+    return web.json_response({"running": len(sonarr_sync.EpisodeRun.active), "queued": len(sonarr_sync.waiting),
+                              "approvals": sonarr_sync.EpisodeRun.approvals(),
+                              "audio_questions": await asyncio.to_thread(audio_questions)})
+
+
 async def busy(_):
     """How many downloads run and wait now: the menu's Activity says so, whatever page is open."""
-    remote_logins, setups = await asyncio.gather(
+    remote_logins, setups, questions = await asyncio.gather(
         asyncio.to_thread(UNSHACKLE.logins),
         asyncio.to_thread(sonarr_sync.authentication_setups),
+        asyncio.to_thread(audio_questions),
     )
     remote_approvals = [
         {"service": login["service"], "message": login["approval"]["message"]}
@@ -7774,7 +7790,7 @@ async def busy(_):
     ]
     return web.json_response({"running": len(sonarr_sync.EpisodeRun.active), "queued": len(sonarr_sync.waiting),
                               "approvals": approvals, "authentication": authentication,
-                              "authentication_setups": setups})
+                              "authentication_setups": setups, "audio_questions": questions})
 
 
 async def health_of_series(_):
@@ -8977,6 +8993,7 @@ app.add_routes([
     web.get("/api/runs", runs),
     web.get("/api/health", health_of_series),
     web.get("/api/busy", busy),
+    web.get("/api/counts", counts),
     web.get("/api/runs/live", runs_live),
     web.get("/api/stats", stats),
     web.get("/api/networks", networks),

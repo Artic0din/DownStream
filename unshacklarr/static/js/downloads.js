@@ -2,9 +2,10 @@
 // what waits in the downloads folder, and the history with each run's log. The page is one view of the state S: each
 // change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
 import { esc, ic, glyph, empty, failed, skeleton, api, busy, confirmed, live, activation, say, LATE, S as library, state, svc, day, when, img,
-  epLine } from 'app';
+  epLine, goRow, badge, needing } from 'app';
 
-const S = { runs: null, approvals: [], leftovers: [], live: [], syncing: false, synced: false, err: {} };
+// questions: the audio questions waiting (/api/busy), which Languages lists
+const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], syncing: false, synced: false, err: {} };
 const LOG = { run: '', ws: null, done: '', tail: '' };
 let root = null, params = {};
 
@@ -101,12 +102,20 @@ const waitingRegion = (body, top) => `<section ${top ? '' : 'class="wide-only"'}
   ? '<div class="titlebar"><h1 class="large" id="wti" tabindex="-1">Waiting to Import</h1>' : '<div class="sec"><h2 id="wti">Waiting to Import</h2>'}</div>${body}</section>`;
 
 /* ---------- Views ---------- */
+// A phone's ways to the places inside Downloads (wide, the sidebar lists them); Languages with its audio questions waiting
+const more = () => `<nav class="group ways narrow-only" aria-label="More downloads" data-key="more">${S.leftovers.length
+  ? goRow('#/downloads/waiting', 'Waiting to Import', `<span class="num">${S.leftovers.length}</span>`) : ''}${goRow('#/downloads/catchup', 'Catch-Up')}
+  ${goRow('#/downloads/upgrades', 'Upgrades')}${goRow('#/downloads/languages', 'Languages', badge(S.questions),
+    S.questions ? `aria-label="${needing('Languages', S.questions)}"` : '')}${goRow('#/downloads/stats', 'Stats')}</nav>`;
+// Wide, Languages is the one place inside Downloads the sidebar doesn't list: in the title bar, seen without scrolling
+const jump = () => `<a class="jump fwd wide-only" href="#/downloads/languages" ${S.questions ? `aria-label="${needing('Languages', S.questions)}"` : ''}>
+  ${ic('lang')}Languages${badge(S.questions)}${ic('chev')}</a>`;
 function head() {
   const state = S.syncing ? 'busy' : S.synced ? 'done' : 'idle', on = s => s === state ? 'on' : '';
-  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><button class="btn sync" type="button" data-sync
+  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><div class="tb-acts">${jump()}<button class="btn sync" type="button" data-sync
     ${S.syncing ? 'aria-disabled="true"' : ''}><span class="swap" aria-hidden="true">${ic('sync', on('idle'))}<span class="${on('busy')}"><span class="spin">
     </span></span>${ic('check', on('done'))}</span><span class="swap lbl"><span class="${on('idle')}">Sync Now</span><span class="${on('busy')}">Syncing</span>
-    <span class="${on('done')}">Synced</span></span></button></div>${S.syncing ? '' : note('sync')}${note('load')}`;  // running after all: no error
+    <span class="${on('done')}">Synced</span></span></button></div></div>${S.syncing ? '' : note('sync')}${note('load')}`;  // running after all: no error
 }
 const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>Now</h2></div><div class="jobs">${
@@ -114,18 +123,16 @@ const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>No
   <div><div class="sec"><h2>History</h2></div>${skeleton(4)}</div></div>`;
 
 function list(open) {
-  if (!S.runs) return head() + loading;
+  if (!S.runs) return head() + loading + more();
   const asking = S.live.filter(c => c.prompt), waiting = S.runs.filter(c => c.waiting);
   const approvals = S.approvals.map(a => [a, S.live.find(c => c.id === a.run && !c.prompt)]).filter(([, c]) => c);
   const now = S.live.filter(c => !c.prompt && !approvals.some(([, a]) => a === c));
   const history = S.runs.filter(c => !c.waiting && c.outcome !== 'running');
   if (!S.live.length && !waiting.length && !history.length && !S.leftovers.length) {
-    return head() + empty('down', 'No Downloads', 'New episodes download here after they air.');
+    return head() + empty('down', 'No Downloads', 'New episodes download here after they air.') + more();
   }
   const cards = approvals.map(([a, c]) => approvalCard(a, c)).join('') + asking.map(askCard).join('');
-  const left = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting),
-    S.leftovers.length && `<div class="group narrow-only" data-key="wlink"><a class="cell go" href="#/downloads/waiting"><span>Waiting to Import</span>
-      <span class="trail"><span class="num">${S.leftovers.length}</span>${ic('chev', 'chev')}</span></a></div>`];
+  const left = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting), more()];
   const right = [S.leftovers.length && waitingRegion(`<div class="group">${leftoverRows()}</div>`),
     history.length && `<section aria-labelledby="hist" data-key="hist"><div class="sec"><h2 id="hist">History</h2></div>
       <div class="group">${historyRows(history, open)}</div></section>`];
@@ -144,7 +151,7 @@ const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div clas
 const narrow = () => root?.closest('.app').clientWidth < 800;  // no root: the screen was left before an answer came
 function view() {
   const pushed = params.view === 'waiting' ? 'Waiting to Import' : params.run && narrow() ? 'Log' : '';
-  if (!S.runs && S.err.load) return (pushed ? back : '') + failed(pushed || 'Downloads', 'Can’t Load Downloads', S.err.load);
+  if (!S.runs && S.err.load) return pushed ? back + failed(pushed, 'Can’t Load Downloads', S.err.load) : failed('Downloads', 'Can’t Load Downloads', S.err.load) + more();
   if (params.view === 'waiting') return waitingScreen();
   const h = params.run && S.runs?.find(c => c.id === params.run);
   return pushed ? logScreen(h) : list(h?.id);
@@ -244,7 +251,7 @@ async function read(latest) {
     const [runs, busyNow, waiting] = await Promise.all([api('/api/runs'), api('/api/busy'), api('/api/leftovers'),
       api('/api/log').then(log => latest() && syncState(log))]);  // a sync shows as soon as its answer comes
     if (!latest()) return;
-    Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items });
+    Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items, questions: busyNow.audio_questions });
     delete S.err.load;
   } catch (e) {
     if (!latest()) return;
