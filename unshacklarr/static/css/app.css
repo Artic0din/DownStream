@@ -434,6 +434,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .tb-acts { display: flex; align-items: center; gap: var(--s3); }
 .jump { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; font: 600 var(--t-sub)/1 var(--font); color: var(--label-2); }
 .jump .ic { width: 16px; height: 16px; rotate: 90deg; stroke-width: 2.4; }
+.tb-acts:has(.jump.fwd) { flex-wrap: wrap; justify-content: flex-end; } .jump.fwd .ic { rotate: none; }  /* a jump onward, beside the title's action */
 .search { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px; border-radius: 999px; background: var(--control-2); color: var(--label-2); }
 .search .ic { width: 18px; height: 18px; } .search input { flex: 1; min-width: 0; height: 100%; border: 0; background: none; color: var(--label); font: inherit; appearance: none; }
 .search input::placeholder { color: var(--label-2); opacity: 1; } .search input::-webkit-search-cancel-button { display: none; }

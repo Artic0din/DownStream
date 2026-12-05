@@ -9,7 +9,7 @@ from beta_harness import configured
 
 MARK = "rgb(1, 2, 3)"  # the stand-in stylesheet's colour
 MODULE = """export function render(root) {
-  root.innerHTML = '<div class="titlebar"><h1 class="large probe">Catch-Up</h1></div>';
+  root.innerHTML = '<div class="titlebar"><h1 class="large probe">Catch-Up</h1></div><button type="button" data-signout>Sign Out</button>';
   root.dataset.firstDraw = getComputedStyle(root.querySelector('.probe')).color;
 }"""
 STYLE = ".probe { color: %s; }" % MARK
@@ -69,3 +69,63 @@ def test_a_stylesheet_that_cannot_load_is_the_screens_cant_load(downstream, tmp_
     screen.evaluate("location.hash = '#/downloads/catchup'")
     expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()
     expect(screen.locator(".probe")).to_have_count(0)
+
+
+def open_series(downstream, tmp_path, screen: Page) -> None:
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series")
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+
+
+def test_a_stylesheet_in_before_its_module_stays_off_until_the_screen_draws(downstream, tmp_path, screen):
+    open_series(downstream, tmp_path, screen)
+    held: list[Route] = []
+    screen.route("**/js/catchup.js*", lambda route: held.append(route))
+    screen.route("**/css/catchup.css*", lambda route: route.fulfill(body=STYLE, content_type="text/css"))
+    screen.evaluate("location.hash = '#/downloads/catchup'")
+    for _ in range(100):
+        if held:
+            break
+        screen.wait_for_timeout(50)
+    assert held, "the module was never asked for"
+    screen.wait_for_timeout(300)  # the stylesheet is in by now: still off, the screen showing keeps its look
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    assert probe_colour(screen) != MARK
+    held[0].fulfill(body=MODULE, content_type="text/javascript")
+    expect(screen.locator("main .probe")).to_be_visible()
+    assert screen.locator("main").get_attribute("data-first-draw") == MARK
+
+
+def test_a_screen_whose_module_cannot_load_has_its_stylesheet_off(downstream, tmp_path, screen):
+    open_series(downstream, tmp_path, screen)
+    screen.route("**/js/catchup.js*", lambda route: route.fulfill(status=404, body="Not Found"))
+    screen.route("**/css/catchup.css*", lambda route: route.fulfill(body=STYLE, content_type="text/css"))
+    screen.evaluate("location.hash = '#/downloads/catchup'")
+    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()
+    assert probe_colour(screen) != MARK
+
+
+def test_a_stylesheet_that_failed_is_asked_for_again(downstream, tmp_path, screen):
+    open_series(downstream, tmp_path, screen)
+    serve_module(screen)
+    answers = [{"status": 404, "body": "Not Found"}, {"body": STYLE, "content_type": "text/css"}]
+    screen.route("**/css/catchup.css*", lambda route: route.fulfill(**answers.pop(0)))
+    screen.evaluate("location.hash = '#/downloads/catchup'")
+    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()
+    screen.evaluate("location.hash = '#/series'")
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    screen.evaluate("location.hash = '#/downloads/catchup'")
+    expect(screen.locator("main .probe")).to_be_visible()
+    assert screen.locator("main").get_attribute("data-first-draw") == MARK
+
+
+def test_signing_out_from_a_screen_switches_its_stylesheet_off(downstream, tmp_path, screen):
+    open_series(downstream, tmp_path, screen)
+    serve_module(screen)
+    screen.route("**/css/catchup.css*", lambda route: route.fulfill(body=STYLE, content_type="text/css"))
+    screen.evaluate("location.hash = '#/downloads/catchup'")
+    expect(screen.locator("main .probe")).to_be_visible()
+    screen.get_by_role("button", name="Sign Out").click()
+    expect(screen.get_by_label("Password")).to_be_visible()
+    assert probe_colour(screen) != MARK
