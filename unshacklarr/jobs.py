@@ -524,6 +524,8 @@ class DownstreamJob:
             _require(timestamp.utcoffset() is not None, "Expected a timezone-aware datetime")
             object.__setattr__(self, name, timestamp.astimezone(timezone.utc))
         _require(self.updated_at >= self.created_at, "Job was updated before creation")
+        if self.state in TERMINAL_JOB_STATES:  # a job that ended is paused by nothing: a retry, then Pause All, must not show the old failure
+            object.__setattr__(self, "pause_reason", None)
 
     def find_child(self, identifier: str) -> JobChild | None:
         exact = next((c for c in self.children if identifier in (c.id, c.request.id)), None)

@@ -1221,6 +1221,18 @@ def test_resume_all_takes_why_away(store: jobs.JobStore) -> None:
     assert (store.get_job(BATCH).state, store.get_job(BATCH).pause_reason) == ("waiting", None)
 
 
+def test_a_job_that_ended_keeps_no_why(store: jobs.JobStore) -> None:
+    second = jobs.episode_item(None, 4)
+    store.admit(replace(REQUEST, items=(ITEM, second)), job_id=BATCH)
+    store.start_child_attempt(BATCH, ITEM.id, "attempt")
+    store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
+    ended = store.cancel_child(BATCH, second.id)  # its last waiting episode: the job fails
+    assert (ended.state, ended.pause_reason) == ("failed", None)
+    assert "pause_reason" not in json.loads(store.path.read_bytes())["jobs"][0]
+    assert store.retry_items(BATCH, [ITEM.id]).state == "waiting"
+    assert [(job.state, job.pause_reason) for job in store.pause_all()] == [("paused", None)]  # by hand, not the old failure
+
+
 def test_a_paused_job_written_before_pause_reasons_loads_without_one(store: jobs.JobStore) -> None:
     store.admit(REQUEST, job_id=BATCH)
     document = json.loads(store.path.read_bytes())
