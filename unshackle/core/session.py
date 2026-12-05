@@ -18,7 +18,7 @@ from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie, CookieJar
 from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import urlencode, urlparse, urlsplit, urlunparse
+from urllib.parse import ParseResult, urlencode, urlparse, urlsplit, urlunparse
 
 import rnet
 from requests import HTTPError, PreparedRequest, Request, RequestException, Response, Session
@@ -345,6 +345,8 @@ class RnetCookieAdapter(MutableMapping):
         self._session = session
         self._store: dict[tuple[str, str, str], Cookie] = {}
         self._from_jar: set[tuple[str, str, str]] = set()
+        # each cookie the server set and the client took, by its exact (domain, path, name): for a sign-in save only
+        self._server_set: dict[tuple[str, str, str], Cookie] = {}
 
     @staticmethod
     def client_url(cookie: Cookie) -> str:
@@ -430,9 +432,10 @@ class RnetCookieAdapter(MutableMapping):
         """Take a value the server set for a stored cookie, so a client rebuild or a cookie save keeps it.
 
         A server cookie replaces each stored cookie of the same name and path that covers the
-        response host, and an expired one drops it.
+        response host, and an expired one drops it. Each server cookie is also kept for a sign-in
+        save, see :meth:`keep_server_cookie`.
         """
-        server_cookies = response.cookies if self._store else None
+        server_cookies = response.cookies
         if not server_cookies:
             return
         parsed = urlparse(response.url)
@@ -445,6 +448,7 @@ class RnetCookieAdapter(MutableMapping):
             if expires is not None and expires.tzinfo is None:
                 expires = expires.replace(tzinfo=UTC)
             expired = (max_age is not None and max_age.total_seconds() <= 0) or (expires is not None and expires <= now)
+            self.keep_server_cookie(parsed, server_cookie, path, expired)
             for cookie in self.snapshot():
                 domain = cookie.domain or ""
                 if cookie.name != server_cookie.name or cookie.path != path or not domain:
@@ -458,13 +462,35 @@ class RnetCookieAdapter(MutableMapping):
                     fresh.value = server_cookie.value
                     self.add(fresh)
 
-    def persistable_jar(self) -> CookieJar:
-        """The stored cookies a server-side sign-in saves to the cookie file.
+    def keep_server_cookie(self, url: ParseResult, server_cookie: Any, path: str, expired: bool) -> None:
+        """Keep *server_cookie* in its exact slot, the response host or its Domain, once the client holds it.
 
-        That is :attr:`jar` plus each cookie set by name on a real domain. A cookie set by name with
-        no domain lands on localhost and lives only for this session.
+        An expired one leaves its slot. The client's check refuses a Domain the response host may not set.
+        """
+        domain = (server_cookie.domain or "").lstrip(".").lower()
+        slot = (f".{domain}" if domain else url.hostname or "", path, server_cookie.name)
+        if expired:
+            self._server_set.pop(slot, None)
+            return
+        try:
+            held = self._client.get_cookies(f"{url.scheme}://{url.netloc}{path}") if self._client else None
+        except Exception:
+            return
+        if f"{server_cookie.name}={server_cookie.value}" in (held or b"").decode("utf-8", "replace").split("; "):
+            self._server_set[slot] = create_cookie(
+                server_cookie.name, server_cookie.value, domain=slot[0], path=path, secure=bool(server_cookie.secure)
+            )
+
+    def persistable_jar(self) -> CookieJar:
+        """The cookies a server-side sign-in saves to the cookie file.
+
+        That is each cookie the server set and the client took, then :attr:`jar` and each cookie set by
+        name on a real domain, which win a shared slot. A cookie set by name with no domain lands on
+        localhost and lives only for this session.
         """
         jar = CookieJar()
+        for cookie in list(self._server_set.values()):
+            jar.set_cookie(cookie)
         for key, cookie in list(self._store.items()):
             if key in self._from_jar or (cookie.domain or "localhost") != "localhost":
                 jar.set_cookie(cookie)
@@ -545,6 +571,7 @@ class RnetCookieAdapter(MutableMapping):
         if domain is None and path is None and name is None:
             self._store.clear()
             self._from_jar.clear()
+            self._server_set.clear()
             if self._client is not None:
                 self._client.clear_cookies()
             return
@@ -557,6 +584,8 @@ class RnetCookieAdapter(MutableMapping):
             self.remove_cookie_on_client(each, domain)
         self._store = {key: c for key, c in list(self._store.items()) if not hit(c)}
         self._from_jar &= self._store.keys()
+        # the client dropped only these names, so a save keeps every other server cookie the client still sends
+        self._server_set = {key: c for key, c in list(self._server_set.items()) if not (hit(c) and c.name in names)}
         # removal on the client is by host and name, so put back what a path filter spared
         for cookie in self.snapshot():
             if cookie.name in names:
@@ -1012,9 +1041,9 @@ class RnetSession:
     def export_origin_cookies(self) -> dict[str, str]:
         """Cookie headers the live client holds, one per origin this HTTP session has requested.
 
-        The client owns its own cookie jar, so a cookie a server set lives there and in no
-        part of :class:`RnetCookieAdapter`, which records only what was set through it. rnet
-        cannot list the jar, so this covers the origins already requested and no others.
+        The client owns its own cookie jar, so a cookie a server set lives there; the store of
+        :class:`RnetCookieAdapter` holds only what was set through it. rnet cannot list the jar,
+        so this covers the origins already requested and no others.
         """
         if self._client is None:
             return {}
