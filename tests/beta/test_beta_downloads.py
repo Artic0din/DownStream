@@ -375,7 +375,8 @@ def test_a_sync_whose_answer_was_lost_while_a_read_was_out_shows_no_error(downst
     expect(wide.locator("#live")).to_have_text("Syncing")
 
 
-def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstream, tmp_path, wide):
+@pytest.mark.parametrize("back_first", [False, True], ids=["answered while away", "answered once back"])
+def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstream, tmp_path, wide, back_first):
     quiet(wide)
     held = []
     wide.route(re.compile(r"/api/sync$"), lambda route: held.append(route))
@@ -383,13 +384,21 @@ def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstrea
     wide.get_by_role("button", name="Sync Now").click()
     wide.evaluate("location.hash = '#/'")  # left before the server answers
     wide.wait_for_function("document.title.startsWith('Series')")
-    held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")  # none started
-    wide.wait_for_timeout(300)
-    wide.evaluate("location.hash = '#/downloads'")
-    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()  # read again, /api/log with it
-    wide.wait_for_timeout(300)
+
+    def refused():
+        held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")  # none started
+        wide.wait_for_timeout(300)
+
+    def back():
+        wide.evaluate("location.hash = '#/downloads'")
+        expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()  # read again, /api/log with it
+        wide.wait_for_timeout(300)
+
+    for step in (back, refused) if back_first else (refused, back):
+        step()
     assert wide.get_by_role("button", name="Sync Now").count() == 1  # at once: Synced would give way to it after 2 s
     expect(wide.locator("#live")).not_to_have_text("Synced")
+    expect(wide.get_by_text("Sonarr didn’t answer")).to_have_count(0)  # nor is the refusal the new visit's
 
 
 def test_a_read_asked_before_a_sync_started_does_not_end_it(downstream, tmp_path, wide):
