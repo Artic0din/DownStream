@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelf v6 Screen</title>
+<style>
+<!--CSS-->
+</style>
+<style>html, body { height: 100%; margin: 0; } #app { height: 100dvh; }</style>
+</head>
+<body>
+<div class="app" id="app"></div>
+<script>
+<!--DATA-->
+<!--JS-->
+<!--SCENES-->
+/* One screen, full window: ?k=<SCREENS key>&theme=light|dark&y=<scroll>. The screenshot run and the overflow check load this. */
+document.body.insertAdjacentHTML('afterbegin', SPRITE);
+const Q = new URLSearchParams(location.search), k = Q.get('k') || 'series';
+document.documentElement.style.colorScheme = Q.get('theme') || 'light';
+document.getElementById('app').innerHTML = SCREENS[k][1]();
+document.title = `${SCREENS[k][0]} – Shelf v6`;
+settle(document);
+const sc = document.querySelector('.scroll'); if (sc && Q.get('y')) sc.scrollTop = +Q.get('y');
+window.KEYS = Object.keys(SCREENS);
+</script>
+</body>
+</html>
