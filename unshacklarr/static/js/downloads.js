@@ -25,7 +25,8 @@ const OUT = { downloaded: ['check', 'ok', () => 'Imported'], failed: ['x', 'bad'
   kept: ['bang', 'warn', h => h.cause], unavailable: ['clock', '', h => h.cause], stopped: ['stop', '', () => 'Stopped', true],
   cancelled: ['x', '', () => 'Cancelled'], interrupted: ['bang', '', () => 'Interrupted', true] };
 const out = h => OUT[h.outcome] || ['bang', '', () => h.outcome];
-const again = h => out(h)[3] && h.episodeId && !S.live.some(c => episode(c) === episode(h));
+// Tried again only when its episode neither downloads nor waits in the queue
+const again = h => out(h)[3] && h.episodeId && ![...S.live, ...S.runs.filter(c => c.waiting)].some(c => episode(c) === episode(h));
 // Why a job paused itself (sync.py pause_job, from jobs.classify_failure)
 const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${svc(c.service)} refused access`, cdm_route: () => 'The CDM failed',
   storage: () => 'The downloads folder can’t be written', output_path: () => 'The episode file can’t be written' };
@@ -84,7 +85,7 @@ const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc
 const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" data-own data-key="log:${esc(h.id)}"></pre>`;
 // Each row links to its run's log: opened under the row when wide, a screen of its own when narrow
 const historyRows = (history, open) => history.map(h => {
-  const [icon, cls, text] = out(h), sel = h.id === open, retry = again(h) && !S.runs.some(c => c.waiting && episode(c) === episode(h));
+  const [icon, cls, text] = out(h), sel = h.id === open, retry = again(h);
   return `<div class="cell hrow ${sel ? 'sel' : ''}" data-key="h:${esc(h.id)}">${glyph(`${cls} lg`, icon)}<a class="t"
     href="#/downloads${sel ? '' : `/log/${esc(h.id)}`}" ${sel ? 'aria-current="true"' : ''}>${esc(h.series)}
     <span class="s ${cls === 'bad' ? 'bad' : ''} clamp2">${esc(h.sxxeyy)} · ${esc(text(h))}</span></a><div class="trail">${retry && !sel
@@ -114,7 +115,7 @@ const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>No
   <div><div class="sec"><h2>History</h2></div>${skeleton(4)}</div></div>`;
 
 function list(open) {
-  if (!S.runs) return S.err.load ? failed('Downloads', 'Can’t Load Downloads', S.err.load) : head() + loading;
+  if (!S.runs) return head() + loading;
   const asking = S.live.filter(c => c.prompt), waiting = S.runs.filter(c => c.waiting);
   const approvals = S.approvals.map(a => [a, S.live.find(c => c.id === a.run && !c.prompt)]).filter(([, c]) => c);
   const now = S.live.filter(c => !c.prompt && !approvals.some(([, a]) => a === c));
@@ -131,8 +132,9 @@ function list(open) {
       <div class="group">${historyRows(history, open)}</div></section>`];
   return `${head()}<div class="dl" data-key="dl"><div>${left.filter(Boolean).join('')}</div><div>${right.filter(Boolean).join('')}</div></div>`;
 }
-function logScreen(h) {
-  if (!h) return `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Log</h1></div>${S.runs ? '' : skeleton(1)}`;
+function logScreen(h) {  // none: still loading, or a run no longer kept (folded into its retry, or cleared away)
+  if (!h) return `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Log</h1></div>${S.runs
+    ? empty('down', 'No Log', 'This run is no longer in the history.') : skeleton(1)}`;
   const [icon, cls, text] = out(h);
   return `${back}<div class="titlebar"><div><h1 class="large" id="view-h" tabindex="-1">${esc(h.series)}</h1><div class="status ${cls}">
     ${glyph(cls, icon)}${esc(h.sxxeyy)} · ${esc(h.outcome === 'failed' ? 'Failed' : text(h))} · ${when(h.ended || h.started)}</div></div>
@@ -142,9 +144,11 @@ const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div clas
   : S.runs ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
 const narrow = () => root.closest('.app').clientWidth < 800;
 function view() {
+  const pushed = params.view === 'waiting' ? 'Waiting to Import' : params.run && narrow() ? 'Log' : '';
+  if (!S.runs && S.err.load) return (pushed ? back : '') + failed(pushed || 'Downloads', 'Can’t Load Downloads', S.err.load);
   if (params.view === 'waiting') return waitingScreen();
   const h = params.run && S.runs?.find(c => c.id === params.run);
-  return params.run && root.closest('.app').clientWidth < 800 ? logScreen(h) : list(h?.id);
+  return pushed ? logScreen(h) : list(h?.id);
 }
 
 /* ---------- Drawing: the page morphed into the view, node by node ---------- */
@@ -306,7 +310,8 @@ function onClick(e) {
   if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));
   if (d.unqueue && c) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/download', { episodeIds: [c.episodeId], retry: true,
-    ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }));
+    ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) })
+    .then(() => params.run && narrow() && location.replace('#/downloads')));  // its run folds into the retry: back to the list
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
   if (d.copy) navigator.clipboard.writeText(d.copy).then(() => say('Code copied'), error => say(error.message));

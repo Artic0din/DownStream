@@ -211,6 +211,42 @@ def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wid
     expect(field).to_have_value("4815")
 
 
+@pytest.mark.parametrize("where", ["#/downloads/waiting", f"#/downloads/log/{FAILED_RUN}"], ids=["waiting", "log"])
+def test_a_pushed_screen_that_cant_load_says_why(downstream, tmp_path, page, where):
+    page.set_viewport_size({"width": 390, "height": 844})
+    answer(page, "runs", "Sonarr didn’t answer", status=502)
+    downloads(downstream, tmp_path, page, where)
+    expect(page.get_by_role("heading", name="Can’t Load Downloads")).to_be_visible()
+    expect(page.get_by_text("Sonarr didn’t answer")).to_be_visible()
+    expect(page.get_by_role("button", name="Try Again")).to_be_visible()
+    expect(page.locator("main .sk")).to_have_count(0)
+    assert_accessible(page)
+
+
+def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_path, screen):
+    queued = {**EPISODE, "id": "waiting-1003", "sxxeyy": "S01E03", "waiting": True, "episodeId": 1003, "outcome": "running"}
+    answer(screen, "runs", [queued, FAILED])
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    expect(screen.get_by_role("log")).to_be_visible()
+    expect(screen.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
+
+
+def test_a_retry_from_a_phones_log_goes_back_to_downloads(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}", seed=True)
+    page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    expect(page.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
+    assert page.evaluate("location.hash") == "#/downloads"
+
+
+def test_the_log_of_a_run_no_longer_kept_says_so(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    downloads(downstream, tmp_path, page, "#/downloads/log/20261205-090000-000000-900001-S09E09", seed=True)
+    expect(page.get_by_role("heading", name="No Log")).to_be_visible()
+    expect(page.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()  # back
+    assert_accessible(page)
+
+
 def test_an_answer_sent_to_a_question_asked_again_gives_its_button_back(downstream, tmp_path, wide):
     streams(wide, [ASKING])
     answer(wide, "runs", [ASKING])
