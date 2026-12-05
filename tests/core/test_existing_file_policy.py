@@ -86,6 +86,14 @@ def test_copy_keeps_the_source(existing: Path, source: Path) -> None:
     assert source.read_text() == "new"
 
 
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("policy", ["replace", "skip", "keep_both"])
+def test_a_file_already_at_its_target_stays_there(existing: Path, policy: str, copy: bool) -> None:
+    assert place_output(existing, existing, policy, copy=copy) == existing
+    assert existing.read_text() == "old"
+    assert [p.name for p in existing.parent.iterdir()] == [existing.name]
+
+
 def test_a_failed_move_releases_the_claimed_name(tmp_path: Path) -> None:
     target = tmp_path / "Movie.mkv"
     with pytest.raises(FileNotFoundError):

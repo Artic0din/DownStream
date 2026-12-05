@@ -187,9 +187,15 @@ def place_output(source: Path, target: Path, policy: str, copy: bool = False) ->
     the first free ``<stem> (n)<suffix>``. A move consumes ``source`` even when it is skipped. The file is renamed
     or hard-linked into place from a temp file in the same folder, so no partial file appears at ``target``
     and a symlink there is replaced, not followed. A directory at ``target`` raises ``IsADirectoryError``.
+    A ``source`` that already is ``target`` (the same directory entry or inode) stays, and ``target`` is returned.
     """
     if target.is_dir() and not target.is_symlink():
         raise IsADirectoryError(errno.EISDIR, "A directory is in the way of the output file", str(target))
+    try:
+        if os.path.samestat(os.lstat(source), os.lstat(target)):
+            return target  # moving or skipping a file onto itself would delete it
+    except FileNotFoundError:
+        pass
     if policy == "skip" and (target.exists() or target.is_symlink()):
         if not copy:
             source.unlink(missing_ok=True)
