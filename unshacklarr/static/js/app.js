@@ -71,6 +71,9 @@ export const day = (at, o = { day: 'numeric', month: 'short', ...(year(at) === y
   new Date(at).toLocaleDateString('en-AU', { ...HERE, ...o });
 export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
 export const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
+const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
+// A language code's English name ("orig": the series' own); a code the browser doesn't know, as written
+export const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
 // The file a file input holds, read: { name, size, text }, or null when none is chosen; one that can't be read throws, worded
 export async function chosen(input) {
   const picked = input.files[0];
@@ -321,8 +324,9 @@ function watch() {
 
 /* ---------- The navigation's badges ---------- */
 let busyNow = null, asking = null, askedAt = 0;  // /api/busy last answered, the ask out, when asked
-// shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view
-function ask() {
+// shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view.
+// A screen that changed what is counted (an audio question answered) asks too.
+export function ask() {
   askedAt = Date.now();
   asking ??= api('/api/busy').then(answer => { busyNow = answer; counts(); }, () => {}).finally(() => { asking = null; });
 }
