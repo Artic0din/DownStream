@@ -16,7 +16,18 @@ from filelock import FileLock
 
 from unshackle.commands.env import clear_directory
 from unshackle.core.config import config
-from unshackle.core.temp import LOCK_NAME, TASK_PREFIX, claim, is_stale, lock_free, sweep_task_dirs, task_temp_dir
+from unshackle.core.temp import (
+    LOCK_NAME,
+    SLOTS_DIR,
+    TASK_PREFIX,
+    claim,
+    claim_slot,
+    is_stale,
+    lock_free,
+    processing_slot,
+    sweep_task_dirs,
+    task_temp_dir,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -160,6 +171,12 @@ def test_clear_directory_skips_locked_task_dir(temp_root: Path) -> None:
     assert not loose_file.exists()
     assert files_count == 1
     assert freed_bytes == 4
+
+
+def test_clear_directory_keeps_a_held_processing_slot(temp_root: Path) -> None:
+    with processing_slot("decrypt", 1):
+        clear_directory(temp_root)
+        assert claim_slot(temp_root / SLOTS_DIR, "decrypt", 1) is None, "a second holder took the only slot"
 
 
 def test_clear_directory_removes_stale_task_dir(temp_root: Path) -> None:

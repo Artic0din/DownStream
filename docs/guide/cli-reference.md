@@ -429,6 +429,7 @@ Prints a sample of every available CLI theme. Each sample has colour swatches, h
 ### `env clear`
 
 Clear an environment directory. unshackle empties the directory, makes it again, and reports the number of files and bytes it freed.
+It keeps what running downloads still use: their task directories and the processing slots.
 
 | Command | Description |
 |---|---|
