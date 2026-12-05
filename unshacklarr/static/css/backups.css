@@ -1,0 +1,15 @@
+/* Backups: only what the kit doesn't draw */
+.formfoot { display: flex; justify-content: flex-end; margin-top: var(--s3); }  /* each form's own Save, under its group */
+@container main (width < 560px) { .formfoot .btn { width: 100%; min-height: 50px; } }
+.seg.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.unit { flex: none; font-size: var(--t-foot); color: var(--label-2); }
+.numin { display: flex; align-items: center; gap: var(--s2); }
+.numin .field { width: 96px; flex: none; text-align: end; }
+/* The number rows share one unit column, as wide as the longest unit, so the fields' edges line up */
+.group:has(> .cell > .numin) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; }
+.group:has(> .cell > .numin) > * { grid-column: 1 / -1; }
+.group > .cell:has(> .numin) { grid-template-columns: subgrid; column-gap: var(--s2); }
+.group > .cell > .numin { display: contents; }
+.group > .cell > label { margin-inline-end: var(--s1); }
+.group > .inline-err + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
+.bkname { overflow-wrap: anywhere; }

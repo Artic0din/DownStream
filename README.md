@@ -649,6 +649,12 @@ It imports what it shares from `app`:
   Every sheet on a screen is the same `<dialog>`, so listen for `close` with `{ once: true }`.
   A change of view leaves the screen, then closes it: the screen still hears, and knows it has gone.
 - `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
+- `withPassword(title, action, work, before)` asks for the password in a sheet, then runs `await work(password)`; `before` is markup above the field.
+  A 403 marks the field with the server's words and keeps what was typed, selected; anything else `work` throws shows under the form.
+  The password is never kept: `work` sends it with the one request that needs it.
+- `banner(cls, icon, title, text, action)` draws a message over a screen's content (`.callout`): `cls` `ok`, `warn`, `bad` (an alert) or `''`.
+  It can take focus, for a refusal drawn after a sheet closes.
+- `size(bytes)` words a file's size: `19 KB`, `340.0 MB`.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
   `config` is the `config` of `/api/state` or of `GET /api/config` (which answers without asking Sonarr), or what the last save resolved to; it holds no secret.
   `edits` holds only the keys the screen shows, a secret only when typed, or is `null` to stop managing a series.
@@ -668,7 +674,8 @@ buttons (`.btn` with `.primary`, `.sm`, `.lg`, `.block` or `.danger`, and `.icon
 status (`.status` and `.glyph` with `.ok`, `.warn` or `.bad`; `.glyph.lg`),
 layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`),
 the stage, dark in both themes and lit by a series' art (`.stage` with `.card`, `.amb` and `.band` holding an image, `.copy` and `.acts`),
-a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, and an approval's `.act-code` with its `.link` and `.code`.
+a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, an approval's `.act-code` with its `.link` and `.code`,
+and `.mt`, monospaced text such as a file's name or path.
 
 #### Make a release
 
