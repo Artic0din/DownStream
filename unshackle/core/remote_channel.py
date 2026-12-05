@@ -303,15 +303,21 @@ class PollingChannel:
                 f"Remote auth failed: {resp.get('error', 'Authentication failed on server')}", ClientErrorKind.AUTH
             )
         if status == AuthStatus.PENDING_INPUT and isinstance(resp.get("cdm_call"), dict):
-            self.answer(json.dumps(self.messages.answer_cdm(resp["cdm_call"])))
+            self.answer(json.dumps(self.messages.answer_cdm(resp["cdm_call"])), resp.get("ask_id"))
         elif status == AuthStatus.PENDING_INPUT:
-            self.answer(self.messages.ask_user(resp.get("prompt") or "Enter input: ", resp.get("qr")))
+            self.answer(
+                self.messages.ask_user(resp.get("prompt") or "Enter input: ", resp.get("qr")), resp.get("ask_id")
+            )
         else:
             pause(AUTH_POLL_INTERVAL)
         return False
 
-    def answer(self, response: str) -> None:
-        self.service.client.post(self.messages.route(PROMPT_ROUTE), PromptAnswer(response=response))
+    def answer(self, response: str, ask_id: object = None) -> None:
+        """Answer the ask that a prompt reply named; an older server names none, and routes the answer itself."""
+        answer = PromptAnswer(response=response)
+        if isinstance(ask_id, str):
+            answer["ask_id"] = ask_id
+        self.service.client.post(self.messages.route(PROMPT_ROUTE), answer)
 
     def keep_alive(self) -> None:
         """Send keep-alive requests so that a long download or mux operation does not outlive the server's idle TTL.
@@ -387,7 +393,7 @@ class PollingChannel:
                     with quiet():
                         # the latest poller's stop: a request still in flight closes the session the call opens
                         answer = self.messages.answer_cdm(call, lambda: self.cdm_stop.is_set())
-                        self.answer(json.dumps(answer))
+                        self.answer(json.dumps(answer), reply.get("ask_id"))
                 with quiet():  # a service can ask for a device approval after login too
                     self.messages.relay_approval(reply.get("approval"), stop)
             # RuntimeError: a bridge with no user refuses the approval, and the poller must keep answering CDM calls
@@ -547,8 +553,11 @@ class WebSocketChannel:
             ask_id = data["id"]
             if ask_id not in self.answers:
                 self.answers[ask_id] = None
+                # only an answer goes: a forgotten waiting ask would ask the user again when the server resends it
                 if len(self.answers) > KEPT_ANSWERS:
-                    self.answers.pop(next(iter(self.answers)))
+                    answered = next((key for key, kept in self.answers.items() if kept is not None), None)
+                    if answered is not None:
+                        self.answers.pop(answered)
                 Thread(target=self.answer, args=(data,), name=f"{self.service.service_tag}-ask", daemon=True).start()
             elif kept := self.answers[ask_id]:
                 await ws.send_json(kept)  # the server sends an ask again after a reconnect when its answer was lost
