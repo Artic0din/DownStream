@@ -76,10 +76,11 @@ class FakeSonarr:
         self.downloads = downloads  # the app's downloads folder, which Sonarr sees as SONARR_DOWNLOADS
         self.imports: list[dict] = []
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
+        self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
 
     def episodes(self, sid: int) -> list[dict]:
         return [{**e, "hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else e
-                for e in episodes(sid)]
+                for e in episodes(sid) + [e for e in self.added if e["seriesId"] == sid]]
 
     def series(self, sid: int) -> dict:
         return series(sid, self.episodes(sid))  # its file count follows what was imported
@@ -138,6 +139,20 @@ class FakeSonarr:
         if path.startswith("command/"):
             return {"id": int(path.split("/")[1]), "status": "completed"}
         return {"message": "NotFound"}, 404
+
+
+# (series, episode, days from now, TVDB's finaleType): the Schedule's week, across several days
+THIS_WEEK = [(1, 6, 1, None), (2, 6, 2, None), (1, 7, 3, "season")]
+
+
+def airing_this_week(sonarr: FakeSonarr) -> None:
+    """Episodes to come in the next days: Harbor Lights' next two (its second a season finale) and one of The Long Field,
+    which is not managed. Harbor Lights' S01E04 aired three days ago and is missing: the late episode the sync tries again."""
+    for sid, n, days, finale in THIS_WEEK:
+        aired = NOW + timedelta(days=days)
+        sonarr.added.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
+                             "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
+                             "hasFile": False, "monitored": True, "episodeFileId": 0, **({"finaleType": finale} if finale else {})})
 
 
 class FakeUnshackle:
