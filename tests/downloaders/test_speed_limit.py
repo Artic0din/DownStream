@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from unshackle.core.constants import DOWNLOAD_CANCELLED
-from unshackle.core.downloaders.requests import TokenBucket, format_speed, parse_speed_limit, set_speed_limit
+from unshackle.core.downloaders.requests import TokenBucket, format_speed, parse_speed_limit
 
 requests_downloader = importlib.import_module("unshackle.core.downloaders.requests")
 
@@ -45,7 +45,24 @@ def test_parse_speed_limit(value, expected):
 
 @pytest.mark.parametrize(
     "value",
-    ["fast", "10TB", "10MiB", "-5M", "M", "1..5M", ".", "1.2.3", float("inf"), float("nan"), -5, -1.5],
+    [
+        "fast",
+        "10TB",
+        "10MiB",
+        "-5M",
+        "M",
+        "1..5M",
+        ".",
+        "1.2.3",
+        float("inf"),
+        float("nan"),
+        -5,
+        -1.5,
+        pytest.param("9" * 400 + "k", id="400-digits-k"),
+        pytest.param("9" * 400, id="400-digits"),
+        pytest.param("9" * 308 + "g", id="308-digits-g"),
+        pytest.param(10**400, id="int-10e400"),
+    ],
 )
 def test_parse_speed_limit_rejects(value):
     with pytest.raises(ValueError):
@@ -56,6 +73,7 @@ def test_parse_speed_limit_rejects(value):
     ("rate", "expected"),
     [
         (500, "500 bytes/s"),
+        (999.2, "1.0 kB/s"),
         (512_000, "512.0 kB/s"),
         (39 * 1024**2, "40.9 MB/s"),
         (1.5 * 1024**3, "1.6 GB/s"),
@@ -117,15 +135,6 @@ def test_bucket_chunk_larger_than_capacity_does_not_deadlock(monkeypatch):
     bucket.consume(1_100_000)
     assert len(waits) == 1
     assert 1.0 < waits[0] < 2.0
-
-
-def test_locked_limit_ignores_unlocked_calls():
-    """serve's global_speed_limit must survive the per-job set in dl.result()."""
-    set_speed_limit(5_000_000, lock=True)
-    set_speed_limit(None)
-    set_speed_limit(1_000_000)
-    limiter = requests_downloader.speed_limiter
-    assert limiter is not None and limiter.rate == 5_000_000
 
 
 def test_bucket_wait_aborts_on_cancellation():

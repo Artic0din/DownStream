@@ -108,8 +108,9 @@ class ServerKeySource(Protocol):
         """The content keys the server licenses for ``drm`` of ``track``, or None when it hands ``track`` to this machine's CDM.
 
         Call it only for a track ``licenses_locally`` does not name; after None, it names the track. ``kid`` is
-        the KID the answer must hold. A failed request returns no keys. A refusal this machine cannot take over
-        raises ClickException.
+        the KID the answer must hold. A failed request or an answer without that content key hands the track to
+        this machine only when the service's own ``cdm`` entry named its device. Otherwise it, a track with no
+        header and a refusal this machine cannot take over raise a DRM_ERROR ClickException.
         """
 
     def license_file(self, track: AnyTrack) -> str:
@@ -127,10 +128,10 @@ class TitleSource(metaclass=ABCMeta):
     dl asks the source what it can do (``key_arrival``, ``key_source``, ``cache_identity``, ``login_cookies``).
     """
 
-    NO_SUBTITLES: bool = False  # the source has no subtitles; dl skips the subtitle and caption extraction.
-    ANIME: bool = False  # service catalogue is anime; metadata lookups prefer AniList. Title.anime overrides per title.
-    METADATA_PROVIDER: str | None = None  # metadata lookups try this provider first. Title.metadata_provider overrides.
-    DAILY: bool = False  # catalog is daily/date-based. episodes are named by air date. Title.daily overrides per title.
+    NO_SUBTITLES: bool = False
+    ANIME: bool = False
+    METADATA_PROVIDER: str | None = None
+    DAILY: bool = False
 
     ctx: click.Context
     log: logging.Logger

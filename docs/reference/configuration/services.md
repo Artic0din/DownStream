@@ -1,4 +1,4 @@
-# Services & authentication { #services-auth }
+# Services & Authentication { #services-auth }
 
 ## `services`
 
@@ -33,7 +33,7 @@ Per-service configuration, keyed by the service tag in any case (for example `EX
   A REST API job takes the other keys that it accepts as download parameters as its defaults,
   above the `serve` defaults and below the values that the request sends.
   A `--remote` run and a REST API job relayed to a remote server do not apply the other keys.
-  See [making a service remote by default](../../dev/rest-api/remote-sessions.md#making-a-service-remote-by-default).
+  See [making a service remote by default](../../guide/remote-sessions.md#making-a-service-remote-by-default).
 
 A service can also read settings of its own, such as a preferred metadata language. The service's own
 `config.yaml` and its README, when it has one, name them. To change one, copy its config key into this
@@ -43,7 +43,10 @@ other values in the same section stay.
 
 Over `--remote`, the server builds the service from its own config. The client sends only the
 config keys that the service lists for a client identity, see
-[your own device identity](../../dev/rest-api/remote-sessions.md#your-own-device-identity).
+[your own device identity](../../guide/remote-sessions.md#your-own-device-identity),
+and the strings, numbers and booleans of its `preferences` block. Each preference that you set
+replaces the server's value for that config key, in every licensing mode, see
+[your preferences](../../guide/remote-sessions.md#your-preferences).
 For every other setting, the value in the server's config applies.
 
 User- or device-specific values (API keys, account IDs, device attributes) belong in this block
@@ -147,6 +150,13 @@ remote_services:
 When the server refuses the server CDM for a service whose `cdm` entry loaded the device,
 unshackle logs the fallback to that device as info, not as a warning.
 
+The same device licenses a track when the server licence for that track fails, for example with a
+server error or an answer with no content key for the track. unshackle logs one info line that
+gives the server failure and the device. Without a `cdm` entry for the service that names the
+loaded device, a failed server licence stops the run with one `DRM_ERROR` line: unshackle never
+falls back to the device of the `default` entry. When the fallback device also fails, the run
+stops at the licence step of that track.
+
 The server has the last word. When it keeps the server CDM for a remote session that your
 device was to license, unshackle shows a warning. This occurs with a server that does not read
 your choice, and with a service option that runs the remote session on the server's device.
@@ -155,23 +165,27 @@ your choice, and with a service option that runs the remote session on the serve
 `X-Secret-Key` and `X-Api-Key`, which unshackle always appends as fallbacks. It sends the
 first name. If the server answers `401`, it retries the same request with the next name, and
 keeps the one that works for the rest of the HTTP session. After a request succeeds, a `401`
-no longer moves the API key to another name. Names you give keep your spelling and
+does not move the API key to another name. Names you give keep your spelling and
 are not repeated in the fallbacks, so unshackle tries
 `auth_headers: ["Authorization", "x-secret-key"]` as `Authorization`, `x-secret-key`, `X-Api-Key`.
 
+When the server answers `401` to each name, or `403` with a JSON body and no `error_code`, the
+run stops with one line: `Remote server <url> rejected the API key (HTTP 401)`. When the server
+does not answer, `dl --remote` keeps a service command with no service options, so `--help` still
+works.
+
 `timeout` is the time in seconds that the client waits for data from the server. The
 default is `120`. The server sends a heartbeat every 30 seconds while it gets titles, tracks
-or licences, so a slow service does not cause a timeout. Increase `timeout` only when the
-server runs an older version that sends no heartbeat. Give a number of seconds. With a
+or licences, so a slow service does not cause a timeout. Give a number of seconds. With a
 value below 30 the client can time out before the first heartbeat. `0` means the default.
 
 In `--remote` mode unshackle turns the server's service list into synthetic CLI
 commands that operate against it, falling back to the tags in that `services` sub-dict when
 unshackle cannot fetch the list. Each synthetic command carries the server-side service's options and
 documentation, so `unshackle dl --remote <TAG> -h` shows the same help text as it does on the
-server. Service names resolve against the server's tags and aliases, not your local services.
+server. unshackle resolves a service tag against the server's tags and aliases, not your local services.
 If the server does not offer a name to your API key, unshackle rejects the name and lists the
-tags it does offer. See [remote sessions](../../dev/rest-api/remote-sessions.md) for the
+tags it does offer. See [remote sessions](../../guide/remote-sessions.md) for the
 full setup.
 
 ## `serve`
@@ -179,7 +193,7 @@ full setup.
 - **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
 
 Configuration for the `serve` command (the built-in REST API server). The full server guide
-is the [REST API](../../dev/rest-api/index.md) section. These are the config keys.
+is the [Server](../../dev/rest-api/index.md) section of the user guide. These are the config keys.
 
 | Sub-key | Type | Default | Description |
 |---------|------|---------|-------------|
@@ -187,10 +201,10 @@ is the [REST API](../../dev/rest-api/index.md) section. These are the config key
 | `users` | dict | `{}` | Per-user API keys and their allowlists (see below). |
 | `tiers` | dict | `{}` | Named settings that `users` entries reference by name (see below). |
 | `services` | list | *(unset)* | Global service allowlist. Omit to allow all. |
-| `remote_only` | bool | `false` | Expose only the remote service session endpoints (health, services, search, session) and disable the rest of the REST API. |
-| `dashboard` | dict | *(unset)* | Developer dashboard: `key` is the API key for the read-only `/api/dashboard/` endpoints (status, remote sessions, remote session logs, jobs, keys, services, health, logs, SSE events). Unset leaves those routes unregistered, and a reload that removes the key makes them answer `404`. See [dashboard endpoints](../../dev/rest-api/dashboard.md). |
-| `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. A remote client sends keep-alive requests to its remote session during a download, so the remote session does not expire during a long download. A remote session that still logs in can stay idle for the larger of this value and 600 seconds. A client that closes or loses its channel and does not come back loses its remote session sooner: see [Client presence](../../dev/rest-api/remote-sessions.md#client-presence). |
-| `max_sessions` | int or null | `100` | Maximum concurrent remote sessions; at the cap the server evicts the oldest remote session of the API key that holds the most. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
+| `remote_only` | bool | `false` | Expose only the [remote session routes](../../dev/rest-api/remote-sessions.md#routes) and disable the rest of the REST API. |
+| `dashboard` | dict | *(unset)* | Server dashboard: `key` is the API key for the read-only `/api/dashboard/` endpoints (status, remote sessions, remote session logs, jobs, keys, services, health, logs, SSE events). Unset leaves those routes unregistered, and a reload that removes the key makes them answer `404`. See [dashboard endpoints](../../dev/rest-api/dashboard.md). |
+| `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. An open session channel, or a request that works on the remote session, keeps it from expiring, so it does not expire during a long download. A remote session that still logs in can stay idle for the larger of this value and 600 seconds. A client that closes or loses its channel and does not come back loses its remote session sooner: see [Client presence](../../dev/rest-api/remote-sessions.md#client-presence). |
+| `max_sessions` | int or null | `100` | Maximum concurrent remote sessions. At the cap, a new remote session ends one: the server picks first among the remote sessions that no request works on, then among those of the API key that holds the most, and takes the least recently used. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
 | `history_limit` | int | `100` | How many finished jobs to retain in history. |
 | `compression_level` | int | `1` | gzip level for responses. |
 | `services_refresh_interval` | int (s) | `0` | How often the server pulls the git-backed service repositories in `directories.services` and hot-reloads the services that changed. `0` turns it off. A service with a running or queued job, or a live remote session, is staged and swaps to the new code as soon as its last job and session finish. |
@@ -354,7 +368,7 @@ serve:
     EXAMPLE2: true            # every profile (or the single credential), any region
 ```
 
-Each entry under a service names a profile from `credentials`, or a cookie file
+Each entry under a service is the name of a profile from `credentials`, or of a cookie file
 `cookies/<TAG>/<profile>.txt` for a service that has no credentials. Its value is the region or
 regions that account works in: a two-letter country code, a list of them, or `global`. Quote
 `no` (Norway), because YAML reads the bare word as `false`.
