@@ -619,7 +619,7 @@ It imports what it shares from `app`:
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `goRow(href, label, trail, attrs)` draws a row to another screen; `trail` is markup on its right, such as a count, and `attrs` is markup added to the link.
-  `badge(n)` draws the red count of `n` things waiting on the user, or nothing for 0; the link's `aria-label` says it, with `needing(name, n)`: `Languages, 1 needs you`.
+  `badge(n)` draws the amber count of `n` things waiting on the user, or nothing for 0; the link's `aria-label` says it, with `needing(name, n)`: `Languages, 1 needs you`.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
 - `paint(root, html)` draws a whole screen again, once it has loaded; focus inside the screen goes to its heading, and focus elsewhere stays.
 - `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
@@ -665,8 +665,10 @@ It imports what it shares from `app`:
   A card that waits for an answer has a `prompt`: `{ id, text, service, run }`.
   The queue and approvals are not among them: `/api/busy` has those.
   One stream (`/api/runs/live`) serves every listener and the navigation's badges; signing out closes it.
-  The Downloads badge counts the questions and approvals waiting and the audio questions `/api/busy` reports;
+  The Downloads badge counts the questions and approvals waiting and the audio questions `/api/counts` reports;
   the Services badge counts the services in use whose sign-in needs the user.
+  The navigation asks `/api/counts`, never `/api/busy`: `/api/busy` gives a finished sign-in's result once, to the screen that follows it.
+  A screen that reads the sign-ins itself hands them over with `signIns(authentication)`, and the Services badge follows.
   Wide, the sidebar also counts the series, and the downloads running and queued.
 
 `app.css` holds the shared classes: rows (`.group` of `.cell`, `.fcell` or `.banner`; `.cell.lead`, `.go`, `.destructive`; a `button.cell` or `a.cell` acts),
