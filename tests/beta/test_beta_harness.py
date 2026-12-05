@@ -3,7 +3,7 @@
 Each test drives the backend endpoints a pending path of test_beta_core_paths.py (or the config round trip) clicks
 through, and asserts the same server effect: what a pending test waits on is shown possible with these fakes.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import yaml
 
@@ -86,6 +86,31 @@ def test_path_3_series(downstream, tmp_path, page):
     assert (managed["service"], managed["title"], managed["season_map"]) == ("ATVP", long_field["title"], {1: 2})
     assert save_config(page, server.url, {"series:900001": None}).ok  # Stop Managing
     assert 900001 not in server.config()["series"]
+
+
+def test_where_to_watch_through_the_api(downstream, tmp_path, page):
+    """#489: what the Set-Up's Where to Watch shows (found, a brand, none, refused) and its region, from the fake TMDB."""
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    address = "https://tv.apple.com/show/the-long-field"
+    server.tmdb.rows[990002] = [("Stream", address, "Apple TV Plus"),
+                                ("Stream", "https://www.primevideo.com/detail/x", "Disney Plus Amazon Channel")]
+    server.unshackle.unsearchable.add("DSNP")
+    found = page.request.get(f"{server.url}/api/suggest/990002?network=").json()
+    assert [(l["service"], l["url"], l["site"], l["section"]) for l in found["links"]] == [("ATVP", address, "tv.apple.com", "stream")]
+    assert found["brands"] == ["DSNP"]  # a Channel's brand: no link, its service offered to find it by hand
+    assert server.tmdb.asked == [(990002, "US")]  # the country's page, from the fake: not TMDB
+
+    none = page.request.get(f"{server.url}/api/suggest/990001").json()
+    assert none == {"links": [], "brands": [], "checked": none["checked"]}  # none listed
+    assert datetime.now(timezone.utc) - datetime.fromisoformat(none["checked"]) < timedelta(minutes=1)  # asked just now
+    server.tmdb.refused[990003] = 503  # a series never asked about: nothing kept to fall back on
+    r = page.request.get(f"{server.url}/api/suggest/990003")
+    assert (r.status, r.text()) == (502, "TMDB answered 503")
+
+    assert save_config(page, server.url, {"tmdb_countries": ["AU"]}).ok  # the Region sheet's save
+    assert page.request.get(f"{server.url}/api/suggest/990002").json()["links"][0]["url"] == address
+    assert server.tmdb.asked[-1] == (990002, "AU")  # asked again for the new country
 
 
 def test_path_5_downloads(downstream, tmp_path, page):

@@ -46,6 +46,7 @@ class Server:
     data: Path
     web: ModuleType  # unshacklarr.web as this test loaded it
     sonarr: harness.FakeSonarr
+    tmdb: harness.FakeTMDB
     unshackle: harness.FakeUnshackle
 
     def config(self) -> dict:
@@ -113,7 +114,8 @@ def downstream(tmp_path, monkeypatch):
             monkeypatch.delenv(name, raising=False)
         for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
-        sonarr, unshackle = harness.FakeSonarr(tmp_path / "downloads"), harness.FakeUnshackle()
+        tmdb = harness.FakeTMDB()
+        sonarr, unshackle = harness.FakeSonarr(tmp_path / "downloads", tmdb), harness.FakeUnshackle()
         monkeypatch.setattr(requests.Session, "request", sonarr.request)
         monkeypatch.setattr(unshacklarr.backend.Unshackle, "call", unshackle.call)
         importlib.reload(unshacklarr.sync)
@@ -129,7 +131,7 @@ def downstream(tmp_path, monkeypatch):
             web.write_config({**config, "auth": auth})
         url, stop = serve(web.app)
         stops.append(stop)
-        servers.append(Server(url, tmp_path, web, sonarr, unshackle))
+        servers.append(Server(url, tmp_path, web, sonarr, tmdb, unshackle))
         return servers[-1]
 
     def idle(server: Server) -> bool:
