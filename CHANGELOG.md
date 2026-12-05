@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Apple TV+ purchases search from listing an owned title under an ID that could not be opened (#646).
 - Stopped HBO Max track errors from showing the signed manifest URL when the DASH manifest cannot be parsed (#641).
 - Stopped Paramount+ track errors from showing the signed manifest URL when the DASH or HLS manifest cannot be parsed (#636).
 - Stopped ABC iview protected-DASH manifest failures from showing a signed manifest URL when no clear-HLS fallback is available.

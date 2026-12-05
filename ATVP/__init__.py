@@ -491,10 +491,13 @@ class ATVP(Service):
             content = mapped.get(require_string(row.get("id"), "purchase ID"))
             if not isinstance(content, dict):
                 continue  # delisted titles have no tv.apple.com catalogue entry
+            title_id = require_string(content.get("id"), "purchase title ID")
+            if not self.TITLE_RE.fullmatch(title_id):
+                continue  # get_titles opens only umc.cmc IDs, as regular search requires
             attributes = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
             yield make_search_result(
                 SearchResult,
-                id_=require_string(content.get("id"), "purchase title ID"),
+                id_=title_id,
                 title=require_string(attributes.get("name"), "purchase title"),
                 label=f"Purchased {kind}",
                 url=content.get("url") if isinstance(content.get("url"), str) else None,

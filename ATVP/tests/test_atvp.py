@@ -2005,6 +2005,38 @@ def test_search_purchases_skips_titles_the_lookup_cannot_map() -> None:
         assert list(service.search()) == []
 
 
+def test_search_purchases_skips_a_title_id_get_titles_cannot_open() -> None:
+    session = FakeSession(
+        {
+            ("GET", LOOKUP_URL): FakeResponse(
+                payload=lookup_payload(
+                    **{
+                        "111": {
+                            "id": "111",
+                            "type": "Movie",
+                            "url": "https://tv.apple.com/au/movie/odd-film/umc.cmc.oddfilm",
+                        },
+                        "222": {
+                            "id": "umc.cmc.purchasedshow",
+                            "type": "Show",
+                            "url": "https://tv.apple.com/au/show/owned-show/umc.cmc.purchasedshow",
+                        },
+                    }
+                )
+            )
+        }
+    )
+    pages = [
+        FakeResponse(payload=purchases_payload([purchase_row("111", "movies", "Odd Film")], total=1)),
+        FakeResponse(payload=purchases_payload([purchase_row("222", "tv-shows", "Owned Show")], total=1)),
+        session.responses[("GET", LOOKUP_URL)],
+    ]
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=pages):
+        assert [result.id for result in service.search()] == ["umc.cmc.purchasedshow"]
+
+
 def test_search_purchases_needs_a_signed_in_session() -> None:
     service = search_service(FakeSession({}), title="purchases")
     service._user_token = ""
