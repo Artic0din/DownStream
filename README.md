@@ -585,7 +585,8 @@ It imports what it shares from `app`:
 
 - `esc(value)` escapes text for markup, and `ic(name, cls)` draws the icon `#i-<name>` of `index.html`.
   `glyph(cls, icon)` draws an icon in a round badge: `ok`, `warn` or `bad`, with `lg` for the large one.
-- `activation(message)` reads an approval or a sign-in into `{ text, url, code }`: its first line, its link and its code.
+- `activation(message)` reads an approval or a sign-in into `{ text, url, code }`: the server's words, every line, and the link and code an older Unshackle sends on lines of their own.
+  `url` is a web address or absent.
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
@@ -593,22 +594,25 @@ It imports what it shares from `app`:
   `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
 - `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
 - `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
-- `say(text)` reads the text out to a screen reader.
+- `say(text)` reads the text out to a screen reader, from inside a sheet when one is open.
 - `api(path, body, method)` calls the server, JSON both ways: GET without a body, POST with one.
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).
   A session that ended goes to sign-in, and the call never settles.
 - `busy(button, label, work)` shows a spinner on the button while `await work()` runs, and holds its form's other buttons.
-  Work that draws a new view leaves it; work that returns `LATE` gives the button back.
+  Work that draws a new view leaves it; work that returns `LATE`, or throws, gives the button back, its own name included.
+  A button or link with `aria-disabled="true"` or `aria-busy="true"` takes no press: the shell stops the click, so a screen need not check.
 - `sheet(title, body, { action, cancel, submit })` opens a form in a sheet (from the bottom on a phone, centred when wide) and returns its `<dialog>`.
   Its `action` button runs `await submit(form)`, busy meanwhile.
   Resolved, the sheet closes with `returnValue` `'ok'`; thrown, the error's message shows under the form, as written, and the sheet stays.
   A button with `data-close`, of any type, closes it with its `value`; Cancel and Esc leave `''`.
   While it is busy, none of them closes it.
   The dialog's `close` event tells the screen, and calling `sheet()` while one is open replaces what it shows.
-- `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel or Esc.
+  A change of view closes it first, so the screen always hears.
+- `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
   `config` is the `config` of `/api/state`, or what the last save resolved to; it holds no secret.
   `edits` holds only the keys the screen shows, a secret only when typed, or is `null` to stop managing a series.
+  A section that is a list (`tmdb_countries`) takes the whole new list.
   It resolves to the config as saved, its `versions` included, for the next save.
   A refusal throws the server's words; `status` 409 means the unit changed elsewhere and the page needs a reload.
 - `live(fn)` calls `fn(cards)` with the downloads running now, at once when known and on every change, and returns the function that stops it.
