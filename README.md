@@ -600,6 +600,7 @@ It imports what it shares from `app`:
 - `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
 - `chosen(input)` reads the file a file input holds into `{ name, size, text }`, or `null` when none is chosen; a file that can't be read throws, worded.
 - `say(text)` reads the text out to a screen reader, from inside a sheet when one is open, and still when that sheet closes or is replaced straight after.
+  Said again before that was read out, the newer text takes its place.
 - `api(path, body, method)` calls the server, JSON both ways: GET without a body, POST with one.
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).
   A session that ended goes to sign-in, and the call never settles.

@@ -411,6 +411,27 @@ def test_retrying_every_missing_episode_retries_each_as_it_was_asked(downstream,
     assert not jobs_for(server, "S02E03")
 
 
+def test_a_retry_refused_part_way_says_what_was_queued_and_why_it_stopped(downstream, tmp_path, page):
+    ran(tmp_path, "failed", 3)
+    opened(downstream, tmp_path, page, "/900001")
+    asked = []
+
+    def answer(route: Route):  # the first episode is taken; the server has no room for the second
+        asked.append(route.request.post_data_json)
+        route.fallback() if len(asked) == 1 else route.fulfill(status=429, body="Too many downloads requested at once", content_type="text/plain")
+    page.route(re.compile(r"/api/download$"), answer)
+    page.evaluate("""() => {  // every text the live region is given: each is read out
+      window.said = [];
+      const live = document.querySelector('#live');
+      new MutationObserver(() => live.textContent && window.said.push(live.textContent)).observe(live, { childList: true, characterData: true, subtree: true });
+    }""")
+    page.get_by_role("button", name="Retry", exact=True).click()
+    expect(page.locator("main").get_by_text("Too many downloads requested at once")).to_be_visible()
+    expect(page.locator("#live")).to_have_text("1 episode queued. Too many downloads requested at once")
+    assert page.evaluate("window.said") == ["1 episode queued. Too many downloads requested at once"]  # both, in one announcement
+    assert len(asked) == 2
+
+
 def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
 
