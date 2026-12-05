@@ -22,8 +22,10 @@ const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 export const ic = (name, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
-// An approval or a sign-in as sync.py approval_from_job writes it: its first line, then the link and the code apart
-export const activation = msg => ({ text: msg.split('\n')[0], url: (msg.match(/^Open: (\S+)/m) || [])[1], code: (msg.match(/^Code: (\S+)/m) || [])[1] });
+// An approval or a sign-in, the server's words whole. An older core's link and code, which sync.py approval_from_job
+// writes as Open: and Code: lines, come apart from them; a link is a web address or it stays in the words.
+export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
+  url: (msg.match(/^Open: (https?:\/\/\S+)$/m) || [])[1], code: (msg.match(/^Code: (\S+)$/m) || [])[1] });
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2><p>${esc(text)}</p>${action}</div>`;
 let uid = 0;
@@ -37,7 +39,12 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
 const MARK = `<div class="mark" aria-hidden="true">${ic('mark')}</div>`;
-export const say = text => { announcer.textContent = ''; setTimeout(() => { announcer.textContent = text; }, 50); };
+// Said from inside an open sheet or question: the page behind one is inert, and nothing there is read out
+export function say(text) {
+  (app.querySelector(':scope > dialog[open]') || document.body).append(announcer);
+  announcer.textContent = '';
+  setTimeout(() => { announcer.textContent = text; }, 50);
+}
 // A group of rows still loading, under the screen's heading: drawn at once, replaced by what comes
 export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
   '<div class="cell"><div><i class="sk"></i><i class="sk"></i></div><i class="sk"></i></div>'.repeat(rows)}</div>`;
@@ -45,20 +52,24 @@ const values = form => Object.fromEntries(new FormData(form));
 const off = button => button.matches('[aria-disabled="true"], [aria-busy="true"]');
 
 // A button at work shows a spinner for its label; it keeps focus, a second press does nothing, and its form's other
-// buttons wait. The work ends in a new view, which replaces them; or it returns LATE, and they are as they were.
+// buttons wait. The work ends in a new view, which replaces them; or it returns LATE or throws, and they are as they were.
 export async function busy(button, label, work) {
   if (off(button)) return;
-  const text = button.innerHTML;
+  const text = button.innerHTML, name = button.getAttribute('aria-label');
   const others = [...(button.form?.querySelectorAll('button:not([aria-disabled="true"])') ?? [])].filter(b => b !== button);
   button.setAttribute('aria-busy', 'true');  // still the main action, so not greyed: off() ignores a second press
   button.setAttribute('aria-label', label);
   button.innerHTML = '<span class="spin"></span>';
   others.forEach(b => b.setAttribute('aria-disabled', 'true'));
-  if (await work() !== LATE) return;
-  button.removeAttribute('aria-busy');
-  button.removeAttribute('aria-label');
-  button.innerHTML = text;
-  others.forEach(b => b.removeAttribute('aria-disabled'));
+  let late = true;
+  try { late = await work() === LATE; } finally {
+    if (late) {
+      button.removeAttribute('aria-busy');
+      name === null ? button.removeAttribute('aria-label') : button.setAttribute('aria-label', name);
+      button.innerHTML = text;
+      others.forEach(b => b.removeAttribute('aria-disabled'));
+    }
+  }
 }
 
 /* ---------- The server ---------- */
@@ -93,10 +104,12 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
 
 // One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state or the
 // last save answered. The unit goes back as config has it, with edits over it: only the keys the screen shows, a secret
-// only when typed (config holds none); null edits stop managing a series. The server keeps the rest. Resolves to the
-// config as now saved, its stamps and versions included; refused, it throws the server's words (409: changed elsewhere).
+// only when typed (config holds none); a section that is a list goes whole; null edits stop managing a series. The
+// server keeps the rest. Resolves to the config as now saved, its stamps and versions included; refused, it throws the
+// server's words (409: changed elsewhere).
 export function save(config, unit, edits) {
-  const [section, tvdb] = unit.split(':'), value = edits && { ...(tvdb ? config.series[tvdb] : config[section]), ...edits };
+  const [section, tvdb] = unit.split(':');
+  const value = Array.isArray(edits) ? edits : edits && { ...(tvdb ? config.series[tvdb] : config[section]), ...edits };
   return api('/api/config', { [section]: tvdb ? { [tvdb]: value } : value, changed: [unit], base: config.versions }, 'PUT');
 }
 
@@ -109,6 +122,7 @@ const focusOn = el => {
 // One cross-fade per change of view; the first paint, and a browser without view transitions, swap at once
 function show(update) {
   const changed = !!app.firstElementChild;
+  for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();  // its screen hears of it, a question is answered no
   if (changed && document.startViewTransition) document.startViewTransition(() => update(changed));
   else update(changed);
 }
@@ -182,9 +196,8 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
     const button = e.submitter || form.querySelector('.primary');
     button && busy(button, button.textContent.trim(), async () => {
       try { await submit(form); } catch (error) {  // refused: an error of the form, which no field of it can claim
-        form.querySelector('#sheet-err')?.remove();
-        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err">${ic('alert')}${esc(error.message)}</p>`);
-        say(error.message);
+        form.querySelector('#sheet-err')?.remove();  // an alert of its own: the page's announcer is inert behind a sheet
+        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
         return LATE;
       }
       if (form.isConnected) d.close('ok');
@@ -226,8 +239,10 @@ function watch() {
     badge();
     watchers.forEach(fn => fn(runs));
   };
-  // the browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended)
-  mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && watch(), 5000);
+  // The browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended):
+  // a call finds which. An ended session goes to sign-in there; anything else, the stream is tried again.
+  const again = () => mine === stream && watch();
+  mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && api('/api/busy').then(again, again), 5000);
 }
 
 // The Downloads links count the downloads waiting for an answer: the one number the stream carries that needs the user
@@ -251,7 +266,7 @@ function shell(label) {
 }
 
 // A section's error state. Sign Out lives in Settings, so it stays reachable while Settings can't be drawn.
-export const failed = (label, title, message) => `<div class="titlebar"><h1 class="large" id="view-h">${label}</h1></div>${empty('alert', title, message,
+export const failed = (label, title, message) => `<div class="titlebar"><h1 class="large" id="view-h">${esc(label)}</h1></div>${empty('alert', title, message,
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
 
@@ -312,6 +327,12 @@ async function signOut(button) {
   });
 }
 
+// A button or link that is off, or at work, takes no press: no screen has to ask
+app.addEventListener('click', e => {
+  if (!e.target.closest('button, a')?.matches('[aria-disabled="true"], [aria-busy="true"]')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, true);
 // What any screen may put on a button: data-reload loads the page again, data-signout signs out
 app.addEventListener('click', e => {
   const button = e.target.closest('[data-reload], [data-signout]');
