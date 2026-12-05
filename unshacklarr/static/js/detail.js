@@ -1,11 +1,10 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, save, say, sheet, skeleton, state, svc,
-  unmark } from 'app';
-import { aired, amb, code, episodesOf, fill, hm, home, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress, queued, release, running,
+  unmark, when } from 'app';
+import { aired, amb, code, episodesOf, fill, home, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress, queued, release, running,
   thisYear, weekday } from './series.js';
 
-const clock = iso => new Date(iso).toDateString() === new Date().toDateString() && hm(new Date(iso));
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
 // What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
 function listed(titles) {
@@ -107,7 +106,7 @@ function detail(root, s, u, watch) {
   // as the server counts what is missing (web.py missing_of_managed): specials and episodes not monitored are not
   const missing = () => (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
   const idle = () => missing().filter(e => !trail(e, cards, sent));
-  const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${clock(p.checked) || day(p.checked)}</div></div>`
+  const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${when(p.checked)}</div></div>`
     : '<div><div>Listing</div><div class="s">Not checked yet</div></div>';
   const refused = message => `<div><div class="status bad">${glyph('bad', 'x')}Check Failed</div><div class="s">${esc(message)}</div></div>`;
   const banner = () => h ? `<div class="group"><div class="banner">${glyph('bad lg', 'bang')}
