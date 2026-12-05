@@ -30,6 +30,8 @@ SLOTS_DIR = "slots"
 SLOT_POLL = 0.1
 CLAIM_POLL = 0.002  # the claim lock is held for one claim, and every decryption takes it
 UNLIMITED = "unlimited"
+STAGE_PREFIX = ".unshackle-stage-"
+STAGED_NOTE = ".staged"
 
 log = logging.getLogger("temp")
 
@@ -110,6 +112,7 @@ def sweep_task_dirs(root: Path) -> None:
         with claim(entry) as free:
             if free:
                 stash_kept(entry, stash)
+                remove_staged(entry)
                 if not young:
                     shutil.rmtree(entry, ignore_errors=True)
         if free and not young:
@@ -128,6 +131,25 @@ def sweep_task_dirs(root: Path) -> None:
                 shutil.rmtree(entry, ignore_errors=True)
             else:
                 entry.unlink(missing_ok=True)
+
+
+def note_staged(path: Path) -> None:
+    """Note in this run's task dir a file it stages outside it, so a sweep removes it when the run dies mid-copy.
+
+    A killed run runs no cleanup, and the file sits beside an output, where no sweep looks.
+    """
+    task_dir = config.directories.temp
+    if task_dir.name.startswith(TASK_PREFIX):
+        (task_dir / f"{path.name}{STAGED_NOTE}").write_text(str(path), encoding="utf-8")
+
+
+def remove_staged(task_dir: Path) -> None:
+    """Remove each staged file that the notes of a dead task dir name; a note names only a staging file."""
+    for note in task_dir.glob(f"*{STAGED_NOTE}"):
+        with contextlib.suppress(OSError, ValueError):
+            staged = Path(note.read_text(encoding="utf-8"))
+            if staged.name.startswith(STAGE_PREFIX) and f"{staged.name}{STAGED_NOTE}" == note.name:
+                staged.unlink(missing_ok=True)
 
 
 def temp_root() -> Path:

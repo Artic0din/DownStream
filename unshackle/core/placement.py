@@ -17,6 +17,7 @@ from filelock import FileLock
 from pymediainfo import MediaInfo
 
 from unshackle.core.config import config
+from unshackle.core.temp import STAGE_PREFIX, note_staged
 from unshackle.core.titles import Movie, Song
 from unshackle.core.titles.episode import Episode
 from unshackle.core.tracks import Audio, Subtitle, Video
@@ -213,11 +214,15 @@ def place_output(source: Path, target: Path, policy: str, copy: bool = False) ->
 
 
 def stage_beside(source: Path, target: Path) -> Path:
-    """Copy ``source`` to a hidden temp file in ``target``'s folder, so it can be renamed or linked into place."""
-    fd, name = tempfile.mkstemp(prefix=".unshackle-stage-", suffix=".part", dir=target.parent)
+    """Copy ``source`` to a hidden temp file in ``target``'s folder, so it can be renamed or linked into place.
+
+    The run's task dir notes the file, so the sweep removes it after a kill that skips this cleanup.
+    """
+    fd, name = tempfile.mkstemp(prefix=STAGE_PREFIX, suffix=".part", dir=target.parent)
     os.close(fd)
     staged = Path(name)
     try:
+        note_staged(staged)
         shutil.copy2(source, staged)
     except BaseException:
         staged.unlink(missing_ok=True)

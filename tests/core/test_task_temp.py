@@ -8,6 +8,9 @@ dir of a task that is still running.
 from __future__ import annotations
 
 import os
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -221,3 +224,40 @@ def test_a_claimed_task_dir_is_held_for_a_second_sweep(temp_root: Path) -> None:
     with claim(task_dir) as first, claim(task_dir) as second:
         assert (first, second) == (True, False)
         assert not lock_free(task_dir)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGTERM ends a POSIX process without unwinding it")
+def test_the_next_sweep_removes_a_staging_copy_that_a_killed_run_left(temp_root: Path, tmp_path: Path) -> None:
+    """A run killed mid-copy runs no cleanup; its staged part beside the output goes with its task dir."""
+    out = tmp_path / "out"
+    out.mkdir()
+    source = tmp_path / "muxed.mkv"
+    source.write_bytes(b"muxed")
+    script = f"""
+import shutil, time
+from pathlib import Path
+from unshackle.core import placement
+from unshackle.core.config import config
+from unshackle.core.temp import task_temp_dir
+
+def hang(src, dst, **kwargs):
+    Path(dst).write_bytes(b"part")
+    print("copying", flush=True)
+    time.sleep(60)
+
+config.directories.temp = Path({str(temp_root)!r})
+shutil.copy2 = hang
+with task_temp_dir():
+    placement.place_output(Path({str(source)!r}), Path({str(out / "Movie.mkv")!r}), "replace", copy=True)
+"""
+    run = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        assert run.stdout is not None and run.stdout.readline() == "copying\n"
+        run.send_signal(signal.SIGTERM)
+        run.wait(10)
+    finally:
+        run.kill()
+    assert [p.name.startswith(".unshackle-stage-") for p in out.iterdir()] == [True], "the kill left the part"
+
+    sweep_task_dirs(temp_root)
+    assert list(out.iterdir()) == []
