@@ -1,10 +1,9 @@
 // Services: each service a managed series uses, how its last check went, its sign-in and its cookies
-import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, ic, paint, say, sheet, skeleton, time } from 'app';
+import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, ic, paint, say, sheet, skeleton, when } from 'app';
 
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
 const ENDED = ['authenticated', 'timed_out', 'cancelled', 'error'];  // backend.py TERMINAL_AUTHENTICATION_STATES
 const wait = ms => new Promise(go => setTimeout(go, ms));
-const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
 // How a sign-in ended, as the server words it: a code, such as authentication_rejected
 const ending = s => (s.failure || s.state).replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 // A sheet that only tells: the server's words, and Done

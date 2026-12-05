@@ -23,6 +23,9 @@ const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 export const ic = (name, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
+export const img = (src, alt = '', attrs = '') => src ? `<img src="${esc(src)}" alt="${esc(alt)}"${attrs && ` ${attrs}`}>` : '';
+// An episode's code and its title, escaped; Sonarr's TBA is no title
+export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
 // An approval or a sign-in, the server's words whole. An older core's link and code, which sync.py approval_from_job
 // writes as Open: and Code: lines, come apart from them; a link is a web address or it stays in the words.
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
@@ -39,10 +42,13 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
   const input = type === 'textarea' ? `<textarea ${at} spellcheck="false">${esc(value)}</textarea>` : `<input ${at} type="${type}" value="${esc(value)}">`;
   return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
 }
-// A day and a time as people say them here, in Melbourne: "3 Dec" (the year only when it is not this one), "13:12"
+// A day and a time as people say them here, in Melbourne: "3 Dec" (the year only when it is not this one), "13:12";
+// day's o words other parts of the day, such as { weekday: 'short' }; when is the time today, else the day
 const HERE = { timeZone: 'Australia/Melbourne' }, year = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, year: 'numeric' });
-export const day = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) });
+export const day = (at, o = { day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) }) =>
+  new Date(at).toLocaleDateString('en-AU', { ...HERE, ...o });
 export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
+export const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
 // The file a file input holds, read: { name, size, text }, or null when none is chosen; one that can't be read throws, worded
 export async function chosen(input) {
   const picked = input.files[0];
@@ -76,7 +82,7 @@ export function say(text) {
 // A group of rows still loading, under the screen's heading: drawn at once, replaced by what comes
 export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
   '<div class="cell"><div><i class="sk"></i><i class="sk"></i></div><i class="sk"></i></div>'.repeat(rows)}</div>`;
-const values = form => Object.fromEntries(new FormData(form));
+export const values = form => Object.fromEntries(new FormData(form));
 const off = button => button.matches('[aria-disabled="true"], [aria-busy="true"]');
 
 // A button at work shows a spinner for its label; it keeps focus, a second press does nothing, and its form's other
@@ -129,6 +135,18 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
     throw failure('DownStream’s answer couldn’t be read. Reload the page, then try again.', r.status);
   }
 }
+
+export let S = null;  // /api/state as last loaded: a screen draws from it at once while a fresh one loads
+let asked = 0, got = 0;
+export function state() {
+  const mine = ++asked;
+  return api('/api/state').then(answer => {
+    if (mine < got) return;  // asked before the one already shown: older
+    S = answer;
+    got = mine;
+  });
+}
+export const svc = tag => S?.service_names[tag] || tag;  // a service's name; its tag until S has loaded
 
 // One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
 // /api/config or the last save answered. The unit goes back as config has it, with edits over it: only the keys the

@@ -1,24 +1,20 @@
 // Downloads (#452): the questions and approvals a download waits on, what downloads now, the queue and the paused jobs,
 // what waits in the downloads folder, and the history with each run's log. The page is one view of the state S: each
 // change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
-import { esc, ic, glyph, empty, failed, skeleton, api, busy, confirmed, live, activation, say, LATE } from 'app';
+import { esc, ic, glyph, empty, failed, skeleton, api, busy, confirmed, live, activation, say, LATE, S as library, state, svc, day, when, img,
+  epLine } from 'app';
 
-const S = { runs: null, approvals: [], leftovers: [], live: [], syncing: false, synced: false, names: {}, art: {}, err: {}, state: null };
+const S = { runs: null, approvals: [], leftovers: [], live: [], syncing: false, synced: false, err: {} };
 const LOG = { run: '', ws: null, done: '', tail: '' };
 let root = null, params = {};
 
 /* ---------- Words and figures ---------- */
-const day = at => new Date(at).toLocaleDateString('en-AU', { day: 'numeric', month: 'short',
-  ...(new Date(at).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) });
-const when = at => day(at) === day(Date.now()) ? new Date(at).toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hour12: false }) : day(at);
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
-const svc = tag => S.names[tag] || tag;
 const name = c => `${c.series} ${c.sxxeyy}`;
-const epLine = c => [c.sxxeyy, c.title && c.title !== 'TBA' ? c.title : ''].filter(Boolean).map(esc).join(' · ');
 const note = key => S.err[key] ? `<p class="fnote bad">${ic('alert')}${esc(S.err[key])}</p>` : '';
-const img = src => `<img src="${esc(src)}" alt="" decoding="async" loading="lazy">`;
-const art = c => S.art[c.tvdbId] || {};
-const thumb = c => art(c).fanart ? `<div class="thumb">${img(art(c).fanart)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
+const lazy = src => img(src, '', 'decoding="async" loading="lazy"');
+const art = c => library?.series.find(s => s.tvdbId === c.tvdbId) || {};
+const thumb = c => art(c).fanart ? `<div class="thumb">${lazy(art(c).fanart)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
 const episode = c => `${c.instance || ''}:${c.tvdbId}:${c.sxxeyy}`;
 // How a run ended: icon, colour, its line, and whether it can be tried again
 const OUT = { downloaded: ['check', 'ok', () => 'Imported'], failed: ['x', 'bad', h => h.cause, true], import: ['bang', 'warn', () => 'Not imported'],
@@ -36,9 +32,9 @@ const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${sv
 function stage(key, c, icon, who, service, text, rest) {
   const a = art(c), backdrop = a.fanart || a.poster;
   return `<section class="stage card ask" aria-labelledby="${key}" data-key="${key}">${backdrop
-    ? `<div class="amb" aria-hidden="true" data-key="amb">${img(backdrop)}</div>` : ''}${a.fanart ? `<div class="band" data-key="band">${img(a.fanart)}</div>` : ''}
+    ? `<div class="amb" aria-hidden="true" data-key="amb">${lazy(backdrop)}</div>` : ''}${a.fanart ? `<div class="band" data-key="band">${lazy(a.fanart)}</div>` : ''}
     <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${who}</div>
-    <div class="ttl"><b>${esc(c.series)}</b> · ${epLine(c)} · ${esc(svc(service))}</div>
+    <div class="ttl"><b>${esc(c.series)}</b> · ${epLine(c.sxxeyy, c.title)} · ${esc(svc(service))}</div>
     <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${key}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
     data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}Stop</button></div>${note(`s:${c.id}`)}</div></section>`;
 }
@@ -63,7 +59,7 @@ function jobRow(c) {
   const moving = !finishing && p != null;
   const stat = finishing ? [finishing] : muxing ? [c.mux ? `Muxing · ${gb(Math.min(c.mux.done, c.mux.total), 2)} of ${gb(c.mux.total, 2)} GB` : 'Muxing']
     : moving ? [[`${Math.floor(p)}%`, L.total_tracks ? `${L.completed_tracks} of ${L.total_tracks} tracks` : ''].filter(Boolean).join(' · '), L.speed] : [];
-  return `<div class="job" data-key="n:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div><div class="s">${epLine(c)}</div>
+  return `<div class="job" data-key="n:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div><div class="s">${epLine(c.sxxeyy, c.title)}</div>
     <div class="bar ${moving ? '' : 'busy'}" role="progressbar" aria-label="${esc(name(c))}" ${moving
       ? `aria-valuenow="${Math.floor(p)}" aria-valuemin="0" aria-valuemax="100" style="--p:${p / 100}"` : ''}><i></i></div>
     <div class="stat">${stat.map(x => `<span>${esc(x)}</span>`).join('')}</div>${note(`s:${c.id}`)}</div>${finishing ? '<span></span>'
@@ -73,7 +69,7 @@ const part = (key, title, rows) => rows ? `<div data-key="${key}"><div class="se
 function queue(waiting) {
   const held = waiting.filter(c => c.paused && c.batch), plain = waiting.filter(c => !held.includes(c));
   const rows = plain.map(c => `<div class="job small" data-key="w:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div>
-    <div class="s">${epLine(c)}</div>${note(`q:${c.id}`)}</div><button class="icon-btn" type="button" data-unqueue="${esc(c.id)}"
+    <div class="s">${epLine(c.sxxeyy, c.title)}</div>${note(`q:${c.id}`)}</div><button class="icon-btn" type="button" data-unqueue="${esc(c.id)}"
     aria-label="Remove ${esc(name(c))} from the queue">${ic('x', 'b')}</button></div>`).join('');
   const jobs = [...new Set(held.map(c => c.batch))].map(batch => {  // N of M: of all the job's episodes, those downloaded
     const cs = held.filter(c => c.batch === batch), all = S.runs.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]);
@@ -336,10 +332,8 @@ export function render(main, p) {
   draw();
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
-  S.state ??= api('/api/state').then(state => {  // service names and series art: without them, the tags and plain tiles show
-    Object.assign(S, { names: state.service_names, art: Object.fromEntries(state.series.map(s => [s.tvdbId, s])), state: true });
-    draw();
-  }, () => { S.state = null; });  // refused: asked again on the next visit
+  // service names and series art: without them, the tags and plain tiles show; refused, asked again on the next visit
+  if (!library) state().then(draw, () => {});
   refresh();
   const stopLive = live(cards => {
     const changed = cards.map(c => c.id).join() !== S.live.map(c => c.id).join();
@@ -352,7 +346,6 @@ export function render(main, p) {
     asking = rerun = null;  // what is still out is not the next visit's: it asks afresh
     posting = false;
     S.err = {};
-    if (S.state !== true) S.state = null;
     clearTimeout(syncedTimer);
     S.syncing = S.synced = false;  // the next visit asks /api/log: a sync asked for here may never have started
     stopLive();

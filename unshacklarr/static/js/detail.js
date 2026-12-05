@@ -1,10 +1,10 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
-import { api, busy, confirmed, empty, esc, failed, field, glyph, ic, LATE, paint, save, say, sheet, skeleton, unmark } from 'app';
-import { aired, amb, code, day, episodesOf, epLine, fill, hm, home, img, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress,
-  queued, release, running, S, state, svc, thisYear, weekday } from './series.js';
+import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, save, say, sheet, skeleton, state, svc,
+  unmark } from 'app';
+import { aired, amb, code, episodesOf, fill, hm, home, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress, queued, release, running,
+  thisYear, weekday } from './series.js';
 
-const short = iso => day(new Date(iso), { day: 'numeric', month: 'short', ...(thisYear(new Date(iso)) ? {} : { year: 'numeric' }) });
 const clock = iso => new Date(iso).toDateString() === new Date().toDateString() && hm(new Date(iso));
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
 // What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
@@ -45,7 +45,7 @@ function more(root) {
 }
 const still = (e, s) => e.still ? `<div class="still">${img(e.still)}</div>` : s.fanart ? `<div class="still alt">${img(s.fanart)}</div>`
   : `<div class="still none" aria-hidden="true">${ic('series')}</div>`;
-const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${short(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
+const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
 // A download going on for an episode, or sent from this screen: what its row says instead of offering it
 function trail(e, cards, sent) {
   const c = cards.find(c => c.episodeId === e.id);
@@ -107,7 +107,7 @@ function detail(root, s, u, watch) {
   // as the server counts what is missing (web.py missing_of_managed): specials and episodes not monitored are not
   const missing = () => (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
   const idle = () => missing().filter(e => !trail(e, cards, sent));
-  const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${clock(p.checked) || short(p.checked)}</div></div>`
+  const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${clock(p.checked) || day(p.checked)}</div></div>`
     : '<div><div>Listing</div><div class="s">Not checked yet</div></div>';
   const refused = message => `<div><div class="status bad">${glyph('bad', 'x')}Check Failed</div><div class="s">${esc(message)}</div></div>`;
   const banner = () => h ? `<div class="group"><div class="banner">${glyph('bad lg', 'bang')}

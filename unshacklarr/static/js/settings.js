@@ -1,10 +1,9 @@
 // Settings: the connections to Sonarr and Unshackle and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, ic, paint, save, say, sheet, skeleton } from 'app';
+import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, ic, paint, save, say, sheet, skeleton, values } from 'app';
 
 const KEYS = ['sonarr_api_key', 'unshackle_api_key'];  // saved, never shown: sent only when typed
 const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], unshackle: ['unshackle_mode', 'unshackle_url', 'unshackle_api_key', 'unshackle_command'] };
 const MASK = '••••••••••';
-const values = form => Object.fromEntries(new FormData(form));
 const password = (label = 'Password') => field('password', label, { type: 'password', attrs: 'autocomplete="current-password"' });
 const title = '<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Settings</h1></div>';
 const sec = (id, name, extra = '') => `<div class="sec"><h2 ${id ? `id="${id}"` : ''}>${name}</h2>${extra}</div>`;

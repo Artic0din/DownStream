@@ -193,6 +193,27 @@ textarea.field { min-height: 120px; padding: 10px var(--s3); resize: vertical; f
 .sk + .sk { width: 40%; margin-top: 8px; } .cell:nth-child(even) .sk:first-child { width: 48%; } .cell > .sk { width: 56px; }
 @keyframes shimmer { to { background-position: -150% 0; } }
 
+/* ===== The stage: a card or hero dark in both themes, lit by its series' art ===== */
+.stage { position: relative; isolation: isolate; color-scheme: dark; color: var(--label); background: var(--bg); overflow: hidden; container: stage / inline-size; }
+.card { border-radius: var(--r-card); box-shadow: 0 18px 40px -14px oklch(0 0 0 / 0.45), 0 0 0 0.5px oklch(1 0 0 / 0.08); }
+.amb { position: absolute; inset: 0; z-index: -3; overflow: hidden; }
+.amb img { width: 100%; height: 100%; object-fit: cover; filter: blur(44px) saturate(1.4) brightness(0.3); scale: 1.3; }
+.amb::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, transparent 55%, var(--bg)); }
+.band { position: relative; z-index: -1; aspect-ratio: 16 / 9; }
+.band img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 35%; mask-image: linear-gradient(#000 50%, transparent); }
+.stage .copy { position: relative; padding: 0 var(--s4) var(--s4); margin-top: -36px; text-shadow: 0 1px 14px oklch(0 0 0 / 0.6); }
+.stage .copy > * + * { margin-top: var(--s2); }
+.stage .copy > :is(form, .acts) { margin-top: var(--s4); text-shadow: none; }
+.acts { display: flex; flex-wrap: wrap; gap: var(--s3); }
+
+/* ===== Progress, clamped text, and an approval's link and code ===== */
+.bar { position: relative; height: 4px; border-radius: 2px; margin-top: var(--s2); background: var(--control-2); overflow: hidden; }
+.bar i { position: absolute; inset: 0; border-radius: 2px; background: var(--label); transform-origin: left; scale: var(--p) 1; transition: scale 1s linear; }
+.clamp2, .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .clamp3 { -webkit-line-clamp: 3; }
+.link { color: var(--label); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: from-font; }
+.act-code { display: grid; gap: var(--s2); }
+.act-code .code { font: 700 var(--t-title1)/1.1 var(--mono); letter-spacing: 0.06em; font-variant-numeric: tabular-nums; }
+
 /* ===== Sheets and confirmations: a sheet rises from the bottom edge (a centred dialog when wide), a question settles ===== */
 dialog { padding: 0; border: 1px solid transparent; background: var(--elevated); color: var(--label); overscroll-behavior: contain; opacity: 0;
   transition: opacity, translate, scale, overlay, display; transition-duration: var(--d1); transition-timing-function: var(--ease-out);
@@ -281,6 +302,7 @@ dialog[open]::backdrop { background: var(--scrim); }
   ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 120ms; animation-timing-function: linear; }
   :is(.btn, .icon-btn):not(:disabled, [aria-disabled="true"], [aria-busy="true"]):active { scale: none; }
   .sk { animation: none; }
+  .bar i { transition: none; }
   dialog, dialog[open], .sheet[open] { transition-property: opacity, overlay, display; transition-duration: 120ms; transition-timing-function: linear; }
   .sheet, .confirm { translate: none; scale: none; }  /* closed where it stood: nothing moves, so nothing jumps as it fades */
 }
@@ -304,8 +326,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .signin .fcell { gap: var(--s4); padding-top: var(--s4); }
 .signin .fcell > label { font: 600 var(--t-body)/1.3 var(--font); color: var(--label); }
 .cell.act-code { grid-template-columns: minmax(0, 1fr); justify-items: start; gap: var(--s2); }
-.act-code .link { color: var(--label); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: from-font; }
-.act-code .code { font: 700 var(--t-title1)/1.1 var(--mono); letter-spacing: 0.06em; font-variant-numeric: tabular-nums; }
 .sheet .stack { margin-top: var(--s5); }
 @container main (min-width: 760px) { .svc-grid { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); } }
 
@@ -324,8 +344,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 /* ---------- Downloads ---------- */
 .ic.b { stroke-width: 2.4; } .ic.fill { fill: currentColor; stroke: none; }
 .code { font-variant-numeric: tabular-nums; }
-.clamp2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-.link { color: var(--label); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: from-font; }
 /* Sync: icons and labels share one grid cell; the state picks which one shows */
 .swap { display: inline-grid; place-items: center; }
 .swap > * { grid-area: 1 / 1; }
@@ -336,20 +354,10 @@ dialog[open]::backdrop { background: var(--scrim); }
 .navrow + .titlebar, .navrow + section > .titlebar { padding-top: var(--s2); }  /* a screen pushed from Downloads */
 .titlebar h1 + .status { margin-top: 6px; }
 /* Question cards: dark in both themes, lit by the series' art */
-.stage { position: relative; isolation: isolate; color-scheme: dark; color: var(--label); background: var(--bg); overflow: hidden; container: stage / inline-size; }
-.card { border-radius: var(--r-card); box-shadow: 0 18px 40px -14px oklch(0 0 0 / 0.45), 0 0 0 0.5px oklch(1 0 0 / 0.08); }
-.amb { position: absolute; inset: 0; z-index: -3; overflow: hidden; }
-.amb img { width: 100%; height: 100%; object-fit: cover; filter: blur(44px) saturate(1.4) brightness(0.3); scale: 1.3; }
-.amb::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, transparent 55%, var(--bg)); }
-.band { position: relative; z-index: -1; } .ask .band { aspect-ratio: 16 / 7; }
-.band img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 35%; }
+.ask .band { aspect-ratio: 16 / 7; }
 .ask .band img { -webkit-mask-image: linear-gradient(#000 35%, transparent); mask-image: linear-gradient(#000 35%, transparent); }
 .ask .band::after { content: ""; position: absolute; inset: 0; background: linear-gradient(transparent 40%, oklch(0 0 0 / 0.5)); }
-.stage .copy { position: relative; padding: 0 var(--s4) var(--s4); margin-top: -36px; text-shadow: 0 1px 14px oklch(0 0 0 / 0.6); }
 .ask:not(:has(.band)) .copy { margin-top: 0; padding-top: var(--s5); }
-.stage .copy > * + * { margin-top: var(--s2); }
-.stage .copy > :is(form, .acts) { margin-top: var(--s4); text-shadow: none; }
-.acts { display: flex; flex-wrap: wrap; gap: var(--s3); }
 .ask { margin-top: var(--s2); } .ask + .ask { margin-top: var(--s4); }
 .ask .who { display: flex; align-items: center; gap: 8px; font: 700 var(--t-foot)/1.2 var(--font); color: var(--warn); }
 .ask .ttl { font: 600 var(--t-foot)/1.3 var(--font); color: var(--label-2); }
@@ -360,7 +368,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .ask .field { background: oklch(0 0 0 / 0.32); box-shadow: inset 0 0 0 1px oklch(1 0 0 / 0.42); }
 .ask .wait { display: flex; align-items: center; gap: 8px; font: 500 var(--t-foot)/1.3 var(--font); color: var(--label-2); }
 @container stage (min-width: 640px) { .ask .band { aspect-ratio: 16 / 6; } .ask .copy { padding: 0 var(--s6) var(--s6); } }
-.act-code { display: grid; gap: var(--s2); }
 /* Now, the queue and the paused jobs */
 .jobs { display: grid; gap: var(--s4); }
 .job { display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; gap: var(--s3); align-items: center; }
@@ -372,8 +379,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .thumb img { width: 100%; height: 100%; object-fit: cover; }
 .thumb::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
 .thumb.none { display: grid; place-items: center; color: var(--label-3); }
-.bar { position: relative; height: 4px; border-radius: 2px; margin-top: var(--s2); background: var(--control-2); overflow: hidden; }
-.bar i { position: absolute; inset: 0; border-radius: 2px; background: var(--label); transform-origin: left; scale: var(--p) 1; transition: scale 1s linear; }
 .bar.busy i { inset: 0 auto 0 0; width: 30%; scale: 1; animation: sweep 1.4s var(--ease) infinite; }
 @keyframes sweep { from { translate: -100% 0; } to { translate: 340% 0; } }
 .stat { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px var(--s3); margin-top: 6px; font-size: var(--t-cap); color: var(--label-2);
@@ -413,7 +418,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 
 /* ---------- Series ---------- */
 .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.clamp2, .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .clamp3 { -webkit-line-clamp: 3; }
 .tb-acts { display: flex; align-items: center; gap: var(--s3); }
 .jump { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; font: 600 var(--t-sub)/1 var(--font); color: var(--label-2); }
 .jump .ic { width: 16px; height: 16px; rotate: 90deg; stroke-width: 2.4; }
@@ -449,22 +453,14 @@ dialog[open]::backdrop { background: var(--scrim); }
   border-radius: 12px; font: 700 var(--t-cap)/1 var(--font); white-space: nowrap; overflow: hidden; }
 .flag .ic { width: 14px; height: 14px; stroke-width: 3; } .flag.warn { background: var(--warn-fill); color: var(--on-warn-fill); }
 .flag.bad { background: var(--bad-fill); color: oklch(1 0 0); } .line { position: absolute; inset: auto 0 0; height: 4px; background: oklch(0.12 0 0 / 0.6); }
-.line i, .bar i { display: block; height: 100%; background: oklch(1 0 0); transform-origin: left; scale: var(--p) 1; transition: scale 1s linear; }
-.bar { height: 4px; border-radius: 2px; background: var(--control-2); overflow: hidden; } .bar i { background: var(--label); }
-/* The stage: dark in both themes, lit by its art, so a white clearlogo always sits on dark */
-.stage { position: relative; isolation: isolate; color-scheme: dark; color: var(--label); background: var(--bg); overflow: hidden; container: stage / inline-size; }
-.stage > .in { position: relative; } .card { border-radius: var(--r-card); box-shadow: 0 18px 40px -14px oklch(0 0 0 / 0.45), 0 0 0 0.5px oklch(1 0 0 / 0.08); }
-.amb { position: absolute; inset: 0; z-index: -3; overflow: hidden; } .amb img { width: 100%; height: 100%; object-fit: cover; filter: blur(44px) saturate(1.4) brightness(0.3); scale: 1.3; }
-.amb::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, transparent 55%, var(--bg)); }
+.line i { display: block; height: 100%; background: oklch(1 0 0); transform-origin: left; scale: var(--p) 1; transition: scale 1s linear; }
+/* On the kit's stage a white clearlogo always sits on dark */
+.stage > .in { position: relative; }
 .logo { position: relative; display: flex; align-items: flex-end; } .logo img { object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 12px oklch(0 0 0 / 0.45)); }
 .tt { font: 700 var(--t-title2)/1.12 var(--font); letter-spacing: -0.015em; overflow-wrap: anywhere; }
-.stage .copy { position: relative; padding: 0 var(--s4) var(--s4); margin-top: -36px; text-shadow: 0 1px 14px oklch(0 0 0 / 0.6); }
-.stage .in:not(:has(.band, .art)) .copy { margin-top: 0; padding-top: var(--s5); } .stage .copy > * + * { margin-top: var(--s2); }
-.stage .copy > .acts { margin-top: var(--s4); text-shadow: none; }
+.stage .in:not(:has(.band, .art)) .copy { margin-top: 0; padding-top: var(--s5); }
 .stage .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font: 500 var(--t-foot)/1.3 var(--font); color: color-mix(in oklch, var(--label) 82%, transparent); }
 .stage .meta .cert { padding: 1px 5px; border-radius: 4px; box-shadow: inset 0 0 0 1px currentColor; font-size: var(--t-cap); font-weight: 600; }
-.acts { display: flex; flex-wrap: wrap; gap: var(--s3); } .band { position: relative; z-index: -1; aspect-ratio: 16 / 9; }
-.band img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 35%; mask-image: linear-gradient(#000 50%, transparent); }
 .feature .logo img { max-width: 70%; max-height: 56px; } .feature .acts { display: grid; grid-template-columns: 1fr 1fr; } .feature .acts .btn:only-child { grid-column: 1 / -1; }
 .feature-sk { width: auto; height: auto; aspect-ratio: 16 / 13; border-radius: var(--r-card); }
 @container stage (min-width: 640px) {
@@ -537,4 +533,4 @@ dialog[open]::backdrop { background: var(--scrim); }
   .cols .ep { grid-template-columns: 104px minmax(0, 1fr) auto; }
 }
 @container main (min-width: 920px) { .cols .ep { grid-template-columns: 160px minmax(0, 1fr) auto; } }
-@media (prefers-reduced-motion: reduce) { .line i, .bar i, .poster { transition: none; } .tile:active .poster { scale: none; } }
+@media (prefers-reduced-motion: reduce) { .line i, .poster { transition: none; } .tile:active .poster { scale: none; } }
