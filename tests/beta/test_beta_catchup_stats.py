@@ -54,6 +54,7 @@ def test_catch_up_lists_by_series_and_selects_a_whole_series(downstream, tmp_pat
 
 def test_catch_up_filters_by_days_and_says_when_nothing_is_missing(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen, "#/downloads/catchup", configured(tmp_path))
+    expect(screen.get_by_label("Aired", exact=True)).to_be_enabled()  # a disabled select takes no focus
     screen.get_by_label("Aired", exact=True).focus()  # as a person changes it: select_option alone does not focus it
     screen.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
     expect(tick(screen, "Episode 4")).to_be_visible()
@@ -116,10 +117,19 @@ def stream(page: Page) -> list[Route]:
     return routes
 
 
-def sse(*sends: list) -> dict:
-    """The stream's answer, a message for each send, then quiet for ten minutes."""
+def sse(*sends: list, retry: int = 600000) -> dict:
+    """The stream's answer, a message for each send, then quiet until it is asked again after retry ms."""
     return {"status": 200, "content_type": "text/event-stream",
-            "body": "retry: 600000\n\n" + "".join(f"data: {json.dumps(send)}\n\n" for send in sends)}
+            "body": f"retry: {retry}\n\n" + "".join(f"data: {json.dumps(send)}\n\n" for send in sends)}
+
+
+def until(page: Page, check) -> None:
+    """For what the page's own routes see: Playwright hands a request to its route only while the test waits on the page."""
+    for _ in range(100):
+        if check():
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError("still not true after 5 s")
 
 
 def run(episode: int) -> dict:
@@ -139,6 +149,37 @@ def test_catch_up_offers_again_an_episode_whose_download_from_here_ended_unfiled
     assert live, "the live stream was not asked"
     live[0].fulfill(**sse([run(1003)], []))  # it ran, then failed: Sonarr still misses it
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
+
+
+def test_catch_up_keeps_hiding_an_episode_queued_here_behind_another_download(downstream, tmp_path, page):
+    answer(page, "download", {})
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    expect(tick(page, "Episode 4")).to_be_visible()
+    live[0].fulfill(**sse([run(1001)]))  # another download going on: Episode 4 waits its turn, which the stream does not carry
+    tick(page, "Episode 4").check()
+    page.get_by_role("button", name="Download").click()
+    expect(tick(page, "Episode 4")).to_have_count(0)
+    page.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
+    expect(tick(page, "Episode 3")).to_be_visible()
+    expect(tick(page, "Episode 4")).to_have_count(0)
+    expect(page.locator("#live")).to_have_text("1 missing episode")
+
+
+def test_catch_up_reads_again_when_a_download_ends_while_its_list_is_read(downstream, tmp_path, page):
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    expect(tick(page, "Episode 3")).to_be_visible()
+    live[0].fulfill(**sse([run(1003)], retry=100))  # Episode 3 downloading; the stream is asked again soon after
+    expect(tick(page, "Episode 3")).to_have_count(0)
+    held: list[Route] = []
+    page.route(re.compile(r"/api/missing(\?.*)?$"), lambda route: held.append(route))
+    page.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
+    until(page, lambda: held and len(live) > 1)
+    live[1].fulfill(**sse([]))  # it ends while the list is being read, which Sonarr read before the import
+    answer(page, "missing", {"items": []})  # read again: Sonarr has it
+    held[0].fulfill(response=held[0].fetch())
+    expect(page.get_by_role("heading", name="Nothing Missing")).to_be_visible()
 
 
 def test_catch_up_reads_the_missing_list_again_when_a_download_ends(downstream, tmp_path, page):

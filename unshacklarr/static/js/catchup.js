@@ -23,7 +23,7 @@ function card(eps, sel) {
 
 export function render(root) {
   const sel = new Set(), sent = new Set();  // picked; queued from here, until the live downloads list them
-  let items = null, days = '', refusal = '', going = new Set(), asked = 0;
+  let items = null, days = '', refusal = '', going = new Set(), asked = 0, stale = false;
   root.innerHTML = `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Catch-Up</h1><div data-k="bar">${bar}</div></div>
     <div class="filter fcell"><label for="cu-days">Aired</label><select class="field" id="cu-days" disabled>${DAYS.map(([v, l]) =>
       `<option value="${v}">${l}</option>`).join('')}</select></div><div data-k="note"></div><div data-k="list">${loading}</div>`;
@@ -56,24 +56,27 @@ export function render(root) {
   };
   // The latest read wins; the filter waits for it, and has focus back if it had it. quiet: the list stays until the answer
   const load = (told = false, quiet = false) => {
-    const mine = ++asked, focused = document.activeElement === filter;
-    if (!quiet) items = null, refusal = '', filter.disabled = true, sent.clear(), draw();
+    const mine = ++asked, focused = !quiet && document.activeElement === filter;
+    stale = false;
+    if (!quiet) items = null, refusal = '', filter.disabled = true, draw();
     api(`/api/missing${days ? `?days=${days}` : ''}`).then(answer => {
       if (mine !== asked || !root.isConnected) return;
       items = answer.items, filter.disabled = false;
       draw();
       if (focused) filter.focus();
       if (told) say(plural(offered().length, 'missing episode', 'missing episodes'));
+      if (stale) load(false, true);  // a run ended while it was read: what Sonarr said may be older than it
     }, e => mine === asked && root.isConnected && paint(root, `${back}${failed('Catch-Up', 'Can’t Load Missing Episodes', e.message)}`));
   };
   // The main Sonarr's runs (an episode id is each Sonarr's own). One that ends may have filed its episode, or failed: the list
-  // is read again. shortcut: a run ending while a list is being read is not read again; the next one that ends reads it
+  // is read again, or once the list being read has come
   const stop = liveRuns(cards => {
     const now = new Set(cards.filter(c => !c.instance).map(c => c.episodeId)), ended = [...going].some(id => !now.has(id));
     now.forEach(id => sent.delete(id));  // listed by the live downloads from now on
     if ([...now].join() === [...going].join()) return;
     going = now;
-    if (items) ended ? load(false, true) : draw();
+    if (ended && !items) stale = true;
+    else if (items) ended ? load(false, true) : draw();
   });
   filter.addEventListener('change', () => { days = filter.value; sel.clear(); load(true); });
   root.addEventListener('change', e => {
@@ -93,7 +96,7 @@ export function render(root) {
     if (t?.matches('[data-get]')) busy(t, 'Downloading', async () => {
       const { queued, refusal: no, words } = await ask([...sel]);
       if (!root.isConnected) return LATE;  // left since: nothing to draw or say
-      queued.forEach(id => sent.add(id));
+      queued.forEach(id => going.has(id) || sent.add(id));  // listed already: the live downloads say when it ends
       refusal = no;
       draw();
       if (!sel.size) root.querySelector('h1').focus();  // Download is off now, or gone with the rows
