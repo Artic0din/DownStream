@@ -580,6 +580,8 @@ DOWNSTREAM_DATA=/tmp/downstream uv run downstream
 The page starts at `unshacklarr/static/index.html`, with no framework and no build step.
 Its style is `static/css/app.css` and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
+`#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
+which takes the words, dates and art it shares with the library from `./series.js`.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 It imports what it shares from `app`:
 
@@ -590,7 +592,9 @@ It imports what it shares from `app`:
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
-- `field(name, label, { value, type, err, note, attrs })` draws an input with its label, its error or note linked to it.
+- `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it,
+  and `trail`, a control beside it (a Search button).
+  `unmark(input)` takes the input's error back, as the next edit should.
 - `say(text)` reads the text out to a screen reader, from inside a sheet when one is open.
 - `api(path, body, method)` calls the server, JSON both ways: GET without a body, POST with one.
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).

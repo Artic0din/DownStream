@@ -55,6 +55,10 @@ Every change worth knowing, newest first. The format follows
 - **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
   wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
   and Settings follow in their own changes. (#449)
+- **The new interface's Series and Episodes screens.** Every Sonarr series, managed and not, with a search; a
+  series' detail with what is missing, its next episode and its service; setting one up from its service's page or a
+  search, with the suggested numbering; stopping managing it; and its episodes, to pick the missing ones and download
+  them. (#451)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)
