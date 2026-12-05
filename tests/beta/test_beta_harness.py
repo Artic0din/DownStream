@@ -86,6 +86,30 @@ def test_path_3_series(downstream, tmp_path, page):
     assert 900001 not in server.config()["series"]
 
 
+def test_where_to_watch_through_the_api(downstream, tmp_path, page):
+    """#489: what the Set-Up's Where to Watch shows (found, a brand, none, refused) and its region, from the fake TMDB."""
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    address = "https://tv.apple.com/show/the-long-field"
+    server.tmdb.rows[990002] = [("Stream", address, "Apple TV Plus"),
+                                ("Stream", "https://www.primevideo.com/detail/x", "Disney Plus Amazon Channel")]
+    server.unshackle.unsearchable.add("DSNP")
+    found = page.request.get(f"{server.url}/api/suggest/990002?network=").json()
+    assert [(l["service"], l["url"], l["site"], l["section"]) for l in found["links"]] == [("ATVP", address, "tv.apple.com", "stream")]
+    assert found["brands"] == ["DSNP"]  # a Channel's brand: no link, its service offered to find it by hand
+    assert server.tmdb.asked == [(990002, "US")]  # the country's page, from the fake: not TMDB
+
+    r = page.request.get(f"{server.url}/api/suggest/990001")
+    assert r.json() == {"links": [], "brands": [], "checked": r.json()["checked"]}  # none listed
+    server.tmdb.refused[990003] = 503  # a series never asked about: nothing kept to fall back on
+    r = page.request.get(f"{server.url}/api/suggest/990003")
+    assert (r.status, r.text()) == (502, "TMDB answered 503")
+
+    assert save_config(page, server.url, {"tmdb_countries": ["AU"]}).ok  # the Region sheet's save
+    assert page.request.get(f"{server.url}/api/suggest/990002").json()["links"][0]["url"] == address
+    assert server.tmdb.asked[-1] == (990002, "AU")  # asked again for the new country
+
+
 def test_path_5_downloads(downstream, tmp_path, page):
     seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))

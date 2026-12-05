@@ -188,6 +188,53 @@ function detail(root, s, u, watch) {
   }
 }
 
+/* ---------- Where to watch, on setting up a series (GET /api/suggest/{tmdbId}) ---------- */
+// links: what TMDB's page links of the services installed, in its Stream, Free or Ads sections; brands: installed services
+// a Channel names, to find the series on by hand. Use fills the form's service and address: nothing is saved until it is.
+const SECTION = { stream: 'Stream', free: 'Free', ads: 'Free With Ads' };
+const regionName = new Intl.DisplayNames(['en'], { type: 'region' });
+const regionOf = () => S.config.tmdb_countries.map(c => regionName.of(c)).join(', ');
+const initials = tag => svc(tag).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
+const watchRow = (tag, url, sub) => `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
+  <div><div class="t">${esc(svc(tag))}</div><div class="s">${sub}</div></div><span class="trail"><button type="button" class="btn sm" data-use="${esc(url)}"
+  data-svc="${esc(tag)}" aria-label="Use ${esc(svc(tag))}">Use</button></span></div>`;
+// W: the lookup's answer, null while it is asked, an Error when refused
+function whereToWatch(s, W) {
+  const region = esc(regionOf()), net = s.network ? `<div class="cell"><span>Network</span><span class="trail">${esc(s.network)}</span></div>` : '';
+  const rows = !W ? `${'<div class="cell" aria-hidden="true"><div><i class="sk"></i><i class="sk"></i></div></div>'.repeat(2)}
+    <span class="sr" role="status">Loading where to watch</span>`
+    : W instanceof Error ? `<div class="inline-err">${ic('alert')}<span>${esc(W.message)}</span></div>
+      <button type="button" class="cell go" data-look><span>Try Again</span>${ic('chev', 'chev')}</button>`
+    : !W.links.length && !W.brands.length ? `<div class="cell"><span class="quiet">No Service in ${region}</span></div>`
+    : W.links.map(l => watchRow(l.service, l.url, `${esc((l.site || '').replace(/^www\./, ''))} · ${SECTION[l.section] || 'Stream'}`)).join('')
+      + W.brands.map(tag => watchRow(tag, '', 'No link: find the series there')).join('');
+  return `<div class="sec"><h2 id="ww-h">Where to Watch</h2><button type="button" class="jump" data-region aria-label="Region: ${region}">${region}${ic('chev')}</button></div>
+    <div class="group">${net}${rows}</div>`;
+}
+// Every country the server takes (any two capitals) that has a name, once: an old code (UK, DY) only as the one it became.
+// Those chosen first; Save is off with none chosen.
+const current = c => Intl.getCanonicalLocales(`und-${c}`)[0] === `und-${c}` && !/^(EU|EZ|UN|QO|XA|XB|ZZ)$/.test(c);
+function regionSheet(done) {
+  const all = [], A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', on = S.config.tmdb_countries;
+  for (const a of A) for (const b of A) { const c = a + b, n = regionName.of(c); if (n !== c && current(c)) all.push([c, n]); }
+  all.sort((x, y) => x[1].localeCompare(y[1]));
+  const row = ([c, n]) => `<label class="cell lead"><input class="tick" type="checkbox" value="${c}" ${on.includes(c) ? 'checked' : ''}><span>${esc(n)}</span></label>`;
+  const chosen = all.filter(([c]) => on.includes(c));
+  const d = sheet('Region', `<div class="regfind"><input class="field" type="search" aria-label="Find a Country" placeholder="Find a Country" autocomplete="off"></div>
+    ${chosen.length ? `<h3 class="subh" id="rg-on">Chosen</h3><div class="group" role="group" aria-labelledby="rg-on">${chosen.map(row).join('')}</div>` : ''}
+    <h3 class="subh" id="rg-all">All Countries</h3><div class="group" role="group" aria-labelledby="rg-all" data-regions>${all.filter(([c]) => !on.includes(c))
+    .map(row).join('')}</div>`, { action: 'Save', submit: async form => {
+    S.config = await save(S.config, 'tmdb_countries', [...form.querySelectorAll('.tick:checked')].map(x => x.value));
+  } });
+  const form = d.querySelector('form');
+  form.addEventListener('input', e => {
+    const q = e.target.type === 'search' && e.target.value.trim().toLowerCase();
+    if (q !== false) form.querySelectorAll('[data-regions] label').forEach(l => { l.hidden = !!q && !l.textContent.toLowerCase().includes(q); });
+    else form.querySelector('.bar-h .primary').disabled = !form.querySelector('.tick:checked');
+  });
+  d.addEventListener('close', () => d.returnValue === 'ok' && done(), { once: true });
+}
+
 /* ---------- Set up a series: its service, its page there, what the service has, its numbering ---------- */
 function setUp(root, s, u) {
   const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, accept: false };
@@ -202,9 +249,18 @@ function setUp(root, s, u) {
     ? esc(svc(st.service)) : 'Choose'}${ic('chev', 'chev')}</span></button>${field('title', 'Series', { value: st.title, err,
     attrs: 'autocomplete="off" spellcheck="false"', trail: '<button class="btn sm">Search</button>' })}`;
   paint(root, `${hero(s, null, u ? [`#/series/${s.tvdbId}`, s.title] : undefined)}<div class="cols"><div><div class="sec"><h2>Set Up</h2></div>
-    <form class="group" novalidate>${left()}</form></div><div data-right></div></div>`);
+    <form class="group" novalidate>${left()}</form>${s.tmdbId ? `<section aria-labelledby="ww-h" data-where>${whereToWatch(s, null)}</section>` : ''}</div>
+    <div data-right></div></div>`);
   more(root);
   const form = root.querySelector('form'), right = root.querySelector('[data-right]'), on = () => esc(svc(st.service));
+  let looks = 0;  // the latest lookup wins: one asked again (Try Again, a new region) answers over an older one
+  const look = () => {
+    const mine = ++looks, at = root.querySelector('[data-where]');
+    fill(at, whereToWatch(s, null));
+    api(`/api/suggest/${s.tmdbId}?network=${encodeURIComponent(s.network || '')}`).catch(e => e)
+      .then(W => mine === looks && fill(at, whereToWatch(s, W)));
+  };
+  if (s.tmdbId) look();
   const draw = () => {
     const p = st.probe, pairs = Object.entries(p?.season_map || {}), R = st.results;
     const results = !R ? '' : `<div class="sec"><h2>Results</h2></div>${R.length ? `<fieldset class="group"><legend class="sr">Results</legend>${R.map(r =>
@@ -257,6 +313,15 @@ function setUp(root, s, u) {
         st.service = d.returnValue, st.results = null, drop(), changed();
         t.querySelector('.trail').innerHTML = `${on()}${ic('chev', 'chev')}`;
       }, { once: true });
+    }
+    if (t?.matches('[data-look]')) look();
+    if (t?.matches('[data-region]')) regionSheet(() => { look(); say(`Region: ${regionOf()}`); root.querySelector('[data-region]').focus(); });
+    if (t?.matches('[data-use]')) {  // as picked and typed: a search or check under way is of the form as it was
+      const input = form.querySelector('input'), url = t.dataset.use, name = svc(t.dataset.svc);
+      st.service = t.dataset.svc, st.title = input.value = url, st.results = null, drop(), unmark(input), changed();
+      form.querySelector('[data-pick] .trail').innerHTML = `${on()}${ic('chev', 'chev')}`;
+      input.focus();
+      say(url ? `Series URL from ${name}` : `${name}: paste the series’ address from it`);
     }
     if (t?.matches('[data-accept]')) st.accept = true, draw();  // else saved as it was: the next check suggests it again
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
