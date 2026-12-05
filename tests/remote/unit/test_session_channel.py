@@ -190,6 +190,37 @@ async def test_a_reattached_channel_clears_what_the_server_cleared_while_detache
     assert [m for m in snapshot if m["type"] in ("approval", "authentication")] == []
 
 
+async def test_a_clear_the_socket_never_wrote_reaches_the_next_attach() -> None:
+    entry = entry_with_logs(0)
+    bridge = entry.input_bridge
+    assert bridge is not None
+    bridge.set_approval(ApprovalNotice("Approve this device", code="AB"))
+    bridge.set_authentication_observation(AuthenticationObservation(AuthenticationState.WAITING, method="pairing"))
+    socket = FakeSocket()
+    serving = asyncio.create_task(entry.channel.serve(socket, entry, 0, False))  # type: ignore[arg-type]
+    assert await asyncio.to_thread(wait_until, lambda: {"type": "status", "status": "authenticating"} in socket.sent, 5)
+    bridge.set_approval(None)
+    assert await asyncio.to_thread(wait_until, lambda: {"type": "approval", "approval": None} in socket.sent, 5)
+
+    taken = asyncio.Event()
+
+    async def stall(message: dict[str, Any]) -> None:  # the network stops taking writes
+        taken.set()
+        await asyncio.Event().wait()
+
+    socket.send_json = stall  # type: ignore[method-assign]
+    bridge.set_authentication_observation(None)
+    await asyncio.wait_for(taken.wait(), 5)
+    await socket.close()
+    await serving
+
+    snapshot = await snapshot_on_attach(entry)
+    assert {"type": "authentication", "authentication": None} in snapshot
+    assert [m for m in snapshot if m["type"] == "approval"] == [], "the socket wrote that clear"
+    snapshot = await snapshot_on_attach(entry)
+    assert [m for m in snapshot if m["type"] in ("approval", "authentication")] == []
+
+
 async def test_the_channel_carries_the_login_lifecycle_state() -> None:
     entry = entry_with_logs(0)
     bridge = entry.input_bridge

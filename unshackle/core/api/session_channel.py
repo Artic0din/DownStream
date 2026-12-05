@@ -67,8 +67,10 @@ class SessionChannel:
         self.queue: asyncio.Queue[Any] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.ended = False
-        # approval and login state changes that found no WebSocket: the next attach sends their state, a clear too
-        self.missed: set[ChannelMessage] = set()
+        # the last approval and login state change of each kind, and the last one a socket wrote: while the two
+        # differ, the client missed a change, and the next attach sends the current state, a clear too
+        self.queued: dict[ChannelMessage, ChannelApproval | ChannelAuthentication] = {}
+        self.written: dict[ChannelMessage, ChannelApproval | ChannelAuthentication] = {}
 
     @property
     def attached(self) -> bool:
@@ -96,13 +98,13 @@ class SessionChannel:
 
     def approval(self, approval: ApprovalNotice | None) -> None:
         """Send the device approval the remote session shows now, or None once it ends; the bridge keeps it too."""
-        if not self.send(approval_message(approval)):
-            self.missed.add(ChannelMessage.APPROVAL)
+        self.queued[ChannelMessage.APPROVAL] = message = approval_message(approval)
+        self.send(message)
 
     def authentication(self, observation: AuthenticationObservation | None) -> None:
         """Send the redacted login lifecycle state, or None once it clears; the bridge keeps it too."""
-        if not self.send(authentication_message(observation)):
-            self.missed.add(ChannelMessage.AUTHENTICATION)
+        self.queued[ChannelMessage.AUTHENTICATION] = message = authentication_message(observation)
+        self.send(message)
 
     def end(self) -> None:
         """Close the channel for good, with the close code that tells the client the remote session is gone."""
@@ -132,12 +134,10 @@ class SessionChannel:
         bridge = session.input_bridge
         backlog += [ask_message(ask) for ask in (bridge.claim_for_channel() if bridge else [])]
         if bridge is not None:
-            # read the bridge first: a change that found no socket has reached missed by the time its lock is free
             approval, observation = bridge.get_pending_approval(), bridge.get_authentication_observation()
-            missed, self.missed = self.missed, set()
-            if approval is not None or ChannelMessage.APPROVAL in missed:
+            if approval is not None or self.missed(ChannelMessage.APPROVAL):
                 backlog.append(approval_message(approval))
-            if observation is not None or ChannelMessage.AUTHENTICATION in missed:
+            if observation is not None or self.missed(ChannelMessage.AUTHENTICATION):
                 backlog.append(authentication_message(observation))
         backlog.append(status_message(session))
         for message in backlog:
@@ -159,8 +159,11 @@ class SessionChannel:
                     bridge.release_channel_asks()
             session.touch()
 
-    @staticmethod
-    async def write(ws: web.WebSocketResponse, queue: asyncio.Queue[Any], session: SessionEntry) -> None:
+    def missed(self, kind: ChannelMessage) -> bool:
+        """Whether no socket wrote the last change of *kind*: it found none, or one that went before writing it."""
+        return self.queued.get(kind) != self.written.get(kind)
+
+    async def write(self, ws: web.WebSocketResponse, queue: asyncio.Queue[Any], session: SessionEntry) -> None:
         """Send the queued messages in order; the idle timer moves while the channel is open, for the dashboard."""
         try:
             while True:
@@ -173,6 +176,8 @@ class SessionChannel:
                     await ws.close(code=CHANNEL_SESSION_GONE, message=b"session closed")
                     return
                 await ws.send_json(message)
+                if message["type"] in (ChannelMessage.APPROVAL, ChannelMessage.AUTHENTICATION):
+                    self.written[message["type"]] = message
                 session.touch()
         except Exception:  # a writer that cannot send closes the socket, so the session does not stay attached
             await ws.close()
