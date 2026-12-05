@@ -38,6 +38,8 @@ Every change worth knowing, newest first. The format follows
   its series listed, and the tracks of its latest episode asked for, through Unshackle only (no download, no licence).
   A stage that fails is told once in the bell, and again when it recovers; a stale sign-in shows as a sign-in failure.
   The last result of each service is in Settings › Services, which also has Check now. (#319)
+- Added Where to Watch to a series' Set-Up in the new interface: the services TMDB lists it on in your countries, each
+  with Use, which fills in the service and its address, and a Region sheet to choose the countries. (#489)
 
 **💾 Saving**
 - **Discard unsaved changes.** The bar at the bottom has a Discard changes button next to Save changes: it puts the

@@ -1,7 +1,8 @@
 """The beta UI's browser tests: a made-up Sonarr and Unshackle (only what the core paths of #447 need), their data, two helpers.
 
 Sonarr is faked at the HTTP layer (requests.Session.request), so sonarr_status's requests.get and the ManualImport
-post reach it too; anything else asked of the network fails as offline. Unshackle is faked at Unshackle.call.
+post reach it too, and TMDB's where-to-watch page with it; anything else asked of the network fails as offline.
+Unshackle is faked at Unshackle.call.
 """
 import json
 import re
@@ -10,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from axe_playwright_python.sync_playwright import Axe
@@ -74,9 +75,33 @@ def response(url: str, body, status: int = 200) -> requests.Response:
     return r
 
 
+TMDB_WATCH = "https://www.themoviedb.org/tv/"  # its page /tv/<tmdb id>/watch, which web.py tmdb_links reads
+
+
+class FakeTMDB:
+    """TMDB's where-to-watch page: a series' rows (its section, the service's address, the provider's name), the same
+    in every country asked; a status in refused is answered instead. A series without rows lists nothing."""
+
+    def __init__(self):
+        self.rows: dict[int, list[tuple[str, str, str]]] = {}
+        self.refused: dict[int, int] = {}
+        self.asked: list[tuple[int, str]] = []  # (tmdb id, country), as asked
+
+    def page(self, url: str, params: dict) -> requests.Response:
+        tmdb_id = int(url.removeprefix(TMDB_WATCH).split("/")[0])
+        self.asked.append((tmdb_id, params["locale"]))
+        r = response(url, None, self.refused.get(tmdb_id, 200))
+        r._content = "".join(f'<div class="ott_provider"><h3>{section}</h3><a href="https://click.justwatch.com/a?r='
+                             f'{quote(address, safe="")}" title="Watch it on {provider}">{provider}</a></div>'
+                             for section, address, provider in self.rows.get(tmdb_id, [])).encode()
+        r.headers["Content-Type"] = "text/html"
+        return r
+
+
 class FakeSonarr:
-    def __init__(self, downloads: Path):
+    def __init__(self, downloads: Path, tmdb: FakeTMDB):
         self.downloads = downloads  # the app's downloads folder, which Sonarr sees as SONARR_DOWNLOADS
+        self.tmdb = tmdb
         self.imports: list[dict] = []
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
 
@@ -92,6 +117,8 @@ class FakeSonarr:
 
     def request(self, method: str, url: str, params=None, json=None, headers=None, **_):
         """requests.Session.request, as requests.get and requests.post call it (method and url by keyword)."""
+        if url.startswith(TMDB_WATCH):
+            return self.tmdb.page(url, params or {})
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")
         if (headers or {}).get("X-Api-Key") != SONARR_KEY:  # a masked key sent back by the page is refused, as Sonarr does
@@ -154,6 +181,7 @@ class FakeUnshackle:
         self.jobs: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
         self.answers: list[str] = []
+        self.unsearchable: set[str] = set()  # services whose search finds nothing
 
     def call(self, method: str, path: str, secret: str | None = None, **kwargs):
         """Unshackle.call, set on the class: its own self is not passed."""
@@ -171,6 +199,8 @@ class FakeUnshackle:
             return {"logins": []}
         if (method, path) == ("GET", "/api/cdm/devices"):
             return {"devices": []}
+        if (method, path) == ("POST", "/api/search") and body.get("service") in self.unsearchable:
+            return {"results": []}
         if (method, path) == ("POST", "/api/search"):
             return {"results": [{"id": url.rsplit("/", 1)[1], "title": title, "url": url, "type": "series"}
                                 for _, _, title, url, _ in SERIES if body.get("query", "").lower() in title.lower()]}
