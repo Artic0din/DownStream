@@ -300,3 +300,11 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
     wait_until(lambda: screen.evaluate("streams[0]?.readyState === EventSource.CLOSED"))
     screen.clock.fast_forward(5_000)  # the wait before the stream is tried again
     expect(screen.get_by_role("heading", name="DownStream")).to_be_visible()  # sign-in, with nothing pressed
+
+
+def test_an_empty_state_without_words_draws_no_paragraph(downstream, tmp_path, screen):
+    kit(downstream, tmp_path, screen)
+    screen.evaluate("""async () => { const { empty } = await import('app');
+      document.querySelector('main').insertAdjacentHTML('beforeend', empty('search', 'No Results', '') + empty('series', 'None', 'Some words')); }""")
+    expect(screen.locator(".empty")).to_have_count(2)
+    expect(screen.locator(".empty p")).to_have_text(["Some words"])  # the one given words; Clear Search sits right under the other

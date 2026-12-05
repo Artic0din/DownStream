@@ -27,7 +27,7 @@ export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="tru
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
   url: (msg.match(/^Open: (https?:\/\/\S+)$/m) || [])[1], code: (msg.match(/^Code: (\S+)$/m) || [])[1] });
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
-  <h2>${esc(title)}</h2><p>${esc(text)}</p>${action}</div>`;
+  <h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}${action}</div>`;
 let uid = 0;
 // A real input with its visible label, and a control beside it (trail); its error, or else its note, is linked to it
 export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '', trail = '' } = {}) {
