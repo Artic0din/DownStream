@@ -561,7 +561,7 @@ A directory at the destination stops the run instead of being replaced.
 | Value | Action |
 |-------|--------|
 | `replace` | Overwrite the existing file, without a prompt. |
-| `skip` | Leave the existing file and discard the new one. The skipped file is not in the run's output files. |
+| `skip` | Leave the existing file and discard the new one. The skipped file is not in the run's output files. Its sidecars and Audio Vivid tracks are still written where their own names are free. |
 | `keep_both` | Write the new file as `<name> (1).<ext>`, or the first free `(n)`. |
 
 ```yaml

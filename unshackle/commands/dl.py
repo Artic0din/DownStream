@@ -829,25 +829,27 @@ class dl:
         """Place one muxed output under ``policy``, then its sidecar subtitles and standalone tracks beside it.
 
         Returns where the output landed (None when ``skip`` left an existing file) and the files placed beside
-        it, named after the placed file so a ``keep_both`` copy gets matching sidecars. Sidecar sources are only
-        copied, so a later output still has them. ``standalone`` tracks go with the first output placed and are
-        emptied then; the caller deletes whatever no output took. ``record_sidecars`` adds the sidecars to the
-        completed files, for subtitles the user left out of the mux. A sidecar name already in ``used_names``, the
-        names the run took, gets .2, .3... before its extension.
+        it, named after the placed file so a ``keep_both`` copy gets matching sidecars. The policy meets each file
+        on its own: an output that ``skip`` left still gets its sidecars and standalone tracks where they are free.
+        Sidecar sources are only copied, so a later output still has them. ``standalone`` tracks go with the first
+        output and are emptied then; the caller deletes whatever no output took. ``record_sidecars`` adds the
+        sidecars to the completed files, for subtitles the user left out of the mux. A sidecar name already in
+        ``used_names``, the names the run took, gets .2, .3... before its extension.
         """
         placed = place_output(muxed_path, final_path, policy)
-        if not placed:
+        if placed:
+            placement.used.add(placed)
+            self.completed_files.append(placed)
+        else:
             self.log.info(f"Skipped {final_path.name}: it already exists")
-            return None, []
-        placement.used.add(placed)
-        self.completed_files.append(placed)
+        named = placed or final_path
         beside: list[Path] = []
         if sidecar_subtitles:
             with console.status("Saving subtitle sidecar files..."):
                 beside = self.output_target_sidecars(
                     sidecar_subtitles,
-                    placed.stem,
-                    placed.parent,
+                    named.stem,
+                    named.parent,
                     sidecar_format,
                     original_paths=original_paths or None,
                     used=used_names,
@@ -859,7 +861,7 @@ class dl:
                     self.completed_files.extend(p for p in beside if p not in self.completed_files)
         for kept in standalone:
             assert kept.path is not None
-            kept_target = placement.track_file(placed.parent, kept, MediaInfo.parse(kept.path), stem=placed.stem)
+            kept_target = placement.track_file(named.parent, kept, MediaInfo.parse(kept.path), stem=named.stem)
             kept_path = place_output(kept.path, kept_target, policy)
             if not kept_path:
                 self.log.info(f"Skipped {kept_target.name}: it already exists")

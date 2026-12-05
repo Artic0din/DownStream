@@ -370,20 +370,31 @@ def test_a_kept_copy_gets_sidecars_named_after_it(tmp_path: Path, monkeypatch: p
     assert (out / "Movie.en.srt").read_text() == "old"
 
 
-def test_a_skipped_mux_leaves_sidecars_and_audio_vivid_for_the_next(
+def test_a_skipped_mux_leaves_its_existing_sidecar_and_the_next_output_gets_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     command, out, subtitle, vivid, results = muxed_run(tmp_path, monkeypatch, "skip", ("Movie.mkv", "Movie.en.srt"))
 
-    assert results[0] == (None, [])
+    assert results[0] == (None, [out / "Movie.zh.AV3A.mp4"]), "Audio Vivid goes with the first output, as on replace"
     placed, beside = results[1]
     assert placed == out / "Movie.AAC.mkv"
     assert (out / "Movie.AAC.en.srt").read_text() == "sub", "the second output still gets its sidecar"
-    assert (out / "Movie.AAC.zh.AV3A.mp4").read_text() == "vivid", "Audio Vivid goes with the first output placed"
-    assert set(beside) == {out / "Movie.AAC.en.srt", out / "Movie.AAC.zh.AV3A.mp4"}
+    assert beside == [out / "Movie.AAC.en.srt"]
     assert (out / "Movie.mkv").read_text() == "old" and (out / "Movie.en.srt").read_text() == "old"
     assert subtitle.path is not None and subtitle.path.exists(), "the caller deletes sidecar sources at the end"
-    assert command.completed_files == [out / "Movie.AAC.mkv", out / "Movie.AAC.zh.AV3A.mp4"]
+    assert command.completed_files == [out / "Movie.zh.AV3A.mp4", out / "Movie.AAC.mkv"]
+
+
+def test_a_skipped_mux_still_places_its_sidecar_and_audio_vivid_where_they_are_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command, out, _, _, results = muxed_run(tmp_path, monkeypatch, "skip", ("Movie.mkv",))
+
+    assert results[0] == (None, [out / "Movie.en.srt", out / "Movie.zh.AV3A.mp4"])
+    assert (out / "Movie.mkv").read_text() == "old"
+    assert (out / "Movie.en.srt").read_text() == "sub"
+    assert (out / "Movie.zh.AV3A.mp4").read_text() == "vivid"
+    assert command.completed_files[0] == out / "Movie.zh.AV3A.mp4"
 
 
 def test_replace_gives_each_output_its_own_sidecars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
