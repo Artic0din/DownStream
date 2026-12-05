@@ -16,6 +16,10 @@ const stepLabel = st => [height(st), label(RANGES, st.range), label(CODECS, st.c
 const norm = st => ({ codec: st.codec || '', range: st.range || '', min: +st.min || 0, max: +st.max || 0, ...(+st.max_kbps ? { max_kbps: +st.max_kbps } : {}) });
 const list = a => new Intl.ListFormat('en', { type: 'conjunction' }).format(a);
 const managed = C => (S.series || []).filter(s => C.series[s.tvdbId]?.service);
+// Another Sonarr on that ladder; its "series" is Same as Each Series (sync.py SAME_AS_SERIES), never a ladder of that name
+const onLadder = (o, name) => name !== 'series' && o.quality_ladder === name;
+// Saving: focus leaves the form for its Save, so the redraw keeps it, and nothing typed meanwhile is drawn over
+const hold = (form, button) => { if (form.contains(document.activeElement)) button.focus(); form.inert = true; };
 let uid = 0;
 
 // The ladder a series downloads with, as sync.py ladder_of finds it: its own, its service's, the default; off or unknown: none
@@ -26,13 +30,13 @@ export function ladderOf(C, u = {}) {
 function usedBy(C, name) {
   const n = Object.values(C.series).filter(u => u.ladder === name).length;
   return [C.settings.quality_ladder === name && 'Default', ...Object.entries(C.service_defaults).filter(([, d]) => d.ladder === name).map(([t]) => svc(t)),
-    n && plural(n, 'Series', 'Series'), ...(C.settings.sonarrs || []).filter(o => o.quality_ladder === name).map(o => `Sonarr ${o.name}`)].filter(Boolean);
+    n && plural(n, 'Series', 'Series'), ...(C.settings.sonarrs || []).filter(o => onLadder(o, name)).map(o => `Sonarr ${o.name}`)].filter(Boolean);
 }
 // Every unit that names a ladder, naming another (to, '' for none) in the same save: the server refuses a name it doesn't have
 function renamed(C, from, to) {
   const units = {}, set = {}, swap = (d, key) => { const { [key]: _, ...rest } = d; return to ? { ...rest, [key]: to } : rest; };
   if (C.settings.quality_ladder === from) set.quality_ladder = to;
-  if (C.settings.sonarrs?.some(o => o.quality_ladder === from)) set.sonarrs = C.settings.sonarrs.map(o => o.quality_ladder === from ? { ...o, quality_ladder: to } : o);
+  if (C.settings.sonarrs?.some(o => onLadder(o, from))) set.sonarrs = C.settings.sonarrs.map(o => onLadder(o, from) ? { ...o, quality_ladder: to } : o);
   if (Object.keys(set).length) units.settings = set;
   const tags = Object.entries(C.service_defaults).filter(([, d]) => d.ladder === from);
   if (tags.length) units.service_defaults = Object.fromEntries(tags.map(([t, d]) => [t, swap(d, 'ladder')]));
@@ -41,7 +45,7 @@ function renamed(C, from, to) {
 }
 // What Delete says: what stops using it, and another Sonarr left without one downloads nothing until one is chosen (sync.py)
 function deleteText(C, name) {
-  const who = usedBy(C, name).filter(x => !x.startsWith('Sonarr ')), other = (C.settings.sonarrs || []).filter(o => o.quality_ladder === name).map(o => o.name);
+  const who = usedBy(C, name).filter(x => !x.startsWith('Sonarr ')), other = (C.settings.sonarrs || []).filter(o => onLadder(o, name)).map(o => o.name);
   const many = who.length > 1 || /^([2-9]|\d{2,}) Series$/.test(who[0] || '');
   return [who.length && `${list(who)} ${many ? 'stop' : 'stops'} using it.`,
     other.length && `Sonarr ${list(other)} stops downloading until you choose another ladder for it.`].filter(Boolean).join(' ');
@@ -167,7 +171,7 @@ export function render(root, { ladder }) {
     });
     form.addEventListener('submit', e => {
       e.preventDefault();
-      form.inert = true;  // what is typed while it saves would be drawn over by the saved config
+      hold(form, button);
       saving(button, edits(form, C), 'Saving', () => {
         page(groups);
         say('Saved');
@@ -232,7 +236,7 @@ export function render(root, { ladder }) {
       e.preventDefault();
       if (button.disabled) return;
       const mine = { ...was, name: name(), steps: steps.map(norm) }, ladders = fresh ? [...C.quality_ladders, mine] : C.quality_ladders.map((l, k) => k === i ? mine : l);
-      form.inert = true;
+      hold(form, button);
       saving(button, { ...(fresh || mine.name === was.name ? {} : renamed(C, was.name, mine.name)), quality_ladders: ladders }, 'Saving', () => {
         location.hash = '#/settings/quality';
         say(`${mine.name} saved`);

@@ -1380,7 +1380,7 @@ async def save_config(request):
 def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     """The config a Save writes: the page's, merged and unmasked, each value checked (400 on the first bad one)."""
     dl_specs = options.dl_specs()
-    ladders = check_ladders(body.get("quality_ladders"))
+    ladders = check_ladders(body.get("quality_ladders"), previous.get("quality_ladders") or ())
     series = {}
     for key, show in (body.get("series") or {}).items():
         service, title = show.get("service") or "", str(show.get("title") or "")
@@ -1556,7 +1556,7 @@ def check_fallback(alt: dict, known: dict | None, dl_specs: list[dict], key: str
     return {"service": service, "title": title, **({"service_options": own} if own else {}), **numbering}
 
 
-def check_ladders(given) -> list[dict]:
+def check_ladders(given, saved=()) -> list[dict]:
     """Quality ladders: each a name and its steps, in order: a codec and a range (empty: any), a height from min to max (0: no limit),
     a highest bitrate in kbps (0: none)."""
     out = []
@@ -1564,7 +1564,8 @@ def check_ladders(given) -> list[dict]:
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
-        if name == sonarr_sync.SAME_AS_SERIES:  # another Sonarr's "Same as each series", not a ladder
+        if name == sonarr_sync.SAME_AS_SERIES and name not in {lad.get("name") for lad in saved}:  # another Sonarr's
+            # "Same as each series", not a ladder; one saved before it was refused (or restored) stays until renamed
             raise web.HTTPBadRequest(text=f"A quality ladder can’t be named {name}: give it another name")
         if name in {o["name"] for o in out}:
             raise web.HTTPBadRequest(text=f"Two quality ladders are named {name}")

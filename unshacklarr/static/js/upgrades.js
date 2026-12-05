@@ -37,10 +37,11 @@ export function render(root) {
   const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
   const skipped = () => (S?.series || []).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
     .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
-  const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !U.scan.errors;
+  const errors = () => !U.scan.sonarr && U.scan.errors;  // the main Sonarr's check; another's shares upgrade_scan (web.py)
+  const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !errors();
 
   function draw() {
-    const sc = U.scan, list = skipped();
+    const sc = U.scan, list = skipped(), partial = errors();
     if (!root.querySelector('[data-k="list"]')) {
       root.innerHTML = `${BACK}${head()}<div data-k="scan"></div><div data-k="refused"></div><div data-k="list"></div><div data-k="skipped"></div>`;
     }
@@ -50,13 +51,13 @@ export function render(root) {
     keep('scan', sc.running ? `<div class="scan" role="status"><div class="scan-t">${spin(sc.stopping ? 'Stopping' : `Checking ${esc(sc.series)}`)}
       <span class="num quiet">${sc.done} of ${sc.total}</span></div><div class="bar" role="progressbar" aria-label="Upgrades check" aria-valuenow="${sc.done}"
       aria-valuemin="0" aria-valuemax="${sc.total}" style="--p:${sc.total ? sc.done / sc.total : 0}"><i></i></div></div>`
-      : `${err ? `<p class="fnote bad stamp">${ic('alert')}${esc(err)}</p>` : ''}${sc.errors
+      : `${err ? `<p class="fnote bad stamp">${ic('alert')}${esc(err)}</p>` : ''}${partial
         ? `<p class="fnote bad stamp">${ic('alert')}Some episodes couldn’t be checked.</p>` : ''}
       ${U.checked ? `<p class="quiet stamp">${U.stopped ? 'Stopped' : 'Checked'} ${when(U.checked)}</p>` : ''}`);
     keep('refused', refused ? `<div class="group callout"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Queued</div>
       <div class="s">${esc(refused)}</div></div><span></span></div></div>` : '');
     keep('list', U.items.length ? `<div class="scards">${bySeries().map(card).join('')}</div>` : sc.running ? ''
-      : U.stopped || sc.errors ? empty('up', U.stopped ? 'Check Stopped' : 'Check Incomplete')  // not every file was asked
+      : U.stopped || partial ? empty('up', U.stopped ? 'Check Stopped' : 'Check Incomplete')  // not every file was asked
       : U.checked ? empty('check', 'No Upgrades', 'Every file is on the best step its service has.')
       : empty('up', 'Not Checked Yet', '', '<button class="btn primary" type="button" data-check>Check for Upgrades</button>'));
     keep('skipped', list.length ? `<section aria-labelledby="up-sk"><div class="sec"><h2 id="up-sk">Not Checked <span class="n num">${list.length}</span></h2></div>
@@ -95,7 +96,8 @@ export function render(root) {
       for (const id of picked) if (!U.items.some(i => i.episodeId === id)) picked.delete(id);
       draw();
       if (U.scan.running) timer = setTimeout(load, 1500);
-      else if (was) say(U.stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found` : 'No upgrades found');
+      else if (was) say(U.stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
+        : errors() ? 'Check incomplete' : 'No upgrades found');
     }, e => {
       if (gone || mine !== asked) return;
       if (!U) return root.innerHTML = `${BACK}${failed('Upgrades', 'Can’t Load Upgrades', e.message)}`;

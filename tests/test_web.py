@@ -4072,6 +4072,8 @@ def test_other_servers_keep_their_key_hidden_and_ladders_are_checked(tmp_path, m
             raise AssertionError(bad)
         except aioweb.HTTPBadRequest:
             pass
+    kept = [{"name": "series", "steps": [{}]}]  # saved before the name was refused: a save or a restore keeps working
+    assert [lad["name"] for lad in web.check_ladders(kept, kept)] == ["series"]
     try:
         web.check_ladder_name("Gone", ladders, "S")
         raise AssertionError("a deleted ladder")

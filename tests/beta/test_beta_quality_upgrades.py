@@ -205,9 +205,10 @@ def test_upgrades_checked_with_none_found_says_so(downstream, tmp_path, page):
 
 def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "downloads/upgrades")
-    server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "stopped": True}))
+    server.web.upgrades_file().write_text(json.dumps({"checked": None, "items": [], "stopped": True}))  # a first check
     page.reload()
     expect(heading(page, "Check Stopped")).to_be_visible()
+    expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
     server.web.upgrades_file().write_text(json.dumps({"checked": None, "items": []}))  # a first check, Sonarr not reached
     server.web.upgrade_scan.update(errors=1)
     page.reload()
@@ -216,6 +217,32 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     expect(page.get_by_text("Some episodes couldn’t be checked.")).to_be_visible()
     expect(heading(page, "No Upgrades")).to_have_count(0)
     assert_accessible(page)
+    server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
+    server.web.upgrade_scan.update(errors=1, sonarr="4K")  # another Sonarr's check failed, not this one
+    page.reload()
+    expect(heading(page, "No Upgrades")).to_be_visible()
+
+
+def test_a_series_card_names_each_ladder_its_finds_came_from(downstream, tmp_path, page):
+    server = opened(downstream, tmp_path, page, "downloads/upgrades")
+    found = checked(server, page)
+    found["items"][1]["ladder"] = "Archival"  # a season on its own page, on another ladder
+    page.route(re.compile(r"/api/upgrades$"), lambda route: route.fulfill(json=found))
+    page.reload()
+    expect(page.get_by_text("2 Episodes · 1080p, Archival")).to_be_visible()
+
+
+def test_quality_holds_its_form_while_saving_and_keeps_focus(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "settings/quality")
+    held = []
+    page.route(re.compile(r"/api/config$"), lambda route: held.append(route) if route.request.method == "PUT" else route.continue_())
+    spread = page.get_by_label("Spread Rechecks")
+    spread.fill("50")
+    spread.press("Enter")
+    expect(page.locator("#f-quality")).to_have_js_property("inert", True)  # nothing typed now is drawn over
+    held[0].continue_()
+    expect(page.get_by_label("Spread Rechecks")).to_have_value("50")
+    expect(page.get_by_role("heading", name="Quality", level=1)).to_be_focused()
 
 
 def test_a_running_check_shows_progress_and_stops(downstream, tmp_path, page):
