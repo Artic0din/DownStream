@@ -265,7 +265,8 @@ def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_p
     expect(page.get_by_role("main")).not_to_contain_text("null")
 
 
-def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothing(downstream, tmp_path, page):
+@pytest.mark.parametrize("back_first", [False, True], ids=["answered while away", "answered once back"])
+def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothing(downstream, tmp_path, page, back_first):
     page.set_viewport_size({"width": 390, "height": 844})
     held = []
     page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
@@ -274,12 +275,19 @@ def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothin
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     page.evaluate("location.hash = '#/'")  # left before the server answers
     page.wait_for_function("document.title.startsWith('Series')")
-    held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")
-    page.wait_for_timeout(300)
-    expect(page.locator("#live")).not_to_have_text("Sonarr didn’t answer")  # not said on Series
-    page.evaluate(f"location.hash = '#/downloads/log/{FAILED_RUN}'")
-    expect(page.get_by_role("button", name="Retry Harbor Lights S01E03")).to_be_visible()
-    expect(page.get_by_text("Sonarr didn’t answer")).to_have_count(0)  # nor drawn under it on the way back
+
+    def refused():
+        held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")
+        page.wait_for_timeout(300)
+        expect(page.locator("#live")).not_to_have_text("Sonarr didn’t answer")  # not said on Series, nor to the next visit
+
+    def back():
+        page.evaluate(f"location.hash = '#/downloads/log/{FAILED_RUN}'")
+        expect(page.get_by_role("button", name="Retry Harbor Lights S01E03")).to_be_visible()
+
+    for step in (back, refused) if back_first else (refused, back):
+        step()
+    expect(page.get_by_text("Sonarr didn’t answer")).to_have_count(0)  # nor drawn under it
 
 
 def test_the_log_of_a_run_no_longer_kept_says_so(downstream, tmp_path, page):
@@ -364,6 +372,42 @@ def test_a_sync_whose_answer_was_lost_while_a_read_was_out_shows_no_error(downst
     held[0].fulfill(content_type="application/json", body="[]")
     expect(wide.get_by_role("button", name="Syncing")).to_be_visible()
     assert not wide.evaluate("window.erred")
+    expect(wide.locator("#live")).to_have_text("Syncing")
+
+
+def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstream, tmp_path, wide):
+    quiet(wide)
+    held = []
+    wide.route(re.compile(r"/api/sync$"), lambda route: held.append(route))
+    downloads(downstream, tmp_path, wide)
+    wide.get_by_role("button", name="Sync Now").click()
+    wide.evaluate("location.hash = '#/'")  # left before the server answers
+    wide.wait_for_function("document.title.startsWith('Series')")
+    held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")  # none started
+    wide.wait_for_timeout(300)
+    wide.evaluate("location.hash = '#/downloads'")
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()  # read again, /api/log with it
+    wide.wait_for_timeout(300)
+    assert wide.get_by_role("button", name="Sync Now").count() == 1  # at once: Synced would give way to it after 2 s
+    expect(wide.locator("#live")).not_to_have_text("Synced")
+
+
+def test_a_read_asked_before_a_sync_started_does_not_end_it(downstream, tmp_path, wide):
+    quiet(wide)
+    held = []
+    wide.route(re.compile(r"/api/log$"), lambda route: held.append(route))  # the first read stays out
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("button", name="Sync Now")).to_be_visible()
+    wide.evaluate("""new MutationObserver(() => { window.ended ||= document.querySelector('.sync .lbl .on')?.textContent === 'Synced'; })
+      .observe(document.querySelector('main'), { subtree: true, childList: true, attributes: true })""")
+    answer(wide, "sync", {"running": True})
+    answer(wide, "log", {"running": True, "updated": None})  # what is asked from here on
+    wide.get_by_role("button", name="Sync Now").click()
+    wide.wait_for_timeout(300)
+    held[0].fulfill(content_type="application/json", body=json.dumps({"running": False, "updated": None}))  # as it was before the press
+    expect(wide.get_by_role("button", name="Syncing")).to_be_visible()
+    wide.wait_for_timeout(300)
+    assert not wide.evaluate("window.ended")
     expect(wide.locator("#live")).to_have_text("Syncing")
 
 

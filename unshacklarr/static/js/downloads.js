@@ -271,8 +271,8 @@ function syncState(log) {
 // One action of a row or a card: its button busy meanwhile, and the server's words under it when refused. A row still
 // there afterwards (the same question asked again, a job held by Pause All, a refresh refused) gives its button back.
 const act = (button, label, key, call) => busy(button, label, async () => {
-  const error = await call().then(() => null, e => e);
-  if (!root) return LATE;  // the screen was left before the answer came: nothing to say, nothing to keep
+  const visit = root, error = await call().then(() => null, e => e);
+  if (root !== visit) return LATE;  // the screen was left before the answer came, opened again or not: nothing to say or keep
   if (error) {
     S.err[key] = error.message;
     draw();
@@ -284,16 +284,18 @@ const act = (button, label, key, call) => busy(button, label, async () => {
   if (button.isConnected) return LATE;
 });
 async function sync() {
+  const visit = root;
   delete S.err.sync;
   posting = S.syncing = true;  // from the press: a second press asks for nothing
   draw();
   // 409: one is running already, which is what was asked for. Any answer, or none, is checked against /api/log.
   const error = await api('/api/sync', {}).then(() => null, e => e.status === 409 ? null : e);
-  if (!root) return;
+  if (root !== visit) return;
   posting = false;
+  asking = null;  // a read asked before the sync was says nothing of it: not that it is over
   S.syncing = !error;
   await refresh();  // Synced, said there, when it is over already
-  if (!root || !S.syncing && !error) return;
+  if (root !== visit || !S.syncing && !error) return;
   if (!S.syncing) S.err.sync = error.message;  // shown only now: the answer lost, it can be running after all
   draw();
   say(S.syncing ? 'Syncing' : error.message);
@@ -352,7 +354,7 @@ export function render(main, p) {
     S.err = {};
     if (S.state !== true) S.state = null;
     clearTimeout(syncedTimer);
-    S.synced = false;
+    S.syncing = S.synced = false;  // the next visit asks /api/log: a sync asked for here may never have started
     stopLive();
     clearInterval(tick);
     closeLog();
