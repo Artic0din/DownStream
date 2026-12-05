@@ -8,7 +8,7 @@ matching **HTTP status**. This page documents that format and catalogues every e
 code the server can send.
 
 If you write a client against the API, read this page alongside the endpoint
-reference. Each endpoint lists the specific codes it raises, and this page gives the
+reference. The section of each endpoint names the specific codes it raises, and this page gives the
 meanings of those codes.
 
 !!! note "Where this comes from"
@@ -64,7 +64,7 @@ Error ref 7f3a2c: SERVICE_ERROR 422 POST /api/session/<id>/license service=EXAMP
 ```
 
 Search the server log for `Error ref <ref>`. The handler's traceback, when there is one,
-is directly above that line. The [developer dashboard](dashboard.md) log view also shows it.
+is directly above that line. The [server dashboard](dashboard.md) log view also shows it.
 
 ### The `details` object
 
@@ -117,19 +117,19 @@ while the server restarts.
 | `INVALID_SERVICE` | 400 | The named service is unknown, or is not permitted for your API key. |
 | `INVALID_PROXY` | 400 | The supplied proxy specification could not be resolved or is malformed, or the proxy failed the [exit check](../../guide/proxies-and-vpn.md#exit-check). |
 | `INVALID_PARAMETERS` | 400 | One or more download or query parameters failed validation (bad codec, bitrate, sort field, and so on). |
-| `AUTH_FAILED` | 401 | Authentication with the streaming service failed (bad credentials or cookies). |
+| `AUTH_FAILED` | 401 | Authentication with the streaming service failed (bad credentials or cookies). With status `424`, a `remote_services` server rejected the API key of this server. |
 | `FORBIDDEN` | 403 | The action is not allowed. Raised by server-side gates (per-key restrictions on CDM or credential overrides) and by remote session IP binding. |
 | `SERVER_CDM_CAPPED` | 403 | The server CDM does not license live above the `server_cdm_max_height` of the API key. `details.reason` is `server_cdm_max_height` (with `details.max_height`), `client_device`, for a remote session where the client's own device licenses, or `server_device`, for a remote session that runs on the server's device. A remote client licenses the track with its own device, except for `server_device`: then only its own vaults can supply the key. |
 | `GEOFENCE` | 403 | The title is not available in the applicable region. |
 | `NOT_FOUND` | 404 | A requested resource (title, history entry, and so on) does not exist. |
 | `NO_CONTENT` | 404 | The request was valid but produced nothing: no matching titles, tracks, episodes, or keys. |
 | `JOB_NOT_FOUND` | 404 | The referenced download job does not exist. |
-| `SESSION_NOT_FOUND` | 404 | The remote-dl session does not exist or has expired. |
+| `SESSION_NOT_FOUND` | 404 | The remote session does not exist or has expired. |
 | `TRACK_NOT_FOUND` | 404 | A referenced track ID is not present in the remote session. |
 | `CONFLICT` | 409 | The target resource is in a state that disallows the action (retrying a running job, prioritising a non-queued job, clearing cache during an active download). |
 | `SERVER_DRAINING` | 409 | The server is about to restart or stops, and starts no new remote session, remote login or download job. Open work continues. Retryable after the restart. A `dl --remote` client waits for the restart and opens a new remote session. |
 | `SERVICE_ERROR` | 422 | The streaming service's API returned an error, or the service does not support the requested operation, or the service code exited (`sys.exit`). |
-| `DRM_ERROR` | 422 | DRM or license acquisition failed. |
+| `DRM_ERROR` | 422 | DRM or licence acquisition failed. |
 | `RATE_LIMITED` | 429 | The streaming service is rate-limiting requests. Retryable. |
 
 !!! warning "Not every `429` is `RATE_LIMITED`"
@@ -232,9 +232,9 @@ body that uses an integer `status` and no `error_code` or `timestamp`.
 
 ## Late failures with status `200`
 
-The remote session `titles`, `tracks` and `license` routes send status `200` and the headers
+The remote session `titles`, `tracks`, `segments` and `license` routes send status `200` and the headers
 when the work takes longer than 30 seconds. They then send a newline every 30 seconds to keep
-the connection open. See [Slow responses](endpoints.md#slow-responses). A failure after that
+the connection open. See [Slow responses](remote-sessions.md#slow-responses). A failure after that
 time arrives as the standard error body, but with status `200`. The body has no field for the
 HTTP status that the error would otherwise have. `error_code` and `retryable` stay in the body.
 
@@ -294,7 +294,7 @@ For anyone writing a consumer of the API, a durable strategy is:
    HTTP status.
 
 !!! note "Reference consumer"
-    unshackle's own remote-download client treats any status of `400` or above as
+    unshackle's own remote session client treats any status of `400` or above as
     fatal, and a `200` body with `"status": "error"` and an `error_code` too: it logs
     `Server error [<error_code>]: <message>` and exits. It retries a request once,
     after one second, only when a `502`, `503` or `504` arrives with a body that is

@@ -22,7 +22,8 @@ licenses the remote session.
 On a server, an API key can replace the entry for a service with its own (see
 [`serve`](services.md#serve)).
 With only the top-level `default` entry, the server CDM licenses when the API key has it. Set
-`server_cdm: true` on the server entry to keep a per-service entry for local runs only. See
+`server_cdm: true` on the server entry to keep a per-service entry for local runs only. Its device
+then licenses only a track that the server refuses or fails to license. See
 [`remote_services`](services.md#remote_services).
 
 ```yaml
@@ -94,7 +95,7 @@ A list of remote CDM definitions. unshackle matches each entry by its `name` (re
 | `type` | Backend | Key fields |
 |--------|---------|-----------|
 | `decrypt_labs` | Decrypt Labs KeyXtractor | `host`, `device_name`, `secret` ([fields](#remote-cdm-decrypt-labs)) |
-| `custom_api` | Fully YAML-configurable remote API | `host` (required), `device`, `auth`, `endpoints`, `request_mapping`, `response_mapping`, `caching`, `timeout` ([fields](#remote-cdm-custom-api)) |
+| `custom_api` | Fully YAML-configurable remote API | `host` (required), `device`, `auth`, `endpoints`, `request_mapping`, `response_mapping`, `timeout` ([fields](#remote-cdm-custom-api)) |
 | *(none)*, `Device Type: PLAYREADY` | pyplayready `RemoteCdm` | `host`, `secret`, `device_name`, `security_level` (default 3000) |
 | *(none)*, otherwise | pywidevine `RemoteCdm` | `host`, `secret`, `device_name`, `device_type`, `system_id`, `security_level` (default 3000) |
 
@@ -151,7 +152,6 @@ unshackle uses PlayReady mode when `device_type` is `PLAYREADY` or `device_name`
 | `endpoints` | dict | `get_request` and `decrypt_response`, each `{path, method, timeout}` |
 | `request_mapping` | dict | Per endpoint: `param_names`, `static_params`, `conditional_params`, `transforms`, `nested_params`, `exclude_params` |
 | `response_mapping` | dict | Per endpoint: `fields`, `transforms`, `response_types`, `success_conditions`, `error_fields`, `key_fields` |
-| `caching` | dict | `enabled`, `use_vaults`, `check_cached_first` |
 | `legacy` | dict | Legacy mode options. |
 | `timeout` | int | Default `30`. Request timeout in seconds. |
 
@@ -195,6 +195,11 @@ unshackle decrypts HLS AES-128 ClearKey in-process and ignores this setting.
 unshackle decrypts a stereoscopic 3D (MV-HEVC) track with mp4decrypt whatever this setting says.
 shaka-packager refuses its Dolby Vision configuration (version 3), and before v3.5.0 it also drops
 the boxes of the second view.
+
+unshackle also uses mp4decrypt, whatever this setting says, for a fragmented track whose first
+`moof` gives a base data offset in its `tfhd` or has a `trun` with no data offset, as
+`MP4Box -frag` writes. shaka-packager reads every sample offset from the start of the `moof`, so
+it writes noise for such a track.
 
 mp4decrypt finds a content key by the KID in the first `sinf` box of the track. When that box
 has no CENC `tenc` (for example, a PIFF `sinf` before the CENC one), unshackle also gives
