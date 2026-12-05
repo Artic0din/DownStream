@@ -3445,8 +3445,9 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
             # the script tag and the import map name one address, so a screen's import "app" is the page's own module
             assert f'<script type="module" src="/js/app.js?v={version}"></script>' in html
             imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', html).group(1))["imports"]
-            screens = {f"/js/{js.name}": f"/js/{js.name}?v={hashlib.sha256(js.read_bytes()).hexdigest()[:10]}"
-                       for js in (STATIC / "js").glob("*.js") if js.name != "app.js"}  # each screen the repository has
+            screens = {f"/{f.parent.name}/{f.name}": f"/{f.parent.name}/{f.name}?v={hashlib.sha256(f.read_bytes()).hexdigest()[:10]}"
+                       for f in [*(STATIC / "js").glob("*.js"), *(STATIC / "css").glob("*.css")]
+                       if f.name != "app.js"}  # each screen and stylesheet the repository has
             assert imports == {"app": f"/js/app.js?v={version}", "/js/app.js": f"/js/app.js?v={version}", **screens}
             return version, got
 
@@ -3459,7 +3460,7 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
 
 def test_the_import_map_sends_every_script_to_its_current_version(tmp_path, monkeypatch):
     """A screen loaded on demand (import("./series.js")) is the current one, and its import "./app.js" is the shell the
-    page has, not a second copy."""
+    page has, not a second copy. A screen's own stylesheet is there too, for the shell to load at its version."""
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path / "data"))
     import unshacklarr.sync
     import unshacklarr.web
@@ -3469,10 +3470,13 @@ def test_the_import_map_sends_every_script_to_its_current_version(tmp_path, monk
     (tmp_path / "static" / "js" / "series.js").write_text('import { api } from "./app.js";\n')
     monkeypatch.setattr(web, "HERE", tmp_path)
     monkeypatch.setitem(web.PAGE_FILES, "/js/series.js", "text/javascript")
-    version = {js.name: hashlib.sha256(js.read_bytes()).hexdigest()[:10] for js in (tmp_path / "static" / "js").glob("*.js")}
+    (tmp_path / "static" / "css" / "catchup.css").write_text(".catchup { color: red }\n")
+    monkeypatch.setitem(web.PAGE_FILES, "/css/catchup.css", "text/css")
+    version = {f"/{f.parent.name}/{f.name}": hashlib.sha256(f.read_bytes()).hexdigest()[:10]
+               for f in [*(tmp_path / "static" / "js").glob("*.js"), *(tmp_path / "static" / "css").glob("*.css")]}
     imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', web.page_html()).group(1))["imports"]
-    assert imports == {"app": f"/js/app.js?v={version['app.js']}", "/js/app.js": f"/js/app.js?v={version['app.js']}",
-                       **{f"/js/{name}": f"/js/{name}?v={v}" for name, v in version.items() if name != "app.js"}}
+    assert imports == {"app": f"/js/app.js?v={version['/js/app.js']}", **{path: f"{path}?v={v}" for path, v in version.items()}}
+    assert imports["/css/catchup.css"] == f"/css/catchup.css?v={version['/css/catchup.css']}"
 
 
 def test_the_retired_service_worker_is_served_before_login(tmp_path, monkeypatch):

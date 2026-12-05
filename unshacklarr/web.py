@@ -1096,8 +1096,9 @@ page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
 def page_build() -> tuple[dict[str, str], str]:
     """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
     its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
-    ones with the new page. The import map sends "app" and every script, /js/<name>.js, to its version's address too: a
-    screen loaded on demand is the current one, and a screen that imports "./app.js" gets the page's own shell."""
+    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
+    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
+    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
     global page_cache
     files = [HERE / "static" / "index.html", *(HERE / "static" / p.lstrip("/") for p in sorted(PAGE_FILES))]
     stamp = tuple((f.stat().st_mtime_ns, f.stat().st_size) for f in files)
@@ -1106,8 +1107,8 @@ def page_build() -> tuple[dict[str, str], str]:
         html = files[0].read_text(encoding="utf8")
         for path, version in versions.items():
             html = html.replace(f'"{path}"', f'"{path}?v={version}"')
-        scripts = {path: f"{path}?v={version}" for path, version in sorted(versions.items()) if path.startswith("/js/")}
-        imports = json.dumps({"imports": {"app": scripts["/js/app.js"], **scripts}})
+        addresses = {path: f"{path}?v={version}" for path, version in sorted(versions.items())}
+        imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}})
         html = re.sub(r'<script type="importmap">.*?</script>', lambda _: f'<script type="importmap">{imports}</script>', html, count=1)
         page_cache = (stamp, versions, html)
     return page_cache[1], page_cache[2]
