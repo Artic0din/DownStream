@@ -25,6 +25,7 @@ jobs:
       - name: Tests
         run: |
           uv sync --locked --group test
+          uv run --group test playwright install --with-deps chromium  # the beta UI's browser tests
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:

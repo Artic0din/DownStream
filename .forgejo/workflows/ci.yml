@@ -20,6 +20,9 @@ jobs:
           echo "b9980552309f09c15172b8be828555e375097f16deb459795ce7bfd200380f0b  /tmp/uv.tgz" | sha256sum -c -
           tar xzf /tmp/uv.tgz -C /tmp && export PATH="/tmp/uv-x86_64-unknown-linux-gnu:$PATH"
           uv sync --locked --group test
+          # the beta UI's browser tests: Chromium at the version uv.lock's Playwright pins, its system libraries
+          # from the image's apt (the job's container runs as root, so no sudo is needed)
+          uv run --group test playwright install --with-deps chromium
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:

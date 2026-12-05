@@ -1,0 +1,145 @@
+"""The beta UI's browser tests (#447): the real aiohttp app, offline on a free port, a fresh data folder each test."""
+import asyncio
+import importlib
+import json
+import re
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Callable
+
+import pytest
+import requests
+import yaml
+from aiohttp import web as aioweb
+from playwright.sync_api import Page, expect
+
+import beta_harness as harness
+import unshacklarr.backend
+import unshacklarr.sync
+import unshacklarr.web
+
+# shortcut: short so the xfailed paths fail fast; raise it if the new UI needs longer offline
+expect.set_options(timeout=2_000)
+
+# what the environment fills in for a new install: a developer's own shell must not reach the tests
+SETTINGS_ENV = ("UNSHACKLE_URL", "UNSHACKLE_API_KEY", "DOWNLOADS", "UNSHACKLE_DOWNLOADS", "COOKIES_DIR", "CACHE_DIR",
+                "UNSHACKLE_CONFIG_DIR", "UNSHACKLE_TEMP_DIR", "SONARR_URL", "SONARR_API_KEY", "SONARR_DOWNLOADS")
+
+
+HERE = Path(__file__).parent
+ELSEWHERE = re.compile(r"^https?://(?!127\.0\.0\.1[:/])")  # any address but the app under test
+
+
+@pytest.hookimpl(trylast=True)  # after pytest's own reordering by parametrized fixtures (browser_name)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """These go last: Playwright's sync API keeps an event loop running in this thread from its first test to the end
+    of the session (its playwright fixture is session-wide), and the rest of the suite calls asyncio.run."""
+    items.sort(key=lambda item: item.path.is_relative_to(HERE))
+
+
+@dataclass
+class Server:
+    url: str
+    data: Path
+    web: ModuleType  # unshacklarr.web as this test loaded it
+    sonarr: harness.FakeSonarr
+    unshackle: harness.FakeUnshackle
+
+    def config(self) -> dict:
+        return yaml.safe_load((self.data / "config.yaml").read_text())
+
+    def log_in(self, page: Page) -> None:
+        """Signed in through the API: the browser context keeps the session cookie."""
+        r = page.request.post(f"{self.url}/api/login", data=json.dumps({"password": harness.PASSWORD}),
+                              headers={"X-Unshackle": "1", "Content-Type": "application/json"})
+        if not r.ok:  # not an assert: the xfail of a path not built yet must not hide a login that broke
+            raise RuntimeError(r.text())
+
+
+def serve(app: aioweb.Application) -> tuple[str, Callable[[], None]]:
+    """The app on 127.0.0.1 and a free port, in its own thread and event loop (Playwright's sync API owns this one)."""
+    loop = asyncio.new_event_loop()
+    runner = aioweb.AppRunner(app)
+
+    async def up() -> int:
+        await runner.setup()
+        await aioweb.TCPSite(runner, "127.0.0.1", 0).start()
+        return runner.addresses[0][1]
+
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    def stop() -> None:
+        asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(30)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(10)
+        loop.close()
+
+    try:
+        port = asyncio.run_coroutine_threadsafe(up(), loop).result(30)
+    except BaseException:
+        stop()  # a start that failed leaves no loop or half-started app behind
+        raise
+    return f"http://127.0.0.1:{port}", stop
+
+
+@pytest.fixture
+def downstream(tmp_path, monkeypatch):
+    """start(config) runs the server: config None is a new install, else it is written as config.yaml (the password
+    is set to harness.PASSWORD). backup puts that config in backups/, as an automatic backup."""
+    servers, stops = [], []
+
+    def start(config: dict | None = None, *, backup: dict | None = None, env: dict[str, str] | None = None) -> Server:
+        monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))  # read at import: the reload below takes it
+        monkeypatch.setenv("SETUP_TOKEN", harness.SETUP_CODE)
+        for name in SETTINGS_ENV:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in (env or {}).items():
+            monkeypatch.setenv(name, value)
+        sonarr, unshackle = harness.FakeSonarr(), harness.FakeUnshackle()
+        monkeypatch.setattr(requests.Session, "request", sonarr.request)
+        monkeypatch.setattr(unshacklarr.backend.Unshackle, "call", unshackle.call)
+        importlib.reload(unshacklarr.sync)
+        web = importlib.reload(unshacklarr.web)
+        for folder in ("downloads", "cookies", "unshackle/WVDs", "unshackle/PRDs"):
+            (tmp_path / folder).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "unshackle" / "unshackle.yaml").write_text("serve:\n  api_secret: x\n")
+        if backup is not None:
+            web.BACKUPS_DIR.mkdir(parents=True)
+            (web.BACKUPS_DIR / f"downstream-{harness.NOW:%Y-%m-%d-%H%M}.yaml").write_text(web.backup_text(backup))
+        if config is not None:
+            auth = {"password": web.hash_password(harness.PASSWORD), "secret": "beta" * 16, "changed": harness.NOW.isoformat()}
+            web.write_config({**config, "auth": auth})
+        url, stop = serve(web.app)
+        stops.append(stop)
+        servers.append(Server(url, tmp_path, web, sonarr, unshackle))
+        return servers[-1]
+
+    def idle(server: Server) -> bool:
+        for job in server.unshackle.jobs.values():
+            job["status"] = "cancelled"
+        return not (server.web.running() or unshacklarr.sync.running_jobs or unshacklarr.sync.EpisodeRun.active)
+
+    yield start
+    for server in servers:  # a download left running would write its end into the next test's data folder
+        harness.wait_until(lambda: idle(server), 15)
+    for stop in stops:
+        stop()
+
+
+@pytest.fixture(autouse=True)
+def offline_page(request) -> None:
+    """The browser is offline too, and its actions wait 5 s, not Playwright's 30: the page answers at once or never."""
+    if "page" in request.fixturenames:
+        page = request.getfixturevalue("page")
+        page.set_default_timeout(5_000)
+        page.route(ELSEWHERE, lambda route: route.abort())
+
+
+@pytest.fixture(params=[390, 1280], ids=["390px", "1280px"])
+def screen(request, page: Page) -> Page:
+    """The page at a phone's width and a desktop's: each core path runs at both."""
+    page.set_viewport_size({"width": request.param, "height": 844 if request.param == 390 else 800})
+    return page

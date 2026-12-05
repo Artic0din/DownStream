@@ -21,7 +21,12 @@ downstream = "unshacklarr.web:main"
 unshacklarr = "unshacklarr.web:main"  # the old name, kept for scripts and installs that call it
 
 [dependency-groups]
-test = ["pytest>=8", "responses>=0.25"]
+test = [
+    "axe-playwright-python>=0.1.8,<0.1.10",  # the beta UI's a11y scan; 0.1.10 needs Python 3.11
+    "pytest>=8",
+    "pytest-playwright>=0.7",  # the beta UI's browser tests
+    "responses>=0.25",
+]
 
 [build-system]
 requires = ["hatchling"]
