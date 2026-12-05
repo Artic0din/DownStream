@@ -292,9 +292,9 @@ Behind a reverse proxy:
   the proxy a fixed one (`ipv4_address` in its compose file), or update this list when it changes. Until they are listed,
   every client behind the proxy shares one limit, the proxy's: five wrong passwords from anyone
   there make everyone there wait 5 minutes.
-- **Let WebSockets and streams through**: Activity's output is a WebSocket and its live view a
+- **Let WebSockets and streams through**: a download's log on Downloads is a WebSocket and the live downloads a
   stream (in Nginx Proxy Manager, turn on *Websockets Support*).
-- **Pass on the original Host**: Activity's live output is refused ("Cross-origin terminal refused")
+- **Pass on the original Host**: a download's log is refused ("Cross-origin terminal refused")
   when the Host DownStream sees is not the address in the browser. Nginx Proxy Manager, Caddy and
   Traefik keep it; plain Nginx needs `proxy_set_header Host $http_host;` (`$host` drops a port such
   as `:8443`).
