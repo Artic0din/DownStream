@@ -223,12 +223,17 @@ class Vaults:
 
         Each proven vault key goes to the other vaults, unless a decode proved it wrong since, and each remote
         vault whose flagged pair ``content_keys`` replaced with another key hears of it. With a ``track``, the
-        ``server_vault`` gets every proven key that is not null.
+        ``server_vault`` gets every proven key that is not null and that it did not supply.
         """
         vault_keys = {kid: source for kid, source in checked.items() if source is not None}
         self._write(partial(self._proven, cast(dict[UUID | str, str], dict(content_keys)), vault_keys))
         if track is not None and server_vault is not None:
-            if sent := {kid: key for kid, key in content_keys.items() if kid in checked and not is_null_key(key)}:
+            sent = {
+                kid: key
+                for kid, key in content_keys.items()
+                if kid in checked and checked[kid] is not server_vault and not is_null_key(key)
+            }
+            if sent:
                 self._send(sent, track, server_vault)
 
     def _proven(self, content_keys: dict[UUID | str, str], checked: dict[UUID, KeySource]) -> None:
@@ -277,9 +282,11 @@ class Vaults:
 
     def _store(self, content_keys: dict[UUID, str]) -> None:
         """Clear the flags on the pairs of a licence, store its content keys in every vault and count them for ``wait_writes``."""
-        if not content_keys or not self.vaults:
+        if not content_keys:
             return
-        self.clear_licensed_flags(content_keys)
+        self.clear_licensed_flags(content_keys)  # a run without vaults still holds its own flags
+        if not self.vaults:
+            return
         stored = self.add_keys(cast(dict[UUID | str, str], content_keys))
         kids, least = self.tally or (set(), stored)
         self.tally = (kids | content_keys.keys(), min(least, stored))
@@ -295,7 +302,8 @@ class Vaults:
 
         The same key with no vault on record proves the decode check wrong: warn once, unflag and store it again.
         A new content key that no local vault holds goes to the vaults. The same key again from its vault in ``sources`` raises ValueError.
-        Without ``store``, no content key goes to the vaults: the caller stores the ones its decode check passes.
+        Without ``store``, no content key goes to the vaults and no flag clears: the caller's decode check stores
+        and unflags the ones that pass.
         """
         for kid, key in dropped.items():
             new = content_keys.get(kid)
@@ -306,7 +314,8 @@ class Vaults:
                 if new == key:
                     if self.first(("licence", kid, key), self.warned):
                         download_log.warning(f"Licence returned the same content key for KID {kid.hex}, keeping it")
-                    self.unflag_bad_key(kid, key)
+                    if store:
+                        self.unflag_bad_key(kid, key)
                 if store and (new == key or not self.held_locally(kid, new)):
                     self.licensed({kid: new})
             elif new == key and source is sources.get(kid):
