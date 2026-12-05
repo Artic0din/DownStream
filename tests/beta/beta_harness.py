@@ -40,6 +40,9 @@ NOW = datetime.now(timezone.utc).replace(microsecond=0)
 SERIES = [(1, 900001, "Harbor Lights", "https://tv.apple.com/show/harbor-lights", 1),
           (2, 900002, "The Long Field", "https://tv.apple.com/show/the-long-field", 2)]
 AIRED_DAYS_AGO = [40, 30, 20, 3, -7]  # E01 to E05; E03 and E04 aired but missing, E05 not out yet
+# a file's picture as Sonarr reads it: 720p H.264, below the 1080p ladder's first step, which the service has (Upgrades)
+FILE_MEDIA = {"resolution": "1280x720", "videoCodec": "x264", "videoDynamicRangeType": ""}
+SERVICE_VIDEO = [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080}]
 SERVICES = [{"tag": "ATVP", "url": "https://tv.apple.com", "help": "Apple TV+", "auth_methods": ["cookies", "credentials"], "cli_params": []},
             {"tag": "DSNP", "url": "https://disneyplus.com", "help": "Disney+", "auth_methods": ["credentials"], "cli_params": []}]
 
@@ -109,7 +112,11 @@ class FakeSonarr:
         if path.startswith("series/"):
             return self.series(int(path.split("/")[1]))
         if path == "episode" and "seriesId" in params:
-            return self.episodes(int(params["seriesId"]))
+            found = self.episodes(int(params["seriesId"]))
+            if params.get("includeSubresources") == "episodeFile":  # each file with its picture: what Upgrades reads
+                return [{**e, "episodeFile": {"id": e["episodeFileId"], "mediaInfo": FILE_MEDIA, "dateAdded": NOW.isoformat(),
+                                              "releaseGroup": ""}} if e["hasFile"] else e for e in found]
+            return found
         if path == "episode":
             ids = {int(i) for i in params.get("episodeIds") or []}
             return [{**e, "series": self.series(e["seriesId"])} for e in everything if e["id"] in ids]
@@ -174,9 +181,9 @@ class FakeUnshackle:
                 raise self.error(404, "no such title")
             return {"titles": [{"type": "episode", "season": season, "number": n, "name": f"Episode {n}", "series_title": title}
                                for n, days in enumerate(AIRED_DAYS_AGO, 1) if days > 0]}
-        if (method, path) == ("POST", "/api/list-tracks"):
-            return {"video": [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080}],
-                    "audio": [{"language": "en"}], "subtitles": [{"language": "en"}]}
+        if (method, path) == ("POST", "/api/list-tracks"):  # each episode asked, named by its number on the service
+            return {"episodes": [{"title": {"season": int(key[1:3]), "number": int(key[4:6])}, "video": SERVICE_VIDEO,
+                                  "audio": [{"language": "en"}], "subtitles": [{"language": "en"}]} for key in body.get("wanted") or []]}
         if (method, path) == ("POST", "/api/download"):
             job_id = uuid.uuid4().hex
             self.jobs[job_id] = {"job_id": job_id, "status": "downloading", "progress": 10.0, "service": body.get("service"),
@@ -247,6 +254,26 @@ def configured(data: Path) -> dict:
         "series": {900001: {"service": "ATVP", "title": SERIES[0][3], "file_name": "Harbor Lights",
                             "since": (NOW - timedelta(days=60)).isoformat()}},
     }
+
+
+def upgradable(data: Path) -> dict:
+    """Harbor Lights on the built-in 1080p ladder: its two files, 720p (FILE_MEDIA), are below what the service has."""
+    config = configured(data)
+    config["settings"]["quality_ladder"] = "1080p"
+    return config
+
+
+def upgrades(server, page: Page) -> dict:
+    return page.request.get(f"{server.url}/api/upgrades").json()
+
+
+def checked(server, page: Page) -> dict:
+    """A check started, waited on to its end: UPGRADE_PAUSE, two seconds between two asks of a service, is none here."""
+    server.web.UPGRADE_PAUSE = 0
+    r = page.request.post(f"{server.url}/api/upgrades/check", headers=HEADERS)
+    assert r.ok, r.text()
+    wait_until(lambda: upgrades(server, page)["checked"] and not upgrades(server, page)["scan"]["running"], 15)
+    return upgrades(server, page)
 
 
 DROPPED_BY_THE_SERVER = {("settings", "unshackle_temp_dir")}  # check_settings drops it on every save (web.py)

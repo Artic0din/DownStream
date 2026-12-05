@@ -9,7 +9,7 @@ from beta_harness import (API_KEY, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LO
                           MOVED_DOWNLOADS, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
                           UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, configured, connections,
-                          jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
+                          checked, jobs_for, leaves, rich, save_config, seed_downloads, upgradable, upgrades, wait_until)
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
@@ -252,3 +252,34 @@ def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):
     nothing_lost()
     assert "•••" not in (tmp_path / "config.yaml").read_text()
     assert UNSHACKLE_KEY == server.config()["settings"]["unshackle_api_key"]
+
+
+def test_path_upgrades_and_quality(downstream, tmp_path, page):
+    server = downstream(upgradable(tmp_path))
+    server.log_in(page)
+    never = upgrades(server, page)
+    assert (never["checked"], never["items"]) == (None, [])  # Not Checked Yet
+
+    # Check: each file below the ladder's first step, which the service has
+    found = checked(server, page)["items"]
+    assert [(i["episodeId"], i["sxxeyy"], i["ladder"], i["file"], i["better"]) for i in found] == [
+        (1001, "S01E01", "1080p", "720p AVC SDR", "1080p AVC SDR"), (1002, "S01E02", "1080p", "720p AVC SDR", "1080p AVC SDR")]
+
+    # Download: the ticked ones got again, replacing their files
+    r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1001], "replace": True}, headers=HEADERS)
+    assert r.ok, r.text()
+    wait_until(lambda: jobs_for(server, "S01E01"), 15)
+
+    # Quality: a number out of range is named as the page names it; a ladder renamed with the default that names it
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    r = save_config(page, server.url, {"settings": {**settings, "upgrade_recheck_spread": 91}})
+    assert (r.status, r.text()) == (400, "Spread Rechecks must be between 0 and 90")
+    ladders = page.request.get(f"{server.url}/api/state").json()["config"]["quality_ladders"]
+    full_hd = [{**ladder, "name": "Full HD"} if ladder["name"] == "1080p" else ladder for ladder in ladders]
+    r = save_config(page, server.url, {"quality_ladders": full_hd})
+    assert (r.status, r.text()) == (400, "the settings uses the quality ladder 1080p, which is not in Settings › Quality & Upgrades › Quality")
+    r = save_config(page, server.url, {"quality_ladders": full_hd, "settings": {**settings, "quality_ladder": "Full HD"}})
+    assert r.ok, r.text()
+    assert (server.config()["settings"]["quality_ladder"], server.config()["quality_ladders"][0]["name"]) == ("Full HD", "Full HD")
+    groups = page.request.get(f"{server.url}/api/upgrades/groups").json()
+    assert groups == {"groups": [], "none": [900001]}  # Release Groups: none set
