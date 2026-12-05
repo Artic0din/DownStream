@@ -294,9 +294,9 @@ function shell(label) {
 }
 
 // A section's error state. Sign Out lives in Settings, so it stays reachable while Settings can't be drawn.
-// A whole screen drawn again: focus stays on its heading when the heading had it (the router puts it there)
+// A whole screen drawn again: focus in it goes to its heading, as what had it is gone; focus elsewhere stays
 export function paint(root, html) {
-  const focused = document.activeElement?.matches('main h1');
+  const focused = root.contains(document.activeElement);
   root.innerHTML = html;
   if (focused) focusOn(root.querySelector('h1'));
 }
