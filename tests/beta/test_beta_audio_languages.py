@@ -222,13 +222,16 @@ def test_languages_follow_a_series_own_rules(downstream, tmp_path, screen):
     config["series"][900001].update(audio_accept="en", audio_prefer="de")  # no languages in the settings
     item = {"tvdbId": 900001, "series": "Harbor Lights", "episodeId": 1002, "season": 1, "number": 2, "sxxeyy": "S01E02",
             "file": "Harbor Lights - S01E02.mkv", "audio": ["en"], "forced": [], "lacks": "preferred", "want": "de", "waiting": False}
-    answer(screen, "languages", scan(items=[item]))
     server = downstream(config)
     server.log_in(screen)
     screen.goto(f"{server.url}/#/downloads/languages")
-    expect(screen.get_by_role("heading", name="Without German 1")).to_be_visible()  # the series' own, not the settings'
-    screen.get_by_role("checkbox", name=re.compile("S01E02")).check()
-    expect(screen.get_by_role("button", name="Watch for German 1")).to_be_visible()
+    expect(screen.get_by_role("button", name="Check Languages")).to_be_visible()  # never checked: the series' rules are enough
+    other = {**item, "tvdbId": 900002, "series": "The Long Field", "episodeId": 2001, "file": "The Long Field - S01E02.mkv", "want": "fr"}
+    answer(screen, "languages", scan(items=[item, other]))
+    screen.reload()
+    expect(screen.get_by_role("heading", name="Without German, French 2")).to_be_visible()  # the series' own, not the settings'
+    screen.get_by_role("checkbox", name=re.compile("Harbor Lights S01E02")).check()
+    expect(screen.get_by_role("button", name="Watch for German 1")).to_be_visible()  # what is picked
     expect(screen.get_by_role("button", name="Check", exact=True)).to_be_visible()
 
 
@@ -337,3 +340,21 @@ def test_languages_say_they_are_loading(downstream, tmp_path, screen):
     screen.route(re.compile(r"/api/languages$"), lambda route: None)  # never answered
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
     expect(screen.get_by_text("Loading languages", exact=True)).to_be_attached()
+
+
+def test_a_poll_redrawn_mid_check_keeps_focus_on_stop(downstream, tmp_path, screen):
+    answer(screen, "languages", scan(scan={"running": True, "done": 3, "total": 9, "series": "Harbor Lights", "errors": 0}, checked=None))
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    screen.get_by_role("button", name="Stop").focus()
+    answer(screen, "languages", "DownStream stopped answering", 503)
+    expect(screen.get_by_role("main").get_by_role("alert")).to_have_text("DownStream stopped answering")
+    expect(screen.get_by_role("button", name="Stop")).to_be_focused()
+
+
+def test_a_check_short_of_a_series_says_so(downstream, tmp_path, screen):
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    expect(screen.get_by_role("heading", name="Not Checked Yet")).to_be_visible()
+    answer(screen, "languages/check", {"running": True}, method="POST")
+    answer(screen, "languages", scan(scan={"running": False, "done": 2, "total": 2, "series": "", "errors": 1}))
+    screen.get_by_role("button", name="Check Languages").click()
+    expect(screen.locator("#live")).to_have_text("Not every series could be checked")
