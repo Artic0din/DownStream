@@ -154,13 +154,12 @@ export function render(root) {
   };
 
   root.addEventListener('click', async e => {
-    const button = e.target.closest('button:not([aria-disabled="true"], [aria-busy="true"])');
+    const button = e.target.closest('button');
     if (button?.dataset.test) test(button.dataset.test, button);
     if (SHEETS[button?.dataset.act]) SHEETS[button.dataset.act]();
     if (button?.dataset.act === 'unkey' && await confirmed('Delete the API key?', 'Delete')) {
       busy(button, 'Deleting', () => api('/api/api-key/delete', {}).then(renew).then(() => LATE, error => {  // the account drawn again
-        root.querySelector('[data-err]').innerHTML = `${ic('alert')}${esc(error.message)}`;
-        say(error.message);
+        root.querySelector('[data-err]').innerHTML = `${ic('alert')}${esc(error.message)}`;  // an alert: heard
         return LATE;
       }));
     }

@@ -67,12 +67,16 @@ def test_a_refused_proxy_shows_in_melbourne_time(downstream, tmp_path, page: Pag
     expect(page.get_by_text(f"{here.day} {here:%b}", exact=True)).to_be_visible()
 
 
-def test_a_sign_in_waiting_on_a_device_shows_its_link_and_code(downstream, tmp_path, page: Page):
-    def busy(route):  # what /api/busy holds while unshackle serve waits on an approval: a service and no run
-        real = route.fetch().json()
-        setups = [{"service": "ATVP", "backend": "", "state": "authenticating", "approval": {"message": PAIRING}}]
-        route.fulfill(json={**real, "authentication_setups": setups, "approvals": [{"service": "ATVP", "message": PAIRING}]})
+def waiting_on(page: Page, message: str) -> None:
+    """/api/busy as it is while unshackle serve waits on a device approval: a service and no run."""
+    def busy(route):
+        setups = [{"service": "ATVP", "backend": "", "state": "authenticating", "approval": {"message": message}}]
+        route.fulfill(json={**route.fetch().json(), "authentication_setups": setups, "approvals": [{"service": "ATVP", "message": message}]})
     page.route(re.compile(r"/api/busy$"), busy)
+
+
+def test_a_sign_in_waiting_on_a_device_shows_its_link_and_code(downstream, tmp_path, page: Page):
+    waiting_on(page, PAIRING)
     server = visit(downstream, tmp_path, page, "services")
     apple = page.get_by_role("region", name="Apple TV+")
     expect(apple.get_by_text("Sign-in waiting for you")).to_be_visible()
@@ -150,3 +154,14 @@ def test_an_encrypted_backup_asks_for_its_passphrase(downstream, tmp_path, page:
     sheet.get_by_label("Passphrase").fill("a-beta-passphrase")
     sheet.get_by_role("button", name="Restore").click()
     expect(sheet).to_be_hidden()
+
+
+def test_an_approval_in_unshackles_own_words_shows_every_line(downstream, tmp_path, page: Page):
+    """The current core words an approval itself, over lines of its own, with no Open: or Code: line."""
+    waiting_on(page, "Sign in to Stan on your TV\nGo to stan.com.au/activate and enter 7KQ2-X9")
+    visit(downstream, tmp_path, page, "services")
+    page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet.get_by_text("Sign in to Stan on your TV")).to_be_visible()
+    expect(sheet.get_by_text("Go to stan.com.au/activate and enter 7KQ2-X9")).to_be_visible()
+    expect(sheet.get_by_role("button", name="Copy Code")).to_have_count(0)

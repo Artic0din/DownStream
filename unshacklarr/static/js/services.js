@@ -14,11 +14,10 @@ export function render(root) {
   root.innerHTML = `${head(checkAll(true))}<div class="svc-grid">${skeleton(3)}${skeleton(3)}${skeleton(2)}</div>
     <span class="sr" role="status">Loading services</span>`;
 
-  // A refusal of what was just pressed, in the server's words, under the heading
+  // A refusal of what was just pressed, in the server's words, under the heading: an alert, so it is heard
   function oops(error) {
     const note = root.querySelector('[data-err]');
     if (note) note.innerHTML = `${ic('alert')}${esc(error.message)}`;
-    say(error.message);
   }
 
   function status(t) {
@@ -128,8 +127,9 @@ export function render(root) {
       const m = message && activation(message);
       d = sheet(name(t), prompt ? `<div class="group signin">${field('response', prompt, { attrs: 'autocomplete="one-time-code"' })}</div>
         <div class="stack"><button class="btn primary block lg">Send</button></div>` : `<div class="group"><p class="msg">${esc(m.text)}</p>
-        ${m.url ? `<div class="cell act-code"><a class="link" href="${esc(m.url)}" target="_blank" rel="noreferrer">${esc(m.url.replace(/^https?:\/\//, ''))}</a>
-        ${m.code ? `<div class="code">${esc(m.code)}</div><div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
+        ${m.url || m.code ? `<div class="cell act-code">${m.url ? `<a class="link" href="${esc(m.url)}" target="_blank"
+        rel="noreferrer">${esc(m.url.replace(/^https?:\/\//, ''))}</a>` : ''}${m.code ? `<div class="code">${esc(m.code)}</div>
+        <div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
         <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>Waiting for approval</span></div></div>`, {
         submit: async form => {  // answered: the sheet waits for what the sign-in does with it
           await api(`${url}/input`, { response: form.response.value });
@@ -169,12 +169,13 @@ export function render(root) {
         }
         await wait(1000);
       }
+      if (!alive && !d) api(url, {}, 'DELETE').catch(() => {});  // left before it asked anything: it ends with the screen
       await load(`[data-service="${t}"] [data-signin]`);
     });
   }
 
   root.addEventListener('click', async e => {
-    const button = e.target.closest('button:not([aria-disabled="true"], [aria-busy="true"])');
+    const button = e.target.closest('button');
     const t = button?.closest('[data-service]')?.dataset.service;
     if (button?.matches('[data-checkall]')) {
       try {
