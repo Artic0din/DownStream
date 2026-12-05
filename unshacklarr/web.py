@@ -1691,6 +1691,8 @@ NUMBER_SETTINGS = {  # name: (smallest, largest)
     "upgrade_recheck_days": (0, 3650), "upgrade_max_age_years": (0, 100),
     "upgrade_check_days": (0, 365), "upgrade_recheck_spread": (0, 90),
 }
+NUMBER_NAMES = {"upgrade_check_days": "Check Every", "upgrade_recheck_days": "Ask Again After",  # as Settings › Quality names
+                "upgrade_recheck_spread": "Spread Rechecks", "upgrade_max_age_years": "Aired Within"}  # them, which shows a refusal as is
 
 
 URL = re.compile(r"https?://[^\s/]+(/[^\s]*)?")
@@ -1942,7 +1944,7 @@ def check_settings(body: dict, previous: dict) -> dict:
         except (TypeError, ValueError):
             raise web.HTTPBadRequest(text=f"{key} must be a number")
         if not low <= value <= high:
-            raise web.HTTPBadRequest(text=f"{key} must be between {low} and {high}")
+            raise web.HTTPBadRequest(text=f"{NUMBER_NAMES.get(key, key)} must be between {low} and {high}")
         settings[key] = int(value) if value.is_integer() else value
     settings["audio_accept"] = check_audio_accept(body.get("audio_accept"), "the settings")
     settings["subs_accept"] = check_audio_accept(body.get("subs_accept"), "the settings", "subtitles")

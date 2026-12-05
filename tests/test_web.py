@@ -6105,6 +6105,21 @@ def test_upgrades_are_checked_by_themselves_their_answers_spread_and_a_new_serie
     assert web.newly_set_up(now_series, was) == {2, 3}
 
 
+def test_an_upgrade_number_out_of_range_is_named_as_settings_quality_names_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.web
+    web = importlib.reload(unshacklarr.web)
+    # the page shows the server's words as they are: its field is Spread Rechecks, not upgrade_recheck_spread
+    for key, name, low, high in [("upgrade_check_days", "Check Every", 0, 365), ("upgrade_recheck_days", "Ask Again After", 0, 3650),
+                                 ("upgrade_recheck_spread", "Spread Rechecks", 0, 90), ("upgrade_max_age_years", "Aired Within", 0, 100)]:
+        with pytest.raises(web.web.HTTPBadRequest) as refused:
+            web.check_settings({key: high + 1}, {})
+        assert refused.value.text == f"{name} must be between {low} and {high}"
+    with pytest.raises(web.web.HTTPBadRequest) as refused:
+        web.check_settings({"sync_every_hours": 99}, {})
+    assert refused.value.text == "sync_every_hours must be between 1 and 24"  # a setting no beta screen shows: as before
+
+
 def test_a_download_keeps_the_services_best_as_its_upgrades_answer(tmp_path, monkeypatch):
     # by mj23au: what the ladder just read for a download is the episode's answer; the file Sonarr adds after it
     # takes it, so Upgrades doesn't ask the service again for upgrade_recheck_days; an older file doesn't
