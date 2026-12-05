@@ -159,18 +159,19 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
 }
 
 export let S = null;  // /api/state as last loaded: a screen draws from it at once while a fresh one loads
-let asked = 0, got = 0;
+let asked = 0, got = 0, signed = 0;  // signed: the last state() asked before a screen read the sign-ins afresh
 export function state() {
   const mine = ++asked;
   return api('/api/state').then(answer => {
     if (mine < got) return;  // asked before the one already shown: older
+    if (mine <= signed) answer.authentication = S.authentication;  // its sign-ins are older than a screen's since
     S = answer;
     got = mine;
     counts();
   });
 }
 // The sign-ins as a screen has just read them, newer than S has them: the navigation's Services count follows
-export function signIns(authentication) { if (S) S.authentication = authentication, counts(); }
+export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, counts(); }
 export const svc = tag => S?.service_names[tag] || tag;  // a service's name; its tag until S has loaded
 
 // One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
@@ -327,8 +328,8 @@ let busyNow = null, asking = null, again = false, askedAt = 0;  // /api/counts l
 function ask() {
   askedAt = Date.now();
   if (asking) return void (again = true);  // the answer on its way may be older than what asks now: asked again once it lands
-  asking = api('/api/counts').then(answer => { busyNow = answer; counts(); }, () => {})
-    .finally(() => { asking = null; if (again) again = false, ask(); });
+  const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})
+    .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });  // signed out meanwhile: dropped
 }
 // What waits on the user; sign-ins of the services in use (web.py services_in_use)
 function counts() {
