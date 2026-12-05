@@ -6,18 +6,31 @@ the screen makes of it, the server's words shown as written.
 """
 import json
 import re
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
+import pytest
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import PASTED_TITLE, assert_accessible, configured, jobs_for, save_config, wait_until
+from beta_harness import (HEADERS, NOW, PASTED_TITLE, SEEDED, SERIES, SONARR_KEY, SONARR_URL, assert_accessible, configured, jobs_for,
+                          save_config, wait_until)
 
 DOWN = "Sonarr didn't answer: connection refused"  # a server's words for an answer the page shows as written
+MELBOURNE = pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")  # the one time zone DownStream is built for
+MEL = ZoneInfo("Australia/Melbourne")
+MARKUP = '"><b class="pwned">x</b>'  # a value drawn as markup, in text or in an attribute, leaves a .pwned on the page
 
 
-def opened(downstream, tmp_path, page: Page, where: str = ""):
-    server = downstream(configured(tmp_path))
-    server.log_in(page)
+def opened(downstream, tmp_path, page: Page, where: str = "", config: dict | None = None):
+    server = signed_in(downstream, tmp_path, page, config)
     page.goto(f"{server.url}/#/series{where}")
+    return server
+
+
+def signed_in(downstream, tmp_path, page: Page, config: dict | None = None):
+    """The server up and the page signed in, not yet opened: a route set now sees the page's first requests."""
+    server = downstream(config or configured(tmp_path))
+    server.log_in(page)
     return server
 
 
@@ -31,6 +44,89 @@ def replace(page: Page, path: str, status: int = 200, body: str | None = None) -
 
 def heading(page: Page, name: str):
     return page.get_by_role("heading", name=name, exact=True)
+
+
+def iso(when: datetime) -> str:
+    return when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def changed(page: Page, path: str, change) -> None:
+    """The server's own answer to path, change(answer) applied on its way to the page."""
+    def answer(route: Route):
+        response = route.fetch()
+        route.fulfill(response=response, json=change(response.json()))
+    page.route(re.compile(rf"/api/{path}(\?.*)?$"), answer)
+
+
+def airing(when: str | None, tvdb: int = 900001, **more):
+    """A change to /api/state: the series' next airing (the fake Sonarr sends none) and more of its fields."""
+    def change(state: dict) -> dict:
+        next(s for s in state["series"] if s["tvdbId"] == tvdb).update(nextAiring=when, **more)
+        return state
+    return change
+
+
+def held(page: Page, path: str) -> list[Route]:
+    """The first request to path held until the test answers it; the others go on to the server."""
+    routes: list[Route] = []
+    page.route(re.compile(rf"/api/{path}(\?.*)?$"), lambda route: route.fallback() if routes else routes.append(route))
+    return routes
+
+
+def stream(page: Page) -> list[Route]:
+    """The live stream held silent: the test sends what it carries with sse()."""
+    routes: list[Route] = []
+    page.route(re.compile(r"/api/runs/live$"), lambda route: routes.append(route))
+    return routes
+
+
+def sse(*sends: list) -> dict:
+    """The stream's answer, a message for each send, then quiet: the page asks again only after ten minutes."""
+    return {"status": 200, "content_type": "text/event-stream",
+            "body": "retry: 600000\n\n" + "".join(f"data: {json.dumps(send)}\n\n" for send in sends)}
+
+
+def until(page: Page, check) -> None:
+    """For what the page's own routes see: Playwright hands a request to its route only while the test waits on the page."""
+    for _ in range(100):
+        if check():
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError("still not true after 5 s")
+
+
+def card(episode: int = 1003, **more) -> dict:
+    """A download of Harbor Lights going on, as the live stream carries it."""
+    code = f"S01E{episode % 1000:02}"
+    return {"id": f"{NOW:%Y%m%d-%H%M%S}-000009-900001-{code}", "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": code, "service": "ATVP",
+            "episodeId": episode, "step": "downloading", "live": {"progress": 40}, "outcome": "running", **more}
+
+
+def ran(data, outcome: str, n: int = 1, numbering: dict | None = None, after: int = 0) -> None:
+    """n downloads of Harbor Lights S01E04 that ended so, a minute apart; numbering: the newest one's own."""
+    runs = data / "runs"
+    runs.mkdir(exist_ok=True)
+    for i in range(n):
+        started = SEEDED + timedelta(minutes=after + i)
+        run = f"{started:%Y%m%d-%H%M%S}-00000{i}-900001-S01E04"
+        (runs / f"{run}.json").write_text(json.dumps({
+            "id": run, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": "S01E04", "service": "ATVP", "kind": "manual", "episodeId": 1004,
+            "started": started.isoformat(), "ended": (started + timedelta(seconds=30)).isoformat(), "outcome": outcome, "step": "done",
+            "tracks": [], "cause": "session expired" if outcome == "failed" else "", "detail": "", "attempts": 1,
+            **({"numbering": numbering} if numbering and i == n - 1 else {})}))
+
+
+def ep(season: int, number: int, airs: str, has_file: bool = False, **more) -> dict:
+    """An episode as /api/series/<id>/episodes answers it."""
+    return {"id": 5000 + season * 100 + number, "seasonNumber": season, "episodeNumber": number, "title": f"Episode {number}",
+            "airDateUtc": airs, "hasFile": has_file, "monitored": True, "runtime": 45, "still": None,
+            "file": {"height": 1080, "size": 2e9} if has_file else None, **more}
+
+
+def picked(page: Page, service: str) -> None:
+    """A service chosen in set-up's Service sheet."""
+    page.get_by_role("button", name=re.compile("^Service")).click()
+    page.get_by_role("dialog").get_by_text(service, exact=True).click()
 
 
 def test_the_library_searches_and_jumps_to_the_series_not_managed(downstream, tmp_path, screen):
@@ -118,17 +214,16 @@ def test_stop_managing_asks_first(downstream, tmp_path, screen):
 def test_set_up_shows_each_refusal_where_it_happened(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900002")
     expect(heading(screen, "The Long Field")).to_be_visible()
-    screen.get_by_label("Series").fill("The Long Field")
+    screen.get_by_label("Series", exact=True).fill("The Long Field")
     with screen.expect_response(re.compile(r"/api/series/search$")) as searched:
         screen.get_by_role("button", name="Search").click()  # no service chosen yet
     assert searched.value.status == 400
     refusal = searched.value.text()
-    expect(screen.get_by_label("Series")).to_have_accessible_description(refusal)
+    expect(screen.get_by_label("Series", exact=True)).to_have_accessible_description(refusal)
     assert_accessible(screen)
-    screen.get_by_label("Series").fill("https://tv.apple.com/show/no-such-series")
+    screen.get_by_label("Series", exact=True).fill("https://tv.apple.com/show/no-such-series")
     expect(screen.get_by_text(refusal)).to_have_count(0)  # typing takes it back
-    screen.get_by_role("button", name=re.compile("^Service")).click()
-    screen.get_by_role("option", name=re.compile("Apple TV")).click()
+    picked(screen, "Apple TV+")
     with screen.expect_response(re.compile(r"/api/probe$")) as checked:
         screen.get_by_role("button", name="Check").click()
     assert not checked.value.ok
@@ -138,9 +233,8 @@ def test_set_up_shows_each_refusal_where_it_happened(downstream, tmp_path, scree
 
 def test_set_up_results_are_picked_from_the_keyboard(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen, "/900002")
-    screen.get_by_role("button", name=re.compile("^Service")).click()
-    screen.get_by_role("option", name=re.compile("Apple TV")).click()
-    screen.get_by_label("Series").fill("h")  # the fake finds both series
+    picked(screen, "Apple TV+")
+    screen.get_by_label("Series", exact=True).fill("h")  # the fake finds both series
     screen.get_by_role("button", name="Search").click()
     radios = screen.get_by_role("radio")
     expect(radios).to_have_count(2)
@@ -148,12 +242,12 @@ def test_set_up_results_are_picked_from_the_keyboard(downstream, tmp_path, scree
     screen.keyboard.press("ArrowDown")
     expect(radios.nth(1)).to_be_focused()  # focus stays on the one picked
     expect(radios.nth(1)).to_be_checked()
-    expect(screen.get_by_label("Series")).to_have_value(radios.nth(1).get_attribute("value"))
+    expect(screen.get_by_label("Series", exact=True)).to_have_value(radios.nth(1).get_attribute("value"))
 
 
 def test_a_save_refused_is_shown_under_save(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900001/setup")
-    screen.get_by_label("Series").fill(PASTED_TITLE)
+    screen.get_by_label("Series", exact=True).fill(PASTED_TITLE)
     screen.get_by_role("button", name="Check").click()
     expect(screen.get_by_role("button", name="Save")).to_be_visible()
     unit = server.config()["series"][900001]
@@ -170,8 +264,10 @@ def test_episodes_select_a_season_missing_and_say_how_many(downstream, tmp_path,
     get = screen.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download")
     expect(get).to_be_disabled()
     screen.get_by_role("button", name="Select Missing, Season 1").click()
-    expect(screen.get_by_text("2 Selected")).to_be_visible()  # E03 and E04; E05 has not aired, E01 and E02 are on disk
-    expect(screen.get_by_role("checkbox")).to_have_count(2)
+    expect(screen.get_by_role("toolbar", name="Selection").get_by_role("status")).to_have_text("2 Selected")  # said as it changes
+    expect(screen.get_by_role("checkbox", checked=True)).to_have_count(2)  # E03 and E04; E05 has not aired, E01 and E02 are on disk
+    expect(screen.get_by_role("checkbox", name=re.compile("S01E03"))).to_be_checked()
+    expect(screen.get_by_role("checkbox", name=re.compile("S01E04"))).to_be_checked()
     expect(get).to_be_enabled()
     assert_accessible(screen)
     screen.get_by_role("button", name="Deselect Missing, Season 1").click()
@@ -189,4 +285,482 @@ def test_episodes_say_when_sonarr_lists_none_or_fails(downstream, tmp_path, scre
     screen.reload()
     expect(heading(screen, "Can’t Load Episodes")).to_be_visible()
     expect(screen.get_by_text(DOWN)).to_be_visible()
+    assert_accessible(screen)
+
+
+def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["settings"]["sonarrs"] = [{"name": "sonarr-4k", "url": SONARR_URL, "api_key": SONARR_KEY, "quality_ladder": "1080p"}]  # the fake Sonarr answers it too
+    server = signed_in(downstream, tmp_path, page, config)
+
+    def only_there(state: dict) -> dict:  # as /api/state lists a series the main Sonarr lacks
+        next(s for s in state["series"] if s["tvdbId"] == 900001)["id"] = None
+        state["sonarrs_of"]["900001"] = [{"name": "sonarr-4k", "url": SONARR_URL, "slug": "harbor-lights", "missing": 2, "id": 1, "monitored": True}]
+        return state
+    changed(page, "state", only_there)
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
+    page.get_by_role("button", name="Check").click()
+    expect(page.get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
+    page.get_by_role("button", name="Download Harbor Lights S01E04").click()
+    wait_until(lambda: any(c.get("instance") == "sonarr-4k" for c in server.web.live_run_cards()), 10)
+
+
+def test_accepting_numbering_saves_the_episode_order_it_was_checked_against(downstream, tmp_path, page):
+    config = configured(tmp_path)  # numbered for Sonarr's DVD order; Sonarr numbers it in the aired order now
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "season_map": {1: 3}, "sonarr_order": "dvd",
+                                "since": (NOW - timedelta(days=60)).isoformat()}
+    server = opened(downstream, tmp_path, page, "/900002/setup", config)
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("button", name="Accept").click()
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["series"][900002]["season_map"] == {1: 2})
+    assert server.web.sonarr_sync.order_changed(server.config()["series"][900002], server.sonarr.series(2)) == ""
+
+
+def test_an_answer_to_a_form_edited_since_is_dropped(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    checks, searches = held(page, "probe"), held(page, r"series/search")
+    page.goto(f"{server.url}/#/series/900001/setup")
+    page.get_by_role("button", name="Check").click()  # the page as saved
+    page.get_by_label("Series", exact=True).fill(PASTED_TITLE)  # then another page
+    until(page, lambda: checks)
+    checks[0].fulfill(response=checks[0].fetch())
+    expect(page.locator("[data-check]:not([aria-busy])")).to_be_visible()
+    expect(page.get_by_role("button", name="Save")).to_have_count(0)  # no numbering saved for a page never checked
+    page.get_by_label("Series", exact=True).fill("h")
+    page.get_by_role("button", name="Search").click()
+    page.get_by_label("Series", exact=True).fill("harbor")
+    until(page, lambda: searches)
+    searches[0].fulfill(response=searches[0].fetch())
+    expect(page.locator(".frow .btn:not([aria-busy])")).to_be_visible()
+    expect(page.get_by_role("radio")).to_have_count(0)
+
+
+def test_search_and_check_take_turns(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    checks, searches = held(page, "probe"), held(page, r"series/search")
+    page.goto(f"{server.url}/#/series/900001/setup")
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("button", name="Search").click()
+    expect(page.locator(".frow .btn")).not_to_have_attribute("aria-busy", "true")  # not while it checks
+    until(page, lambda: checks)
+    checks[0].fulfill(response=checks[0].fetch())
+    expect(page.get_by_role("button", name="Save")).to_be_visible()
+    page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
+    page.get_by_role("button", name="Search").click()
+    page.get_by_role("button", name="Check").click()
+    expect(page.locator("[data-check]")).not_to_have_attribute("aria-busy", "true")  # nor checks while it searches
+    until(page, lambda: searches)
+    searches[0].fulfill(response=searches[0].fetch())
+
+
+def test_retry_repeats_the_numbering_of_the_attempt_it_retries(downstream, tmp_path, page):
+    ran(tmp_path, "failed", 3, numbering={"season_map": {"1": 2}})  # the last attempt was given the service's numbering
+    server = opened(downstream, tmp_path, page, "/900001")
+    expect(page.get_by_text("Last 3 Downloads Failed")).to_be_visible()
+    hero, banner = page.locator(".hero").bounding_box(), page.locator(".banner").bounding_box()
+    assert banner["y"] - (hero["y"] + hero["height"]) >= 24  # apart from the hero, as the design has it
+    page.get_by_role("button", name="Retry Harbor Lights S01E04").click()
+    wait_until(lambda: jobs_for(server, "S02E04"), 10)
+
+
+def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+
+    def marked(state: dict) -> dict:
+        airing(iso(NOW + timedelta(days=2)), year=MARKUP)(state)
+        state["config"]["series"]["900001"]["release_time"] = MARKUP
+        return state
+    changed(page, "state", marked)
+    changed(page, r"series/1/episodes", lambda eps: [{**e, "runtime": MARKUP} for e in eps])
+    page.route(re.compile(r"/api/probe$"), lambda route: route.fulfill(json={
+        "titles": [{"key": "S01E01", "part": 1, "name": "Episode 1"}], "series": "Harbor Lights", "count": 1, "seasons": [1],
+        "season_map": {MARKUP: MARKUP}, "checked": iso(NOW)}))
+    live = stream(page)
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator(".feature")).to_contain_text("New Episode")  # its release time
+    expect(page.locator(".pwned")).to_have_count(0)
+    until(page, lambda: live)
+    live[0].fulfill(**sse([card(live={"progress": MARKUP})]))
+    expect(page.locator(".feature")).to_contain_text("Downloading")  # its progress, on the poster and the feature
+    expect(page.locator(".pwned")).to_have_count(0)
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.locator('[data-ep="1003"] .ring')).to_be_attached()  # the year, the runtimes, the ring, the next release
+    expect(page.locator('[data-k="next"]')).to_contain_text("S01E05")
+    expect(page.locator(".pwned")).to_have_count(0)
+    page.goto(f"{server.url}/#/series/900001/setup")
+    page.get_by_role("button", name="Check").click()
+    expect(heading(page, "Numbering")).to_be_visible()  # the season map
+    expect(page.locator(".pwned")).to_have_count(0)
+
+
+def test_a_new_page_or_service_keeps_no_numbering_or_release_of_the_old_one(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001].update(season_map={1: 3}, release_day=-1, release_time="21:00")
+    server = opened(downstream, tmp_path, page, "/900001/setup", config)
+    picked(page, "Disney+")
+    page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
+    page.get_by_role("button", name="Check").click()
+    expect(page.get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["series"][900001]["service"] == "DSNP")
+    saved = server.config()["series"][900001]
+    assert not {"season_map", "sonarr_order", "release_day", "release_time"} & saved.keys(), saved
+
+
+def test_an_older_state_never_replaces_a_newer_one(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    older = held(page, "state")
+    page.goto(f"{server.url}/#/series")
+    until(page, lambda: older)
+    page.goto(f"{server.url}/#/series/900001")
+    expect(heading(page, "Missing")).to_be_visible()  # drawn from the newer answer
+    response = older[0].fetch()
+    with page.expect_response(re.compile(r"/api/state$")):
+        older[0].fulfill(response=response, json=airing(None, title="Stale Lights")(response.json()))
+    page.wait_for_timeout(200)
+    page.unroute(re.compile(r"/api/state(\?.*)?$"))
+    page.route(re.compile(r"/api/state$"), lambda route: None)  # from now on the screens draw from what they have
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.locator(".eptop .back")).to_have_text("Harbor Lights")
+
+
+def test_an_older_episode_list_never_replaces_a_newer_one(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    live, first = stream(page), held(page, r"series/1/episodes")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(heading(page, "Missing")).to_be_visible()
+    until(page, lambda: live and first)
+    live[0].fulfill(**sse([card()], []))  # a run of the series ends: its list is read again
+    expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
+    response = first[0].fetch()
+    with page.expect_response(re.compile(r"/api/series/1/episodes$")):
+        first[0].fulfill(response=response, json=[{**e, "hasFile": True} for e in response.json()])  # the first list, answered last
+    page.wait_for_timeout(200)
+    expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
+
+
+def test_the_feature_shows_the_next_episode_of_its_own_series(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "since": (NOW - timedelta(days=60)).isoformat()}
+    server = signed_in(downstream, tmp_path, page, config)
+    page.clock.install(time=NOW)
+    changed(page, "state", lambda state: airing(iso(NOW + timedelta(days=2)), 900002)(airing(iso(NOW + timedelta(minutes=30)))(state)))
+    live, harbor = stream(page), held(page, r"series/1/episodes")
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator(".feature")).to_contain_text("Harbor Lights")
+    until(page, lambda: live and harbor)
+    page.clock.fast_forward("01:00:00")  # Harbor Lights' episode is out: The Long Field's comes next
+    live[0].fulfill(**sse([]))
+    expect(page.locator(".feature")).to_contain_text("The Long Field")
+    expect(page.locator(".feature")).to_contain_text("S01E05 · Episode 5")
+    response = harbor[0].fetch()
+    with page.expect_response(re.compile(r"/api/series/1/episodes$")):
+        harbor[0].fulfill(response=response, json=[{**e, "title": "Harbor Lights' Own"} for e in response.json()])
+    page.wait_for_timeout(200)
+    expect(page.locator(".feature")).not_to_contain_text("Harbor Lights' Own")
+
+
+def test_the_feature_asks_for_its_next_episode_once(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    changed(page, "state", airing(iso(NOW + timedelta(days=7))))
+    asked = []
+    page.on("request", lambda request: re.search(r"/api/series/1/episodes$", request.url) and asked.append(request.url))
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator(".feature")).to_contain_text("S01E05 · Episode 5")
+    page.goto(f"{server.url}/#/series/900002")
+    expect(heading(page, "Set Up")).to_be_visible()
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator(".feature")).to_contain_text("S01E05 · Episode 5")
+    assert len(asked) == 1
+
+
+def test_the_library_finds_a_series_by_its_other_titles_and_says_when_none_match(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    changed(page, "state", airing(None, altTitles=["Les Phares"]))
+    page.goto(f"{server.url}/#/series")
+    box = page.get_by_role("searchbox").locator("visible=true")
+    box.fill("phares")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+    box.fill("nothing like it")
+    expect(page.locator("#live")).to_have_text("No Results for “nothing like it”")
+
+
+def test_a_failure_shown_goes_once_a_download_of_the_series_succeeds(downstream, tmp_path, page):
+    ran(tmp_path, "failed", 3)
+    server = signed_in(downstream, tmp_path, page)
+    live = stream(page)
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Failing")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_text("Last 3 Downloads Failed")).to_be_visible()
+    ran(tmp_path, "downloaded", after=10)  # then a download of it succeeds
+    until(page, lambda: live)
+    live[0].fulfill(**sse([card(1004)], []))
+    expect(page.get_by_text("Last 3 Downloads Failed")).to_have_count(0)
+    expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
+
+
+@MELBOURNE
+def test_next_is_the_earliest_episode_to_come_of_season_1_and_up(downstream, tmp_path, page):
+    year = NOW.year
+    page.clock.set_fixed_time(datetime(year, 12, 20, 10, tzinfo=MEL))
+    eps = [ep(0, 1, f"{year}-12-25T09:00:00Z"), ep(1, 1, f"{year}-12-01T09:00:00Z", True), ep(1, 2, f"{year + 1}-02-01T09:00:00Z"),
+           ep(1, 3, f"{year + 1}-01-05T09:00:00Z")]  # Sonarr lists them by number: the special and S01E02 come first
+    server = signed_in(downstream, tmp_path, page)
+    changed(page, "state", airing(f"{year}-12-25T09:00:00Z"))
+    page.route(re.compile(r"/api/series/1/episodes$"), lambda route: route.fulfill(json=eps))
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator(".feature")).to_contain_text("S01E03 · Episode 3")
+    page.goto(f"{server.url}/#/series/900001")
+    weekday = datetime(year + 1, 1, 5).strftime("%a")
+    expect(page.locator('[data-k="next"]')).to_contain_text(f"S01E03 · Episode 3 {weekday} 5 Jan {year + 1} · 20:00")
+
+
+def test_a_save_that_ends_after_leaving_does_not_bring_its_screen_back(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    saves = held(page, "config")
+    page.goto(f"{server.url}/#/series/900001/setup")
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("button", name="Save").click()
+    page.goto(f"{server.url}/#/series")
+    expect(heading(page, "Managed")).to_be_visible()
+    until(page, lambda: saves)
+    with page.expect_response(re.compile(r"/api/config$")):
+        saves[0].fulfill(response=saves[0].fetch())
+    page.wait_for_timeout(300)
+    assert page.evaluate("location.hash") == "#/series"
+
+
+def test_a_paused_download_shows_paused_on_every_screen(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    batch = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS).json()["job_id"]
+    wait_until(lambda: server.unshackle.jobs, 10)
+    assert page.request.post(f"{server.url}/api/jobs/{batch}/pause", headers=HEADERS).ok
+    for job in server.unshackle.jobs.values():  # S01E03 fails; S01E04 waits behind the pause
+        job.update(input_prompt=None, status="failed")
+    wait_until(lambda: not server.web.sonarr_sync.EpisodeRun.active, 10)
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Paused")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.locator('[data-ep="1004"]')).to_have_text("Paused")
+    expect(page.get_by_role("button", name="Download Harbor Lights S01E04")).to_have_count(0)
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.get_by_role("checkbox")).to_have_count(1)  # S01E03 alone
+
+
+def test_a_download_shows_its_question_its_queue_and_its_progress(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    assert page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS).ok
+    page.goto(f"{server.url}/#/series")
+    tile = page.get_by_role("link", name=re.compile("^Harbor Lights"))
+    expect(tile).to_contain_text("Question")
+    expect(page.locator(".feature")).to_contain_text("Needs Your Answer")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.locator('[data-ep="1003"]')).to_contain_text("Needs your answer")
+    expect(page.locator('[data-ep="1004"]')).to_have_text("Queued")  # behind S01E03
+    run = next(c for c in page.request.get(f"{server.url}/api/runs?live=1").json() if c.get("prompt"))
+    assert page.request.post(f"{server.url}/api/runs/{run['id']}/input", data={"response": "123456"}, headers=HEADERS).ok
+    expect(page.get_by_role("img", name="Downloading 10%")).to_be_visible()
+    page.goto(f"{server.url}/#/series")
+    expect(tile).to_contain_text("Downloading · 10%")
+    expect(page.locator(".feature")).to_contain_text("Downloading · 10%")
+    assert page.locator(".feature .bar").bounding_box()["width"] <= 320
+
+
+def test_a_download_just_started_is_queued_not_finishing(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    live = stream(page)
+    page.goto(f"{server.url}/#/series")
+    until(page, lambda: live)
+    live[0].fulfill(**sse([card(step="queued", live={})]))
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Queued")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.locator('[data-ep="1003"]')).to_have_text("Queued")
+
+
+def test_what_is_missing_is_what_the_server_counts(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    gone, coming = iso(NOW - timedelta(days=5)), iso(NOW + timedelta(days=5))
+    eps = [ep(0, 1, gone), ep(1, 1, gone, True, file={"height": None, "size": 0}), ep(1, 2, gone), ep(1, 3, gone, monitored=False), ep(1, 4, coming)]
+    page.route(re.compile(r"/api/series/1/episodes$"), lambda route: route.fulfill(json=eps))
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_role("button", name="Download 1 Episode")).to_be_visible()  # S01E02: not the special, nor one not monitored
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(heading(page, "Specials")).to_be_visible()
+    expect(page.locator('[data-ep="5101"]')).to_contain_text("On disk")  # a file Sonarr has not measured yet
+    expect(page.get_by_role("checkbox")).to_have_count(3)  # the special, S01E02 and S01E03 can still be picked
+
+
+def test_a_check_that_finds_no_episodes_says_so(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    replace(page, "probe", body=json.dumps({"titles": [], "series": "Harbor Lights", "count": 0, "seasons": [], "season_map": {}, "checked": iso(NOW)}))
+    page.goto(f"{server.url}/#/series/900001/setup")
+    page.get_by_role("button", name="Check").click()
+    expect(page.get_by_text("No Episodes Found")).to_be_visible()
+    expect(page.get_by_text("Found", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Save")).to_be_visible()
+
+
+def test_the_service_sheet_says_why_unshackle_lists_none(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    down = "Unshackle didn't answer: connection refused"
+    changed(page, "state", lambda state: {**state, "services": [], "unshackle_error": down})
+    page.goto(f"{server.url}/#/series/900002")
+    page.get_by_role("button", name=re.compile("^Service")).click()
+    expect(page.get_by_role("dialog").get_by_text(down)).to_be_visible()
+    page.get_by_role("dialog").evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")  # scanned once in
+    assert_accessible(page)
+
+
+def test_a_series_says_when_sonarr_lists_no_episodes_or_none_has_aired(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    answers = [[], [ep(1, 1, iso(NOW + timedelta(days=3)))]]
+    page.route(re.compile(r"/api/series/1/episodes$"), lambda route: route.fulfill(json=answers.pop(0) if len(answers) > 1 else answers[0]))
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_text("No Episodes in Sonarr")).to_be_visible()
+    page.reload()
+    expect(page.get_by_text("No episodes have aired")).to_be_visible()
+
+
+@MELBOURNE
+def test_a_release_time_already_gone_is_not_coming_up(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001].update(release_day=-2, release_time="21:00")  # out two days before it airs
+    server = signed_in(downstream, tmp_path, page, config)
+    page.clock.set_fixed_time(NOW)
+    changed(page, "state", airing(iso(NOW + timedelta(days=1))))  # it airs tomorrow: out yesterday
+    page.goto(f"{server.url}/#/series")
+    tile = page.get_by_role("link", name=re.compile("^Harbor Lights"))
+    expect(tile).to_contain_text("Apple TV+")
+    expect(tile).not_to_contain_text("Today")
+    expect(page.locator(".feature")).to_have_count(0)
+
+
+@MELBOURNE
+def test_tomorrow_is_tomorrow_across_the_new_year(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    page.clock.set_fixed_time(datetime(NOW.year, 12, 31, 10, tzinfo=MEL))
+    changed(page, "state", airing(f"{NOW.year + 1}-01-01T09:00:00Z"))
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Tomorrow 20:00")
+
+
+def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(downstream, tmp_path, page):
+    server = opened(downstream, tmp_path, page, "/900002")
+    picked(page, "Apple TV+")
+    page.get_by_label("Series", exact=True).fill(SERIES[1][3])
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("button", name="Accept").click()
+    assert "900002" not in (json.loads(server.web.SERVICE_LISTS.read_text()) if server.web.SERVICE_LISTS.exists() else {})  # a preview
+    page.get_by_role("button", name="Manage Series").click()
+    expect(heading(page, "Missing")).to_be_visible()
+    expect(page.locator("[data-listing]")).to_contain_text(re.compile(r"· 4 episodes"))  # Detail checks it as now numbered
+    expect(page.get_by_text("Not checked yet")).to_have_count(0)
+
+
+def test_an_error_goes_once_the_form_changes_or_its_action_succeeds(downstream, tmp_path, page):
+    server = opened(downstream, tmp_path, page, "/900002")
+    picked(page, "Apple TV+")
+    page.get_by_label("Series", exact=True).fill("https://tv.apple.com/show/no-such-series")
+    with page.expect_response(re.compile(r"/api/probe$")) as checked:
+        page.get_by_role("button", name="Check").click()
+    shown = page.locator("main")  # not what was said of it
+    refusal = checked.value.text()
+    expect(shown.get_by_text(refusal)).to_be_visible()
+    picked(page, "Disney+")
+    expect(shown.get_by_text(refusal)).to_have_count(0)  # a refusal of the other service
+    page.goto(f"{server.url}/#/series/900001")
+    replace(page, "download", 400, DOWN)
+    page.get_by_role("button", name="Download 2 Episodes").click()
+    expect(shown.get_by_text(DOWN)).to_be_visible()
+    page.unroute(re.compile(r"/api/download$"))
+    page.get_by_role("button", name="Download 2 Episodes").click()
+    expect(shown.get_by_text(DOWN)).to_have_count(0)
+
+
+def test_a_poster_is_named_by_what_it_shows(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page)
+    expect(page.get_by_role("link", name="Harbor Lights, 2 missing episodes, Apple TV+", exact=True)).to_be_visible()
+    expect(page.get_by_role("link", name="The Long Field", exact=True)).to_be_visible()
+
+
+def test_a_check_is_said_in_one_sentence(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("button", name="Check").click()
+    expect(page.locator("#live")).to_have_text("Season 1 · 4 episodes")
+    replace(page, "probe", 502, "Apple TV+ didn't answer")
+    page.get_by_role("button", name="Check").click()
+    expect(page.locator("#live")).to_have_text("Check Failed: Apple TV+ didn't answer")
+
+
+def test_a_check_counts_each_season_of_a_page_of_its_own(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    titles = [{"key": "S01E01", "part": 1, "name": "Episode 1"}, {"key": "S01E01", "part": 1, "name": "Episode 1", "page": 2}]
+    replace(page, "probe", body=json.dumps({"titles": titles, "series": "Harbor Lights", "count": 2, "seasons": [1], "season_map": {}, "checked": iso(NOW)}))
+    page.goto(f"{server.url}/#/series/900001")
+    page.get_by_role("button", name="Check").click()
+    expect(page.get_by_text("Seasons 1–2 · 2 episodes")).to_be_visible()
+
+
+def test_the_service_sheet_is_a_list_of_buttons_the_chosen_one_pressed(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001/setup")
+    page.get_by_role("button", name=re.compile("^Service")).click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet.get_by_role("listbox")).to_have_count(0)
+    expect(sheet.get_by_role("button", name="Apple TV+")).to_have_attribute("aria-pressed", "true")
+    expect(sheet.get_by_role("button", name="Disney+")).to_have_attribute("aria-pressed", "false")
+
+
+def test_loading_keeps_the_shape_of_what_loads(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    page.route(re.compile(r"/api/state$"), lambda route: None)  # still answering
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator(".feature-sk")).to_have_css("height", "340px")
+    page.unroute(re.compile(r"/api/state$"))
+    page.route(re.compile(r"/api/series/1/episodes$"), lambda route: None)
+    for where in ("/900001/episodes", "/900001"):
+        page.goto(f"{server.url}/#/series{where}")
+        expect(page.locator(".ep").first).to_be_visible()
+        still = page.locator(".ep .still.sk").first.bounding_box()
+        bars = [box["width"] for box in page.locator(".ep").first.locator("i.sk").evaluate_all("els => els.map(e => e.getBoundingClientRect())")]
+        assert still["height"] > still["width"] / 2, still  # 16 by 9
+        assert len(bars) == 2 and min(bars) > 0 and bars[0] != bars[1], bars
+    expect(page.locator(".eplist .sec .sk")).to_have_count(0)  # Detail: its Missing heading drawn
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.locator(".eplist .sec .sk")).to_have_count(1)  # a season's heading
+
+
+def test_detail_and_set_up_read_as_the_design(downstream, tmp_path, screen):
+    server = opened(downstream, tmp_path, screen, "/900002")
+    expect(screen.get_by_label("Series", exact=True)).to_have_value("The Long Field")  # the series' own title to search for
+    screen.get_by_label("Series", exact=True).fill("")
+    expect(screen.get_by_role("button", name="Check")).to_have_count(0)  # nothing to check yet
+    screen.get_by_label("Series", exact=True).fill("x")
+    expect(screen.get_by_role("button", name="Check")).to_be_visible()
+    if screen.viewport_size["width"] < 800:  # a phone's back button, over the art
+        screen.goto(f"{server.url}/#/series/900001")
+        expect(screen.get_by_role("link", name="Back to Series")).to_be_visible()
+        screen.goto(f"{server.url}/#/series/900001/setup")
+        expect(screen.get_by_role("link", name="Back to Harbor Lights")).to_be_visible()
+
+
+def test_more_opens_an_overview_cut_short(downstream, tmp_path, screen):
+    server = signed_in(downstream, tmp_path, screen)
+    changed(screen, "state", airing(None, overview=" ".join(["A harbour town keeps its lights on through the long winter."] * 12)))
+    screen.goto(f"{server.url}/#/series/900001")
+    screen.get_by_role("button", name="More").click()
+    expect(screen.get_by_role("button", name="More")).to_have_count(0)
+    expect(screen.locator("#over")).to_be_focused()
+    assert screen.locator("#over").evaluate("p => p.scrollHeight <= p.clientHeight")
+
+
+def test_a_featured_series_without_art_is_a_quiet_card(downstream, tmp_path, screen):
+    server = signed_in(downstream, tmp_path, screen)
+    changed(screen, "state", airing(iso(NOW + timedelta(days=2))))  # the fake Sonarr's series have no art
+    screen.goto(f"{server.url}/#/series")
+    expect(screen.locator(".feature")).to_contain_text("S01E05 · Episode 5")  # drawn again once its next episode is read
+    card_box, copy = screen.locator(".feature").bounding_box(), screen.locator(".feature .copy").bounding_box()
+    assert card_box["height"] <= copy["height"] + 1, (card_box, copy)
     assert_accessible(screen)

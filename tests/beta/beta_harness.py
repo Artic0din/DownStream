@@ -261,10 +261,16 @@ def rich(data: Path) -> dict:
         "backup_remote": "webdav", "backup_remote_url": "https://dav.example.com/backups", "backup_remote_user": "beta",
         "backup_remote_secret": "dav-secret", "backup_passphrase": "backup-secret", "audio_accept": "en, fr",
         "download_from": "01:00", "download_to": "07:00", "spoiler_free": True, "unshackle_temp_dir": "/tmp/unshackle",
+        "sonarrs": [{"name": "sonarr-4k", "url": "http://sonarr-4k.test:8989", "api_key": "sonarr-4k-key", "downloads": "/downloads-4k",
+                     "quality_ladder": "1080p", "download_only": None, "library_sonarr_root": "", "library_local_root": ""}],
     })
-    # release_day: -14 (two weeks before airing) to 1 (the day after), as PUT /api/config checks it
+    # release_day: -14 (two weeks before airing) to 1 (the day after), as PUT /api/config checks it; the proxy's password
+    # reaches the browser masked
     config["series"][900001].update({"season_offset": 1, "season_offset_from": 2, "release_day": -2, "release_time": "21:00",
-                                     "parts": 2, "options": {"--quality": "2160"}, "spoiler_free": False})
+                                     "parts": 2, "options": {"--quality": "2160", "--proxy": "http://user:secret@proxy.example.com:8080"},
+                                     "spoiler_free": False, "fallback": {"service": "DSNP", "title": "https://disneyplus.com/series/harbor-lights"},
+                                     "season_pages": {2: {"url": "https://tv.apple.com/show/harbor-lights-season-2"}}, "audio_accept": "en, fr",
+                                     "ladder": "1080p", "sonarrs": {"sonarr-4k": {"options": {"--quality": "720"}}}})
     config.update({"defaults": {"--quality": "1080", "--sub-format": "srt"},
                    "service_defaults": {"ATVP": {"service_options": {"--region": "us"}}},
                    "notifications": {"targets": [{"url": "ntfys://ntfy.sh/beta-topic", "levels": ["error"]}],

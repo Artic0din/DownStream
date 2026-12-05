@@ -1,34 +1,38 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
-import { api, busy, confirmed, empty, esc, failed, field, glyph, ic, LATE, live, save, say, sheet, skeleton, unmark } from 'app';
-import { aired, amb, clock, code, day, epLine, fill, img, loadFailed, logo, mux, paint, pct, plural, release, running, S, state, svc,
-  thisYear, weekday } from './series.js';
+import { api, busy, confirmed, empty, esc, failed, field, glyph, ic, LATE, save, say, sheet, skeleton, unmark } from 'app';
+import { aired, amb, code, day, episodesOf, epLine, fill, hm, home, img, liveRuns, loadFailed, logo, mux, nextEp, paint, pct, plural, progress,
+  queued, release, running, S, state, svc, thisYear, weekday } from './series.js';
 
 const short = iso => day(new Date(iso), { day: 'numeric', month: 'short', ...(thisYear(new Date(iso)) ? {} : { year: 'numeric' }) });
-const later = r => `${weekday(r.date)} · ${r.time}`;
-// What the service lists, from a check's titles ({key: "S01E02"}): "Seasons 1–3 · 24 episodes"
+const clock = iso => new Date(iso).toDateString() === new Date().toDateString() && hm(new Date(iso));
+const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
+// What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
 function listed(titles) {
-  const n = [...new Set(titles.map(t => +t.key.match(/^S(\d+)/)[1]))].sort((a, b) => a - b), last = n.at(-1);
+  const n = [...new Set(titles.map(t => t.page ?? +t.key.match(/^S(\d+)/)[1]))].sort((a, b) => a - b), last = n.at(-1);
   const seasons = n.length < 2 ? n.map(x => `Season ${x}`) : n.every((x, i) => !i || x === n[i - 1] + 1) ? `Seasons ${n[0]}–${last}`
     : `Seasons ${n.slice(0, -1).join(', ')} and ${last}`;
   return [seasons, plural(titles.length, 'episode', 'episodes')].filter(String).join(' · ');
 }
-// The server's words for what was refused, under what refused it
+// The server's words for what was refused, under what refused it; the next try takes them back first
+const unoops = after => after.parentElement.querySelector(':scope > .fnote.bad')?.remove();
 function oops(after, message) {
-  after.parentElement.querySelector(':scope > .fnote.bad')?.remove();
+  unoops(after);
   after.insertAdjacentHTML('afterend', `<p class="fnote bad">${ic('alert')}${esc(message)}</p>`);
   say(message);
 }
-const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${`<div class="ep">${pick}<div class="still sk"></div>
-  <div><i class="sk"></i><i class="sk"></i></div><span></span></div>`.repeat(n)}</div><span class="sr" role="status">Loading episodes</span>`;
+const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${Array.from({ length: n }, (_, i) => `<div class="ep">${pick}<div class="still sk"></div>
+  <div><i class="sk" style="width:${70 - i * 9}%"></i><i class="sk" style="width:42%"></i></div><span></span></div>`).join('')}</div>
+  <span class="sr" role="status">Loading episodes</span>`;
+const skHead = '<div class="sec" aria-hidden="true"><i class="sk"></i></div>';  // a heading still loading
 
 /* ---------- Its hero, and what each view shares ---------- */
 function hero(s, acts, back = ['#/series', 'Series']) {
-  const meta = [s.year, s.certification && `<span class="cert">${esc(s.certification)}</span>`, esc((s.genres || []).slice(0, 2).join(', ')),
+  const meta = [esc(s.year), s.certification && `<span class="cert">${esc(s.certification)}</span>`, esc((s.genres || []).slice(0, 2).join(', ')),
     s.seasonCount && plural(s.seasonCount, 'Season', 'Seasons')].filter(Boolean).join('<span aria-hidden="true">·</span>');
   return `<div class="navrow wide-only"><a class="back" href="${back[0]}">${ic('back')}${esc(back[1])}</a></div>
     <section class="stage hero" aria-labelledby="view-h"><div class="in">${amb(s)}${s.fanart ? `<div class="art">${img(s.fanart)}<div class="veil"></div></div>` : ''}
-    <a class="icon-btn glass backbtn narrow-only" href="${back[0]}" aria-label="Back">${ic('back')}</a><div class="copy">${logo(s, 'h1')}
+    <a class="icon-btn glass backbtn narrow-only" href="${back[0]}" aria-label="Back to ${esc(back[1])}">${ic('back')}</a><div class="copy">${logo(s, 'h1')}
     <div class="meta">${meta}</div>${s.overview ? `<p class="over clamp3" id="over">${esc(s.overview)}</p>
     <button class="more" type="button" aria-expanded="false" aria-controls="over">More</button>` : ''}
     ${acts == null ? '' : `<div class="acts" data-k="acts">${acts}</div>`}</div></div></section>`;
@@ -41,33 +45,41 @@ function more(root) {
 }
 const still = (e, s) => e.still ? `<div class="still">${img(e.still)}</div>` : s.fanart ? `<div class="still alt">${img(s.fanart)}</div>`
   : `<div class="still none" aria-hidden="true">${ic('series')}</div>`;
-const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${short(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${e.runtime} min</span>` : ''}`;
+const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${short(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
 // A download going on for an episode, or sent from this screen: what its row says instead of offering it
 function trail(e, cards, sent) {
   const c = cards.find(c => c.episodeId === e.id);
   if (c?.prompt) return `<span class="status warn">${glyph('warn', 'ask')}Needs your answer</span>`;
-  if (c && running(c)) return `<span class="num">${pct(c.live.progress)}</span>
-    <span class="ring" style="--p:${c.live.progress}" role="img" aria-label="Downloading ${pct(c.live.progress)}"></span>`;
-  if (c) return `<span class="status">${c.waiting ? c.paused ? 'Paused' : 'Queued' : mux(c) ? 'Muxing' : 'Finishing'}</span>`;
+  if (c && running(c)) return `<span class="num">${pct(progress(c))}</span>
+    <span class="ring" style="--p:${progress(c)}" role="img" aria-label="Downloading ${pct(progress(c))}"></span>`;
+  if (c) return `<span class="status">${queued(c) ? c.paused ? 'Paused' : 'Queued' : mux(c) ? 'Muxing' : 'Finishing'}</span>`;
   return sent.has(e.id) ? '<span class="status">Queued</span>' : '';
 }
-// Each run that ends for this series may have filed an episode: its list is read again (ended); fn redraws the rest
-function follow(watch, tvdb, sent, fn) {
+// The runs of the series in the Sonarr its episodes come from (episode ids are each Sonarr's own). Each run that ends may
+// have filed an episode: its list is read again (ended); fn redraws the rest
+function follow(watch, s, sent, fn) {
+  const { sonarr } = home(s);
   let cards = [];
-  watch(c => {
-    const ended = cards.some(o => o.tvdbId === tvdb && !c.some(n => n.id === o.id));
+  watch(all => {
+    const c = all.filter(card => (card.instance || '') === sonarr);
+    const ended = cards.some(o => !o.waiting && o.tvdbId === s.tvdbId && !c.some(n => n.id === o.id));
     c.forEach(card => sent.delete(card.episodeId));  // shown by its card from now on
     fn(cards = c, ended);
   });
 }
-const download = (ids, button, sent, done) => busy(button, 'Downloading', async () => {
-  const error = await api('/api/download', { episodeIds: ids }).then(() => null, e => e);
-  if (error) oops(button.closest('.acts, .titlebar, .ep') || button, error.message);
+// retry: as the failed attempt was asked (its numbering, Replace anyway and audio, which the server keeps)
+const download = (ids, button, sent, done, { sonarr = '', retry = false } = {}) => busy(button, 'Downloading', async () => {
+  const at = button.closest('.acts, .titlebar, .ep') || button;
+  unoops(at);
+  const error = await api('/api/download', { episodeIds: ids, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) }).then(() => null, e => e);
+  if (error) oops(at, error.message);
   else { ids.forEach(id => sent.add(id)); say(`${plural(ids.length, 'episode', 'episodes')} queued`); done(); }
   return LATE;
 });
-// A save, then where it leads; refused, the server's words under what was pressed
-const saved = (button, tvdb, edits, words, to) => busy(button, 'Saving', async () => {
+let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered
+// A save, then where it leads, unless the screen was left meanwhile; refused, the server's words under what was pressed
+const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'Saving', async () => {
+  unoops(button.parentElement);
   const config = await save(S.config, `series:${tvdb}`, edits).catch(e => e);
   if (config instanceof Error) {
     oops(button.parentElement, config.message);
@@ -75,27 +87,33 @@ const saved = (button, tvdb, edits, words, to) => busy(button, 'Saving', async (
   }
   S.config = config;
   say(words);
+  if (!button.isConnected) return LATE;
+  recheck = check ? tvdb : 0;
   if (location.hash === to) dispatchEvent(new HashChangeEvent('hashchange'));  // set up from its own address: drawn again
   else location.hash = to;
 });
 
 /* ---------- Detail: what is missing, and where it comes from ---------- */
 function detail(root, s, u, watch) {
-  const h = S.health[s.tvdbId], sent = new Set();
-  let eps = null, err = '', cards = [];
-  const missing = () => (eps || []).filter(e => !e.hasFile && aired(e)), idle = () => missing().filter(e => !trail(e, cards, sent));
+  const sent = new Set(), where = home(s);
+  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0;
+  // as the server counts what is missing (web.py missing_of_managed): specials and episodes not monitored are not
+  const missing = () => (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
+  const idle = () => missing().filter(e => !trail(e, cards, sent));
   const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${clock(p.checked) || short(p.checked)}</div></div>`
     : '<div><div>Listing</div><div class="s">Not checked yet</div></div>';
   const refused = message => `<div><div class="status bad">${glyph('bad', 'x')}Check Failed</div><div class="s">${esc(message)}</div></div>`;
-  paint(root, `${hero(s, '')}<div class="cols"><div>${h ? `<div class="group"><div class="banner">${glyph('bad lg', 'bang')}
-    <div><div class="t">Last ${h.failing} Downloads Failed</div><div class="s">${esc(h.cause)}</div></div><span></span></div></div>` : ''}
-    <div data-k="missing"></div><div data-k="next"></div></div><div><div class="sec"><h2>Service</h2></div><div class="group">
+  const banner = () => h ? `<div class="group"><div class="banner">${glyph('bad lg', 'bang')}
+    <div><div class="t">Last ${h.failing} Downloads Failed</div><div class="s">${esc(h.cause)}</div></div><span></span></div></div>` : '';
+  paint(root, `${hero(s, '')}<div class="cols"><div><div data-k="health">${banner()}</div><div data-k="missing"></div><div data-k="next"></div></div>
+    <div><div class="sec"><h2>Service</h2></div><div class="group">
     <a class="cell" href="#/series/${s.tvdbId}/setup"><div><div class="t">Service</div><div class="s ell">${esc(String(u.title).replace(/^https?:\/\//, ''))}</div></div>
     <span class="trail">${esc(svc(u.service))}${ic('chev', 'chev')}</span></a><div class="cell"><div data-listing><i class="sk"></i><i class="sk"></i></div>
     <div class="trail"><button class="btn sm" type="button" data-check>Check</button></div></div></div>
     <div class="group"><button class="cell destructive" type="button" data-stop>Stop Managing</button></div></div></div>`);
   more(root);
   const at = k => root.querySelector(`[data-k="${k}"]`), listing = root.querySelector('[data-listing]');
+  const retry = () => ({ sonarr: where.sonarr, retry: !!h });
   const refresh = () => {
     const n = idle().length, act = h ? `${ic('retry')}Retry` : `${ic('down')}Download ${plural(n, 'Episode', 'Episodes')}`;
     fill(at('acts'), `${n ? `<button class="btn primary lg" type="button" data-all>${act}</button>` : ''}
@@ -105,34 +123,50 @@ function detail(root, s, u, watch) {
         h ? `${ic('retry')}Retry` : 'Download'}</button>`));
   };
   const draw = () => {
-    const rows = missing(), e = eps?.find(e => e.airDateUtc && !aired(e)), r = e && release(s.tvdbId, e.airDateUtc);
+    const rows = missing(), e = eps && nextEp(eps), r = e && release(s.tvdbId, e.airDateUtc);
     fill(at('missing'), err ? `<div class="sec"><h2>Missing</h2></div><div class="group"><div class="inline-err">${ic('alert')}<span>${esc(err)}</span></div>
       <button class="cell go" type="button" data-again>Try Again</button></div>`
       : !eps ? `<div class="sec"><h2>Missing</h2></div>${skEps(3)}`
       : rows.length ? `<div class="sec"><h2>Missing <span class="n num" aria-hidden="true">${rows.length}</span></h2></div><div class="eps">${rows.map(e =>
         `<div class="ep">${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div></div>
         <div class="trail" data-ep="${e.id}" data-sx="${code(e)}"></div></div>`).join('')}</div>`
-      : '<div class="sec"><h2>Missing</h2></div><p class="quiet">Every aired episode is in Sonarr.</p>');
+      : `<div class="sec"><h2>Missing</h2></div><p class="quiet">${!eps.length ? 'No Episodes in Sonarr'
+        : eps.some(aired) ? 'Every aired episode is in Sonarr.' : 'No episodes have aired'}</p>`);
     fill(at('next'), r ? `<div class="sec"><h2>Next</h2></div><div class="group"><div class="cell"><div><div class="t">${epLine(code(e), e.title)}</div>
       <div class="s">${later(r)}</div></div></div></div>` : '');
     refresh();
   };
   const load = () => {
-    err = '', draw();
-    api(`/api/series/${s.id}/episodes`).then(answer => { eps = answer; }, e => { err = e.message; }).then(() => root.isConnected && draw());
+    const mine = ++asked;  // the latest read wins: an older list answered late is dropped
+    err = '';
+    draw();
+    episodesOf(s).then(answer => mine === asked && (eps = answer), e => mine === asked && (err = e.message))
+      .then(() => mine === asked && root.isConnected && draw());
   };
-  follow(watch, s.tvdbId, sent, (c, ended) => { cards = c; ended ? load() : refresh(); });
+  // A run that ended may have ended a failing streak: the failures are read again
+  const healthy = () => api('/api/health').then(all => {
+    S.health = all;
+    h = all[s.tvdbId];
+    fill(at('health'), banner());
+    refresh();
+  }, () => {});
+  follow(watch, s, sent, (c, ended) => {
+    cards = c;
+    if (!ended) return refresh();
+    load();
+    healthy();
+  });
   load();
-  api(`/api/probe/${s.tvdbId}`).then(checked, e => refused(e.message)).then(html => { listing.innerHTML = html; });
   root.addEventListener('click', async e => {
     const t = e.target.closest('button');
     if (t?.matches('[data-again]')) eps = null, load();
-    if (t?.matches('[data-dl]')) download([+t.dataset.dl], t, sent, refresh);
-    if (t?.matches('[data-all]')) download(idle().map(e => e.id), t, sent, refresh);
+    if (t?.matches('[data-dl]')) download([+t.dataset.dl], t, sent, refresh, retry());
+    if (t?.matches('[data-all]')) download(idle().map(e => e.id), t, sent, refresh, retry());
     if (t?.matches('[data-check]')) busy(t, 'Checking', async () => {
-      const p = await api('/api/probe', { show: u, seriesId: s.id, title: s.title, tvdbId: s.tvdbId }).catch(e => e);
+      const ask = { show: u, seriesId: where.id, title: s.title, tvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) };
+      const p = await api('/api/probe', ask).catch(e => e);
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
-      say(listing.textContent.trim());
+      say(p instanceof Error ? `Check Failed: ${p.message}` : listed(p.titles));
       return LATE;
     });
     if (t?.matches('[data-stop]') && await confirmed(`Stop Managing ${s.title}?`, 'Stop Managing',
@@ -140,11 +174,19 @@ function detail(root, s, u, watch) {
       saved(t, s.tvdbId, null, `Stopped managing ${s.title}`, '#/series');
     }
   });
+  if (recheck !== s.tvdbId) api(`/api/probe/${s.tvdbId}`).then(checked, e => refused(e.message)).then(html => { listing.innerHTML = html; });
+  else {
+    recheck = 0;
+    root.querySelector('[data-check]').click();
+  }
 }
 
 /* ---------- Set up a series: its service, its page there, what the service has, its numbering ---------- */
 function setUp(root, s, u) {
-  const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || '', results: null, probe: null, accept: false };
+  const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, accept: false };
+  const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
+  const asked = () => `${st.service} ${st.title.trim()}`;  // what a search or a check was of: an answer to another form is dropped
+  const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
   const left = (err = '') => `<button class="cell" type="button" data-pick><span class="t">Service</span><span class="trail">${st.service
     ? esc(svc(st.service)) : 'Choose'}${ic('chev', 'chev')}</span></button>${field('title', 'Series', { value: st.title, err,
     attrs: 'autocomplete="off" spellcheck="false"', trail: '<button class="btn sm">Search</button>' })}`;
@@ -158,11 +200,12 @@ function setUp(root, s, u) {
       `<label class="cell lead"><input class="tick" type="radio" name="pick" value="${esc(r.url || r.id)}" ${st.title === (r.url || r.id) ? 'checked' : ''}>
       <div><div class="t">${esc(r.title)}</div><div class="s clamp2">${esc([r.label, r.description].filter(Boolean).join(' · '))}</div></div><span></span></label>`)
       .join('')}</fieldset>` : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}`;
-    fill(right, !p ? `${results}<div class="stack"><button class="btn primary block lg" type="button" data-check>Check</button></div>`
-      : `<div class="sec"><h2>On ${on()}</h2></div><div class="group"><div class="cell"><div><div class="t">${listed(p.titles)}</div>
-      <div class="s">${esc(p.series || '')}</div></div><div class="trail">${glyph('ok', 'check')}<span class="sr">Found</span></div></div></div>
+    const found = p?.titles.length ? `<div class="t">${listed(p.titles)}</div>` : `<div class="status warn">${glyph('warn', 'alert')}No Episodes Found</div>`;
+    fill(right, !p ? `${results}${checkable() ? '<div class="stack"><button class="btn primary block lg" type="button" data-check>Check</button></div>' : ''}`
+      : `<div class="sec"><h2>On ${on()}</h2></div><div class="group"><div class="cell"><div>${found}
+      <div class="s">${esc(p.series || '')}</div></div>${p.titles.length ? `<div class="trail">${glyph('ok', 'check')}<span class="sr">Found</span></div>` : ''}</div></div>
       ${pairs.length ? `<div class="sec"><h2>Numbering</h2></div><div class="group"><div class="cell"><div>${pairs.map(([a, b]) =>
-        `Sonarr season ${a} is season ${b} on ${on()}`).join('<br>')}</div><div class="trail">${st.accept ? `<span class="status ok">${glyph('ok', 'check')}Accepted</span>`
+        `Sonarr season ${esc(a)} is season ${esc(b)} on ${on()}`).join('<br>')}</div><div class="trail">${st.accept ? `<span class="status ok">${glyph('ok', 'check')}Accepted</span>`
         : '<button class="btn sm" type="button" data-accept>Accept</button>'}</div></div></div>` : ''}
       <div class="stack"><button class="btn primary block lg" type="button" data-save>${u ? 'Save' : 'Manage Series'}</button></div>`);
   };
@@ -170,9 +213,12 @@ function setUp(root, s, u) {
   draw();
   form.addEventListener('submit', e => {
     e.preventDefault();
+    if (!idle()) return;
+    const of = asked();
     st.query = st.title.trim();
     busy(form.querySelector('.frow .btn'), 'Searching', async () => {
       const answer = await api('/api/series/search', { show: { service: st.service }, query: st.query }).catch(e => e);
+      if (of !== asked()) return LATE;
       if (answer instanceof Error) {  // refused: why, under the field; typing takes it back
         form.innerHTML = left(answer.message);
         form.querySelector('input').focus();
@@ -183,16 +229,18 @@ function setUp(root, s, u) {
   root.addEventListener('input', e => {
     if (e.target.name === 'pick') form.querySelector('input').value = e.target.value;
     unmark(form.querySelector('input'));
+    const could = checkable();
     st.title = form.querySelector('input').value;
-    if (st.probe) changed();  // else the results stay as drawn: a redraw would take focus off the one picked
+    if (st.probe || could !== checkable()) changed();  // else the results stay as drawn: a redraw would take focus off the one picked
   });
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
     if (t?.matches('[data-pick]')) {
-      const list = [...S.services].sort((a, b) => svc(a).localeCompare(svc(b))).map(tag => `<button class="cell" type="button" role="option"
-        aria-selected="${tag === st.service}" data-close value="${esc(tag)}"><span>${esc(svc(tag))}</span><span class="trail">${tag === st.service
+      const list = [...S.services].sort((a, b) => svc(a).localeCompare(svc(b))).map(tag => `<button class="cell" type="button"
+        aria-pressed="${tag === st.service}" data-close value="${esc(tag)}"><span>${esc(svc(tag))}</span><span class="trail">${tag === st.service
         ? ic('check') : ''}</span></button>`).join('');
-      const d = sheet('Service', `<div class="group" role="listbox" aria-label="Service">${list}</div>`);
+      const d = sheet('Service', list || !S.unshackle_error ? `<div class="group">${list}</div>`
+        : `<p class="fnote bad">${ic('alert')}${esc(S.unshackle_error)}</p>`);  // Unshackle down: why it lists none
       d.addEventListener('close', () => {
         if (!d.returnValue || d.returnValue === st.service) return;
         st.service = d.returnValue, st.results = null, changed();
@@ -200,16 +248,27 @@ function setUp(root, s, u) {
       }, { once: true });
     }
     if (t?.matches('[data-accept]')) st.accept = true, draw();  // else saved as it was: the next check suggests it again
-    if (t?.matches('[data-check]')) busy(t, 'Checking', async () => {
-      const show = { ...u, service: st.service, title: st.title.trim() };
-      const p = await api('/api/probe', { show, seriesId: s.id, title: s.title, tvdbId: s.tvdbId }).catch(e => e);
-      if (p instanceof Error) oops(t.parentElement, p.message);
-      else st.probe = p, st.accept = false, draw(), say(listed(p.titles));
-      return LATE;
-    });
-    const map = () => st.accept ? { season_map: { ...u?.season_map, ...st.probe.season_map } } : {};
+    if (t?.matches('[data-check]') && idle()) {
+      const of = asked();
+      busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
+        unoops(t.parentElement);
+        const show = { ...u, service: st.service, title: st.title.trim() };
+        const p = await api('/api/probe', { show, seriesId: where.id, title: s.title, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }).catch(e => e);
+        if (of !== asked()) return LATE;
+        if (p instanceof Error) oops(t.parentElement, p.message);
+        else st.probe = p, st.accept = false, draw(), say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
+        return LATE;
+      });
+    }
     if (t?.matches('[data-save]')) {
-      saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...map() }, u ? 'Saved' : `Managing ${s.title}`, `#/series/${s.tvdbId}`);
+      // Another page or service: the old one's numbering and release time are not its. Accepted: the numbering, stamped
+      // with the episode order Sonarr numbers in now (sync.py order_changed)
+      const moved = st.service !== u?.service || st.title.trim() !== u?.title;
+      const numbering = st.accept ? { season_map: { ...(moved ? {} : u?.season_map), ...st.probe.season_map }, sonarr_order: s.order }
+        : moved ? { season_map: {} } : {};
+      const hour = st.service !== u?.service ? { release_time: '', release_day: 0 } : {};
+      saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbering, ...hour }, u ? 'Saved' : `Managing ${s.title}`,
+        `#/series/${s.tvdbId}`, true);
     }
   });
 }
@@ -217,11 +276,11 @@ function setUp(root, s, u) {
 /* ---------- Episodes: pick the missing ones and download them ---------- */
 const epTop = (tvdb, title = 'Series') => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${tvdb}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1><div class="selbar material" role="toolbar" aria-label="Selection">
-  <span data-count>Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div></div></div>`;
+  <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div></div></div>`;
 function episodes(root, s, u, watch) {
-  const sent = new Set();
-  let eps = null, cards = [];
-  const size = f => f ? [f.height && `${f.height}p`, f.size && `${(f.size / 1e9).toFixed(1)} GB`].filter(Boolean).join(' · ') : 'On disk';
+  const sent = new Set(), where = home(s);
+  let eps = null, cards = [], asked = 0;
+  const size = f => (f && [f.height && `${f.height}p`, f.size && `${(f.size / 1e9).toFixed(1)} GB`].filter(Boolean).join(' · ')) || 'On disk';
   function row(e) {
     const t = trail(e, cards, sent), f = e.hasFile && size(e.file);
     const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${f ? `<div class="s narrow-only">${f}</div>` : ''}</div>`;
@@ -243,7 +302,13 @@ function episodes(root, s, u, watch) {
   const refresh = () => {
     root.querySelectorAll('[data-ep]').forEach(el => { const e = eps.find(e => e.id === +el.dataset.ep); if (e) fill(el, row(e)); }), count();
   };
-  const load = () => api(`/api/series/${s.id}/episodes`).then(answer => {
+  const load = () => {
+    const mine = ++asked;  // the latest read wins
+    return episodesOf(s).then(answer => mine === asked && show(answer), e => mine === asked && root.isConnected && !eps
+      && paint(root, `${epTop(s.tvdbId, s.title)}${empty('alert', 'Can’t Load Episodes', e.message,
+        '<button class="btn primary" type="button" data-reload>Try Again</button>', true)}`));
+  };
+  function show(answer) {
     const seasons = [...new Set(answer.map(e => e.seasonNumber))].sort((a, b) => b - a), again = eps;
     eps = answer;
     if (!root.isConnected) return;
@@ -252,9 +317,8 @@ function episodes(root, s, u, watch) {
       <button class="btn sm" type="button" data-season="${n ? `Season ${n}` : 'Specials'}" hidden></button></div><div class="eps">${eps.filter(e => e.seasonNumber === n)
         .map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`).join('')}</div>`}`);
     refresh();
-  }, e => root.isConnected && !eps && paint(root, `${epTop(s.tvdbId, s.title)}${empty('alert', 'Can’t Load Episodes', e.message,
-    '<button class="btn primary" type="button" data-reload>Try Again</button>', true)}`));
-  follow(watch, s.tvdbId, sent, (c, ended) => { cards = c; if (ended) load(); else if (eps) refresh(); });
+  }
+  follow(watch, s, sent, (c, ended) => { cards = c; if (ended) load(); else if (eps) refresh(); });
   load();
   root.addEventListener('change', count);
   root.addEventListener('click', e => {
@@ -265,15 +329,15 @@ function episodes(root, s, u, watch) {
     }
     if (t?.matches('[data-get]')) {
       const ticked = [...root.querySelectorAll('.tick:checked')];
-      download(ticked.map(x => +x.value), t, sent, () => { ticked.forEach(x => { x.checked = false; }); refresh(); });
+      download(ticked.map(x => +x.value), t, sent, () => { ticked.forEach(x => { x.checked = false; }); refresh(); }, { sonarr: where.sonarr });
     }
   });
 }
 
 export function render(root, { tvdb, view }) {
-  const stops = [], watch = fn => stops.push(live(fn)), seen = S?.series.find(s => s.tvdbId === +tvdb);
-  root.innerHTML = view === 'episodes' ? `${epTop(tvdb, seen?.title)}${skEps(6, '<span></span>')}`
-    : `${seen ? hero(seen, '') : '<h1 class="sr" id="view-h">Series</h1><div class="sk feature-sk" aria-hidden="true"></div>'}${skeleton(3)}`;
+  const stops = [], watch = fn => stops.push(liveRuns(fn)), seen = S?.series.find(s => s.tvdbId === +tvdb);
+  root.innerHTML = view === 'episodes' ? `${epTop(tvdb, seen?.title)}<div class="eplist">${skHead}${skEps(6, '<span></span>')}</div>`
+    : `${seen ? hero(seen, '') : '<h1 class="sr" id="view-h">Series</h1><div class="sk feature-sk" aria-hidden="true"></div>'}${skHead}${skeleton(3)}`;
   state().then(() => {
     const s = S.series.find(s => s.tvdbId === +tvdb), u = s && S.config.series[tvdb];
     if (!root.isConnected) return;

@@ -151,7 +151,8 @@ def test_saving_a_unit_keeps_every_other_key_and_sends_no_secret(downstream, tmp
     assert [body["changed"] for body in sent] == [["settings"], ["settings"], ["series:900001"]]
     assert not [k for body in sent for k in SECRETS if k in body.get("settings", {})]  # left out: the server keeps its own
     secrets = {v for p, v in kept.items() if p[-1] in SECRETS} | {SONARR_KEY, UNSHACKLE_KEY}
-    assert not [s for body in sent for s in (*secrets, "•••") if s in json.dumps(body, ensure_ascii=False)]  # nor masked
+    # nor masked; a proxy's credentials alone go back masked, for the server to put back (web.py real_options)
+    assert not [s for body in sent for s in (*secrets, "•••") if s in json.dumps(body, ensure_ascii=False).replace("//•••@", "")]
     assert config["series"]["900001"]["title"] == PASTED_TITLE and config["versions"]  # the server's answer, stamps and all
 
 

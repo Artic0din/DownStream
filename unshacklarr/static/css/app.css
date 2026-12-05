@@ -345,6 +345,12 @@ dialog[open]::backdrop { background: var(--scrim); }
   .feature .band img { mask-image: linear-gradient(to right, transparent, #000 40%); } .feature .copy { grid-area: 1 / 1; align-self: end; margin: 0; padding: var(--s7); }
   .feature .logo img { max-width: 100%; max-height: 88px; } .feature .tt { font-size: var(--t-title1); } .feature .acts { display: flex; }
 }
+@container app (min-width: 800px) { .feature-sk { aspect-ratio: auto; height: 340px; } }
+.feature .bar { max-width: 320px; } [data-k="health"] > .group { margin-top: var(--s6); }
+/* No fanart (a series just added): a quiet card in the page's own colours, as a series card without art */
+.feature:not(:has(.band)) { color-scheme: inherit; background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); }
+.feature:not(:has(.band)) > .in { display: block; min-height: 0; }
+.feature:not(:has(.band)) .copy { margin: 0; padding: var(--s5) var(--s4); text-shadow: none; } .feature:not(:has(.band)) .amb { display: none; }
 /* A series' hero: full-bleed with the tab bar; beside the sidebar, a card in the main column */
 .hero { --hl: var(--pad-l); --hr: var(--pad); margin: 0 calc(-1 * var(--pad)) 0 calc(-1 * var(--pad-l)); } .hero > .in { padding: 0 var(--hr) var(--s6) var(--hl); }
 .hero .art { position: relative; z-index: -1; margin: 0 calc(-1 * var(--hr)) 0 calc(-1 * var(--hl)); aspect-ratio: 16 / 10; max-height: min(320px, 44dvh); overflow: hidden; }
@@ -378,7 +384,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .eps { display: grid; gap: var(--s4); } .ep { position: relative; display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; gap: var(--s3); align-items: center; }
 .eplist .ep { grid-template-columns: 24px 104px minmax(0, 1fr) auto; } label.ep { cursor: pointer; }
 .still { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
-.still.none { display: grid; place-items: center; color: var(--label-3); } .still.none .ic { width: 28px; height: 28px; } .still.alt img { opacity: 0.5; } .ep .sk { width: 100%; }
+.still.none { display: grid; place-items: center; color: var(--label-3); } .still.none .ic { width: 28px; height: 28px; } .still.alt img { opacity: 0.5; } .still.sk { width: auto; height: auto; }
 .ep .t { font: 600 var(--t-sub)/1.3 var(--font); } .ep .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); }
 .ep.dim .t, .ep.disk .t { color: var(--label-2); font-weight: 500; } .ep .trail { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-foot); color: var(--label-2); }
 .ring { width: 24px; height: 24px; border-radius: 50%; background: conic-gradient(var(--label) calc(var(--p) * 1%), var(--control-2) 0);

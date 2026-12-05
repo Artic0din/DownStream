@@ -1,33 +1,52 @@
 // Series (#451): every Sonarr series, managed and not, with what each is doing. detail.js draws one of them;
 // the words, dates and art the two share are here.
-import { api, empty, esc, failed, glyph, ic, live } from 'app';
+import { api, empty, esc, failed, glyph, ic, live, say } from 'app';
 
 export let S = null;  // /api/state as last loaded: a series' screen draws from it at once while a fresh one loads
-export const state = () => api('/api/state').then(answer => { S = answer; });
+let asked = 0, got = 0;
+export function state() {
+  const mine = ++asked;
+  return api('/api/state').then(answer => {
+    if (mine < got) return;  // asked before the one already shown: older
+    S = answer;
+    got = mine;
+  });
+}
 
 /* ---------- Words, dates and art ---------- */
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 export const code = e => `S${String(e.seasonNumber).padStart(2, '0')}E${String(e.episodeNumber).padStart(2, '0')}`;
 export const pct = p => `${Math.floor(p || 0)}%`;  // floor: 99.6% is not done
+export const progress = c => Number(c.live?.progress) || 0;  // a number, whatever the stream carries
 export const svc = tag => S.service_names[tag] || tag;
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const img = (src, alt = '') => src ? `<img src="${esc(src)}" alt="${esc(alt)}">` : '';
 export const day = (d, o) => d.toLocaleDateString('en-AU', o);
-const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
-export const clock = iso => new Date(iso).toDateString() === new Date().toDateString() && hm(new Date(iso));
 // When an episode airing at iso reaches the service: a managed series' release_time on its airing day plus release_day
 // (sync.py release_slot), else Sonarr's airing. shortcut: ignores broadcast and release_gap, which move it further.
 export function release(tvdb, iso) {
   if (!iso) return null;
   const u = S.config.series[tvdb] || {}, own = !!u.release_time || (u.release_day || 0) < 0, d = new Date(iso);
-  return { date: new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day || 0 : 0)), time: own ? u.release_time || '00:00' : hm(d) };
+  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day || 0 : 0)), time = own ? u.release_time || '00:00' : hm(d);
+  const [h, m] = time.split(':').map(Number);
+  return { date, time, at: new Date(date.getFullYear(), date.getMonth(), date.getDate(), h || 0, m || 0) };
 }
+export const upcoming = r => r?.at > new Date();  // a release time already gone is not to come
 function soon({ date, time }) {
   const now = new Date(), n = Math.round((date - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
-  if (!thisYear(date)) return day(date, { day: 'numeric', month: 'short', year: 'numeric' });
-  return n > 6 ? weekday(date) : `${n < 1 ? 'Today' : n === 1 ? 'Tomorrow' : day(date, { weekday: 'short' })} ${time}`;
+  if (n >= 0 && n <= 6) return `${n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : day(date, { weekday: 'short' })} ${time}`;
+  return thisYear(date) ? weekday(date) : day(date, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+// The next episode to come: of season 1 and up (as the server counts what is missing), the earliest airing
+export const nextEp = eps => eps.filter(e => e.seasonNumber > 0 && e.airDateUtc && !aired(e)).sort((a, b) => a.airDateUtc.localeCompare(b.airDateUtc))[0];
+// Where a series' episodes are: the main Sonarr, else the first other one that has it (/api/state gives it no main id)
+export const home = s => s.id != null ? { id: s.id, sonarr: '' } : { id: S.sonarrs_of[s.tvdbId][0].id, sonarr: S.sonarrs_of[s.tvdbId][0].name };
+export function episodesOf(s) {
+  const { id, sonarr } = home(s);
+  return api(`/api/series/${id}/episodes${sonarr ? `?sonarr=${encodeURIComponent(sonarr)}` : ''}`);
 }
 export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
 export const logo = (s, tag) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${s.clearlogo ? img(s.clearlogo, s.title)
@@ -37,7 +56,7 @@ export const amb = s => s.fanart || s.poster ? `<div class="amb" aria-hidden="tr
 /* ---------- Drawing ---------- */
 const drawn = new WeakMap();  // each slot's markup: a live change redraws only the slots it changed, keeping focus in them
 export function fill(el, html) {
-  if (!el || drawn.get(el) === html) return;
+  if (!el || drawn.get(el) === html && !el.querySelector('.fnote.bad')) return;  // a refusal drawn in it since: drawn afresh
   const focused = el.contains(document.activeElement);
   drawn.set(el, html);
   el.innerHTML = html;
@@ -53,55 +72,85 @@ export function paint(root, html) {
 export const loadFailed = e => failed('Series', e.status === 502 ? 'Can’t Reach Sonarr' : 'Can’t Load Series', e.message);
 export const mux = c => String(c.live?.phase || '').startsWith('mux');
 export const running = c => !c.waiting && !c.prompt && c.step === 'downloading' && !mux(c);
+export const queued = c => c.waiting || c.step === 'queued';  // waiting its turn, or started and not yet downloading
+// The downloads going on, from the live stream, and those waiting their turn, which only /api/runs?live=1 lists: read when
+// the screen is drawn, and again whenever the stream's set of runs changes (a turn taken), not on each tick
+export function liveRuns(fn) {
+  let streamed = [], waiting = [], ids = null, polls = 0;
+  const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id))]);
+  const poll = () => {
+    const mine = ++polls;
+    api('/api/runs?live=1').then(cards => {
+      if (mine !== polls) return;
+      waiting = cards.filter(c => c.waiting);
+      tell();
+    }, () => {});
+  };
+  const stop = live(cards => {
+    const now = cards.map(c => c.id).sort().join();
+    streamed = cards;
+    if (now !== ids) {
+      ids = now;
+      poll();
+    }
+    tell();
+  });
+  if (ids === null) poll();  // the stream has said nothing yet
+  return stop;
+}
 
 /* ---------- The library ---------- */
 function tileState(s, cards) {
   const mine = cards.filter(c => c.tvdbId === s.tvdbId), run = mine.find(running);
   if (mine.some(c => c.prompt)) return { flag: ['warn', 'ask', 'Question'] };
   if (S.health[s.tvdbId]) return { flag: ['bad', 'bang', 'Failing'] };
-  if (run) return { line: run.live.progress, sub: `Downloading · ${pct(run.live.progress)}` };
-  if (mine.some(c => !c.waiting)) return { line: 100, sub: 'Finishing' };
+  if (run) return { line: progress(run), sub: `Downloading · ${pct(progress(run))}` };
+  if (mine.some(c => !queued(c))) return { line: 100, sub: 'Finishing' };
   if (mine.some(c => c.paused)) return { flag: ['neutral', 'pause', 'Paused'] };
   return mine.length ? { sub: 'Queued' } : {};
 }
 // Its status shows once: a flag on the poster, or the line under it; else when its next episode comes, or where from
 function tile(s, cards) {
   const u = S.config.series[s.tvdbId], st = u ? tileState(s, cards) : {}, r = release(s.tvdbId, s.nextAiring), n = u && s.missing;
-  const sub = st.sub || (r ? soon(r) : u ? svc(u.service) : s.network || '');
-  const more = [n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2]].filter(Boolean).map(t => `, ${t}`).join('');
-  return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster">${img(s.poster)}`
-    : `<div class="poster type" style="--cw:${String(n || '').length}"><span class="k" aria-hidden="true">${esc([s.network, s.year].filter(Boolean)
-    .join(' · '))}</span><span class="pt">${esc(s.title)}</span>`}${n ? `<span class="count" aria-hidden="true">${n}</span>` : ''}
-    ${st.flag ? `<span class="flag ${st.flag[0]}" aria-hidden="true">${ic(st.flag[1])}${st.flag[2]}</span>` : ''}
-    ${st.line == null ? '' : `<span class="line" aria-hidden="true"><i style="--p:${st.line}%"></i></span>`}</div>
-    ${s.poster ? `<div class="name ell">${esc(s.title)}</div>` : ''}<span class="sr">${more}, </span><div class="sub ell">${esc(sub)}</div></a>`;
+  const sub = st.sub || (upcoming(r) ? soon(r) : u ? svc(u.service) : s.network || '');
+  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', ');
+  return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster" aria-hidden="true">${img(s.poster)}`
+    : `<div class="poster type" style="--cw:${String(n || '').length}" aria-hidden="true"><span class="k">${esc([s.network, s.year].filter(Boolean)
+    .join(' · '))}</span><span class="pt">${esc(s.title)}</span>`}${n ? `<span class="count">${n}</span>` : ''}
+    ${st.flag ? `<span class="flag ${st.flag[0]}">${ic(st.flag[1])}${st.flag[2]}</span>` : ''}
+    ${st.line == null ? '' : `<span class="line"><i style="--p:${st.line}%"></i></span>`}</div>
+    ${s.poster ? `<div class="name ell" aria-hidden="true">${esc(s.title)}</div>` : ''}<span class="sr">${esc(name)}</span>
+    <div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
 // The feature: a question waiting, else a download running, else the next episode to come, of a managed series
 function pick(cards) {
   const of = c => S.config.series[c.tvdbId] && S.series.find(s => s.tvdbId === c.tvdbId);
   const c = cards.find(c => c.prompt && of(c)) || cards.find(c => running(c) && of(c));
   if (c) return { kind: c.prompt ? 'ask' : 'run', s: of(c), c };
-  const now = new Date().toISOString();
-  const s = S.series.filter(s => S.config.series[s.tvdbId] && s.nextAiring > now).sort((a, b) => a.nextAiring.localeCompare(b.nextAiring))[0];
+  const s = S.series.filter(s => S.config.series[s.tvdbId] && upcoming(release(s.tvdbId, s.nextAiring)))
+    .sort((a, b) => a.nextAiring.localeCompare(b.nextAiring))[0];
   return s && { kind: 'next', s };
 }
 function feature({ kind, s, c }, next) {
   const status = kind === 'ask' ? `<span class="status warn">${glyph('warn', 'ask')}Needs Your Answer</span>`
-    : kind === 'run' ? `<span class="status">${glyph('', 'down')}Downloading · <span class="num">${pct(c.live.progress)}</span></span>`
-    : `<span class="status">${glyph('', 'clock')}New Episode ${soon(release(s.tvdbId, s.nextAiring))}</span>`;
+    : kind === 'run' ? `<span class="status">${glyph('', 'down')}Downloading · <span class="num">${pct(progress(c))}</span></span>`
+    : `<span class="status">${glyph('', 'clock')}New Episode ${esc(soon(release(s.tvdbId, s.nextAiring)))}</span>`;
   const e = next?.tvdb === s.tvdbId && next.e;
   const meta = c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}` : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
   return `<section class="stage card feature" aria-labelledby="ft-h"><div class="in">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy">${status}${logo(s, 'h2')}${meta ? `<div class="meta">${meta}</div>` : ''}
-    ${kind === 'run' ? `<div class="bar"><i style="--p:${c.live.progress}%"></i></div>` : ''}<div class="acts">
+    ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
     ${kind === 'ask' ? '<a class="btn primary" href="#/downloads">Answer</a>' : ''}
     <a class="btn ${kind === 'ask' ? '' : 'primary'}" href="#/series/${s.tvdbId}">Open Series</a></div></div></div></section>`;
 }
 const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search')}<input type="search" aria-label="Search Series" placeholder="Search"
   autocomplete="off" spellcheck="false"></form>`;
 
+// The featured series' next episode, kept while it is featured and its next airing is the same: {tvdb, at, e}
+let nextOf = null, redraw = () => {};
+
 export function render(root) {
-  let q = '', cards = [], next = null;
+  let q = '', cards = [];
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Series</h1><div class="tb-acts">
     <a class="jump" href="#not-managed" data-jump hidden></a>${searchBox('wide-only')}<button class="icon-btn narrow-only" type="button"
     data-open aria-label="Search" aria-expanded="false" aria-controls="series-box">${ic('search')}</button></div></div>
@@ -111,21 +160,26 @@ export function render(root) {
   const body = root.querySelector('[data-body]'), jump = root.querySelector('[data-jump]');
   const refresh = () => {
     const p = !q && pick(cards);
-    if (p?.kind === 'next' && next?.tvdb !== p.s.tvdbId) {
-      next = { tvdb: p.s.tvdbId };  // its next episode is not on the series: asked once, and the feature reads well without it
-      api(`/api/series/${p.s.id}/episodes`).then(eps => { next.e = eps.find(e => e.airDateUtc && !aired(e)); refresh(); }, () => {});
+    if (p?.kind === 'next' && (nextOf?.tvdb !== p.s.tvdbId || nextOf.at !== p.s.nextAiring)) {
+      const mine = nextOf = { tvdb: p.s.tvdbId, at: p.s.nextAiring };  // not on the series: asked once; the feature reads well without it
+      episodesOf(p.s).then(eps => {
+        mine.e = nextEp(eps);
+        if (nextOf === mine) redraw();  // else the feature moved to another series meanwhile
+      }, () => {});
     }
-    fill(body.querySelector('[data-k="ft"]'), p ? feature(p, next) : '');
+    fill(body.querySelector('[data-k="ft"]'), p ? feature(p, nextOf) : '');
     body.querySelectorAll('[data-tvdb]').forEach(el => fill(el, tile(S.series.find(s => s.tvdbId === +el.dataset.tvdb), cards)));
   };
+  redraw = refresh;
   const draw = () => {
-    const k = q.toLocaleLowerCase(), list = S.series.filter(s => s.title.toLocaleLowerCase().includes(k));
+    const k = q.toLocaleLowerCase(), list = S.series.filter(s => [s.title, ...s.altTitles || []].some(t => t.toLocaleLowerCase().includes(k)));
     const on = list.filter(s => S.config.series[s.tvdbId]), off = list.filter(s => !S.config.series[s.tvdbId]);
     const sec = (id, h, l) => l.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}" tabindex="-1">${h}
       <span class="n num" aria-hidden="true">${l.length}</span></h2></div><div class="grid">${l.map(s => `<div data-tvdb="${s.tvdbId}"></div>`).join('')}</div></section>` : '';
     body.innerHTML = !S.series.length ? empty('series', 'No Series in Sonarr', 'Add a series in Sonarr and it appears here.')
       : !list.length ? empty('search', `No Results for “${q}”`, '', '<button class="btn" type="button" data-clear>Clear Search</button>')
       : `<div data-k="ft"></div>${sec('managed', 'Managed', on)}${sec('not-managed', 'Not Managed', off)}`;
+    if (S.series.length && !list.length) say(`No Results for “${q}”`);
     jump.hidden = !off.length || !on.length;
     jump.innerHTML = `Not Managed <span class="num">${off.length}</span>${ic('chev')}`;
     refresh();
@@ -153,7 +207,10 @@ export function render(root) {
       [...root.querySelectorAll('.search input')].find(input => input.checkVisibility())?.focus();  // where Clear Search was
     }
   });
-  const stop = live(c => { cards = c; if (S) refresh(); });
+  const stop = liveRuns(c => {
+    cards = c;
+    if (S) refresh();
+  });
   state().then(() => root.isConnected && draw(), e => paint(root, loadFailed(e)));
   return stop;
 }
