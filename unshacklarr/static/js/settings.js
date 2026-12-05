@@ -48,7 +48,8 @@ export function render(root) {
     const key = session.api_key;
     return `${row('password', 'Password', session.password_changed ? `Changed ${day(session.password_changed)}` : '')}
       <div class="cell"><span>API Key</span><span class="trail">${key.set ? `Created ${day(key.created)}` : 'None'}</span></div>${row('key', 'New API Key')}
-      ${key.set ? '<button class="cell destructive" type="button" data-act="unkey">Delete API Key</button>' : ''}`;
+      ${key.set ? '<button class="cell destructive" type="button" data-act="unkey">Delete API Key</button>' : ''}
+      <button class="cell destructive" type="button" data-act="others">Sign Out Other Devices</button>`;
   };
   // The account read again after a change and drawn afresh; focus stays on its row, or goes to the heading when the row went
   async function renew() {
@@ -232,6 +233,18 @@ export function render(root) {
         }
         say('API key deleted');
         await renew();
+        return LATE;
+      });
+    }
+    if (button?.dataset.act === 'others' && await confirmed('Sign Out Other Devices?', 'Sign Out', 'Every other browser signed in to DownStream has to sign in again.')) {
+      busy(button, 'Signing Out', async () => {
+        try {
+          await api('/api/logout-others', {});
+        } catch (error) {
+          oops(error);
+          return LATE;
+        }
+        say('Other devices signed out');
         return LATE;
       });
     }

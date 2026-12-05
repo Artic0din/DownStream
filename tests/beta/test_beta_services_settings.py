@@ -378,6 +378,25 @@ def test_account_changes_are_heard_and_focus_returns(downstream, tmp_path, page:
     expect(page.get_by_role("heading", name="Settings")).to_be_focused()  # its row is gone
 
 
+def test_signing_out_other_devices_keeps_this_one(downstream, tmp_path, page: Page, browser):
+    server = visit(downstream, tmp_path, page, "settings")
+    other = browser.new_context()
+    elsewhere = other.new_page()
+    server.log_in(elsewhere)
+    signed_in = lambda where: where.request.get(f"{server.url}/api/session", headers=HEADERS).json()["logged_in"]
+    page.get_by_role("button", name="Sign Out Other Devices").click()
+    confirm = page.get_by_role("alertdialog")
+    expect(confirm).to_contain_text("Every other browser signed in to DownStream has to sign in again.")
+    confirm.get_by_role("button", name="Cancel").click()
+    assert signed_in(elsewhere)  # cancelled: nobody signed out
+    page.get_by_role("button", name="Sign Out Other Devices").click()
+    confirm.get_by_role("button", name="Sign Out").click()
+    expect(live(page)).to_have_text("Other devices signed out")
+    assert not signed_in(elsewhere)
+    assert signed_in(page)  # this one stays signed in
+    other.close()
+
+
 def test_the_fields_of_each_section_are_named_by_it(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "settings")
     for name in ("Sonarr URL", "Sonarr API Key", "Sonarr Downloads Folder", "Unshackle URL", "Unshackle API Key",
