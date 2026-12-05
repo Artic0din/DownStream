@@ -97,6 +97,7 @@ def test_the_region_lists_every_country_chosen_first_and_looks_again_once_saved(
     region(screen).get_by_role("button", name="Region: United States").click()
     sheet = screen.get_by_role("dialog", name="Region")
     expect(sheet.get_by_role("group", name="Chosen").get_by_role("checkbox")).to_have_count(1)
+    assert sheet.get_by_role("group").evaluate_all("gs => gs.map(g => g.getAttribute('aria-labelledby'))") == ["rg-on", "rg-all"]
     names = sheet.get_by_role("group", name="All Countries").get_by_role("checkbox").evaluate_all("ts => ts.map(t => t.labels[0].textContent)")
     assert len(names) > 200 and len(set(names)) == len(names)  # each country once: not the UK beside the United Kingdom
     sheet.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")  # scanned once in
@@ -127,3 +128,44 @@ def test_a_series_shows_its_network_and_the_lookup_takes_it(downstream, tmp_path
         page.goto(f"{server.url}/#/series/900002")
     expect(region(page).get_by_text("Network")).to_be_visible()
     expect(region(page).get_by_text("Apple TV+")).to_be_visible()
+
+
+def test_a_saved_retired_code_stays_chosen_as_the_country_it_became(downstream, tmp_path, screen):
+    server = downstream({**configured(tmp_path), "tmdb_countries": ["UK"]})  # the server takes any two capitals
+    server.tmdb.rows[TMDB] = FOUND
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series/900002")
+    region(screen).get_by_role("button", name="Region: United Kingdom").click()
+    sheet = screen.get_by_role("dialog", name="Region")
+    expect(sheet.get_by_role("group", name="Chosen").get_by_role("checkbox", name="United Kingdom")).to_be_checked()
+    sheet.get_by_role("checkbox", name="Australia").check()
+    sheet.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["tmdb_countries"] == ["GB", "AU"])
+
+
+def answered(links: list[dict]):
+    """GET /api/suggest answered with these links, as the server shapes them: for what the fake TMDB page cannot list."""
+    return lambda route: route.fulfill(json={"links": links, "brands": [], "checked": "2026-12-06T00:00:00+00:00"})
+
+
+def test_an_episode_link_takes_its_service_and_leaves_the_series_address_to_paste(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.route(re.compile(r"/api/suggest/"), answered([{"service": "ATVP", "url": "https://tv.apple.com/episode/1",
+                                                          "site": "tv.apple.com", "section": "stream", "needs_series_url": True}]))
+    screen.goto(f"{server.url}/#/series/900002")
+    region(screen).get_by_role("button", name="Use Apple TV+").click()
+    expect(screen.get_by_role("button", name=re.compile("^Service")).get_by_text("Apple TV+")).to_be_visible()
+    expect(screen.get_by_label("Series", exact=True)).to_have_value("")
+
+
+def test_a_service_listing_several_titles_names_each(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    titles = [("The Long Field", ADDRESS), ("The Long Field: Specials", "https://tv.apple.com/show/specials")]
+    screen.route(re.compile(r"/api/suggest/"), answered([{"service": "ATVP", "url": url, "site": "tv.apple.com",
+                                                          "section": "stream", "name": name} for name, url in titles]))
+    screen.goto(f"{server.url}/#/series/900002")
+    expect(region(screen).get_by_text("The Long Field: Specials · tv.apple.com · Stream")).to_be_visible()
+    region(screen).get_by_role("button", name="Use Apple TV+: The Long Field: Specials").click()
+    expect(screen.get_by_label("Series", exact=True)).to_have_value(titles[1][1])

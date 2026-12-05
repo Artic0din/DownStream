@@ -195,9 +195,10 @@ const SECTION = { stream: 'Stream', free: 'Free', ads: 'Free With Ads' };
 const regionName = new Intl.DisplayNames(['en'], { type: 'region' });
 const regionOf = () => S.config.tmdb_countries.map(c => regionName.of(c)).join(', ');
 const initials = tag => svc(tag).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
-const watchRow = (tag, url, sub) => `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
-  <div><div class="t">${esc(svc(tag))}</div><div class="s">${sub}</div></div><span class="trail"><button type="button" class="btn sm" data-use="${esc(url)}"
-  data-svc="${esc(tag)}" aria-label="Use ${esc(svc(tag))}">Use</button></span></div>`;
+// name: the service's own for one of several titles it lists (named_titles), told apart by it
+const watchRow = (tag, url, sub, name = '') => `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
+  <div><div class="t">${esc(svc(tag))}</div><div class="s">${name ? `${esc(name)} · ` : ''}${sub}</div></div><span class="trail"><button type="button"
+  class="btn sm" data-use="${esc(url)}" data-svc="${esc(tag)}" aria-label="Use ${esc(svc(tag))}${name ? `: ${esc(name)}` : ''}">Use</button></span></div>`;
 // W: the lookup's answer, null while it is asked, an Error when refused
 function whereToWatch(s, W) {
   const region = esc(regionOf()), net = s.network ? `<div class="cell"><span>Network</span><span class="trail">${esc(s.network)}</span></div>` : '';
@@ -206,17 +207,21 @@ function whereToWatch(s, W) {
     : W instanceof Error ? `<div class="inline-err">${ic('alert')}<span>${esc(W.message)}</span></div>
       <button type="button" class="cell go" data-look><span>Try Again</span>${ic('chev', 'chev')}</button>`
     : !W.links.length && !W.brands.length ? `<div class="cell"><span class="quiet">No Service in ${region}</span></div>`
-    : W.links.map(l => watchRow(l.service, l.url, `${esc((l.site || '').replace(/^www\./, ''))} · ${SECTION[l.section] || 'Stream'}`)).join('')
+    // needs_series_url: an episode's link (Crave's) whose series the server could not find: its address is left to paste
+    : W.links.map(l => watchRow(l.service, l.needs_series_url ? '' : l.url, `${esc((l.site || '').replace(/^www\./, ''))} · ${SECTION[l.section] || 'Stream'}`,
+      l.name)).join('')
       + W.brands.map(tag => watchRow(tag, '', 'No link: find the series there')).join('');
   return `<div class="sec"><h2 id="ww-h">Where to Watch</h2><button type="button" class="jump" data-region aria-label="Region: ${region}">${region}${ic('chev')}</button></div>
     <div class="group">${net}${rows}</div>`;
 }
 // Every country the server takes (any two capitals) that has a name, once: an old code (UK, DY) only as the one it became.
-// Those chosen first; Save is off with none chosen.
-const current = c => Intl.getCanonicalLocales(`und-${c}`)[0] === `und-${c}` && !/^(EU|EZ|UN|QO|XA|XB|ZZ)$/.test(c);
+// Those chosen first, a saved old code as the one it became; Save is off with none chosen.
+const canon = c => Intl.getCanonicalLocales(`und-${c}`)[0].slice(4);
+const current = c => canon(c) === c && !/^(EU|EZ|UN|QO|XA|XB|ZZ)$/.test(c);
 function regionSheet(done) {
-  const all = [], A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', on = S.config.tmdb_countries;
+  const all = [], A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', on = [...new Set(S.config.tmdb_countries.map(canon))];
   for (const a of A) for (const b of A) { const c = a + b, n = regionName.of(c); if (n !== c && current(c)) all.push([c, n]); }
+  on.forEach(c => all.some(([x]) => x === c) || all.push([c, regionName.of(c)]));  // one the list leaves out stays chosen
   all.sort((x, y) => x[1].localeCompare(y[1]));
   const row = ([c, n]) => `<label class="cell lead"><input class="tick" type="checkbox" value="${c}" ${on.includes(c) ? 'checked' : ''}><span>${esc(n)}</span></label>`;
   const chosen = all.filter(([c]) => on.includes(c));

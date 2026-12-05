@@ -3,6 +3,8 @@
 Each test drives the backend endpoints a pending path of test_beta_core_paths.py (or the config round trip) clicks
 through, and asserts the same server effect: what a pending test waits on is shown possible with these fakes.
 """
+from datetime import datetime, timedelta, timezone
+
 import yaml
 
 from beta_harness import (API_KEY, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
@@ -99,8 +101,9 @@ def test_where_to_watch_through_the_api(downstream, tmp_path, page):
     assert found["brands"] == ["DSNP"]  # a Channel's brand: no link, its service offered to find it by hand
     assert server.tmdb.asked == [(990002, "US")]  # the country's page, from the fake: not TMDB
 
-    r = page.request.get(f"{server.url}/api/suggest/990001")
-    assert r.json() == {"links": [], "brands": [], "checked": r.json()["checked"]}  # none listed
+    none = page.request.get(f"{server.url}/api/suggest/990001").json()
+    assert none == {"links": [], "brands": [], "checked": none["checked"]}  # none listed
+    assert datetime.now(timezone.utc) - datetime.fromisoformat(none["checked"]) < timedelta(minutes=1)  # asked just now
     server.tmdb.refused[990003] = 503  # a series never asked about: nothing kept to fall back on
     r = page.request.get(f"{server.url}/api/suggest/990003")
     assert (r.status, r.text()) == (502, "TMDB answered 503")
