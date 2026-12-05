@@ -8,6 +8,8 @@ group key. A device's private key material never leaves the server: describe rea
 certificate's public fields, and test/reprovision run entirely server-side.
 """
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import json
@@ -15,7 +17,7 @@ import logging
 import os
 import shutil
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from hashlib import sha1
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,6 @@ from Cryptodome.Cipher import AES
 from Cryptodome.Random import get_random_bytes
 from Cryptodome.Util import Padding
 from pyplayready import InvalidCertificateChain
-from pyplayready.cdm import Cdm as PlayReadyCdm
 from pyplayready.crypto.ecc_key import ECCKey
 from pyplayready.device import Device as PlayReadyDevice
 from pyplayready.device.structs import DeviceStructs
@@ -34,13 +35,13 @@ from pyplayready.misc.exceptions import OutdatedDevice
 from pyplayready.misc.revocation_list import RevocationList
 from pyplayready.system.bcert import BCertCertType, Certificate
 from pyplayready.system.pssh import PSSH as PlayReadyPSSH
-from pywidevine.cdm import Cdm as WidevineCdm
 from pywidevine.device import Device as WidevineDevice
 from pywidevine.device import DeviceTypes
 from pywidevine.pssh import PSSH as WidevinePSSH
 
 from unshackle.core.api.errors import APIError, APIErrorCode
-from unshackle.core.api.handlers import request_secret_key, require_admin, server_cdm_allowed
+from unshackle.core.api.handlers import request_policy, require_admin
+from unshackle.core.cdm.loader import load_local_cdm
 from unshackle.core.config import config
 
 log = logging.getLogger(__name__)
@@ -130,16 +131,15 @@ def device_scope(request: web.Request, kind: str) -> frozenset[str] | None:
     key is scoped to its allowlist for the kind, and like the download flow a listed key
     without one has none of that kind's devices.
     """
-    user = ((config.serve or {}).get("users") or {}).get(request_secret_key(request))
-    if not isinstance(user, dict):
+    policy = request_policy(request)
+    if not policy.configured:
         return None
-    allowed = user.get("devices" if kind == "widevine" else "playready_devices")
-    if not isinstance(allowed, (list, tuple)):
-        return frozenset()
+    allowed = policy.devices("devices" if kind == "widevine" else "playready_devices")
     return frozenset(name for name in allowed if isinstance(name, str))
 
 
 def device_scope_allows(request: web.Request, kind: str, name: str) -> bool:
+    """Whether the caller's allowlist for ``kind`` covers the device ``name``."""
     scope = device_scope(request, kind)
     return scope is None or name in scope
 
@@ -198,22 +198,27 @@ def describe_playready(path: Path) -> dict[str, Any]:
 def list_devices(widevine_scope: frozenset[str] | None, playready_scope: frozenset[str] | None) -> dict[str, Any]:
     """Describe the Widevine and PlayReady device files visible to this caller."""
     devices: list[dict[str, Any]] = []
-    for scope, folder, suffix, describe in (
-        (widevine_scope, config.directories.wvds, ".wvd", describe_widevine),
-        (playready_scope, config.directories.prds, ".prd", describe_playready),
+    for kind, scope, folder, suffix, describe in (
+        ("widevine", widevine_scope, config.directories.wvds, ".wvd", describe_widevine),
+        ("playready", playready_scope, config.directories.prds, ".prd", describe_playready),
     ):
         if not folder.is_dir():
             continue
         for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
             # exact suffix: what serve itself globs, and no recovery copies (.bak)
-            if path.suffix == suffix and (scope is None or path.stem in scope) and path.is_file():
-                devices.append(describe(path))
+            if path.suffix != suffix or (scope is not None and path.stem not in scope):
+                continue
+            try:
+                device = device_path(kind, path.stem)
+            except APIError:  # what test and reprovision refuse, such as a symlink out of the folder
+                continue
+            devices.append(describe(device))
     return {"devices": devices}
 
 
 def test_widevine(path: Path) -> dict[str, Any]:
     """Ask Google's Widevine test server for a license with this device: the revocation oracle."""
-    cdm = WidevineCdm.from_device(WidevineDevice.load(path))
+    cdm = load_local_cdm(path.stem, "widevine", path)
     session_id = cdm.open()
     try:
         challenge = cdm.get_license_challenge(session_id, WidevinePSSH(WIDEVINE_TEST_PSSH))
@@ -227,7 +232,7 @@ def test_widevine(path: Path) -> dict[str, Any]:
             separators=(",", ":"),
         ).encode()
         request_b64 = base64.b64encode(payload).decode()
-        digest = sha1(base64.b64decode(request_b64)).digest()
+        digest = sha1(base64.b64decode(request_b64), usedforsecurity=False).digest()
         signature = base64.b64encode(
             AES.new(WIDEVINE_TEST_AES_KEY, AES.MODE_CBC, WIDEVINE_TEST_AES_IV).encrypt(Padding.pad(digest, 16))
         ).decode()
@@ -258,9 +263,8 @@ def test_widevine(path: Path) -> dict[str, Any]:
 
 def test_playready(path: Path) -> dict[str, Any]:
     """Ask Microsoft's PlayReady test server for the Tears of Steel license with this device."""
-    device = PlayReadyDevice.load(path)
-    server = f"{PLAYREADY_TEST_URL}?cfg=(persist:false,sl:{device.security_level},ckt:AES128BitCTR)"
-    cdm = PlayReadyCdm.from_device(device)
+    cdm = load_local_cdm(path.stem, "playready", path)
+    server = f"{PLAYREADY_TEST_URL}?cfg=(persist:false,sl:{cdm.security_level},ckt:AES128BitCTR)"
     session_id = cdm.open()
     try:
         challenge = cdm.get_license_challenge(
@@ -301,7 +305,7 @@ def reprovision_playready(path: Path) -> dict[str, Any]:
     if device.group_certificate.get(0).get_type() != BCertCertType.DEVICE:
         raise APIError(APIErrorCode.INVALID_INPUT, f"{path.stem} is not provisioned")
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
 
     # .bak, not the device suffix: a backup must stay out of every .wvd/.prd discovery glob
     def backup_name(counter: int | None = None) -> str:
@@ -357,7 +361,7 @@ def reprovision_playready(path: Path) -> dict[str, Any]:
     except (OutdatedDevice, InvalidCertificateChain) as e:
         if backup is not None:
             backup.unlink(missing_ok=True)  # the original is untouched: its backup is pointless
-        raise APIError(APIErrorCode.DRM_ERROR, f"Reprovision failed, the file is untouched: {e}")
+        raise APIError(APIErrorCode.DRM_ERROR, f"Reprovision failed, the file is untouched: {e}") from e
     except Exception:
         if backup is not None and not replaced:  # a replace that happened must keep its recovery copy
             backup.unlink(missing_ok=True)
@@ -386,7 +390,7 @@ async def list_cdm_devices(request: web.Request) -> web.Response:
       '403':
         description: The API key has no server_cdm grant
     """
-    if not server_cdm_allowed(request):
+    if not request_policy(request).allows("server_cdm"):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not read the server's CDM devices")
     widevine_scope = device_scope(request, "widevine")
     playready_scope = device_scope(request, "playready")
@@ -429,12 +433,12 @@ async def test_cdm_device(request: web.Request) -> web.Response:
       '404':
         description: No such device
     """
-    if not server_cdm_allowed(request):
+    if not request_policy(request).allows("server_cdm"):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not test the server's CDM devices")
     try:
         body = await request.json()
     except Exception:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON body")
+        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON body") from None
     if not isinstance(body, dict):
         raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
     kind, name = str(body.get("kind") or "").lower(), str(body.get("name") or "")
@@ -496,7 +500,7 @@ async def reprovision_cdm_device(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON body")
+        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON body") from None
     if not isinstance(body, dict):
         raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
     name = str(body.get("name") or "")

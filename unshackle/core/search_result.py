@@ -1,17 +1,18 @@
-from typing import Optional, Union
+# the keyword arguments a peer's search result may carry beyond the positional five
+OPTIONAL_SEARCH_FIELDS = ("image", "entitlement", "channel")
 
 
 class SearchResult:
     def __init__(
         self,
-        id_: Union[str, int],
+        id_: str | int,
         title: str,
-        description: Optional[str] = None,
-        label: Optional[str] = None,
-        url: Optional[str] = None,
-        image: Optional[str] = None,
-        entitlement: Optional[str] = None,
-        channel: Optional[str] = None,
+        description: str | None = None,
+        label: str | None = None,
+        url: str | None = None,
+        image: str | None = None,
+        entitlement: str | None = None,
+        channel: str | None = None,
     ) -> None:
         """
         A search result for any title type a service can give.
@@ -41,9 +42,9 @@ class SearchResult:
             raise TypeError(f"Expected url to be a {str}, not {type(url)}")
         if not isinstance(image, (str, type(None))):
             raise TypeError(f"Expected image to be a {str}, not {type(image)}")
-        if entitlement is not None and not isinstance(entitlement, str):
+        if not isinstance(entitlement, (str, type(None))):
             raise TypeError(f"Expected entitlement to be a {str}, not {type(entitlement)}")
-        if channel is not None and not isinstance(channel, str):
+        if not isinstance(channel, (str, type(None))):
             raise TypeError(f"Expected channel to be a {str}, not {type(channel)}")
 
         self.id = id_
@@ -55,9 +56,9 @@ class SearchResult:
         self.entitlement = entitlement
         self.channel = channel
 
-    def to_dict(self) -> dict[str, Union[str, int, None]]:
-        """The result as the REST API returns it."""
-        result: dict[str, Union[str, int, None]] = {
+    def to_dict(self) -> dict[str, str | int | None]:
+        """The result as the REST API returns it. Each optional field is sent only when set."""
+        result: dict[str, str | int | None] = {
             "id": self.id,
             "title": self.title,
             "description": self.description,
@@ -73,4 +74,4 @@ class SearchResult:
         return result
 
 
-__all__ = ("SearchResult",)
+__all__ = ("OPTIONAL_SEARCH_FIELDS", "SearchResult")

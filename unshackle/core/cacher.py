@@ -1,36 +1,38 @@
 from __future__ import annotations
 
+import os
+import tempfile
 import time
 import zlib
 from datetime import datetime
 from os import stat_result
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Any, Optional, Union
+from typing import Any
 
 import jsonpickle
 import jwt
 
 from unshackle.core.config import config
 
-EXP_T = Union[datetime, str, int, float]
+EXP_T = datetime | str | int | float
 
 # A number below this is seconds until expiration; at or above it, a unix timestamp (2001-09-09 onwards).
 ABSOLUTE_TIMESTAMP_MIN = 1_000_000_000
 
 
 def write_cache_file(path: Path, content: bytes) -> None:
-    """Publish a complete cache entry by replacing the destination on the same filesystem."""
+    """Write a cache file so a reader never sees it half-written, and a failed write keeps the old file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: Optional[Path] = None
+    # mkstemp creates the file 0600 whatever the umask, so a private session cache stays private, and its
+    # short name fits beside any destination name the filesystem accepts
+    descriptor, name = tempfile.mkstemp(dir=path.parent)
+    temporary = Path(name)
     try:
-        with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(content)
-        temporary_path.replace(path)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+        temporary.replace(path)
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
 
 
 class Cacher:
@@ -39,11 +41,11 @@ class Cacher:
     def __init__(
         self,
         service_tag: str,
-        key: Optional[str] = None,
-        version: Optional[int] = 1,
-        data: Optional[Any] = None,
-        expiration: Optional[datetime] = None,
-        route: Optional[tuple[tuple[str, ...], str]] = None,
+        key: str | None = None,
+        version: int | None = 1,
+        data: Any | None = None,
+        expiration: datetime | None = None,
+        route: tuple[tuple[str, ...], str] | None = None,
     ) -> None:
         """``route`` is ``(prefixes, tag)``: a cache key that starts with one of ``prefixes`` lives under ``tag``."""
         self.service_tag = service_tag
@@ -100,7 +102,7 @@ class Cacher:
                 raise ValueError(f"The {self.service_tag} {key} cache is outdated, delete {cache.path}")
         return cache
 
-    def set(self, data: Any, expiration: Optional[EXP_T] = None) -> Any:
+    def set(self, data: Any, expiration: EXP_T | None = None) -> Any:
         """
         Set the cached data of the service by cache key.
         :param data: absolutely anything including None.
@@ -112,7 +114,7 @@ class Cacher:
 
         if expiration is None:
             try:
-                expiration = jwt.decode(self.data, options={"verify_signature": False})["exp"]
+                expiration = jwt.decode(self.data, options={"verify_signature": False}).get("exp")
             except jwt.DecodeError:
                 pass
 
@@ -126,7 +128,7 @@ class Cacher:
         }
         payload["crc32"] = zlib.crc32(jsonpickle.dumps(payload).encode("utf8"))
 
-        write_cache_file(self.path, jsonpickle.dumps(payload).encode("utf-8"))
+        write_cache_file(self.path, jsonpickle.dumps(payload).encode("utf8"))
 
         return self.data
 
@@ -162,4 +164,4 @@ class Cacher:
                 timestamp += time.time()
             return datetime.fromtimestamp(timestamp)
         except (ValueError, OverflowError, OSError):
-            raise ValueError(f"Unrecognized Timestamp value {timestamp!r}")
+            raise ValueError(f"Unrecognized Timestamp value {timestamp!r}") from None
