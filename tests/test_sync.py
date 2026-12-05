@@ -7023,9 +7023,9 @@ def test_a_job_pauses_when_its_proxy_keeps_failing(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "download_request", lambda show, config, sx, out, *a, **k: {"service": "RTLP", "title_id": "t", "wanted": [sx], "output_dir": str(out)})
     monkeypatch.setattr(sync, "notify", lambda settings, level, title, message, **k: said.append(title))
-    monkeypatch.setattr(sync, "pause_job", lambda batch, pause: paused.append((batch, pause)))  # not a real pause: the test would wait
+    monkeypatch.setattr(sync, "pause_job", lambda batch, pause, reason=None: paused.append((batch, pause, reason)))  # not a real pause: the test would wait
     sync.sync(sync.read_file(), {}, [episode(111, 2, n) for n in (5, 6)], manual=True, kind="manual")
-    assert paused and paused[0][1] is True and any("Job paused: the proxy failed" in t for t in said)
+    assert paused and paused[0][1:] == (True, {"scope": "shared", "code": "proxy"}) and any("Job paused: the proxy failed" in t for t in said)
 
 
 def test_a_video_track_says_its_codec(tmp_path, monkeypatch):
@@ -9311,3 +9311,47 @@ def test_translations_load_where_the_system_encoding_is_not_utf8(tmp_path, monke
 def test_a_superscript_number_picks_the_other_form_instead_of_failing():
     from unshacklarr import i18n
     assert i18n.pick({"one": "un", "other": "plusieurs"}, "fr", ["²"]) == "plusieurs"
+
+
+def test_a_run_and_a_queued_episode_carry_the_episode_title(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    sync = load(tmp_path, monkeypatch)
+    titled, untitled = {**episode(111, 2, 5), "title": "Confession"}, episode(111, 2, 6)  # Sonarr has no title for E06 yet
+    assert sync.EpisodeRun(titled, {"service": "RTLP"}, "manual", "S02E05").card["title"] == "Confession"
+    assert sync.queued_card(titled, {"service": "RTLP"}, "manual", None)["title"] == "Confession"
+    assert sync.EpisodeRun(untitled, {"service": "RTLP"}, "manual", "S02E06").card["title"] is None
+    assert sync.queued_card(untitled, {"service": "RTLP"}, "manual", None)["title"] is None
+    film = SimpleNamespace(id="c1", request=SimpleNamespace(label="Film", selector=""))  # a direct download: no Sonarr episode
+    assert sync.EpisodeRun({}, {"service": "RTLP"}, "direct", direct_child=film).card["title"] is None
+
+
+def test_a_job_that_paused_itself_says_why_on_its_waiting_episodes_until_resumed(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "waiting", {"waiting-205": {"batch": "J"}, "waiting-206": {"batch": "K"}})
+    mine, other = sync.waiting.values()
+    sync.pause_job("J", True, {"scope": "shared", "code": "proxy"})
+    assert mine["paused"] and mine["pause"] == {"scope": "shared", "code": "proxy"} and "pause" not in other
+    sync.pause_job("J", False)
+    assert not mine["paused"] and "pause" not in mine
+    sync.pause_job("J", True, {"scope": "shared", "code": "storage"})
+    sync.pause_job("J", True)  # then paused by hand: no reason of its own
+    assert mine["paused"] and "pause" not in mine
+    sync.pause_job("J", False)
+
+
+@pytest.mark.parametrize("failure, code", [
+    ("Login failed", "provider_access"), ("No CDM configured", "cdm_route"), ("proxy check failed", "proxy"),
+    ("No space left on device", "storage"), ("Permission denied writing downloads", "output_path"),
+])
+def test_a_shared_failure_says_why_its_job_paused(tmp_path, monkeypatch, failure, code):
+    from unshacklarr import jobs
+    sync = load(tmp_path, monkeypatch)
+    batch = "20261021-121217-33d6d0"
+    episodes = [episode(111, 2, number) for number in (5, 6)]
+    sync.job_store().admit(jobs.NormalizedJobRequest(None, None, tuple(jobs.episode_item(None, ep["id"]) for ep in episodes), {}),
+                           job_id=batch)
+    monkeypatch.setitem(sync.waiting, "waiting-206", {"batch": batch})
+    run = sync.EpisodeRun(next(sync.job_episodes(episodes, batch)), {"service": "RTLP"}, "manual", batch=batch)
+    run.finish("failed", failure)
+    assert sync.waiting["waiting-206"]["pause"] == {"scope": "shared", "code": code}
+    sync.pause_job(batch, False)
