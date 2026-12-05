@@ -3458,7 +3458,6 @@ def test_the_import_map_sends_every_script_to_its_current_version(tmp_path, monk
     version = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:10] for p in (tmp_path / "static" / "js").glob("*.js")}
     imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', web.page_html()).group(1))["imports"]
     assert imports == {"app": f"/js/app.js?v={version['app.js']}", **{f"/js/{name}": f"/js/{name}?v={v}" for name, v in version.items()}}
-    assert imports["/js/series.js"] == f"/js/series.js?v={version['series.js']}"  # the screen as just written
 
 
 def test_the_retired_service_worker_is_served_before_login(tmp_path, monkeypatch):
