@@ -79,7 +79,7 @@ const download = (ids, button, sent, done, { sonarr = '', retry = false } = {}) 
     queued.push(...episodeIds);
   }
   queued.forEach(id => sent.add(id));
-  // said together: a refusal after some were queued is not lost under the count
+  // said together, in place of the refusal alone: a refusal after some were queued is not lost under the count
   if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ')); done(); }
   return LATE;
 });

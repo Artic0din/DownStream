@@ -420,9 +420,15 @@ def test_a_retry_refused_part_way_says_what_was_queued_and_why_it_stopped(downst
         asked.append(route.request.post_data_json)
         route.fallback() if len(asked) == 1 else route.fulfill(status=429, body="Too many downloads requested at once", content_type="text/plain")
     page.route(re.compile(r"/api/download$"), answer)
+    page.evaluate("""() => {  // every text the live region is given: each is read out
+      window.said = [];
+      const live = document.querySelector('#live');
+      new MutationObserver(() => live.textContent && window.said.push(live.textContent)).observe(live, { childList: true, characterData: true, subtree: true });
+    }""")
     page.get_by_role("button", name="Retry", exact=True).click()
     expect(page.locator("main").get_by_text("Too many downloads requested at once")).to_be_visible()
-    expect(page.locator("#live")).to_have_text("1 episode queued. Too many downloads requested at once")  # both, in one announcement
+    expect(page.locator("#live")).to_have_text("1 episode queued. Too many downloads requested at once")
+    assert page.evaluate("window.said") == ["1 episode queued. Too many downloads requested at once"]  # both, in one announcement
     assert len(asked) == 2
 
 

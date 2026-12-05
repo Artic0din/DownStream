@@ -66,10 +66,12 @@ function seat() {
   const host = [...app.querySelectorAll(':scope > dialog[open]')].at(-1) || document.body;
   if (announcer.parentNode !== host) host.append(announcer);
 }
+let saying;  // what is said next takes the place of what has not been said yet: one thing is read out, not both
 export function say(text) {
   seat();
   announcer.textContent = '';
-  setTimeout(() => { announcer.textContent = text; }, 50);
+  clearTimeout(saying);
+  saying = setTimeout(() => { announcer.textContent = text; }, 50);
 }
 // A group of rows still loading, under the screen's heading: drawn at once, replaced by what comes
 export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
