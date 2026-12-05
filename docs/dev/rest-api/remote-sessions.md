@@ -215,7 +215,7 @@ the background, and answers at once with the login state `authenticating`. The b
 |---|---|
 | `service` | Required. The service tag, in any case, or an alias. |
 | `title_id` | Required and nonblank, unless `auth_only` is `true`. The title ID or URL, as for `dl`. |
-| `auth_only` | The boolean `true` for a provider login without a title, with no `title_id`. See [Login-only sessions](#login-only-sessions). |
+| `auth_only` | The boolean `true` for a provider login without a title, with no `title_id`. See the login-only sessions paragraph below. |
 | `session_id` | The ID that the client gives the remote session: the canonical text of a version 4 UUID. Without it, the server makes the ID. |
 | `credentials` | `{username, password, extra?}` for the profile. |
 | `cookies` | The Netscape cookie file of the profile, zlib-compressed and base64-encoded. |
@@ -258,9 +258,7 @@ with the same name stays a `dl` value. Without `service_params`, the server read
 from the flat keys that are not fields of `SessionCreate`: the table above, plus `season`,
 `episode`, `part` and `wanted`, which the create ignores.
 
-#### Login-only sessions
-
-An `auth_only` session starts a provider login without a title: a service cli that takes a title gets
+**Login-only sessions.** An `auth_only` session starts a provider login without a title: a service cli that takes a title gets
 `AUTH_ONLY_TITLE = ""` (`unshackle.core.service`), one without a title parameter gets none, and the titles and tracks
 routes answer `400 INVALID_INPUT`. The create response and the session info then carry `"auth_only": true`.
 
@@ -272,6 +270,12 @@ cache when the session ends, and saves the login's cookies to the profile's cook
 cookies the login changed, so two logins of one service that overlap each keep the other's refresh, and it replaces the
 file atomically under a per-service lock. An `RnetSession` saves the cookies it loaded from a jar, the ones set by name
 on a real domain, and the ones a server set over the wire that its HTTP client took.
+
+A row leaves the file only when a server expired its cookie during the login (`Max-Age` of zero or less, or a past
+`Expires`, for a domain the response host may set) and the login does not hold the cookie again. A row the login merely
+lacks stays, because some services never load the cookie file. The login sees those expiries on an `RnetSession` and on
+the `requests` session that the base `get_session()` makes; a `requests.Session` a service builds itself removes no row.
+A file left with no rows is deleted, because an empty cookie file fails to load.
 
 On a `--remote-only` server an `auth_only` login is the client's, like any other.
 
