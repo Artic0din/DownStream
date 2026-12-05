@@ -152,11 +152,17 @@ export const svc = tag => S?.service_names[tag] || tag;  // a service's name; it
 // /api/config or the last save answered. The unit goes back as config has it, with edits over it: only the keys the
 // screen shows, a secret only when typed (config holds none); a section that is a list goes whole; null edits stop
 // managing a series. The server keeps the rest. Resolves to the config as now saved, its stamps and versions included;
-// refused, it throws the server's words (409: changed elsewhere).
+// refused, it throws the server's words (409: changed elsewhere). unit may be { unit: edits }: several units in one save,
+// as a ladder renamed with every unit that names it, which the server refuses one at a time.
 export function save(config, unit, edits) {
-  const [section, tvdb] = unit.split(':');
-  const value = Array.isArray(edits) ? edits : edits && { ...(tvdb ? config.series[tvdb] : config[section]), ...edits };
-  return api('/api/config', { [section]: tvdb ? { [tvdb]: value } : value, changed: [unit], base: config.versions }, 'PUT');
+  const units = typeof unit === 'string' ? { [unit]: edits } : unit, body = { changed: Object.keys(units), base: config.versions };
+  for (const [name, changes] of Object.entries(units)) {
+    const [section, tvdb] = name.split(':');
+    const value = Array.isArray(changes) ? changes : changes && { ...(tvdb ? config.series[tvdb] : config[section]), ...changes };
+    if (tvdb) (body.series ??= {})[tvdb] = value;
+    else body[section] = value;
+  }
+  return api('/api/config', body, 'PUT');
 }
 
 /* ---------- Views ---------- */

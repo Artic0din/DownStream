@@ -2,8 +2,8 @@
 // 'setup' or 'episodes'.
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, save, say, sheet, skeleton, state, svc,
   unmark, when } from 'app';
-import { aired, amb, code, episodesOf, fill, home, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress, queued, release, running,
-  thisYear, weekday } from './series.js';
+import { aired, amb, code, episodesOf, fill, home, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress, queue, queued, release,
+  running, thisYear, weekday } from './series.js';
 
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
 // What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
@@ -69,17 +69,12 @@ function follow(watch, s, sent, fn) {
 // retry: as the failed attempt was asked (its numbering, Replace anyway and audio, which the server keeps and gives a whole
 // request the first it finds), so each episode is asked by itself; what was queued before a refusal stays queued
 const download = (ids, button, sent, done, { sonarr = '', retry = false } = {}) => busy(button, 'Downloading', async () => {
-  const at = button.closest('.acts, .titlebar, .ep') || button, queued = [];
-  let refusal = '';
+  const at = button.closest('.acts, .titlebar, .ep') || button;
   unoops(at);
-  for (const episodeIds of retry ? ids.map(id => [id]) : [ids]) {
-    const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) }).then(() => null, e => e);
-    if (error) { oops(at, refusal = error.message); break; }
-    queued.push(...episodeIds);
-  }
+  const { queued, refusal, words } = await queue(retry ? ids.map(id => [id]) : [ids], { ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) });
+  if (refusal) oops(at, refusal);
   queued.forEach(id => sent.add(id));
-  // said together, in place of the refusal alone: a refusal after some were queued is not lost under the count
-  if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ')); done(); }
+  if (queued.length) { say(words); done(); }  // in place of the refusal alone
   return LATE;
 });
 let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered

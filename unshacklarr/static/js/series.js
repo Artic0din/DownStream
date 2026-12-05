@@ -38,6 +38,18 @@ export function episodesOf(s) {
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
 export const amb = s => s.fanart || s.poster ? `<div class="amb" aria-hidden="true">${img(s.fanart || s.poster)}</div>` : '';
+// Downloads asked group by group, each a job of its own, until one is refused (the server admits ASKED_AT_ONCE, web.py):
+// what was queued before stays queued. The ids queued, the refusal, and both as said: the count first, so it is not lost
+export async function queue(groups, extra) {
+  const queued = [];
+  let refusal = '';
+  for (const episodeIds of groups) {
+    const error = await api('/api/download', { episodeIds, ...extra }).then(() => null, e => e);
+    if (error) { refusal = error.message; break; }
+    queued.push(...episodeIds);
+  }
+  return { queued, refusal, words: [queued.length && `${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ') };
+}
 
 /* ---------- Drawing ---------- */
 const drawn = new WeakMap();  // each slot's markup: a live change redraws only the slots it changed, keeping focus in them
