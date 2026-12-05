@@ -1,5 +1,5 @@
 // Services: each service a managed series uses, how its last check went, its sign-in and its cookies
-import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, ic, say, sheet, skeleton, time } from 'app';
+import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, ic, paint, say, sheet, skeleton, time } from 'app';
 
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
 const ENDED = ['authenticated', 'timed_out', 'cancelled', 'error'];  // backend.py TERMINAL_AUTHENTICATION_STATES
@@ -64,15 +64,14 @@ export function render(root) {
   // The screen as S has it; focus goes to what `at` names, if it is there
   function draw(at = '') {
     if (!S.cookies.used.length) {
-      root.innerHTML = `${head()}${empty('key', 'No Services in Use', 'Services appear here once a series is managed.',
-        '<a class="btn primary" href="#/series">Go to Series</a>')}`;
-      return;
+      return paint(root, `${head()}${empty('key', 'No Services in Use', 'Services appear here once a series is managed.',
+        '<a class="btn primary" href="#/series">Go to Series</a>')}`);
     }
     const refused = S.unshackle.proxy_refused;
-    root.innerHTML = `${head(checkAll(S.checks.running ? 'running' : ''))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
+    paint(root, `${head(checkAll(S.checks.running ? 'running' : ''))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
       <div class="banner">${glyph('warn lg', 'shield')}<div><div class="t">Unshackle Refused Its Proxies</div><div class="s">${when(refused)}</div></div>
       <button class="btn sm" type="button" data-allow>Allow</button></div></div>` : ''}
-      <div class="svc-grid">${S.cookies.used.toSorted((a, b) => name(a).localeCompare(name(b))).map(card).join('')}</div>`;
+      <div class="svc-grid">${S.cookies.used.toSorted((a, b) => name(a).localeCompare(name(b))).map(card).join('')}</div>`);
     const target = at ? root.querySelector(at) : null;
     if (target?.matches('h1')) target.tabIndex = -1;
     target?.focus();
@@ -87,11 +86,11 @@ export function render(root) {
       [status, cookies, checks, now, S] = await Promise.all([api('/api/status?auth=1'), api('/api/cookies'), api('/api/service-checks'),
         api('/api/busy'), names.then(n => ({ names: n }))]);
     } catch (e) {
-      if (alive) root.innerHTML = failed('Services', 'Can’t Load Services', e.message);
+      if (alive) paint(root, failed('Services', 'Can’t Load Services', e.message));
       return;
     }
     if (!alive) return;
-    if (!status.unshackle.ok) return void (root.innerHTML = failed('Services', 'Can’t Reach Unshackle', status.unshackle.error));
+    if (!status.unshackle.ok) return paint(root, failed('Services', 'Can’t Reach Unshackle', status.unshackle.error));
     Object.assign(S, { unshackle: status.unshackle, auth: status.authentication, methods: status.authentication_methods, cookies, checks, busy: now });
     draw(at);
     if (checks.running) follow();
@@ -137,16 +136,16 @@ export function render(root) {
       wake();
     };
     const ask = (prompt, message) => {
-      const m = message && activation(message);
+      const m = message ? activation(message) : {};
       d = sheet(name(t), prompt ? `<div class="group signin">${field('response', prompt, { attrs: 'autocomplete="one-time-code"' })}</div>
-        <div class="stack"><button class="btn primary block lg">Send</button></div>` : `<div class="group"><p class="msg">${esc(m.text)}</p>
+        <div class="stack"><button class="btn primary block lg">Send</button></div>` : `<div class="group">${message ? `<p class="msg">${esc(m.text)}</p>` : ''}
         ${m.url || m.code ? `<div class="cell act-code">${m.url ? `<a class="link" href="${esc(m.url)}" target="_blank"
         rel="noreferrer">${esc(m.url.replace(/^https?:\/\//, ''))}</a>` : ''}${m.code ? `<div class="code">${esc(m.code)}</div>
         <div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
-        <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>Waiting for approval</span></div></div>`, {
-        submit: async answer => {  // accepted, the sheet waits for what the sign-in does next: asks again, goes on, or ends
+        <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>${message ? 'Waiting for approval' : 'Signing in'}</span></div></div>`, {
+        submit: async answer => {  // accepted, the sheet shows what the sign-in does next: asks again, goes on (it can be cancelled) or ends
           await api(`${url}/input`, { response: answer.response.value });
-          shown = '';
+          shown = null;
           sent++;
           await new Promise(go => { moved = go; });
         },
@@ -173,7 +172,7 @@ export function render(root) {
         const setup = now.authentication_setups.find(s => s.service === t), approval = now.approvals.find(a => a.service === t && !a.run);
         const asked = setup?.prompt || approval?.message || '';
         if (!setup || ENDED.includes(setup.state)) end = setup || {};  // said once, so heard even by a poll that crossed an answer
-        else if (n === sent && asked && asked !== shown) {  // what such a poll asks may be the question just answered
+        else if (n === sent && asked !== shown && (asked || d)) {  // what such a poll asks may be the question just answered
           shown = asked;
           ask(setup.prompt, approval?.message);
         }

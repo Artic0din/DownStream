@@ -246,8 +246,32 @@ def test_testing_unshackle_in_each_mode(downstream, tmp_path, page: Page):
     unshackle.get_by_text("Local", exact=True).click()
     expect(unshackle.get_by_text("Connected")).to_have_count(0)  # the mode was tested too
     unshackle.get_by_label("Command").fill("/opt/unshackle/bin/unshackle")
-    unshackle.get_by_role("button", name="Test Unshackle").click()
+    with page.expect_request(re.compile(r"/api/unshackle/test$")) as asked:
+        unshackle.get_by_role("button", name="Test Unshackle").click()
+    tested = asked.value.post_data_json
+    assert (tested["unshackle_mode"], tested["unshackle_command"]) == ("local", "/opt/unshackle/bin/unshackle")
     expect(unshackle.get_by_text("Connected · 2 services")).to_be_visible()
+
+
+def test_a_test_answered_after_settings_was_left_stays_quiet(downstream, tmp_path, page: Page):
+    held = []
+    page.route(re.compile(r"/api/sonarr/test$"), lambda route: held.append(route))
+    visit(downstream, tmp_path, page, "settings")
+    page.get_by_role("region", name="Sonarr").get_by_role("button", name="Test Sonarr").click()
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Services\b")).click()
+    expect(page.get_by_role("region", name="Apple TV+")).to_be_visible()
+    held[0].fulfill(status=502, content_type="text/plain", body="Sonarr is restarting")
+    page.wait_for_timeout(300)
+    expect(live(page)).not_to_have_text("Sonarr is restarting")
+
+
+def test_the_heading_keeps_focus_once_its_screen_has_loaded(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings")
+    expect(page.get_by_role("region", name="Sonarr")).to_be_visible()
+    for link, loaded in (("Services", "Apple TV+"), ("Settings", "Sonarr")):
+        page.get_by_role("navigation").get_by_role("link", name=re.compile(rf"^{link}\b")).click()
+        expect(page.get_by_role("region", name=loaded)).to_be_visible()
+        expect(page.get_by_role("heading", name=link, exact=True)).to_be_focused()
 
 
 def test_saving_in_local_mode_sends_only_its_own_fields(downstream, tmp_path, page: Page):
@@ -306,6 +330,12 @@ def test_a_changed_account_shows_before_the_session_is_read_again(downstream, tm
     sheet.get_by_role("button", name="Save").click()
     expect(sheet).to_be_hidden()  # changed: the sheet's work is done
     assert server.web.password_ok("a-new-beta-password", server.config()["auth"]["password"])
+    page.unroute(re.compile(r"/api/session$"))
+    page.get_by_role("button", name="New API Key").click()
+    sheet.get_by_label("Password").fill("a-new-beta-password")
+    sheet.get_by_role("button", name="Create").click()
+    sheet.get_by_role("button", name="Done").click()
+    expect(page.get_by_role("main").get_by_role("alert")).to_have_text("")  # read again: what went wrong before is over
 
 
 def test_account_changes_are_heard_and_focus_returns(downstream, tmp_path, page: Page):
@@ -503,6 +533,22 @@ def test_a_sign_in_that_fails_says_why_on_a_poll_that_crossed_the_answer(downstr
     held.pop().continue_()
     held.clear()
     expect(sheet.get_by_role("alert")).to_have_text("Authentication rejected", timeout=5_000)  # the server says it once
+
+
+def test_a_sign_in_that_goes_on_after_an_answer_can_still_be_cancelled(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services")
+    answered_with(server, {"authentication": {"state": "authenticating", "method": "credentials"}})  # accepted: now it signs in
+    apple = page.get_by_role("region", name="Apple TV+")
+    apple.get_by_role("button", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("000000")
+    sheet.get_by_role("button", name="Send").click()
+    expect(sheet.get_by_text("Signing in")).to_be_visible(timeout=5_000)
+    expect(sheet.get_by_label(SIGN_IN_PROMPT)).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(sheet).to_be_hidden()
+    wait_until(lambda: not server.unshackle.sessions, 15)  # Esc ended it on the server too
+    expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
 
 
 def test_the_same_question_again_can_be_answered_again_or_cancelled(downstream, tmp_path, page: Page):

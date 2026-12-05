@@ -1,5 +1,5 @@
 // Settings: the connections to Sonarr and Unshackle and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, ic, save, say, sheet, skeleton } from 'app';
+import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, ic, paint, save, say, sheet, skeleton } from 'app';
 
 const KEYS = ['sonarr_api_key', 'unshackle_api_key'];  // saved, never shown: sent only when typed
 const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], unshackle: ['unshackle_mode', 'unshackle_url', 'unshackle_api_key', 'unshackle_command'] };
@@ -53,6 +53,7 @@ export function render(root) {
     const me = await api('/api/session').catch(e => e);
     if (!alive) return;
     if (me instanceof Error) return oops(me);
+    root.querySelector('[data-err]').replaceChildren();  // read again: what went wrong before is over
     session = me;
     const group = root.querySelector('[data-account]'), on = group.contains(document.activeElement) && document.activeElement.dataset.act;
     group.innerHTML = account();
@@ -68,7 +69,7 @@ export function render(root) {
     const test = (what, name) => `<div class="cell"><div data-tested>${health[what].ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
       : '<span class="quiet">Connection</span>'}</div><div class="trail"><button class="btn sm" type="button" data-test="${what}" aria-label="Test ${name}">Test</button></div></div>`;
     const ok = what => health[what].ok ? connected(about(health[what])) : '';
-    root.innerHTML = `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
+    paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
       <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
         ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}${test('sonarr', 'Sonarr')}</div></section>
       <section aria-labelledby="set-unshackle">${sec('set-unshackle', 'Unshackle', ok('unshackle'))}<div class="group"><fieldset class="fcell"><legend>Runs</legend>
@@ -84,7 +85,7 @@ export function render(root) {
       <section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>
       <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}</div></section>
       <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div>
-    </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`;
+    </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
     modes(root.querySelector('form'));
   }
 
@@ -95,7 +96,7 @@ export function render(root) {
       [config, session] = [saved.config, me];
       if (alive) draw(health);
     } catch (e) {
-      if (alive) root.innerHTML = failed('Settings', 'Can’t Load Settings', e.message);
+      if (alive) paint(root, failed('Settings', 'Can’t Load Settings', e.message));
     }
   }
 
@@ -112,6 +113,7 @@ export function render(root) {
     row.innerHTML = '<span class="status"><span class="spin" aria-hidden="true"></span>Testing</span>';
     button.setAttribute('aria-disabled', 'true');
     const answer = await api(`/api/${what}/test`, Object.fromEntries(TESTED[what].map(k => [k, v[k] ?? '']))).catch(e => e);
+    if (!alive) return;  // left meanwhile: nothing is said on the screen now shown
     button.removeAttribute('aria-disabled');
     if (TESTED[what].some(k => values(form)[k] !== v[k])) return;  // edited meanwhile: the answer is about values no longer there
     if (answer instanceof Error) {
@@ -247,11 +249,11 @@ export function render(root) {
       } catch (error) {
         form.querySelector('#settings-err')?.remove();
         form.querySelector('.savebar').insertAdjacentHTML('beforebegin', `<p class="fnote bad" id="settings-err">${ic('alert')}${esc(error.message)}</p>`);
-        say(error.message);
+        if (alive) say(error.message);  // left meanwhile: nothing is said on the screen now shown
         return LATE;
       }
       drawn(form, asked);
-      say('Saved');
+      if (alive) say('Saved');
       return LATE;
     }).then(() => { button.disabled = !Object.keys(edits(form, config.settings)).length; });
   });

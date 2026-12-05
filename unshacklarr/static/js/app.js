@@ -293,6 +293,12 @@ function shell(label) {
 }
 
 // A section's error state. Sign Out lives in Settings, so it stays reachable while Settings can't be drawn.
+// A whole screen drawn again: focus stays on its heading when the heading had it (the router puts it there)
+export function paint(root, html) {
+  const focused = document.activeElement?.matches('main h1');
+  root.innerHTML = html;
+  if (focused) focusOn(root.querySelector('h1'));
+}
 export const failed = (label, title, message) => `<div class="titlebar"><h1 class="large" id="view-h">${esc(label)}</h1></div>${empty('alert', title, message,
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
