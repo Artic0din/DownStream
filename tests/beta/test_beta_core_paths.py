@@ -335,7 +335,11 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     seed_history(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(screen)
-    screen.goto(f"{server.url}/#/downloads/catchup")  # its ways in are the navigation's (#488)
+    screen.goto(f"{server.url}/#/downloads")
+    # the ways in (#488): the sidebar's when wide, else Downloads' own rows, and back to them from a screen inside
+    way = (screen.get_by_role("navigation", name="DownStream") if screen.viewport_size["width"] >= 800
+           else screen.get_by_role("navigation", name="More downloads"))
+    way.get_by_role("link", name="Catch-Up", exact=True).click()
     expect(heading(screen, "Catch-Up")).to_be_visible()
     screen.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 3"))).to_have_count(0)  # aired 20 days ago
@@ -348,7 +352,9 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 4"))).to_have_count(0)  # queued: not offered again
     wait_until(lambda: jobs_for(server, "S01E04"), 15)
     assert_accessible(screen)
-    screen.goto(f"{server.url}/#/downloads/stats")
+    if screen.viewport_size["width"] < 800:
+        screen.get_by_role("main").get_by_role("link", name="Downloads").click()
+    way.get_by_role("link", name="Stats", exact=True).click()
     expect(heading(screen, "Stats")).to_be_visible()
     expect(screen.get_by_role("region", name="Last 30 Days")).to_contain_text("75%")
     expect(screen.get_by_role("region", name="By Service").get_by_role("row", name=re.compile(r"^Apple TV\+"))).to_be_visible()

@@ -12,9 +12,9 @@ from beta_harness import ask_audio, assert_accessible, configured, rich
 
 FIVE = ["Series", "Schedule", "Downloads", "Services", "Settings"]
 UNDER = {"Downloads": ["Catch-Up", "Upgrades", "Stats"], "Services": ["Devices"]}  # the sidebar's only
-# a route, the place the sidebar marks for it and the one the tab bar marks
+# a route, the place the sidebar marks for it and the one the tab bar marks (not Catch-Up: on a phone its selection bar stands in for the tab bar)
 PLACES = [("#/series", "Series", "Series"), ("#/series/900001/episodes", "Series", "Series"), ("#/schedule", "Schedule", "Schedule"),
-          ("#/downloads/catchup", "Catch-Up", "Downloads"), ("#/downloads/languages", "Downloads", "Downloads"),
+          ("#/downloads/stats", "Stats", "Downloads"), ("#/downloads/languages", "Downloads", "Downloads"),
           ("#/services/devices", "Devices", "Services"), ("#/settings/quality/new", "Settings", "Settings"),
           ("#/settings/unshackle/yaml", "Settings", "Settings")]
 
@@ -51,8 +51,8 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name(re.compile(rf"^{side if wide(screen) else tab}\b"))
         expect(nav(screen).locator("[aria-current]")).to_have_count(1)
         expect(screen).to_have_title(re.compile(r" – DownStream$"))
-    go(screen, "#/downloads/catchup")
-    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()  # until its build lands
+    go(screen, "#/downloads/upgrades")
+    expect(screen.get_by_role("heading", name="Can’t Load Upgrades")).to_be_visible()  # until its build lands
     assert_accessible(screen)
 
 
