@@ -743,13 +743,13 @@ def test_loading_keeps_the_shape_of_what_loads(downstream, tmp_path, page):
     expect(page.locator(".feature-sk")).to_have_css("height", "340px")
     page.unroute(re.compile(r"/api/state$"))
     page.route(re.compile(r"/api/series/1/episodes$"), lambda route: None)
-    for where in ("/900001/episodes", "/900001"):
+    for where, screen in (("/900001/episodes", ".eplist"), ("/900001", '[data-k="missing"]')):
         page.goto(f"{server.url}/#/series{where}")
-        expect(page.locator(".ep").first).to_be_visible()
-        still = page.locator(".ep .still.sk").first.bounding_box()
-        bars = [box["width"] for box in page.locator(".ep").first.locator("i.sk").evaluate_all("els => els.map(e => e.getBoundingClientRect())")]
-        assert still["height"] > still["width"] / 2, still  # 16 by 9
-        assert len(bars) == 2 and min(bars) > 0 and bars[0] != bars[1], bars
+        # Read in one look at the screen's own rows: the screen before it has rows too, and goes as this one is drawn.
+        # A still 16 by 9, and two bars of different widths
+        page.wait_for_function("""screen => { const ep = document.querySelector(`${screen} .ep`);
+          const still = ep?.querySelector('.still.sk').getBoundingClientRect(), bars = [...ep?.querySelectorAll('i.sk') || []].map(e => e.getBoundingClientRect().width);
+          return still?.height > still?.width / 2 && bars.length === 2 && Math.min(...bars) > 0 && bars[0] !== bars[1]; }""", arg=screen)
     expect(page.locator(".eplist .sec .sk")).to_have_count(0)  # Detail: its Missing heading drawn
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(page.locator(".eplist .sec .sk")).to_have_count(1)  # a season's heading
