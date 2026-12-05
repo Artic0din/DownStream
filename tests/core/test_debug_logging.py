@@ -251,6 +251,23 @@ def test_logged_content_url_is_collapsed_on_disk(debug_log: Path):
         ("https://h/x?password=p", "https://h/x?password=***"),
         ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic ***"),
         ('{"authorization": "Bearer abc.def"}', '{"authorization": "Bearer ***"}'),
+        (
+            'Authorization: Digest username="bob", realm="a, b", nonce="n1", qop=auth, response="6629fae4", cnonce="c1"',
+            "Authorization: Digest ***",
+        ),
+        (
+            "{'Authorization': 'Digest username=\"bob\", response=\"6629fae4\"'}",
+            "{'Authorization': 'Digest ***'}",
+        ),
+        (
+            '{"Authorization": "Digest username=\\"bob\\", response=\\"6629fae4\\""}',
+            '{"Authorization": "Digest ***"}',
+        ),
+        (
+            'Authorization: Digest username="CORP\\bob", response="6629fae4"',
+            "Authorization: Digest ***",
+        ),
+        ("Authorization: Bearer abc, then more", "Authorization: Bearer ***, then more"),
         ("nothing secret here", "nothing secret here"),
     ],
 )

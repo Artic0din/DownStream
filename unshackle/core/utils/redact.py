@@ -24,9 +24,13 @@ SENSITIVE_QUERY_PARAM_RE = re.compile(
 )
 
 # an Authorization header echoed into free text ("Authorization: Bearer <token>", {"authorization": "Basic <b64>"})
-# and a bare "Bearer <token>": a downloader or service error line can carry one nobody registered as a secret
+# and a bare "Bearer <token>": a downloader or service error line can carry one nobody registered as a secret.
+# A Digest or OAuth value is a comma-separated list of name=value or name="value" (\"value\" in JSON) parameters.
+AUTH_TOKEN = r"[^\s\"',;]+"
+AUTH_PARAM = rf"[\w-]+=(?:\\?\"[^\"]*\"|{AUTH_TOKEN})"
 AUTHORIZATION_RE = re.compile(
-    r"(?i)\b(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?|bearer[ \t]+)[^\s\"',;]+"
+    r"(?i)\b(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?|bearer[ \t]+)"
+    rf"(?:{AUTH_PARAM}(?:[ \t]*,[ \t]*{AUTH_PARAM})*|{AUTH_TOKEN})"
 )
 
 
