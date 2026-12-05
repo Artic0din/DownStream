@@ -152,6 +152,65 @@ def test_after_signing_in_again_downloads_loads_its_rows_and_names(downstream, t
     expect(wide.get_by_role("region", name=ASKING["prompt"]["text"]).get_by_text("Apple TV+")).to_be_visible()  # the service's name
 
 
+@pytest.mark.parametrize("clipboard", [True, False], ids=["https", "plain-http"])
+def test_an_approval_with_a_code_and_no_link_shows_the_code(downstream, tmp_path, wide, clipboard):
+    if not clipboard:  # the browser gives no clipboard outside https and localhost
+        wide.add_init_script("Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined })")
+    streams(wide, [LIVE[2]])
+    answer(wide, "busy", {"running": True, "queued": 0, "approvals": [{"run": LIVE[2]["id"], "service": "ATVP",
+                                                                       "message": "Approve this device\nCode: ZZZZ-9999"}]})
+    answer(wide, "runs", [LIVE[2]])
+    downloads(downstream, tmp_path, wide)
+    approval = wide.get_by_role("region", name="Approve this device")
+    expect(approval.get_by_text("ZZZZ-9999", exact=True)).to_be_visible()
+    expect(approval.get_by_role("button", name="Copy Code")).to_have_count(1 if clipboard else 0)
+    assert_accessible(wide)
+
+
+def test_a_log_line_keeps_nothing_of_the_line_it_erased(downstream, tmp_path, wide):
+    seed_downloads(tmp_path)
+    progress = "  \x1b[32m" + ("█" * 10).ljust(20) + "\x1b[0m  50.0%  2/5 tracks  12.4 MB/s  downloading"
+    (tmp_path / "runs" / f"{FAILED_RUN}.log").write_text(  # as sync.py writes a job's status and its progress redrawn
+        f"\r\x1b[2K\x1b[36mdownloading\x1b[0m Harbor Lights\r\n\r\x1b[2K{progress}\r\x1b[2K\x1b[36mcompleted\x1b[0m Harbor Lights\r\n")
+    downloads(downstream, tmp_path, wide, f"#/downloads/log/{FAILED_RUN}")
+    log = wide.get_by_role("log")
+    expect(log).to_contain_text("completed")
+    assert log.evaluate("e => e.textContent") == "downloading Harbor Lights\ncompleted Harbor Lights\n"
+
+
+def test_artwork_arriving_keeps_a_typed_answer_and_focus(downstream, tmp_path, wide):
+    held = []
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING])
+    wide.route(re.compile(r"/api/state$"), lambda route: held.append(route))  # answered below
+    downloads(downstream, tmp_path, wide)
+    field = wide.get_by_role("textbox", name=ASKING["prompt"]["text"])
+    field.fill("4815")
+    held[0].fulfill(content_type="application/json", body=json.dumps({"service_names": {"ATVP": "Apple TV+"}, "series": [
+        {"tvdbId": 900001, "title": "Harbor Lights", "fanart": "/apple-touch-icon.png", "poster": "/apple-touch-icon.png"}]}))
+    expect(wide.get_by_role("region", name=ASKING["prompt"]["text"]).get_by_text("Apple TV+")).to_be_visible()
+    expect(field).to_have_value("4815")
+    expect(field).to_be_focused()
+
+
+def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wide):
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING, FAILED])
+    downloads(downstream, tmp_path, wide)
+    field = wide.get_by_role("textbox", name=ASKING["prompt"]["text"])
+    field.fill("4815")
+    row = wide.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))
+    row.click()
+    expect(wide.get_by_role("log")).to_be_visible()
+    expect(row).to_be_focused()
+    assert wide.evaluate("location.hash") == f"#/downloads/log/{FAILED_RUN}"
+    row.click()
+    expect(wide.get_by_role("log")).to_have_count(0)
+    expect(row).to_be_focused()
+    assert wide.evaluate("location.hash") == "#/downloads"
+    expect(field).to_have_value("4815")
+
+
 def test_an_answer_sent_to_a_question_asked_again_gives_its_button_back(downstream, tmp_path, wide):
     streams(wide, [ASKING])
     answer(wide, "runs", [ASKING])

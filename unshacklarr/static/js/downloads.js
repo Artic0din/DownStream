@@ -31,11 +31,12 @@ const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${sv
   storage: () => 'The downloads folder can’t be written', output_path: () => 'The episode file can’t be written' };
 
 /* ---------- Cards and rows ---------- */
-// A download waiting on the user: dark in both themes, lit by its series' art
+// A download waiting on the user: dark in both themes, lit by its series' art, which can come after a typed answer
 function stage(key, c, icon, who, service, text, rest) {
   const a = art(c), backdrop = a.fanart || a.poster;
-  return `<section class="stage card ask" aria-labelledby="${key}" data-key="${key}">${backdrop ? `<div class="amb" aria-hidden="true">${img(backdrop)}</div>` : ''}
-    ${a.fanart ? `<div class="band">${img(a.fanart)}</div>` : ''}<div class="copy"><div class="who">${glyph('warn', icon)}${who}</div>
+  return `<section class="stage card ask" aria-labelledby="${key}" data-key="${key}">${backdrop
+    ? `<div class="amb" aria-hidden="true" data-key="amb">${img(backdrop)}</div>` : ''}${a.fanart ? `<div class="band" data-key="band">${img(a.fanart)}</div>` : ''}
+    <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${who}</div>
     <div class="ttl"><b>${esc(c.series)}</b> · ${epLine(c)} · ${esc(svc(service))}</div>
     <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${key}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
     data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}Stop</button></div>${note(`s:${c.id}`)}</div></section>`;
@@ -45,10 +46,10 @@ const askCard = c => stage(`q-${c.prompt.id}`, c, 'ask', 'Needs Your Answer', c.
   ${note(`a:${c.id}`)}`);
 // A download's sign-in approval (/api/busy): it goes on once approved elsewhere
 function approvalCard(a, c) {
-  const m = activation(a.message), code = m.code ? `<div class="code">${esc(m.code)}</div>
-    <div><button class="btn sm" type="button" data-copy="${esc(m.code)}">${ic('copy')}Copy Code</button></div>` : '';
-  return stage(`ap-${c.id}`, c, 'shield', 'Needs Your Approval', a.service, m.text, `${m.url ? `<div class="act-code"><a class="link" href="${esc(m.url)}"
-    target="_blank" rel="noreferrer">${esc(m.url.replace(/^https?:\/\//, ''))}</a>${code}</div>` : ''}
+  const m = activation(a.message), bits = (m.url ? `<a class="link" href="${esc(m.url)}" target="_blank" rel="noreferrer">${
+    esc(m.url.replace(/^https?:\/\//, ''))}</a>` : '') + (m.code ? `<div class="code">${esc(m.code)}</div>` : '') + (m.code && navigator.clipboard?.writeText
+    ? `<div><button class="btn sm" type="button" data-copy="${esc(m.code)}">${ic('copy')}Copy Code</button></div>` : '');
+  return stage(`ap-${c.id}`, c, 'shield', 'Needs Your Approval', a.service, m.text, `${bits && `<div class="act-code">${bits}</div>`}
     <div class="wait"><span class="spin" aria-hidden="true"></span>Waiting for approval</div>`);
 }
 // Percent, tracks and serve's speed text, or the step after the download; nothing sends a time left, so none is shown
@@ -139,6 +140,7 @@ function logScreen(h) {
 }
 const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div class="group">${leftoverRows()}</div>`
   : S.runs ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
+const narrow = () => root.closest('.app').clientWidth < 800;
 function view() {
   if (params.view === 'waiting') return waitingScreen();
   const h = params.run && S.runs?.find(c => c.id === params.run);
@@ -185,8 +187,13 @@ function draw() {
 
 /* ---------- A run's log: /api/terminal's bytes as plain text ---------- */
 const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-// As a terminal leaves each line: escape codes dropped, and after a bare \r the text that follows writes over its start
-const plain = text => text.replace(ANSI, '').split('\n').map(line => line.split('\r').reduce((shown, over) => over + shown.slice(over.length)));
+// As a terminal leaves each line: after a \r the text that follows writes over its start, or over nothing once it erases
+// the line (sync.py's \r\x1b[2K before a status or a progress redrawn), and escape codes are dropped
+const ERASE = /^\x1b\[[02]?K/;
+const plain = text => text.split('\n').map(line => line.split('\r').reduce((shown, part) => {
+  const over = part.replace(ANSI, '');
+  return ERASE.test(part) ? over : over + shown.slice(over.length);
+}, ''));
 const marked = lines => lines.map(l => /ERROR|✗|^failed/.test(l) ? `<span class="e">${esc(l)}</span>` : l.startsWith('──') ? `<span class="h">${esc(l)}</span>`
   : esc(l)).join('\n');
 function showLog() {
@@ -284,7 +291,14 @@ async function sync() {
   say(S.syncing ? 'Syncing' : S.err.sync);
 }
 function onClick(e) {
-  const b = e.target.closest('button'), d = b?.dataset ?? {};
+  const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {};
+  if (link && !narrow()) {  // wide: the run's log opens or closes under its row, in place; the address follows
+    e.preventDefault();
+    history.replaceState(null, '', link.hash);
+    params = { run: link.hash.split('/log/')[1] };
+    draw();
+    return link.focus({ preventScroll: true });
+  }
   if (!b) return;
   const c = S.runs?.find(r => r.id === (d.unqueue || d.retry)), i = S.leftovers.find(f => f.folder === d.delete);
   if ('sync' in d) sync();
