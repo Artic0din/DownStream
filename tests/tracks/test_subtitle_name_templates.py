@@ -361,3 +361,22 @@ def test_mux_outputs_with_one_base_and_folder_each_get_their_own_sidecars(downlo
     saved = downloader.output_subtitle_sidecars(subs, targets, "srt")
     assert saved == {Path("a.mkv"): [out / f"{BASE}.en.srt"], Path("b.mkv"): [out / f"{BASE}.en.2.srt"]}
     assert [p.read_text() for p in sorted(out.iterdir())] == ["full", "full"]
+
+
+def test_a_counter_on_a_full_length_sidecar_name_trims_the_base_and_keeps_the_language(
+    subtitle_config: dict, downloader: dl, tmp_path: Path
+) -> None:
+    base = "A" * (255 - len(".en.srt"))
+    out = tmp_path / "out"
+    saved = downloader.output_subtitle_sidecars(
+        [saved_sub(tmp_path, "full"), saved_sub(tmp_path, "sdh")], [(None, base, out)], "srt"
+    )
+    assert saved == {None: [out / f"{base}.en.srt", out / f"{base[:-2]}.en.2.srt"]}
+    assert [p.read_text() for p in saved[None]] == ["full", "sdh"]
+
+
+def test_a_counter_keeps_a_track_files_tail_unless_a_claim_counter_follows_it(tmp_path: Path) -> None:
+    full = tmp_path / ("A" * (255 - len(".en.AAC.m4a")) + ".en.AAC.m4a")
+    assert unique_path(full, {full}, ".en.AAC").name == "A" * (255 - len(".en.AAC.2.m4a")) + ".en.AAC.2.m4a"
+    claimed = tmp_path / "Example.en.AAC 2.m4a"
+    assert unique_path(claimed, {claimed}, ".en.AAC").name == "Example.en.AAC 2.2.m4a"

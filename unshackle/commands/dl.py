@@ -75,6 +75,7 @@ from unshackle.core.placement import (
     fit_utf8_name,
     output_name_separator,
     place_output,
+    track_file_tail,
     unique_path,
 )
 from unshackle.core.providers.tvdb import SEASON_TYPES
@@ -687,8 +688,12 @@ class dl:
         output_dir: Path,
         target_codec: Subtitle.Codec | None = None,
         source_path: Path | None = None,
+        used: set[Path] | None = None,
     ) -> Path:
-        """Make the sidecar path: {base}.{lang}[.forced][.sdh].{ext}, or `subtitle.file_name_template`.{ext}"""
+        """Make the sidecar path: {base}.{lang}[.forced][.sdh].{ext}, or `subtitle.file_name_template`.{ext}
+
+        A name already in ``used`` gets .2, .3... before its extension, see ``unique_path``.
+        """
         lang_suffix = str(subtitle.language) if subtitle.language else "und"
         forced_suffix = ".forced" if subtitle.forced else ""
         sdh_suffix = ".sdh" if (subtitle.sdh or subtitle.cc) else ""
@@ -698,8 +703,12 @@ class dl:
             extension = source_path.suffix.lstrip(".")
 
         if template := config.subtitle.get("file_name_template"):
-            return output_dir / fit_utf8_name(render_file_stem(template, subtitle, base_filename), f".{extension}")
-        return output_dir / fit_utf8_name(base_filename, f".{lang_suffix}{forced_suffix}{sdh_suffix}.{extension}")
+            tail = ""
+            path = output_dir / fit_utf8_name(render_file_stem(template, subtitle, base_filename), f".{extension}")
+        else:
+            tail = f".{lang_suffix}{forced_suffix}{sdh_suffix}"
+            path = output_dir / fit_utf8_name(base_filename, f"{tail}.{extension}")
+        return path if used is None else unique_path(path, used, tail)
 
     def output_subtitle_sidecars(
         self,
@@ -772,11 +781,8 @@ class dl:
             else:
                 target_codec = Subtitle.Codec.from_mime(sidecar_format)
 
-            sidecar_path = unique_path(
-                self.generate_sidecar_subtitle_path(
-                    subtitle, base_filename, output_dir, target_codec, source_path=source_path
-                ),
-                used,
+            sidecar_path = self.generate_sidecar_subtitle_path(
+                subtitle, base_filename, output_dir, target_codec, source_path=source_path, used=used
             )
 
             placed: Path | None = None
@@ -3066,7 +3072,9 @@ class dl:
                             continue
                         fix_data_reference_indexes(track.path)
                         final_path = unique_path(
-                            placement.track_file(final_dir, track, MediaInfo.parse(track.path)), run_file_names
+                            placement.track_file(final_dir, track, MediaInfo.parse(track.path)),
+                            run_file_names,
+                            track_file_tail(track),
                         )
                         placed = place_output(track.path, final_path, existing_file_policy)
                         if not placed:

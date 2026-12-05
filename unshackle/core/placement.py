@@ -64,16 +64,30 @@ def track_file_stem(track: Any, base: str) -> str:
     return f"{base}{track_file_suffix(track)}"
 
 
-def unique_path(path: Path, used: set[Path]) -> Path:
+def unique_path(path: Path, used: set[Path], tail: str = "") -> Path:
     """``path``, or ``<stem>.2<ext>``, ``<stem>.3<ext>``... when an earlier file of the batch took it, ignoring case,
-    which a case-insensitive filesystem ignores too; records the answer in ``used``."""
+    which a case-insensitive filesystem ignores too; records the answer in ``used``.
+
+    A numbered name over the byte limit loses the end of the stem before ``tail``, as :func:`fit_utf8_name` fits a
+    base name, so ``tail`` (a sidecar's language and flags) stays.
+    """
     taken = {str(p).casefold() for p in used}
     candidate, n = path, 2
+    if not path.stem.endswith(tail):  # a counter Placement.claim added follows the tail
+        tail = ""
+    base = path.stem.removesuffix(tail) if tail else path.stem
     while str(candidate).casefold() in taken:
-        candidate = path.with_name(f"{path.stem}.{n}{path.suffix}")
+        candidate = path.with_name(fit_utf8_name(base, f"{tail}.{n}{path.suffix}"))
         n += 1
     used.add(candidate)
     return candidate
+
+
+def track_file_tail(track: Any) -> str:
+    """The end of a track file's stem that a fitted name keeps: none for a ``subtitle.file_name_template`` name."""
+    if isinstance(track, Subtitle) and config.subtitle.get("file_name_template"):
+        return ""
+    return track_file_suffix(track)
 
 
 def no_mux_extension(track: Any, path: Path, media_info: MediaInfo) -> str:
