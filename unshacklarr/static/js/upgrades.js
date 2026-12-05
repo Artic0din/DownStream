@@ -37,7 +37,7 @@ export function render(root) {
   const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
   const skipped = () => (S?.series || []).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
     .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
-  const never = () => !U.items.length && !U.checked && !U.scan.running;
+  const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !U.scan.errors;
 
   function draw() {
     const sc = U.scan, list = skipped();
