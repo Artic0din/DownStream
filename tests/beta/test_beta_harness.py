@@ -10,7 +10,7 @@ import yaml
 from beta_harness import (API_KEY, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
                           MOVED_DOWNLOADS, NOW, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
-                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, configured,
+                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, ask_audio, configured,
                           connections, jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
 
 
@@ -274,3 +274,16 @@ def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):
     nothing_lost()
     assert "•••" not in (tmp_path / "config.yaml").read_text()
     assert UNSHACKLE_KEY == server.config()["settings"]["unshackle_api_key"]
+
+
+def test_the_navigation_counts_the_audio_questions_waiting(downstream, tmp_path, page):
+    """Downloads' badge (#488): /api/busy counts each audio question until it is answered."""
+    import unshacklarr.sync
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    questions = lambda: page.request.get(f"{server.url}/api/busy").json()["audio_questions"]  # noqa: E731
+    assert questions() == 0
+    first, _ = ask_audio(1003), ask_audio(1004)
+    assert questions() == 2
+    unshacklarr.sync.close_question(first)  # answered: what web.py does with an answer to it
+    assert questions() == 1
