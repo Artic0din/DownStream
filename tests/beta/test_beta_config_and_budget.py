@@ -47,7 +47,7 @@ def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     expect(page.get_by_label("Series", exact=True)).to_have_value(kept.pop(changed))
     page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
     page.get_by_role("button", name="Check").click()
-    expect(page.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
+    expect(page.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: leaves(server.config())[changed] == PASTED_TITLE)
     assert_no_key_lost(server, kept)

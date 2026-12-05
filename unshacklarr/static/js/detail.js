@@ -170,6 +170,7 @@ function detail(root, s, u, watch) {
     if (t?.matches('[data-check]')) busy(t, 'Checking', async () => {
       const ask = { show: u, seriesId: where.id, title: s.title, tvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) };
       const p = await api('/api/probe', ask).catch(e => e);
+      if (!root.isConnected) return LATE;  // left since: another screen is not told of it
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
       say(p instanceof Error ? `Check Failed: ${p.message}` : listed(p.titles));
       return LATE;
@@ -190,7 +191,9 @@ function detail(root, s, u, watch) {
 function setUp(root, s, u) {
   const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, accept: false };
   const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
-  const asked = () => `${st.service} ${st.title.trim()}`;  // what a search or a check was of: an answer to another form is dropped
+  // A search or a check is of the form as it was: once the form changes its answer is not waited for, and its button is as it was
+  let drop = () => {};
+  const answered = asking => Promise.race([asking.catch(e => e), new Promise(done => { drop = () => done(LATE); })]);
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
   const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
@@ -221,11 +224,10 @@ function setUp(root, s, u) {
   form.addEventListener('submit', e => {
     e.preventDefault();
     if (!idle()) return;
-    const of = asked();
     st.query = st.title.trim();
     busy(form.querySelector('.frow .btn'), 'Searching', async () => {
-      const answer = await api('/api/series/search', { show: { service: st.service }, query: st.query }).catch(e => e);
-      if (of !== asked()) return LATE;
+      const answer = await answered(api('/api/series/search', { show: { service: st.service }, query: st.query }));
+      if (answer === LATE) return LATE;
       if (answer instanceof Error) {  // refused: why, under the field; typing takes it back
         form.innerHTML = left(answer.message);
         form.querySelector('input').focus();
@@ -236,6 +238,7 @@ function setUp(root, s, u) {
   root.addEventListener('input', e => {
     if (e.target.name === 'pick') form.querySelector('input').value = e.target.value;
     unmark(form.querySelector('input'));
+    drop();
     const could = checkable();
     st.title = form.querySelector('input').value;
     if (st.probe || could !== checkable()) changed();  // else the results stay as drawn: a redraw would take focus off the one picked
@@ -250,23 +253,20 @@ function setUp(root, s, u) {
         : `<p class="fnote bad">${ic('alert')}${esc(S.unshackle_error)}</p>`);  // Unshackle down: why it lists none
       d.addEventListener('close', () => {
         if (!d.returnValue || d.returnValue === st.service) return;
-        st.service = d.returnValue, st.results = null, changed();
+        st.service = d.returnValue, st.results = null, drop(), changed();
         t.querySelector('.trail').innerHTML = `${on()}${ic('chev', 'chev')}`;
       }, { once: true });
     }
     if (t?.matches('[data-accept]')) st.accept = true, draw();  // else saved as it was: the next check suggests it again
-    if (t?.matches('[data-check]') && idle()) {
-      const of = asked();
-      busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
-        unoops(t.parentElement);
-        const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
-        const p = await api('/api/probe', { show, seriesId: where.id, title: s.title, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }).catch(e => e);
-        if (of !== asked()) return LATE;
-        if (p instanceof Error) oops(t.parentElement, p.message);
-        else st.probe = p, st.accept = false, draw(), say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
-        return LATE;
-      });
-    }
+    if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
+      unoops(t.parentElement);
+      const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
+      const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }));
+      if (p === LATE) return LATE;
+      if (p instanceof Error) oops(t.parentElement, p.message);
+      else st.probe = p, st.accept = false, draw(), say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
+      return LATE;
+    });
     if (t?.matches('[data-save]')) {
       // Accepted: the numbering, stamped with the episode order Sonarr numbers in now (sync.py order_changed) unless episode
       // numbering stays that set-up never showed: its order stays the one to check

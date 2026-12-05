@@ -49,7 +49,8 @@ export function episodesOf(s) {
   return api(`/api/series/${id}/episodes${sonarr ? `?sonarr=${encodeURIComponent(sonarr)}` : ''}`);
 }
 export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
-export const logo = (s, tag) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${s.clearlogo ? img(s.clearlogo, s.title)
+// art: a clearlogo is drawn for a dark stage, so where there is none the name is written
+export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
 export const amb = s => s.fanart || s.poster ? `<div class="amb" aria-hidden="true">${img(s.fanart || s.poster)}</div>` : '';
 
@@ -138,7 +139,7 @@ function feature({ kind, s, c }, next) {
   const e = next?.tvdb === s.tvdbId && next.e;
   const meta = c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}` : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
   return `<section class="stage card feature" aria-labelledby="ft-h"><div class="in">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
-    <div class="copy">${status}${logo(s, 'h2')}${meta ? `<div class="meta">${meta}</div>` : ''}
+    <div class="copy">${status}${logo(s, 'h2', s.fanart)}${meta ? `<div class="meta">${meta}</div>` : ''}
     ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
     ${kind === 'ask' ? '<a class="btn primary" href="#/downloads">Answer</a>' : ''}
     <a class="btn ${kind === 'ask' ? '' : 'primary'}" href="#/series/${s.tvdbId}">Open Series</a></div></div></div></section>`;
