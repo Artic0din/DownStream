@@ -4049,7 +4049,8 @@ def test_other_servers_keep_their_key_hidden_and_ladders_are_checked(tmp_path, m
     assert ladders == [{"name": "Mine", "steps": [{"codec": "HEVC", "range": "DV", "min": 2160, "max": 0}]}]
     assert web.check_ladder_name("off", ladders, "x") == "off" and web.check_ladder_name("", ladders, "x") == ""
     for bad in ([{"name": "A", "steps": []}], [{"name": "A", "steps": [{"codec": "MPEG2"}]}],
-                [{"name": "A", "steps": [{"min": 1080, "max": 720}]}], [{"name": "off", "steps": [{}]}]):
+                [{"name": "A", "steps": [{"min": 1080, "max": 720}]}], [{"name": "off", "steps": [{}]}],
+                [{"name": "series", "steps": [{}]}]):  # "series": another Sonarr's Same as Each Series
         try:
             web.check_ladders(bad)
             raise AssertionError(bad)

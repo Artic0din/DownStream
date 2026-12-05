@@ -1564,6 +1564,8 @@ def check_ladders(given) -> list[dict]:
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
+        if name == sonarr_sync.SAME_AS_SERIES:  # another Sonarr's "Same as each series", not a ladder
+            raise web.HTTPBadRequest(text=f"A quality ladder can’t be named {name}: give it another name")
         if name in {o["name"] for o in out}:
             raise web.HTTPBadRequest(text=f"Two quality ladders are named {name}")
         steps = []
