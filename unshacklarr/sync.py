@@ -921,13 +921,14 @@ def probe_attempt(child: jobs.JobChild, backend_name: str | None = None) -> jobs
     return observe_attempt(record, child.attempt_job_id)
 
 
-def pause_job(batch: str, pause: bool) -> None:
-    """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity."""
+def pause_job(batch: str, pause: bool, reason: jobs.FailureClassification | None = None) -> None:
+    """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity, with why when it
+    paused itself (reason, kept in jobs.json until it is resumed)."""
     with jobs_lock:
         store = job_store()
         job = store.get_job(batch)
         if job and job.state in jobs.ACTIVE_JOB_STATES:
-            store.set_job_paused(batch, pause)
+            store.set_job_paused(batch, pause, reason=reason)
         (paused_jobs.add if pause or pause_all_active else paused_jobs.discard)(batch)
         for card in list(waiting.values()):
             if card.get("batch") == batch:
@@ -936,6 +937,19 @@ def pause_job(batch: str, pause: bool) -> None:
         if pause and batch not in slot_active:  # paused between episodes: its slot goes to the next in line now (else
             release_job(batch, keep_place=True)
         slots.notify_all()
+
+
+def queued_cards() -> list[dict]:
+    """The episodes waiting their turn; those of a job that paused itself say why (pause), as jobs.json has it."""
+    cards = list(waiting.values())
+    held = {card["batch"] for card in cards if card.get("paused") and card.get("batch")}
+    try:
+        reasons = {job.id: {"scope": why.scope, "code": why.code} for job in (job_store().load() if held else ())
+                   if job.id in held and (why := job.pause_reason)}  # Resume takes it away
+    except jobs.JobStoreError as error:  # unreadable: the queue is shown without its reasons
+        print(no_credentials(error), flush=True)
+        reasons = {}
+    return [{**card, "pause": reasons[card["batch"]]} if card.get("paused") and card.get("batch") in reasons else card for card in cards]
 
 
 def job_episodes(episodes: list, batch: str | None):
@@ -975,7 +989,8 @@ def queued_card(ep: dict, show: dict, kind: str, batch: str | None, replace: boo
                 video: dict | None = None, audio: str = "") -> dict:
     """An episode waiting its turn, as Activity shows it until its download starts."""
     return {"id": queued_id((instance() or {}).get("name"), ep["id"]), "series": ep["series"]["title"], "tvdbId": ep["series"]["tvdbId"],
-            "sxxeyy": f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}", "service": season_page(show, ep["seasonNumber"])["service"], "kind": kind,
+            "sxxeyy": f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}", "title": ep.get("title"),
+            "service": season_page(show, ep["seasonNumber"])["service"], "kind": kind,
             "started": datetime.now(timezone.utc).isoformat(), "ended": None, "outcome": "running", "episodeId": ep["id"],
             "step": "queued", "live": {}, "tracks": [], "waiting": True, **({"batch": batch} if batch else {}),
             **({"instance": instance()["name"]} if instance() else {}),
@@ -1937,7 +1952,7 @@ class EpisodeRun:
         self.id = f"{now:%Y%m%d-%H%M%S-%f}-{suffix}"
         self.card = {
             "id": self.id, "series": series + (f" · {instance()['name']}" if instance() else ""),
-            "tvdbId": tvdb, "sxxeyy": sxxeyy,
+            "tvdbId": tvdb, "sxxeyy": sxxeyy, "title": ep.get("title"),  # Sonarr's episode title; none for a direct download
             **({"childId": direct_child.id, "selector": direct_child.request.selector} if direct_child else {}),
             "service": show["service"], "kind": kind, "started": now.isoformat(), "ended": None, "outcome": None,
             "episodeId": ep.get("id"), "serviceEpisode": service_sxxeyy or sxxeyy,
@@ -2084,7 +2099,7 @@ class EpisodeRun:
                 if hold_siblings:
                     paused_jobs.add(batch)
             if hold_siblings:
-                pause_job(batch, True)
+                pause_job(batch, True, failure)
 
     def finish(self, outcome: str, cause: str = "", detail: str = "", *, auth_failed: bool = False) -> None:
         if asked := self.card.pop("prompt", None):  # failed or stopped mid-question: nobody can answer it now
@@ -6150,7 +6165,7 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
 
                 if error and batch and PROXY_DOWN.search(cause or "") and batch not in paused_jobs:
                     # the proxy failed on every try: its job waits for it to be fixed instead of failing all the rest
-                    pause_job(batch, True)
+                    pause_job(batch, True, jobs.FailureClassification("shared", "proxy"))
                     run.say(f"\r\n\x1b[33m{label}: the proxy failed {PROXY_RETRIES + 1} times: the job is paused. Resume it once the proxy works\x1b[0m")
                     notify(settings, "warning", f"Job paused: the proxy failed ({ep['series']['title']})",
                            f"{cause[:200]}\nFix the proxy, then resume the job in Activity and retry this episode.")

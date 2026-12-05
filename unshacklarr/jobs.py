@@ -512,6 +512,7 @@ class DownstreamJob:
     state: JobState
     created_at: datetime
     updated_at: datetime
+    pause_reason: FailureClassification | None = None  # the shared failure it paused itself for, until resumed
 
     def __post_init__(self) -> None:
         _strip_fields(self, id=self.id)
@@ -531,8 +532,12 @@ class DownstreamJob:
         return next((c for c in self.children if unquote(c.request.id.rsplit(":", 1)[-1]) == identifier), None)
 
     def to_dict(self) -> dict[str, object]:
-        return vars(self) | {"request": self.request.to_dict(), "children": [child.to_dict() for child in self.children],
-                             "created_at": self.created_at.isoformat(), "updated_at": self.updated_at.isoformat()}
+        record = vars(self) | {"request": self.request.to_dict(), "children": [child.to_dict() for child in self.children],
+                               "created_at": self.created_at.isoformat(), "updated_at": self.updated_at.isoformat()}
+        record.pop("pause_reason")
+        if self.pause_reason:
+            record["pause_reason"] = asdict(self.pause_reason)
+        return record
 
     @classmethod
     def from_dict(cls, data: object) -> "DownstreamJob":
@@ -540,8 +545,10 @@ class DownstreamJob:
         request = NormalizedJobRequest.from_dict(record["request"])
         children = tuple(map(JobChild.from_dict, _expect(record["children"], list)))
         created, updated = (datetime.fromisoformat(_expect(record[key], str)) for key in ("created_at", "updated_at"))
+        reason = record.get("pause_reason")  # none in a jobs.json written before it was kept
         return cls(_expect(record["schema_version"], int), _expect(record["id"], str), request, children,
-                   _choice(record["state"], JOB_STATES), created, updated)
+                   _choice(record["state"], JOB_STATES), created, updated,
+                   FailureClassification.from_dict(reason) if reason is not None else None)
 
 
 class StoreDocument(NamedTuple):
@@ -704,6 +711,13 @@ def derive_job_state(children: Sequence[JobChild], *, paused: bool = False) -> J
     if states & {"queued", "downloading"}:
         return "running"
     return "paused" if paused else "waiting"
+
+
+def _paused_for(job: DownstreamJob, before: tuple[JobChild, ...]) -> DownstreamJob:
+    """A job paused by the shared failure an episode of it just met keeps that failure as why: the episode's own record
+    of it goes when the episode is retried, and the episodes run out of their listed order once one is."""
+    met = next((child.failure for child, prior in zip(job.children, before) if child.failure_scope == "shared" and child != prior), None)
+    return replace(job, pause_reason=met) if met and job.state == "paused" else job
 
 
 def classify_failure(cause: str = "", *, error_code: str = "", phase: str = "", stage: str = "",
@@ -1106,6 +1120,7 @@ class JobStore:
                 updated = change(job, document)
                 if updated is None:
                     return document
+                updated = _paused_for(updated, job.children)
                 if updated != job:
                     records[index] = replace(updated, updated_at=max(job.updated_at, _utc(now)))
                 held = dict.fromkeys(document.paused_job_ids)
@@ -1301,7 +1316,8 @@ class JobStore:
                         held.pop(job.id, None)
                     elif shared_failure or (job.state == "paused" and not document.paused_all):
                         held[job.id] = None
-                    job = replace(job, children=children, state=state, updated_at=max(job.updated_at, _utc(now)))
+                    job = _paused_for(replace(job, children=children, state=state, updated_at=max(job.updated_at, _utc(now))),
+                                      job.children)
                 records.append(job)
             return document._replace(jobs=tuple(records), paused_job_ids=tuple(held))
 
@@ -1371,12 +1387,16 @@ class JobStore:
 
         return next((job for job in self._update(merge) if job.id == before.id), None)
 
-    def set_job_paused(self, job_id: str, paused: bool, *, now: datetime | None = None) -> DownstreamJob:
+    def set_job_paused(self, job_id: str, paused: bool, *, reason: FailureClassification | None = None,
+                       now: datetime | None = None) -> DownstreamJob:
+        """Pause a job, for the shared failure it pauses itself for (reason) or by hand, or resume it. Resuming, or a
+        pause by hand of a job that runs, takes the why away; a job paused already keeps its own."""
         def change(job: DownstreamJob, document: StoreDocument) -> DownstreamJob:
             if job.state not in ACTIVE_JOB_STATES:
                 return job
             state = ("paused" if paused else derive_job_state(job.children, paused=document.paused_all))
-            return replace(job, state=state)
+            why = (reason or (job.pause_reason if job.state == "paused" else None)) if paused else None
+            return replace(job, state=state, pause_reason=why)
 
         return self._change_job(job_id, change, now, paused=paused)
 
@@ -1396,9 +1416,9 @@ class JobStore:
             records = []
             for job in document.jobs:
                 if job.state in ACTIVE_JOB_STATES:
-                    state = derive_job_state(job.children, paused=paused)
-                    if job.state != state:
-                        job = replace(job, state=state, updated_at=max(job.updated_at, _utc(now)))
+                    state, why = derive_job_state(job.children, paused=paused), job.pause_reason if paused else None
+                    if (job.state, job.pause_reason) != (state, why):
+                        job = replace(job, state=state, pause_reason=why, updated_at=max(job.updated_at, _utc(now)))
                 records.append(job)
             return document._replace(jobs=tuple(records), paused_all=paused,
                                      paused_job_ids=document.paused_job_ids if paused else ())

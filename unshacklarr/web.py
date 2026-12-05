@@ -7574,7 +7574,7 @@ def run_cards() -> list[dict]:
     """Download attempts, newest first; one without an end that no run follows was cut off."""
     cards = [card if card.get("ended") else {**card, "outcome": "running" if card["id"] in sonarr_sync.EpisodeRun.active else "interrupted"}
              for card in cards_on_disk()]
-    return list(sonarr_sync.waiting.values()) + cards  # picked with others, waiting their turn
+    return sonarr_sync.queued_cards() + cards  # picked with others, waiting their turn
 
 
 _RUN_CARDS_IMPL = run_cards
