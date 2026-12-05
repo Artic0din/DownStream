@@ -15,8 +15,8 @@ export const LATE = Symbol('late');  // what work returns when it drew nothing n
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads', 'down'],
   ['#/services', 'Services', 'key'], ['#/settings', 'Settings', 'gear']];
 // Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
-const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/downloads$/, 'Downloads', 'downloads.js'],
-  [/^#\/services$/, 'Services', 'services.js'], [/^#\/settings$/, 'Settings', 'settings.js']];
+const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
+  [/^#\/downloads$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'], [/^#\/settings$/, 'Settings', 'settings.js']];
 
 /* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -27,12 +27,13 @@ export const activation = msg => ({ text: msg.split('\n')[0], url: (msg.match(/^
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2><p>${esc(text)}</p>${action}</div>`;
 let uid = 0;
-// A real input with its visible label; its error, or else its note, is linked to it
-export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '' } = {}) {
+// A real input with its visible label, and a control beside it (trail); its error, or else its note, is linked to it
+export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '', trail = '' } = {}) {
   const id = `f${++uid}`;
   const sub = err ? `<p class="fnote bad" id="${id}n">${ic('alert')}${esc(err)}</p>` : note ? `<p class="fnote" id="${id}n">${esc(note)}</p>` : '';
-  return `<div class="fcell"><label for="${id}">${esc(label)}</label><input class="field" id="${id}" name="${name}" type="${type}"
-    value="${esc(value)}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}>${sub}</div>`;
+  const input = `<input class="field" id="${id}" name="${name}" type="${type}"
+    value="${esc(value)}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}>`;
+  return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
 const MARK = `<div class="mark" aria-hidden="true">${ic('mark')}</div>`;
@@ -113,11 +114,11 @@ function show(update) {
 }
 
 // An edit takes back its field's error
-function unmark(el) {
+export function unmark(el) {
   if (!el.getAttribute('aria-invalid')) return;
   el.removeAttribute('aria-invalid');
   el.removeAttribute('aria-describedby');
-  el.parentElement.querySelector('.fnote.bad')?.remove();
+  el.closest('.fcell')?.querySelector('.fnote.bad')?.remove();
 }
 
 // Sign-in and set-up: one form on a dark stage. submit handles its primary button, act its other buttons (data-act),
