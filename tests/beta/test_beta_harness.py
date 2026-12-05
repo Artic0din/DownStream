@@ -3,13 +3,15 @@
 Each test drives the backend endpoints a pending path of test_beta_core_paths.py (or the config round trip) clicks
 through, and asserts the same server effect: what a pending test waits on is shown possible with these fakes.
 """
+from datetime import datetime, timedelta, timezone
+
 import yaml
 
 from beta_harness import (API_KEY, AUDIO, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
-                          MOVED_DOWNLOADS, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
+                          MOVED_DOWNLOADS, NOW, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
-                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, ask_audio, configured, connections,
-                          jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
+                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, ask_audio, configured,
+                          connections, jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
@@ -84,6 +86,31 @@ def test_path_3_series(downstream, tmp_path, page):
     assert (managed["service"], managed["title"], managed["season_map"]) == ("ATVP", long_field["title"], {1: 2})
     assert save_config(page, server.url, {"series:900001": None}).ok  # Stop Managing
     assert 900001 not in server.config()["series"]
+
+
+def test_where_to_watch_through_the_api(downstream, tmp_path, page):
+    """#489: what the Set-Up's Where to Watch shows (found, a brand, none, refused) and its region, from the fake TMDB."""
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    address = "https://tv.apple.com/show/the-long-field"
+    server.tmdb.rows[990002] = [("Stream", address, "Apple TV Plus"),
+                                ("Stream", "https://www.primevideo.com/detail/x", "Disney Plus Amazon Channel")]
+    server.unshackle.unsearchable.add("DSNP")
+    found = page.request.get(f"{server.url}/api/suggest/990002?network=").json()
+    assert [(l["service"], l["url"], l["site"], l["section"]) for l in found["links"]] == [("ATVP", address, "tv.apple.com", "stream")]
+    assert found["brands"] == ["DSNP"]  # a Channel's brand: no link, its service offered to find it by hand
+    assert server.tmdb.asked == [(990002, "US")]  # the country's page, from the fake: not TMDB
+
+    none = page.request.get(f"{server.url}/api/suggest/990001").json()
+    assert none == {"links": [], "brands": [], "checked": none["checked"]}  # none listed
+    assert datetime.now(timezone.utc) - datetime.fromisoformat(none["checked"]) < timedelta(minutes=1)  # asked just now
+    server.tmdb.refused[990003] = 503  # a series never asked about: nothing kept to fall back on
+    r = page.request.get(f"{server.url}/api/suggest/990003")
+    assert (r.status, r.text()) == (502, "TMDB answered 503")
+
+    assert save_config(page, server.url, {"tmdb_countries": ["AU"]}).ok  # the Region sheet's save
+    assert page.request.get(f"{server.url}/api/suggest/990002").json()["links"][0]["url"] == address
+    assert server.tmdb.asked[-1] == (990002, "AU")  # asked again for the new country
 
 
 def test_path_5_downloads(downstream, tmp_path, page):
@@ -225,6 +252,26 @@ def test_path_7_settings(downstream, tmp_path, page):
     assert 900001 not in yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"]
     assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
     assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
+
+
+def test_path_schedule(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    airing_this_week(server.sonarr)
+    server.log_in(page)
+    start = (NOW - timedelta(days=2)).date().isoformat()  # the page asks from two days before its week, for 24 days
+    week = page.request.get(f"{server.url}/api/calendar?start={start}&days=24").json()
+    found = {(e["series"], e["sxxeyy"]): e for e in week}
+    assert found["Harbor Lights", "S01E06"]["managed"] and not found["Harbor Lights", "S01E06"]["hasFile"]  # Up Next
+    assert not found["The Long Field", "S01E06"]["managed"]  # Not Managed
+    assert found["Harbor Lights", "S01E07"]["finale"] == "season"
+    late = page.request.get(f"{server.url}/api/schedule").json()
+    assert late["nextSync"] and [(e["series"], e["sxxeyy"], e["run"]) for e in late["missing"]] == [("Harbor Lights", "S01E04", None)]
+
+    r = page.request.post(f"{server.url}/api/hidden", data={"tvdbId": 900002, "hidden": True}, headers=HEADERS)
+    assert (r.ok, r.json(), server.config()["hidden_series"]) == (True, [900002], [900002])  # saved at once
+    assert page.request.get(f"{server.url}/api/state").json()["config"]["hidden_series"] == [900002]  # what the page reads
+    r = page.request.post(f"{server.url}/api/hidden", data={"tvdbId": 900002, "hidden": False}, headers=HEADERS)
+    assert (r.ok, server.config()["hidden_series"]) == (True, [])
 
 
 def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):

@@ -38,6 +38,8 @@ Every change worth knowing, newest first. The format follows
   its series listed, and the tracks of its latest episode asked for, through Unshackle only (no download, no licence).
   A stage that fails is told once in the bell, and again when it recovers; a stale sign-in shows as a sign-in failure.
   The last result of each service is in Settings › Services, which also has Check now. (#319)
+- Added Where to Watch to a series' Set-Up in the new interface: the services TMDB lists it on in your countries, each
+  with Use, which fills in the service and its address, and a Region sheet to choose the countries. (#489)
 
 **💾 Saving**
 - **Discard unsaved changes.** The bar at the bottom has a Discard changes button next to Save changes: it puts the
@@ -83,6 +85,9 @@ Every change worth knowing, newest first. The format follows
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
   the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
   folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
+- **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
+  and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
+  and the series hidden from the Schedule, shown again with one switch. (#460)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)

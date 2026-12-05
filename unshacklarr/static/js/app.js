@@ -19,8 +19,8 @@ const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', '
 // Its named groups are the screen's params. A screen not built yet opens the shell's Can't Load.
 const ROUTES = [
   [/^#\/series$/, 'Series', 'series.js'],
-  [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
-  [/^#\/schedule$/, 'Schedule', 'schedule.js'],
+  [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js', 'detail.css'],
+  [/^#\/schedule$/, 'Schedule', 'schedule.js', 'schedule.css'],
   [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'],
   [/^#\/downloads\/catchup$/, 'Catch-Up', 'catchup.js', 'catchup.css'],
   [/^#\/downloads\/upgrades$/, 'Upgrades', 'upgrades.js', 'upgrades.css'],
