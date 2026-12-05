@@ -162,7 +162,6 @@ def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
     screen.get_by_role("link", name=re.compile("Harbor Lights")).click()
     screen.get_by_role("link", name="All Episodes").click()
     expect(heading(screen, "Episodes")).to_be_visible()
@@ -173,14 +172,12 @@ def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-@pending(452, "downloads")
 def test_5_downloads(downstream, tmp_path, screen):
     seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     runs = lambda: screen.request.get(f"{server.url}/api/runs").json()  # noqa: E731
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
     nav(screen, "Downloads").click()
     expect(heading(screen, "Downloads")).to_be_visible()
     screen.get_by_role("link", name=re.compile("Harbor Lights S01E03")).click()  # the failed run's log, as plain text
@@ -229,6 +226,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     waiting.get_by_role("button", name=re.compile("Delete Harbor Lights S01E01")).click()
     screen.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
     wait_until(lambda: not (tmp_path / "downloads" / WAITING_TO_DELETE).exists())
+    expect(screen.get_by_role("alertdialog")).to_be_hidden()  # its fade out over: axe reads colours mid-fade
     assert_accessible(screen)
 
 

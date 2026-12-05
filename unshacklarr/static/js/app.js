@@ -15,7 +15,7 @@ export const LATE = Symbol('late');  // what work returns when it drew nothing n
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads', 'down'],
   ['#/services', 'Services', 'key'], ['#/settings', 'Settings', 'gear']];
 // Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
-const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/downloads$/, 'Downloads', 'downloads.js'],
+const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'],
   [/^#\/services$/, 'Services', 'services.js'], [/^#\/settings$/, 'Settings', 'settings.js']];
 
 /* ---------- Markup ---------- */
