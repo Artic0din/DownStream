@@ -54,7 +54,9 @@ Every change worth knowing, newest first. The format follows
 
 - **Services and Settings in the new web interface.** Services shows each service a managed series uses, how its last
   check went, its cookies and its sign-in, with a device approval's link and code. Settings holds the Sonarr and
-  Unshackle connections with their tests, every folder, the password, the API key, and backups. (#453)
+  Unshackle connections with their tests, every folder, the password, the API key, and backups. A service a series
+  only falls back to has its card too, and its expiring cookies are warned of. Settings opens while Sonarr is down, so
+  its address can be put right. (#453)
 - **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
   wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
   and Settings follow in their own changes. (#449)
