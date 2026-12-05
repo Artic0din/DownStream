@@ -90,7 +90,7 @@ const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log
 const historyRows = (history, open) => history.map(h => {
   const [icon, cls, text] = out(h), sel = h.id === open, retry = again(h);
   return `<div class="cell hrow ${sel ? 'sel' : ''}" data-key="h:${esc(h.id)}">${glyph(`${cls} lg`, icon)}<a class="t"
-    href="#/downloads${sel ? '' : `/log/${esc(h.id)}`}" ${sel ? 'aria-current="true"' : ''}>${esc(h.series)}
+    href="#/downloads/log/${esc(h.id)}" ${sel ? 'aria-current="true"' : ''}>${esc(h.series)}
     <span class="s ${cls === 'bad' ? 'bad' : ''} clamp2">${esc(h.sxxeyy)} · ${esc(text(h))}</span></a><div class="trail">${retry && !sel
     ? retryButton(h) : `<span class="num">${when(h.ended || h.started)}</span>`}${ic('chev', 'chev')}</div>${note(`h:${h.id}`)}</div>${sel
     ? `<div class="logp" data-key="l:${esc(h.id)}">${retry ? `<div class="acts">${retryButton(h)}</div>` : ''}${logBox(h)}</div>` : ''}`;
@@ -235,12 +235,15 @@ function closeLog() {
 }
 
 /* ---------- The server ---------- */
-// The refresh out (a new object each: one asked before the screen was left, a session that ended say, is never the
-// latest), another asked meanwhile, a sync asked for and not yet answered, and the timer that takes Synced away
-let asking = null, rerun = false, posting = false, syncedTimer = 0;
-async function refresh() {
-  if (asking) return void (rerun = true);
-  const mine = asking = {}, latest = () => asking === mine;
+// The read out (one asked before the screen was left, a session that ended say, is never the latest), the one asked
+// for meanwhile, which runs after it, a sync asked for and not yet answered, and the timer that takes Synced away
+let asking = null, rerun = null, posting = false, syncedTimer = 0;
+function refresh() {  // ends once the screen shows what the server says now
+  if (asking) return rerun ??= asking.then(() => { rerun = null; return root && refresh(); });
+  const mine = asking = read(() => asking === mine).finally(() => { if (asking === mine) asking = null; });
+  return mine;
+}
+async function read(latest) {
   try {
     const [runs, busyNow, waiting] = await Promise.all([api('/api/runs'), api('/api/busy'), api('/api/leftovers'),
       api('/api/log').then(log => latest() && syncState(log))]);  // a sync shows as soon as its answer comes
@@ -251,18 +254,14 @@ async function refresh() {
     if (!latest()) return;
     S.err.load = e.message;  // shown under the heading, or as the whole screen while nothing has loaded
   }
-  asking = null;
   draw();
-  if (rerun) {
-    rerun = false;
-    refresh();
-  }
 }
 // Syncing while /api/log says so, then Synced for 2 s; not decided while a press of Sync Now waits for its answer
 function syncState(log) {
   if (posting || S.syncing === log.running) return;
   if (S.syncing) {
     S.synced = true;
+    say('Synced');
     clearTimeout(syncedTimer);
     syncedTimer = setTimeout(() => { S.synced = false; draw(); }, 2000);
   }
@@ -272,12 +271,12 @@ function syncState(log) {
 // One action of a row or a card: its button busy meanwhile, and the server's words under it when refused. A row still
 // there afterwards (the same question asked again, a job held by Pause All, a refresh refused) gives its button back.
 const act = (button, label, key, call) => busy(button, label, async () => {
-  try {
-    await call();
-  } catch (e) {
-    S.err[key] = e.message;
+  const visit = root, error = await call().then(() => null, e => e);
+  if (root !== visit) return LATE;  // the screen was left before the answer came, opened again or not: nothing to say or keep
+  if (error) {
+    S.err[key] = error.message;
     draw();
-    say(e.message);
+    say(error.message);
     return LATE;
   }
   delete S.err[key];
@@ -285,25 +284,30 @@ const act = (button, label, key, call) => busy(button, label, async () => {
   if (button.isConnected) return LATE;
 });
 async function sync() {
+  const visit = root;
   delete S.err.sync;
   posting = S.syncing = true;  // from the press: a second press asks for nothing
   draw();
   // 409: one is running already, which is what was asked for. Any answer, or none, is checked against /api/log.
   const error = await api('/api/sync', {}).then(() => null, e => e.status === 409 ? null : e);
+  if (root !== visit) return;
   posting = false;
+  asking = null;  // a read asked before the sync was says nothing of it: not that it is over
   S.syncing = !error;
-  if (error) S.err.sync = error.message;
-  await refresh();
+  await refresh();  // Synced, said there, when it is over already
+  if (root !== visit || !S.syncing && !error) return;
+  if (!S.syncing) S.err.sync = error.message;  // shown only now: the answer lost, it can be running after all
   draw();
-  say(S.syncing ? 'Syncing' : S.err.sync);
+  say(S.syncing ? 'Syncing' : error.message);
 }
 function onClick(e) {
   const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {};
   // wide: the run's log opens or closes under its row, in place, and the address follows; a modified click opens a tab
   if (link && !narrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
-    history.replaceState(null, '', link.hash);
-    params = { run: link.hash.split('/log/')[1] };
+    const run = link.hash.split('/log/')[1], open = run !== params.run;  // the open row's click closes it
+    history.replaceState(null, '', open ? link.hash : '#/downloads');
+    params = open ? { run } : {};
     draw();
     return link.focus({ preventScroll: true });
   }
@@ -345,11 +349,12 @@ export function render(main, p) {
   const tick = setInterval(() => (S.syncing || S.live.length) && refresh(), 5000);  // approvals and a sync's end have no stream
   return () => {
     root = null;
-    asking = null;  // what is still out is not the next visit's: it asks afresh
-    rerun = posting = false;
+    asking = rerun = null;  // what is still out is not the next visit's: it asks afresh
+    posting = false;
+    S.err = {};
     if (S.state !== true) S.state = null;
     clearTimeout(syncedTimer);
-    S.synced = false;
+    S.syncing = S.synced = false;  // the next visit asks /api/log: a sync asked for here may never have started
     stopLive();
     clearInterval(tick);
     closeLog();

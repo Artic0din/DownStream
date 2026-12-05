@@ -350,7 +350,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .stage .copy > * + * { margin-top: var(--s2); }
 .stage .copy > :is(form, .acts) { margin-top: var(--s4); text-shadow: none; }
 .acts { display: flex; flex-wrap: wrap; gap: var(--s3); }
-.ask + .ask { margin-top: var(--s4); }
+.ask { margin-top: var(--s2); } .ask + .ask { margin-top: var(--s4); }
 .ask .who { display: flex; align-items: center; gap: 8px; font: 700 var(--t-foot)/1.2 var(--font); color: var(--warn); }
 .ask .ttl { font: 600 var(--t-foot)/1.3 var(--font); color: var(--label-2); }
 .ask .ttl b { color: var(--label); font-weight: 700; }
@@ -405,7 +405,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .btnrow { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); }
 @container main (min-width: 760px) {
   .dl { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.9fr); gap: var(--s7); align-items: start; }
-  .dl > div > :first-child, .dl > div > :first-child > .sec:first-child { margin-top: 0; }
+  .dl > div > :first-child, .dl > div > :first-child > :is(.sec, .ask):first-child { margin-top: 0; }
   .job { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--s4); }
   .job.small { grid-template-columns: 112px minmax(0, 1fr) auto; }
 }
