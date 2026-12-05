@@ -14,6 +14,7 @@ import requests
 import yaml
 from aiohttp import web as aioweb
 from playwright.sync_api import Page, expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import beta_harness as harness
 import unshacklarr.backend
@@ -52,9 +53,12 @@ class Server:
 
     def log_in(self, page: Page) -> None:
         """Signed in through the API: the browser context keeps the session cookie."""
-        r = page.request.post(f"{self.url}/api/login", data=json.dumps({"password": harness.PASSWORD}),
-                              headers={"X-Unshackle": "1", "Content-Type": "application/json"})
-        if not r.ok:  # not an assert: the xfail of a path not built yet must not hide a login that broke
+        try:  # not an assert, nor Playwright's timeout: the xfail of a path not built yet must not hide a login that broke
+            r = page.request.post(f"{self.url}/api/login", data=json.dumps({"password": harness.PASSWORD}),
+                                  headers={"X-Unshackle": "1", "Content-Type": "application/json"})
+        except PlaywrightTimeoutError as error:
+            raise RuntimeError(str(error)) from error
+        if not r.ok:
             raise RuntimeError(r.text())
 
 
@@ -98,7 +102,7 @@ def downstream(tmp_path, monkeypatch):
             monkeypatch.delenv(name, raising=False)
         for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
-        sonarr, unshackle = harness.FakeSonarr(), harness.FakeUnshackle()
+        sonarr, unshackle = harness.FakeSonarr(tmp_path / "downloads"), harness.FakeUnshackle()
         monkeypatch.setattr(requests.Session, "request", sonarr.request)
         monkeypatch.setattr(unshacklarr.backend.Unshackle, "call", unshackle.call)
         importlib.reload(unshacklarr.sync)
@@ -118,9 +122,19 @@ def downstream(tmp_path, monkeypatch):
         return servers[-1]
 
     def idle(server: Server) -> bool:
+        sync = unshacklarr.sync
+        for card_id in list(sync.waiting):  # what a test left queued is taken out, not started
+            sync.take_out(card_id)
+        sync.stop_waiting_runs(list(sync.EpisodeRun.active))  # a run already off the queue, held by a pause, ends there
+        if sync.pause_all_active:  # else the resume below would pause each job again
+            sync.resume_all()
+        for batch in list(sync.paused_jobs):  # a job left paused would hold its thread for good: the app's own resume
+            sync.pause_job(batch, False)      # wakes what waits on the pause
         for job in server.unshackle.jobs.values():
             job["status"] = "cancelled"
-        return not (server.web.running() or unshacklarr.sync.running_jobs or unshacklarr.sync.EpisodeRun.active)
+        return not (server.web.running() or any(thread.is_alive() for thread in server.web.sync_threads)
+                    or sync.running_jobs or sync.EpisodeRun.active
+                    or server.web.servicecheck.state()["running"])  # servicecheck is not loaded again each test
 
     yield start
     for server in servers:  # a download left running would write its end into the next test's data folder

@@ -1,44 +1,254 @@
-"""The harness itself, on the UI there is today: it passes now, so a broken harness can't hide behind the xfails."""
-from beta_harness import FAILED_RUN, JOB_PROMPT, SIGN_IN_PROMPT, WAITING_FOLDER, configured, seed_downloads, wait_until
+"""The harness itself, on the UI there is today: it passes now, so a broken harness can't hide behind the xfails.
 
-HEADERS = {"X-Unshackle": "1"}
+Each test drives the backend endpoints a pending path of test_beta_core_paths.py (or the config round trip) clicks
+through, and asserts the same server effect: what a pending test waits on is shown possible with these fakes.
+"""
+import yaml
+
+from beta_harness import (API_KEY, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
+                          MOVED_DOWNLOADS, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
+                          SONARR_URL,
+                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, configured, connections,
+                          jobs_for, leaves, rich, save_config, seed_downloads, wait_until)
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
-    seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(page)
     state = page.request.get(f"{server.url}/api/state").json()
     assert {s["title"] for s in state["series"]} >= {"Harbor Lights", "The Long Field"}  # from the fake Sonarr
 
-    assert FAILED_RUN in {run["id"] for run in page.request.get(f"{server.url}/api/runs").json()}
-    assert WAITING_FOLDER in {item["folder"] for item in page.request.get(f"{server.url}/api/leftovers").json()["items"]}
-
-    # a download reaches the fake Unshackle, asks its question, takes the answer and stops
+    # path 4: the Episodes screen lists the series' episodes, and its download reaches the fake Unshackle for the one asked
+    r = page.request.get(f"{server.url}/api/series/1/episodes")
+    assert r.ok and "1003" in r.text(), r.text()
     r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003]}, headers=HEADERS)
     assert r.ok, r.text()
-    asking = lambda: [run for run in page.request.get(f"{server.url}/api/runs").json()
-                      if (run.get("prompt") or {}).get("text") == JOB_PROMPT]
-    wait_until(asking, 15)
-    assert [job["wanted"] for job in server.unshackle.jobs.values()] == [["S01E03"]]  # the episode asked for
-    run = asking()[0]
-    assert page.request.post(f"{server.url}/api/runs/{run['id']}/input", data={"response": "123456"}, headers=HEADERS).ok
-    wait_until(lambda: "123456" in server.unshackle.answers)
-    assert page.request.post(f"{server.url}/api/runs/{run['id']}/stop", headers=HEADERS).ok
-    wait_until(lambda: all(job["status"] == "cancelled" for job in server.unshackle.jobs.values()), 15)
-
-    # a sign-in waits on its question, takes the answer, and is cancelled
-    sign_in = f"{server.url}/api/unshackle/authentication/ATVP"  # a service with a series set up
-    assert page.request.post(sign_in, data={}, headers=HEADERS).ok
-    setups = lambda: page.request.get(f"{server.url}/api/busy").json()["authentication_setups"]
-    wait_until(lambda: [setup for setup in setups() if setup.get("prompt") == SIGN_IN_PROMPT])  # as the app relays it
-    r = page.request.post(f"{sign_in}/input", data={"response": "654321"}, headers=HEADERS)
-    assert r.ok, r.text()
-    assert "654321" in server.unshackle.answers
-    assert page.request.delete(sign_in, data={}, headers=HEADERS).ok
-    wait_until(lambda: not server.unshackle.sessions)
+    wait_until(lambda: jobs_for(server, "S01E03"), 15)
 
     assert page.goto(server.url).ok  # the page itself, in a real browser
     with page.expect_event("requestfailed") as failed:
         page.evaluate("fetch('http://example.test/').catch(() => 0)")
     assert failed.value.failure == "net::ERR_FAILED"  # refused by the harness, not looked up on the network
+
+
+def test_path_1_and_2_setup_and_sign_in(downstream, page):
+    server = downstream(env={"SONARR_URL": SONARR_URL, "UNSHACKLE_URL": UNSHACKLE_URL})
+    first = page.request.get(f"{server.url}/api/session").json()
+    assert (first["configured"], first["logged_in"]) == (False, False)  # the setup first
+    r = page.request.post(f"{server.url}/api/sonarr/test", headers=HEADERS,
+                          data={"setup_code": SETUP_CODE, "sonarr_url": SONARR_URL, "sonarr_api_key": SONARR_KEY})
+    assert r.ok, r.text()  # Connected, before there is a password
+    found = page.request.post(f"{server.url}/api/setup/found", data={"setup_code": SETUP_CODE}, headers=HEADERS).json()
+    assert (found["sonarr_url"], found["unshackle_url"]) == (SONARR_URL, UNSHACKLE_URL)  # prefilled
+    r = page.request.post(f"{server.url}/api/setup", headers=HEADERS, data={
+        "setup_code": SETUP_CODE, "password": PASSWORD, **CONNECTIONS})
+    assert r.ok, r.text()
+    assert server.config()["auth"]["password"]
+    assert connections(server) == CONNECTIONS
+
+    assert page.request.post(f"{server.url}/api/logout", headers=HEADERS).ok
+    wrong = page.request.post(f"{server.url}/api/login", data={"password": "wrong"}, headers=HEADERS)
+    assert (wrong.status, wrong.text()) == (401, "Wrong password")
+    server.log_in(page)
+    assert page.request.get(f"{server.url}/api/state").ok
+    page.context.clear_cookies()  # an expired session: refused, so the page goes back to Sign In
+    assert page.request.get(f"{server.url}/api/state").status == 401
+
+
+def test_path_1_setup_restores_a_backup(downstream, tmp_path, page):
+    server = downstream(backup=configured(tmp_path))
+    saved = page.request.post(f"{server.url}/api/setup/backups", data={"setup_code": SETUP_CODE}, headers=HEADERS).json()
+    r = page.request.post(f"{server.url}/api/setup/restore", headers=HEADERS,
+                          data={"setup_code": SETUP_CODE, "password": PASSWORD, "name": saved["saved"][0]["name"]})
+    assert r.ok, r.text()
+    assert 900001 in server.config()["series"]
+    assert connections(server) == CONNECTIONS
+
+
+def test_path_3_series(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    long_field = {"service": "ATVP", "title": "https://tv.apple.com/show/the-long-field"}
+    r = page.request.post(f"{server.url}/api/series/search", headers=HEADERS,
+                          data={"show": {"service": "ATVP"}, "query": "The Long Field"})
+    assert r.ok and long_field["title"] in r.text(), r.text()  # the result the page offers to pick
+    r = page.request.post(f"{server.url}/api/probe", headers=HEADERS,
+                          data={"show": long_field, "seriesId": 2, "title": "The Long Field", "tvdbId": 900002})
+    assert r.ok, r.text()
+    found = r.json()
+    assert (found["count"], found["season_map"]) == (4, {"1": 2})  # the service numbers Sonarr's season 1 as 2
+
+    r = save_config(page, server.url, {"series:900002": {**long_field, "season_map": found["season_map"]}})
+    assert r.ok, r.text()
+    managed = server.config()["series"][900002]
+    assert (managed["service"], managed["title"], managed["season_map"]) == ("ATVP", long_field["title"], {1: 2})
+    assert save_config(page, server.url, {"series:900001": None}).ok  # Stop Managing
+    assert 900001 not in server.config()["series"]
+
+
+def test_path_5_downloads(downstream, tmp_path, page):
+    seed_downloads(tmp_path)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    runs = lambda: page.request.get(f"{server.url}/api/runs").json()  # noqa: E731
+
+    # a run's log, as the page reads it: raw, ANSI and bare \r and all (the page reduces it to plain text)
+    page.goto(f"{server.url}/health")  # the terminal answers pages of the app's own origin only
+    raw = page.evaluate("""run => new Promise((done, failed) => {
+        const ws = new WebSocket(`ws://${location.host}/api/terminal?run=${run}`), text = new TextDecoder(), got = [];
+        ws.binaryType = "arraybuffer";
+        ws.onmessage = e => got.push(text.decode(e.data, {stream: true}));
+        ws.onclose = () => done(got.join(""));
+        ws.onerror = failed;
+    })""", FAILED_RUN)
+    assert raw == FAILED_LOG
+
+    # Sync Now takes the episode aired within auto_days, S01E04: answer its question, then stop it
+    assert page.request.post(f"{server.url}/api/sync", headers=HEADERS).ok
+    asking = lambda: [run for run in runs() if (run.get("prompt") or {}).get("text") == JOB_PROMPT]  # noqa: E731
+    wait_until(asking, 15)
+    assert [job["wanted"] for job in server.unshackle.jobs.values()] == [["S01E04"]]
+    run = asking()[0]
+    assert page.request.post(f"{server.url}/api/runs/{run['id']}/input", data={"response": "123456"}, headers=HEADERS).ok
+    wait_until(lambda: "123456" in server.unshackle.answers)
+    assert page.request.post(f"{server.url}/api/runs/{run['id']}/stop", headers=HEADERS).ok
+    wait_until(lambda: [job["status"] for job in server.unshackle.jobs.values()] == ["cancelled"], 15)
+    wait_until(lambda: not [run for run in runs() if run["outcome"] == "running"], 15)
+    assert FAILED_RUN in {run["id"] for run in runs()}  # still in the history for its Retry: a run's end clears old ones
+
+    # Retry the failed S01E03: a job of its own, live alone; then stopped
+    r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003], "retry": True}, headers=HEADERS)
+    assert r.ok, r.text()
+    wait_until(lambda: jobs_for(server, "S01E03"), 15)
+    run = next(run for run in runs() if run["sxxeyy"] == "S01E03" and run["outcome"] == "running")
+    assert page.request.post(f"{server.url}/api/runs/{run['id']}/stop", headers=HEADERS).ok
+    wait_until(lambda: all(job["status"] == "cancelled" for job in server.unshackle.jobs.values()), 15)
+    wait_until(lambda: not [run for run in runs() if run["outcome"] == "running"], 15)  # its job over too
+
+    # a job of two episodes, paused as the backend pauses one itself: it shows on the episode it holds back (a
+    # running one carries no pause), which does not start when the running one ends, and does once resumed
+    r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS)
+    assert r.ok, r.text()
+    batch = r.json()["job_id"]
+    wait_until(lambda: len(jobs_for(server, "S01E03")) == 2, 15)
+    paused = lambda: [c["sxxeyy"] for c in runs() if c.get("batch") == batch and c.get("waiting") and c.get("paused")]  # noqa: E731
+    assert not paused()
+    r = page.request.post(f"{server.url}/api/jobs/{batch}/pause", headers=HEADERS)
+    assert (r.ok, r.json()) == (True, {"paused": True})
+    assert paused() == ["S01E04"]
+    run = next(run for run in runs() if run["sxxeyy"] == "S01E03" and run["outcome"] == "running")
+    assert page.request.post(f"{server.url}/api/runs/{run['id']}/stop", headers=HEADERS).ok
+    wait_until(lambda: jobs_for(server, "S01E03")[-1]["status"] == "cancelled", 15)
+    wait_until(lambda: not [run for run in runs() if run["sxxeyy"] == "S01E03" and run["outcome"] == "running"], 15)
+    held = len(jobs_for(server, "S01E04"))
+    assert paused() == ["S01E04"]  # still held back
+    r = page.request.post(f"{server.url}/api/jobs/{batch}/resume", headers=HEADERS)
+    assert (r.ok, r.json()) == (True, {"paused": False})
+    wait_until(lambda: len(jobs_for(server, "S01E04")) == held + 1, 15)  # the held episode downloads
+    assert not paused()
+
+    # what waits in the downloads folder: one imported into Sonarr, one deleted
+    left = page.request.get(f"{server.url}/api/leftovers").json()["items"]
+    assert {(item["folder"], item["series"]) for item in left} == {  # named, as the buttons of path 5 name them
+        (WAITING_TO_IMPORT, "Harbor Lights"), (WAITING_TO_DELETE, "Harbor Lights")}
+    r = page.request.post(f"{server.url}/api/leftovers/import", data={"folder": WAITING_TO_IMPORT}, headers=HEADERS)
+    assert r.ok, r.text()
+    assert not (tmp_path / "downloads" / WAITING_TO_IMPORT).exists()
+    assert 1002 in server.sonarr.files  # Sonarr's S01E02 has the imported file
+    assert (server.sonarr.imports[-1]["name"], server.sonarr.imports[-1]["importMode"]) == ("ManualImport", "move")
+    assert server.sonarr.imports[-1]["files"][0]["path"] == f"{SONARR_DOWNLOADS}/{WAITING_TO_IMPORT}/Harbor.Lights.S01E02.1080p.WEB-DL.mkv"
+    assert page.request.post(f"{server.url}/api/leftovers/delete", data={"folder": WAITING_TO_DELETE}, headers=HEADERS).ok
+    assert not (tmp_path / "downloads" / WAITING_TO_DELETE).exists()
+
+
+def test_path_6_services(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    cookie = ".tv.apple.com\tTRUE\t/\tTRUE\t2000000000\tsession\tbeta\n"
+    r = page.request.post(f"{server.url}/api/cookies", data={"service": "ATVP", "profile": "", "text": cookie}, headers=HEADERS)
+    assert r.ok, r.text()
+    assert list((tmp_path / "cookies").glob("*.txt"))
+    assert page.request.post(f"{server.url}/api/cookies/delete", data={"service": "ATVP", "profile": ""}, headers=HEADERS).ok
+    assert not list((tmp_path / "cookies").glob("*.txt"))
+
+    # a sign-in waits on its question and takes the answer; a second one is cancelled
+    sign_in = f"{server.url}/api/unshackle/authentication/ATVP"  # a service with a series set up
+    setups = lambda: page.request.get(f"{server.url}/api/busy").json()["authentication_setups"]  # noqa: E731
+    asking = lambda: [setup for setup in setups() if setup.get("prompt") == SIGN_IN_PROMPT]  # noqa: E731
+    assert page.request.post(sign_in, data={}, headers=HEADERS).ok
+    wait_until(asking)  # as the app relays it
+    r = page.request.post(f"{sign_in}/input", data={"response": "654321"}, headers=HEADERS)
+    assert r.ok, r.text()
+    assert "654321" in server.unshackle.answers
+    wait_until(lambda: not asking())  # answered: the page closes its dialog
+    r = page.request.post(sign_in, data={}, headers=HEADERS)
+    assert r.ok, r.text()
+    wait_until(asking)
+    assert page.request.delete(sign_in, data={}, headers=HEADERS).ok
+    wait_until(lambda: not server.unshackle.sessions)
+
+    assert page.request.post(f"{server.url}/api/service-checks", headers=HEADERS).ok
+    checked = lambda: page.request.get(f"{server.url}/api/service-checks").json()  # noqa: E731
+    wait_until(lambda: not checked()["running"] and checked()["services"].get("ATVP"), 15)
+    assert checked()["services"]["ATVP"]["ok"] is True, checked()  # Passed
+
+    server.web.UNSHACKLE.proxy_refused = "2026-12-01T00:00:00+00:00"  # serve refused its proxies to this key
+    refused = lambda: page.request.get(f"{server.url}/api/status?auth=1").json()["unshackle"].get("proxy_refused")  # noqa: E731
+    assert refused()  # what the Services screen reads to offer Allow
+    assert page.request.post(f"{server.url}/api/unshackle/allow-proxies", headers=HEADERS).ok
+    assert not refused()
+    assert "server_proxy: true" in (tmp_path / "unshackle" / "unshackle.yaml").read_text()
+
+
+def test_path_7_settings(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    r = page.request.post(f"{server.url}/api/sonarr/test", data={"sonarr_url": SONARR_URL}, headers=HEADERS)
+    assert r.ok, r.text()  # Connected: the key stays on the server
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    assert save_config(page, server.url, {"settings": {**settings, "sonarr_downloads": MOVED_DOWNLOADS}}).ok
+    assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}  # the change, and the key kept
+
+    new = "a-new-beta-password"
+    assert page.request.post(f"{server.url}/api/password", data={"current": PASSWORD, "new": new}, headers=HEADERS).ok
+    r = page.request.post(f"{server.url}/api/api-key/new", data={"password": new}, headers=HEADERS)
+    assert API_KEY.fullmatch(r.json()["key"]) and server.config()["auth"]["api_key"]
+    assert page.request.post(f"{server.url}/api/api-key/delete", data={}, headers=HEADERS).ok
+    assert "api_key" not in server.config()["auth"]
+
+    backup = page.request.post(f"{server.url}/api/backup", data={"password": new}, headers=HEADERS).json()
+    assert backup["name"].endswith(".yaml")
+    assert save_config(page, server.url, {"series:900001": None}).ok  # changed after the backup
+    r = page.request.post(f"{server.url}/api/restore", data={"password": new, "text": backup["text"]}, headers=HEADERS)
+    assert (r.ok, r.json()) == (True, {"series": 1})
+    assert 900001 in server.config()["series"]  # back as the backup has it
+    assert 900001 not in yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"]
+    assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
+    assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
+
+
+def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):
+    server = downstream(rich(tmp_path))
+    expected = {p: v for p, v in leaves(server.config()).items() if p[:2] not in DROPPED_BY_THE_SERVER and p[0] != "auth"}
+    server.log_in(page)
+    state = lambda: page.request.get(f"{server.url}/api/state").json()["config"]  # noqa: E731
+
+    def nothing_lost() -> None:
+        after = leaves(server.config())
+        assert not {p for p in expected if p not in after}, "keys lost"
+        assert not {p: (v, after[p]) for p, v in expected.items() if after[p] != v}, "values changed"
+
+    show = {**state()["series"]["900001"], "title": PASTED_TITLE}  # the one change the series save makes
+    r = page.request.post(f"{server.url}/api/probe", headers=HEADERS,
+                          data={"show": show, "seriesId": 1, "title": "Harbor Lights", "tvdbId": 900001})
+    assert r.ok and r.json()["count"] == 4, r.text()  # the Check before the Save takes the pasted title
+    expected["series", 900001, "title"] = PASTED_TITLE
+    r = save_config(page, server.url, {"series:900001": show})
+    assert r.ok, r.text()
+    nothing_lost()  # before the settings save, which would write its own settings over one lost here
+    expected["settings", "sonarr_downloads"] = MOVED_DOWNLOADS
+    r = save_config(page, server.url, {"settings": {**state()["settings"], "sonarr_downloads": MOVED_DOWNLOADS}})
+    assert r.ok, r.text()
+    nothing_lost()
+    assert "•••" not in (tmp_path / "config.yaml").read_text()
+    assert UNSHACKLE_KEY == server.config()["settings"]["unshackle_api_key"]

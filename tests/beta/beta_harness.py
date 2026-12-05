@@ -4,6 +4,7 @@ Sonarr is faked at the HTTP layer (requests.Session.request), so sonarr_status's
 post reach it too; anything else asked of the network fails as offline. Unshackle is faked at Unshackle.call.
 """
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -13,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 from axe_playwright_python.sync_playwright import Axe
-from playwright.sync_api import Page
+from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from unshacklarr.backend import UnshackleError
 
@@ -23,13 +24,21 @@ SONARR_KEY = "sonarr-key-for-the-beta-tests-0001"
 UNSHACKLE_KEY = "unshackle-key-for-the-beta-tests-0001"
 PASSWORD = "beta-password"
 SETUP_CODE = "beta-setup-code"
+SONARR_DOWNLOADS = "/downloads"  # the downloads folder as Sonarr sees it
+PASTED_TITLE = "harbor-lights"  # what a series save changes Harbor Lights' page to: the service's own id for it
+MOVED_DOWNLOADS = "/library/downloads"  # what a Settings save changes it to: Save may be off until something changed
+HEADERS = {"X-Unshackle": "1"}  # what every write from the page sends
+API_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")  # a new API key: secrets.token_urlsafe(32)
+# what a pending test raises on a UI not built yet: an expect or a wait_until not met, or an action on a missing control
+NOT_BUILT_YET = (AssertionError, PlaywrightTimeoutError)
 JOB_PROMPT = "Enter the 6-digit code sent to your phone"
 SIGN_IN_PROMPT = "Enter the one-time code sent to your email"
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
-# (Sonarr id, TVDB id, title, the service's page): Harbor Lights is managed, The Long Field is not
-SERIES = [(1, 900001, "Harbor Lights", "https://tv.apple.com/show/harbor-lights"),
-          (2, 900002, "The Long Field", "https://tv.apple.com/show/the-long-field")]
+# (Sonarr id, TVDB id, title, the service's page, the service's number for Sonarr's season 1): Harbor Lights is
+# managed, The Long Field is not, and the service numbers its first season 2 (the probe suggests a season map)
+SERIES = [(1, 900001, "Harbor Lights", "https://tv.apple.com/show/harbor-lights", 1),
+          (2, 900002, "The Long Field", "https://tv.apple.com/show/the-long-field", 2)]
 AIRED_DAYS_AGO = [40, 30, 20, 3, -7]  # E01 to E05; E03 and E04 aired but missing, E05 not out yet
 SERVICES = [{"tag": "ATVP", "url": "https://tv.apple.com", "help": "Apple TV+", "auth_methods": ["cookies", "credentials"], "cli_params": []},
             {"tag": "DSNP", "url": "https://disneyplus.com", "help": "Disney+", "auth_methods": ["credentials"], "cli_params": []}]
@@ -46,9 +55,9 @@ def episodes(sid: int) -> list[dict]:
     return out
 
 
-def series(sid: int) -> dict:
-    _, tvdb, title, _ = SERIES[sid - 1]
-    eps = episodes(sid)
+def series(sid: int, eps: list[dict] | None = None) -> dict:
+    _, tvdb, title, *_ = SERIES[sid - 1]
+    eps = eps or episodes(sid)
     aired = [e for e in eps if e["airDateUtc"] <= NOW.isoformat()]
     return {"id": sid, "tvdbId": tvdb, "tmdbId": tvdb + 90000, "title": title, "titleSlug": title.lower().replace(" ", "-"),
             "year": NOW.year, "monitored": True, "status": "continuing", "path": f"/tv/{title}", "images": [],
@@ -63,42 +72,68 @@ def response(url: str, body, status: int = 200) -> requests.Response:
 
 
 class FakeSonarr:
-    def __init__(self):
+    def __init__(self, downloads: Path):
+        self.downloads = downloads  # the app's downloads folder, which Sonarr sees as SONARR_DOWNLOADS
         self.imports: list[dict] = []
+        self.files: dict[int, int] = {}  # episode id -> the file an import gave it
 
-    def request(self, method: str, url: str, params=None, json=None, **_):
+    def episodes(self, sid: int) -> list[dict]:
+        return [{**e, "hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else e
+                for e in episodes(sid)]
+
+    def series(self, sid: int) -> dict:
+        return series(sid, self.episodes(sid))  # its file count follows what was imported
+
+    def seen(self, path: str) -> Path:
+        return self.downloads / path.removeprefix(f"{SONARR_DOWNLOADS}/")
+
+    def request(self, method: str, url: str, params=None, json=None, headers=None, **_):
         """requests.Session.request, as requests.get and requests.post call it (method and url by keyword)."""
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")
+        if (headers or {}).get("X-Api-Key") != SONARR_KEY:  # a masked key sent back by the page is refused, as Sonarr does
+            return response(url, {"message": "Unauthorized"}, 401)
         parts = urlsplit(url)
         path = parts.path.removeprefix("/api/v5/")
         params = {**{k: v[0] for k, v in parse_qs(parts.query).items()}, **(params or {})}
-        body = self.answer(method, path, params, json)
+        body = self.answer(method.upper(), path, params, json)  # requests.post asks for "post"
         return response(url, *body) if isinstance(body, tuple) else response(url, body)
 
     def answer(self, method: str, path: str, params: dict, body):
-        everything = [e for sid, *_ in SERIES for e in episodes(sid)]
+        everything = [e for sid, *_ in SERIES for e in self.episodes(sid)]
         if path == "system/status":
             return {"version": "5.0.0.2997"}
         if path == "series":
-            found = [series(sid) for sid, *_ in SERIES]
+            found = [self.series(sid) for sid, *_ in SERIES]
             return [s for s in found if s["tvdbId"] == int(params["tvdbId"])] if "tvdbId" in params else found
         if path.startswith("series/"):
-            return series(int(path.split("/")[1]))
+            return self.series(int(path.split("/")[1]))
         if path == "episode" and "seriesId" in params:
-            return episodes(int(params["seriesId"]))
+            return self.episodes(int(params["seriesId"]))
         if path == "episode":
             ids = {int(i) for i in params.get("episodeIds") or []}
-            return [{**e, "series": series(e["seriesId"])} for e in everything if e["id"] in ids]
+            return [{**e, "series": self.series(e["seriesId"])} for e in everything if e["id"] in ids]
         if path.startswith("episode/"):
             e = next(e for e in everything if e["id"] == int(path.split("/")[1]))
-            return {**e, "series": series(e["seriesId"])}
-        if path in ("episodefile", "calendar", "language", "manualimport"):
+            return {**e, "series": self.series(e["seriesId"])}
+        if path == "calendar":  # what aired from start to end: the sync's list of new episodes
+            start, end = (datetime.fromisoformat(params[k]) for k in ("start", "end"))
+            return [{**e, "series": self.series(e["seriesId"])} for e in everything
+                    if start <= datetime.fromisoformat(e["airDateUtc"]) <= end]
+        if path == "manualimport":  # the videos in the folder asked for
+            folder = params.get("folder") or ""
+            return [{"path": f"{folder}/{f.name}", "quality": {"quality": {"name": "WEBDL-1080p"}},
+                     "languages": [{"id": 1, "name": "English"}], "rejections": []}
+                    for f in sorted(self.seen(folder).glob("*.mkv"))]
+        if path in ("episodefile", "language"):
             return []
         if path == "rootfolder":
             return [{"path": "/tv"}]
         if path == "command" and method == "POST":
             self.imports.append(body)
+            for file in body.get("files") or []:  # ManualImport, importMode move: the video leaves for the library
+                self.seen(file["path"]).unlink()
+                self.files.update(dict.fromkeys(file["episodeIds"], 9000 + len(self.imports)))
             return {"id": len(self.imports), "status": "completed"}
         if path.startswith("command/"):
             return {"id": int(path.split("/")[1]), "status": "completed"}
@@ -131,15 +166,17 @@ class FakeUnshackle:
             return {"devices": []}
         if (method, path) == ("POST", "/api/search"):
             return {"results": [{"id": url.rsplit("/", 1)[1], "title": title, "url": url, "type": "series"}
-                                for _, _, title, url in SERIES if body.get("query", "").lower() in title.lower()]}
+                                for _, _, title, url, _ in SERIES if body.get("query", "").lower() in title.lower()]}
         if (method, path) == ("POST", "/api/list-titles"):
-            title = next((t for _, _, t, url in SERIES if body.get("title_id") in (url, url.rsplit("/", 1)[1])), None)
+            title, season = next(((t, s) for _, _, t, url, s in SERIES if body.get("title_id") in (url, url.rsplit("/", 1)[1])),
+                                 (None, None))
             if title is None:
                 raise self.error(404, "no such title")
-            return {"titles": [{"type": "episode", "season": 1, "number": n, "name": f"Episode {n}", "series_title": title}
+            return {"titles": [{"type": "episode", "season": season, "number": n, "name": f"Episode {n}", "series_title": title}
                                for n, days in enumerate(AIRED_DAYS_AGO, 1) if days > 0]}
         if (method, path) == ("POST", "/api/list-tracks"):
-            return {"audio": [{"language": "en"}], "subtitles": [{"language": "en"}]}
+            return {"video": [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080}],
+                    "audio": [{"language": "en"}], "subtitles": [{"language": "en"}]}
         if (method, path) == ("POST", "/api/download"):
             job_id = uuid.uuid4().hex
             self.jobs[job_id] = {"job_id": job_id, "status": "downloading", "progress": 10.0, "service": body.get("service"),
@@ -186,10 +223,24 @@ class FakeUnshackle:
         return e
 
 
+CONNECTIONS = {"sonarr_url": SONARR_URL, "sonarr_api_key": SONARR_KEY, "sonarr_downloads": SONARR_DOWNLOADS,
+               "unshackle_mode": "remote", "unshackle_url": UNSHACKLE_URL, "unshackle_api_key": UNSHACKLE_KEY}
+
+
+def connections(server) -> dict:
+    """What config.yaml holds of CONNECTIONS: a setup or a restore must save all of it."""
+    settings = server.config()["settings"]
+    return {key: settings.get(key) for key in CONNECTIONS}
+
+
+def jobs_for(server, episode: str) -> list[dict]:
+    return [job for job in server.unshackle.jobs.values() if job["wanted"] == [episode]]
+
+
 def configured(data: Path) -> dict:
     """An install set up with the fakes: Harbor Lights managed on ATVP since 60 days."""
     return {
-        "settings": {"sonarr_url": SONARR_URL, "sonarr_api_key": SONARR_KEY, "sonarr_downloads": "/downloads",
+        "settings": {"sonarr_url": SONARR_URL, "sonarr_api_key": SONARR_KEY, "sonarr_downloads": SONARR_DOWNLOADS,
                      "unshackle_mode": "remote", "unshackle_url": UNSHACKLE_URL, "unshackle_api_key": UNSHACKLE_KEY,
                      "downloads": str(data / "downloads"), "cookies_dir": str(data / "cookies"),
                      "unshackle_config_dir": str(data / "unshackle"), "timezone": "UTC", "country": "US"},
@@ -198,24 +249,83 @@ def configured(data: Path) -> dict:
     }
 
 
-FAILED_RUN = "20260101-030000-000000-900001-S01E04"
-FAILED_LOG = "\x1b[31m  ERROR : session expired\x1b[0m\r\n\x1b[31m\u2717 Download failed: session expired\x1b[0m\r\n"
-WAITING_FOLDER = "unshackle-900001-S01E02"
+DROPPED_BY_THE_SERVER = {("settings", "unshackle_temp_dir")}  # check_settings drops it on every save (web.py)
+
+
+def rich(data: Path) -> dict:
+    """A config.yaml with a key in every unit the UI saves, the secrets the browser never gets among them."""
+    config = configured(data)
+    config["settings"].update({
+        "sonarr_public_url": "https://sonarr.example.com", "tmdb_api_key": "tmdb-secret", "sync_every_hours": 3,
+        "auto_days": 21, "leftovers_days": 7, "history_keep": 200, "backup_every_days": 1, "backup_keep": 9,
+        "backup_remote": "webdav", "backup_remote_url": "https://dav.example.com/backups", "backup_remote_user": "beta",
+        "backup_remote_secret": "dav-secret", "backup_passphrase": "backup-secret", "audio_accept": "en, fr",
+        "download_from": "01:00", "download_to": "07:00", "spoiler_free": True, "unshackle_temp_dir": "/tmp/unshackle",
+    })
+    # release_day: -14 (two weeks before airing) to 1 (the day after), as PUT /api/config checks it
+    config["series"][900001].update({"season_offset": 1, "season_offset_from": 2, "release_day": -2, "release_time": "21:00",
+                                     "parts": 2, "options": {"--quality": "2160"}, "spoiler_free": False})
+    config.update({"defaults": {"--quality": "1080", "--sub-format": "srt"},
+                   "service_defaults": {"ATVP": {"service_options": {"--region": "us"}}},
+                   "notifications": {"targets": [{"url": "ntfys://ntfy.sh/beta-topic", "levels": ["error"]}],
+                                     "quiet": {"from": "23:00", "to": "07:30"}},
+                   "tmdb_countries": ["US", "FR"], "hidden_series": [900002]})
+    return config
+
+
+def leaves(value, path=()) -> dict:
+    """Every leaf of a config, by its path of keys."""
+    if isinstance(value, dict):
+        return {p: v for k, child in value.items() for p, v in leaves(child, (*path, k)).items()}
+    return {path: value}
+
+
+SEEDED = NOW - timedelta(hours=2)  # the seeded runs are of today: a run that ends clears away those over 60 days old
+FAILED_RUN = f"{SEEDED:%Y%m%d-%H%M%S}-000000-900001-S01E03"  # the sync leaves S01E03: it aired over auto_days (14) ago
+OVERWRITTEN, OVERWRITING = "Video  40%", "Video 100%"  # a progress line written over itself after a bare \r
+FAILED_LOG = (f"{OVERWRITTEN}\r{OVERWRITING}\r\n\x1b[31m  ERROR : session expired\x1b[0m\r\n"
+              "\x1b[31m\u2717 Download failed: session expired\x1b[0m\r\n")
+WAITING_TO_IMPORT = "unshackle-900001-S01E02"
+WAITING_TO_DELETE = "unshackle-900001-S01E01"
 
 
 def seed_downloads(data: Path) -> None:
-    """A failed download in the history (with its log) and an episode waiting in the downloads folder."""
+    """A failed download in the history (with its log) and two episodes waiting in the downloads folder, each with
+    the run that left it there: what waits is named by its last run's series."""
     runs = data / "runs"
     runs.mkdir(exist_ok=True)
-    started = NOW - timedelta(hours=2)
+    started = SEEDED
     (runs / f"{FAILED_RUN}.json").write_text(json.dumps({
-        "id": FAILED_RUN, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": "S01E04", "service": "ATVP", "kind": "auto",
+        "id": FAILED_RUN, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": "S01E03", "service": "ATVP", "kind": "auto",
         "started": started.isoformat(), "ended": (started + timedelta(minutes=1)).isoformat(), "outcome": "failed",
-        "episodeId": 1004, "step": "done", "tracks": [], "cause": "session expired", "detail": "", "attempts": 1}))
+        "episodeId": 1003, "step": "done", "tracks": [], "cause": "session expired", "detail": "", "attempts": 1}))
     (runs / f"{FAILED_RUN}.log").write_text(FAILED_LOG)
-    waiting = data / "downloads" / WAITING_FOLDER
-    waiting.mkdir(parents=True)
-    (waiting / "Harbor.Lights.S01E02.1080p.WEB-DL.mkv").write_bytes(bytes(4096))
+    for n, folder in enumerate((WAITING_TO_IMPORT, WAITING_TO_DELETE), 1):
+        kept = f"{started:%Y%m%d-%H%M%S}-00000{n}-900001-{folder[-6:]}"
+        (runs / f"{kept}.json").write_text(json.dumps({
+            "id": kept, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": folder[-6:], "service": "ATVP", "kind": "auto",
+            "started": started.isoformat(), "ended": (started + timedelta(minutes=n)).isoformat(), "outcome": "kept",
+            "step": "done", "tracks": [], "cause": "Download only: not imported", "detail": "", "attempts": 1}))
+        waiting = data / "downloads" / folder
+        waiting.mkdir(parents=True)
+        (waiting / f"Harbor.Lights.{folder[-6:]}.1080p.WEB-DL.mkv").write_bytes(bytes(4096))
+
+
+def save_config(page: Page, url: str, units: dict):
+    """PUT /api/config as the page saves: the config as /api/state gave it, the units named here replaced (a series
+    unit "series:<tvdb>" set to None stops managing it), and only those named as changed."""
+    config = page.request.get(f"{url}/api/state").json()["config"]
+    base = config.pop("versions")
+    body = {**config, "changed": list(units), "base": base}
+    for unit, value in units.items():
+        section, _, key = unit.partition(":")
+        if not key:
+            body[section] = value
+        elif value is None:
+            body["series"].pop(key, None)
+        else:
+            body["series"][key] = value
+    return page.request.put(f"{url}/api/config", data=body, headers=HEADERS)
 
 
 def assert_accessible(page: Page) -> None:
