@@ -315,7 +315,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .ask .who { display: flex; align-items: center; gap: 8px; font: 700 var(--t-foot)/1.2 var(--font); color: var(--warn); }
 .ask .ttl { font: 600 var(--t-foot)/1.3 var(--font); color: var(--label-2); }
 .ask .ttl b { color: var(--label); font-weight: 700; }
-.ask .q { font: 700 var(--t-title3)/1.3 var(--font); letter-spacing: -0.01em; }
+.ask .q { font: 700 var(--t-title3)/1.3 var(--font); letter-spacing: -0.01em; white-space: pre-line; }  /* an approval's lines, as sent */
 .ask .q.long { font: 600 var(--t-body)/1.45 var(--font); letter-spacing: 0; text-wrap: pretty; }
 .ask form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); max-width: 440px; }
 .ask .field { background: oklch(0 0 0 / 0.32); box-shadow: inset 0 0 0 1px oklch(1 0 0 / 0.42); }

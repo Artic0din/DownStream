@@ -263,7 +263,7 @@ async function sync() {
 }
 function onClick(e) {
   const b = e.target.closest('button'), d = b?.dataset ?? {};
-  if (!b || b.matches('[aria-disabled="true"], [aria-busy="true"]')) return;
+  if (!b) return;
   const c = S.runs?.find(r => r.id === (d.unqueue || d.retry)), i = S.leftovers.find(f => f.folder === d.delete);
   if ('sync' in d) sync();
   if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${d.stop}/stop`, {}));

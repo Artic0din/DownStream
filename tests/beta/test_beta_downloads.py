@@ -3,12 +3,14 @@ state shows that the fakes do not reach (a job that paused itself, an approval, 
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import assert_accessible, configured, seed_downloads
 
 DOWNLOADING = "This episode is downloading now: try again once it is done"  # web.py leftovers, 409
-APPROVAL = "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234"  # as sync.py approval_from_job
+APPROVAL = "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234"  # an older core, as sync.py approval_from_job
+IN_WORDS = "Link a device\nUse code ABCD-1234"  # the current core: its own words, no link or code apart
 EPISODE = {"series": "Harbor Lights", "tvdbId": 900001, "service": "ATVP", "kind": "auto", "started": "2026-12-05T09:00:00+00:00"}
 LIVE = [{**EPISODE, "id": "20261205-100000-000000-900001-S01E04", "sxxeyy": "S01E04", "title": "Low Tide", "outcome": "running",
          "step": "downloading", "live": {"progress": 42.7, "completed_tracks": 3, "total_tracks": 5, "speed": "12.4 MB/s"}},
@@ -64,16 +66,24 @@ def test_a_screen_that_cant_load_says_why(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-def test_downloads_show_their_progress_an_approval_and_why_a_job_paused(downstream, tmp_path, screen):
+@pytest.mark.parametrize("message", [APPROVAL, IN_WORDS], ids=["link-and-code", "in-words"])
+def test_downloads_show_their_progress_an_approval_and_why_a_job_paused(downstream, tmp_path, screen, message):
     screen.route(re.compile(r"/api/runs/live$"),
                  lambda route: route.fulfill(body=f"data: {json.dumps(LIVE)}\n\n", content_type="text/event-stream"))
-    answer(screen, "busy", {"running": True, "queued": 0, "approvals": [{"run": LIVE[2]["id"], "service": "ATVP", "message": APPROVAL}],
+    answer(screen, "busy", {"running": True, "queued": 0, "approvals": [{"run": LIVE[2]["id"], "service": "ATVP", "message": message}],
                             "authentication": [], "authentication_setups": []})
     answer(screen, "runs", [*LIVE, *PAUSED, DONE])
     downloads(downstream, tmp_path, screen)
-    approval = screen.get_by_role("region", name="Approve this device")
-    expect(approval.get_by_text("ABCD-1234")).to_be_visible()
-    expect(approval.get_by_role("link", name="example.test/activate")).to_have_attribute("href", "https://example.test/activate")
+    approval = screen.get_by_role("region", name=re.compile(r"^(Approve this device|Link a device)"))
+    if message == APPROVAL:
+        expect(approval.get_by_role("heading")).to_have_text("Approve this device")
+        expect(approval.get_by_text("ABCD-1234", exact=True)).to_be_visible()
+        expect(approval.get_by_role("link", name="example.test/activate")).to_have_attribute("href", "https://example.test/activate")
+    else:  # every line of it, on lines of its own, and no link or Copy Code
+        expect(approval.get_by_role("heading")).to_have_text(IN_WORDS.replace("\n", " "))
+        assert approval.get_by_role("heading").evaluate("h => h.getClientRects().length && h.innerText") == IN_WORDS
+        expect(approval.get_by_role("link")).to_have_count(0)
+        expect(approval.get_by_role("button", name="Copy Code")).to_have_count(0)
     expect(approval.get_by_role("button", name="Stop Harbor Lights S01E06")).to_be_visible()
     progress = screen.get_by_role("progressbar", name="Harbor Lights S01E04")
     expect(progress).to_have_attribute("aria-valuenow", "42")  # 42.7 is not 43 done
