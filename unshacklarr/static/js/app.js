@@ -32,7 +32,7 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
     value="${esc(value)}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}>${sub}</div>`;
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
-const MARK = `<div class="mark" aria-hidden="true">${ic('mark')}</div>`;
+const LOGO = '<span class="logo" role="img" aria-label="DownStream"></span>';
 export const say = text => { live.textContent = ''; setTimeout(() => { live.textContent = text; }, 50); };
 const values = form => Object.fromEntries(new FormData(form));
 const off = button => button.matches('[aria-disabled="true"], [aria-busy="true"]');
@@ -137,7 +137,7 @@ let turn = 0, leave = () => {};
 function shell(label) {
   const links = SECTIONS.map(([href, name, icon]) =>
     `<a href="${href}" ${name === label ? 'aria-current="page"' : ''}>${ic(icon)}<span>${name}</span></a>`).join('');
-  return `<nav class="side material" aria-label="DownStream"><div class="brand"><span class="mark">${ic('mark')}</span>DownStream</div>${links}</nav>
+  return `<nav class="side material" aria-label="DownStream"><div class="brand">${LOGO}</div>${links}</nav>
     <div class="scroll"><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${links}</nav>`;
 }
 
@@ -215,7 +215,7 @@ function signIn(err = '', password = '') {
   turn++;  // a screen still loading is not drawn over the sign-in
   leave();
   leave = () => {};
-  auth('Sign In', `${MARK}<h1 id="view-h">DownStream</h1>${field('password', 'Password',
+  auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
     { type: 'password', value: password, err, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {
     submit: (form, button) => busy(button, 'Signing in', async () => {
       const typed = values(form).password;
@@ -295,7 +295,7 @@ function setUp(start) {
       <input type="file" accept=".yaml,.yml,.enc" hidden>
       ${put('password', 'Password', { type: 'password', note: 'The new password for DownStream', attrs: 'autocomplete="new-password"' })}
       ${S.passphrase === undefined ? '' : put('passphrase', 'Passphrase', { type: 'password', attrs: 'autocomplete="off"' })}${primary('Restore')}`,
-    restored: () => `${MARK}<h1 id="view-h">Restored</h1><div class="group">
+    restored: () => `${LOGO}<h1 id="view-h">Restored</h1><div class="group">
       <div class="cell"><span>Series</span><span class="trail num">${restored.series}</span></div>
       ${outcome('Sonarr', restored.sonarr)}${outcome('Unshackle', restored.unshackle)}</div>${primary('Continue')}`,
   };
@@ -443,7 +443,7 @@ async function start() {
     else if (session.logged_in) enter();
     else signIn();
   } catch (e) {
-    auth('DownStream', `${MARK}<h1 id="view-h">Can’t Reach DownStream</h1><p>${esc(e.message)}</p>${primary('Try Again')}`,
+    auth('DownStream', `${LOGO}<h1 id="view-h">Can’t Reach DownStream</h1><p>${esc(e.message)}</p>${primary('Try Again')}`,
       { submit: () => location.reload() });
   }
 }

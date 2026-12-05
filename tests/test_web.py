@@ -1326,6 +1326,23 @@ def test_every_icon_the_page_names_is_served_before_login(tmp_path, monkeypatch)
     assert all(body == (STATIC / path.lstrip("/")).read_bytes() for path, (_, _, body) in served.items())
 
 
+def test_the_logo_the_sign_in_screen_draws_is_served_before_login(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    web.reset_password("a-password")
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            r = await client.get("/wordmark.svg")
+            return r.status, r.content_type, await r.read()
+
+    assert asyncio.run(go()) == (200, "image/svg+xml", (STATIC / "wordmark.svg").read_bytes())
+
+
 def test_a_service_is_named_as_people_know_it():
     from unshacklarr.web import service_name
     name = lambda tag, help_="", url="": service_name({"tag": tag, "help": help_, "url": url})

@@ -108,9 +108,12 @@ def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
 
 def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
-    screen.goto(server.url)
+    with screen.expect_response("**/wordmark.svg") as logo:  # the sign-in screen asks for its logo, and gets it
+        screen.goto(server.url)
+    assert logo.value.ok
     sign_in = screen.get_by_role("button", name="Sign In", exact=True)  # not the old UI's "Sign in"
     expect(sign_in).to_be_visible()
+    expect(heading(screen, "DownStream").get_by_role("img", name="DownStream")).to_be_visible()  # the logo heads the screen
     assert_accessible(screen)
     screen.get_by_label("Password").fill("wrong")
     sign_in.click()
