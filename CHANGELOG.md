@@ -52,6 +52,11 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Services and Settings in the new web interface.** Services shows each service a managed series uses, how its last
+  check went, its cookies and its sign-in, with a device approval's link and code. Settings holds the Sonarr and
+  Unshackle connections with their tests, every folder, the password, the API key, and backups. A service a series
+  only falls back to has its card too, and its expiring cookies are warned of. Settings opens while Sonarr is down, so
+  its address can be put right. (#453)
 - Replaced the DownStream logo with a new one, a D with a play triangle folded into it, in the sidebar, sign-in,
   favicon, home-screen icon and README.
 - **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
