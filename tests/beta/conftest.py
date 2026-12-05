@@ -65,7 +65,8 @@ class Server:
 def serve(app: aioweb.Application) -> tuple[str, Callable[[], None]]:
     """The app on 127.0.0.1 and a free port, in its own thread and event loop (Playwright's sync API owns this one)."""
     loop = asyncio.new_event_loop()
-    runner = aioweb.AppRunner(app)
+    # the page outlives its server (offline_page, autouse, takes it first): its live stream is cut, not awaited a minute
+    runner = aioweb.AppRunner(app, shutdown_timeout=0.1)
 
     async def up() -> int:
         await runner.setup()
@@ -75,8 +76,18 @@ def serve(app: aioweb.Application) -> tuple[str, Callable[[], None]]:
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
 
+    async def down() -> None:
+        await runner.cleanup()
+        # a stream the page closed (signed out) is not the server's to cut: its handler hears of it only when it next
+        # writes, up to 15 s on, so it is ended here, not left pending when the loop closes
+        rest = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in rest:
+            task.cancel()
+        if rest:
+            await asyncio.wait(rest, timeout=5)
+
     def stop() -> None:
-        asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(30)
+        asyncio.run_coroutine_threadsafe(down(), loop).result(30)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(10)
         loop.close()
