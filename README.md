@@ -598,7 +598,8 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 
 The tests run on every push, on Forgejo (`.forgejo/workflows/ci.yml`) as on GitHub
 (`.github/workflows/ci.yml`). On `main`, each also builds the image and pushes it to its own
-registry as `:latest` and as the first 12 characters of the commit. A version tag `v1.1.0` adds
+registry as `:latest` and as the first 12 characters of the commit. While the new web UI is built, its branch
+`feat/beta-ui-rebuild` is pushed as `:beta` and its commit, never `:latest`. A version tag `v1.1.0` adds
 `:1.1.0` to that same image, not built again (`tools/ci/retag.sh`; built only if `main` has none
 for the commit), and on GitHub makes the release, its notes taken from the changelog:
 
