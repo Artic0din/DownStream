@@ -586,7 +586,7 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | --- | --- | --- |
 | `#/series` | `series.js` | `app.css` |
 | `#/series/<tvdb>`, with `/setup` or `/episodes` | `detail.js` | `app.css` and `detail.css` |
-| `#/schedule` | `schedule.js` | `app.css` |
+| `#/schedule` | `schedule.js` | `schedule.css` |
 | `#/downloads`, `#/downloads/waiting`, `#/downloads/log/<run>` | `downloads.js` | `app.css` |
 | `#/downloads/catchup` | `catchup.js` | `catchup.css` |
 | `#/downloads/upgrades` | `upgrades.js` | `upgrades.css` |
@@ -601,6 +601,7 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | `#/settings/backups` | `backups.js` | `backups.css` |
 
 `detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
+`schedule.js` takes a series' logo, backdrop and a day's words from `./series.js` too.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 Its params are the address's named groups (`tvdb`, `view`, `run`, `ladder`).
 A module or stylesheet that doesn't load, such as a screen not built yet, shows that screen's Can't Load.
