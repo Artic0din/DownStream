@@ -5969,6 +5969,49 @@ def test_a_title_close_to_two_is_the_one_without_its_own_and_a_last_part_finds_a
     assert found == {"S01E17": 25, "S01E18": 26, "S01E05": 72, "S01E06": 73}  # nothing for "Episode 2"
 
 
+def test_a_series_brings_its_art_story_and_airing_to_the_page():
+    # Sonarr 5's SeriesResource: what the Series and series detail screens show (#451)
+    from unshacklarr import web
+    s = {"id": 1, "tvdbId": 2, "title": "Slow Horses", "overview": "Spies.", "genres": ["Drama", "Thriller"], "certification": "TV-MA",
+         "airTime": "21:00", "nextAiring": "2026-12-10T10:00:00Z", "statistics": {"seasonCount": 6},
+         "images": [{"coverType": "poster", "remoteUrl": "https://art/p.jpg"}, {"coverType": "fanart", "remoteUrl": "https://art/f.jpg"},
+                    {"coverType": "clearlogo", "remoteUrl": "https://art/l.png"}]}
+    entry = web.series_entry(s)
+    assert {k: entry[k] for k in ("poster", "fanart", "clearlogo", "overview", "genres", "certification", "seasonCount",
+                                  "nextAiring")} == {
+        "poster": "https://art/p.jpg", "fanart": "https://art/f.jpg", "clearlogo": "https://art/l.png", "overview": "Spies.",
+        "genres": ["Drama", "Thriller"], "certification": "TV-MA", "seasonCount": 6, "nextAiring": "2026-12-10T10:00:00Z"}
+    assert "airTime" not in entry  # the network's time: the page shows a managed series' own release time instead
+    bare = web.series_entry({"id": 1, "tvdbId": 2, "title": "Slow Horses"})  # what Sonarr hasn't: none, never made up
+    assert [bare[k] for k in ("fanart", "clearlogo", "overview", "genres", "certification", "seasonCount", "nextAiring")] == [None] * 7
+
+
+def test_an_episode_brings_its_runtime_and_still(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+    asked = []
+
+    def sonarr_get(path, **params):
+        asked.append(params)
+        images = [{"coverType": "screenshot", "remoteUrl": "https://art/s1.jpg"}] if "images" in params.get("includeSubresources", "") else []
+        return [{"id": 7, "seasonNumber": 1, "episodeNumber": 1, "title": "Pilot", "runtime": 48, "images": images},
+                {"id": 8, "seasonNumber": 1, "episodeNumber": 2, "title": "Two"}]  # no runtime, no still: none shown
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", sonarr_get)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as browser:
+            await browser.post("/api/login", json={"password": "password1"}, headers={"X-Unshackle": "1"})
+            return await (await browser.get("/api/series/3/episodes")).json()
+    eps = asyncio.run(go())
+    assert next(p for p in asked if p.get("seriesId") == "3")["includeSubresources"] == ["episodeFile", "images"]  # Sonarr 5 sends an episode's images only when asked
+    assert [(e["runtime"], e["still"]) for e in eps] == [(48, "https://art/s1.jpg"), (None, None)]
+
+
 def test_season_titles_and_finales_reach_the_page():
     from datetime import datetime, timezone
     from unshacklarr import web

@@ -62,6 +62,11 @@ Every change worth knowing, newest first. The format follows
 - **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
   wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
   and Settings follow in their own changes. (#449)
+- **The new interface's Series and Episodes screens.** Every Sonarr series, managed and not, with a search; a
+  series' detail with what is missing, its next episode and its service; setting one up from its service's page or a
+  search, with the suggested numbering; stopping managing it; and its episodes, to pick the missing ones and download
+  them. A series only in another Sonarr opens, checks and downloads there, and a download shows when it is queued or
+  paused. (#451)
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
   the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
   folder to import, and the history with each run's log, opened under its row on a wide window. (#452)

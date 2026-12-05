@@ -15,8 +15,9 @@ export const LATE = Symbol('late');  // what work returns when it drew nothing n
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads', 'down'],
   ['#/services', 'Services', 'key'], ['#/settings', 'Settings', 'gear']];
 // Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
-const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'],
-  [/^#\/services$/, 'Services', 'services.js'], [/^#\/settings$/, 'Settings', 'settings.js']];
+const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
+  [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'],
+  [/^#\/settings$/, 'Settings', 'settings.js']];
 
 /* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -27,7 +28,7 @@ export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="tru
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
   url: (msg.match(/^Open: (https?:\/\/\S+)$/m) || [])[1], code: (msg.match(/^Code: (\S+)$/m) || [])[1] });
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
-  <h2>${esc(title)}</h2><p>${esc(text)}</p>${action}</div>`;
+  <h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}${action}</div>`;
 let uid = 0;
 // A real input (type 'textarea': a text area) with its visible label; its error, or else its note, is linked to it.
 // trail: a control beside the input, such as Copy.
@@ -58,7 +59,7 @@ export async function copy(text) {
   say('Copied');
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
-const LOGO = '<span class="logo" role="img" aria-label="DownStream"></span>';
+const LOGO = '<span class="wordmark" role="img" aria-label="DownStream"></span>';
 // Said from inside the open sheet or question: the page behind one is inert, and nothing there is read out. The announcer
 // follows them: seated again when one closes or is drawn afresh, so what was said a moment before is still heard.
 function seat() {
@@ -153,11 +154,11 @@ function show(update) {
 }
 
 // An edit takes back its field's error
-function unmark(el) {
+export function unmark(el) {
   if (!el.getAttribute('aria-invalid')) return;
   el.removeAttribute('aria-invalid');
   el.removeAttribute('aria-describedby');
-  el.parentElement.querySelector('.fnote.bad')?.remove();
+  el.closest('.fcell')?.querySelector('.fnote.bad')?.remove();
 }
 
 // Sign-in and set-up: one form on a dark stage. submit handles its primary button, act its other buttons (data-act),

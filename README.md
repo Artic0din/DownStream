@@ -580,6 +580,8 @@ DOWNSTREAM_DATA=/tmp/downstream uv run downstream
 The page starts at `unshacklarr/static/index.html`, with no framework and no build step.
 Its style is `static/css/app.css` and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
+`#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
+which takes the words, dates and art it shares with the library from `./series.js`.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 It imports what it shares from `app`:
 
@@ -593,6 +595,7 @@ It imports what it shares from `app`:
 - `paint(root, html)` draws a whole screen again, once it has loaded, and keeps focus on its heading when the heading had it.
 - `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
   `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
+  `unmark(input)` takes the input's error back, as the next edit should.
 - `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
 - `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
 - `chosen(input)` reads the file a file input holds into `{ name, size, text }`, or `null` when none is chosen; a file that can't be read throws, worded.

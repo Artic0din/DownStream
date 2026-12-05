@@ -155,7 +155,6 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     expect(sign_in).to_be_visible()
 
 
-@pending(451, "series")
 def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
@@ -165,12 +164,12 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     screen.get_by_role("link", name=re.compile("The Long Field")).click()
     expect(heading(screen, "The Long Field")).to_be_visible()
     screen.get_by_role("button", name=re.compile("^Service")).click()
-    screen.get_by_role("option", name=re.compile("ATVP|Apple TV")).click()
-    screen.get_by_label("Series").fill("The Long Field")
+    screen.get_by_role("dialog").get_by_role("button", name=re.compile("ATVP|Apple TV")).click()
+    screen.get_by_label("Series", exact=True).fill("The Long Field")
     screen.get_by_role("button", name="Search").click()
     screen.get_by_role("radio", name=re.compile("The Long Field")).check()
     screen.get_by_role("button", name="Check").click()
-    expect(screen.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
+    expect(screen.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
     screen.get_by_role("button", name="Accept").click()  # Suggested Numbering: Sonarr's season 1 is the service's 2
     screen.get_by_role("button", name="Manage Series").click()
     managed = lambda: server.config()["series"].get(900002) or {}
@@ -184,7 +183,6 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     wait_until(lambda: 900001 not in server.config()["series"])
 
 
-@pending(451, "episodes")
 def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)

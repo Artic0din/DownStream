@@ -7,11 +7,10 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import pytest
 from playwright.sync_api import Page, expect
 
 import unshacklarr
-from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, NOT_BUILT_YET, PASTED_TITLE, configured, leaves, rich,
+from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, PASTED_TITLE, configured, leaves, rich,
                           wait_until)
 
 STATIC = Path(unshacklarr.__file__).parent / "static"
@@ -38,17 +37,16 @@ def assert_no_key_lost(server, kept: dict) -> None:
     assert "•••" not in (server.data / "config.yaml").read_text()  # a secret is left out of the save, never sent masked
 
 
-@pytest.mark.xfail(strict=True, raises=NOT_BUILT_YET, reason="#451 delivers the series save")
 def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     server, kept = rich_install(downstream, tmp_path, page)
     changed = ("series", 900001, "title")
     expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()  # the new UI's Series screen first
     page.get_by_role("link", name=re.compile("Harbor Lights")).click()
     page.get_by_role("link", name=re.compile("ATVP|Apple TV")).click()  # its service, set up again
-    expect(page.get_by_label("Series")).to_have_value(kept.pop(changed))
-    page.get_by_label("Series").fill(PASTED_TITLE)
+    expect(page.get_by_label("Series", exact=True)).to_have_value(kept.pop(changed))
+    page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
     page.get_by_role("button", name="Check").click()
-    expect(page.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
+    expect(page.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: leaves(server.config())[changed] == PASTED_TITLE)
     assert_no_key_lost(server, kept)
@@ -76,8 +74,6 @@ def test_the_new_ui_keeps_to_its_line_budget():
     assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="#451 delivers the screen a first visit lands on: until then its module is a failed file")
 def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page):
     server = downstream(configured(tmp_path))
     server.log_in(page)
