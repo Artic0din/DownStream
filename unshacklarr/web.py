@@ -7752,9 +7752,10 @@ async def stats(_):
 
 async def busy(_):
     """How many downloads run and wait now: the menu's Activity says so, whatever page is open."""
-    remote_logins, setups = await asyncio.gather(
+    remote_logins, setups, inbox = await asyncio.gather(
         asyncio.to_thread(UNSHACKLE.logins),
         asyncio.to_thread(sonarr_sync.authentication_setups),
+        asyncio.to_thread(sonarr_sync.read_inbox),
     )
     remote_approvals = [
         {"service": login["service"], "message": login["approval"]["message"]}
@@ -7774,7 +7775,10 @@ async def busy(_):
     ]
     return web.json_response({"running": len(sonarr_sync.EpisodeRun.active), "queued": len(sonarr_sync.waiting),
                               "approvals": approvals, "authentication": authentication,
-                              "authentication_setups": setups})
+                              "authentication_setups": setups,
+                              # the audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them
+                              "audio_questions": sum(1 for i in inbox["items"]
+                                                     if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done"))})
 
 
 async def health_of_series(_):

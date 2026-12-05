@@ -1921,7 +1921,20 @@ def test_the_menu_counts_the_downloads_going_on(tmp_path, monkeypatch):
     ], "authentication": [
         {"run": "a", "service": "DSNP", "observation": {"state": "waiting", "method": "pairing"}},
         {"service": "HMAX", "observation": {"state": "waiting", "method": "pairing"}},
-    ], "authentication_setups": []}
+    ], "authentication_setups": [], "audio_questions": 0}
+
+
+def test_busy_counts_the_audio_questions_still_waiting_for_an_answer(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web.UNSHACKLE, "logins", lambda: [])
+    monkeypatch.setattr(web.sonarr_sync, "authentication_setups", lambda: [])
+    ask = lambda n: {"kind": "confirm-audio", "id": f"audio:{n}", "episode": n, "service": "STAN", "label": "x", "text": "x"}  # noqa: E731
+    for n in (1, 2, 3):
+        web.sonarr_sync.inbox_add("warning", f"Audio to add: {n}", "x", action=ask(n))
+    web.sonarr_sync.inbox_add("warning", "Sign in", "x", action={"kind": "approve", "id": "login:1"})  # not an audio question
+    web.sonarr_sync.inbox_add("success", "Downloaded", "x")  # no question at all
+    web.sonarr_sync.inbox_resolve("audio:2")  # answered
+    assert json.loads(asyncio.run(web.busy(None)).body)["audio_questions"] == 2
 
 
 def test_a_broadcast_schedule_is_checked_on_save(tmp_path, monkeypatch):
