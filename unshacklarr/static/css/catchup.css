@@ -4,7 +4,7 @@
 .filter select.field { appearance: none; flex: none; width: auto; padding: 0 var(--s8) 0 var(--s4); border-radius: 999px; box-shadow: none; background-color: var(--control-2);
   background-image: linear-gradient(45deg, transparent 50%, var(--label-2) 50%), linear-gradient(135deg, var(--label-2) 50%, transparent 50%);
   background-position: right 19px center, right 14px center; background-size: 5px 5px; background-repeat: no-repeat; font: 600 var(--t-sub)/1 var(--font); cursor: pointer; }
-.filter select.field:disabled { color: var(--label-2); cursor: default; }
+.filter select.field:disabled { padding-right: 14px; background-image: none; color: var(--label-2); cursor: default; }  /* no caret: it can't be changed yet */
 @container app (width < 800px) { .filter select.field { font-size: 16px; } }  /* under 16px a phone zooms in on it */
 .callout { margin-bottom: var(--s5); }
 /* A series' card: its art across the top, its episodes under it */
@@ -35,7 +35,8 @@
 .sc-ph { display: grid; place-items: center; flex: none; width: 36px; aspect-ratio: 2 / 3; border-radius: var(--r-xs); color: var(--label-3);
   box-shadow: inset 0 0 0 1px var(--image-edge); }
 .sc-ph .ic { width: 16px; height: 16px; }
-.sc-rows > .cell + .cell::before { content: ""; position: absolute; top: 0; left: 56px; right: 0; height: 0.5px; background: var(--sep); }
+.sc-rows > .cell + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
+.sc-rows > .pickrow + .pickrow::before { left: 56px; }  /* under the text, past the tick */
 .pickrow { align-items: start; }
 .pickrow > .tick { margin-top: 1px; }
 .pickrow .t { font: 600 var(--t-sub)/1.3 var(--font); }

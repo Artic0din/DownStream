@@ -11,6 +11,7 @@
 .tbl thead th { font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); vertical-align: bottom; }
 .tbl tbody tr { border-top: 0.5px solid var(--sep); }
 .tbl tbody th { font-weight: 600; }
+[aria-labelledby="st-s"] tbody th { white-space: normal; overflow-wrap: anywhere; }  /* a long service name wraps, not the numbers */
 .kpi .v.bad, .tbl .bad { color: var(--bad); } .tbl .bad { font-weight: 600; }
 .tbl .z { color: var(--label-2); }
 .tbl .barc { width: 46%; padding-inline: var(--s2); }

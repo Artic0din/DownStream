@@ -4,9 +4,9 @@ import json
 import re
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
-from beta_harness import SERIES, assert_accessible, configured, seed_history
+from beta_harness import NOW, SERIES, assert_accessible, configured, seed_history
 
 REFUSED = "Too many downloads requested at once: wait for some to finish"  # jobs.py capacity refusal, 429
 SONARR_DOWN = "Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again."
@@ -65,9 +65,10 @@ def test_catch_up_filters_by_days_and_says_when_nothing_is_missing(downstream, t
     expect(screen.get_by_text("Nothing aired in the last 30 days is missing.")).to_be_visible()
     expect(screen.get_by_role("button", name="Download")).to_have_count(0)  # nothing to pick: no selection either
     assert_accessible(screen)
-    screen.get_by_role("button", name="Show All Time").click()
+    screen.get_by_role("button", name="Show All Time").press("Enter")
     expect(screen.get_by_role("heading", name="Caught Up")).to_be_visible()
     expect(screen.get_by_label("Aired", exact=True)).to_have_value("")
+    expect(screen.get_by_label("Aired", exact=True)).to_be_focused()  # where the design puts it, not lost on the page
 
 
 def test_catch_up_shows_a_refusal_and_keeps_the_selection(downstream, tmp_path, screen):
@@ -108,6 +109,58 @@ def test_a_catch_up_download_answered_after_it_was_left_says_nothing(downstream,
     expect(page.get_by_text(REFUSED)).to_have_count(0)
 
 
+def stream(page: Page) -> list[Route]:
+    """The live stream held silent until the test answers it with sse()."""
+    routes: list[Route] = []
+    page.route(re.compile(r"/api/runs/live$"), lambda route: routes.append(route))
+    return routes
+
+
+def sse(*sends: list) -> dict:
+    """The stream's answer, a message for each send, then quiet for ten minutes."""
+    return {"status": 200, "content_type": "text/event-stream",
+            "body": "retry: 600000\n\n" + "".join(f"data: {json.dumps(send)}\n\n" for send in sends)}
+
+
+def run(episode: int) -> dict:
+    """A download of Harbor Lights going on, as the live stream carries it."""
+    code = f"S01E{episode % 1000:02}"
+    return {"id": f"{NOW:%Y%m%d-%H%M%S}-000009-900001-{code}", "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": code, "service": "ATVP",
+            "episodeId": episode, "step": "downloading", "live": {"progress": 40}, "outcome": "running"}
+
+
+def test_catch_up_offers_again_an_episode_whose_download_from_here_ended_unfiled(downstream, tmp_path, page):
+    answer(page, "download", {})
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    tick(page, "^Harbor Lights Episode 3").check()
+    page.get_by_role("button", name="Download").click()
+    expect(tick(page, "^Harbor Lights Episode 3")).to_have_count(0)  # queued: not offered again
+    assert live, "the live stream was not asked"
+    live[0].fulfill(**sse([run(1003)], []))  # it ran, then failed: Sonarr still misses it
+    expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
+
+
+def test_catch_up_reads_the_missing_list_again_when_a_download_ends(downstream, tmp_path, page):
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
+    answer(page, "missing", {"items": []})  # Sonarr has imported it since
+    live[0].fulfill(**sse([run(1003)], []))  # downloaded from another screen
+    expect(page.get_by_role("heading", name="Caught Up")).to_be_visible()
+
+
+def test_catch_up_announces_the_episodes_it_shows(downstream, tmp_path, page):
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    expect(tick(page, "Episode 4")).to_be_visible()
+    live[0].fulfill(**sse([run(1004)]))  # downloading: not offered
+    expect(tick(page, "Episode 4")).to_have_count(0)
+    page.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
+    expect(page.get_by_role("heading", name="Nothing Missing")).to_be_visible()
+    expect(page.locator("#live")).to_have_text("0 missing episodes")
+
+
 @pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
 def test_stats_adds_up_the_history(downstream, tmp_path, screen):
     seed_history(tmp_path)
@@ -115,8 +168,8 @@ def test_stats_adds_up_the_history(downstream, tmp_path, screen):
     month = screen.get_by_role("region", name="Last 30 Days")
     for value, label in (("3", "Downloaded"), ("1", "Failed"), ("0", "Not Imported"), ("75%", "Succeeded"), ("6 min 40 s", "Average Time")):
         expect(month.get_by_text(label, exact=True).locator("..")).to_contain_text(value)
-    expect(screen.get_by_role("region", name="By Week").get_by_role("row")).to_have_count(9)  # its heading and eight weeks
-    services = screen.get_by_role("region", name="By Service")
+    expect(screen.get_by_role("table", name="By Week").get_by_role("row")).to_have_count(9)  # its heading and eight weeks
+    services = screen.get_by_role("table", name="By Service")
     phone = screen.viewport_size["width"] < 800  # its own stylesheet loaded: a phone's table leaves out the last three columns
     expect(services.get_by_role("columnheader", name="Average")).to_be_visible(visible=not phone)
     expect(services.get_by_role("row", name=re.compile(r"^Apple TV\+ 100% 4 0"))).to_be_visible()
@@ -135,3 +188,14 @@ def test_stats_without_history_or_an_answer_say_so(downstream, tmp_path, screen)
     expect(screen.get_by_role("heading", name="Can’t Load Stats")).to_be_visible()
     expect(screen.get_by_text("DownStream stopped answering.")).to_be_visible()
     assert_accessible(screen)
+
+
+def test_stats_wraps_a_long_service_name_within_its_table(downstream, tmp_path, screen):
+    name = "A Streaming Service With A Remarkably Long Name"
+    month = {"downloaded": 1, "failed": 0, "kept": 0, "success": 100, "average": 90}
+    answer(screen, "stats", {"month": month, "weeks": [], "since": NOW.isoformat(), "services": [
+        {"service": name, "success": 100, "downloaded": 1, "failed": 0, "kept": 0, "average": 90, "last_success": NOW.isoformat()}]})
+    opened(downstream, tmp_path, screen, "#/downloads/stats", configured(tmp_path))
+    table = screen.get_by_role("region", name="By Service").locator(".tblw")
+    expect(table.get_by_role("row", name=re.compile(name))).to_be_visible()
+    assert table.evaluate("e => e.scrollWidth <= e.clientWidth"), "a column of By Service is pushed out of sight"

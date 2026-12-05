@@ -25,10 +25,10 @@ function stats(St) {
   return `${head}<section aria-labelledby="st-m">${sec('st-m', 'Last 30 Days')}<div class="group kpis">${kpi(M.downloaded, 'Downloaded')}
     ${kpi(M.failed, 'Failed', M.failed ? 'bad' : '')}${kpi(M.kept, 'Not Imported')}${kpi(M.success == null ? '—' : `${M.success}%`, 'Succeeded')}
     ${kpi(dur(M.average), 'Average Time')}</div></section>
-    <section aria-labelledby="st-w">${sec('st-w', 'By Week')}<div class="group tblw" tabindex="0"><table class="tbl"><thead><tr><th scope="col">Week</th>
+    <section aria-labelledby="st-w">${sec('st-w', 'By Week')}<div class="group tblw" tabindex="0"><table class="tbl" aria-labelledby="st-w"><thead><tr><th scope="col">Week</th>
       <th scope="col" class="barc"><span class="sr">Share</span></th><th scope="col">${key('ok', 'Downloaded')}</th><th scope="col">${key('bad', 'Failed')}</th>
       <th scope="col">${key('warn', 'Not')} Imported</th></tr></thead><tbody>${weeks}</tbody></table></div></section>
-    <section aria-labelledby="st-s">${sec('st-s', 'By Service', `<span class="quiet">Since ${day(St.since)}</span>`)}<div class="group tblw" tabindex="0"><table class="tbl">
+    <section aria-labelledby="st-s">${sec('st-s', 'By Service', `<span class="quiet">Since ${day(St.since)}</span>`)}<div class="group tblw" tabindex="0"><table class="tbl" aria-labelledby="st-s">
       <thead><tr><th scope="col">Service</th><th scope="col">Succeeded</th><th scope="col">Downloaded</th><th scope="col">Failed</th>
       <th scope="col" class="wide-col">Not Imported</th><th scope="col" class="wide-col">Average</th><th scope="col" class="wide-col">Last Downloaded</th></tr></thead>
       <tbody>${services}</tbody></table></div></section>`;

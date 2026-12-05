@@ -40,8 +40,9 @@ export function render(root) {
     }
   };
   // What is downloading or queued already is not offered again; nothing to pick, and the selection goes with the rows
+  const offered = () => items?.filter(e => !sent.has(e.episodeId) && !going.has(e.episodeId));
   const draw = () => {
-    const shown = items?.filter(e => !sent.has(e.episodeId) && !going.has(e.episodeId)), cards = new Map();
+    const shown = offered(), cards = new Map();
     for (const id of sel) if (shown && !shown.some(e => e.episodeId === id)) sel.delete(id);
     shown?.forEach(e => cards.set(e.tvdbId, [...cards.get(e.tvdbId) || [], e]));
     fill(at('bar'), !shown || shown.length ? bar : '');
@@ -53,24 +54,26 @@ export function render(root) {
       : empty('check', 'Caught Up', 'Every aired episode of the series DownStream manages is in Sonarr.'));
     count();
   };
-  // The latest read wins; the filter waits for it, and has focus back if it had it
-  const load = (told = false) => {
+  // The latest read wins; the filter waits for it, and has focus back if it had it. quiet: the list stays until the answer
+  const load = (told = false, quiet = false) => {
     const mine = ++asked, focused = document.activeElement === filter;
-    items = null, refusal = '', filter.disabled = true;
-    draw();
+    if (!quiet) items = null, refusal = '', filter.disabled = true, sent.clear(), draw();
     api(`/api/missing${days ? `?days=${days}` : ''}`).then(answer => {
       if (mine !== asked || !root.isConnected) return;
       items = answer.items, filter.disabled = false;
       draw();
       if (focused) filter.focus();
-      if (told) say(plural(items.length, 'missing episode', 'missing episodes'));
+      if (told) say(plural(offered().length, 'missing episode', 'missing episodes'));
     }, e => mine === asked && root.isConnected && paint(root, `${back}${failed('Catch-Up', 'Can’t Load Missing Episodes', e.message)}`));
   };
-  const stop = liveRuns(cards => {  // the main Sonarr's: an episode id is each Sonarr's own
-    const now = new Set(cards.filter(c => !c.instance).map(c => c.episodeId));
+  // The main Sonarr's runs (an episode id is each Sonarr's own). One that ends may have filed its episode, or failed: the list
+  // is read again. shortcut: a run ending while a list is being read is not read again; the next one that ends reads it
+  const stop = liveRuns(cards => {
+    const now = new Set(cards.filter(c => !c.instance).map(c => c.episodeId)), ended = [...going].some(id => !now.has(id));
+    now.forEach(id => sent.delete(id));  // listed by the live downloads from now on
     if ([...now].join() === [...going].join()) return;
     going = now;
-    if (items) draw();
+    if (items) ended ? load(false, true) : draw();
   });
   filter.addEventListener('change', () => { days = filter.value; sel.clear(); load(true); });
   root.addEventListener('change', e => {
@@ -80,7 +83,7 @@ export function render(root) {
   });
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
-    if (t?.matches('[data-alltime]')) filter.value = days = '', load(true);
+    if (t?.matches('[data-alltime]')) filter.value = days = '', filter.focus(), load(true);
     if (t?.dataset.all) {
       const ticks = [...t.closest('section').querySelectorAll('.tick')], on = !ticks.every(x => x.checked);
       ticks.forEach(x => { x.checked = on; on ? sel.add(+x.value) : sel.delete(+x.value); });
