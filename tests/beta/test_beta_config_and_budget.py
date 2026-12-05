@@ -20,8 +20,9 @@ MAX_LINES = 3_558  # the kit and the four core sets of screens, as #447 adds the
 # Unshackle, unshackle.yaml, Backups and Sign Out Other Devices, #463 (529)
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
 # 100 KB, and the 5,490 bytes the shell grew in #488 (the sidebar's places, a route and a stylesheet for each screen
-# to come, the rows and badges), rounded up to 6 KB. Back to 100 KB once the core screens' styles leave app.css.
-MAX_FIRST_LOAD = 106 * 1024
+# to come, the rows and badges), rounded up to 6 KB, and the 2,101 bytes of the shell's password sheet, banner and sizes
+# that Unshackle and Backups share (#463). Back to 100 KB once the core screens' styles leave app.css.
+MAX_FIRST_LOAD = 106 * 1024 + 2_101
 
 
 def rich_install(downstream, tmp_path, page: Page):
