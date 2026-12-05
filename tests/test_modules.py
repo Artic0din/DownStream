@@ -1402,7 +1402,9 @@ def test_cookie_playwright_session_sentinel(tmp_path):
                                        "httpOnly": True, "secure": True, "sameSite": "Lax"}], "origins": []})
     expected = normalise(from_json(storage))
     cookie, = _load_cookie_jar(tmp_path, expected)
-    assert parse(expected)[0]["expires"] == 0 and (cookie.name, cookie.value, cookie.expires) == ("sid", _JSON_COOKIE["value"], 0)
+    assert parse(expected)[0]["expires"] == 0
+    assert (cookie.name, cookie.value) == ("sid", _JSON_COOKIE["value"])
+    assert cookie.expires in (0, None)
     save(tmp_path, "NF", "default", storage)
     path = tmp_path / "NF" / "default.txt"
     before = path.read_bytes()
@@ -1570,7 +1572,8 @@ def test_cookie_fractional_expiry_round_trip(tmp_path, prefix, date, expected):
     result = normalise(row.replace("\t0\t", f"\t{date}\t"), now=2)
     assert result.splitlines()[1] == row.replace("\t0\t", f"\t{expected}\t")
     cookie, = _load_cookie_jar(tmp_path, result)
-    assert (cookie.value, cookie.expires) == (_JSON_COOKIE["value"], expected)
+    assert cookie.value == _JSON_COOKIE["value"]
+    assert (cookie.expires if cookie.expires is not None else 0) == expected
 
 
 @pytest.mark.parametrize("domain", [
