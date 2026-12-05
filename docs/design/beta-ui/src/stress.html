@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelf v6 Stress</title>
+<style>
+<!--CSS-->
+</style>
+<style>
+/* Stress board only */
+html, body { margin: 0; background: #c9c9ce; }
+body { color: #1d1d1f; font: 13px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+.b-sec { padding: 28px 40px 36px; }
+.b-h { margin: 0 0 4px; font-size: 17px; font-weight: 600; }
+.b-grid { display: flex; flex-wrap: wrap; gap: 28px 24px; align-items: flex-start; width: 1750px; margin-top: 14px; }
+.b-fig { margin: 0; }
+.b-fig figcaption { margin: 0 0 6px; color: #55555a; font-size: 12px; max-width: 390px; }
+.b-fig figcaption b { color: #1d1d1f; }
+.frame { position: relative; overflow: hidden; box-shadow: 0 0 0 1px rgba(0,0,0,.14), 0 12px 32px rgba(0,0,0,.12); }
+.frame[data-theme="dark"] { color-scheme: dark; } .frame[data-theme="light"] { color-scheme: light; }
+.frame.w390 { width: 390px; border-radius: 32px; } .frame.w1280 { width: 1280px; border-radius: 10px; }
+.frame > .app { height: 100%; }
+</style>
+</head>
+<body>
+<main id="board"></main>
+<script>
+<!--DATA-->
+<!--JS-->
+/* ---------- Stress data: synthetic entries, each labelled ---------- */
+document.body.insertAdjacentHTML('afterbegin', SPRITE);
+const art = id => byTvdb(id);
+const syn = (tvdbId, o) => ({ id: tvdbId, tvdbId, title: 'Untitled', year: 2024, status: 'continuing', network: 'Stan', runtime: 50, missing: 0, poster: null, fanart: null, clearlogo: null,
+  overview: '', genres: ['Drama'], certification: 'MA15+', seasonCount: 1, nextAiring: null, airTime: null, ...o });
+const manage = (s, service = 'STAN') => { S.config.series[s.tvdbId] = { service, title: `https://www.stan.com.au/watch/${s.tvdbId}` }; return s; };
+const LONG = 'The Remarkably Long and Winding Chronicles of the Southern Lighthouse Keepers';
+const KO = byTvdb(396423), BLUEY = art(353546), TED = art(383203), SEV = art(371980), BUMP = art(392768);
+const add = s => { S.series.push(s); return s; };
+const longNoArt = add(manage(syn(900001, { title: LONG, missing: 128 })));
+const longWithArt = add(manage(syn(900002, { title: LONG, missing: 7, poster: TED.poster, fanart: TED.fanart, overview: TED.overview, genres: TED.genres, seasonCount: 3 })));
+const noLogoLong = add(manage(syn(900003, { title: LONG, poster: SEV.poster, fanart: SEV.fanart, overview: SEV.overview, genres: SEV.genres, seasonCount: 2, certification: 'MA15+' })));
+const noOverview = add(manage(syn(900004, { title: 'Bluey', poster: BLUEY.poster, fanart: BLUEY.fanart, clearlogo: BLUEY.clearlogo, overview: '', genres: BLUEY.genres, seasonCount: 3, certification: 'G' })));
+manage(BLUEY); manage(TED); manage(KO); BLUEY.missing = 3; TED.missing = 104;
+DATA.live.push(
+  { id: 'st-1', series: LONG, tvdbId: 900001, sxxeyy: 'S01E1088', title: 'An Episode Title That Keeps Going Well Past Where Anyone Would Expect It to Stop', service: 'STAN', episodeId: 1, step: 'downloading', live: { status: 'downloading', progress: 99.6, speed: '112.4 MB/s', completed_tracks: 11, total_tracks: 12, phase: '' } },
+  { id: 'st-2', series: 'Bluey', tvdbId: 353546, sxxeyy: 'S03E49', title: 'The Sign', service: 'DSNP', episodeId: 2, step: 'downloading', live: { status: 'downloading', progress: 3, speed: '0.2 MB/s', completed_tracks: 0, total_tracks: 9, phase: '' } },
+  { id: 'st-3', series: LONG, tvdbId: 900002, sxxeyy: 'S12E104', title: 'Pilot', service: 'STAN', episodeId: 3, step: 'downloading', live: { status: 'downloading', progress: 41, speed: '9.9 MB/s', completed_tracks: 2, total_tracks: 6, phase: '' },
+    prompt: { id: 'st-q1', service: 'STAN', run: 'st-3', text: 'Stan sent a one-time code to the email address on this account and to the phone number ending in 47. Enter the code from either message within 15 minutes; after that, Stan cancels this sign-in and the download waits for you to sign in again from Services.' } },
+  { id: 'st-4', series: 'Bluey', tvdbId: 353546, sxxeyy: 'S03E50', title: 'Surprise!', service: 'DSNP', episodeId: 4, step: 'downloading', live: { status: 'downloading', progress: 0, speed: '', completed_tracks: 0, total_tracks: 0, phase: '' },
+    prompt: { id: 'st-q2', service: 'DSNP', run: 'st-4', text: 'Code?' } },
+  { id: 'st-5', series: LONG, tvdbId: 900001, sxxeyy: 'S01E1089', title: 'Untitled', service: 'STAN', episodeId: 5, step: 'downloading', live: { status: 'downloading', progress: 7, speed: '3.0 MB/s', completed_tracks: 0, total_tracks: 4, phase: '' },
+    prompt: { id: 'st-q3', service: 'STAN', run: 'st-5', text: 'Enter the 6-digit code sent to your phone' } });
+const byId = id => DATA.live.find(c => c.id === id);
+
+/* Scenario helpers: each renders inside a real shell so container widths and paddings are the shipped ones */
+const tiles = list => shell('series', `<div class="titlebar"><h1 class="large">Series</h1></div><div class="grid">${list.map(tile).join('')}</div>`);
+const hero = s => shell('series', `${detailHero(s, { acts: `<button class="btn primary lg">${ic('down')}Download ${plural(s.missing || 2, 'Episode', 'Episodes')}</button>
+  ${epLink(s)}` })}<div class="after-hero"></div>`);
+const jobs = ids => shell('downloads', `${dlHead()}<div class="sec"><h2>Now</h2></div><div class="jobs">${ids.map(id => jobRow(byId(id))).join('')}</div>`);
+const asks = ids => shell('downloads', `${dlHead()}${ids.map(id => askCard(byId(id))).join('')}`);
+const many = n => { const pool = S.series.filter(s => s.poster && s.tvdbId < 900000);
+  return Array.from({ length: n }, (_, i) => { const b = pool[i % pool.length]; return { ...b, id: 800000 + i, tvdbId: b.tvdbId, title: i < pool.length ? b.title : `${b.title} (${2000 + i})` }; }); };
+const library = list => { const keep = S.series; S.series = list; const html = series({ list, pick: null }); S.series = keep; return html; };
+
+const SECTIONS = [
+  ['Tiles', [
+    ['T1', 'Longest title, no poster, 3-digit count', () => tiles([longNoArt, longWithArt, BUMP]), [[390, 'light', 560], [390, 'dark', 560]]],
+    ['T2', 'Light posters with flag, count and progress line', () => tiles([BLUEY, TED, art(371980)]), [[390, 'light', 560]]],
+    ['T3', 'Non-Latin title, 3-digit count on a light poster', () => tiles([KO, TED, art(400187)]), [[390, 'dark', 560]]],
+  ]],
+  ['Detail hero', [
+    ['H1', 'No fanart, no clearlogo, longest title', () => hero(longNoArt), [[390, 'light', 760], [1280, 'light', 600]]],
+    ['H2', 'No clearlogo over art, longest title', () => hero(noLogoLong), [[390, 'dark', 760], [1280, 'dark', 640]]],
+    ['H3', 'Lightest fanart: Bluey', () => hero(BLUEY), [[390, 'light', 760], [1280, 'light', 640]]],
+    ['H4', 'Light fanart: Ted Lasso', () => hero(TED), [[1280, 'dark', 640]]],
+    ['H5', 'Non-Latin title, no overview', () => hero({ ...KO, clearlogo: null, overview: "" }), [[390, 'light', 640]]],
+    ['H6', 'No overview at all', () => hero(noOverview), [[1280, 'light', 600]]],
+  ]],
+  ['Download card', [
+    ['J1', 'Longest series and episode titles, 4-digit episode, 3-digit speed, no art', () => jobs(['st-1', 'st-2']), [[390, 'light', 420], [1280, 'dark', 340]]],
+    ['J2', 'Long question over light art', () => asks(['st-3']), [[390, 'dark', 760], [1280, 'light', 700]]],
+    ['J3', 'Shortest question over the lightest art; question with no art', () => asks(['st-4', 'st-5']), [[390, 'light', 900]]],
+  ]],
+  ['Library size', [
+    ['L1', 'One series', () => library([art(372264)]), [[390, 'light', 640], [1280, 'dark', 520]]],
+    ['L2', '200 series', () => library(many(200)), [[1280, 'light', 820]]],
+  ]],
+];
+const board = document.getElementById('board');
+for (const [label, rows] of SECTIONS) {
+  const figs = rows.flatMap(([id, cap, fn, variants]) => variants.map(([w, t, h]) => { uid = 0;
+    return `<figure class="b-fig"><figcaption><b>${id}</b> · ${cap} · ${w} · ${t}</figcaption><div class="frame w${w}" data-theme="${t}" style="height:${h}px"><div class="app">${fn()}</div></div></figure>`; })).join('');
+  board.insertAdjacentHTML('beforeend', `<section class="b-sec"><h2 class="b-h">${label}</h2><div class="b-grid">${figs}</div></section>`);
+}
+settle(document);
+</script>
+</body>
+</html>
