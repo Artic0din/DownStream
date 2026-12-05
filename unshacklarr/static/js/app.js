@@ -314,8 +314,9 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
+  leave();  // first: the sheet the change of view closes tells a screen that knows it has gone
+  leave = () => {};
   show(changed => {
-    leave();
     app.innerHTML = shell(label);
     badge();
     document.title = `${label} – DownStream`;

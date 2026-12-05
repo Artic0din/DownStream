@@ -8,8 +8,8 @@ from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import (API_KEY, HEADERS, PASSWORD, SONARR_URL, UNSHACKLE_URL, assert_accessible, configured, save_config,
-                          wait_until)
+from beta_harness import (API_KEY, HEADERS, PASSWORD, SIGN_IN_PROMPT, SONARR_URL, UNSHACKLE_URL, FakeUnshackle, assert_accessible,
+                          configured, save_config, wait_until)
 from unshacklarr import offsite
 
 MELBOURNE = ZoneInfo("Australia/Melbourne")
@@ -362,3 +362,185 @@ def test_restoring_another_file_starts_afresh(downstream, tmp_path, page: Page):
     sheet.get_by_role("button", name="Restore").click()
     expect(sheet).to_be_hidden()
     expect(live(page)).to_have_text("Backup restored")
+
+
+def with_fallback(tmp_path) -> dict:
+    """Harbor Lights on Apple TV+, falling back to Disney+, which no series has as its own."""
+    config = configured(tmp_path)
+    config["series"][900001]["fallback"] = {"service": "DSNP", "title": "https://www.disneyplus.com/series/harbor-lights"}
+    return config
+
+
+def test_a_service_used_only_as_a_fallback_has_its_card(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "services", with_fallback(tmp_path))
+    expect(page.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In")).to_be_visible()
+
+
+def test_services_show_while_the_cookies_folder_is_unseen(downstream, tmp_path, page: Page):
+    """Straight after a remote set-up: no cookies folder yet, and the rest of the screen still works."""
+    config = configured(tmp_path)
+    del config["settings"]["cookies_dir"], config["settings"]["unshackle_config_dir"]
+    server = visit(downstream, tmp_path, page, "services", config)
+    apple = page.get_by_role("region", name="Apple TV+")
+    expect(apple.get_by_role("button", name="Sign In")).to_be_visible()
+    expect(page.get_by_role("button", name="Check All")).not_to_have_attribute("aria-disabled", "true")
+    apple.get_by_role("button", name="Add Cookies").click()
+    unseen = page.request.get(f"{server.url}/api/cookies").json()["error"]
+    expect(page.get_by_role("dialog").get_by_text(unseen)).to_be_visible()
+
+
+def test_a_cookie_file_that_cannot_be_read_is_shown_as_such(downstream, tmp_path, page: Page):
+    unreadable = {"profile": "", "count": 0, "updated": None, "expires": None, "session": 0, "expired": False, "unreadable": True}
+    page.route(re.compile(r"/api/cookies$"), lambda route: route.fulfill(
+        json={"folder": str(tmp_path / "cookies"), "files": {"ATVP": [unreadable]}, "used": ["ATVP"], "wants": ["ATVP"], "unwritable": []}))
+    visit(downstream, tmp_path, page, "services")
+    apple = page.get_by_role("region", name="Apple TV+")
+    expect(apple.locator(".ck .s.bad")).to_have_text("Unreadable")
+
+
+def test_check_all_holds_from_the_press_and_shows_what_it_found(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services")
+    started = []
+    page.on("request", lambda r: started.append(r) if r.method == "POST" and r.url.endswith("/api/service-checks") else None)
+    check = page.get_by_role("button", name="Check All")
+    check.dblclick()
+    server.web.UNSHACKLE.proxy_refused = datetime.now(timezone.utc).isoformat()  # found by the check
+    expect(page.get_by_role("region", name="Apple TV+").get_by_text("Passed")).to_be_visible(timeout=10_000)
+    expect(page.get_by_text("Unshackle Refused Its Proxies")).to_be_visible()
+    assert len(started) == 1
+    expect(page.get_by_role("main").get_by_role("alert")).to_have_text("")
+
+
+def test_a_failed_poll_keeps_the_check_running(downstream, tmp_path, page: Page):
+    gets = []
+
+    def checks(route):
+        if route.request.method == "POST":
+            return route.fulfill(json={"running": True, "services": {}})
+        gets.append(route)
+        if len(gets) == 2:
+            return route.fulfill(status=503, content_type="text/plain", body="DownStream is restarting")
+        route.fulfill(json={"running": len(gets) == 3, "services": {}})
+    page.route(re.compile(r"/api/service-checks$"), checks)
+    visit(downstream, tmp_path, page, "services")
+    page.get_by_role("button", name="Check All").click()
+    for _ in range(80):  # the failed poll, then the one after it
+        if len(gets) >= 3:
+            break
+        page.wait_for_timeout(100)
+    expect(page.get_by_role("button", name="Checking")).to_have_attribute("aria-busy", "true")
+    expect(page.get_by_role("button", name="Check All")).not_to_have_attribute("aria-disabled", "true", timeout=5_000)  # ended
+
+
+def answered_with(server, authentication: dict) -> None:
+    """The fake Unshackle's sign-in, its answer leading to this state of its session."""
+    def session(method, rest, body):
+        if method == "POST":
+            server.unshackle.answers.append(body.get("response"))
+            server.unshackle.sessions[rest.split("/")[0]] = authentication
+        return FakeUnshackle.session(server.unshackle, "GET" if method == "POST" else method, rest, body)
+    server.unshackle.session = session
+
+
+def test_a_sign_in_that_fails_says_why(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services")
+    answered_with(server, {"authentication": {"state": "error", "failure": "authentication_rejected", "method": "credentials"}})
+    apple = page.get_by_role("region", name="Apple TV+")
+    apple.get_by_role("button", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("000000")
+    sheet.get_by_role("button", name="Send").click()
+    expect(sheet.get_by_role("alert")).to_have_text("Authentication rejected", timeout=5_000)  # the server's reason
+    sheet.get_by_role("button", name="Done").click()
+    expect(sheet).to_be_hidden()
+    expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
+
+
+def test_the_same_question_again_can_be_answered_again_or_cancelled(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services")
+    answered_with(server, {"prompt": SIGN_IN_PROMPT, "authentication": {"state": "waiting", "method": "credentials"}})  # a wrong code
+    apple = page.get_by_role("region", name="Apple TV+")
+    apple.get_by_role("button", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("000000")
+    sheet.get_by_role("button", name="Send").click()
+    wait_until(lambda: server.unshackle.answers == ["000000"])
+    expect(sheet.get_by_label(SIGN_IN_PROMPT)).to_have_value("", timeout=5_000)  # asked again
+    expect(sheet.get_by_role("button", name="Send")).not_to_have_attribute("aria-busy", "true")
+    page.keyboard.press("Escape")
+    expect(sheet).to_be_hidden()
+    wait_until(lambda: not server.unshackle.sessions, 15)  # Esc ended it on the server too
+    expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
+
+
+def test_one_sign_in_at_a_time(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services", with_fallback(tmp_path))
+    disney = page.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In")
+    expect(disney).not_to_have_attribute("aria-disabled", "true")
+    page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
+    expect(disney).to_have_attribute("aria-disabled", "true")
+    page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
+    wait_until(lambda: not server.unshackle.sessions, 15)
+    expect(disney).not_to_have_attribute("aria-disabled", "true")
+
+
+def test_an_ended_sign_in_is_not_waiting(downstream, tmp_path, page: Page):
+    page.route(re.compile(r"/api/busy$"), lambda route: route.fulfill(
+        json={"authentication_setups": [{"service": "ATVP", "backend": "", "state": "authenticated"}], "approvals": []}))
+    visit(downstream, tmp_path, page, "services")
+    expect(page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In")).to_be_visible()
+    expect(page.get_by_text("Sign-in waiting for you")).to_have_count(0)
+
+
+def test_leaving_the_screen_ends_its_sign_in_and_loads_nothing_more(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services")
+    errors = []
+    page.on("pageerror", lambda error: errors.append(error))
+    page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
+    expect(page.get_by_role("dialog").get_by_label(SIGN_IN_PROMPT)).to_be_visible()
+    after = []
+    page.evaluate("() => { location.hash = '#/settings'; }")  # Back, or an address typed: the open sheet holds the page
+    heading = page.get_by_role("heading", name="Settings")
+    expect(heading).to_be_visible()  # Services has been left
+    page.on("request", lambda r: after.append(r.url) if re.search(r"/api/(cookies|service-checks|busy|status\?auth)", r.url) else None)
+    expect(page.locator("form.settings")).to_be_visible()
+    heading.focus()  # where a person is when the sign-in they left ends
+    wait_until(lambda: not server.unshackle.sessions, 15)
+    page.wait_for_timeout(1500)  # a poll's wait and more
+    assert after == [] and errors == []
+    expect(heading).to_be_focused()
+
+
+def test_a_refused_cancel_says_why(downstream, tmp_path, page: Page):
+    page.route(re.compile(r"/api/unshackle/authentication/ATVP$"), lambda route: route.fulfill(
+        status=502, content_type="text/plain", body="Unshackle did not answer") if route.request.method == "DELETE" else route.fallback())
+    server = visit(downstream, tmp_path, page, "services")
+    page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
+    expect(page.get_by_role("dialog").get_by_label(SIGN_IN_PROMPT)).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("main").get_by_role("alert")).to_have_text("Unshackle did not answer")
+    page.unroute(re.compile(r"/api/unshackle/authentication/ATVP$"))
+    page.request.delete(f"{server.url}/api/unshackle/authentication/ATVP", headers=HEADERS)
+
+
+def test_what_services_did_is_heard_and_focus_returns(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "services")
+    server.web.UNSHACKLE.proxy_refused = datetime.now(timezone.utc).isoformat()
+    page.reload()
+    apple = page.get_by_role("region", name="Apple TV+")
+    apple.get_by_role("button", name="Add Cookies").click()
+    page.get_by_role("dialog").get_by_label("Cookies").fill(".tv.apple.com\tTRUE\t/\tTRUE\t2000000000\tsession\tbeta\n")
+    page.get_by_role("dialog").get_by_role("button", name="Save").click()
+    expect(live(page)).to_have_text("Cookies saved")
+    expect(apple.get_by_role("button", name="Add Cookies")).to_be_focused()
+    apple.get_by_role("button", name=re.compile("Delete Cookies")).click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
+    expect(live(page)).to_have_text("Cookies deleted")
+    expect(page.get_by_role("heading", name="Services")).to_be_focused()  # its row is gone
+    apple.get_by_role("button", name="Sign In").click()
+    page.get_by_role("dialog").get_by_label(SIGN_IN_PROMPT).fill("654321")
+    page.get_by_role("dialog").get_by_role("button", name="Send").click()
+    expect(live(page)).to_have_text("Signed in", timeout=5_000)
+    expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
+    page.get_by_role("button", name="Allow").click()
+    expect(live(page)).to_have_text("Proxies allowed")
