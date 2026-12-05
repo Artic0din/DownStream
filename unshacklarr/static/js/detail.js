@@ -1,7 +1,7 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
-import { api, busy, confirmed, empty, esc, failed, field, glyph, ic, LATE, save, say, sheet, skeleton, unmark } from 'app';
-import { aired, amb, code, day, episodesOf, epLine, fill, hm, home, img, liveRuns, loadFailed, logo, mux, nextEp, paint, pct, plural, progress,
+import { api, busy, confirmed, empty, esc, failed, field, glyph, ic, LATE, paint, save, say, sheet, skeleton, unmark } from 'app';
+import { aired, amb, code, day, episodesOf, epLine, fill, hm, home, img, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress,
   queued, release, running, S, state, svc, thisYear, weekday } from './series.js';
 
 const short = iso => day(new Date(iso), { day: 'numeric', month: 'short', ...(thisYear(new Date(iso)) ? {} : { year: 'numeric' }) });

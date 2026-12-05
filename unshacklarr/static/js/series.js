@@ -1,6 +1,6 @@
 // Series (#451): every Sonarr series, managed and not, with what each is doing. detail.js draws one of them;
 // the words, dates and art the two share are here.
-import { api, empty, esc, failed, glyph, ic, live, say } from 'app';
+import { api, empty, esc, failed, glyph, ic, live, paint, say } from 'app';
 
 export let S = null;  // /api/state as last loaded: a series' screen draws from it at once while a fresh one loads
 let asked = 0, got = 0;
@@ -62,13 +62,6 @@ export function fill(el, html) {
   drawn.set(el, html);
   el.innerHTML = html;
   if (focused) el.querySelector('a, button:not([disabled]), input')?.focus();
-}
-// A whole view drawn again: focus stays on its heading when the heading had it
-export function paint(root, html) {
-  const focused = document.activeElement?.matches('main h1');
-  root.innerHTML = html;
-  const h = root.querySelector('h1');
-  if (focused && h) h.tabIndex = -1, h.focus({ preventScroll: true });
 }
 export const loadFailed = e => failed('Series', e.status === 502 ? 'Can’t Reach Sonarr' : 'Can’t Load Series', e.message);
 export const mux = c => String(c.live?.phase || '').startsWith('mux');

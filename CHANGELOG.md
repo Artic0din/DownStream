@@ -52,6 +52,11 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Services and Settings in the new web interface.** Services shows each service a managed series uses, how its last
+  check went, its cookies and its sign-in, with a device approval's link and code. Settings holds the Sonarr and
+  Unshackle connections with their tests, every folder, the password, the API key, and backups. A service a series
+  only falls back to has its card too, and its expiring cookies are warned of. Settings opens while Sonarr is down, so
+  its address can be put right. (#453)
 - Replaced the DownStream logo with a new one, a D with a play triangle folded into it, in the sidebar, sign-in,
   favicon, home-screen icon and README.
 - **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
@@ -62,6 +67,9 @@ Every change worth knowing, newest first. The format follows
   search, with the suggested numbering; stopping managing it; and its episodes, to pick the missing ones and download
   them. A series only in another Sonarr opens, checks and downloads there, and a download shows when it is queued or
   paused. (#451)
+- **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
+  the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
+  folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)

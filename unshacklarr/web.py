@@ -1337,6 +1337,11 @@ async def service_profiles(request):
     return web.json_response({"profiles": sorted(found)})
 
 
+async def saved_config(_):
+    """The config as /api/state gives it, without asking Sonarr: Settings opens to put a wrong Sonarr address right."""
+    return web.json_response({"config": public_config(await asyncio.to_thread(read_config))})
+
+
 async def save_config(request):
     body = await json_object(request)
     if reauthed := "password" in body:  # sent only with a change of signing in through a reverse proxy (below)
@@ -3168,11 +3173,18 @@ def cookies_folder() -> Path:
                          "in Settings › Connections › Unshackle (COOKIES_DIR with Docker)")
 
 
+def services_in_use() -> list[str]:
+    """Each service a managed series downloads from: its own, its season pages' and its fallback's."""
+    series = read_config()["series"].values()
+    return sorted({c["service"] for c in series if c.get("service")}
+                  | {p["service"] for c in series for p in (c.get("season_pages") or {}).values() if p.get("service")}
+                  | {f["service"] for c in series if (f := sonarr_sync.fallback_show(c))})
+
+
 def cookie_state() -> dict:
     folder = cookies_folder()
     files = cookies.list_all(folder)
-    series = read_config()["series"].values()
-    used = sorted({c["service"] for c in series if c.get("service")} | {p["service"] for c in series for p in (c.get("season_pages") or {}).values() if p.get("service")})
+    used = services_in_use()
     try:
         wants = {s["tag"] for s in UNSHACKLE.services() if "cookies" in (s.get("auth_methods") or [])}
     except UnshackleError:
@@ -3238,7 +3250,7 @@ async def list_cookies(_):
     try:
         return web.json_response(await asyncio.to_thread(cookie_state))
     except (UnshackleError, cdm.CdmError) as e:
-        return web.json_response({"folder": None, "error": no_credentials(e), "files": {}, "used": [], "wants": []})
+        return web.json_response({"folder": None, "error": no_credentials(e), "files": {}, "used": await asyncio.to_thread(services_in_use), "wants": []})
 
 
 async def save_cookies(request):
@@ -7571,7 +7583,7 @@ def run_cards() -> list[dict]:
     """Download attempts, newest first; one without an end that no run follows was cut off."""
     cards = [card if card.get("ended") else {**card, "outcome": "running" if card["id"] in sonarr_sync.EpisodeRun.active else "interrupted"}
              for card in cards_on_disk()]
-    return list(sonarr_sync.waiting.values()) + cards  # picked with others, waiting their turn
+    return sonarr_sync.queued_cards() + cards  # picked with others, waiting their turn
 
 
 _RUN_CARDS_IMPL = run_cards
@@ -8932,6 +8944,7 @@ app.add_routes([
     web.get("/api/state", state),
     web.get("/api/services/{tag}", service_options),
     web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
+    web.get("/api/config", saved_config),
     web.put("/api/config", save_config),
     web.post("/api/hidden", hide_series),
     web.post("/api/notifications/test", test_notification),

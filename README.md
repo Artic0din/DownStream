@@ -292,9 +292,9 @@ Behind a reverse proxy:
   the proxy a fixed one (`ipv4_address` in its compose file), or update this list when it changes. Until they are listed,
   every client behind the proxy shares one limit, the proxy's: five wrong passwords from anyone
   there make everyone there wait 5 minutes.
-- **Let WebSockets and streams through**: Activity's output is a WebSocket and its live view a
+- **Let WebSockets and streams through**: a download's log on Downloads is a WebSocket and the live downloads a
   stream (in Nginx Proxy Manager, turn on *Websockets Support*).
-- **Pass on the original Host**: Activity's live output is refused ("Cross-origin terminal refused")
+- **Pass on the original Host**: a download's log is refused ("Cross-origin terminal refused")
   when the Host DownStream sees is not the address in the browser. Nginx Proxy Manager, Caddy and
   Traefik keep it; plain Nginx needs `proxy_set_header Host $http_host;` (`$host` drops a port such
   as `:8443`).
@@ -592,9 +592,13 @@ It imports what it shares from `app`:
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
-- `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it,
-  and `trail`, a control beside it (a Search button).
+- `paint(root, html)` draws a whole screen again, once it has loaded, and keeps focus on its heading when the heading had it.
+- `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
+  `type: 'textarea'` draws a text area; `trail` is markup beside the input, such as a Copy button.
   `unmark(input)` takes the input's error back, as the next edit should.
+- `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
+- `copy(text)` puts the text on the clipboard and says so; it rejects where the page isn't secure.
+- `chosen(input)` reads the file a file input holds into `{ name, size, text }`, or `null` when none is chosen; a file that can't be read throws, worded.
 - `say(text)` reads the text out to a screen reader, from inside a sheet when one is open, and still when that sheet closes or is replaced straight after.
 - `api(path, body, method)` calls the server, JSON both ways: GET without a body, POST with one.
   It throws an `Error` with the server's own words and a `status` (0 when nothing answered).
@@ -609,10 +613,10 @@ It imports what it shares from `app`:
   While it is busy, none of them closes it.
   The dialog's `close` event tells the screen, and calling `sheet()` while one is open replaces what it shows.
   Every sheet on a screen is the same `<dialog>`, so listen for `close` with `{ once: true }`.
-  A change of view closes it first, so the screen always hears.
+  A change of view leaves the screen, then closes it: the screen still hears, and knows it has gone.
 - `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
-  `config` is the `config` of `/api/state`, or what the last save resolved to; it holds no secret.
+  `config` is the `config` of `/api/state` or of `GET /api/config` (which answers without asking Sonarr), or what the last save resolved to; it holds no secret.
   `edits` holds only the keys the screen shows, a secret only when typed, or is `null` to stop managing a series.
   A section that is a list (`tmdb_countries`) takes the whole new list.
   It resolves to the config as saved, its `versions` included, for the next save.

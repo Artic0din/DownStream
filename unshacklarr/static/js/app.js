@@ -16,7 +16,8 @@ const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads',
   ['#/services', 'Services', 'key'], ['#/settings', 'Settings', 'gear']];
 // Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
 const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
-  [/^#\/downloads$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'], [/^#\/settings$/, 'Settings', 'settings.js']];
+  [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'],
+  [/^#\/settings$/, 'Settings', 'settings.js']];
 
 /* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -29,13 +30,33 @@ export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}${action}</div>`;
 let uid = 0;
-// A real input with its visible label, and a control beside it (trail); its error, or else its note, is linked to it
+// A real input (type 'textarea': a text area) with its visible label; its error, or else its note, is linked to it.
+// trail: a control beside the input, such as Copy.
 export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '', trail = '' } = {}) {
   const id = `f${++uid}`;
   const sub = err ? `<p class="fnote bad" id="${id}n">${ic('alert')}${esc(err)}</p>` : note ? `<p class="fnote" id="${id}n">${esc(note)}</p>` : '';
-  const input = `<input class="field" id="${id}" name="${name}" type="${type}"
-    value="${esc(value)}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}>`;
+  const at = `class="field" id="${id}" name="${name}" ${err ? 'aria-invalid="true"' : ''} ${sub ? `aria-describedby="${id}n"` : ''} ${attrs}`;
+  const input = type === 'textarea' ? `<textarea ${at} spellcheck="false">${esc(value)}</textarea>` : `<input ${at} type="${type}" value="${esc(value)}">`;
   return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
+}
+// A day and a time as people say them here, in Melbourne: "3 Dec" (the year only when it is not this one), "13:12"
+const HERE = { timeZone: 'Australia/Melbourne' }, year = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, year: 'numeric' });
+export const day = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) });
+export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
+// The file a file input holds, read: { name, size, text }, or null when none is chosen; one that can't be read throws, worded
+export async function chosen(input) {
+  const picked = input.files[0];
+  if (!picked) return null;
+  try {
+    return { name: picked.name, size: picked.size, text: await picked.text() };
+  } catch {
+    throw new Error('This file can’t be read');
+  }
+}
+// Copied, and said so; the clipboard needs a secure page (https or this machine), so elsewhere it rejects
+export async function copy(text) {
+  await navigator.clipboard.writeText(text);
+  say('Copied');
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
 const LOGO = '<span class="wordmark" role="img" aria-label="DownStream"></span>';
@@ -107,11 +128,11 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
   }
 }
 
-// One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state or the
-// last save answered. The unit goes back as config has it, with edits over it: only the keys the screen shows, a secret
-// only when typed (config holds none); a section that is a list goes whole; null edits stop managing a series. The
-// server keeps the rest. Resolves to the config as now saved, its stamps and versions included; refused, it throws the
-// server's words (409: changed elsewhere).
+// One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
+// /api/config or the last save answered. The unit goes back as config has it, with edits over it: only the keys the
+// screen shows, a secret only when typed (config holds none); a section that is a list goes whole; null edits stop
+// managing a series. The server keeps the rest. Resolves to the config as now saved, its stamps and versions included;
+// refused, it throws the server's words (409: changed elsewhere).
 export function save(config, unit, edits) {
   const [section, tvdb] = unit.split(':');
   const value = Array.isArray(edits) ? edits : edits && { ...(tvdb ? config.series[tvdb] : config[section]), ...edits };
@@ -273,6 +294,12 @@ function shell(label) {
 }
 
 // A section's error state. Sign Out lives in Settings, so it stays reachable while Settings can't be drawn.
+// A whole screen drawn again: focus stays on its heading when the heading had it (the router puts it there)
+export function paint(root, html) {
+  const focused = document.activeElement?.matches('main h1');
+  root.innerHTML = html;
+  if (focused) focusOn(root.querySelector('h1'));
+}
 export const failed = (label, title, message) => `<div class="titlebar"><h1 class="large" id="view-h">${esc(label)}</h1></div>${empty('alert', title, message,
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
@@ -294,8 +321,9 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
+  leave();  // first: the sheet the change of view closes tells a screen that knows it has gone
+  leave = () => {};
   show(changed => {
-    leave();
     app.innerHTML = shell(label);
     badge();
     document.title = `${label} – DownStream`;
@@ -406,8 +434,6 @@ function setUp(start) {
   const where = { type: 'url', attrs: 'autocomplete="off" spellcheck="false"' };
   const key = what => ({ type: 'password', note: found[`${what}_api_key_set`] ? 'Found in the environment' : '', attrs: 'autocomplete="off"' });
   const mode = m => `data-mode="${m}" ${S.unshackle_mode === m ? '' : 'hidden'}`;
-  const day = at => new Date(at).toLocaleDateString(undefined,
-    { day: 'numeric', month: 'short', ...(new Date(at).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) });
   const choice = (value, title, sub) => `<label class="cell lead"><input class="tick" type="radio" name="backup" value="${esc(value)}"
     ${S.backup === value ? 'checked' : ''} ${linked('backup')}><div><div class="t">${esc(title)}</div><div class="s">${esc(sub)}</div></div><span></span></label>`;
   const outcome = (name, c) => c.ok
@@ -559,13 +585,10 @@ function setUp(start) {
     changes++;
     Object.assign(S, values(form));
     if (target.type === 'file') {
-      const picked = target.files[0];
-      if (!picked) return;
-      try {
-        file = { name: picked.name, size: picked.size, text: await picked.text() };
-      } catch {
-        return go('restore', { backup: 'This file can’t be read' });
-      }
+      const read = await chosen(target).catch(e => e);
+      if (read instanceof Error) return go('restore', { backup: read.message });
+      if (!read) return;
+      file = read;
       S.backup = 'file';
       return go('restore', {}, '[value="file"]');
     }

@@ -198,14 +198,12 @@ def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-@pending(452, "downloads")
 def test_5_downloads(downstream, tmp_path, screen):
     seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     runs = lambda: screen.request.get(f"{server.url}/api/runs").json()  # noqa: E731
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
     nav(screen, "Downloads").click()
     expect(heading(screen, "Downloads")).to_be_visible()
     screen.get_by_role("link", name=re.compile("Harbor Lights S01E03")).click()  # the failed run's log, as plain text
@@ -214,7 +212,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     expect(log).to_contain_text(OVERWRITING)
     expect(log).not_to_contain_text(OVERWRITTEN)  # a bare \r wrote over it
     expect(log).not_to_contain_text("\x1b[")
-    screen.go_back()
+    nav(screen, "Downloads").click()  # back to the list: a wide window opens the log in place, with no step to go back
     screen.get_by_role("button", name="Sync Now").click()  # takes S01E04, the one aired within auto_days
     screen.get_by_role("textbox", name=JOB_PROMPT).fill("123456")  # answer the download's question
     screen.get_by_role("button", name="Send").click()
@@ -254,17 +252,16 @@ def test_5_downloads(downstream, tmp_path, screen):
     waiting.get_by_role("button", name=re.compile("Delete Harbor Lights S01E01")).click()
     screen.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
     wait_until(lambda: not (tmp_path / "downloads" / WAITING_TO_DELETE).exists())
+    expect(screen.get_by_role("alertdialog")).to_be_hidden()  # its fade out over: axe reads colours mid-fade
     assert_accessible(screen)
 
 
-@pending(453, "services")
 def test_6_services(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     server.web.UNSHACKLE.proxy_refused = "2026-12-01T00:00:00+00:00"  # serve refused its proxies to this key
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
-    nav(screen, "Services").click()
+    nav(screen, "Services").click()  # from wherever a signed-in visit lands
     expect(heading(screen, "Services")).to_be_visible()
     apple = screen.get_by_role("region", name=re.compile("ATVP|Apple TV"))
     apple.get_by_role("button", name="Add Cookies").click()
@@ -290,13 +287,11 @@ def test_6_services(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-@pending(453, "settings")
 def test_7_settings(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
-    nav(screen, "Settings").click()
+    nav(screen, "Settings").click()  # from wherever a signed-in visit lands
     expect(heading(screen, "Settings")).to_be_visible()
     sonarr = screen.get_by_role("region", name="Sonarr")
     sonarr.get_by_role("button", name="Test").click()
@@ -331,4 +326,5 @@ def test_7_settings(downstream, tmp_path, screen):
     screen.get_by_role("dialog").get_by_role("button", name="Restore").click()
     wait_until(lambda: 900001 in server.config()["series"])  # back, as the backup has it
     assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
+    expect(screen.get_by_role("dialog")).to_be_hidden()  # closed once the restored settings show: a scan mid-fade fails
     assert_accessible(screen)

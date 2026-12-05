@@ -1,0 +1,399 @@
+"""The Downloads screen's states (#452), each at 390px and 1280px: the real server, some of its answers replaced so a
+state shows that the fakes do not reach (a job that paused itself, an approval, a sync that runs already)."""
+import json
+import re
+
+import pytest
+from playwright.sync_api import Page, expect
+
+from beta_harness import FAILED_RUN, HEADERS, PASSWORD, assert_accessible, configured, seed_downloads
+
+DOWNLOADING = "This episode is downloading now: try again once it is done"  # web.py leftovers, 409
+APPROVAL = "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234"  # an older core, as sync.py approval_from_job
+IN_WORDS = "Link a device\nUse code ABCD-1234"  # the current core: its own words, no link or code apart
+EPISODE = {"series": "Harbor Lights", "tvdbId": 900001, "service": "ATVP", "kind": "auto", "started": "2026-12-05T09:00:00+00:00"}
+LIVE = [{**EPISODE, "id": "20261205-100000-000000-900001-S01E04", "sxxeyy": "S01E04", "title": "Low Tide", "outcome": "running",
+         "step": "downloading", "live": {"progress": 42.7, "completed_tracks": 3, "total_tracks": 5, "speed": "12.4 MB/s"}},
+        {**EPISODE, "id": "20261205-100000-000000-900001-S01E05", "sxxeyy": "S01E05", "outcome": "running", "step": "joining", "parts": 4},
+        {**EPISODE, "id": "20261205-100000-000000-900001-S01E06", "sxxeyy": "S01E06", "outcome": "running", "step": "downloading"}]
+BATCH = "job-1"
+PAUSED = [{**EPISODE, "id": f"waiting-{n}", "sxxeyy": f"S02E0{n}", "waiting": True, "paused": True, "batch": BATCH, "episodeId": 2000 + n,
+           "pause": {"scope": "shared", "code": "proxy"}} for n in (2, 3)]
+DONE = {**EPISODE, "id": "20261205-090000-000000-900001-S02E01", "sxxeyy": "S02E01", "outcome": "downloaded", "batch": BATCH,
+        "ended": "2026-12-05T09:30:00+00:00"}
+
+
+def answer(page: Page, path: str, body, status: int = 200) -> None:
+    """The server's answer to GET or POST /api/<path> replaced: JSON, or its own words (text/plain) when refused."""
+    text, kind = (body, "text/plain") if status >= 400 else (json.dumps(body), "application/json")
+    page.route(re.compile(rf"/api/{path}(\?.*)?$"), lambda route: route.fulfill(status=status, body=text, content_type=kind))
+
+
+def downloads(downstream, tmp_path, page: Page, hash: str = "#/downloads", **seed) -> None:
+    if seed:
+        seed_downloads(tmp_path)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/{hash}")
+
+
+def quiet(page: Page) -> None:
+    """Nothing downloads, waits or has run: whatever a sync on start would do."""
+    answer(page, "runs", [])
+    answer(page, "leftovers", {"items": [], "days": 7})
+    answer(page, "log", {"running": False, "updated": None})
+    page.route(re.compile(r"/api/runs/live$"), lambda route: route.fulfill(body="data: []\n\n", content_type="text/event-stream"))
+
+
+def test_no_downloads_and_nothing_waiting(downstream, tmp_path, screen):
+    quiet(screen)
+    downloads(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="No Downloads")).to_be_visible()
+    expect(screen.get_by_role("button", name="Sync Now")).to_be_enabled()
+    assert_accessible(screen)
+    screen.goto(screen.url.replace("#/downloads", "#/downloads/waiting"))
+    expect(screen.get_by_role("heading", name="Nothing Waiting")).to_be_visible()
+    expect(screen.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()  # back
+    assert_accessible(screen)
+
+
+def test_a_screen_that_cant_load_says_why(downstream, tmp_path, screen):
+    answer(screen, "runs", "Sonarr didn’t answer", status=502)
+    downloads(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="Can’t Load Downloads")).to_be_visible()
+    expect(screen.get_by_text("Sonarr didn’t answer")).to_be_visible()  # the server's words, as written
+    expect(screen.get_by_role("button", name="Try Again")).to_be_visible()
+    assert_accessible(screen)
+
+
+@pytest.mark.parametrize("message", [APPROVAL, IN_WORDS], ids=["link-and-code", "in-words"])
+def test_downloads_show_their_progress_an_approval_and_why_a_job_paused(downstream, tmp_path, screen, message):
+    screen.route(re.compile(r"/api/runs/live$"),
+                 lambda route: route.fulfill(body=f"data: {json.dumps(LIVE)}\n\n", content_type="text/event-stream"))
+    answer(screen, "busy", {"running": True, "queued": 0, "approvals": [{"run": LIVE[2]["id"], "service": "ATVP", "message": message}],
+                            "authentication": [], "authentication_setups": []})
+    answer(screen, "runs", [*LIVE, *PAUSED, DONE])
+    downloads(downstream, tmp_path, screen)
+    approval = screen.get_by_role("region", name=re.compile(r"^(Approve this device|Link a device)"))
+    if message == APPROVAL:
+        expect(approval.get_by_role("heading")).to_have_text("Approve this device")
+        expect(approval.get_by_text("ABCD-1234", exact=True)).to_be_visible()
+        expect(approval.get_by_role("link", name="example.test/activate")).to_have_attribute("href", "https://example.test/activate")
+    else:  # every line of it, on lines of its own, and no link or Copy Code
+        expect(approval.get_by_role("heading")).to_have_text(IN_WORDS.replace("\n", " "))
+        assert approval.get_by_role("heading").evaluate("h => h.getClientRects().length && h.innerText") == IN_WORDS
+        expect(approval.get_by_role("link")).to_have_count(0)
+        expect(approval.get_by_role("button", name="Copy Code")).to_have_count(0)
+    expect(approval.get_by_role("button", name="Stop Harbor Lights S01E06")).to_be_visible()
+    progress = screen.get_by_role("progressbar", name="Harbor Lights S01E04")
+    expect(progress).to_have_attribute("aria-valuenow", "42")  # 42.7 is not 43 done
+    expect(screen.get_by_text("42% · 3 of 5 tracks")).to_be_visible()
+    expect(screen.get_by_text("12.4 MB/s")).to_be_visible()
+    expect(screen.get_by_text("S01E04 · Low Tide")).to_be_visible()  # the episode's title (sync.py run card)
+    expect(screen.get_by_text("Joining 4 parts")).to_be_visible()
+    expect(screen.get_by_role("button", name="Stop Harbor Lights S01E05")).to_have_count(0)  # past stopping
+    expect(screen.get_by_text("S02E02, S02E03 · 1 of 3 done")).to_be_visible()
+    expect(screen.get_by_text("The proxy failed")).to_be_visible()  # sync.py pause_job's reason
+    expect(screen.get_by_role("button", name="Resume Harbor Lights")).to_be_visible()
+    assert_accessible(screen)
+
+
+def test_an_import_refused_shows_the_servers_words_on_its_row(downstream, tmp_path, screen):
+    answer(screen, "leftovers/import", DOWNLOADING, status=409)
+    downloads(downstream, tmp_path, screen, seed=True)
+    if screen.viewport_size["width"] == 390:
+        screen.get_by_role("link", name=re.compile("Waiting to Import")).click()
+    waiting = screen.get_by_role("region", name="Waiting to Import")
+    waiting.get_by_role("button", name="Import Harbor Lights S01E02").click()
+    expect(waiting.get_by_text(DOWNLOADING)).to_be_visible()
+    expect(waiting.get_by_role("button", name="Import Harbor Lights S01E02")).not_to_have_attribute("aria-busy", "true")  # can try again
+    assert_accessible(screen)
+
+
+def test_sync_now_shows_a_sync_running_until_it_ends(downstream, tmp_path, screen):
+    quiet(screen)
+    answer(screen, "log", {"running": True, "updated": None})
+    downloads(downstream, tmp_path, screen)
+    expect(screen.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+    assert_accessible(screen)
+    answer(screen, "log", {"running": False, "updated": None})  # the newest route answers first
+    expect(screen.get_by_role("button", name="Synced")).to_be_visible(timeout=10_000)
+    expect(screen.get_by_role("button", name="Sync Now")).to_be_visible(timeout=10_000)
+
+
+# ---------- What the screen does when an answer is not what it expects ----------
+ASKING = {**LIVE[0], "prompt": {"id": "p1", "text": "Enter the 6-digit code sent to your phone", "service": "ATVP", "run": LIVE[0]["id"]}}
+FAILED = {**EPISODE, "id": FAILED_RUN, "sxxeyy": "S01E03", "outcome": "failed", "episodeId": 1003, "cause": "session expired",
+          "ended": "2026-12-05T09:01:00+00:00"}
+
+
+@pytest.fixture
+def wide(page: Page) -> Page:
+    """The page at a desktop's width, for what does not change with it."""
+    page.set_viewport_size({"width": 1280, "height": 800})
+    return page
+
+
+def streams(page: Page, cards: list) -> None:
+    """The live stream sends these downloads."""
+    page.route(re.compile(r"/api/runs/live$"), lambda route: route.fulfill(body=f"data: {json.dumps(cards)}\n\n", content_type="text/event-stream"))
+
+
+def test_after_signing_in_again_downloads_loads_its_rows_and_names(downstream, tmp_path, wide):
+    streams(wide, [ASKING])
+    downloads(downstream, tmp_path, wide, "#/settings", seed=True)
+    expect(wide.get_by_role("heading", level=1)).to_be_visible()
+    wide.context.clear_cookies()  # the session ends: Downloads' first requests are refused, and the page goes to sign-in
+    wide.get_by_role("navigation").first.get_by_role("link", name=re.compile("^Downloads")).click()
+    wide.get_by_label("Password").fill(PASSWORD)
+    wide.get_by_role("button", name="Sign In").click()
+    expect(wide.get_by_role("heading", name="History")).to_be_visible()
+    expect(wide.get_by_role("button", name="Import Harbor Lights S01E02")).to_be_visible()
+    expect(wide.get_by_role("region", name=ASKING["prompt"]["text"]).get_by_text("Apple TV+")).to_be_visible()  # the service's name
+
+
+@pytest.mark.parametrize("clipboard", [True, False], ids=["https", "plain-http"])
+def test_an_approval_with_a_code_and_no_link_shows_the_code(downstream, tmp_path, wide, clipboard):
+    if not clipboard:  # the browser gives no clipboard outside https and localhost
+        wide.add_init_script("Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined })")
+    streams(wide, [LIVE[2]])
+    answer(wide, "busy", {"running": True, "queued": 0, "approvals": [{"run": LIVE[2]["id"], "service": "ATVP",
+                                                                       "message": "Approve this device\nCode: ZZZZ-9999"}]})
+    answer(wide, "runs", [LIVE[2]])
+    downloads(downstream, tmp_path, wide)
+    approval = wide.get_by_role("region", name="Approve this device")
+    expect(approval.get_by_text("ZZZZ-9999", exact=True)).to_be_visible()
+    expect(approval.get_by_role("button", name="Copy Code")).to_have_count(1 if clipboard else 0)
+    assert_accessible(wide)
+
+
+def test_a_log_line_keeps_nothing_of_the_line_it_erased(downstream, tmp_path, wide):
+    seed_downloads(tmp_path)
+    progress = "  \x1b[32m" + ("█" * 10).ljust(20) + "\x1b[0m  50.0%  2/5 tracks  12.4 MB/s  downloading"
+    (tmp_path / "runs" / f"{FAILED_RUN}.log").write_text(  # as sync.py writes a job's status and its progress redrawn
+        f"\r\x1b[2K\x1b[36mdownloading\x1b[0m Harbor Lights\r\n\r\x1b[2K{progress}\r\x1b[2K\x1b[36mcompleted\x1b[0m Harbor Lights\r\n")
+    downloads(downstream, tmp_path, wide, f"#/downloads/log/{FAILED_RUN}")
+    log = wide.get_by_role("log")
+    expect(log).to_contain_text("completed")
+    assert log.evaluate("e => e.textContent") == "downloading Harbor Lights\ncompleted Harbor Lights\n"
+
+
+def test_artwork_arriving_keeps_a_typed_answer_and_focus(downstream, tmp_path, wide):
+    held = []
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING])
+    wide.route(re.compile(r"/api/state$"), lambda route: held.append(route))  # answered below
+    downloads(downstream, tmp_path, wide)
+    field = wide.get_by_role("textbox", name=ASKING["prompt"]["text"])
+    field.fill("4815")
+    held[0].fulfill(content_type="application/json", body=json.dumps({"service_names": {"ATVP": "Apple TV+"}, "series": [
+        {"tvdbId": 900001, "title": "Harbor Lights", "fanart": "/apple-touch-icon.png", "poster": "/apple-touch-icon.png"}]}))
+    expect(wide.get_by_role("region", name=ASKING["prompt"]["text"]).get_by_text("Apple TV+")).to_be_visible()
+    expect(field).to_have_value("4815")
+    expect(field).to_be_focused()
+
+
+def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wide):
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING, FAILED])
+    downloads(downstream, tmp_path, wide)
+    field = wide.get_by_role("textbox", name=ASKING["prompt"]["text"])
+    field.fill("4815")
+    row = wide.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))
+    row.click()
+    expect(wide.get_by_role("log")).to_be_visible()
+    expect(row).to_be_focused()
+    assert wide.evaluate("location.hash") == f"#/downloads/log/{FAILED_RUN}"
+    row.click()
+    expect(wide.get_by_role("log")).to_have_count(0)
+    expect(row).to_be_focused()
+    assert wide.evaluate("location.hash") == "#/downloads"
+    expect(field).to_have_value("4815")
+    with wide.context.expect_page() as tab:  # a modified click still opens the log in a tab of its own
+        row.click(modifiers=["ControlOrMeta"])
+    assert tab.value.url.endswith(f"#/downloads/log/{FAILED_RUN}")
+    assert wide.evaluate("location.hash") == "#/downloads"
+
+
+@pytest.mark.parametrize("where", ["#/downloads/waiting", f"#/downloads/log/{FAILED_RUN}"], ids=["waiting", "log"])
+def test_a_pushed_screen_that_cant_load_says_why(downstream, tmp_path, page, where):
+    page.set_viewport_size({"width": 390, "height": 844})
+    answer(page, "runs", "Sonarr didn’t answer", status=502)
+    downloads(downstream, tmp_path, page, where)
+    expect(page.get_by_role("heading", name="Can’t Load Downloads")).to_be_visible()
+    expect(page.get_by_text("Sonarr didn’t answer")).to_be_visible()
+    expect(page.get_by_role("button", name="Try Again")).to_be_visible()
+    expect(page.locator("main .sk")).to_have_count(0)
+    assert_accessible(page)
+
+
+def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_path, screen):
+    queued = {**EPISODE, "id": "waiting-1003", "sxxeyy": "S01E03", "waiting": True, "episodeId": 1003, "outcome": "running"}
+    answer(screen, "runs", [queued, FAILED])
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    expect(screen.get_by_role("log")).to_be_visible()
+    expect(screen.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
+
+
+def test_a_retry_from_a_phones_log_goes_back_to_downloads(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}", seed=True)
+    page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    expect(page.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
+    assert page.evaluate("location.hash") == "#/downloads"
+
+
+def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    held = []
+    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    answer(page, "runs", [FAILED])
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
+    page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    page.evaluate("location.hash = '#/'")  # left before the server answers
+    page.wait_for_function("document.title.startsWith('Series')")
+    assert held, "the retry was not asked"
+    held[0].fulfill(content_type="application/json", body="{}")
+    page.wait_for_timeout(300)
+    assert page.evaluate("location.hash") == "#/series"  # not pulled back to Downloads
+    page.evaluate("location.hash = '#/downloads'")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))).to_be_visible()
+    expect(page.get_by_role("main")).not_to_contain_text("null")
+
+
+def test_the_log_of_a_run_no_longer_kept_says_so(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    downloads(downstream, tmp_path, page, "#/downloads/log/20261205-090000-000000-900001-S09E09", seed=True)
+    expect(page.get_by_role("heading", name="No Log")).to_be_visible()
+    expect(page.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()  # back
+    assert_accessible(page)
+
+
+def test_an_answer_sent_to_a_question_asked_again_gives_its_button_back(downstream, tmp_path, wide):
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING])
+    answer(wide, r"runs/[^/]+/input", {"sent": True})
+    downloads(downstream, tmp_path, wide)
+    wide.get_by_role("textbox", name=ASKING["prompt"]["text"]).fill("111111")
+    wide.get_by_role("button", name="Send").click()
+    send = wide.locator("form[data-answer] button")
+    expect(send).to_have_text("Send")
+    expect(send).not_to_have_attribute("aria-busy", "true")
+
+
+def test_a_press_of_sync_now_sends_one_sync(downstream, tmp_path, wide):
+    quiet(wide)
+    posted = []
+    wide.route(re.compile(r"/api/sync$"), lambda route: posted.append(route))  # answered below
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    wide.get_by_role("button", name="Sync Now").click()
+    syncing = wide.get_by_role("button", name="Syncing")
+    expect(syncing).to_have_attribute("aria-disabled", "true")
+    syncing.click(force=True)
+    wide.wait_for_timeout(300)
+    assert len(posted) == 1
+    answer(wide, "log", {"running": True, "updated": None})
+    posted[0].fulfill(content_type="application/json", body=json.dumps({"running": True}))
+    expect(syncing).to_be_visible()
+
+
+def test_a_sync_running_shows_before_the_rest_has_loaded(downstream, tmp_path, wide):
+    quiet(wide)
+    answer(wide, "log", {"running": True, "updated": None})
+    wide.route(re.compile(r"/api/runs$"), lambda route: None)  # never answers
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+
+
+def test_a_sync_whose_answer_was_lost_shows_it_running(downstream, tmp_path, wide):
+    quiet(wide)
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    wide.route(re.compile(r"/api/sync$"), lambda route: route.abort())  # it started, but its answer never came back
+    answer(wide, "log", {"running": True, "updated": None})
+    wide.get_by_role("button", name="Sync Now").click()
+    expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+    wide.wait_for_timeout(300)
+    expect(wide.get_by_text("DownStream stopped answering")).to_have_count(0)
+
+
+def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstream, tmp_path, wide):
+    server = downstream(configured(tmp_path))
+    server.log_in(wide)
+    wide.goto(f"{server.url}/#/downloads")
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    wide.wait_for_timeout(1_000)
+    server.web.run_sync(kind="auto")  # the schedule's sync: E04, aired 3 days ago, is missing
+    wide.request.post(f"{server.url}/api/download", data={"episodeIds": [1003]}, headers=HEADERS)  # another client asks for E03
+    expect(wide.get_by_role("button", name="Syncing")).to_be_visible(timeout=10_000)  # heard of through the runs it started
+    expect(wide.get_by_role("main")).to_contain_text("S01E03", timeout=10_000)
+    expect(wide.get_by_role("main")).to_contain_text("S01E04", timeout=10_000)
+
+
+def test_a_queued_episode_can_be_taken_out_of_the_queue(downstream, tmp_path, screen):
+    queued = {**EPISODE, "id": "waiting-2004", "sxxeyy": "S02E04", "waiting": True, "episodeId": 2004, "batch": "job-2", "outcome": "running"}
+    asked = []
+    answer(screen, "runs", [queued])
+
+    def remove(route):
+        asked.append(route.request.url)
+        answer(screen, "runs", [])  # taken out: the server's list no longer has it
+        route.fulfill(content_type="application/json", body="{}")
+    screen.route(re.compile(r"/api/queue/\d+/remove"), remove)
+    downloads(downstream, tmp_path, screen)
+    expect(screen.get_by_role("heading", name="Queued")).to_be_visible()
+    assert_accessible(screen)
+    screen.get_by_role("button", name="Remove Harbor Lights S02E04 from the queue").click()
+    expect(screen.get_by_role("heading", name="Queued")).to_have_count(0)
+    assert [url.split("/api/")[1] for url in asked] == ["queue/2004/remove"]
+
+
+def test_the_steps_after_a_download_and_a_question_for_digits(downstream, tmp_path, wide):
+    joining = {**LIVE[1], "parts": None}  # add_audio: one part, so none counted
+    muxing = {**LIVE[2], "live": {"phase": "muxing"}, "mux": {"done": 1_050_000_000, "total": 1_000_000_000}}  # mkvmerge's count ran over
+    streams(wide, [ASKING, joining, muxing])
+    answer(wide, "runs", [ASKING, joining, muxing])
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_text("Joining", exact=True)).to_be_visible()
+    expect(wide.get_by_role("progressbar", name="Harbor Lights S01E06")).to_have_attribute("aria-valuenow", "100")
+    expect(wide.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_have_attribute("inputmode", "numeric")
+    assert_accessible(wide)
+
+
+def test_waiting_to_import_sits_where_the_design_puts_it(downstream, tmp_path, screen):
+    streams(screen, [LIVE[0]])
+    answer(screen, "runs", [LIVE[0], FAILED])
+    downloads(downstream, tmp_path, screen, seed=True)
+    if screen.viewport_size["width"] == 390:  # its link, a section's gap below Now
+        link = screen.get_by_role("link", name=re.compile("^Waiting to Import"))
+        assert link.evaluate("a => getComputedStyle(a.parentElement).marginTop") == "32px"
+    else:  # beside Now, level with it
+        now, waiting = (screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Waiting to Import"))
+        assert now == waiting
+
+
+def test_the_details_the_design_draws(downstream, tmp_path, wide):
+    stopped = {**FAILED, "id": "20261205-080000-000000-900001-S01E01", "sxxeyy": "S01E01", "outcome": "stopped"}
+    streams(wide, [ASKING])
+    answer(wide, "runs", [ASKING, FAILED, stopped])
+    answer(wide, "state", {"service_names": {"ATVP": "Apple TV+"}, "series": [
+        {"tvdbId": 900001, "title": "Harbor Lights", "fanart": "/apple-touch-icon.png", "poster": "/apple-touch-icon.png"}]})
+    answer(wide, "leftovers/import", DOWNLOADING, status=409)
+    downloads(downstream, tmp_path, wide, seed=True)
+    band = wide.locator(".band").first
+    assert "linear-gradient" in band.evaluate("b => getComputedStyle(b, '::after').backgroundImage")  # the copy's ground
+    square = wide.locator(f'[data-key="h:{stopped["id"]}"] .glyph use')
+    assert square.evaluate("u => getComputedStyle(u).fill") != "none"  # Stopped: a filled square
+    row = wide.locator(f'[data-key="h:{FAILED_RUN}"]')
+    row.hover()
+    assert row.evaluate("r => getComputedStyle(r).backgroundColor") != "rgba(0, 0, 0, 0)"
+    wide.get_by_role("button", name="Import Harbor Lights S01E02").click()
+    note = wide.get_by_role("region", name="Waiting to Import").get_by_text(DOWNLOADING)
+    expect(note).to_be_visible()
+    assert note.evaluate("n => getComputedStyle(n).marginTop") == "10px"
+    wide.set_viewport_size({"width": 390, "height": 844})
+    wide.goto(wide.url.split("#")[0] + f"#/downloads/log/{FAILED_RUN}")
+    status = wide.locator(".titlebar .status")
+    expect(status).to_be_visible()
+    assert status.evaluate("s => getComputedStyle(s).marginTop") == "6px"
