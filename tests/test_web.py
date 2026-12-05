@@ -4172,6 +4172,29 @@ def test_ladder_languages_networks_and_the_catch_up_list(tmp_path, monkeypatch):
     assert [e["episodeId"] for e in web.missing_of_managed(30, now)] == []  # already waiting in the downloads folder
 
 
+def test_each_sonarrs_last_check_keeps_its_own_failures(tmp_path, monkeypatch):
+    # The scan state is shared, one check at a time: a later check of another Sonarr must not clear or lend its failures
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import requests
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    monkeypatch.setattr(web.sonarr_sync, "read_file", lambda: {"series": {}})
+
+    def unreachable(config, only=None):
+        raise requests.ConnectionError("down")
+    monkeypatch.setattr(web, "upgrade_candidates", unreachable)
+    assert web.scan_upgrades_in(None, "") is False and web.scan_upgrades_in(None, "4K") is False
+    assert web.upgrade_errors == {"": 1, "4K": 1}
+    monkeypatch.setattr(web, "upgrade_candidates", lambda config, only=None: [])
+    assert web.scan_upgrades_in(None, "") is True and web.scan_upgrades_in(None, "4K") is True
+    assert web.upgrade_errors == {"": 0, "4K": 0}
+    monkeypatch.setattr(web, "upgrade_candidates", unreachable)
+    web.scan_upgrades_in(None, "4K")
+    assert web.upgrade_errors == {"": 0, "4K": 1}  # the main Sonarr's clean check stays clean
+
+
 def test_upgrades_find_the_files_a_service_has_on_an_earlier_step(tmp_path, monkeypatch):
     # From #11, by mj23au: judged by the ladder, H.264 to H.265 at the same height included
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))

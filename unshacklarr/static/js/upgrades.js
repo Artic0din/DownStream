@@ -37,11 +37,10 @@ export function render(root) {
   const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
   const skipped = () => (S?.series || []).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
     .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
-  const errors = () => !U.scan.sonarr && U.scan.errors;  // the main Sonarr's check; another's shares upgrade_scan (web.py)
-  const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !errors();
+  const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !U.errors;
 
   function draw() {
-    const sc = U.scan, list = skipped(), partial = errors();
+    const sc = U.scan, list = skipped(), partial = U.errors;  // this Sonarr's last check, not another's that shares the scan
     if (!root.querySelector('[data-k="list"]')) {
       root.innerHTML = `${BACK}${head()}<div data-k="scan"></div><div data-k="refused"></div><div data-k="list"></div><div data-k="skipped"></div>`;
     }
@@ -97,7 +96,7 @@ export function render(root) {
       draw();
       if (U.scan.running) timer = setTimeout(load, 1500);
       else if (was) say(U.stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
-        : errors() ? 'Check incomplete' : 'No upgrades found');
+        : U.errors ? 'Check incomplete' : 'No upgrades found');
     }, e => {
       if (gone || mine !== asked) return;
       if (!U) return root.innerHTML = `${BACK}${failed('Upgrades', 'Can’t Load Upgrades', e.message)}`;

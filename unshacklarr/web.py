@@ -6835,6 +6835,7 @@ def upgrades_file(name: str = "") -> Path:
     return UPGRADES_FILE.with_name(f"upgrades_found-{name}.json") if name else UPGRADES_FILE
 UPGRADE_PAUSE = 2.0  # seconds between two episodes asked of a service
 upgrade_scan = {"running": False, "done": 0, "total": 0, "series": "", "errors": 0, "stop": False, "sonarr": ""}
+upgrade_errors: dict[str, int] = {}  # each Sonarr's last check that ended: its failures (upgrade_scan is the one running)
 upgrade_pending: set[int] = set()  # series set up since, to check once (upgrade_check_new), by mj23au
 
 
@@ -7047,6 +7048,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         print(f"Upgrades: {sonarr_failure(err, name)}", flush=True)
         return False
     finally:
+        upgrade_errors[name] = upgrade_scan["errors"]
         upgrade_scan.update(running=False, series="")
 
 
@@ -7295,6 +7297,7 @@ async def upgrades(request):
                                   "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {})})
     return web.json_response({"scan": {**{k: v for k, v in upgrade_scan.items() if k != "stop"}, "stopping": upgrade_scan["running"] and upgrade_scan["stop"]},
                               "checked": last.get("checked"), "items": items, "stopped": bool(last.get("stopped")),
+                              "errors": upgrade_errors.get(name, 0),
                               "seriesChecked": last.get("series_checked") or {}})
 
 

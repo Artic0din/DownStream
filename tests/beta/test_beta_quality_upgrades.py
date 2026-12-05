@@ -210,7 +210,7 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     expect(heading(page, "Check Stopped")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
     server.web.upgrades_file().write_text(json.dumps({"checked": None, "items": []}))  # a first check, Sonarr not reached
-    server.web.upgrade_scan.update(errors=1)
+    server.web.upgrade_errors[""] = 1  # the main Sonarr's last check: a service failed
     page.reload()
     expect(heading(page, "Check Incomplete")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
@@ -218,7 +218,8 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     expect(heading(page, "No Upgrades")).to_have_count(0)
     assert_accessible(page)
     server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
-    server.web.upgrade_scan.update(errors=1, sonarr="4K")  # another Sonarr's check failed, not this one
+    server.web.upgrade_errors.update({"": 0, "4K": 1})  # another Sonarr's check failed, not this one
+    server.web.upgrade_scan.update(errors=1, sonarr="4K")
     page.reload()
     expect(heading(page, "No Upgrades")).to_be_visible()
 
