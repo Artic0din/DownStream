@@ -52,6 +52,12 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
+  wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
+  and Settings follow in their own changes. (#449)
+- **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
+  German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
+  Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)
 - Updated the bundled Unshackle Docker image pin to the v7.0.0 fork merge (`306f167b`), refreshed the `unshackle.yaml` editor key suggestions (`wide_output`, `dl.skip_missing`, `dl.sub_font`, `language_tags.audio_contain_all`, `muxing.default_subtitle_type`, `subtitle.ass_style`, `subtitle.dedupe_codecs`), and updated the `--worst` help text to reflect that `-q/--quality` is no longer required.
 - **Interface accessibility, layout, copy, typography, color, and motion polish.** Resolved 52 interface audit findings across the web UI and server errors: added hollow-ring shapes and day-cell status counts on the Schedule month view, exposed horizontal scrollbars and scroll-edge fades across all horizontal strip controls (preserving the cue under reduced motion), added tooltips to truncated titles, aligned DOM reading order with visual order, wired `markInvalid` across every validated input, announced series filter counts and moved the save bar status to a dedicated live region, converted spoiler titles to native buttons, added screen-reader text for switched-off libraries and episode row details, paused toasts on hover/focus with 5s default timing, unified switches and modal sticky actions, added safe-area insets and `dvh` viewport sizing, lifted `--fs-caption` to `0.75rem`, distinguished `--live` in orange from `--err`/`--warn`, removed overshoot easing, added `non-scaling-stroke` on icons, unified DownStream naming/filenames (`downstream-` backups while still reading legacy `unshacklarr-` files), replaced pointer-only "click" copy with "select", added clear next-step remedies to server errors and empty states, and synced all nine locales.
 - **Sonarr's v5 API only.** Every call to Sonarr now goes through `/api/v5`, no longer a mix of v3 and v5.
@@ -532,6 +538,14 @@ Every change worth knowing, newest first. The format follows
 - A sign-in question in the bell is now crossed off when the service asks a new one ("wrong code, try again"), and when the download fails or is stopped while it was asking, instead of staying open.
 - Quiet hours typed by hand without quotes (`from: 23:00`, which the settings file reads as a number) no longer break every notification and the check that sends the held summary; a time that cannot be read now means no quiet hours.
 - The summary of messages held during the quiet hours is no longer lost when every address fails as they end: it is kept and tried again the next minute, and messages that arrived while it was going out are kept too.
+
+### Removed
+
+- **Features the new interface leaves out.** The notification inbox and push notifications, the home-screen web app
+  (its manifest), the eight languages other than English, What's New, clearing or deleting the run history, a run's
+  diagnostic, options for a single job, series titles in your region's language, the suggested release time, the
+  login profile picker, and network suggestions. (#449)
+- **Notification targets can no longer be edited (existing ones are kept).** (#449)
 
 ## [1.6.0] - 2026-11-25
 

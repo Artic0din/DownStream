@@ -67,7 +67,6 @@ def test_saving_settings_loses_no_key(downstream, tmp_path, page: Page):
     assert_no_key_lost(server, kept)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#449 delivers the new UI's files")
 def test_the_new_ui_is_at_most_1800_lines():
     files = {p.relative_to(STATIC).as_posix(): p.read_text(encoding="utf8").splitlines()
              for p in STATIC.rglob("*") if p.suffix in OWN_CODE}
@@ -78,7 +77,8 @@ def test_the_new_ui_is_at_most_1800_lines():
     assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
 
 
-@pytest.mark.xfail(strict=True, raises=NOT_BUILT_YET, reason="#449 delivers the new UI's files")
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="#451 delivers the screen a first visit lands on: until then its module is a failed file")
 def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page):
     server = downstream(configured(tmp_path))
     server.log_in(page)

@@ -1,0 +1,231 @@
+/* DownStream: the design's tokens and the shell's components. A screen adds the styles only it uses. */
+
+/* ===== Tokens ===== */
+:root {
+  color-scheme: light dark;
+  /* Neutrals: hue 270 at near-zero chroma, so art carries the colour */
+  --bg: light-dark(oklch(0.985 0.002 270), oklch(0.145 0.004 270));
+  --surface: light-dark(oklch(1 0 0), oklch(0.205 0.005 270));
+  --surface-2: light-dark(oklch(0.955 0.003 270), oklch(0.26 0.005 270));
+  --elevated: light-dark(oklch(0.99 0.001 270), oklch(0.235 0.005 270));
+  --label: light-dark(oklch(0.2 0.006 270), oklch(0.97 0.002 270));
+  --label-2: light-dark(oklch(0.45 0.008 270), oklch(0.74 0.006 270));
+  --label-3: light-dark(oklch(0.62 0.006 270), oklch(0.54 0.006 270));
+  --sep: light-dark(oklch(0 0 0 / 0.1), oklch(1 0 0 / 0.11));
+  --field-edge: light-dark(oklch(0.6 0.006 270), oklch(0.57 0.006 270));
+  /* Controls are monochrome; saturated colour is for status only */
+  --control: var(--label);
+  --on-control: light-dark(oklch(1 0 0), oklch(0.17 0.004 270));
+  --control-2: light-dark(oklch(0.55 0.01 280 / 0.16), oklch(0.62 0.01 280 / 0.3));
+  --control-2-hover: light-dark(oklch(0.55 0.01 280 / 0.24), oklch(0.62 0.01 280 / 0.4));
+  --focus: light-dark(oklch(0.2 0.006 270), oklch(0.97 0.002 270));
+  --focus-halo: light-dark(oklch(1 0 0 / 0.9), oklch(0 0 0 / 0.7));
+  --image-edge: light-dark(oklch(0 0 0 / 0.1), oklch(1 0 0 / 0.1));
+  --scrim: oklch(0 0 0 / 0.4);
+  /* Status: text values pass 4.5:1 on --bg and --surface; fills carry a glyph and a label */
+  --ok: light-dark(oklch(0.5 0.13 150), oklch(0.78 0.15 152));
+  --warn: light-dark(oklch(0.53 0.12 62), oklch(0.83 0.13 78));
+  --bad: light-dark(oklch(0.52 0.19 27), oklch(0.765 0.15 25));
+  --ok-fill: oklch(0.64 0.15 150);
+  --warn-fill: oklch(0.84 0.15 80);
+  --bad-fill: oklch(0.56 0.21 27);
+  --on-warn-fill: oklch(0.22 0.03 70);
+
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Roboto Mono", monospace;
+  --t-large: 2.125rem; --t-title1: 1.75rem; --t-title2: 1.375rem; --t-title3: 1.25rem;
+  --t-body: 1.0625rem; --t-sub: 0.9375rem; --t-foot: 0.8125rem; --t-cap: 0.75rem;
+
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s7: 32px; --s8: 40px; --s9: 56px;
+  --r-xs: 6px; --r-thumb: 8px; --r-poster: 10px; --r-field: 12px; --r-group: 20px; --r-card: 24px; --r-sheet: 28px;
+
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease: cubic-bezier(0, 0, 0.58, 1);
+  --d1: 150ms; --d2: 250ms;
+}
+
+/* ===== Base ===== */
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); }
+.app { position: relative; height: 100dvh; overflow: hidden; background: var(--bg); color: var(--label); font: 400 var(--t-body)/1.45 var(--font);
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; container: app / inline-size; --pad: var(--s4); --pad-l: var(--s4); }
+:where(.app) :is(h1, h2, h3, p) { margin: 0; }
+:where(.app) :is(h1, h2, h3) { text-wrap: balance; }
+:where(.app) p { text-wrap: pretty; }
+:where(.app) a { color: inherit; text-decoration: none; }
+:where(.app) button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
+:where(.app) :is(fieldset, legend) { border: 0; margin: 0; padding: 0; min-width: 0; }
+[hidden] { display: none !important; }  /* a class's display must not show what the page hid */
+.app :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; box-shadow: 0 0 0 6px var(--focus-halo); }
+.app [tabindex="-1"]:is(h1, h2, p):focus { outline: 0; box-shadow: none; }
+.scroll { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 120px 104px; }
+.main { min-height: 100%; padding: 0 var(--pad) 120px var(--pad-l); container: main / inline-size; }
+.ic { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.num { font-variant-numeric: tabular-nums; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ===== Materials: navigation layer only ===== */
+.material { background: var(--mat-bg, color-mix(in oklch, var(--elevated) 82%, transparent));
+  -webkit-backdrop-filter: blur(28px) saturate(1.8); backdrop-filter: blur(28px) saturate(1.8); border: 1px solid transparent;
+  box-shadow: 0 0 0 0.5px var(--sep), 0 10px 30px oklch(0 0 0 / 0.14), inset 0 0.5px 0 light-dark(oklch(1 0 0 / 0.8), oklch(1 0 0 / 0.1)); }
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .material { background: var(--elevated); } }
+@media (prefers-reduced-transparency: reduce) { .material { background: var(--elevated); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+.tabbar { position: absolute; z-index: 4; left: var(--s4); right: var(--s4); bottom: var(--s3); height: 62px; border-radius: 31px;
+  display: grid; grid-template-columns: repeat(4, 1fr); padding: 4px; }
+.tabbar a { position: relative; display: grid; place-items: center; align-content: center; gap: 2px; border-radius: 27px; color: var(--label-2);
+  font: 500 var(--t-cap)/1.1 var(--font); }
+.tabbar a .ic { width: 24px; height: 24px; }
+.tabbar a[aria-current] { color: var(--label); background: var(--control-2); font-weight: 600; }
+.side { display: none; }
+
+/* ===== Buttons ===== */
+.btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 0 20px;
+  border-radius: 999px; background: var(--control-2); color: var(--label); font: 600 var(--t-sub)/1 var(--font); white-space: nowrap;
+  transition: scale var(--d1) var(--ease), background-color var(--d1) var(--ease); -webkit-tap-highlight-color: transparent; }
+.btn.primary { background: var(--control); color: var(--on-control); }
+.btn.sm { min-height: 32px; padding: 0 14px; font-size: var(--t-foot); }
+.btn.sm::after { content: ""; position: absolute; inset: -6px; }
+.btn.block { width: 100%; }
+.btn[aria-busy="true"] { cursor: default; }
+.btn:is(:disabled, [aria-disabled="true"]) { cursor: default; background: var(--control-2); color: var(--label-3); }
+.btn:not(:disabled, [aria-disabled="true"], [aria-busy="true"]):active { scale: 0.96; }
+/* Forced colours drop box-shadows; a transparent outline becomes the control's edge there */
+.btn, .field, .tick, .seg { outline: 1px solid transparent; outline-offset: -1px; }
+@media (hover: hover) {
+  .btn:not(:disabled, [aria-disabled="true"], [aria-busy="true"]):hover { background: var(--control-2-hover); }
+  .btn.primary:not(:disabled, [aria-disabled="true"], [aria-busy="true"]):hover { background: color-mix(in oklch, var(--control) 88%, var(--bg)); }
+}
+.spin { display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent;
+  animation: spin 0.8s linear infinite; flex: none; }
+@keyframes spin { to { rotate: 1turn; } }
+
+/* ===== Status ===== */
+.status { display: inline-flex; align-items: center; gap: 6px; font: 600 var(--t-foot)/1.25 var(--font); color: var(--label-2); }
+.status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+.glyph { width: 18px; height: 18px; border-radius: 50%; display: inline-grid; place-items: center; flex: none; background: var(--label-3); color: oklch(1 0 0); }
+.glyph .ic { width: 12px; height: 12px; stroke-width: 3; }
+.glyph.ok { background: var(--ok-fill); } .glyph.bad { background: var(--bad-fill); }
+
+/* ===== Page chrome ===== */
+.titlebar { display: flex; flex-wrap: wrap-reverse; align-items: flex-start; justify-content: space-between; gap: var(--s2) var(--s3);
+  padding: var(--s7) 0 var(--s5); }
+.large { font: 700 var(--t-large)/1.12 var(--font); letter-spacing: -0.022em; }
+.back { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; margin-left: -8px; padding-right: 8px; font-weight: 600; font-size: var(--t-sub); }
+.back .ic { width: 22px; height: 22px; stroke-width: 2.2; }
+.sec { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s3); margin: var(--s7) 0 var(--s3); }
+.sec h2 { font: 700 var(--t-title3)/1.25 var(--font); letter-spacing: -0.01em; }
+
+/* ===== Grouped rows ===== */
+.group { background: var(--surface); border-radius: var(--r-group); overflow: hidden; box-shadow: 0 0 0 0.5px var(--sep); }
+.cell { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s3); min-height: 52px;
+  padding: 10px var(--s4); }
+.group > .cell + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
+button.cell { width: 100%; text-align: start; }
+@media (hover: hover) { :is(a, button, label).cell:hover { background: color-mix(in oklch, var(--control-2) 50%, transparent); } }
+.cell.lead { grid-template-columns: auto minmax(0, 1fr) auto; }
+label.cell { cursor: pointer; }
+.cell .t { font-weight: 600; } .cell .s { font-size: var(--t-foot); color: var(--label-2); margin-top: 2px; }
+.cell .s.bad { color: var(--bad); }
+.trail { display: flex; align-items: center; gap: var(--s2); color: var(--label-2); font-size: var(--t-sub); }
+.chev { width: 16px; height: 16px; color: var(--label-3); stroke-width: 2.4; }
+.cell.go { font-weight: 600; }
+/* The group clips its edges, so a row that is a control draws its ring inside, on the group's corners */
+.app .group :is(a, button).cell:focus-visible { z-index: 1; outline-offset: -2px; box-shadow: none; }
+.group > :first-child { border-start-start-radius: inherit; border-start-end-radius: inherit; }
+.group > :last-child { border-end-start-radius: inherit; border-end-end-radius: inherit; }
+
+/* ===== Fields: real inputs, each with a visible label ===== */
+.fcell { position: relative; display: grid; gap: 6px; padding: 10px var(--s4) 12px; }
+.fcell > label, .fcell > legend { font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
+.fcell > legend { float: left; width: 100%; margin-bottom: 6px; }
+.frow { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+.field { flex: 1; width: 100%; min-width: 0; min-height: 44px; margin: 0; padding: 0 var(--s3); border: 0; border-radius: var(--r-field);
+  background: var(--surface-2); color: var(--label); box-shadow: inset 0 0 0 1px var(--field-edge); font: 400 var(--t-body)/1.3 var(--font);
+  font-variant-numeric: tabular-nums; }
+.field::placeholder { color: var(--label-2); opacity: 1; }
+.app .field[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad); }
+.fnote { display: flex; gap: 6px; align-items: flex-start; font-size: var(--t-foot); color: var(--label-2); }
+.fnote.bad { color: var(--bad); }
+.fnote .ic { width: 16px; height: 16px; margin-top: 1px; }
+.seg { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border-radius: 12px; background: var(--control-2); clear: both; }
+.seg label { position: relative; display: grid; place-items: center; min-height: 36px; border-radius: 9px; font: 600 var(--t-sub)/1 var(--font);
+  color: var(--label-2); cursor: pointer; }
+.seg input { position: absolute; inset: -4px 0; margin: 0; opacity: 0; cursor: pointer; }
+.seg label:has(:checked) { background: var(--surface); color: var(--label); box-shadow: 0 1px 3px oklch(0 0 0 / 0.12); }
+.seg label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.tick { appearance: none; flex: none; display: grid; place-items: center; width: 24px; height: 24px; margin: 0; border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--field-edge); cursor: pointer; }
+.tick:checked { background: var(--control); box-shadow: none; }
+.tick:checked::after { content: ""; width: 10px; height: 5px; margin-top: -3px; border: solid var(--on-control); border-width: 0 0 2.5px 2.5px; rotate: -45deg; }
+.stack { display: grid; gap: var(--s3); }
+
+/* ===== Empty and error ===== */
+.empty { display: grid; justify-items: center; text-align: center; gap: var(--s3); padding: 96px var(--s5) 40px; }
+.empty .eicon { width: 64px; height: 64px; border-radius: 50%; background: var(--control-2); color: var(--label-2); display: grid; place-items: center; }
+.empty .eicon .ic { width: 30px; height: 30px; }
+.empty .eicon.bad { color: var(--bad); }
+.empty h2 { margin-top: var(--s2); font: 700 var(--t-title2)/1.2 var(--font); }
+.empty p { max-width: 420px; font-size: var(--t-sub); color: var(--label-2); }
+.empty .btn { margin-top: var(--s2); }
+.empty .btn + .btn { margin-top: 0; }
+
+/* ===== Sign-in and set-up: an always-dark stage, one centred column ===== */
+.auth { color-scheme: dark; min-height: 100%; display: grid; justify-items: center; align-content: start; padding: 56px var(--s4) 48px;
+  background: var(--bg); color: var(--label); }
+.auth .col { width: min(100%, 400px); display: grid; gap: var(--s5); }
+.auth h1 { text-align: center; font: 700 var(--t-large)/1.12 var(--font); letter-spacing: -0.022em; }
+.auth .col > p:not(.fnote) { text-align: center; font-size: var(--t-sub); color: var(--label-2); }
+.auth .fcell { padding: 0; }
+.auth .field { min-height: 50px; }
+.auth .back { justify-self: start; margin-bottom: calc(-1 * var(--s3)); }
+.auth .sec { margin: var(--s2) 0 0; }
+.auth fieldset > .fnote { margin-top: var(--s2); }
+.mark { width: 64px; height: 64px; border-radius: 18px; margin: 0 auto; display: grid; place-items: center; background: var(--control); color: var(--on-control); }
+.mark .ic { width: 34px; height: 34px; stroke-width: 2.2; }
+.steps { display: flex; justify-content: center; gap: 6px; }
+.steps i { width: 6px; height: 6px; border-radius: 3px; background: var(--label-3); }
+.steps i.on { width: 20px; background: var(--label); }
+.ok-line { display: inline-flex; align-items: center; gap: 6px; color: var(--ok); font: 600 var(--t-foot)/1.2 var(--font); }
+
+/* ===== Wide: a sidebar in place of the tab bar ===== */
+@container app (min-width: 800px) {
+  .app > * { --pad: var(--s8); --pad-l: 288px; --t-body: 0.9375rem; --t-sub: 0.875rem; font-size: var(--t-body); }
+  .tabbar { display: none; }
+  .side { display: flex; flex-direction: column; gap: 2px; position: absolute; z-index: 4; top: var(--s3); left: var(--s3); bottom: var(--s3); width: 236px;
+    padding: var(--s5) var(--s3); border-radius: var(--r-card);
+    --mat-bg: light-dark(color-mix(in oklch, var(--elevated) 94%, transparent), color-mix(in oklch, var(--elevated) 82%, transparent)); }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 var(--s2) var(--s5); font: 700 var(--t-body)/1 var(--font); }
+  .brand .mark { width: 30px; height: 30px; border-radius: 9px; margin: 0; }
+  .brand .mark .ic { width: 18px; height: 18px; }
+  .side a { position: relative; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 var(--s3); border-radius: var(--r-field);
+    font: 500 var(--t-sub)/1 var(--font); color: var(--label); }
+  .side a .ic { width: 20px; height: 20px; color: var(--label-2); }
+  .side a[aria-current] { background: var(--control-2); font-weight: 600; }
+  .side a[aria-current] .ic { color: var(--label); }
+  .main { padding-bottom: var(--s9); }
+  .titlebar { padding-top: var(--s8); }
+  .btn { min-height: 36px; padding: 0 18px; }
+  .btn::after { content: ""; position: absolute; inset: -2px; }
+  .btn.lg { min-height: 44px; padding: 0 24px; font-size: var(--t-body); }
+  .cell { min-height: 44px; }
+  .field { min-height: 36px; }
+  .empty { padding-top: 160px; }
+  .auth { align-content: center; padding: 64px; }
+}
+@container app (min-width: 1500px) { .app > * { --pad: 64px; } }
+
+/* ===== Motion: a change of view cross-fades (150 ms); the navigation stays put ===== */
+.side { view-transition-name: side; }
+.tabbar { view-transition-name: tabbar; }
+::view-transition-group(side), ::view-transition-group(tabbar), ::view-transition-new(side), ::view-transition-new(tabbar) { animation: none; }
+::view-transition-old(side), ::view-transition-old(tabbar) { display: none; }
+::view-transition-old(root) { animation: var(--d1) var(--ease-out) both fade-out; }
+::view-transition-new(root) { animation: var(--d1) var(--ease-out) both fade-in; }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes fade-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 120ms; animation-timing-function: linear; }
+  .btn:not(:disabled, [aria-disabled="true"], [aria-busy="true"]):active { scale: none; }
+}

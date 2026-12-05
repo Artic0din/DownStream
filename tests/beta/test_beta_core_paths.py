@@ -30,9 +30,10 @@ def heading(page: Page, name: str):
     return page.get_by_role("heading", name=name, exact=True)
 
 
-@pending(449, "setup")
+@pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
 def test_1_setup_from_a_new_install(downstream, screen):
-    server = downstream(env={"SONARR_URL": SONARR_URL, "UNSHACKLE_URL": UNSHACKLE_URL})
+    # TZ=UTC: a server that knows no better zone takes the browser's, and that zone's country
+    server = downstream(env={"SONARR_URL": SONARR_URL, "UNSHACKLE_URL": UNSHACKLE_URL, "TZ": "UTC"})
     screen.goto(server.url)
     expect(heading(screen, "Set Up DownStream")).to_be_visible()
     screen.get_by_label("Setup Code").fill(SETUP_CODE)
@@ -56,10 +57,37 @@ def test_1_setup_from_a_new_install(downstream, screen):
     expect(heading(screen, "Series")).to_be_visible()
     assert server.config()["auth"]["password"]
     assert connections(server) == CONNECTIONS
+    settings = server.config()["settings"]
+    assert (settings["timezone"], settings["country"]) == ("Australia/Melbourne", "AU")
     assert_accessible(screen)
 
 
-@pending(449, "setup")
+def test_1_an_edit_while_a_test_runs_is_tested_again(downstream, screen):
+    server = downstream(env={"SONARR_URL": SONARR_URL, "SONARR_API_KEY": SONARR_KEY})  # the empty key field passes too
+    screen.goto(server.url)
+    screen.get_by_label("Setup Code").fill(SETUP_CODE)
+    screen.get_by_role("button", name="Continue").click()
+    screen.get_by_label("Password", exact=True).fill(PASSWORD)
+    screen.get_by_label("Confirm").fill(PASSWORD)
+    screen.get_by_role("button", name="Continue").click()
+    screen.get_by_label("Downloads Folder").fill("/downloads")
+    held = []
+    screen.route("**/api/sonarr/test", lambda route: held.append(route))  # its answer waits until the key is edited
+    test = screen.get_by_role("button", name="Test")
+    test.click()
+    while not held:
+        screen.wait_for_timeout(20)
+    screen.get_by_label("API Key").fill(SONARR_KEY)
+    with screen.expect_response("**/api/sonarr/test"):
+        held[0].fallback()
+    expect(test).not_to_have_attribute("aria-disabled", "true")  # the answer came, about the key as it was
+    expect(screen.get_by_text("Connected")).to_have_count(0)
+    screen.unroute("**/api/sonarr/test")
+    with screen.expect_request("**/api/sonarr/test"):  # Continue tests the key as it is now
+        screen.get_by_role("button", name="Continue").click()
+    expect(heading(screen, "Unshackle")).to_be_visible()
+
+
 def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
     server = downstream(backup=configured(tmp_path))
     screen.goto(server.url)
@@ -78,7 +106,6 @@ def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-@pending(449, "login and logout")
 def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     screen.goto(server.url)
