@@ -267,7 +267,7 @@ let turn = 0, leave = () => {};
 function shell(label) {
   const links = SECTIONS.map(([href, name, icon]) =>
     `<a href="${href}" ${name === label ? 'aria-current="page"' : ''}>${ic(icon)}<span>${name}</span></a>`).join('');
-  return `<nav class="side material" aria-label="DownStream"><div class="brand">${LOGO}</div>${links}</nav>
+  return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${links}</nav>
     <div class="scroll"><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${links}</nav>`;
 }
 

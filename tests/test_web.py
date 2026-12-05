@@ -1334,13 +1334,17 @@ def test_the_logo_the_sign_in_screen_draws_is_served_before_login(tmp_path, monk
     importlib.reload(unshacklarr.sync)
     web = importlib.reload(unshacklarr.web)
     web.reset_password("a-password")
+    masks = re.findall(r"mask: url\(\.\.(/[^)]+)\)", (STATIC / "css" / "app.css").read_text())  # ../: from /css/ to the root
+    assert masks == ["/wordmark.svg"]
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
-            r = await client.get("/wordmark.svg")
+            r = await client.get(masks[0])
             return r.status, r.content_type, await r.read()
 
-    assert asyncio.run(go()) == (200, "image/svg+xml", (STATIC / "wordmark.svg").read_bytes())
+    status, kind, body = asyncio.run(go())
+    assert (status, kind) == (200, "image/svg+xml")
+    assert body == (STATIC / masks[0].lstrip("/")).read_bytes() and b"<path " in body  # the file itself, with a shape in it
 
 
 def test_a_service_is_named_as_people_know_it():
