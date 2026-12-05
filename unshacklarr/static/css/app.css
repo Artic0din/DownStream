@@ -310,6 +310,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 
 /* ---------- Settings ---------- */
 .settings .out { margin-top: var(--s7); }
+.sheet .group + .group { margin-top: var(--s4); }
 .savebar { position: sticky; z-index: 3; bottom: 86px; display: flex; justify-content: flex-end; margin-top: var(--s6); pointer-events: none; }
 .savebar .btn { pointer-events: auto; min-width: 140px; box-shadow: 0 10px 28px -8px oklch(0 0 0 / 0.35); }
 .savebar .btn:disabled { background: linear-gradient(var(--control-2), var(--control-2)) var(--bg); }

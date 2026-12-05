@@ -42,6 +42,16 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
 const HERE = { timeZone: 'Australia/Melbourne' }, year = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, year: 'numeric' });
 export const day = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) });
 export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
+// The file a file input holds, read: { name, size, text }, or null when none is chosen; one that can't be read throws, worded
+export async function chosen(input) {
+  const picked = input.files[0];
+  if (!picked) return null;
+  try {
+    return { name: picked.name, size: picked.size, text: await picked.text() };
+  } catch {
+    throw new Error('This file can’t be read');
+  }
+}
 // Copied, and said so; the clipboard needs a secure page (https or this machine), so elsewhere it rejects
 export async function copy(text) {
   await navigator.clipboard.writeText(text);
@@ -117,11 +127,11 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
   }
 }
 
-// One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state or the
-// last save answered. The unit goes back as config has it, with edits over it: only the keys the screen shows, a secret
-// only when typed (config holds none); a section that is a list goes whole; null edits stop managing a series. The
-// server keeps the rest. Resolves to the config as now saved, its stamps and versions included; refused, it throws the
-// server's words (409: changed elsewhere).
+// One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
+// /api/config or the last save answered. The unit goes back as config has it, with edits over it: only the keys the
+// screen shows, a secret only when typed (config holds none); a section that is a list goes whole; null edits stop
+// managing a series. The server keeps the rest. Resolves to the config as now saved, its stamps and versions included;
+// refused, it throws the server's words (409: changed elsewhere).
 export function save(config, unit, edits) {
   const [section, tvdb] = unit.split(':');
   const value = Array.isArray(edits) ? edits : edits && { ...(tvdb ? config.series[tvdb] : config[section]), ...edits };
@@ -567,13 +577,10 @@ function setUp(start) {
     changes++;
     Object.assign(S, values(form));
     if (target.type === 'file') {
-      const picked = target.files[0];
-      if (!picked) return;
-      try {
-        file = { name: picked.name, size: picked.size, text: await picked.text() };
-      } catch {
-        return go('restore', { backup: 'This file can’t be read' });
-      }
+      const read = await chosen(target).catch(e => e);
+      if (read instanceof Error) return go('restore', { backup: read.message });
+      if (!read) return;
+      file = read;
       S.backup = 'file';
       return go('restore', {}, '[value="file"]');
     }
