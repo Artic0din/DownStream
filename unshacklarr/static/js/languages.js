@@ -4,6 +4,7 @@ import { LATE, S as library, api, ask, busy, empty, esc, failed, glyph, ic, img,
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const names = codes => codes.map(language).join(', ');
+const wants = items => names([...new Set(items.map(i => i.want))]);  // each file's own preferred: a series' rule beats the settings'
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const show = test => library?.series.find(test) || {};
 const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
@@ -12,7 +13,7 @@ const note = text => text ? `<p class="fnote bad" role="alert">${ic('alert')}${e
 const key = el => [...el.attributes].filter(a => a.name.startsWith('data-')).map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
 
 export function render(root) {
-  let L = null, questions = [], prefer = '', set = true, alive = true, poll = 0;
+  let L = null, questions = [], prefer = '', set = true, alive = true, poll = 0, loads = 0;
   const sel = new Set(), asked = {}, err = {};  // asked: an answer's outcome by episode, { gone } or { error }
 
   const head = () => `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Languages</h1>${!L || !set || never() ? ''
@@ -23,9 +24,10 @@ export function render(root) {
     L.scan.series ? ` ${esc(L.scan.series)}` : ''}</span><span class="num quiet">${L.scan.done} of ${L.scan.total}</span></div><div class="bar"
     role="progressbar" aria-label="Languages check" aria-valuenow="${L.scan.done}" aria-valuemin="0" aria-valuemax="${L.scan.total}"
     style="--p:${L.scan.total ? L.scan.done / L.scan.total : 0}"><i></i></div></div>`;
-  const line = () => L.scan.running ? scan() : `${note(err.check)}${L.checked ? `<p class="quiet">${L.stopped ? 'Stopped' : 'Checked'} ${when(L.checked)}</p>` : ''}
+  const line = () => note(err.poll) + (L.scan.running ? scan() : `${note(err.check)}${note(L.scan.errors && 'Not every series could be checked')}
+    ${L.checked ? `<p class="quiet">${L.stopped ? 'Stopped' : 'Checked'} ${when(L.checked)}</p>` : ''}
     ${err.go ? `<div class="group callout" role="alert" tabindex="-1"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">${err.go.title}</div>
-    <div class="s">${esc(err.go.text)}</div></div><span></span></div></div>` : ''}`;
+    <div class="s">${esc(err.go.text)}</div></div><span></span></div></div>` : ''}`);
 
   // A file from another source: add the preferred audio to it anyway, or download the whole episode again
   function question({ action: a }) {
@@ -65,7 +67,8 @@ export function render(root) {
   function part(kind) {
     const items = L.items.filter(i => i.lacks === kind), picked = items.filter(i => sel.has(i.episodeId)).length;
     if (!items.length) return '';
-    const [title, act] = kind === 'preferred' ? [`Without ${language(prefer)}`, `Watch for ${language(prefer)}`] : ['Without an Accepted Language', 'Download Again'];
+    const want = wants(items);
+    const [title, act] = kind === 'preferred' ? [`Without ${want}`, `Watch for ${want}`] : ['Without an Accepted Language', 'Download Again'];
     return `<section class="lsec" aria-labelledby="lg-${kind}"><div class="sec"><h2 id="lg-${kind}">${esc(title)} <span class="n num">${items.length}</span></h2>
       <button class="btn sm ${picked ? 'primary' : ''}" type="button" data-go="${kind}" ${picked ? '' : 'disabled'}>${esc(act)}${picked ? ` <span class="num">${picked}</span>` : ''}</button></div>
       <div class="scards">${[...Map.groupBy(items, i => i.tvdbId)].map(([tvdb, rows]) => card(kind, tvdb, rows)).join('')}</div></section>`;
@@ -78,9 +81,10 @@ export function render(root) {
       return head() + asks + empty('gear', 'No Languages Set', 'Languages checks each file’s audio against the languages in Settings › Audio.',
         '<a class="btn primary" href="#/settings/audio">Open Audio</a>');
     }
-    const body = L.items.length ? part('accepted') + part('preferred') : L.scan.running ? '' : L.checked
-      ? empty('check', 'Every File Has Its Audio', `Each file has an accepted language${prefer ? ` and ${language(prefer)}` : ''}.`)
-      : empty('lang', 'Not Checked Yet', '', '<button class="btn primary" type="button" data-check>Check Languages</button>');
+    const body = L.items.length ? part('accepted') + part('preferred') : L.scan.running ? '' : !L.checked
+      ? empty('lang', 'Not Checked Yet', '', '<button class="btn primary" type="button" data-check>Check Languages</button>')
+      : L.stopped || L.scan.errors ? ''  // not every series was looked at: no all clear
+      : empty('check', 'Every File Has Its Audio', `Each file has an accepted language${prefer ? ` and ${language(prefer)}` : ''}.`);
     return head() + line() + asks + body;
   }
 
@@ -96,14 +100,12 @@ export function render(root) {
   // The last check, and while one runs, its progress each second: only its line changes until it ends
   async function load(at = '') {
     clearTimeout(poll);
-    const was = L?.scan.running, got = await api('/api/languages').catch(e => e);
-    if (!alive) return;
-    if (got instanceof Error) {
-      err.check = got.message;
-      return draw();
-    }
-    L = got;
-    if (was && L.scan.running && root.querySelector('.scan')) root.querySelector('.scan').outerHTML = scan();
+    const mine = ++loads, was = L?.scan.running, got = await api('/api/languages').catch(e => e);
+    if (!alive || mine !== loads) return;  // an older answer than the last one asked for
+    const missed = err.poll;
+    err.poll = got instanceof Error && got.message;  // shown, and while a check runs, asked again
+    if (!err.poll) L = got;
+    if (was && L.scan.running && !err.poll && !missed && root.querySelector('.scan')) root.querySelector('.scan').outerHTML = scan();
     else draw(at || (document.activeElement?.matches('[data-stop]') ? '[data-check]' : ''));
     if (L.scan.running) poll = setTimeout(load, 1000);
     else if (was) say(L.stopped ? 'Check stopped' : `${plural(L.items.length, 'episode', 'episodes')} without their audio`);
@@ -149,7 +151,7 @@ export function render(root) {
       if (kind === 'preferred') picked.forEach(i => { i.waiting = true; });
       else L.items = L.items.filter(i => !picked.includes(i));
       draw('h1');
-      say(kind === 'preferred' ? `Watching ${plural(picked.length, 'episode', 'episodes')} for ${language(prefer)}` : `${plural(picked.length, 'episode', 'episodes')} queued`);
+      say(kind === 'preferred' ? `Watching ${plural(picked.length, 'episode', 'episodes')} for ${wants(picked)}` : `${plural(picked.length, 'episode', 'episodes')} queued`);
     });
   }
 
@@ -198,9 +200,11 @@ export function render(root) {
   draw();
   Promise.all([api('/api/languages'), api('/api/inbox'), api('/api/config')]).then(([found, inbox, { config }]) => {
     questions = inbox.items.filter(i => i.action?.kind === 'confirm-audio' && !i.action.done);
-    ({ audio_prefer: prefer, audio_accept: set } = config.settings);
-    set = !!(set || prefer);
+    prefer = config.settings.audio_prefer;
     L = found;
+    // the check follows a series' and a season page's own languages too, and what it found stays shown
+    set = !never() || [config.settings, ...Object.values(config.series).flatMap(s => [s, ...Object.values(s.season_pages || {})])]
+      .some(r => r.audio_accept || r.audio_prefer);
     draw();
     if (L.scan.running) poll = setTimeout(load, 1000);
   }, e => {

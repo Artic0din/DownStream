@@ -167,6 +167,7 @@ export function render(root) {
 
   api('/api/config').then(answer => {
     config = answer.config;
+    for (const k of ['audio_accept', 'audio_prefer']) config.settings[k] ||= '';  // a restored backup can hold false
     if (alive) draw();
   }, e => alive && paint(root, back + failed('Audio', 'Can’t Load Audio', e.message)));
   return () => { alive = false; };

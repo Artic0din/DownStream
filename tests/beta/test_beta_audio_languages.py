@@ -108,10 +108,10 @@ def test_audio_finds_the_library_and_picks_its_folders(downstream, tmp_path, scr
     open_at(downstream, tmp_path, screen, "settings/audio", upgrade_mode="add_track", library_sonarr_root="/tv", library_local_root=str(library))
     check = screen.get_by_role("main").get_by_role("button", name="Check", exact=True)
     check.click()
-    expect(screen.get_by_text("No File There")).to_be_visible()
+    expect(screen.get_by_text("No File There", exact=True)).to_be_visible()
     (library / "Harbor Lights" / "Season 01" / "Harbor Lights - S01E01.mkv").write_bytes(b"")
     check.click()
-    expect(screen.get_by_text("Found an Episode File")).to_be_visible()
+    expect(screen.get_by_text("Found an Episode File", exact=True)).to_be_visible()
 
     guess = {"roots": ["/tv"], "ok": False, "sonarr_path": "/tv/x.mkv", "local_path": "/library/x.mkv", "why": "",
              "guess": {"sonarr_root": "/tv", "local_root": str(library)}}
@@ -155,7 +155,7 @@ def test_languages_before_a_check_and_without_settings(downstream, tmp_path, scr
     expect(screen.get_by_role("heading", name="No Languages Set")).to_be_visible()
     expect(screen.get_by_role("link", name="Open Audio")).to_have_attribute("href", "#/settings/audio")
     assert_accessible(screen)
-    answer(screen, "config", {"config": {"settings": AUDIO}})
+    answer(screen, "config", {"config": {"settings": AUDIO, "series": {}}})
     answer(screen, "languages", scan())
     screen.reload()
     expect(screen.get_by_role("heading", name="Every File Has Its Audio")).to_be_visible()
@@ -209,3 +209,73 @@ def test_languages_that_cannot_load_say_why(downstream, tmp_path, screen):
     expect(screen.get_by_text("Could not read languages_found.json")).to_be_visible()
     expect(screen.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()
     assert_accessible(screen)
+
+
+def test_audio_opens_with_no_audio_languages_saved(downstream, tmp_path, screen):
+    open_at(downstream, tmp_path, screen, "settings/audio", audio_accept=False)  # as a restored backup can hold it
+    expect(box(screen, "Accepted")).to_have_value("")
+    expect(screen.get_by_role("button", name="Save")).to_be_disabled()
+
+
+def test_languages_follow_a_series_own_rules(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    config["series"][900001].update(audio_accept="en", audio_prefer="de")  # no languages in the settings
+    item = {"tvdbId": 900001, "series": "Harbor Lights", "episodeId": 1002, "season": 1, "number": 2, "sxxeyy": "S01E02",
+            "file": "Harbor Lights - S01E02.mkv", "audio": ["en"], "forced": [], "lacks": "preferred", "want": "de", "waiting": False}
+    answer(screen, "languages", scan(items=[item]))
+    server = downstream(config)
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/downloads/languages")
+    expect(screen.get_by_role("heading", name="Without German 1")).to_be_visible()  # the series' own, not the settings'
+    screen.get_by_role("checkbox", name=re.compile("S01E02")).check()
+    expect(screen.get_by_role("button", name="Watch for German 1")).to_be_visible()
+    expect(screen.get_by_role("button", name="Check", exact=True)).to_be_visible()
+
+
+def test_a_check_stopped_or_short_of_a_series_is_not_all_clear(downstream, tmp_path, screen):
+    answer(screen, "languages", scan(stopped=True))
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    expect(screen.get_by_role("heading", name="Every File Has Its Audio")).to_have_count(0)
+    answer(screen, "languages", scan(scan={"running": False, "done": 2, "total": 2, "series": "", "errors": 1}))
+    screen.reload()
+    expect(screen.get_by_role("main").get_by_role("alert")).to_have_text("Not every series could be checked")
+    expect(screen.get_by_role("heading", name="Every File Has Its Audio")).to_have_count(0)
+    assert_accessible(screen)
+
+
+def test_a_poll_that_fails_mid_check_says_so_and_polls_on(downstream, tmp_path, screen):
+    answer(screen, "languages", scan(scan={"running": True, "done": 3, "total": 9, "series": "Harbor Lights", "errors": 0}, checked=None))
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    expect(screen.get_by_text("Checking Harbor Lights")).to_be_visible()
+    answer(screen, "languages", "DownStream stopped answering", 503)
+    expect(screen.get_by_role("main").get_by_role("alert")).to_have_text("DownStream stopped answering")
+    answer(screen, "languages", scan())
+    expect(screen.get_by_text(re.compile(r"^Checked 2 Nov"))).to_be_visible()  # the next poll still asks
+    expect(screen.get_by_role("main").get_by_role("alert")).to_have_count(0)
+
+
+def test_a_poll_answered_after_stop_does_not_bring_the_check_back(downstream, tmp_path, screen):
+    running = scan(scan={"running": True, "done": 3, "total": 9, "series": "Harbor Lights", "errors": 0}, checked=None)
+    answer(screen, "languages", running)
+    answer(screen, "languages/stop", {"running": True}, method="POST")
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    expect(screen.get_by_text("Checking Harbor Lights")).to_be_visible()
+    held = []
+    screen.route(re.compile(r"/api/languages$"), lambda route: held.append(route) if route.request.method == "GET" else route.fallback())
+
+    def hold(n: int) -> None:  # Playwright's own wait runs the route handler; a plain sleep would not
+        for _ in range(50):
+            if len(held) >= n:
+                return
+            screen.wait_for_timeout(100)
+        raise AssertionError(f"{len(held)} of {n} requests held")
+    hold(1)  # a poll on its way
+    screen.get_by_role("button", name="Stop").click()
+    hold(2)
+    held[1].fulfill(json=scan(stopped=True))
+    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    held[0].fulfill(json=running)  # the older answer, last
+    screen.wait_for_timeout(300)
+    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    expect(screen.get_by_role("progressbar")).to_have_count(0)
