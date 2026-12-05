@@ -71,14 +71,16 @@ function follow(watch, s, sent, fn) {
 // request the first it finds), so each episode is asked by itself; what was queued before a refusal stays queued
 const download = (ids, button, sent, done, { sonarr = '', retry = false } = {}) => busy(button, 'Downloading', async () => {
   const at = button.closest('.acts, .titlebar, .ep') || button, queued = [];
+  let refusal = '';
   unoops(at);
   for (const episodeIds of retry ? ids.map(id => [id]) : [ids]) {
     const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) }).then(() => null, e => e);
-    if (error) { oops(at, error.message); break; }
+    if (error) { oops(at, refusal = error.message); break; }
     queued.push(...episodeIds);
   }
   queued.forEach(id => sent.add(id));
-  if (queued.length) { say(`${plural(queued.length, 'episode', 'episodes')} queued`); done(); }
+  // said together: a refusal after some were queued is not lost under the count
+  if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ')); done(); }
   return LATE;
 });
 let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered
