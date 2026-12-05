@@ -82,7 +82,7 @@ export function render(root) {
       <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}</div></section>
       <section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
         ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(C.quality_ladder || 'Off')}</span>`)}
-        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(C.audio_accept.split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}</div></section>
+        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}</div></section>
     </div><div>
       <section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>
       <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}

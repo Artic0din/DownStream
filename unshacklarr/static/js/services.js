@@ -1,5 +1,5 @@
 // Services: each service a managed series uses, how its last check went, its sign-in and its cookies
-import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, skeleton, when } from 'app';
+import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
 
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
 const ENDED = ['authenticated', 'timed_out', 'cancelled', 'error'];  // backend.py TERMINAL_AUTHENTICATION_STATES
@@ -93,6 +93,7 @@ export function render(root) {
     if (!alive) return;
     if (!status.unshackle.ok) return paint(root, failed('Services', 'Can’t Reach Unshackle', status.unshackle.error) + more);
     Object.assign(S, { unshackle: status.unshackle, auth: status.authentication, methods: status.authentication_methods, cookies, checks, busy: now });
+    signIns(status.authentication);
     draw(at);
     if (checks.running) follow();
   }
