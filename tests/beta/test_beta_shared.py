@@ -97,6 +97,7 @@ def test_a_sheet_shows_a_refusal_as_written_then_closes_once_done(downstream, tm
     screen.evaluate("go(); go = null")
     # an error of the form, the server's own words, and an alert in the sheet: the page's announcer is inert behind it
     expect(dialog.get_by_role("alert")).to_have_text(REFUSED)
+    expect(dialog.get_by_role("status")).to_have_count(0)  # said once: nothing announced beside the alert
     expect(save).not_to_have_attribute("aria-busy", "true")
     assert screen.evaluate("calls") == 1
     assert server.config()["settings"]["sonarr_downloads"] != MOVED_DOWNLOADS
@@ -140,8 +141,8 @@ def test_saving_a_unit_keeps_every_other_key_and_sends_no_secret(downstream, tmp
     expect(screen.get_by_role("navigation").first).to_be_visible()
     config = screen.evaluate("""async ([downloads, title]) => {
       const { api, save } = await import('app'), { config } = await api('/api/state');
-      const first = await save(config, 'settings', { sonarr_downloads: downloads });
-      const saved = await save(first, 'settings', { sonarr_downloads: downloads });  // on the versions the first answered
+      const first = await save(config, 'settings', { sonarr_downloads: `${downloads}-first` });
+      const saved = await save(first, 'settings', { sonarr_downloads: downloads });  // a new value: only the first's versions pass
       return save(saved, 'series:900001', { title });
     }""", [MOVED_DOWNLOADS, PASTED_TITLE])
     kept[("settings", "sonarr_downloads")], kept[("series", 900001, "title")] = MOVED_DOWNLOADS, PASTED_TITLE
@@ -227,16 +228,16 @@ def test_a_busy_button_holds_its_form_and_keeps_its_name(downstream, tmp_path, s
     kit(downstream, tmp_path, screen)
     seen = screen.evaluate("""async () => { const { busy, LATE, ic } = await import('app'), main = document.querySelector('main');
       main.insertAdjacentHTML('beforeend', `<form><button type="button" class="icon-btn" aria-label="Stop Harbor Lights S01E04">${ic('stop')}</button>
-        <button type="button" class="btn">Import</button></form>`);
-      const [stop, other] = main.querySelectorAll('form button');
+        <button type="button" class="btn">Import</button><a href="#/downloads" aria-disabled="true">Log</a></form>`);
+      const [stop, other] = main.querySelectorAll('form button'), link = main.querySelector('form a');
       let pressed = 0, go;
       other.addEventListener('click', () => pressed++);
       const done = busy(stop, 'Stopping', () => new Promise(resolve => { go = resolve; }));
-      other.click();
+      other.click(); link.click();
       const held = [pressed, stop.getAttribute('aria-label')];
       go(LATE); await done; other.click();
-      return [...held, pressed, stop.getAttribute('aria-label')]; }""")
-    assert seen == [0, "Stopping", 1, "Stop Harbor Lights S01E04"]  # held while it works, then its own name again
+      return [...held, pressed, stop.getAttribute('aria-label'), location.hash]; }""")
+    assert seen == [0, "Stopping", 1, "Stop Harbor Lights S01E04", "#/settings"]  # held while it works; a link that is off goes nowhere
 
 
 def test_a_section_that_failed_shows_its_label_as_text(downstream, tmp_path, screen):
@@ -268,7 +269,13 @@ def test_a_sheet_carries_what_is_said_and_a_change_of_view_closes_it(downstream,
     screen.evaluate("import('app').then(({ sheet }) => { window.opened = sheet('Second', '<p>Its body</p>'); })")  # takes its place
     expect(screen.get_by_role("dialog")).to_have_count(1)
     expect(screen.get_by_role("dialog", name="Second")).to_be_visible()
-    screen.evaluate("opened.addEventListener('close', () => { window.heard = true; })")
+    screen.evaluate("import('app').then(({ say, sheet }) => { say('Step one done'); sheet('Third', '<p>Its body</p>'); })")
+    expect(screen.get_by_role("dialog").get_by_role("status")).to_have_text("Step one done")  # said, then drawn afresh
+    screen.evaluate("import('app').then(({ say }) => { say('Saved'); opened.close(); })")  # said as it closes
+    expect(screen.locator("body > #live")).to_have_text("Saved")
+    screen.get_by_role("button", name="Edit").click()
+    expect(screen.get_by_role("dialog", name="Cookies")).to_be_visible()
+    screen.evaluate("opened.addEventListener('close', () => { window.heard = true; }, { once: true })")
     screen.evaluate("location.hash = '#/downloads'")
     wait_until(lambda: screen.evaluate("window.heard === true"))  # its screen hears of it before it goes
 
