@@ -42,7 +42,7 @@ def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     changed = ("series", 900001, "title")
     expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()  # the new UI's Series screen first
     page.get_by_role("link", name=re.compile("Harbor Lights")).click()
-    page.get_by_role("link", name=re.compile("ATVP|Apple TV")).click()  # its service, set up again
+    page.get_by_role("link", name=re.compile(r"^Service\b")).click()  # set up again; the poster just clicked names its service too
     expect(page.get_by_label("Series", exact=True)).to_have_value(kept.pop(changed))
     page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
     page.get_by_role("button", name="Check").click()

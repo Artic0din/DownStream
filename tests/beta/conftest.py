@@ -148,10 +148,10 @@ def downstream(tmp_path, monkeypatch):
                     or server.web.servicecheck.state()["running"])  # servicecheck is not loaded again each test
 
     yield start
+    for stop in stops:  # first: the page outlives its server, and what it asked last would start once idle was seen
+        stop()
     for server in servers:  # a download left running would write its end into the next test's data folder
         harness.wait_until(lambda: idle(server), 15)
-    for stop in stops:
-        stop()
 
 
 @pytest.fixture(autouse=True)
