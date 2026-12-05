@@ -581,7 +581,7 @@ The page starts at `unshacklarr/static/index.html`, with no framework and no bui
 Its style is `static/css/app.css` and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
 `#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
-which takes the words, dates and art it shares with the library from `./series.js`.
+which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 It imports what it shares from `app`:
 
