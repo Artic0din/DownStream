@@ -113,5 +113,5 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
         expect(row).to_have_text(re.compile(rf"^\s*{name}\s*{shows}\s*$"))
     assert_accessible(screen)
     main.get_by_role("link", name=re.compile("^Quality")).click()
-    expect(screen.get_by_role("heading", name="Can’t Load Quality")).to_be_visible()
+    expect(screen.get_by_role("heading", name="Quality", level=1)).to_be_visible()  # built (#458)
     expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Settings")
