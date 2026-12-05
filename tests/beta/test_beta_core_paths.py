@@ -5,10 +5,11 @@ raises=NOT_BUILT_YET: an expect or a wait_until not met raises AssertionError, a
 Playwright's TimeoutError; anything else (a harness that breaks) errors out instead of hiding. Each test's first step
 is an expect the old UI cannot meet. test_beta_harness.py drives the server effects each one waits on through the API.
 """
+import base64
 import re
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Locator, Page, expect
 
 from beta_harness import (API_KEY, CONNECTIONS, HEADERS, JOB_PROMPT, MOVED_DOWNLOADS, NOT_BUILT_YET, OVERWRITING,
                           OVERWRITTEN, PASSWORD,
@@ -28,6 +29,24 @@ def nav(page: Page, name: str):
 
 def heading(page: Page, name: str):
     return page.get_by_role("heading", name=name, exact=True)
+
+
+# The share of a picture that is dark and the share that is light, counted by the browser: the tests carry no image decoder.
+SHARES = """async png => {
+  const picture = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+  const canvas = new OffscreenCanvas(picture.width, picture.height), pen = canvas.getContext('2d');
+  pen.drawImage(picture, 0, 0);
+  const data = pen.getImageData(0, 0, picture.width, picture.height).data;
+  let dark = 0, light = 0;
+  for (let i = 0; i < data.length; i += 4) data[i] < 64 ? dark++ : data[i] > 192 && light++;
+  return [dark, light].map(count => count / (data.length / 4));
+}"""
+LETTERS = 0.2  # of the logo's box: its letters and the ground between them each fill about four tenths
+
+
+def drawn(page: Page, logo: Locator) -> bool:
+    """Whether the logo shows as letters: an empty box is all ground, a solid one all ink."""
+    return min(page.evaluate(SHARES, base64.b64encode(logo.screenshot()).decode())) > LETTERS
 
 
 @pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
@@ -108,15 +127,23 @@ def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
 
 def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
-    screen.goto(server.url)
+    with screen.expect_response("**/wordmark.svg") as asked:  # the sign-in screen asks for its logo, and gets it
+        screen.goto(server.url)
+    assert asked.value.ok
     sign_in = screen.get_by_role("button", name="Sign In", exact=True)  # not the old UI's "Sign in"
     expect(sign_in).to_be_visible()
+    logo = heading(screen, "DownStream").get_by_role("img", name="DownStream")
+    expect(logo).to_be_visible()  # the logo heads the screen,
+    wait_until(lambda: drawn(screen, logo))  # as letters
     assert_accessible(screen)
     screen.get_by_label("Password").fill("wrong")
     sign_in.click()
     expect(screen.get_by_text("Wrong password")).to_be_visible()
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
+    sidebar = screen.get_by_role("navigation", include_hidden=True).first  # there at both widths, shown at 1280px
+    expect(sidebar.get_by_role("img", name="DownStream", include_hidden=True)).to_have_count(1)  # the logo sits in it,
+    expect(screen.get_by_role("navigation").get_by_role("img", name="DownStream")).to_have_count(0)  # unread: the sidebar's name says it
     nav(screen, "Settings").click()
     screen.get_by_role("button", name="Sign Out").click()
     expect(sign_in).to_be_visible()

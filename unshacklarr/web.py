@@ -1124,7 +1124,7 @@ async def index(_):
 
 
 async def static_file(request):
-    # Public files: the icons (fetched before anyone logs in) and the retired service worker.
+    # Public files: the icons and the logo (fetched before anyone logs in) and the retired service worker.
     return web.FileResponse(HERE / "static" / request.path.lstrip("/"),
                             headers={"Cache-Control": "max-age=86400", "Content-Type": STATIC[request.path]})
 
@@ -7906,7 +7906,7 @@ async def sync_log(_):
 
 SESSION_COOKIE = "unshackle_session"
 SESSION_DAYS = 30
-STATIC = {"/apple-touch-icon.png": "image/png",
+STATIC = {"/apple-touch-icon.png": "image/png", "/wordmark.svg": "image/svg+xml",  # the logo, drawn on the sign-in screen
           "/icon-32.png": "image/png", "/icon-16.png": "image/png",  # the browser tab's favicon, pixel-fitted cuts
           "/sw.js": "text/javascript"}  # the old app's push worker, now one that removes itself from browsers that kept it
 PAGE_FILES = {

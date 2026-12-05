@@ -52,6 +52,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- Replaced the DownStream logo with a new one, a D with a play triangle folded into it, in the sidebar, sign-in,
+  favicon, home-screen icon and README.
 - **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
   wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
   and Settings follow in their own changes. (#449)
