@@ -1055,7 +1055,7 @@ def known_order(tvdb: int) -> str:
 def series_entry(s: dict) -> dict:
     """A Sonarr series as the page lists it."""
     stats = s.get("statistics") or {}
-    poster = next((i.get("remoteUrl") for i in s.get("images", []) if i.get("coverType") == "poster"), None)
+    art = {i.get("coverType"): i.get("remoteUrl") for i in s.get("images") or []}
     return {
             "id": s["id"],
             "tvdbId": s["tvdbId"],
@@ -1068,7 +1068,15 @@ def series_entry(s: dict) -> dict:
             "runtime": s.get("runtime"),  # minutes: the gap between two episodes of an evening, when none is set
             "network": s.get("network"),  # its channel: its catch-up service when TMDB links to none
             "missing": max(0, stats.get("episodeCount", 0) - stats.get("episodeFileCount", 0)),
-            "poster": poster,
+            "poster": art.get("poster"),
+            "fanart": art.get("fanart"),
+            "clearlogo": art.get("clearlogo"),
+            "overview": s.get("overview"),
+            "genres": s.get("genres"),
+            "certification": s.get("certification"),
+            "seasonCount": stats.get("seasonCount"),
+            "nextAiring": s.get("nextAiring"),  # UTC; the page shows a managed series' own release time instead
+            "airTime": s.get("airTime"),  # the network's local time, as Sonarr writes it
             # Sonarr 5: the episode order it numbers the series in (aired, DVD, Netflix…), and the ones it has
             "order": str(s.get("seasonType") or "official"),
             "orders": {str(t.get("type")): str(t.get("name") or t.get("type")) for t in s.get("seasonTypes") or [] if t.get("type")},
@@ -4955,11 +4963,13 @@ async def episodes(request):
     series_id = request.match_info["series_id"]  # that Sonarr's own series id (?sonarr=)
     inst = sonarr_named(request.query.get("sonarr", ""))
     try:  # each episode with its file in one answer, not the files asked apart
-        eps = await asyncio.to_thread(on_sonarr, inst, sonarr_sync.sonarr_get, "episode", seriesId=series_id, includeSubresources="episodeFile")
+        eps = await asyncio.to_thread(on_sonarr, inst, sonarr_sync.sonarr_get, "episode", seriesId=series_id,
+                                      includeSubresources=["episodeFile", "images"])
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
     return web.json_response([
-        {**{k: e.get(k) for k in ("id", "seasonNumber", "episodeNumber", "title", "airDateUtc", "hasFile", "monitored")},
+        {**{k: e.get(k) for k in ("id", "seasonNumber", "episodeNumber", "title", "airDateUtc", "hasFile", "monitored", "runtime")},
+         "still": next((i.get("remoteUrl") for i in e.get("images") or [] if i.get("coverType") == "screenshot"), None),
          "file": file_summary(e["episodeFile"]) if e.get("hasFile") and e.get("episodeFile") else None}
         for e in sorted(eps, key=lambda e: (e["seasonNumber"], e["episodeNumber"]))
     ])
