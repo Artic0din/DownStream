@@ -1,0 +1,56 @@
+/* ---------- Quality ---------- */
+.unit { flex: none; font-size: var(--t-foot); color: var(--label-2); }
+select.field { appearance: none; padding-right: var(--s8); cursor: pointer; background-repeat: no-repeat; background-size: 5px 5px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--label-2) 50%), linear-gradient(135deg, var(--label-2) 50%, transparent 50%);
+  background-position: right 19px center, right 14px center; }
+select.field.inline { width: auto; field-sizing: content; min-width: 88px; max-width: min(56vw, 260px); flex: none; padding: 0 34px 0 14px; border-radius: 999px;
+  box-shadow: none; background-color: var(--control-2); background-position: right 17px center, right 12px center; font: 600 var(--t-foot)/1 var(--font); text-overflow: ellipsis; }
+.switch { appearance: none; position: relative; flex: none; width: 51px; height: 31px; margin: 0; border-radius: 16px; background: var(--control-2); cursor: pointer;
+  box-shadow: inset 0 0 0 1.5px var(--field-edge); transition: background-color var(--d1) var(--ease); }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: oklch(1 0 0);
+  box-shadow: 0 2px 6px oklch(0 0 0 / 0.22), 0 0 0 0.5px oklch(0 0 0 / 0.1); transition: translate var(--d2) var(--ease-out); }
+.switch:checked { background: var(--control); box-shadow: none; } .switch:checked::after { translate: 20px 0; }
+.chk { display: inline-flex; align-items: center; gap: var(--s2); min-height: 44px; font: 500 var(--t-foot)/1.2 var(--font); color: var(--label-2); cursor: pointer; }
+.tick.sm { width: 20px; height: 20px; } .tick.sm:checked::after { width: 8px; height: 4px; }
+.step-a .icon-btn:disabled { color: var(--label-3); cursor: default; }
+.mt { font-family: var(--mono); font-size: 0.92em; }
+.subh { margin: var(--s5) 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
+.onecol { max-width: 640px; }
+/* Ladders: their steps as rungs, the first the one wanted most */
+.ladders { display: grid; gap: var(--s3); }
+.lad { display: block; padding: var(--s4) var(--s4) var(--s3); border-radius: var(--r-group); background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); }
+@media (hover: hover) { .lad:hover { background: color-mix(in oklch, var(--surface) 92%, var(--label)); } }
+.lad-h { display: flex; justify-content: space-between; align-items: center; gap: var(--s3); margin-bottom: var(--s3); }
+.lad-h h3 { font: 700 var(--t-body)/1.25 var(--font); overflow-wrap: anywhere; }
+.rungs { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.rungs li { position: relative; display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; align-items: center; font-size: var(--t-foot); }
+.rungs li + li::before { content: ""; position: absolute; left: 10.25px; top: -7px; height: 8px; width: 1.5px; background: var(--sep); }  /* centred under the 22px number */
+.rn { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--control-2); font: 700 var(--t-cap)/1 var(--font); }
+:is(.rungs li, .step):first-child .rn { background: var(--control); color: var(--on-control); }
+.lad-u { margin-top: var(--s3); padding-top: var(--s3); border-top: 0.5px solid var(--sep); font: 600 var(--t-foot)/1.3 var(--font); color: var(--label-2); }
+.lad-u.none { font-weight: 500; } .none-row { color: var(--label-2); }
+.cell.serrow { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+.ser-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); margin-top: var(--s2); } .ser-ctl select.field.inline { max-width: 100%; }
+.lsteps { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+.step { border-radius: var(--r-group); background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); overflow: hidden; }
+.step-h { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s3); align-items: center; padding: var(--s3) var(--s3) var(--s3) var(--s4); }
+.step-h .rn { width: 28px; height: 28px; font-size: var(--t-foot); }
+.step-t h3 { font: 700 var(--t-sub)/1.2 var(--font); } .step-t .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); }
+.step-a { display: flex; gap: var(--s1); } .step-a .icon-btn { width: 44px; height: 44px; } .step-a .icon-btn::after { inset: 0; }
+.step-f { border-top: 0.5px solid var(--sep); } .step-f label { font-size: var(--t-sub); }
+.step-f > .cell + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
+/* Number rows share one unit column, as wide as its longest unit, so every field's edge lines up */
+.numin { display: flex; align-items: center; gap: var(--s2); } .numin .field { width: 96px; flex: none; text-align: end; }
+:is(.group, .step-f):has(> .cell > .numin) { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; }
+:is(.group, .step-f):has(> .cell > .numin) > * { grid-column: 1 / -1; }
+:is(.group, .step-f) > .cell:has(> .numin) { grid-template-columns: subgrid; column-gap: var(--s2); }
+:is(.group, .step-f) > .cell > .numin { display: contents; } :is(.group, .step-f) > .cell > label { margin-inline-end: var(--s1); }
+.group.del { margin-top: var(--s6); }
+@container app (width < 800px) { select.field.inline { font-size: 16px; } }
+@container app (min-width: 800px) { select.field.inline { min-height: 36px; } .chk { min-height: 28px; } }
+@container main (min-width: 760px) {
+  .step-a { gap: var(--s3); } .step-a .icon-btn { width: 36px; height: 36px; } .step-a .icon-btn::after { inset: -6px; }
+  .flush > div > section:first-child > .sec { margin-top: 0; }
+}
+@container main (width < 320px) { .step-h { grid-template-columns: auto minmax(0, 1fr); } .step-a { grid-column: 2; } }
+@media (prefers-reduced-motion: reduce) { .switch, .switch::after { transition: none; } }

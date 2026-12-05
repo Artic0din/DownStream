@@ -17,7 +17,8 @@ const SECTIONS = [['#/series', 'Series', 'series'], ['#/downloads', 'Downloads',
 // Each hash route: the section it belongs to and the module that draws it; its named groups are the screen's params
 const ROUTES = [[/^#\/series$/, 'Series', 'series.js'], [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js'],
   [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js'], [/^#\/services$/, 'Services', 'services.js'],
-  [/^#\/settings$/, 'Settings', 'settings.js']];
+  [/^#\/settings$/, 'Settings', 'settings.js'], [/^#\/downloads\/upgrades$/, 'Downloads', 'upgrades.js'],
+  [/^#\/settings\/quality(?:\/(?<ladder>new|\d+))?$/, 'Settings', 'quality.js']];
 
 /* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);

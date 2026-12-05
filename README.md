@@ -581,7 +581,10 @@ The page starts at `unshacklarr/static/index.html`, with no framework and no bui
 Its style is `static/css/app.css` and its script `static/js/app.js`;
 each screen is a module in `static/js/`, loaded the first time it is opened.
 `#/series` is `series.js`, the library; `#/series/<tvdb>`, with `/setup` or `/episodes`, is `detail.js`,
-which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
+which takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs,
+and `queue(groups, extra)`, which asks for downloads group by group, each a job of its own, and stops at the first refusal: what was queued stays queued.
+`#/downloads/upgrades` is `upgrades.js`; `#/settings/quality`, with `/new` or a ladder's number, is `quality.js`.
+A screen's own styles are in `static/css/`, named as its module: `upgrades.css`, `quality.css`.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 It imports what it shares from `app`:
 
@@ -623,6 +626,7 @@ It imports what it shares from `app`:
   A change of view leaves the screen, then closes it: the screen still hears, and knows it has gone.
 - `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
+  `save(config, { unit: edits, … })` saves several in one go, as a ladder renamed with every unit that names it: the server refuses them one at a time.
   `config` is the `config` of `/api/state` or of `GET /api/config` (which answers without asking Sonarr), or what the last save resolved to; it holds no secret.
   `edits` holds only the keys the screen shows, a secret only when typed, or is `null` to stop managing a series.
   A section that is a list (`tmdb_countries`) takes the whole new list.
@@ -637,6 +641,7 @@ It imports what it shares from `app`:
 buttons (`.btn` with `.primary`, `.sm`, `.lg`, `.block` or `.danger`, and `.icon-btn` with an `aria-label`),
 status (`.status` and `.glyph` with `.ok`, `.warn` or `.bad`; `.glyph.lg`),
 layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`),
+a pushed screen's title bar (`.titlebar.pg.sub` with its actions in `.tb-acts`), a refusal over a form (`.group.callout` holding a `.banner`), a poster in a row (`.mini`),
 the stage, dark in both themes and lit by a series' art (`.stage` with `.card`, `.amb` and `.band` holding an image, `.copy` and `.acts`),
 a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, and an approval's `.act-code` with its `.link` and `.code`.
 
