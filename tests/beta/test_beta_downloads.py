@@ -204,6 +204,10 @@ def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wid
     expect(wide.get_by_role("log")).to_be_visible()
     expect(row).to_be_focused()
     assert wide.evaluate("location.hash") == f"#/downloads/log/{FAILED_RUN}"
+    with wide.context.expect_page() as tab:  # the open row's link is still its log's
+        row.click(modifiers=["ControlOrMeta"])
+    assert tab.value.url.endswith(f"#/downloads/log/{FAILED_RUN}")
+    expect(wide.get_by_role("log")).to_be_visible()
     row.click()
     expect(wide.get_by_role("log")).to_have_count(0)
     expect(row).to_be_focused()
@@ -259,6 +263,23 @@ def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_p
     page.evaluate("location.hash = '#/downloads'")
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))).to_be_visible()
     expect(page.get_by_role("main")).not_to_contain_text("null")
+
+
+def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothing(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    held = []
+    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    answer(page, "runs", [FAILED])
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
+    page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    page.evaluate("location.hash = '#/'")  # left before the server answers
+    page.wait_for_function("document.title.startsWith('Series')")
+    held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")
+    page.wait_for_timeout(300)
+    expect(page.locator("#live")).not_to_have_text("Sonarr didn’t answer")  # not said on Series
+    page.evaluate(f"location.hash = '#/downloads/log/{FAILED_RUN}'")
+    expect(page.get_by_role("button", name="Retry Harbor Lights S01E03")).to_be_visible()
+    expect(page.get_by_text("Sonarr didn’t answer")).to_have_count(0)  # nor drawn under it on the way back
 
 
 def test_the_log_of_a_run_no_longer_kept_says_so(downstream, tmp_path, page):
@@ -318,6 +339,34 @@ def test_a_sync_whose_answer_was_lost_shows_it_running(downstream, tmp_path, wid
     expect(wide.get_by_text("DownStream stopped answering")).to_have_count(0)
 
 
+def test_a_sync_that_ends_at_once_says_so(downstream, tmp_path, wide):
+    quiet(wide)
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
+    answer(wide, "sync", {"running": True})  # nothing missing: over before Downloads asks how it went
+    wide.get_by_role("button", name="Sync Now").click()
+    expect(wide.get_by_role("button", name="Synced")).to_be_visible()
+    expect(wide.locator("#live")).to_have_text("Synced")
+
+
+def test_a_sync_whose_answer_was_lost_while_a_read_was_out_shows_no_error(downstream, tmp_path, wide):
+    quiet(wide)
+    held = []
+    wide.route(re.compile(r"/api/runs$"), lambda route: route.fallback() if held else held.append(route))  # the first read stays out
+    wide.route(re.compile(r"/api/sync$"), lambda route: route.abort())
+    downloads(downstream, tmp_path, wide)
+    expect(wide.get_by_role("button", name="Sync Now")).to_be_visible()
+    wide.evaluate("""new MutationObserver(() => { window.erred ||= document.querySelector('main').textContent.includes('stopped answering'); })
+      .observe(document.querySelector('main'), { subtree: true, childList: true, characterData: true })""")
+    answer(wide, "log", {"running": True, "updated": None})
+    wide.get_by_role("button", name="Sync Now").click()
+    wide.wait_for_timeout(300)
+    held[0].fulfill(content_type="application/json", body="[]")
+    expect(wide.get_by_role("button", name="Syncing")).to_be_visible()
+    assert not wide.evaluate("window.erred")
+    expect(wide.locator("#live")).to_have_text("Syncing")
+
+
 def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstream, tmp_path, wide):
     server = downstream(configured(tmp_path))
     server.log_in(wide)
@@ -371,6 +420,19 @@ def test_waiting_to_import_sits_where_the_design_puts_it(downstream, tmp_path, s
     else:  # beside Now, level with it
         now, waiting = (screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Waiting to Import"))
         assert now == waiting
+
+
+def test_a_question_sits_where_the_design_puts_it(downstream, tmp_path, screen):
+    streams(screen, [ASKING])
+    answer(screen, "runs", [ASKING, FAILED])
+    downloads(downstream, tmp_path, screen)
+    card = screen.get_by_role("region", name=ASKING["prompt"]["text"])
+    expect(card).to_be_visible()
+    gap = card.evaluate("c => c.getBoundingClientRect().top - document.querySelector('main .titlebar').getBoundingClientRect().bottom")
+    if screen.viewport_size["width"] == 390:  # 8px below the heading's own space
+        assert gap == 8
+    else:  # beside History, level with it
+        assert card.bounding_box()["y"] == screen.get_by_role("region", name="History").bounding_box()["y"]
 
 
 def test_the_details_the_design_draws(downstream, tmp_path, wide):
