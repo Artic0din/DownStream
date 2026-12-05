@@ -167,7 +167,10 @@ class STAN(Service):
         payload = self._request_json("GET", f"{self._endpoint('search', 'v12')}/search", params={"q": self.title})
         for raw_entry in require_list(payload.get("entries"), "search entries"):
             entry = require_object(raw_entry, "search entry")
-            identifier = require_string(entry.get("id"), "search ID")
+            match = self.TITLE_RE.fullmatch(require_string(entry.get("id"), "search ID"))
+            if not match:
+                continue
+            identifier = match["id"]
             yield make_search_result(
                 SearchResult,
                 id_=identifier,

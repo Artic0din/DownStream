@@ -5294,6 +5294,31 @@ def test_search_yields_programme_results() -> None:
     assert instance.session.calls[0][2]["params"] == {"q": "yellowstone"}
 
 
+def test_search_emits_only_ids_that_open_their_programme() -> None:
+    instance = service(
+        "example",
+        [StubResponse({"entries": [{"id": "program-7777", "title": "Example"}, {"id": "7777", "title": "Example"}]})],
+    )
+
+    results = list(instance.search())
+
+    assert [result.id for result in results] == ["7777"]
+    for result in results:
+        movie = {"id": "7777", "title": "Example", "programType": "movie", "releaseYear": 2025, "audioTracks": []}
+        assert isinstance(service(str(result.id), [StubResponse(movie)]).get_titles(), Movies)
+
+
+def test_search_emits_the_bare_programme_id_for_a_url_shaped_id() -> None:
+    instance = service(
+        "example",
+        [StubResponse({"entries": [{"id": "https://play.stan.com.au/programs/7777/play", "title": "Example"}]})],
+    )
+
+    [result] = instance.search()
+
+    assert (result.id, result.url) == ("7777", "https://app.stan.com.au/programs/7777")
+
+
 def test_audio_language_uses_the_main_track_only() -> None:
     data: JsonObject = {
         "audioTracks": [

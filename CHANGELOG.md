@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopped Stan search from listing a result whose id is not a numeric programme id, which then failed to open (#645).
 - Stopped Apple TV+ purchases search from listing an owned title under an ID that could not be opened (#646).
 - Stopped HBO Max track errors from showing the signed manifest URL when the DASH manifest cannot be parsed (#641).
 - Stopped Paramount+ track errors from showing the signed manifest URL when the DASH or HLS manifest cannot be parsed (#636).
