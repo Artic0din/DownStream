@@ -8455,7 +8455,7 @@ def test_a_download_keeps_the_services_best_as_its_upgrades_answer(tmp_path, mon
     request = {"service": "X", "title_id": "t", "wanted": ["S01E01"]}
     assert sync.apply_ladder(config["series"][1], config, {**request, "remote": True}) == 2  # --remote lists its tracks too
     assert sync.apply_ladder(config["series"][1], config, request) == 2  # the service's best now: step 2
-    sync.note_download_answer(11, config["series"][1], config)
+    sync.note_download_answer(11, config["series"][1], config, False)
     seen = web.read_json(web.upgrades_seen_file(), {})["11"]
     assert seen["download"] and seen["file"] is None and seen["item"] is None
 
@@ -8778,7 +8778,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_agai
     # a download's own answer: kept for the file it brings while the ladder is the same, asked again once it changes
     from datetime import datetime, timedelta
     for file, steps, again in ((71, [hevc, avc], []), (72, [hevc, avc, {**hevc, "codec": "AV1"}], ["X"])):
-        sync.note_download_answer(1, config["series"][1], config)
+        sync.note_download_answer(1, config["series"][1], config, False)
         then = datetime.fromisoformat(web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"])
         files[1], added = file, (then + timedelta(minutes=40)).isoformat()
         config["quality_ladders"][0]["steps"] = steps
@@ -8803,8 +8803,8 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
     monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}, 2: {"id": 8, "tvdbId": 2, "title": "Two"}})
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [  # each series' S01E01, an AVC 1080p SDR file: step 2
         {"id": p["seriesId"] - 6, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": p["seriesId"] * 10,
-         "episodeFile": {"id": p["seriesId"] * 10, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}}}])
-    dl = {}  # unshackle.yaml's dl:
+         "episodeFile": {"id": p["seriesId"] * 10, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}, "dateAdded": added}}])
+    added, dl = "", {}  # dl: unshackle.yaml's dl:
     monkeypatch.setattr(sync, "backend_for", lambda service, config=None: SimpleNamespace(dl_config=lambda: dl))
     monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {  # its options as the real one reads them
         **options.from_dl_config(dl, show["service"]), **options.to_params(sync.stacked(show, config)[0], options.dl_specs()),
@@ -8829,6 +8829,23 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
     assert check() == [] and listed() == [(1, 1)]
     dl.clear()
     assert check() == ["X"] and listed() == []
+
+    # dl: read again while the listing ran (its ten-minute cache refreshed): the answer keeps the --generate-dv it was
+    # judged with, so the next full check asks again with the new one
+    web.upgrades_seen_file("").unlink()
+    listing = sync.list_tracks
+    monkeypatch.setattr(sync, "list_tracks", lambda *a, **k: dl.update(generate_dv=True) or listing(*a, **k))
+    assert check() == ["X", "Y"] and listed() == []  # judged without it
+    assert check() == ["X"] and listed() == [(1, 1)]
+
+    # a download's own answer too: judged with its request's --generate-dv, whatever dl: says by the time it is kept
+    from datetime import datetime, timedelta
+    dl.clear()
+    request = sync.download_request(config["series"][1], config, "S01E01", tmp_path)
+    dl["generate_dv"] = True
+    sync.note_download_answer(1, config["series"][1], config, bool(request.get("generate_dv")))
+    added = (datetime.fromisoformat(web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"]) + timedelta(minutes=40)).isoformat()
+    assert check() == ["X"] and listed() == [(1, 1)]
 
 
 def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates_the_full_check(tmp_path, monkeypatch):

@@ -6981,7 +6981,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         by_key.setdefault(f"S{int(t['season']):02}E{int(t['number']):02}", []).append(ep)
                 if len(wanted) == 1 and listed and not by_key:  # one episode asked, its answer without a title
                     by_key[next(iter(wanted))] = listed
-                stamp = sonarr_sync.ladder_stamp(ladder, show, config)
+                stamp = sonarr_sync.ladder_stamp(ladder, show, config, bool(request.get("generate_dv")))  # as climb judges it
                 for key, (serie_, show_, ladder_, e, track, step) in wanted.items():
                     parts = by_key.get(key.split(".")[0])
                     if parts is None:  # left out of the answer, not on the service now: kept as such, asked
