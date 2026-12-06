@@ -8550,6 +8550,52 @@ def test_an_upgrades_check_of_another_sonarr_checks_that_sonarr(tmp_path, monkey
     assert scans == [("sonarr-4k", {121361})]
 
 
+def test_a_scheduled_upgrades_check_and_a_clicked_one_together_start_one_scan(tmp_path, monkeypatch):
+    # the scheduled check tests and claims in a worker thread: a thread switch between a test and its claim let both in
+    import time
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    scans, met = [], threading.Event()
+
+    def scan(name="", only=None):
+        scans.append((name, only))
+        met.set()
+    monkeypatch.setattr(web, "scan_upgrades", scan)
+    monkeypatch.setattr(web, "upgrade_check_due", lambda now: [("", set())])
+
+    class Claim:  # the claim's lock, saying when the other thread waits on it
+        lock = threading.Lock()
+
+        def __enter__(self):
+            if self.lock.locked():
+                met.set()
+            self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+    monkeypatch.setattr(web, "upgrade_claim", Claim())
+    scheduled = threading.Thread(target=web.run_scheduled_upgrades, args=(None,))
+
+    def between(inst):  # the click, between its running test and its claim: the scheduled check starts
+        scheduled.start()
+        met.wait(5)  # it waits on the claim, or has claimed and started a scan of its own
+        return False
+    monkeypatch.setattr(web.sonarr_sync, "unset_ladder", between)
+
+    class Req:
+        match_info, can_read_body = {"action": "check"}, False
+    assert json.loads(asyncio.run(web.upgrades_action(Req())).text) == {"running": True}
+    scheduled.join(5)
+    for _ in range(200):  # the click's scan runs in its own thread
+        if scans:
+            break
+        time.sleep(0.01)
+    assert scans == [("", set())]  # the click's; the scheduled check found it running
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file
