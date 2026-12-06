@@ -1,4 +1,5 @@
 """The series' own network catch-up service is offered beside TMDB's links, not only when TMDB has none."""
+
 import json
 import shutil
 import subprocess
@@ -43,8 +44,18 @@ ctx.loadSuggestions(series).then(() => {
 def render(links, network_services, tmdb_id: int | None = 1, services=(), brands=()):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    scenario = {"links": links, "networkServices": network_services, "tmdbId": tmdb_id, "services": list(services), "brands": list(brands)}
-    out = subprocess.run(["node", "-e", HARNESS, "--", str(CORE), json.dumps(scenario)], capture_output=True, text=True)
+    scenario = {
+        "links": links,
+        "networkServices": network_services,
+        "tmdbId": tmdb_id,
+        "services": list(services),
+        "brands": list(brands),
+    }
+    out = subprocess.run(
+        ["node", "-e", HARNESS, "--", str(CORE), json.dumps(scenario)],
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -62,7 +73,10 @@ def test_network_service_is_offered_after_the_tmdb_links():
 
 
 def test_network_service_is_not_repeated_when_tmdb_already_has_it():
-    assert buttons(render([link("SEVEN"), link("BNGE")], {"1": "SEVEN"})) == ["SEVEN", "BNGE"]
+    assert buttons(render([link("SEVEN"), link("BNGE")], {"1": "SEVEN"})) == [
+        "SEVEN",
+        "BNGE",
+    ]
 
 
 def test_no_network_button_when_its_service_is_not_installed():

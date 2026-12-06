@@ -14,7 +14,11 @@ JS = Path(__file__).parents[1] / "unshacklarr" / "static" / "js"
 def node(script):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", script, "--", str(JS / "core.js")], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", script, "--", str(JS / "core.js")],
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -50,9 +54,14 @@ out.choiceUndone = undone && choice.removed;
 console.log(JSON.stringify(out));
 """)
     assert shown == {
-        "plainGoesByItself": True, "plainButtons": 0,
-        "errorGoesByItself": False, "errorDismiss": ["Dismiss"], "errorRemoved": True,
-        "choiceGoesByItself": False, "choiceButtons": ["Undo", "Dismiss"], "choiceUndone": True,
+        "plainGoesByItself": True,
+        "plainButtons": 0,
+        "errorGoesByItself": False,
+        "errorDismiss": ["Dismiss"],
+        "errorRemoved": True,
+        "choiceGoesByItself": False,
+        "choiceButtons": ["Undo", "Dismiss"],
+        "choiceUndone": True,
     }
 
 
@@ -88,8 +97,13 @@ out.nothingInSight = where(opener({ isConnected: false }));
 console.log(JSON.stringify(out));
 """)
     assert shown == {
-        "open": [False, True, True, "drawer"], "closed": [True, False, False, "body"],
-        "back": "opener", "gone": "poster", "hidden": "poster", "none": "poster", "nothingInSight": "tab",
+        "open": [False, True, True, "drawer"],
+        "closed": [True, False, False, "body"],
+        "back": "opener",
+        "gone": "poster",
+        "hidden": "poster",
+        "none": "poster",
+        "nothingInSight": "tab",
     }
 
 
@@ -164,38 +178,64 @@ vm.createContext(ctx);
 vm.runInContext(src.match(/^const ICON_PATHS = \{.*?^\};/ms)[0] + src.match(/^function icon\(.*?^\}/ms)[0], ctx);
 console.log(JSON.stringify({ plain: ctx.icon("check", "inl").attrs, named: ctx.icon("check", "inl", "Delivered").attrs }));
 """)
-    assert shown == {"plain": {"aria-hidden": "true"}, "named": {"role": "img", "aria-label": "Delivered"}}
+    assert shown == {
+        "plain": {"aria-hidden": "true"},
+        "named": {"role": "img", "aria-label": "Delivered"},
+    }
 
 
 def test_no_name_in_the_page_hides_the_icon_helper():
     import re
-    shadow = re.compile(r"[(,]\s*icon\s*[=,)]|\b(?:const|let|var)\s+icon\b|,\s*icon\s*=|\bicon\.\w+\s*=[^=]")
-    found = [f"{path.name}:{n}" for path in JS.glob("*.js")
-             for n, line in enumerate(path.read_text().splitlines(), 1) if shadow.search(line)]
-    assert not found  # a parameter or variable named icon makes icon() "not a function" in its scope
+
+    shadow = re.compile(
+        r"[(,]\s*icon\s*[=,)]|\b(?:const|let|var)\s+icon\b|,\s*icon\s*=|\bicon\.\w+\s*=[^=]"
+    )
+    found = [
+        f"{path.name}:{n}"
+        for path in JS.glob("*.js")
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if shadow.search(line)
+    ]
+    assert (
+        not found
+    )  # a parameter or variable named icon makes icon() "not a function" in its scope
 
 
 def test_translations_add_no_glyph_their_english_lacks():
     glyph = ("✓ ", "✗ ")
-    extra = [f"{path.name}: {key}" for path in (JS.parent / "i18n").glob("*.json") if path.name != "en.json"
-             for key, text in json.loads(path.read_text()).items()
-             if isinstance(text, str) and text.startswith(glyph) and not key.startswith(glyph)]
-    assert not extra  # the page draws the tick as an icon: a translated one would show two
+    extra = [
+        f"{path.name}: {key}"
+        for path in (JS.parent / "i18n").glob("*.json")
+        if path.name != "en.json"
+        for key, text in json.loads(path.read_text()).items()
+        if isinstance(text, str)
+        and text.startswith(glyph)
+        and not key.startswith(glyph)
+    ]
+    assert (
+        not extra
+    )  # the page draws the tick as an icon: a translated one would show two
 
 
 def test_hover_styles_apply_only_where_a_pointer_hovers():
     import re
+
     css = load_css()
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
     stack, start, sticky = [], 0, []
     for i, ch in enumerate(css):
         if ch == "{":
-            stack.append(css[start:i].strip()); start = i + 1
+            stack.append(css[start:i].strip())
+            start = i + 1
         elif ch in "};":
             if ch == "}" and stack:
                 stack.pop()
             start = i + 1
-        if ch == "{" and ":hover" in stack[-1] and not any("hover: hover" in a for a in stack[:-1]):
+        if (
+            ch == "{"
+            and ":hover" in stack[-1]
+            and not any("hover: hover" in a for a in stack[:-1])
+        ):
             sticky.append(stack[-1])
     assert not sticky  # on a touch screen a :hover style sticks after the tap
 
@@ -221,8 +261,12 @@ doc.fire("pointerdown", { target: {} });  // a press anywhere else, no blur (Saf
 out.elsewhere = [button.textContent, button.dataset.sure ?? null, ctx.confirmClick(button, "Delete RMCBFM.txt?")];
 console.log(JSON.stringify(out));
 """)
-    assert shown == {"asked": "Delete RMCBFM.txt?", "onItself": "Delete RMCBFM.txt?", "confirmed": True,
-                     "elsewhere": ["Delete", None, False]}  # taken back: the next click only asks again
+    assert shown == {
+        "asked": "Delete RMCBFM.txt?",
+        "onItself": "Delete RMCBFM.txt?",
+        "confirmed": True,
+        "elsewhere": ["Delete", None, False],
+    }  # taken back: the next click only asks again
 
 
 def test_per_service_clear_cache_requires_two_click_confirmation():
@@ -264,7 +308,10 @@ vm.runInContext(opts.match(/^async function renderServiceDefaults\(\) \{.*?^\}/m
 })();
 """)
     assert shown["afterFirst"]["calls"] == 0
-    assert "Netflix" in shown["afterFirst"]["label"] and "?" in shown["afterFirst"]["label"]
+    assert (
+        "Netflix" in shown["afterFirst"]["label"]
+        and "?" in shown["afterFirst"]["label"]
+    )
     assert shown["afterSecond"]["calls"] == [["/api/unshackle/cache/NF/clear", "POST"]]
     assert shown["afterSecond"]["label"] == "Clear cache"
 
@@ -275,32 +322,49 @@ I18N = JS.parent / "i18n"
 
 def test_a_skip_link_comes_first_and_moves_the_focus_without_changing_the_route():
     page = PAGE.read_text(encoding="utf8")
-    body = page[page.index("<body>"):]
+    body = page[page.index("<body>") :]
     first = re.search(r"<(a|button|input|select|textarea)\b[^>]*>", body).group(0)
-    assert first == '<a class="skip" href="#main">' and body.startswith('<body>\n<a class="skip" href="#main">Skip to content</a>')
+    assert first == '<a class="skip" href="#main">' and body.startswith(
+        '<body>\n<a class="skip" href="#main">Skip to content</a>'
+    )
     assert '<main id="main" tabindex="-1">' in page
     nav = (JS / "navigation.js").read_text(encoding="utf8")
-    assert '$(".skip").onclick = (e) => { e.preventDefault(); $("main").focus(); };' in nav  # "#main" is not a route
+    assert (
+        '$(".skip").onclick = (e) => { e.preventDefault(); $("main").focus(); };' in nav
+    )  # "#main" is not a route
 
 
 def test_the_main_tabs_are_links_to_their_routes():
     page = PAGE.read_text(encoding="utf8")
-    nav = page[page.index('<nav aria-label="Main">'):page.index("</nav>")]
+    nav = page[page.index('<nav aria-label="Main">') : page.index("</nav>")]
     assert "<button" not in nav
     assert re.findall(r'<a href="(#/[\w.]+)" data-tab="(\w+)"', nav) == [
-        ("#/schedule", "schedule"), ("#/series", "series"), ("#/activity", "log"), ("#/settings", "settings")]
+        ("#/schedule", "schedule"),
+        ("#/series", "series"),
+        ("#/activity", "log"),
+        ("#/settings", "settings"),
+    ]
     js = (JS / "navigation.js").read_text(encoding="utf8")
     assert 'querySelectorAll("nav button")' not in js
-    assert "if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;" in js  # a new tab: the browser's
+    assert (
+        "if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;"
+        in js
+    )  # a new tab: the browser's
 
 
 def test_a_series_poster_is_named_by_its_title_before_its_service():
     core = (JS / "core.js").read_text(encoding="utf8")
-    card = core[core.index('const card = el("button", { className: "poster"'):]
-    card = card[:card.index("card.dataset.tvdb")]
+    card = core[core.index('const card = el("button", { className: "poster"') :]
+    card = card[: card.index("card.dataset.tvdb")]
     assert card.index('className: "name"') < card.index("art);")
-    art = core[core.index('const art = el("span", { className: "art" });'):core.index('const card = el("button", { className: "poster"')]
-    assert art.index('className: "sick"') < art.index('className: "svc"')  # its state, then where it comes from
+    art = core[
+        core.index('const art = el("span", { className: "art" });') : core.index(
+            'const card = el("button", { className: "poster"'
+        )
+    ]
+    assert art.index('className: "sick"') < art.index(
+        'className: "svc"'
+    )  # its state, then where it comes from
 
 
 def test_the_unshackle_mode_is_a_radio_group_the_arrows_move_through():
@@ -325,22 +389,39 @@ out.wraps = [press("ArrowDown", tiles[1]), value];
 out.other = press("Enter", tiles[0]);
 console.log(JSON.stringify(out));
 """)
-    assert shown == {"start": [["true", 0], ["false", -1]],
-                     "right": [True, "remote", "remote", [["false", -1], ["true", 0]]],
-                     "wraps": [True, "local"], "other": False}
+    assert shown == {
+        "start": [["true", 0], ["false", -1]],
+        "right": [True, "remote", "remote", [["false", -1], ["true", 0]]],
+        "wraps": [True, "local"],
+        "other": False,
+    }
     page = PAGE.read_text(encoding="utf8")
-    assert '<div class="wz-tiles ux-tiles" role="radiogroup" aria-label="Unshackle runs">' in page
-    assert 'role: "radiogroup", ariaLabel: "Unshackle runs"' in (JS / "setup.js").read_text(encoding="utf8")
+    assert (
+        '<div class="wz-tiles ux-tiles" role="radiogroup" aria-label="Unshackle runs">'
+        in page
+    )
+    assert 'role: "radiogroup", ariaLabel: "Unshackle runs"' in (
+        JS / "setup.js"
+    ).read_text(encoding="utf8")
 
 
 def test_activity_pane_titles_follow_the_page_heading_without_a_skip():
     for name in ["activity.js", "settings-services.js"]:
-        assert 'className: "cd-head" }, el("div", {}, el("h3"' not in (JS / name).read_text(encoding="utf8"), name
+        assert 'className: "cd-head" }, el("div", {}, el("h3"' not in (
+            JS / name
+        ).read_text(encoding="utf8"), name
     assert '<h2 id="cd-top-title"></h2>' in PAGE.read_text(encoding="utf8")
 
 
 def test_every_language_translates_the_skip_link_and_the_light_states():
-    texts = ["Skip to content", "{0}: running", "{0}: update available", "{0}: unreachable", "{0}: failing", "{0}: checking"]
+    texts = [
+        "Skip to content",
+        "{0}: running",
+        "{0}: update available",
+        "{0}: unreachable",
+        "{0}: failing",
+        "{0}: checking",
+    ]
     english = json.loads((I18N / "en.json").read_text(encoding="utf8"))
     for path in sorted(I18N.glob("*.json")):
         translated = json.loads(path.read_text(encoding="utf8"))
@@ -348,7 +429,9 @@ def test_every_language_translates_the_skip_link_and_the_light_states():
             assert text in english, text
             if path.name != "en.json":
                 assert translated.get(text), f"{path.name}: {text!r}"
-                assert ("{0}" in translated[text]) == ("{0}" in text), f"{path.name}: {text!r} placeholder"
+                assert ("{0}" in translated[text]) == ("{0}" in text), (
+                    f"{path.name}: {text!r} placeholder"
+                )
 
 
 def test_interface_audit_accessibility_guards():
@@ -361,9 +444,9 @@ def test_interface_audit_accessibility_guards():
     assert '$("#wall-count")' in core
     assert 'el("button", { type: "button", className: `${className} spoiler`' in core
     assert 'textContent: " (switched off)"' in core
-    assert 'ariaDescribedBy' in series or 'aria-describedby' in series
-    assert 'matches(":hover, :focus-within")' in core and ', 5000);' in core
-    assert 'Settings › Connections › Unshackle' in core
+    assert "ariaDescribedBy" in series or "aria-describedby" in series
+    assert 'matches(":hover, :focus-within")' in core and ", 5000);" in core
+    assert "Settings › Connections › Unshackle" in core
     assert "confirm(" not in nav
     for bad in ("order: 10", "order: 5", "order: 1;"):
         assert bad not in css, bad
@@ -410,7 +493,10 @@ console.log(JSON.stringify({ invalidAfterBad, invalidAfterFix }));
         ["Highest bitrate, kbps", None, False],
     ]
     core_src = (JS / "core.js").read_text(encoding="utf8")
-    assert 'if (wc) wc.textContent = cards.length ? (cards.length === 1 ? "1 series" : `${cards.length} series`) : emptyTitle;' in core_src
+    assert (
+        'if (wc) wc.textContent = cards.length ? (cards.length === 1 ? "1 series" : `${cards.length} series`) : emptyTitle;'
+        in core_src
+    )
 
 
 def test_leaving_dirty_yaml_editor_completes_navigation_after_confirmation():
@@ -650,18 +736,84 @@ const resetState = async (hash = "#/unshackle.yaml") => {
   }));
 })();
 """)
-    assert shown["afterCancel"] == {"tab": "yaml", "dirty": True, "destroyed": 0, "hash": "#/unshackle.yaml"}
-    assert shown["afterFailedSave"] == {"tab": "yaml", "dirty": True, "destroyed": 0, "hash": "#/unshackle.yaml"}
-    assert shown["afterEditDuringSave"] == {"tab": "yaml", "dirty": True, "original": "a: 2\n", "text": "a: 3\n", "destroyed": 0, "hash": "#/unshackle.yaml"}
-    assert shown["afterSave"] == {"tab": "settings", "dirty": False, "destroyed": 1, "hash": "#/settings/connections"}
-    assert shown["afterDiscard"] == {"tab": "settings", "dirty": False, "pendingSave": False, "destroyed": 1, "hash": "#/settings/connections"}
-    assert shown["whilePending"] == {"tab": "yaml", "dialogOpen": True, "sections": [], "drawers": [], "titleUpdates": []}
-    assert shown["afterDeepLink"] == {"tab": "settings", "dirty": False, "sections": [["settings", "notifications"]], "drawers": [["settings", 42, "settings"]], "titleUpdates": ["settings", "settings"]}
-    assert shown["afterStaleReturn"] == {"tab": "yaml", "dialogOpen": False, "dirty": True, "destroyed": 0, "sections": [], "hash": "#/unshackle.yaml"}
+    assert shown["afterCancel"] == {
+        "tab": "yaml",
+        "dirty": True,
+        "destroyed": 0,
+        "hash": "#/unshackle.yaml",
+    }
+    assert shown["afterFailedSave"] == {
+        "tab": "yaml",
+        "dirty": True,
+        "destroyed": 0,
+        "hash": "#/unshackle.yaml",
+    }
+    assert shown["afterEditDuringSave"] == {
+        "tab": "yaml",
+        "dirty": True,
+        "original": "a: 2\n",
+        "text": "a: 3\n",
+        "destroyed": 0,
+        "hash": "#/unshackle.yaml",
+    }
+    assert shown["afterSave"] == {
+        "tab": "settings",
+        "dirty": False,
+        "destroyed": 1,
+        "hash": "#/settings/connections",
+    }
+    assert shown["afterDiscard"] == {
+        "tab": "settings",
+        "dirty": False,
+        "pendingSave": False,
+        "destroyed": 1,
+        "hash": "#/settings/connections",
+    }
+    assert shown["whilePending"] == {
+        "tab": "yaml",
+        "dialogOpen": True,
+        "sections": [],
+        "drawers": [],
+        "titleUpdates": [],
+    }
+    assert shown["afterDeepLink"] == {
+        "tab": "settings",
+        "dirty": False,
+        "sections": [["settings", "notifications"]],
+        "drawers": [["settings", 42, "settings"]],
+        "titleUpdates": ["settings", "settings"],
+    }
+    assert shown["afterStaleReturn"] == {
+        "tab": "yaml",
+        "dialogOpen": False,
+        "dirty": True,
+        "destroyed": 0,
+        "sections": [],
+        "hash": "#/unshackle.yaml",
+    }
     assert shown["drawerPromptKept"] is True
-    assert shown["afterSecondRoute"] == {"dialogOpen": True, "modalThrows": 0, "hashBeforeChoice": "#/series", "tab": "series", "dirty": False, "sections": [], "hash": "#/series"}
-    assert shown["afterDirectSupersede"] == {"dialogOpen": True, "modalThrows": 0, "tab": "schedule", "dirty": False, "hash": "#/schedule"}
-    assert shown["afterReturnDuringSave"] == {"tab": "yaml", "destroyed": 0, "sections": [], "hash": "#/unshackle.yaml"}
+    assert shown["afterSecondRoute"] == {
+        "dialogOpen": True,
+        "modalThrows": 0,
+        "hashBeforeChoice": "#/series",
+        "tab": "series",
+        "dirty": False,
+        "sections": [],
+        "hash": "#/series",
+    }
+    assert shown["afterDirectSupersede"] == {
+        "dialogOpen": True,
+        "modalThrows": 0,
+        "tab": "schedule",
+        "dirty": False,
+        "hash": "#/schedule",
+    }
+    assert shown["afterReturnDuringSave"] == {
+        "tab": "yaml",
+        "destroyed": 0,
+        "sections": [],
+        "hash": "#/unshackle.yaml",
+    }
     assert shown["supersededDrawer"] == {
         "firstResolvedBeforeAnswer": "superseded",
         "secondResolvedAfterAnswer": "discard",
@@ -678,5 +830,11 @@ const resetState = async (hash = "#/unshackle.yaml") => {
         "drawerOpen": False,
         "drawerDiscards": 1,
     }
-    assert "Clear 2 failed" in shown["clearCopy"]["text"] and "only failed" in shown["clearCopy"]["text"]
-    assert "Clear 3 downloads" in shown["clearCopy"]["text"] and "all finished downloads" in shown["clearCopy"]["text"]
+    assert (
+        "Clear 2 failed" in shown["clearCopy"]["text"]
+        and "only failed" in shown["clearCopy"]["text"]
+    )
+    assert (
+        "Clear 3 downloads" in shown["clearCopy"]["text"]
+        and "all finished downloads" in shown["clearCopy"]["text"]
+    )

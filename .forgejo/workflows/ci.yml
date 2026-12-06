@@ -21,6 +21,7 @@ jobs:
           tar xzf /tmp/uv.tgz -C /tmp && export PATH="/tmp/uv-x86_64-unknown-linux-gnu:$PATH"
           uv sync --locked --group test
           uvx ruff@0.17.6 check --select F .
+          uvx ruff@0.17.6 format --check .
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:

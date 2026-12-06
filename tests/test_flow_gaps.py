@@ -1,4 +1,5 @@
 """Gaps in the flows of Activity and the first-run setup (#280); each script runs the page's own code in Node."""
+
 import json
 import re
 import shutil
@@ -33,7 +34,9 @@ const find = (n, test) => { let hit = null; walk(n, (x) => { if (!hit && test(x)
 def node(body, *args):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", PRELUDE + body, "--", *args], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", PRELUDE + body, "--", *args], capture_output=True, text=True
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -145,7 +148,9 @@ const services = () => {
 
 
 def test_cross_tab_history_opens_the_settings_list_without_focusing_a_row():
-    result = node(SETTINGS_NAV + r"""
+    result = node(
+        SETTINGS_NAV
+        + r"""
 const cold = focused === listItem;
 ctx.showTab("schedule");
 ctx.showTab("settings");
@@ -161,12 +166,22 @@ history.back();
 focused = null;
 history.forward();
 console.log(JSON.stringify([cold, back, fromSection, [location.hash, focused === listItem]]));
-""", str(JS / "navigation.js"), "settings-list")
-    assert result == [False, ["#/settings", False], ["#/settings", True], ["#/settings", False]]
+""",
+        str(JS / "navigation.js"),
+        "settings-list",
+    )
+    assert result == [
+        False,
+        ["#/settings", False],
+        ["#/settings", True],
+        ["#/settings", False],
+    ]
 
 
 def test_same_page_inbox_history_preserves_settings_scroll_unless_the_target_changes():
-    result = node(SETTINGS_NAV + r"""
+    result = node(
+        SETTINGS_NAV
+        + r"""
 const jumpTo = (target) => { history.pushState({ settings: { target } }, "", location.hash); ctx.applyRoute({}); flushFrames(); };
 jumpTo("#cdm-sec");
 jumpTo("#services-sec");
@@ -179,15 +194,32 @@ history.forward();
 const afterReopen = window.scrollY;
 traverse(-2);
 console.log(JSON.stringify([afterClose, afterReopen, window.scrollY]));
-""", str(JS / "navigation.js"))
+""",
+        str(JS / "navigation.js"),
+    )
     assert result == [890, 890, 400]
 
 
-@pytest.mark.parametrize("interruption", [
-    "none", "layout", "startup-scroll", "wheel", "touchmove", "keydown", "tab", "pointerdown", "route",
-])
-def test_delayed_services_keep_the_cdm_heading_in_view_only_if_the_jump_is_still_active(interruption):
-    seen = node(SETTINGS_NAV + r"""
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "none",
+        "layout",
+        "startup-scroll",
+        "wheel",
+        "touchmove",
+        "keydown",
+        "tab",
+        "pointerdown",
+        "route",
+    ],
+)
+def test_delayed_services_keep_the_cdm_heading_in_view_only_if_the_jump_is_still_active(
+    interruption,
+):
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 (async () => {
   const before = cdmTop - window.scrollY;
   const focusedCdm = focused === heading;
@@ -226,7 +258,10 @@ def test_delayed_services_keep_the_cdm_heading_in_view_only_if_the_jump_is_still
   console.log(JSON.stringify({ before, focusedCdm, movedOnState, topWhileLoading, top, moved,
     shiftAfterLoading: cdmTop - window.scrollY - top }));
 })();
-""", str(JS / "navigation.js"), interruption)
+""",
+        str(JS / "navigation.js"),
+        interruption,
+    )
     assert seen["before"] == 0
     assert seen["focusedCdm"]
     assert not seen["movedOnState"]
@@ -239,7 +274,9 @@ def test_delayed_services_keep_the_cdm_heading_in_view_only_if_the_jump_is_still
 
 
 def test_settings_route_focuses_a_new_section_and_preserves_position_on_restore():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 enter("#/settings/account");
 const accountScroll = window.scrollY;
 enter("#/settings/connections");
@@ -247,12 +284,20 @@ const opened = { scroll: window.scrollY, focused: focused === connectionsHeading
 window.scrollY = 300;
 ctx.applyRoute();
 console.log(JSON.stringify({ accountScroll, opened, restored: window.scrollY }));
-""", str(JS / "navigation.js"))
-    assert seen == {"accountScroll": 1938, "opened": {"scroll": 0, "focused": True}, "restored": 300}
+""",
+        str(JS / "navigation.js"),
+    )
+    assert seen == {
+        "accountScroll": 1938,
+        "opened": {"scroll": 0, "focused": True},
+        "restored": 300,
+    }
 
 
 def test_service_row_jump_takes_priority_while_settings_loads():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 (async () => {
   services();
   enter("#/schedule");
@@ -264,23 +309,32 @@ def test_service_row_jump_takes_priority_while_settings_loads():
   await new Promise(setImmediate);
   console.log(JSON.stringify({ scroll: window.scrollY, focused: focused === row }));
 })();
-""", str(JS / "navigation.js"), str(JS / "services.js"))
+""",
+        str(JS / "navigation.js"),
+        str(JS / "services.js"),
+    )
     assert seen == {"scroll": 1000, "focused": True}
 
 
 def test_health_jump_from_schedule_goes_back_to_visible_settings_list():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 enter("#/settings");
 enter("#/schedule");
 ctx.openSettings("unshackle");
 settingsBack.onclick();
 console.log(JSON.stringify({ backCalls, hash: location.hash, focused: focused === listItem }));
-""", str(JS / "navigation.js"))
+""",
+        str(JS / "navigation.js"),
+    )
     assert seen == {"backCalls": 0, "hash": "#/settings", "focused": True}
 
 
 def test_phone_back_after_forward_does_not_duplicate_the_settings_list():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 enter("#/schedule");
 ctx.showTab("settings");
 const list = location.hash;
@@ -291,13 +345,22 @@ settingsBack.onclick();
 const appBack = location.hash;
 traverse(-1);
 console.log(JSON.stringify({ list, backCalls, appBack, browserBack: location.hash }));
-""", str(JS / "navigation.js"))
-    assert seen == {"list": "#/settings", "backCalls": 1, "appBack": "#/settings", "browserBack": "#/schedule"}
+""",
+        str(JS / "navigation.js"),
+    )
+    assert seen == {
+        "list": "#/settings",
+        "backCalls": 1,
+        "appBack": "#/settings",
+        "browserBack": "#/schedule",
+    }
 
 
 @pytest.mark.parametrize("target", ["service", "show-me"])
 def test_forward_restores_the_exact_settings_target_with_its_scroll(target):
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 (async () => {
   enter("#/schedule");
   services();
@@ -319,14 +382,20 @@ def test_forward_restores_the_exact_settings_target_with_its_scroll(target):
   history.forward();
   console.log(JSON.stringify({ first, forward: [window.scrollY, focused === expected] }));
 })();
-""", str(JS / "navigation.js"), str(JS / "services.js"), target)
+""",
+        str(JS / "navigation.js"),
+        str(JS / "services.js"),
+        target,
+    )
     expected = [1200 if target == "service" else 500, True]
     assert seen == {"first": expected, "forward": expected}
 
 
 @pytest.mark.parametrize("interruption", ["devices", "wheel", "schedule"])
 def test_late_service_row_does_not_override_newer_navigation_or_scroll(interruption):
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 (async () => {
   enter("#/schedule");
   services();
@@ -346,7 +415,11 @@ def test_late_service_row_does_not_override_newer_navigation_or_scroll(interrupt
   ctx.renderServices();
   console.log(JSON.stringify({ hash: location.hash, scroll: window.scrollY, retainedFocus: before === focused }));
 })();
-""", str(JS / "navigation.js"), str(JS / "services.js"), interruption)
+""",
+        str(JS / "navigation.js"),
+        str(JS / "services.js"),
+        interruption,
+    )
     route, scroll = {
         "devices": ("#/settings/cdm", 400),
         "wheel": ("#/settings/services", 250),
@@ -357,7 +430,9 @@ def test_late_service_row_does_not_override_newer_navigation_or_scroll(interrupt
 
 @pytest.mark.parametrize("focus_taken", ["none", "user"])
 def test_initial_settings_route_focuses_only_after_translations_reveal_it(focus_taken):
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 (async () => {
   const hiddenFocus = Boolean(focused);
   translating = false;
@@ -367,12 +442,21 @@ def test_initial_settings_route_focuses_only_after_translations_reveal_it(focus_
   flushFrames();
   console.log(JSON.stringify({ hiddenFocus, focused: focused === heading ? "devices" : focused === listItem ? "user" : "body" }));
 })();
-""", str(JS / "navigation.js"), "translated", focus_taken)
-    assert seen == {"hiddenFocus": False, "focused": "devices" if focus_taken == "none" else "user"}
+""",
+        str(JS / "navigation.js"),
+        "translated",
+        focus_taken,
+    )
+    assert seen == {
+        "hiddenFocus": False,
+        "focused": "devices" if focus_taken == "none" else "user",
+    }
 
 
 def test_leaving_downloading_marks_downloads_and_automation_news_seen():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 const news = read(process.argv[2]);
 const marked = [];
 Object.assign(ctx, {
@@ -383,32 +467,46 @@ vm.runInContext(grab(news, /^function leaveNews\b[\s\S]*?\n}\n/m) +
   grab(news, /^function leaveSettingsNews\b[\s\S]*?\n}\n/m), ctx);
 ctx.leaveSettingsNews("downloading");
 console.log(JSON.stringify(marked));
-""", str(JS / "navigation.js"), str(JS / "news.js"))
+""",
+        str(JS / "navigation.js"),
+        str(JS / "news.js"),
+    )
     assert seen == ["audio", "window"]
 
 
 def test_notifications_opens_at_top_with_heading_focus():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 enter("#/settings");
 window.scrollY = 300;
 ctx.showSettingsSec("notifications");
 console.log(JSON.stringify({ hash: location.hash, scroll: window.scrollY, focused: focused === notificationsHeading }));
-""", str(JS / "navigation.js"))
+""",
+        str(JS / "navigation.js"),
+    )
     assert seen == {"hash": "#/settings/notifications", "scroll": 0, "focused": True}
 
 
 @pytest.mark.parametrize("candidate", ["hidden-label", "visible-label"])
 def test_settings_show_me_moves_focus_past_hidden_labels(candidate):
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 ctx.openSettings("downloads", ".up-mode");
 console.log(JSON.stringify({ scroll: window.scrollY, focused: focused ===
   (process.argv[2] === "visible-label" ? visibleLabel : audioTarget) }));
-""", str(JS / "navigation.js"), candidate)
+""",
+        str(JS / "navigation.js"),
+        candidate,
+    )
     assert seen == {"scroll": 500, "focused": True}
 
 
 def test_settings_jump_keeps_the_api_key_prompt_open_but_reentering_loads_account_again():
-    seen = node(SETTINGS_NAV + r"""
+    seen = node(
+        SETTINGS_NAV
+        + r"""
 enter("#/settings/general");
 const beforeState = accountLoads;
 ctx.S.config.settings = {};
@@ -420,12 +518,21 @@ const openAfterJump = keyPrompt, afterJump = accountLoads;
 enter("#/schedule");
 enter("#/settings/general");
 console.log(JSON.stringify({ beforeState, afterState, afterJump, openAfterJump, afterReturn: accountLoads }));
-""", str(JS / "navigation.js"))
-    assert seen == {"beforeState": 0, "afterState": 1, "afterJump": 1, "openAfterJump": True, "afterReturn": 2}
+""",
+        str(JS / "navigation.js"),
+    )
+    assert seen == {
+        "beforeState": 0,
+        "afterState": 1,
+        "afterJump": 1,
+        "openAfterJump": True,
+        "afterReturn": 2,
+    }
 
 
 def test_a_jobs_bar_has_open_series_for_a_phone_whose_head_and_foot_are_hidden():
-    seen = node(r"""
+    seen = node(
+        r"""
 const src = read(process.argv[1]);
 const DOCK = { play: "", pause: "", opts: "", retry: "", stop: "", series: "S" };
 const opened = [];
@@ -442,19 +549,34 @@ ctx.renderJob(job);
 const open = docked.acts.find((a) => a.key === "open");
 open.go();
 console.log(JSON.stringify({ keys: docked.acts.map((a) => a.key), label: open.label, opened }));
-""", str(JS / "activity.js"))
-    assert seen == {"keys": ["open", "pause", "opts", "stop"], "label": "Open series", "opened": [7]}
+""",
+        str(JS / "activity.js"),
+    )
+    assert seen == {
+        "keys": ["open", "pause", "opts", "stop"],
+        "label": "Open series",
+        "opened": [7],
+    }
 
 
 def test_a_phone_keeps_finished_job_actions_that_are_not_in_the_dock():
     footer_actions = r'\[data-fk="delete"\], \[data-fk="sign-in"\]'
-    assert re.search(rf"\.con-detail\.docked-acts \.cd-foot:has\(:is\({footer_actions}\)\)\s*\{{\s*display:\s*flex", CSS)
-    assert re.search(rf"\.con-detail\.docked-acts \.cd-foot \.btn:not\({footer_actions}\)\s*\{{\s*display:\s*none", CSS)
+    assert re.search(
+        rf"\.con-detail\.docked-acts \.cd-foot:has\(:is\({footer_actions}\)\)\s*\{{\s*display:\s*flex",
+        CSS,
+    )
+    assert re.search(
+        rf"\.con-detail\.docked-acts \.cd-foot \.btn:not\({footer_actions}\)\s*\{{\s*display:\s*none",
+        CSS,
+    )
 
 
 def test_mobile_output_disclosure_is_neutral_when_sign_in_or_primary_retry_is_present():
     actions = r'\[data-fk="sign-in"\], \[data-fk="retry"\]\.primary'
-    rule = re.search(rf'\.con-detail:has\(\.cd-foot :is\({actions}\)\) \.dock \.d-open\s*\{{([^}}]+)\}}', CSS)
+    rule = re.search(
+        rf"\.con-detail:has\(\.cd-foot :is\({actions}\)\) \.dock \.d-open\s*\{{([^}}]+)\}}",
+        CSS,
+    )
     assert rule
     assert "background: var(--field-bg)" in rule[1]
     assert "color: var(--text)" in rule[1]
@@ -472,16 +594,33 @@ const describe = (r) => ({ pulse: !!find(r, (x) => x.className === "pulse"), bar
 
 
 def test_an_activity_row_waiting_for_an_answer_says_so_in_words_and_does_not_look_like_a_running_download():
-    seen = node(LIST_ROW + r"""
+    seen = node(
+        LIST_ROW
+        + r"""
 console.log(JSON.stringify({ asking: describe(row({ prompt: { id: "p", text: "Code?" } })), running: describe(row({})) }));
-""", str(JS / "activity.js"))
-    assert seen["asking"] == {"pulse": False, "bar": False, "chip": "Waiting for your answer", "sub": "NF"}
-    assert seen["running"] == {"pulse": True, "bar": True, "chip": None, "sub": "NF · 1 MB/s"}
+""",
+        str(JS / "activity.js"),
+    )
+    assert seen["asking"] == {
+        "pulse": False,
+        "bar": False,
+        "chip": "Waiting for your answer",
+        "sub": "NF",
+    }
+    assert seen["running"] == {
+        "pulse": True,
+        "bar": True,
+        "chip": None,
+        "sub": "NF · 1 MB/s",
+    }
 
 
 def test_the_waiting_for_an_answer_chip_is_in_the_warning_colour():
     assert re.search(r"\.chip\.miss, \.chip\.ask \{ color: var\(--warn\); \}", CSS)
-    assert re.search(r"\.chip\.ask,[^{]*\{ color: var\(--warn\); background: var\(--warn-tint\); \}", CSS)
+    assert re.search(
+        r"\.chip\.ask,[^{]*\{ color: var\(--warn\); background: var\(--warn-tint\); \}",
+        CSS,
+    )
 
 
 SET_LANG = r"""
@@ -499,7 +638,9 @@ const run = async (draft, answer) => {
 
 
 def test_switching_language_with_a_password_typed_asks_first_and_cancel_keeps_the_page():
-    seen = node(SET_LANG + r"""
+    seen = node(
+        SET_LANG
+        + r"""
 (async () => {
   const typed = () => ({ step: 2, secrets: true, values: {} }), none = () => ({ step: 0, secrets: false, values: {} });
   const out = { cancelled: await run(typed, false), warning: calls.find((c) => c[0] === "ask") };
@@ -508,25 +649,41 @@ def test_switching_language_with_a_password_typed_asks_first_and_cancel_keeps_th
   out.notInSetup = await run(null, false);
   console.log(JSON.stringify(out));
 })();
-""", str(JS / "core.js"))
+""",
+        str(JS / "core.js"),
+    )
     assert seen["cancelled"] == ["ask"]
-    assert seen["warning"] == ["ask", "Switch the language?", "Switching language reloads the page: your password and keys are cleared.", "Switch language"]
+    assert seen["warning"] == [
+        "ask",
+        "Switch the language?",
+        "Switching language reloads the page: your password and keys are cleared.",
+        "Switch language",
+    ]
     assert seen["confirmed"] == ["ask", "lang", "draft", "api", "reload"]
     assert seen["nothingTyped"] == ["lang", "draft", "api", "reload"]
     assert seen["notInSetup"] == ["lang", "api", "reload"]
 
 
 def test_the_setup_never_writes_the_password_or_keys_to_the_tab():
-    seen = wizard_node(WIZARD + r"""
+    seen = wizard_node(
+        WIZARD
+        + r"""
 const f = made.filter((n) => n.tag === "input");
 f.forEach((n) => { n.value = "secret-" + (n.type || "text"); });
 const draft = ctx.setupDraft();
 console.log(JSON.stringify({ secrets: draft.secrets, stored: JSON.stringify(draft).includes("secret-password") }));
-""", str(JS / "setup.js"))
+""",
+        str(JS / "setup.js"),
+    )
     assert seen == {"secrets": True, "stored": False}
 
 
-STEPS = WIZARD.replace("async () => { throw new Error(\"The setup code is wrong\"); }", "async () => ({ sonarr_api_key_set: true })") + r"""
+STEPS = (
+    WIZARD.replace(
+        'async () => { throw new Error("The setup code is wrong"); }',
+        "async () => ({ sonarr_api_key_set: true })",
+    )
+    + r"""
 Fake.prototype.closest = function (sel) { for (let n = this; n; n = n.parent) if (n.matches(sel)) return n; return null; };
 Fake.prototype.scrollIntoView = function (o) { scrolled.push([[...this.classes][0], o.block]); };
 const scrolled = [];
@@ -534,33 +691,55 @@ vm.runInContext(grab(read(process.argv[1]), /^function focusHeading[\s\S]*?\n}\n
 const code = fieldOf("Setup code"), password = fieldOf("Password"), confirm = fieldOf("Confirm password");
 code.value = "abc"; password.value = confirm.value = "longenough1";
 """
+)
 
 
 def test_moving_to_the_next_step_scrolls_the_card_to_the_top_and_focuses_its_heading():
-    seen = wizard_node(STEPS + r"""
+    seen = wizard_node(
+        STEPS
+        + r"""
 const heading = () => made.filter((n) => n.tag === "h2").at(-1);
 const before = made.filter((n) => n.tag === "h2").length;
 gateForm.onsubmit({ preventDefault() {} }).then(() => {
   const h = heading();
   console.log(JSON.stringify({ scrolled, focused: h.focused === true, tabIndex: h.tabIndex, newStep: made.filter((n) => n.tag === "h2").length > before }));
 });
-""", str(JS / "setup.js"))
-    assert seen == {"scrolled": [["wz", "start"]], "focused": True, "tabIndex": -1, "newStep": True}
+""",
+        str(JS / "setup.js"),
+    )
+    assert seen == {
+        "scrolled": [["wz", "start"]],
+        "focused": True,
+        "tabIndex": -1,
+        "newStep": True,
+    }
 
 
 def test_a_key_found_in_the_environment_is_said_in_the_help_not_in_a_cut_off_placeholder():
-    seen = wizard_node(STEPS.replace("ctx.showSetup({})", "ctx.showSetup({ sonarr_api_key_set: true })") + r"""
+    seen = wizard_node(
+        STEPS.replace(
+            "ctx.showSetup({})", "ctx.showSetup({ sonarr_api_key_set: true })"
+        )
+        + r"""
 const sonarrKey = fieldOf("API key");
 const help = made.find((n) => n.id === `${sonarrKey.id}-help`);
 const found = help.querySelector(".env-found");
 console.log(JSON.stringify({ placeholder: sonarrKey.placeholder ?? "", described: sonarrKey.getAttribute("aria-describedby") === help.id, hidden: found.hidden, text: found.textContent,
   unshackle: made.filter((n) => n.className === "env-found").map((n) => n.hidden) }));
-""", str(JS / "setup.js"))
+""",
+        str(JS / "setup.js"),
+    )
     assert seen["placeholder"] == ""
     assert seen["described"] is True
     assert seen["hidden"] is False
-    assert seen["text"] == "DownStream already has a key for the URL filled in above, saved or from SONARR_API_KEY. Leave this empty to use it."
-    assert seen["unshackle"] == [False, True]  # Sonarr's found, the remote Unshackle's not
+    assert (
+        seen["text"]
+        == "DownStream already has a key for the URL filled in above, saved or from SONARR_API_KEY. Leave this empty to use it."
+    )
+    assert seen["unshackle"] == [
+        False,
+        True,
+    ]  # Sonarr's found, the remote Unshackle's not
 
 
 def test_the_setup_gate_leaves_the_confirm_dialog_visible():
@@ -568,17 +747,24 @@ def test_the_setup_gate_leaves_the_confirm_dialog_visible():
     css = load_css()
     hiding = re.search(r"body\.gated > ([^{]+)\{ display: none !important; \}", css)
     assert hiding and ":not(#confirm-dialog)" in hiding[1]
-    html = (Path(__file__).parents[1] / "unshacklarr" / "static" / "index.html").read_text()
+    html = (
+        Path(__file__).parents[1] / "unshacklarr" / "static" / "index.html"
+    ).read_text()
     assert re.search(r"<body[^>]*>[\s\S]*<dialog[^>]*id=\"confirm-dialog\"", html)
 
 
 def test_a_phone_dock_with_four_buttons_or_more_puts_them_under_the_status():
     """Open series makes four (Open, Pause, Options, Stop) or five with Retry: on one row at 320 px they overlapped the episode."""
-    phone = CSS[CSS.index("@media (max-width: 700px)"):]
+    phone = CSS[CSS.index("@media (max-width: 700px)") :]
     dock = re.search(r"\n  \.dock \{[^}]*\}", phone)[0]
     assert "flex-wrap: wrap" in dock
-    assert re.search(r"\.dock:has\(\.d-acts > :nth-child\(4\)\) \.d-mid \{ flex-basis: 100%; \}", phone)
-    assert re.search(r"\.dock \.d-mid, \.dock \.d-l1 \{ min-width: max-content; \}", phone)
+    assert re.search(
+        r"\.dock:has\(\.d-acts > :nth-child\(4\)\) \.d-mid \{ flex-basis: 100%; \}",
+        phone,
+    )
+    assert re.search(
+        r"\.dock \.d-mid, \.dock \.d-l1 \{ min-width: max-content; \}", phone
+    )
 
 
 RUN_ACTS = r"""
@@ -605,13 +791,20 @@ def test_an_attempt_its_sign_in_failed_offers_the_sign_in_first_and_retry_after(
     seen = node(RUN_ACTS, str(JS / "activity.js"))
     # a retry would fail the same way: the service's row in Settings, where its sign-in is renewed, comes first
     assert seen["refused"][:2] == [["Fix sign-in", True], ["Retry", False]]
-    assert seen["title"] == "Check HULU+ in Settings › Services & Devices › Services"  # where it leads, short enough for a phone's bar
+    assert (
+        seen["title"] == "Check HULU+ in Settings › Services & Devices › Services"
+    )  # where it leads, short enough for a phone's bar
     # the server it failed on, not the one set for the service now; a card of the first schema: its own backend
     assert seen["opened"][:2] == [["HULU", "vpn"], ["HULU", "eu"]]
-    assert seen["plain"][0] == ["Retry", True]  # any other failure: retrying is still the thing to do
+    assert seen["plain"][0] == [
+        "Retry",
+        True,
+    ]  # any other failure: retrying is still the thing to do
     assert seen["old"] == "Fix sign-in"
     # an attempt in a job (its icon buttons) too, on the main server when that is where it failed
-    assert seen["grouped"][:2] == [["Fix sign-in", True], ["Retry", False]] and seen["opened"][2] == ["HULU", ""]
+    assert seen["grouped"][:2] == [["Fix sign-in", True], ["Retry", False]] and seen[
+        "opened"
+    ][2] == ["HULU", ""]
     assert seen["groupedPlain"][0] == ["Retry", True]
     assert ["Retry with…", False] in seen["groupedPlain"]
 
@@ -666,11 +859,23 @@ vm.runInContext("var jobOpts = null, jobOptsSeq = 0;\n" + grab(src, /^async func
 def test_retry_with_options_applies_sonarr_instance_and_season_page_overrides():
     seen = node(RETRY_OPTS, str(JS / "activity.js"))
     assert seen["fourK"]["jobOpts"]["service"] == "DSNP"
-    assert seen["fourK"]["jobOpts"]["base"]["options"] == {"--quality": "2160", "--vcodec": "H264", "--lang": "fr"}
-    assert seen["fourK"]["jobOpts"]["base"]["service_options"] == {"--main": True, "--series-main": True, "--4k-flag": True}
+    assert seen["fourK"]["jobOpts"]["base"]["options"] == {
+        "--quality": "2160",
+        "--vcodec": "H264",
+        "--lang": "fr",
+    }
+    assert seen["fourK"]["jobOpts"]["base"]["service_options"] == {
+        "--main": True,
+        "--series-main": True,
+        "--4k-flag": True,
+    }
     assert seen["seasonPage"]["jobOpts"]["service"] == "AMZN"
     assert seen["seasonPage"]["specs"] == [{"flag": "--amzn"}]
-    assert seen["seasonPage"]["jobOpts"]["base"]["options"] == {"--quality": "2160", "--vcodec": "H265", "--lang": "fr"}
+    assert seen["seasonPage"]["jobOpts"]["base"]["options"] == {
+        "--quality": "2160",
+        "--vcodec": "H265",
+        "--lang": "fr",
+    }
     assert seen["seasonPage"]["jobOpts"]["base"]["service_options"] == {"--amzn": True}
     assert seen["race"]["title"] == "Retry S02E01 with"
     assert seen["race"]["jobOpts"]["service"] == "AMZN"
@@ -705,7 +910,10 @@ console.log(JSON.stringify([
 
 
 def test_release_slot_preview_preserves_broadcast_evening_past_midnight():
-    assert node(LATE_SLOT, str(JS / "series.js")) == ["2026-11-04 00:30", "2026-11-04 00:45"]
+    assert node(LATE_SLOT, str(JS / "series.js")) == [
+        "2026-11-04 00:30",
+        "2026-11-04 00:45",
+    ]
 
 
 REVEAL = r"""
@@ -720,7 +928,11 @@ console.log(JSON.stringify(["vpn", "", undefined].map((backend) => ctx.serviceRo
 
 def test_the_services_row_opened_for_a_failed_sign_in_is_the_server_it_failed_on():
     # a backend named: that row ("" the main server's); none: the one set for the service, as before
-    assert node(REVEAL, str(JS / "services.js")) == ["sv-HULU@vpn", "sv-HULU", "sv-HULU@eu"]
+    assert node(REVEAL, str(JS / "services.js")) == [
+        "sv-HULU@vpn",
+        "sv-HULU",
+        "sv-HULU@eu",
+    ]
 
 
 MONTH_TIME = r"""
@@ -758,12 +970,19 @@ def test_a_schedule_card_without_a_release_time_shows_the_sync_that_tries_it_and
     # not the airing labelled "next sync", which read as the sync's own time
     assert seen["sync"] == ["13:00", "airs 12:00"]
     assert seen["nextDay"] == ["day6 00:00", "airs 12:00"]
-    assert seen["aired"] == ["12:00", "airs"]  # aired, not tried yet: its pill says "Tries at the next sync"
+    assert seen["aired"] == [
+        "12:00",
+        "airs",
+    ]  # aired, not tried yet: its pill says "Tries at the next sync"
     assert seen["onDisk"] == ["12:00", "airs"]
 
 
 def test_activity_detail_says_it_is_loading_until_the_history_is_in():
     page = (STATIC / "index.html").read_text()
     detail = re.search(r'<div id="cd-main">(.*?)</div></div>', page).group(1)
-    assert 'class="loading" role="status"' in detail and "Loading the downloads…" in detail
-    assert "Nothing picked" not in detail  # the empty state only once the history is in and nothing is picked
+    assert (
+        'class="loading" role="status"' in detail and "Loading the downloads…" in detail
+    )
+    assert (
+        "Nothing picked" not in detail
+    )  # the empty state only once the history is in and nothing is picked

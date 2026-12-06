@@ -1,4 +1,5 @@
 """Controls are named by what they act on, and say their state: the page's real code on a small fake DOM (no browser)."""
+
 import json
 import shutil
 import subprocess
@@ -180,20 +181,30 @@ if (scenario !== "groups") console.log(JSON.stringify(out));
 def run_scenario(name):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    result = subprocess.run(["node", "-e", HARNESS, "--", str(JS), name], capture_output=True, text=True)
+    result = subprocess.run(
+        ["node", "-e", HARNESS, "--", str(JS), name], capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
 def test_each_option_value_is_named_by_its_flag():
-    assert run_scenario("options")["names"] == [["text", "--quality value"], ["checkbox", "--no-cache on"]]
+    assert run_scenario("options")["names"] == [
+        ["text", "--quality value"],
+        ["checkbox", "--no-cache on"],
+    ]
 
 
 def test_the_language_corner_is_a_disclosure_named_in_the_language():
     shown = run_scenario("lang")
     assert shown["translate"] == "no"  # as an attribute: the property would set "yes"
     assert shown["label"] == "Sprache: Deutsch"
-    assert shown["roles"] == [None, None, None, None]  # no menu roles: the arrow keys are not wired
+    assert shown["roles"] == [
+        None,
+        None,
+        None,
+        None,
+    ]  # no menu roles: the arrow keys are not wired
     assert shown["current"] == [[0, "false"], [0, "true"]]
     assert shown["expanded"] == ["false", "true"]
 
@@ -207,20 +218,35 @@ def test_activity_names_the_running_dot_the_picked_row_and_the_output_state():
     assert shown["pulse"] == ["img", "Running"]
     assert shown["rows"] == ["true", "false"]
     assert shown["opened"] == "true" and shown["closed"] == "false"
-    assert shown["steps"] == ["measured", "scrolled open"]  # scrolled to the open output, not the folded bar
+    assert shown["steps"] == [
+        "measured",
+        "scrolled open",
+    ]  # scrolled to the open output, not the folded bar
 
 
 def test_repeated_buttons_name_their_item_and_the_badge_letters_are_hidden():
     shown = run_scenario("names")
-    assert shown["targets"] == [["Test", "Test Discord 1"], ["Remove", "Remove Discord 1"], ["Test", "Test Discord 2"], ["Remove", "Remove Discord 2"],
-                                ["Test", "Test ntfy"], ["Remove", "Remove ntfy"]]
-    assert shown["sending"] == [["Sending…", None], ["Remove", "Remove ntfy"]]  # while it sends, its own text is its name
+    assert shown["targets"] == [
+        ["Test", "Test Discord 1"],
+        ["Remove", "Remove Discord 1"],
+        ["Test", "Test Discord 2"],
+        ["Remove", "Remove Discord 2"],
+        ["Test", "Test ntfy"],
+        ["Remove", "Remove ntfy"],
+    ]
+    assert shown["sending"] == [
+        ["Sending…", None],
+        ["Remove", "Remove ntfy"],
+    ]  # while it sends, its own text is its name
     assert shown["apps"] == [[["Di", "true"]], [["Te", "true"]]]
     assert shown["download"] == ["Download", True]
 
 
 def test_the_columns_move_up_and_down_in_a_vertical_list():
-    assert run_scenario("columns")["moves"] == [["Move Res. up", "Move Res. down"], ["Move Video up", "Move Video down"]]
+    assert run_scenario("columns")["moves"] == [
+        ["Move Res. up", "Move Res. down"],
+        ["Move Video up", "Move Video down"],
+    ]
 
 
 def test_a_hidden_series_switch_is_named_from_its_visible_label():
@@ -236,7 +262,15 @@ def test_the_selection_count_is_a_status_and_the_toggle_keeps_one_name():
 
 
 def test_every_language_translates_the_new_names_with_their_placeholders():
-    texts = ["{0} value", "Download backup from {0}", "Test {0}", "Move {0} up", "Move {0} down", "In schedule: {0}", "Language: {0}"]
+    texts = [
+        "{0} value",
+        "Download backup from {0}",
+        "Test {0}",
+        "Move {0} up",
+        "Move {0} down",
+        "In schedule: {0}",
+        "Language: {0}",
+    ]
     english = json.loads((I18N / "en.json").read_text())
     for path in sorted(I18N.glob("*.json")):
         if path.name == "en.json":
@@ -244,6 +278,10 @@ def test_every_language_translates_the_new_names_with_their_placeholders():
         translated = json.loads(path.read_text())
         for text in texts:
             assert text in english and translated.get(text), f"{path.name}: {text!r}"
-            assert "{0}" in translated[text], f"{path.name}: {text!r} lost its placeholder"
+            assert "{0}" in translated[text], (
+                f"{path.name}: {text!r} lost its placeholder"
+            )
         for dropped in ["Move {0} left", "Move {0} right", "Show {0} in the schedule"]:
-            assert dropped not in english and dropped not in translated, f"{path.name}: {dropped!r}"
+            assert dropped not in english and dropped not in translated, (
+                f"{path.name}: {dropped!r}"
+            )

@@ -1,4 +1,5 @@
 """Lime marks what is live: a job's bar runs only while an episode downloads, and the terminal takes the theme's colours."""
+
 import json
 import shutil
 import subprocess
@@ -25,7 +26,9 @@ const grab = (src, name) => { const at = src.indexOf(`function ${name}(`); let i
 
 
 def test_a_job_bar_runs_only_while_an_episode_downloads():
-    shown = node(GRAB + r"""
+    shown = node(
+        GRAB
+        + r"""
 const src = fs.readFileSync(process.argv[1], "utf8");
 const ctx = vm.createContext({});
 const line = (re) => src.match(re)[0];  // the page's own isLive and FINISHING, not stand-ins
@@ -36,12 +39,21 @@ const downloading = { cards: [run("video", 40), run("queued")] };
 const finishing = { cards: [run("renaming"), run("importing")] };
 const done = { cards: [{ outcome: "downloaded" }] };
 console.log(JSON.stringify([queued, downloading, finishing, done].map((j) => ctx.jobState(j)).map((s) => [s.live, s.running, s.n.finishing])));
-""", str(JS / "activity.js"))
-    assert shown == [[True, False, 0], [True, True, 0], [True, True, 2], [False, False, 0]]
+""",
+        str(JS / "activity.js"),
+    )
+    assert shown == [
+        [True, False, 0],
+        [True, True, 0],
+        [True, True, 2],
+        [False, False, 0],
+    ]
 
 
 def test_the_dock_bar_is_lime_while_running_green_when_done_and_quiet_otherwise():
-    shown = node(GRAB + r"""
+    shown = node(
+        GRAB
+        + r"""
 const src = fs.readFileSync(process.argv[1], "utf8");
 const classes = new Set(), bar = { className: "bar", firstElementChild: { style: {} } };
 const line = [{}, { title: "" }, {}];
@@ -56,12 +68,16 @@ for (const d of [{ running: true, tone: "" }, { running: false, tone: "" }, { ru
   out.push([bar.className, classes.has("running")]);
 }
 console.log(JSON.stringify(out));
-""", str(JS / "activity.js"))
+""",
+        str(JS / "activity.js"),
+    )
     assert shown == [["bar", True], ["bar idle", False], ["bar done", False]]
 
 
 def test_the_terminal_takes_the_theme_colours():
-    shown = node(GRAB + r"""
+    shown = node(
+        GRAB
+        + r"""
 const src = fs.readFileSync(process.argv[1], "utf8");
 let options;
 class FakeTerminal { constructor(o) { options = o; } loadAddon() {} open() {} reset() {} }
@@ -73,6 +89,16 @@ vm.runInContext("var term = null, termFit = null, termSocket = null;" + grab(src
 ctx.openTerm();
 const t = options.theme;
 console.log(JSON.stringify([t.background, t.foreground, t.cursor, t.selectionBackground, t.brightBlack, t.red, t.brightRed]));
-""", str(JS / "attempts.js"))
+""",
+        str(JS / "attempts.js"),
+    )
     # dim lines in --muted (xterm's own #555753 was 2.59:1), failures in --err rather than pure red
-    assert shown == ["#0a0b08", "#f3f4ee", "#0a0b08", "#2f3816", "#aca9a6", "#ff8a75", "#ff8a75"]
+    assert shown == [
+        "#0a0b08",
+        "#f3f4ee",
+        "#0a0b08",
+        "#2f3816",
+        "#aca9a6",
+        "#ff8a75",
+        "#ff8a75",
+    ]

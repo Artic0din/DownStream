@@ -1,4 +1,5 @@
 """Keyboard focus survives a redraw: the real helpers and call sites, on a small fake DOM (no browser)."""
+
 import json
 import shutil
 import subprocess
@@ -685,7 +686,9 @@ Promise.resolve(pending).then(() => console.log(JSON.stringify(out)));
 def run_scenario(scenario: str) -> dict:
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    done = subprocess.run(["node", "-e", HARNESS, "--", str(JS), scenario], capture_output=True, text=True)
+    done = subprocess.run(
+        ["node", "-e", HARNESS, "--", str(JS), scenario], capture_output=True, text=True
+    )
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
 
@@ -735,8 +738,14 @@ def test_a_phone_section_opens_on_its_heading_and_back_returns_to_its_item():
     assert result["opened"] == [True, -1, False]
     assert result["back"] == [True, True]
     assert result["wide"]
-    assert result["news"] == ["#/settings/automation", "downloading", True] and result["optionScrolled"]
-    assert result["inbox"] == ["#/settings/services", "services-devices", True] and result["serviceScrolled"]
+    assert (
+        result["news"] == ["#/settings/automation", "downloading", True]
+        and result["optionScrolled"]
+    )
+    assert (
+        result["inbox"] == ["#/settings/services", "services-devices", True]
+        and result["serviceScrolled"]
+    )
 
 
 def test_a_service_table_redraw_keeps_the_focused_row_in_view_when_it_reorders():
@@ -746,22 +755,48 @@ def test_a_service_table_redraw_keeps_the_focused_row_in_view_when_it_reorders()
 def test_every_settings_route_reveals_its_panel_and_loads_once_after_state():
     routes = run_scenario("settings")["routes"]
     groups = {
-        "connections": (["sonarr", "unshackle"], ["renderSonarrState", "loadUnshackleStatus"]),
-        "downloading": (["downloads", "automation"], ["renderAutomation", "renderImportMode", "renderLearnWindow"]),
-        "quality-upgrades": (["quality", "upgrades"], ["renderQuality", "renderUpgradeSeries", "renderUpgradeGroups"]),
-        "services-devices": (["services", "cdm", "cookies"], ["loadServices", "loadCdm"]),
+        "connections": (
+            ["sonarr", "unshackle"],
+            ["renderSonarrState", "loadUnshackleStatus"],
+        ),
+        "downloading": (
+            ["downloads", "automation"],
+            ["renderAutomation", "renderImportMode", "renderLearnWindow"],
+        ),
+        "quality-upgrades": (
+            ["quality", "upgrades"],
+            ["renderQuality", "renderUpgradeSeries", "renderUpgradeGroups"],
+        ),
+        "services-devices": (
+            ["services", "cdm", "cookies"],
+            ["loadServices", "loadCdm"],
+        ),
         "notifications": (["notifications"], ["renderPush", "loadSent"]),
-        "general": (["interface", "region", "history", "account"], ["renderInterface", "renderRegion", "loadHistory", "loadAccount"]),
+        "general": (
+            ["interface", "region", "history", "account"],
+            ["renderInterface", "renderRegion", "loadHistory", "loadAccount"],
+        ),
     }
     assert len(routes) == 19
     for section, (old_ids, data) in groups.items():
         for route in {section, *old_ids}:
             anchor = "services" if route == "cookies" else route
-            assert routes[route] == [[section], None if route == section else f"{anchor}-sec", [], data, data, True], route
+            assert routes[route] == [
+                [section],
+                None if route == section else f"{anchor}-sec",
+                [],
+                data,
+                data,
+                True,
+            ], route
 
 
 def test_a_phone_download_opens_on_its_heading_and_back_returns_to_its_row():
-    assert run_scenario("activity") == {"phoneOpen": [True, -1], "wideOpen": True, "back": ["row:job:j1", True]}
+    assert run_scenario("activity") == {
+        "phoneOpen": [True, -1],
+        "wideOpen": True,
+        "back": ["row:job:j1", True],
+    }
 
 
 def test_phone_back_reveals_its_running_chip_or_focuses_downloads():
@@ -780,7 +815,13 @@ def test_a_finished_running_chip_moves_focus_to_history_or_downloads():
 
 
 def test_a_week_card_keeps_focus_when_episodes_reorder():
-    assert run_scenario("week") == {"focus": "open|false|2|S01E01", "onReplacement": True, "fellBackOnMove": 0, "fellBackWhenGone": 1, "fellBackAgain": 1}
+    assert run_scenario("week") == {
+        "focus": "open|false|2|S01E01",
+        "onReplacement": True,
+        "fellBackOnMove": 0,
+        "fellBackWhenGone": 1,
+        "fellBackAgain": 1,
+    }
 
 
 def test_a_picked_month_day_keeps_the_focus_and_says_it_is_pressed():
@@ -855,7 +896,12 @@ def test_inbox_filters_and_cdm_chip_focus_ring():
     inbox_js = (JS / "inbox.js").read_text()
     assert 'keepFocus($("#inbox-filters")' in inbox_js
     # the click that redraws the filters must not read as a click outside the menu and close it
-    assert "!e.composedPath().includes(menu)" in inbox_js and "!menu.contains(e.target)" not in inbox_js
+    assert (
+        "!e.composedPath().includes(menu)" in inbox_js
+        and "!menu.contains(e.target)" not in inbox_js
+    )
     css = load_css()
-    cdm_rule = next(line for line in css.splitlines() if line.startswith(".cdm-chip:focus-visible"))
+    cdm_rule = next(
+        line for line in css.splitlines() if line.startswith(".cdm-chip:focus-visible")
+    )
     assert "outline: none" not in cdm_rule

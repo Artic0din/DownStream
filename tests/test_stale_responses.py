@@ -1,4 +1,5 @@
 """A slow answer never draws over what the page shows now: the page's real functions run under node with answers released in a chosen order."""
+
 import json
 import shutil
 import subprocess
@@ -20,14 +21,17 @@ const grab = (name, text = src) => text.match(new RegExp(`(?:async )?function ${
 def node(script, *args):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", PRELUDE + script, "--", *args], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", PRELUDE + script, "--", *args], capture_output=True, text=True
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
 
 @pytest.mark.parametrize("live, answered, shown_progress", [(60, 10, 60), (10, 60, 60)])
 def test_history_answer_keeps_newer_live_progress(live, answered, shown_progress):
-    shown = node(r"""
+    shown = node(
+        r"""
 const card = (progress) => ({ id: "a", outcome: "running", step: "downloading", live: { status: "downloading", progress } });
 let answer;
 const ctx = { runCards: [card(10)], runsTimer: null, liveFeed: null, feedReloading: false, feedMissed: null, feedSeen: new Set(),
@@ -42,12 +46,17 @@ vm.runInContext("let runsSeq = 0; const speedLog = {}, muxLog = {}, barWidths = 
   await reload;
   console.log(JSON.stringify({ progress: ctx.runCards[0].live.progress, history: ctx.runCards.map((c) => c.id) }));
 })();
-""", str(JS / "activity.js"), str(live), str(answered))
+""",
+        str(JS / "activity.js"),
+        str(live),
+        str(answered),
+    )
     assert shown == {"progress": shown_progress, "history": ["a", "old"]}
 
 
 def test_history_answer_takes_card_when_no_live_message_came():
-    shown = node(r"""
+    shown = node(
+        r"""
 const card = (progress) => ({ id: "a", outcome: "running", step: "downloading", live: { status: "downloading", progress } });
 const ctx = { runCards: [card(10)], runsTimer: null, liveFeed: null, feedReloading: false, feedMissed: null, feedSeen: new Set(),
   $: () => ({ hidden: false, textContent: "" }), api: async (path) => (path === "/api/runs" ? [card(30)] : { items: [] }),
@@ -55,12 +64,15 @@ const ctx = { runCards: [card(10)], runsTimer: null, liveFeed: null, feedReloadi
 vm.createContext(ctx);
 vm.runInContext("let runsSeq = 0; const speedLog = {}, muxLog = {}, barWidths = new Map(), thumbs = new Map(), tracksOpen = new Set();" + ["isLive", "feedChanged", "further", "forgetGoneRuns"].map((n) => grab(n)).join("") + grab("openActivity") + grab("liveTick"), ctx);
 ctx.openActivity().then(() => console.log(JSON.stringify({ progress: ctx.runCards[0].live.progress })));
-""", str(JS / "activity.js"))
+""",
+        str(JS / "activity.js"),
+    )
     assert shown == {"progress": 30}
 
 
 def test_episodes_of_a_library_switched_away_from_are_not_drawn():
-    shown = node(r"""
+    shown = node(
+        r"""
 const s = { tvdbId: 1, id: 10, title: "Show" }, drawn = [];
 const wait = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 const ctx = { savedSonarr: (name) => name, S: { sonarrsOf: { 1: [{ name: "4K", id: 9 }] }, config: { series: {} } }, current: s, epSonarr: "4K", epSonarrOf: 1, mainKeys: null, epAvailRaw: null, picked: new Set(),
@@ -76,12 +88,15 @@ vm.runInContext("let epSeq = 0;" + grab("loadEpisodes"), ctx);
   (await Promise.allSettled([slow, fast])).forEach((r) => r.reason && r.reason.message !== "past the guard" && drawn.push({ error: r.reason.message }));
   console.log(JSON.stringify(drawn));
 })();
-""", str(JS / "series.js"))
+""",
+        str(JS / "series.js"),
+    )
     assert shown == [{"sonarr": "", "ids": [100]}]
 
 
 def test_superseded_library_load_does_not_ask_for_the_main_library():
-    asked = node(r"""
+    asked = node(
+        r"""
 const s = { tvdbId: 1, id: 10, title: "Show" }, asked = [];
 const wait = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 const ctx = { savedSonarr: (name) => name, S: { sonarrsOf: { 1: [{ name: "4K", id: 9 }] }, config: { series: {} } }, current: s, epSonarr: "4K", epSonarrOf: 1, mainKeys: null, epAvailRaw: null, picked: new Set(),
@@ -96,12 +111,15 @@ vm.runInContext("let epSeq = 0;" + grab("loadEpisodes"), ctx);
   await Promise.allSettled([slow, ctx.loadEpisodes(s)]);
   console.log(JSON.stringify(asked.filter((p) => p.startsWith("/api/series/"))));
 })();
-""", str(JS / "series.js"))
+""",
+        str(JS / "series.js"),
+    )
     assert asked == ["/api/series/9/episodes", "/api/series/10/episodes"]
 
 
 def test_episodes_error_of_a_library_switched_away_from_is_not_drawn():
-    shown = node(r"""
+    shown = node(
+        r"""
 const s = { tvdbId: 1, id: 10, title: "Show" }, errors = [];
 const wait = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 const ctx = { savedSonarr: (name) => name, S: { sonarrsOf: { 1: [{ name: "4K", id: 9 }] }, config: { series: {} } }, current: s, epSonarr: "4K", epSonarrOf: 1, mainKeys: null, epAvailRaw: null, picked: new Set(),
@@ -116,13 +134,16 @@ vm.runInContext("let epSeq = 0;" + grab("loadEpisodes"), ctx);
   await Promise.allSettled([slow, ctx.loadEpisodes(s)]);
   console.log(JSON.stringify(errors));
 })();
-""", str(JS / "series.js"))
+""",
+        str(JS / "series.js"),
+    )
     assert shown == []
 
 
 @pytest.mark.parametrize("library", ["", "4K"])
 def test_downloading_marker_only_for_the_open_library(library):
-    shown = node(r"""
+    shown = node(
+        r"""
 const s = { tvdbId: 1, id: 10 }, library = process.argv[2];
 const card = (episodeId, instance) => ({ id: `r${episodeId}`, tvdbId: 1, episodeId, outcome: "running", instance });
 const ctx = { current: s, epSonarr: library, epBusy: new Map(), epBusyTimer: null, picked: new Set(), document: { hidden: false },
@@ -130,7 +151,10 @@ const ctx = { current: s, epSonarr: library, epBusy: new Map(), epBusyTimer: nul
 vm.createContext(ctx);
 vm.runInContext(grab("refreshEpBusy"), ctx);
 ctx.refreshEpBusy(s).then(() => console.log(JSON.stringify([...ctx.epBusy.keys()])));
-""", str(JS / "series.js"), library)
+""",
+        str(JS / "series.js"),
+        library,
+    )
     assert shown == ([1] if library == "" else [2])
 
 
@@ -188,9 +212,14 @@ const goText = () => find(draws[draws.length - 1], (n) => n.className === "btn p
 """
 
 
-@pytest.mark.parametrize("pane, count", [("missing", "Download the 2"), ("upgrades", "Replace the 2 selected")])
+@pytest.mark.parametrize(
+    "pane, count",
+    [("missing", "Download the 2"), ("upgrades", "Replace the 2 selected")],
+)
 def test_list_pane_shows_the_newest_request_not_the_slowest(pane, count):
-    assert node(LIST_PANES, str(JS / "activity.js"), pane, "overtaken") == {"shown": count}
+    assert node(LIST_PANES, str(JS / "activity.js"), pane, "overtaken") == {
+        "shown": count
+    }
 
 
 @pytest.mark.parametrize("pane", ["missing", "upgrades"])
@@ -199,7 +228,9 @@ def test_list_pane_buttons_send_the_sonarr_the_list_is_for(pane):
 
 
 def test_cached_upgrades_list_checks_the_library_it_shows():
-    assert node(LIST_PANES, str(JS / "activity.js"), "upgrades", "check") == {"sent": ["A"]}
+    assert node(LIST_PANES, str(JS / "activity.js"), "upgrades", "check") == {
+        "sent": ["A"]
+    }
 
 
 # Runs the page's real "Test this series" click with the probe's answers released by hand.
@@ -219,7 +250,9 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 
 def test_probe_answer_of_a_series_closed_meanwhile_is_not_drawn():
-    shown = node(PROBE + r"""
+    shown = node(
+        PROBE
+        + r"""
 (async () => {
   const first = click();  // series A is tested, then B is opened
   ctx.current = B;
@@ -227,12 +260,16 @@ def test_probe_answer_of_a_series_closed_meanwhile_is_not_drawn():
   await first;
   console.log(JSON.stringify({ drawnInB: drawn.filter(([sel, n]) => sel === "#d-probe-out" && n > 0), button: nodes["#d-probe"].ariaDisabled }));
 })();
-""", str(JS / "settings-services.js"))
+""",
+        str(JS / "settings-services.js"),
+    )
     assert shown["drawnInB"] == []
 
 
 def test_probe_failure_of_a_series_closed_meanwhile_is_not_drawn():
-    shown = node(PROBE + r"""
+    shown = node(
+        PROBE
+        + r"""
 (async () => {
   const first = click();
   ctx.current = B;
@@ -240,12 +277,16 @@ def test_probe_failure_of_a_series_closed_meanwhile_is_not_drawn():
   await first;
   console.log(JSON.stringify({ state: drawn.filter(([sel, n]) => sel === "#d-probe-state" && n > 0).length }));
 })();
-""", str(JS / "settings-services.js"))
+""",
+        str(JS / "settings-services.js"),
+    )
     assert shown == {"state": 1}  # only A's "Asking the service…"
 
 
 def test_probe_ending_in_a_closed_series_leaves_the_open_one_testing():
-    shown = node(PROBE + r"""
+    shown = node(
+        PROBE
+        + r"""
 (async () => {
   const first = click();
   ctx.current = B;
@@ -258,12 +299,16 @@ def test_probe_ending_in_a_closed_series_leaves_the_open_one_testing():
   await second;
   console.log(JSON.stringify({ whileBTests, afterwards: nodes["#d-probe"].ariaDisabled }));
 })();
-""", str(JS / "settings-services.js"))
+""",
+        str(JS / "settings-services.js"),
+    )
     assert shown == {"whileBTests": "true", "afterwards": None}
 
 
 def test_reopening_the_same_series_ignores_the_earlier_test():
-    shown = node(PROBE + r"""
+    shown = node(
+        PROBE
+        + r"""
 (async () => {
   const first = click();  // A is tested, closed and opened again: the same object, its button enabled
   nodes["#d-probe"].ariaDisabled = null;
@@ -278,25 +323,31 @@ def test_reopening_the_same_series_ignores_the_earlier_test():
   await first;
   console.log(JSON.stringify({ afterNewer, drawnByOlder: drawn.filter(([sel, n]) => sel === "#d-probe-out" && n > 0), button: nodes["#d-probe"].ariaDisabled }));
 })();
-""", str(JS / "settings-services.js"))
+""",
+        str(JS / "settings-services.js"),
+    )
     assert shown == {"afterNewer": None, "drawnByOlder": [], "button": "true"}
 
 
 def test_opening_a_series_enables_its_test_button():
-    shown = node(r"""
+    shown = node(
+        r"""
 const button = { ariaDisabled: "true", removeAttribute() { this.ariaDisabled = null; } };
 const box = { replaceChildren() {}, textContent: "", hidden: false };
 const ctx = { current: null, $: (sel) => (sel === "#d-probe" ? button : box), showReleaseSeen() {}, S: { health: {}, config: { series: {} } }, el: () => ({}), drawerPushed: false, drawerTab: "", navigate() {} };
 vm.createContext(ctx);
 vm.runInContext(grab("openDrawer"), ctx);
 ctx.openDrawer({ tvdbId: 2 }, "episodes", true).catch(() => {}).then(() => console.log(JSON.stringify({ ariaDisabled: button.ariaDisabled })));  // later steps need the whole page: only the first lines matter
-""", str(JS / "core.js"))
+""",
+        str(JS / "core.js"),
+    )
     assert shown == {"ariaDisabled": None}
 
 
 @pytest.mark.parametrize("slow_answer", ["not found", "error"])
 def test_library_check_shows_the_newest_path_not_the_slowest(slow_answer):
-    shown = node(r"""
+    shown = node(
+        r"""
 const slowAnswer = process.argv[2], timers = [];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const say = { className: "", textContent: "", replaceChildren(...kids) { this.textContent = kids.join(""); } };
@@ -317,14 +368,25 @@ vm.runInContext("let libSeq = 0;" + grab("checkLibrary"), ctx);
   await timers[1]();
   console.log(JSON.stringify({ meanwhile, text: say.textContent, className: say.className, roots: ctx.libRoots }));
 })();
-""", str(JS / "quality.js"), slow_answer)
-    assert shown == {"meanwhile": "Looking for one of your episode files…", "text": "DownStream reads Sonarr's library: /mnt/tv", "className": "lib-check ok", "roots": ["/mnt/tv"]}
+""",
+        str(JS / "quality.js"),
+        slow_answer,
+    )
+    assert shown == {
+        "meanwhile": "Looking for one of your episode files…",
+        "text": "DownStream reads Sonarr's library: /mnt/tv",
+        "className": "lib-check ok",
+        "roots": ["/mnt/tv"],
+    }
 
 
-@pytest.mark.parametrize("view, key", [("week", "2026-11-09+7"), ("month", "2026-10-26+42")])
+@pytest.mark.parametrize(
+    "view, key", [("week", "2026-11-09+7"), ("month", "2026-10-26+42")]
+)
 @pytest.mark.parametrize("loaded", [False, True])
 def test_logos_redraw_the_schedule_only_once_its_range_has_loaded(view, key, loaded):
-    shown = node(r"""
+    shown = node(
+        r"""
 const [view, key, loaded] = [process.argv[2], process.argv[3], process.argv[4] === "true"];
 const redraws = [];
 const ctx = { networksById: {}, S: { series: [{ tvdbId: 1, tmdbId: 7 }] }, api: async () => ({ 7: { providers: [] } }),
@@ -333,12 +395,18 @@ const ctx = { networksById: {}, S: { series: [{ tvdbId: 1, tmdbId: 7 }] }, api: 
 vm.createContext(ctx);
 vm.runInContext([grab("renderCalendar"), grab("fetchNetworks")].join("\n"), ctx);
 ctx.fetchNetworks([{ tvdbId: 1 }]).then(() => console.log(JSON.stringify({ redraws, logos: Object.keys(ctx.networksById) })));
-""", str(JS / "schedule.js"), view, key, str(loaded).lower())
+""",
+        str(JS / "schedule.js"),
+        view,
+        key,
+        str(loaded).lower(),
+    )
     assert shown == {"redraws": [view] if loaded else [], "logos": ["7"]}
 
 
 def test_reopening_suggest_services_stops_the_previous_run():
-    shown = node(r"""
+    shown = node(
+        r"""
 const progress = [], asked = [];
 let release; const gate = new Promise((resolve) => { release = resolve; });
 const boxes = {};
@@ -355,7 +423,9 @@ vm.runInContext("let bulkRun = 0;" + grab("openBulk"), ctx);
   await Promise.all([first, second]);
   console.log(JSON.stringify({ asked: asked.length, progress }));
 })();
-""", str(JS / "settings-services.js"))
+""",
+        str(JS / "settings-services.js"),
+    )
     assert shown == {"asked": 6, "progress": [f"Checked {n} of 4" for n in range(1, 5)]}
 
 
@@ -366,7 +436,8 @@ def test_list_panes_wait_as_long_as_the_server_does_for_sonarr(pane):
 
 
 def test_episode_list_waits_as_long_as_the_server_does_for_sonarr():
-    shown = node(r"""
+    shown = node(
+        r"""
 const s = { tvdbId: 1, id: 10, title: "Show" }, waits = [];
 const ctx = { savedSonarr: (name) => name, S: { sonarrsOf: { 1: [{ name: "4K", id: 9 }] }, config: { series: {} } }, current: s, epSonarr: "4K", epSonarrOf: 1, mainKeys: null, epAvailRaw: null, picked: new Set(),
   $: () => ({ replaceChildren() {} }), loading: () => null, failed: () => null, updateEpBar() {}, refreshEpBusy() {}, sxxOf: () => "S01E01",
@@ -374,12 +445,15 @@ const ctx = { savedSonarr: (name) => name, S: { sonarrsOf: { 1: [{ name: "4K", i
 vm.createContext(ctx);
 vm.runInContext("let epSeq = 0;" + grab("loadEpisodes"), ctx);
 ctx.loadEpisodes(s).catch(() => {}).then(() => console.log(JSON.stringify({ waits })));
-""", str(JS / "series.js"))
+""",
+        str(JS / "series.js"),
+    )
     assert shown == {"waits": [130, 130]}
 
 
 def test_series_search_waits_as_long_as_the_server_does():
-    shown = node(r"""
+    shown = node(
+        r"""
 const waits = [], s = { tvdbId: 1 };
 const field = { value: "Show", hidden: false, replaceChildren() {} };
 const ctx = { current: s, S: { config: { series: { 1: { service: "X" } } } }, $: () => field, el: () => ({}), loading: () => null, svcName: (t) => t,
@@ -387,12 +461,15 @@ const ctx = { current: s, S: { config: { series: { 1: { service: "X" } } } }, $:
 vm.createContext(ctx);
 const click = vm.runInContext(src.match(/\$\("#d-find-go"\)\.onclick = (async \(\) => \{[\s\S]*?\n\});/)[1], ctx);
 click().then(() => console.log(JSON.stringify({ waits })));
-""", str(JS / "core.js"))
+""",
+        str(JS / "core.js"),
+    )
     assert shown == {"waits": [70]}
 
 
 def test_coming_back_to_the_tab_does_not_stream_an_old_run_into_the_serve_log():
-    shown = node(r"""
+    shown = node(
+        r"""
 const jsDir = process.argv[2], sockets = [], written = [];
 class FakeSocket { constructor(url) { this.url = url; sockets.push(this); } close() {} }
 class FakeTerminal { loadAddon() {} open() {} reset() {} resize() {} write(t) { written.push(typeof t === "string" ? t : "output"); } }
@@ -414,5 +491,8 @@ vm.runInContext(`document.addEventListener("visibilitychange", ${read(jsDir + "/
   hidden = false; onVisibility();
   console.log(JSON.stringify(sockets.map((s) => s.url.split("?")[1])));
 })();
-""", str(JS / "attempts.js"), str(JS))
+""",
+        str(JS / "attempts.js"),
+        str(JS),
+    )
     assert shown == ["run=1"]

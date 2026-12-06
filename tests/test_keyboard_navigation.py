@@ -1,4 +1,5 @@
 """Escape, focus return and page titles: the page's own functions run in Node with only the globals they reach named."""
+
 import json
 import re
 import shutil
@@ -24,13 +25,16 @@ const grab = (src, re) => { const m = src.match(re); if (!m) throw Error(`not in
 def node(body, *args):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", PRELUDE + body, "--", *args], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", PRELUDE + body, "--", *args], capture_output=True, text=True
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
 
 def test_escape_with_unsaved_changes_opens_the_question_and_keeps_it_open():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 let handler = null, closed = 0, prevented = 0, drawerOpen = true, dialogOpen = false;
 const ctx = sandbox({
@@ -45,14 +49,22 @@ const out = { escape: press("Escape"), other: press("a") };
 dialogOpen = true; out.insideDialog = press("Escape");
 dialogOpen = false; drawerOpen = false; out.drawerShut = press("Escape");
 console.log(JSON.stringify(out));
-""", str(JS / "series.js"))
+""",
+        str(JS / "series.js"),
+    )
     # the Escape that opens the question must not also cancel it: the browser's own handling is stopped
-    assert shown == {"escape": [1, 1], "other": [0, 0], "insideDialog": [0, 0], "drawerShut": [1, 0]}
+    assert shown == {
+        "escape": [1, 1],
+        "other": [0, 0],
+        "insideDialog": [0, 0],
+        "drawerShut": [1, 0],
+    }
 
 
 @pytest.mark.parametrize("dismiss", ["Escape", "outside click"])
 def test_open_episode_subtitles_dismiss_before_the_drawer(dismiss):
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]), dismiss = process.argv[2];
 const listeners = {}, outside = {}, inside = {}, chipText = {};
 let focus = "elsewhere", closed = 0;
@@ -85,17 +97,31 @@ pressEscape(true);  // the key still held: its repeats leave the drawer open
 const heldOpen = closed === 0;
 pressEscape();
 console.log(JSON.stringify({ insideClicks, dismissed, heldOpen, drawerClosesNext: closed === 1 }));
-""", str(JS / "series.js"), dismiss)
+""",
+        str(JS / "series.js"),
+        dismiss,
+    )
     assert shown == {
-        "insideClicks": {"hidden": False, "expanded": "true", "focus": "elsewhere", "closed": 0},
-        "dismissed": {"hidden": True, "expanded": "false", "focus": "chip" if dismiss == "Escape" else "elsewhere", "closed": 0},
+        "insideClicks": {
+            "hidden": False,
+            "expanded": "true",
+            "focus": "elsewhere",
+            "closed": 0,
+        },
+        "dismissed": {
+            "hidden": True,
+            "expanded": "false",
+            "focus": "chip" if dismiss == "Escape" else "elsewhere",
+            "closed": 0,
+        },
         "heldOpen": True,
         "drawerClosesNext": True,
     }
 
 
 def test_closing_a_series_opened_from_a_schedule_card_returns_to_that_card_after_a_redraw():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const focused = [];
 const seen = { isConnected: true, getClientRects: () => [{}] };
@@ -109,7 +135,9 @@ const ctx = sandbox({ document: {
 vm.runInContext(grab(src, /^function returnFocus\(.*?^\}/ms), ctx);
 const back = (...args) => { focused.length = 0; ctx.returnFocus(...args); return focused[0]; };
 console.log(JSON.stringify({ byKey: back(goneOpener, 7, "false|7|S01E04"), noKey: back(goneOpener, 7), unknownKey: back(goneOpener, 7, "true|7|S01E04") }));
-""", str(JS / "core.js"))
+""",
+        str(JS / "core.js"),
+    )
     assert shown == {"byKey": "card", "noKey": "tab", "unknownKey": "tab"}
 
 
@@ -120,7 +148,8 @@ def test_a_series_opened_from_a_card_remembers_which_card():
 
 
 def test_the_tab_title_names_the_page_a_series_or_a_settings_section_in_the_pages_language():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const seen = [];
 const doc = { title: "DownStream", body: { classList: { contains: () => doc.gated } } };
@@ -140,24 +169,38 @@ doc.gated = true; doc.title = "Welcome";
 out.gated = titleFor({ current: null });
 out.asked = seen.slice(-3);
 console.log(JSON.stringify(out));
-""", str(JS / "navigation.js"))
+""",
+        str(JS / "navigation.js"),
+    )
     assert shown == {
-        "schedule": "Schedule · DownStream", "series": "Series · DownStream", "log": "Activity · DownStream",
-        "yaml": "unshackle.yaml · DownStream", "settingsList": "Settings · DownStream",
-        "section": "Settings: Sonarr · DownStream", "aSeries": "Abbott Elementary · DownStream",
-        "gated": "Welcome", "asked": ["Settings · DownStream", "Settings: Sonarr · DownStream", "Abbott Elementary · DownStream"],
+        "schedule": "Schedule · DownStream",
+        "series": "Series · DownStream",
+        "log": "Activity · DownStream",
+        "yaml": "unshackle.yaml · DownStream",
+        "settingsList": "Settings · DownStream",
+        "section": "Settings: Sonarr · DownStream",
+        "aSeries": "Abbott Elementary · DownStream",
+        "gated": "Welcome",
+        "asked": [
+            "Settings · DownStream",
+            "Settings: Sonarr · DownStream",
+            "Abbott Elementary · DownStream",
+        ],
     }
 
 
 def test_every_route_change_updates_the_title():
     nav, core = (JS / "navigation.js").read_text(), (JS / "core.js").read_text()
-    assert len(re.findall(r"\bupdateTitle\(\)", nav)) >= 5  # the tab, a section, back to the list, the route, itself
+    assert (
+        len(re.findall(r"\bupdateTitle\(\)", nav)) >= 5
+    )  # the tab, a section, back to the list, the route, itself
     assert core.count("updateTitle();") == 2  # a series opened, a series closed
     assert "document.title" in (JS / "setup.js").read_text()  # each setup step
 
 
 def test_the_find_on_a_service_button_says_whether_its_results_are_shown_and_how_many():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const nodes = {};
 const make = (id) => (nodes[id] ??= { id, hidden: true, textContent: "", attrs: {}, value: "Show", children: [],
@@ -177,11 +220,20 @@ vm.runInContext(grab(src, /^function showFind\(.*?^\}/ms) + "\n" + grab(src, /\$
   out.count = nodes["d-find-count"].textContent;
   console.log(JSON.stringify(out));
 })();
-""", str(JS / "core.js"))
-    assert shown == {"open": [False, "true"], "shut": [True, "false"], "count": "Results on HULU: 2"}
+""",
+        str(JS / "core.js"),
+    )
+    assert shown == {
+        "open": [False, "true"],
+        "shut": [True, "false"],
+        "count": "Results on HULU: 2",
+    }
     page = (STATIC / "index.html").read_text()
     assert re.search(r'<div class="sr-only" id="d-find-count" role="status">', page)
-    assert re.search(r'id="d-find-open" type="button" aria-expanded="false" aria-controls="d-find"', page)
+    assert re.search(
+        r'id="d-find-open" type="button" aria-expanded="false" aria-controls="d-find"',
+        page,
+    )
 
 
 def test_the_yaml_editor_says_how_to_leave_it():
@@ -191,7 +243,8 @@ def test_the_yaml_editor_says_how_to_leave_it():
 
 
 def test_the_title_follows_the_phone_settings_list_and_a_series_without_a_title():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const doc = { title: "Settings: Sonarr · DownStream", body: { classList: { contains: () => false } }, querySelector: () => null, querySelectorAll: () => [] };
 const ctx = sandbox({
@@ -205,5 +258,12 @@ ctx.showTab("settings");  // Settings tapped on a phone while a section was open
 const out = { list: doc.title };
 for (const title of [undefined, "", "  "]) { ctx.current = { title }; ctx.currentTab = "series"; ctx.updateTitle(); out[JSON.stringify(title ?? null)] = doc.title; }
 console.log(JSON.stringify(out));
-""", str(JS / "navigation.js"))
-    assert shown == {"list": "Settings · DownStream", "null": "Series · DownStream", '""': "Series · DownStream", '"  "': "Series · DownStream"}
+""",
+        str(JS / "navigation.js"),
+    )
+    assert shown == {
+        "list": "Settings · DownStream",
+        "null": "Series · DownStream",
+        '""': "Series · DownStream",
+        '"  "': "Series · DownStream",
+    }

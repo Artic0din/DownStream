@@ -1,4 +1,5 @@
 """Settings holds its place while it loads: what is under a list, a status or a hint stays put when they come in."""
+
 import re
 from pathlib import Path
 
@@ -17,34 +18,51 @@ def selectors(group):
     out = []
     for part in re.split(r",(?![^()]*\))", group):
         m = re.fullmatch(r"\s*(.*?):is\(([^()]*)\)(.*?)\s*", part)
-        out += [f"{m[1]}{name.strip()}{m[3]}" for name in m[2].split(",")] if m else [part.strip()]
+        out += (
+            [f"{m[1]}{name.strip()}{m[3]}" for name in m[2].split(",")]
+            if m
+            else [part.strip()]
+        )
     return out
 
 
 def rules(selector, css=CSS):
     """The declarations of every rule naming `selector`, in the order the browser applies them."""
-    return [body for group, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css) if selector in selectors(group)]
+    return [
+        body
+        for group, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        if selector in selectors(group)
+    ]
 
 
 def phone_rules(selector):
-    return [body for inner in re.findall(r"@media \(max-width: 700px\) \{((?:[^{}]|\{[^{}]*\})*)\}", CSS)
-            for body in rules(selector, inner)]
+    return [
+        body
+        for inner in re.findall(
+            r"@media \(max-width: 700px\) \{((?:[^{}]|\{[^{}]*\})*)\}", CSS
+        )
+        for body in rules(selector, inner)
+    ]
 
 
-@pytest.mark.parametrize("region, script, loader", [
-    ("sv-list", "services.js", "async function loadServices("),
-    ("u-status", "settings-services.js", "async function loadUnshackleStatus("),
-    ("cdm-list", None, None),
-])
+@pytest.mark.parametrize(
+    "region, script, loader",
+    [
+        ("sv-list", "services.js", "async function loadServices("),
+        ("u-status", "settings-services.js", "async function loadUnshackleStatus("),
+        ("cdm-list", None, None),
+    ],
+)
 def test_a_loading_region_says_so_from_the_first_paint(region, script, loader):
     """Empty until its data came, then a line, then the list: everything under it moved twice."""
     found = re.search(rf'id="{region}"[^>]*>{LOADING}', PAGE)
     assert found, f"#{region} starts empty"
     if script:  # the script's own loading line is the same one, and does not replace an existing loading element
         source = (JS / script).read_text()
-        body = source[source.index(loader):]
-        assert f'loading("{found[1]}")' in body[:body.index("\n}\n")]
-        kept = node(r"""
+        body = source[source.index(loader) :]
+        assert f'loading("{found[1]}")' in body[: body.index("\n}\n")]
+        kept = node(
+            r"""
 const src = fs.readFileSync(process.argv[1], "utf8");
 const fnName = process.argv[2], sel = process.argv[3];
 const pick = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
@@ -61,20 +79,44 @@ vm.createContext(ctx);
 vm.runInContext(`let servicesDrawn = "", servicesCookies = null, unshackleDrawn = false;\n${pick(fnName)}`, ctx);
 ctx[fnName]();
 console.log(JSON.stringify(replaced));
-""", str(JS / script), loader.split()[-1].rstrip("("), f"#{region}")
+""",
+            str(JS / script),
+            loader.split()[-1].rstrip("("),
+            f"#{region}",
+        )
         assert kept == 0
 
 
-@pytest.mark.parametrize("selector, least", [
-    ("#sv-list > .loading", 37.5),               # it starts about 300px down a 900px window: what is under it stays out of sight until the list comes
-    ("#cdm-list > .loading", 37.5),              # the same room for the devices, under the services
-    ("#u-status > .loading.loading-hold", 15),   # Unshackle's queue, maintenance and tools: about 300px wide open, initial load only
-])
+@pytest.mark.parametrize(
+    "selector, least",
+    [
+        (
+            "#sv-list > .loading",
+            37.5,
+        ),  # it starts about 300px down a 900px window: what is under it stays out of sight until the list comes
+        (
+            "#cdm-list > .loading",
+            37.5,
+        ),  # the same room for the devices, under the services
+        (
+            "#u-status > .loading.loading-hold",
+            15,
+        ),  # Unshackle's queue, maintenance and tools: about 300px wide open, initial load only
+    ],
+)
 def test_a_loading_region_keeps_grey_rows_as_tall_as_what_comes(selector, least):
-    assert any("flex-wrap: wrap" in body for body in rules(selector))  # the rows under the status, not beside it
+    assert any(
+        "flex-wrap: wrap" in body for body in rules(selector)
+    )  # the rows under the status, not beside it
     rows = rules(f"{selector}::after")
-    assert any('content: ""' in body for body in rows) and any("var(--well)" in body for body in rows)  # the wall's skeleton grey
-    heights = [float(h) for body in rows for h in re.findall(r"(?<![\w-])height: ([\d.]+)rem", body)]
+    assert any('content: ""' in body for body in rows) and any(
+        "var(--well)" in body for body in rows
+    )  # the wall's skeleton grey
+    heights = [
+        float(h)
+        for body in rows
+        for h in re.findall(r"(?<![\w-])height: ([\d.]+)rem", body)
+    ]
     assert heights and heights[-1] >= least
 
 
@@ -82,9 +124,15 @@ def test_failed_lists_keep_their_place_and_unshackle_restart_does_not_reopen_ske
     """503/empty lists keep height steady at the top; Unshackle full-status recovery retries until tools render, preserves caps, and never lets a stale health 503 overwrite Restarting."""
     for region in ("#sv-list", "#cdm-list"):
         decls = rules(f"{region}:has(> :is(.failed, .muted))")
-        assert any("min-height: 40rem" in body and "align-content: start" in body and "align-items: start" in body for body in decls)
+        assert any(
+            "min-height: 40rem" in body
+            and "align-content: start" in body
+            and "align-items: start" in body
+            for body in decls
+        )
     assert not rules("#u-status > .loading::after")
-    result = node(r"""
+    result = node(
+        r"""
 const src = fs.readFileSync(process.argv[1], "utf8");
 const sched = fs.readFileSync(process.argv[2], "utf8");
 const pick = (text, name) => text.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
@@ -241,14 +289,21 @@ vm.runInContext(
     keptCapsAfterOutage,
   }));
 })();
-""", str(JS / "settings-services.js"), str(JS / "schedule.js"))
+""",
+        str(JS / "settings-services.js"),
+        str(JS / "schedule.js"),
+    )
     assert result == {
         "initialError": "unshackle serve is unreachable",
         "toolsHydrated": True,
         "capsPreserved": True,
         "recoveredFromDown": True,
         "keptRestarting": True,
-        "restartSequence": ["Restarting Unshackle…", "Checking Unshackle…", "unshackle serve is unreachable"],
+        "restartSequence": [
+            "Restarting Unshackle…",
+            "Checking Unshackle…",
+            "unshackle serve is unreachable",
+        ],
         "partialCalls": ["/api/status?full=1"],
         "partialClearedSkeleton": True,
         "hydratedAfterPartial": True,
@@ -258,7 +313,8 @@ vm.runInContext(
 
 def test_services_growth_keeps_devices_anchored_when_deep_linked():
     """When Services expands above an in-view Devices section, scrollBy compensates synchronously before paint."""
-    result = node(r"""
+    result = node(
+        r"""
 const src = fs.readFileSync(process.argv[1], "utf8");
 const pick = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
 let cdmTop = 118;
@@ -286,34 +342,51 @@ vm.createContext(ctx);
 vm.runInContext(`let servicesCookies = null, servicesDrawn = "", servicesAsked = 0;\n${pick("renderServices")}`, ctx);
 ctx.renderServices();
 console.log(JSON.stringify(scrolled));
-""", str(JS / "services.js"))
+""",
+        str(JS / "services.js"),
+    )
     assert result == [{"top": 2273}]
 
 
 def test_the_loading_rows_pulse_like_the_walls_and_stand_still_for_reduced_motion():
-    assert any("animation: skel " in body for body in rules("#sv-list > .loading::after"))
-    still = re.findall(r"@media \(prefers-reduced-motion: reduce\) \{ ([^{]+)\{[^}]*animation: none", CSS)
-    assert any({"::after", "#sv-list > .loading::after"} & set(selectors(group)) for group in still)
+    assert any(
+        "animation: skel " in body for body in rules("#sv-list > .loading::after")
+    )
+    still = re.findall(
+        r"@media \(prefers-reduced-motion: reduce\) \{ ([^{]+)\{[^}]*animation: none",
+        CSS,
+    )
+    assert any(
+        {"::after", "#sv-list > .loading::after"} & set(selectors(group))
+        for group in still
+    )
 
 
 def test_the_tmdb_key_help_is_on_the_page_before_the_settings_come():
     """Static help, drawn only with the settings: it grew from nothing and pushed the cards under it down."""
-    drawn = node(r"""
+    drawn = node(
+        r"""
 const hints = [];
 const ctx = sandbox({ setInterval: () => 0, setTimeout: () => 0, tmdbHint: () => ["the hint"],
   $: (sel) => (sel === "#tmdb-hint" ? { replaceChildren: (...kids) => hints.push(kids) } : any) });
 vm.runInContext(read(process.argv[1]), ctx);
 console.log(JSON.stringify(hints));
-""", str(JS / "settings-options.js"))
+""",
+        str(JS / "settings-options.js"),
+    )
     assert drawn == [["the hint"]]
 
 
 def test_a_subsections_address_line_is_held_before_it_is_filled():
     """Sonarr's and Unshackle's addresses, the cookies and CDM folders: written once the settings come."""
-    assert re.findall(r'<div class="sx-id"><h3>[^<]+</h3><p id="([\w-]+)"></p>', PAGE) == ["sx-where", "ux-where", "sv-folder", "cdm-folder"]
+    assert re.findall(
+        r'<div class="sx-id"><h3>[^<]+</h3><p id="([\w-]+)"></p>', PAGE
+    ) == ["sx-where", "ux-where", "sv-folder", "cdm-folder"]
     assert any("min-height: 1lh" in body for body in rules(".sx-id p"))
 
 
 def test_on_a_phone_a_subsections_state_has_a_row_of_its_own():
     """Beside the title while it said Checking…, under it once its longer answer came: it moved, and the cards under it."""
-    assert any("flex-basis: 100%" in body for body in phone_rules(".sx-subhead .sx-state"))
+    assert any(
+        "flex-basis: 100%" in body for body in phone_rules(".sx-subhead .sx-state")
+    )

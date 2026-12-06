@@ -17,7 +17,9 @@ KEY = re.compile(r"^`([A-Za-z_][A-Za-z0-9_]*)`$")
 
 def plain(text: str) -> str:
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
-    text = text.replace("`", "").replace("**", "").replace("*", "").replace("&nbsp;", " ")
+    text = (
+        text.replace("`", "").replace("**", "").replace("*", "").replace("&nbsp;", " ")
+    )
     text = re.sub(r"\s+", " ", text).strip()
     first = re.match(r"(.+?\.)(\s|$)", text)
     return (first.group(1) if first else text)[:240]
@@ -50,8 +52,10 @@ def read_docs(folder: Path) -> dict:
                     section = k.group(1) if k else None
                     if section:
                         entry = keys.setdefault(section, {})
-                        entry["info"] = first_paragraph(lines[i + 1:i + 30])
-                        typ = re.search(r"\*\*Type:\*\* `([^`]+)`", "\n".join(lines[i + 1:i + 4]))
+                        entry["info"] = first_paragraph(lines[i + 1 : i + 30])
+                        typ = re.search(
+                            r"\*\*Type:\*\* `([^`]+)`", "\n".join(lines[i + 1 : i + 4])
+                        )
                         if typ:
                             entry["type"] = typ.group(1)
                 columns = None
@@ -71,7 +75,9 @@ def read_docs(folder: Path) -> dict:
             typ = row.get("type", "").replace("`", "")
             entry = {"info": info, **({"type": typ} if typ else {})}
             if section:
-                keys.setdefault(section, {}).setdefault("keys", {}).setdefault(k.group(1), entry)
+                keys.setdefault(section, {}).setdefault("keys", {}).setdefault(
+                    k.group(1), entry
+                )
             elif k.group(1) in known:
                 keys.setdefault(k.group(1), {}).update(entry)
     return keys
@@ -82,8 +88,15 @@ if __name__ == "__main__":
     source = (root / "unshackle/core/config.py").read_text()
     known = set(re.findall(r'kwargs\.get\("([a-z_]+)"', source)) | {"network"}
     keys = read_docs(root / "docs/reference/configuration")
-    keys.get("key_vaults", {}).pop("keys", None)  # its table lists vault types, not keys
+    keys.get("key_vaults", {}).pop(
+        "keys", None
+    )  # its table lists vault types, not keys
     catalog = {k: keys.get(k, {}) for k in sorted(known | set(keys))}
-    out = Path(__file__).resolve().parent.parent / "unshacklarr/static/unshackle-keys.json"
+    out = (
+        Path(__file__).resolve().parent.parent
+        / "unshacklarr/static/unshackle-keys.json"
+    )
     out.write_text(json.dumps(catalog, indent=1, sort_keys=True) + "\n")
-    print(f"{len(catalog)} keys, {sum(len(v.get('keys', {})) for v in catalog.values())} sub-keys -> {out}")
+    print(
+        f"{len(catalog)} keys, {sum(len(v.get('keys', {})) for v in catalog.values())} sub-keys -> {out}"
+    )

@@ -1,4 +1,5 @@
 """Activity's Stats and Waiting in downloads panes draw only their own answer; the output terminal says when it cannot connect."""
+
 import json
 import re
 import shutil
@@ -79,7 +80,9 @@ console.log(JSON.stringify(written));
 def node(script, *args):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", script, "--", *args], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", script, "--", *args], capture_output=True, text=True
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -246,14 +249,23 @@ vm.runInContext(`let picked_run;\n` +
 """
 
 
-@pytest.mark.parametrize(("target", "sonarr"), [("", {}), ("4K", {"sonarr": "4K Saved"})])
+@pytest.mark.parametrize(
+    ("target", "sonarr"), [("", {}), ("4K", {"sonarr": "4K Saved"})]
+)
 def test_catch_up_row_download_uses_same_sonarr_as_bulk(target, sonarr):
     row = node(ACTIVITY_ACTIONS, str(JS), "row", target)
     bulk = node(ACTIVITY_ACTIONS, str(JS), "bulk", target)
-    assert row["posts"] == [{"path": "/api/download", "body": {"episodeIds": [456], **sonarr}}]
-    assert bulk["posts"] == [{"path": "/api/download", "body": {"episodeIds": [123, 456], **sonarr}}]
+    assert row["posts"] == [
+        {"path": "/api/download", "body": {"episodeIds": [456], **sonarr}}
+    ]
+    assert bulk["posts"] == [
+        {"path": "/api/download", "body": {"episodeIds": [123, 456], **sonarr}}
+    ]
     assert row["chips"] == ["Netflix", "Disney+"]
-    assert row["buttons"] == [{"primary": False, "disabled": False, "native": False}, {"primary": False, "disabled": True, "native": False}]
+    assert row["buttons"] == [
+        {"primary": False, "disabled": False, "native": False},
+        {"primary": False, "disabled": True, "native": False},
+    ]
 
 
 @pytest.mark.parametrize("action", ["row", "bulk"])
@@ -298,56 +310,95 @@ def test_catch_up_can_retry_when_download_response_fails(failure):
     assert result["buttons"][1]["disabled"] is False
 
 
-@pytest.mark.parametrize(("order", "sent"), [("row-bulk", [[456], [123]]), ("bulk-row", [[123, 456]])])
+@pytest.mark.parametrize(
+    ("order", "sent"), [("row-bulk", [[456], [123]]), ("bulk-row", [[123, 456]])]
+)
 def test_catch_up_row_and_bulk_do_not_queue_the_same_episode(order, sent):
     result = node(ACTIVITY_ACTIONS, str(JS), order)
     assert [request["body"]["episodeIds"] for request in result["posts"]] == sent
-    assert all(b["disabled"] and not b["native"] for b in result["buttons"])  # held rows keep keyboard focus
+    assert all(
+        b["disabled"] and not b["native"] for b in result["buttons"]
+    )  # held rows keep keyboard focus
 
 
-@pytest.mark.parametrize(("classification", "primary", "opened", "fk"), [
-    ("classified", ["Fix sign-in"], [["DSNP", "secondary"]], "sign-in"),
-    ("live", ["Fix sign-in"], [["DSNP", "secondary"]], "sign-in"),
-    ("mixed", ["Retry 2 failed"], [["DSNP", "secondary"]], "sign-in"),
-    ("unclassified", ["Retry 2 failed"], [], None),
-])
-def test_failed_job_footer_offers_sign_in_only_for_classified_failure(classification, primary, opened, fk):
+@pytest.mark.parametrize(
+    ("classification", "primary", "opened", "fk"),
+    [
+        ("classified", ["Fix sign-in"], [["DSNP", "secondary"]], "sign-in"),
+        ("live", ["Fix sign-in"], [["DSNP", "secondary"]], "sign-in"),
+        ("mixed", ["Retry 2 failed"], [["DSNP", "secondary"]], "sign-in"),
+        ("unclassified", ["Retry 2 failed"], [], None),
+    ],
+)
+def test_failed_job_footer_offers_sign_in_only_for_classified_failure(
+    classification, primary, opened, fk
+):
     result = node(ACTIVITY_ACTIONS, str(JS), "job", classification)
     assert result == {"primary": primary, "opened": opened, "fk": fk}
 
 
-@pytest.mark.parametrize(("other", "summary", "primary"), [
-    ([], [], False),
-    (["404 Client Error: Not Found for url: https://example.test/three"], ["404 Not Found"], True),
-    (["HTTP 403: Forbidden"], ["403 Forbidden"], True),
-    (["503 Server Error: Service Unavailable for url: https://example.test/three", "Connection timed out"],
-     ["503 Service Unavailable", "Connection timed out"], True),
-])
-def test_job_summarizes_failure_reasons_and_keeps_episode_details(other, summary, primary):
-    raw = "451 Client Error: Unavailable for Legal Reason for url: https://example.test/"
-    causes = [f"AMZN through Unshackle: HTTP 422: An unexpected error occurred: {raw}manifest?ep=1 (ref a0e2e9)",
-              raw + "manifest?ep=2", *other]
+@pytest.mark.parametrize(
+    ("other", "summary", "primary"),
+    [
+        ([], [], False),
+        (
+            ["404 Client Error: Not Found for url: https://example.test/three"],
+            ["404 Not Found"],
+            True,
+        ),
+        (["HTTP 403: Forbidden"], ["403 Forbidden"], True),
+        (
+            [
+                "503 Server Error: Service Unavailable for url: https://example.test/three",
+                "Connection timed out",
+            ],
+            ["503 Service Unavailable", "Connection timed out"],
+            True,
+        ),
+    ],
+)
+def test_job_summarizes_failure_reasons_and_keeps_episode_details(
+    other, summary, primary
+):
+    raw = (
+        "451 Client Error: Unavailable for Legal Reason for url: https://example.test/"
+    )
+    causes = [
+        f"AMZN through Unshackle: HTTP 422: An unexpected error occurred: {raw}manifest?ep=1 (ref a0e2e9)",
+        raw + "manifest?ep=2",
+        *other,
+    ]
     result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps(causes))
     assert len(result["groups"]) == 1 + len(summary)
-    assert result["groups"][0].startswith("2 episodes: 451 Unavailable for Legal Reason")
+    assert result["groups"][0].startswith(
+        "2 episodes: 451 Unavailable for Legal Reason"
+    )
     if not other:
         assert result["groups"] == ["2 episodes: 451 Unavailable for Legal Reason"]
-        assert sum("451 Unavailable for Legal Reason" in text for text in result["folded"]) == 1
+        assert (
+            sum("451 Unavailable for Legal Reason" in text for text in result["folded"])
+            == 1
+        )
     assert all("https://" not in text for text in result["folded"])
     assert result["folded"].count("failed") == len(causes)
     assert causes[0] in result["expanded"]
-    assert all(group.startswith(f"1 episode: {reason}") for group, reason in zip(result["groups"][1:], summary))
+    assert all(
+        group.startswith(f"1 episode: {reason}")
+        for group, reason in zip(result["groups"][1:], summary)
+    )
     assert result["retry"] == f"Retry {len(causes)} failed"
     assert result["primary"] is primary
 
 
 def test_job_groups_same_status_by_provider_not_endpoint():
     raw = "403 Client Error: Forbidden for url: https://example.test/"
-    failures = [raw + "licence?request=first (ref abc123)",
-                raw + "licence?request=second (ref def456)",
-                raw + "episodes/first-episode/manifest.mpd?request=third",
-                raw + "episodes/second-episode/manifest.mpd?request=fourth",
-                {"service": "DSNP", "cause": raw + "episodes/third-episode/manifest.mpd"}]
+    failures = [
+        raw + "licence?request=first (ref abc123)",
+        raw + "licence?request=second (ref def456)",
+        raw + "episodes/first-episode/manifest.mpd?request=third",
+        raw + "episodes/second-episode/manifest.mpd?request=fourth",
+        {"service": "DSNP", "cause": raw + "episodes/third-episode/manifest.mpd"},
+    ]
     result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps(failures))
     assert result["groups"] == [
         "4 episodes: 403 Forbidden · AMZN (S01E01, S01E02, S01E03, S01E04)",
@@ -356,8 +407,10 @@ def test_job_groups_same_status_by_provider_not_endpoint():
 
 
 def test_job_groups_same_reason_across_operations_without_a_url():
-    causes = ["Amazon widevine licence HTTP 403: Denied (ref a0e2e9)",
-              "Manifest HTTP 403: Denied (ref b1e3f0)"]
+    causes = [
+        "Amazon widevine licence HTTP 403: Denied (ref a0e2e9)",
+        "Manifest HTTP 403: Denied (ref b1e3f0)",
+    ]
     result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps(causes))
     assert result["groups"] == ["2 episodes: 403 Denied"]
 
@@ -365,8 +418,11 @@ def test_job_groups_same_reason_across_operations_without_a_url():
 def test_job_groups_eleven_prime_451s_across_endpoints_but_keeps_403_separate():
     denied = "Amazon widevine licence HTTP 403: Denied"
     raw = "451 Client Error: Unavailable for Legal Reason for url: https://"
-    causes = [denied, *[raw + f"first.example/v1/playback?episode={i}" for i in range(10)],
-              raw + "second.example/v2/manifest.mpd"]
+    causes = [
+        denied,
+        *[raw + f"first.example/v1/playback?episode={i}" for i in range(10)],
+        raw + "second.example/v2/manifest.mpd",
+    ]
     result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps(causes))
     assert result["groups"] == [
         "1 episode: 403 Denied (S01E01)",
@@ -385,23 +441,36 @@ def test_job_groups_netflix_failures_with_different_or_truncated_references():
     truncated = prefix + "(E3-second-truncated-reference (ref def456)"
     cards = [{"service": "NF", "cause": cause} for cause in [complete, truncated]]
     result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps(cards))
-    assert result["groups"] == ["2 episodes: 400 Viewable not available - validation error."]
+    assert result["groups"] == [
+        "2 episodes: 400 Viewable not available - validation error."
+    ]
     assert complete in result["expanded"]
 
 
-@pytest.mark.parametrize("first_line", ["HTTP 451: Unavailable for Legal Reason",
-                                       "451 Client Error: Unavailable for Legal Reason"])
+@pytest.mark.parametrize(
+    "first_line",
+    [
+        "HTTP 451: Unavailable for Legal Reason",
+        "451 Client Error: Unavailable for Legal Reason",
+    ],
+)
 def test_job_parses_multiline_451_and_demotes_retry(first_line):
-    cause = f"\n  {first_line}\r\nTraceback from https://example.test/path?token=internal"
-    result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([cause, first_line]))
+    cause = (
+        f"\n  {first_line}\r\nTraceback from https://example.test/path?token=internal"
+    )
+    result = node(
+        ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([cause, first_line])
+    )
     assert result["groups"] == ["2 episodes: 451 Unavailable for Legal Reason"]
     assert result["primary"] is False
     assert cause in result["expanded"]
 
 
 def test_job_groups_multiline_causes_by_first_http_error():
-    causes = ["Provider request failed\nHTTP 451: Denied\nHTTP 403: Forbidden",
-              "Provider request failed\n503 Server Error: Service Unavailable"]
+    causes = [
+        "Provider request failed\nHTTP 451: Denied\nHTTP 403: Forbidden",
+        "Provider request failed\n503 Server Error: Service Unavailable",
+    ]
     result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps(causes))
     assert result["groups"] == [
         "1 episode: 451 Denied (S01E01)",
@@ -411,7 +480,9 @@ def test_job_groups_multiline_causes_by_first_http_error():
 
 def test_job_keeps_retry_primary_for_connection_reset_after_451():
     cause = "HTTP 451: Denied\nTemporary failure: connection reset"
-    result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([cause, cause]))
+    result = node(
+        ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([cause, cause])
+    )
     assert result["groups"] == ["2 episodes: 451 Denied"]
     assert result["primary"] is True
 
@@ -420,9 +491,14 @@ def test_job_transient_pattern_matches_backend():
     from unshacklarr.sync import TRANSIENT
 
     source = (JS / "activity.js").read_text(encoding="utf-8")
-    classifier = re.search(r"^const JOB_TRANSIENT = /(.+)/([a-z]*);$", source, re.MULTILINE)
+    classifier = re.search(
+        r"^const JOB_TRANSIENT = /(.+)/([a-z]*);$", source, re.MULTILINE
+    )
     assert classifier is not None
-    assert classifier.groups() == (TRANSIENT.pattern, "i" if TRANSIENT.flags & re.IGNORECASE else "")
+    assert classifier.groups() == (
+        TRANSIENT.pattern,
+        "i" if TRANSIENT.flags & re.IGNORECASE else "",
+    )
 
 
 def test_job_groups_long_reasons_by_full_sanitized_text():
@@ -446,22 +522,34 @@ def test_single_episode_job_shows_clean_reason_on_card_without_summary():
     assert cause in result["expanded"]
 
 
-@pytest.mark.parametrize("cause", [
-    "HTTP 403: Temporarily denied",
-    "HTTP 404: Not found",
-    "HTTP 451: Temporarily denied",
-    "HTTP 451: Denied\nService is temporarily unavailable",
-])
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "HTTP 403: Temporarily denied",
+        "HTTP 404: Not found",
+        "HTTP 451: Temporarily denied",
+        "HTTP 451: Denied\nService is temporarily unavailable",
+    ],
+)
 def test_job_keeps_retry_primary_unless_failures_are_clearly_permanent(cause):
-    result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([cause, cause]))
+    result = node(
+        ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([cause, cause])
+    )
     assert result["retry"] == "Retry 2 failed"
     assert result["primary"] is True
 
 
 def test_job_lists_affected_episodes_only_when_failure_reasons_differ():
-    denied = "download worker failed: RuntimeError: Amazon widevine licence HTTP 403: Denied"
+    denied = (
+        "download worker failed: RuntimeError: Amazon widevine licence HTTP 403: Denied"
+    )
     blocked = "451 Client Error: Unavailable for Legal Reason for url: https://example.test/playback"
-    result = node(ACTIVITY_ACTIONS, str(JS), "failure-reasons", json.dumps([denied, blocked, blocked]))
+    result = node(
+        ACTIVITY_ACTIONS,
+        str(JS),
+        "failure-reasons",
+        json.dumps([denied, blocked, blocked]),
+    )
     assert result["groups"] == [
         "1 episode: 403 Denied (S01E01)",
         "2 episodes: 451 Unavailable for Legal Reason (S01E02, S01E03)",
@@ -470,13 +558,24 @@ def test_job_lists_affected_episodes_only_when_failure_reasons_differ():
 
 
 def test_upgrades_explains_which_files_the_quality_ladder_selects():
-    assert node(ACTIVITY_ACTIONS, str(JS), "upgrades")[0].split(".")[0] == "Your quality ladder decides which files can be upgraded"
+    assert (
+        node(ACTIVITY_ACTIONS, str(JS), "upgrades")[0].split(".")[0]
+        == "Your quality ladder decides which files can be upgraded"
+    )
 
 
 def test_upgrades_replace_sends_the_file_each_find_was_checked_against():
     # #535: the server refuses to replace a file Sonarr imported after the list loaded
-    assert node(ACTIVITY_ACTIONS, str(JS), "upgrade-replace") == [{"path": "/api/download", "body": {
-        "episodeIds": [123, 456], "replace": True, "episodeFileIds": {"123": 10}}}]
+    assert node(ACTIVITY_ACTIONS, str(JS), "upgrade-replace") == [
+        {
+            "path": "/api/download",
+            "body": {
+                "episodeIds": [123, 456],
+                "replace": True,
+                "episodeFileIds": {"123": 10},
+            },
+        }
+    ]
 
 
 SWITCHER = r"""
@@ -815,8 +914,11 @@ def switcher(*args):
 def test_running_strip_keeps_overflow_cue_without_scroll_timeline():
     assert switcher("chip-overflow") == [True, False, True, False]
     css = load_css()
-    assert re.search(r"@supports not \(animation-timeline: scroll\(\)\)\s*\{\s*"
-                     r":is\([^\n]*\.con-running[^\n]*\)\.more-chips\s*\{[^}]*mask-image:", css)
+    assert re.search(
+        r"@supports not \(animation-timeline: scroll\(\)\)\s*\{\s*"
+        r":is\([^\n]*\.con-running[^\n]*\)\.more-chips\s*\{[^}]*mask-image:",
+        css,
+    )
 
 
 def test_switcher_follows_run_selection_and_only_shows_chips_for_running_downloads():
@@ -825,35 +927,57 @@ def test_switcher_follows_run_selection_and_only_shows_chips_for_running_downloa
         "chipCount": 1,
         "steady": True,
         "states": [
-            ["downloads"], [["downloads"], True, "queued"], [["stats"], True, "queued"],
-            [["downloads"], False, "old"], [["downloads"], False, "job:batch"],
-            [["downloads"], False, "job:batch"], "true", [[], True, "job:batch"],
-            [["downloads"], False, "job:batch"], True,
+            ["downloads"],
+            [["downloads"], True, "queued"],
+            [["stats"], True, "queued"],
+            [["downloads"], False, "old"],
+            [["downloads"], False, "job:batch"],
+            [["downloads"], False, "job:batch"],
+            "true",
+            [[], True, "job:batch"],
+            [["downloads"], False, "job:batch"],
+            True,
         ],
     }
 
 
-@pytest.mark.parametrize(("selection", "expected"), [
-    ("stats", [["stats"], None]),
-    ("downloads", [["downloads"], None]),
-    ("run", [["downloads"], "old"]),
-])
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        ("stats", [["stats"], None]),
+        ("downloads", [["downloads"], None]),
+        ("run", [["downloads"], "old"]),
+    ],
+)
 def test_pending_runs_do_not_override_an_explicit_selection(selection, expected):
     assert switcher(selection) == expected
 
 
 def test_failed_runs_leave_a_pending_tool_loader_in_place():
-    assert switcher("fail-stats") == [["stats"], True, "Could not load the downloads: network offline"]
-    assert switcher("fail-downloads") == [["downloads"], False, "Could not load the downloads: network offline"]
+    assert switcher("fail-stats") == [
+        ["stats"],
+        True,
+        "Could not load the downloads: network offline",
+    ]
+    assert switcher("fail-downloads") == [
+        ["downloads"],
+        False,
+        "Could not load the downloads: network offline",
+    ]
 
 
 def test_history_outcomes_count_and_keep_whole_jobs_without_running_jobs():
     mixed = ["downloaded", "downloaded", "failed"]
-    assert switcher("mixed-history") == [["(1)", "(1)", "(1)", "(0)", "(0)"], [[mixed], [mixed]]]
+    assert switcher("mixed-history") == [
+        ["(1)", "(1)", "(1)", "(0)", "(0)"],
+        [[mixed], [mixed]],
+    ]
 
 
 @pytest.mark.parametrize("identity", ["episode-id", "legacy"])
-def test_catch_up_history_counts_and_keeps_same_number_episodes_from_different_series(identity):
+def test_catch_up_history_counts_and_keeps_same_number_episodes_from_different_series(
+    identity,
+):
     assert switcher("mixed-series-history", identity) == [
         ["(1)", "(1)", "(1)", "(0)", "(0)"],
         ["(1)", "(0)", "(1)", "(0)", "(0)"],
@@ -866,7 +990,15 @@ def test_back_from_a_running_download_returns_focus_to_its_chip():
 
 
 def test_phone_activity_browser_and_in_app_back_restore_the_list_and_opener():
-    assert switcher("phone-history") == ["old", [None, True], "old", [None, True], ["stats"], ["downloads"], True]
+    assert switcher("phone-history") == [
+        "old",
+        [None, True],
+        "old",
+        [None, True],
+        ["stats"],
+        ["downloads"],
+        True,
+    ]
 
 
 def test_phone_activity_reload_restores_stats_before_browser_back():
@@ -875,16 +1007,31 @@ def test_phone_activity_reload_restores_stats_before_browser_back():
 
 def test_history_menu_reconciles_activity_when_traversing_across_the_full_inbox():
     assert switcher("inbox-jump-to-downloads") == [
-        [["stats"], True], [["downloads"], False], [["stats"], True], [["stats"], False],
+        [["stats"], True],
+        [["downloads"], False],
+        [["stats"], True],
+        [["stats"], False],
     ]
 
 
 def test_reentering_activity_from_schedule_uses_the_destination_detail():
-    assert switcher("reenter-activity", "390") == [["old", True], [None, False, None], "#/schedule", "#/activity", "old"]
+    assert switcher("reenter-activity", "390") == [
+        ["old", True],
+        [None, False, None],
+        "#/schedule",
+        "#/activity",
+        "old",
+    ]
 
 
 def test_reentering_wide_activity_keeps_the_side_by_side_run_selection():
-    assert switcher("reenter-activity", "1440") == [["old", True], ["old", True, None], "#/schedule", "#/activity", "old"]
+    assert switcher("reenter-activity", "1440") == [
+        ["old", True],
+        ["old", True, None],
+        "#/schedule",
+        "#/activity",
+        "old",
+    ]
 
 
 def test_reentering_activity_after_resize_closes_the_wide_selection_without_moving_focus():
@@ -892,7 +1039,11 @@ def test_reentering_activity_after_resize_closes_the_wide_selection_without_movi
 
 
 def test_phone_activity_nav_opens_the_live_download_on_entry_and_reclick():
-    assert switcher("activity-nav-clicks") == [[True, "live", "live"], [False, None], [True, "live", "live"]]
+    assert switcher("activity-nav-clicks") == [
+        [True, "live", "live"],
+        [False, None],
+        [True, "live", "live"],
+    ]
 
 
 @pytest.mark.parametrize("destination", ["series", "inbox", "drawer"])
@@ -901,19 +1052,28 @@ def test_late_activity_response_does_not_open_a_run_behind_another_view(destinat
 
 
 def test_pressed_downloads_keeps_wide_detail_but_returns_to_the_narrow_list():
-    assert switcher("downloads-width") == [["old", "true", True], ["old", "true", True], [None, "true", False]]
+    assert switcher("downloads-width") == [
+        ["old", "true", True],
+        ["old", "true", True],
+        [None, "true", False],
+    ]
 
 
 def test_late_languages_error_does_not_replace_stats_content():
     assert node(PANES, str(JS / "activity.js"), '["languages", "stats"]') == {
-        "title": "Stats", "heading": "Stats", "unchanged": True,
+        "title": "Stats",
+        "heading": "Stats",
+        "unchanged": True,
     }
 
 
 @pytest.mark.parametrize("suggestions", [{"2": {"service": "SBS", "count": 8}}, {}])
 @pytest.mark.parametrize("failure", [False, True])
-def test_series_refresh_displays_new_search_before_a_slower_saved_result(suggestions, failure):
-    shown = node(r"""
+def test_series_refresh_displays_new_search_before_a_slower_saved_result(
+    suggestions, failure
+):
+    shown = node(
+        r"""
 const fs = require("fs"), vm = require("vm");
 const src = fs.readFileSync(process.argv[1], "utf8"), suggestions = JSON.parse(process.argv[2]);
 const failure = JSON.parse(process.argv[3]), errors = [];
@@ -937,14 +1097,28 @@ vm.runInContext(src.match(/async function askService\b[\s\S]*?\n}\n/)[0], ctx);
   vm.runInContext(`(${cache})({elsewhere: {4: {service: "STAN"}}, checked: "2026-11-13T03:00:00Z", elsewhere_checked: "2026-11-12T02:00:00Z"})`, ctx);
   console.log(JSON.stringify({ rendered, kept: ctx.epElsewhere, errors }));
 })();
-""", str(JS / "series.js"), json.dumps(suggestions), json.dumps(failure))
-    assert shown == {"rendered": suggestions, "kept": suggestions,
-                     "errors": ["Availability refreshed, but the search on other services failed: Search failed"] if failure else []}
+""",
+        str(JS / "series.js"),
+        json.dumps(suggestions),
+        json.dumps(failure),
+    )
+    assert shown == {
+        "rendered": suggestions,
+        "kept": suggestions,
+        "errors": [
+            "Availability refreshed, but the search on other services failed: Search failed"
+        ]
+        if failure
+        else [],
+    }
 
 
 @pytest.mark.parametrize("on_service", ["none", "future", "aired"])
-def test_other_service_suggestions_are_visible_when_every_aired_episode_is_on_disk(on_service):
-    shown = node(r"""
+def test_other_service_suggestions_are_visible_when_every_aired_episode_is_on_disk(
+    on_service,
+):
+    shown = node(
+        r"""
 const fs = require("fs"), vm = require("vm"), src = fs.readFileSync(process.argv[1], "utf8");
 const box = { hidden: true, classList: {toggle() {}}, replaceChildren(...kids) { this.kids = kids; } };
 const onService = process.argv[2];
@@ -957,13 +1131,23 @@ vm.createContext(ctx);
 vm.runInContext(src.match(/function renderCatchUp\b[\s\S]*?\n}\n/)[0], ctx);
 ctx.renderCatchUp();
 console.log(JSON.stringify({hidden: box.hidden, content: JSON.stringify(box.kids || [])}));
-""", str(JS / "series.js"), on_service)
+""",
+        str(JS / "series.js"),
+        on_service,
+    )
     assert shown["hidden"] is (on_service == "aired")
-    assert ("Season 7 is on NINE (5 episodes)" in shown["content"]) is (on_service != "aired")
+    assert ("Season 7 is on NINE (5 episodes)" in shown["content"]) is (
+        on_service != "aired"
+    )
 
 
-@pytest.mark.parametrize("first,second,heading", [("stats", "left", "Waiting in downloads"), ("left", "stats", "Stats")])
-def test_a_late_answer_does_not_fill_the_pane_of_the_one_picked_since(first, second, heading):
+@pytest.mark.parametrize(
+    "first,second,heading",
+    [("stats", "left", "Waiting in downloads"), ("left", "stats", "Stats")],
+)
+def test_a_late_answer_does_not_fill_the_pane_of_the_one_picked_since(
+    first, second, heading
+):
     shown = node(PANES, str(JS / "activity.js"), json.dumps([first, second]))
     assert shown == {"title": heading, "heading": heading}
 
@@ -978,7 +1162,9 @@ def test_terminal_stays_quiet_when_it_closes_after_output():
 
 
 def test_terminal_stays_quiet_when_the_server_ends_it_cleanly_with_no_output():
-    assert node(TERMINAL, str(JS / "attempts.js"), "clean") == []  # a cancelled episode has no log
+    assert (
+        node(TERMINAL, str(JS / "attempts.js"), "clean") == []
+    )  # a cancelled episode has no log
 
 
 def test_terminal_ignores_the_close_of_a_socket_it_already_replaced():
@@ -987,7 +1173,8 @@ def test_terminal_ignores_the_close_of_a_socket_it_already_replaced():
 
 def test_opening_languages_clears_the_dock_of_the_download_shown_before():
     # The dock's Stop, Retry and Pause act on the download it was drawn for: Languages is no download
-    shown = node(r"""
+    shown = node(
+        r"""
 const fs = require("fs"), vm = require("vm");
 const src = fs.readFileSync(process.argv[1], "utf8");
 const grab = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
@@ -999,7 +1186,9 @@ vm.createContext(ctx);
 vm.runInContext(`var picked_run = null, langTimer = null, langLast = null;\n${grab("markPicked")}\n${grab("showLanguages")}`, ctx);
 ctx.showLanguages();
 console.log(JSON.stringify(docks));
-""", str(JS / "activity.js"))
+""",
+        str(JS / "activity.js"),
+    )
     assert shown == [None]
 
 
@@ -1028,13 +1217,27 @@ def test_a_card_queued_again_from_activity_is_the_one_its_sonarr_queues_and_canc
     from urllib.parse import parse_qs, urlsplit
 
     from unshacklarr import sync
-    ep = {"id": 42, "seasonNumber": 1, "episodeNumber": 2, "series": {"title": "Show", "tvdbId": 7}}
+
+    ep = {
+        "id": 42,
+        "seasonNumber": 1,
+        "episodeNumber": 2,
+        "series": {"title": "Show", "tvdbId": 7},
+    }
     ids = set()
     for sonarr in ("", "sonarr-4k", "Anime HD"):
         with sync.on_instance({"name": sonarr} if sonarr else None):
             server = sync.queued_card(ep, {"service": "TEST"}, "manual", "J")["id"]
-        cancelled = {"id": "run1", "episodeId": 42, "batch": "J", "outcome": "cancelled", **({"instance": sonarr} if sonarr else {})}
-        page = node(QUEUE_AGAIN_THEN_CANCEL, str(JS / "activity.js"), json.dumps(cancelled))
+        cancelled = {
+            "id": "run1",
+            "episodeId": 42,
+            "batch": "J",
+            "outcome": "cancelled",
+            **({"instance": sonarr} if sonarr else {}),
+        }
+        page = node(
+            QUEUE_AGAIN_THEN_CANCEL, str(JS / "activity.js"), json.dumps(cancelled)
+        )
         assert page["id"] == server
         removed = urlsplit(page["removed"])
         assert removed.path == "/api/queue/42/remove"
@@ -1044,7 +1247,8 @@ def test_a_card_queued_again_from_activity_is_the_one_its_sonarr_queues_and_canc
 
 
 def test_a_standalone_queued_card_offers_cancel_for_its_sonarr():
-    result = node(r"""
+    result = node(
+        r"""
 const fs = require("fs"), vm = require("vm");
 const src = fs.readFileSync(process.argv[1], "utf8");
 const grab = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
@@ -1144,13 +1348,20 @@ function runCase(width, mode) {
   const phoneReload = await runCase(600, "phone-reload");
   console.log(JSON.stringify({ posts, desktop, mobile, externalRefresh, phoneReload }));
 })();
-""", str(JS / "activity.js"))
+""",
+        str(JS / "activity.js"),
+    )
     assert result["posts"] == [
         "/api/queue/42/remove?sonarr=sonarr-4k",
         "/api/queue/42/remove?sonarr=sonarr-4k",
     ]
     assert result["desktop"]["initialLabels"] == ["Cancel"]
-    assert result["desktop"]["inflight"] == {"labels": [], "rawHidden": True, "streamed": [], "lastDock": None}
+    assert result["desktop"]["inflight"] == {
+        "labels": [],
+        "rawHidden": True,
+        "streamed": [],
+        "lastDock": None,
+    }
     assert result["desktop"]["picked"] == "20261204-013000-42"
     assert result["desktop"]["rendered"]["id"] == "20261204-013000-42"
     assert ["Delete", "delete"] in result["desktop"]["rendered"]["acts"]
@@ -1172,7 +1383,8 @@ function runCase(width, mode) {
 
 
 def test_queued_card_edge_cases_inbox_refresh_dedup_and_instance_label():
-    result = node(r"""
+    result = node(
+        r"""
 const fs = require("fs"), vm = require("vm");
 const src = fs.readFileSync(process.argv[1], "utf8");
 const grab = (name) => src.match(new RegExp(`(?:async )?function ${name}\\b[\\s\\S]*?\\n}\\n`))[0];
@@ -1257,7 +1469,9 @@ vm.runInContext(
     groupedHidesRequeueDuringCancel: !groupedDuringCancel.includes("Queue it again"),
   }));
 })();
-""", str(JS / "activity.js"))
+""",
+        str(JS / "activity.js"),
+    )
     assert result == {
         "afterInboxRefresh": {"backs": 0, "state": {"inbox": True}},
         "afterInboxCancelComplete": {"backs": 0, "state": {"inbox": True}},

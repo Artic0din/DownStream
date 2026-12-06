@@ -1,4 +1,5 @@
 """The header's lights show the server's last check as soon as the page opens, not after the slow loads."""
+
 import json
 import re
 import shutil
@@ -46,28 +47,71 @@ console.log(JSON.stringify(JSON.parse(process.argv[2]).map(([st, tested]) => {
 def paint(script: str, js: str, given) -> dict | list:
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", script, "--", str(JS / js), json.dumps(given)], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", script, "--", str(JS / js), json.dumps(given)],
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
 
 def test_lights_paint_from_a_status_answer():
-    shown = paint(PAINT, "schedule.js", {"unshackle": {"ok": True, "version": "6.1"}, "sonarr": {"ok": False, "error": "Sonarr is unreachable"}})
+    shown = paint(
+        PAINT,
+        "schedule.js",
+        {
+            "unshackle": {"ok": True, "version": "6.1"},
+            "sonarr": {"ok": False, "error": "Sonarr is unreachable"},
+        },
+    )
     # the name says the state: a phone shows only the dot
-    assert shown == {"unshackle": ["ok", "dot ok", "", "Unshackle: running", "Unshackle 6.1 is running"],
-                     "sonarr": ["down", "dot down", "Unreachable", "Sonarr: unreachable", "Sonarr is unreachable"]}
+    assert shown == {
+        "unshackle": [
+            "ok",
+            "dot ok",
+            "",
+            "Unshackle: running",
+            "Unshackle 6.1 is running",
+        ],
+        "sonarr": [
+            "down",
+            "dot down",
+            "Unreachable",
+            "Sonarr: unreachable",
+            "Sonarr is unreachable",
+        ],
+    }
 
 
 def test_a_sonarr_that_answered_with_an_error_is_failing_not_unreachable():
     refused = "Sonarr refused the API key. Copy it again from Sonarr's Settings › General, then try again."
-    shown = paint(PAINT, "schedule.js", {"unshackle": {"ok": False, "error": "unshackle serve is unreachable"},
-                                         "sonarr": {"ok": False, "answered": True, "error": refused}})
+    shown = paint(
+        PAINT,
+        "schedule.js",
+        {
+            "unshackle": {"ok": False, "error": "unshackle serve is unreachable"},
+            "sonarr": {"ok": False, "answered": True, "error": refused},
+        },
+    )
     # still down, as the layout knows it; only the words change, and only for an answer
-    assert shown == {"unshackle": ["down", "dot down", "Unreachable", "Unshackle: unreachable", "unshackle serve is unreachable"],
-                     "sonarr": ["down", "dot down", "Failing", "Sonarr: failing", refused]}
+    assert shown == {
+        "unshackle": [
+            "down",
+            "dot down",
+            "Unreachable",
+            "Unshackle: unreachable",
+            "unshackle serve is unreachable",
+        ],
+        "sonarr": ["down", "dot down", "Failing", "Sonarr: failing", refused],
+    }
 
     if shutil.which("node"):
-        translated = subprocess.run(["node", "-e", r"""
+        translated = subprocess.run(
+            [
+                "node",
+                "-e",
+                r"""
 const fs = require("fs"), vm = require("vm");
 const core = fs.readFileSync(process.argv[1], "utf8");
 const schedule = fs.readFileSync(process.argv[2], "utf8");
@@ -84,29 +128,58 @@ vm.createContext(ctx);
 vm.runInContext(core.match(/^const trWith = .*$/m)[0] + "\n" + schedule.match(/function paintLights\b[\s\S]*?\n}\n/)[0], ctx);
 ctx.paintLights({ unshackle: { ok: false }, sonarr: { ok: false, answered: true, error: "err" } });
 console.log(JSON.stringify([lights.sonarr.ariaLabel, lights.unshackle.ariaLabel]));
-""", "--", str(JS / "core.js"), str(JS / "schedule.js"), str(JS.parent / "i18n" / "fr.json")], capture_output=True, text=True)
+""",
+                "--",
+                str(JS / "core.js"),
+                str(JS / "schedule.js"),
+                str(JS.parent / "i18n" / "fr.json"),
+            ],
+            capture_output=True,
+            text=True,
+        )
         assert translated.returncode == 0, translated.stderr
-        assert json.loads(translated.stdout) == ["Sonarr : en échec", "Unshackle : injoignable"]
+        assert json.loads(translated.stdout) == [
+            "Sonarr : en échec",
+            "Unshackle : injoignable",
+        ]
 
 
 def test_the_sonarr_settings_state_does_not_call_an_answer_unreachable():
     refused = "Sonarr refused the API key. Copy it again from Sonarr's Settings › General, then try again."
     unreachable = "Can't reach Sonarr. Check its address and API key, and that Sonarr is running, then try again. (Connection refused)"
-    shown = paint(SONARR_STATE, "settings-services.js", [
-        [{"ok": False, "answered": True, "error": refused}, False],  # the health check
-        [{"ok": False, "error": refused}, True],  # a test: the page only has its message
-        [{"ok": False, "answered": False, "error": unreachable}, False],
-    ])
+    shown = paint(
+        SONARR_STATE,
+        "settings-services.js",
+        [
+            [
+                {"ok": False, "answered": True, "error": refused},
+                False,
+            ],  # the health check
+            [
+                {"ok": False, "error": refused},
+                True,
+            ],  # a test: the page only has its message
+            [{"ok": False, "answered": False, "error": unreachable}, False],
+        ],
+    )
     # the line below says which: refused, or not reached
-    assert shown == [["sx-state down", "Not connected", refused], ["sx-state down", "Not connected", refused],
-                     ["sx-state down", "Not connected", unreachable]]
+    assert shown == [
+        ["sx-state down", "Not connected", refused],
+        ["sx-state down", "Not connected", refused],
+        ["sx-state down", "Not connected", unreachable],
+    ]
 
 
 def test_page_asks_the_cached_lights_before_waiting_for_its_state():
     boot = (JS / "setup.js").read_text(encoding="utf8")
     logged_in = boot.index("if (!session.logged_in) return showLogin();")
-    lights = re.search(r'api\("/api/status"\)\.then\(\(h\) => \{ if \(!\$\("\[data-health=unshackle\]"\)\.dataset\.state\) paintLights\(h\)', boot)
-    assert lights, "the page never asks the plain, cached /api/status, or paints it over a newer answer"
+    lights = re.search(
+        r'api\("/api/status"\)\.then\(\(h\) => \{ if \(!\$\("\[data-health=unshackle\]"\)\.dataset\.state\) paintLights\(h\)',
+        boot,
+    )
+    assert lights, (
+        "the page never asks the plain, cached /api/status, or paints it over a newer answer"
+    )
     assert logged_in < lights.start() < boot.index("await stateAsked")
 
 
@@ -126,6 +199,10 @@ light.dataset.state = "down";  // the live check painted meanwhile
 onCached({ from: "cached-late" });
 console.log(JSON.stringify(painted));
 """
-    out = subprocess.run(["node", "-e", script, "--", str(JS / "setup.js")], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", script, "--", str(JS / "setup.js")],
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0, out.stderr
     assert json.loads(out.stdout) == ["cached-first"]

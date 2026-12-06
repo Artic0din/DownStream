@@ -13,17 +13,26 @@ from unshacklarr.files import write_atomic
 ROOT = Path(__file__).resolve().parent.parent
 # Directory caches cannot rely on st_ino (a directory's inode stays fixed when children are replaced);
 # cards_on_disk pairs directory st_mtime_ns with an explicit 2s coarse-clock re-read window.
-ALLOWED_RAW_MTIME_NS = {("unshacklarr/files.py", "file_stamp"), ("unshacklarr/web.py", "cards_on_disk")}
+ALLOWED_RAW_MTIME_NS = {
+    ("unshacklarr/files.py", "file_stamp"),
+    ("unshacklarr/web.py", "cards_on_disk"),
+}
 
 
 def test_read_file_detects_same_tick_same_size_atomic_rewrite(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     cfg = tmp_path / "config.yaml"
-    write_atomic(cfg, "series:\n  111: {service: RTLP, title: show-111}\n  112: {service: RTLP, title: show-112}\n")
+    write_atomic(
+        cfg,
+        "series:\n  111: {service: RTLP, title: show-111}\n  112: {service: RTLP, title: show-112}\n",
+    )
     assert set(sync.read_file()["series"]) == {111, 112}
 
     first_mtime_ns = cfg.stat().st_mtime_ns
-    write_atomic(cfg, "series:\n  111: {service: RTLP, title: show-111}\n  113: {service: RTLP, title: show-113}\n")
+    write_atomic(
+        cfg,
+        "series:\n  111: {service: RTLP, title: show-111}\n  113: {service: RTLP, title: show-113}\n",
+    )
     os.utime(cfg, ns=(first_mtime_ns, first_mtime_ns))
 
     assert set(sync.read_file()["series"]) == {111, 113}
@@ -76,7 +85,9 @@ def raw_mtime_uses(rel: str, source: str) -> list[str]:
         def __init__(self) -> None:
             self.scope = "<module>"
 
-        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        def visit_FunctionDef(
+            self, node: ast.FunctionDef | ast.AsyncFunctionDef
+        ) -> None:
             if (rel, node.name) in ALLOWED_RAW_MTIME_NS:
                 return
             prev, self.scope = self.scope, node.name
@@ -96,9 +107,13 @@ def raw_mtime_uses(rel: str, source: str) -> list[str]:
 
 def test_the_guard_scans_files_py_outside_file_stamp():
     source = (ROOT / "unshacklarr" / "files.py").read_text(encoding="utf8")
-    assert raw_mtime_uses("unshacklarr/files.py", source) == []  # file_stamp itself is allowed
+    assert (
+        raw_mtime_uses("unshacklarr/files.py", source) == []
+    )  # file_stamp itself is allowed
     cache = source + "\n\ndef cached_read(path):\n    return path.stat().st_mtime_ns\n"
-    assert [v.split(" in ")[1] for v in raw_mtime_uses("unshacklarr/files.py", cache)] == ["cached_read"]
+    assert [
+        v.split(" in ")[1] for v in raw_mtime_uses("unshacklarr/files.py", cache)
+    ] == ["cached_read"]
 
 
 def test_file_caches_use_file_stamp():

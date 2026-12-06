@@ -1,4 +1,5 @@
 """An empty list names what it was asked for and offers the way back; each script run for real in Node with only the globals it reaches named."""
+
 import json
 import shutil
 import subprocess
@@ -33,13 +34,16 @@ const button = (n, label) => { let hit = null; walk(n, (x) => { if (x.tag === "b
 def node(body, *args):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", PRELUDE + body, "--", *args], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", PRELUDE + body, "--", *args], capture_output=True, text=True
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
 
 def test_an_empty_series_wall_names_the_search_and_clears_every_filter():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const search = box({ value: " zzz " }), wall = box(), seg = box({ dataset: { managed: "" } }), pressed = { "": true };
 const fields = { "#search": search, "#f-service": box({ value: "hbo" }), "#f-library": box({ value: "-" }), "#f-missing": box({ checked: true }),
@@ -58,7 +62,9 @@ ctx.renderWall = () => { before.redrawn = true; };  // the redraw itself is not 
 clear.onclick();
 console.log(JSON.stringify({ ...before, search: search.value, service: fields["#f-service"].value, library: fields["#f-library"].value,
   missing: fields["#f-missing"].checked, monitored: fields["#f-monitored"].checked, pressed, focused: focused.includes(search) }));
-""", str(JS / "core.js"))
+""",
+        str(JS / "core.js"),
+    )
     assert shown["role"] == "status"
     assert "No series match “zzz”." in shown["texts"]
     assert shown["hasClear"]
@@ -68,13 +74,24 @@ console.log(JSON.stringify({ ...before, search: search.value, service: fields["#
     assert shown["redrawn"] and shown["focused"]
 
 
-@pytest.mark.parametrize("query, filter_, text, buttons", [
-    ("zzz", "all", "No download matches “zzz”.", ["Clear search"]),
-    ("", "failed", "No download under Failed.", ["Show all"]),
-    ("zzz", "failed", "No download under Failed matches “zzz”.", ["Clear search", "Show all"]),
-])
-def test_an_empty_history_names_the_search_and_filter_and_offers_the_way_back(query, filter_, text, buttons):
-    shown = node(r"""
+@pytest.mark.parametrize(
+    "query, filter_, text, buttons",
+    [
+        ("zzz", "all", "No download matches “zzz”.", ["Clear search"]),
+        ("", "failed", "No download under Failed.", ["Show all"]),
+        (
+            "zzz",
+            "failed",
+            "No download under Failed matches “zzz”.",
+            ["Clear search", "Show all"],
+        ),
+    ],
+)
+def test_an_empty_history_names_the_search_and_filter_and_offers_the_way_back(
+    query, filter_, text, buttons
+):
+    shown = node(
+        r"""
 const src = read(process.argv[1]), [query, filter] = process.argv.slice(2);
 const search = box({ value: query }), history = box(), all = box();
 const ctx = sandbox({ runCards: [], conFilter: filter, runsShown: 50, landOnLive: false, picked_run: "serve", innerWidth: 500,
@@ -93,15 +110,22 @@ ctx.renderConsole = () => { redraws++; };
 if (clear) { clear.onclick(); out.cleared = search.value === "" && redraws === 1 && focused.includes(search); }
 if (showAll) { showAll.onclick(); out.all = shownFilter === "all" && focused.includes(all); }
 console.log(JSON.stringify(out));
-""", str(JS / "activity.js"), query, filter_)
+""",
+        str(JS / "activity.js"),
+        query,
+        filter_,
+    )
     assert shown["role"] == "status"
     assert text in shown["texts"]
     assert shown["labels"] == buttons
-    assert shown.get("cleared", "Clear search" not in buttons) and shown.get("all", "Show all" not in buttons)
+    assert shown.get("cleared", "Clear search" not in buttons) and shown.get(
+        "all", "Show all" not in buttons
+    )
 
 
 def test_no_download_at_all_says_where_downloads_start():
-    texts = node(r"""
+    texts = node(
+        r"""
 const src = read(process.argv[1]);
 const history = box();
 const ctx = sandbox({ runCards: [], conFilter: "all", runsShown: 50, landOnLive: false, picked_run: "serve", innerWidth: 500,
@@ -109,16 +133,26 @@ const ctx = sandbox({ runCards: [], conFilter: "all", runsShown: 50, landOnLive:
 vm.runInContext(grab(src, /function emptyHistory\b[\s\S]*?\n}\n/) + grab(src, /function renderConsole\b[\s\S]*?\n}\n(?=\/\* Episodes picked)/), ctx);
 ctx.renderConsole();
 console.log(JSON.stringify(texts(history.children[0])));
-""", str(JS / "activity.js"))
-    assert texts == ["No download yet. Downloads start from a series, or with Run sync now."]
+""",
+        str(JS / "activity.js"),
+    )
+    assert texts == [
+        "No download yet. Downloads start from a series, or with Run sync now."
+    ]
 
 
-@pytest.mark.parametrize("pressed, hidden", [
-    ("all", ["kept", "stopped"]),
-    ("stopped", ["kept"]),  # the pressed one stays, even at 0, so it can be let go
-])
-def test_a_history_filter_with_nothing_under_it_is_hidden_but_all_and_the_pressed_one_stay(pressed, hidden):
-    shown = node(r"""
+@pytest.mark.parametrize(
+    "pressed, hidden",
+    [
+        ("all", ["kept", "stopped"]),
+        ("stopped", ["kept"]),  # the pressed one stays, even at 0, so it can be let go
+    ],
+)
+def test_a_history_filter_with_nothing_under_it_is_hidden_but_all_and_the_pressed_one_stay(
+    pressed, hidden
+):
+    shown = node(
+        r"""
 const src = read(process.argv[1]), [pressed] = process.argv.slice(2);
 const chips = ["all", "downloaded", "failed", "kept", "stopped"].map((f) => box({ dataset: { f } }));
 const runCards = [{ series: "A", outcome: "downloaded" }, { series: "B", outcome: "failed" }];
@@ -128,12 +162,16 @@ const ctx = sandbox({ runCards, conFilter: pressed, runsShown: 50, landOnLive: f
 vm.runInContext(grab(src, /function emptyHistory\b[\s\S]*?\n}\n/) + grab(src, /function renderConsole\b[\s\S]*?\n}\n(?=\/\* Episodes picked)/), ctx);
 ctx.renderConsole();
 console.log(JSON.stringify(chips.filter((c) => c.hidden).map((c) => c.dataset.f)));
-""", str(JS / "activity.js"), pressed)
+""",
+        str(JS / "activity.js"),
+        pressed,
+    )
     assert shown == hidden
 
 
 def test_upgrades_names_the_search_that_matched_no_series_and_clears_it():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const find = box({ value: "zzz" }), list = box();
 const ctx = sandbox({ S: { series: [{ tvdbId: 1, title: "Alpha" }], config: { series: { 1: { service: "ALL4" } } } },
@@ -145,20 +183,33 @@ const out = { role: empty.role, texts: texts(empty) };
 button(empty, "Clear search").onclick();
 out.find = find.value; out.focused = focused.includes(find); out.after = texts(list.children[0]);
 console.log(JSON.stringify(out));
-""", str(JS / "quality.js"))
+""",
+        str(JS / "quality.js"),
+    )
     assert shown["role"] == "status"
     assert "No series matches “zzz”." in shown["texts"]
     assert shown["find"] == "" and shown["focused"]
     assert shown["after"] == ["Alpha"] or "Alpha" in shown["after"]
 
 
-@pytest.mark.parametrize("query, filter_, text, buttons", [
-    ("", "problems", "No device under Problems.", ["Show all"]),
-    ("zzz", "all", "No device matches “zzz”.", ["Clear search"]),
-    ("zzz", "used", "No device under In use matches “zzz”.", ["Clear search", "Show all"]),
-])
-def test_an_empty_device_list_names_the_search_and_filter_and_offers_the_way_back(query, filter_, text, buttons):
-    shown = node(r"""
+@pytest.mark.parametrize(
+    "query, filter_, text, buttons",
+    [
+        ("", "problems", "No device under Problems.", ["Show all"]),
+        ("zzz", "all", "No device matches “zzz”.", ["Clear search"]),
+        (
+            "zzz",
+            "used",
+            "No device under In use matches “zzz”.",
+            ["Clear search", "Show all"],
+        ),
+    ],
+)
+def test_an_empty_device_list_names_the_search_and_filter_and_offers_the_way_back(
+    query, filter_, text, buttons
+):
+    shown = node(
+        r"""
 const src = read(process.argv[1]), [query, filter] = process.argv.slice(2);
 const ctx = sandbox({ cdmQuery: query, cdmFilter: filter, $: () => box() });
 vm.runInContext(grab(src, /function emptyDevices\b[\s\S]*?\n}\n/), ctx);
@@ -172,7 +223,11 @@ if (clear) { clear.onclick(); out.query = ctx.cdmQuery; }
 if (showAll) { showAll.onclick(); out.filter = ctx.cdmFilter; }
 out.redraws = redraws;
 console.log(JSON.stringify(out));
-""", str(JS / "cookies-cdm.js"), query, filter_)
+""",
+        str(JS / "cookies-cdm.js"),
+        query,
+        filter_,
+    )
     assert shown["role"] == "status"
     assert text in shown["texts"]
     assert shown["labels"] == buttons
@@ -182,7 +237,8 @@ console.log(JSON.stringify(out));
 
 
 def test_a_series_sonarr_lists_no_episode_for_has_a_refresh_that_asks_again():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[1]);
 const s = { tvdbId: 1, id: 7 }, list = box();
 let asked = 0;
@@ -197,14 +253,17 @@ ctx.loadEpisodes(s).then(() => {
   empty.find((n) => n.tag === "button").onclick();
   setTimeout(() => { out.asked = asked > before; console.log(JSON.stringify(out)); }, 20);
 });
-""", str(JS / "series.js"))
+""",
+        str(JS / "series.js"),
+    )
     assert shown["texts"][0] == "Sonarr lists no episode for this series."
     assert shown["labels"] == ["Refresh"]
     assert shown["asked"]
 
 
 def test_show_series_of_a_service_draws_the_wall_once():
-    shown = node(r"""
+    shown = node(
+        r"""
 const core = read(process.argv[1]), services = read(process.argv[2]);
 let draws = 0;
 const fields = { "#search": box({ value: "x" }), "#f-service": box(), "#f-library": box(), "#f-missing": box({ checked: true }), "#f-monitored": box() };
@@ -213,10 +272,19 @@ vm.runInContext(grab(core, /function clearWallFilters\b[\s\S]*?\n}\n/) + grab(se
 ctx.renderWall = () => { draws++; };
 ctx.showSeriesOf("hbo");
 console.log(JSON.stringify({ draws, service: fields["#f-service"].value, search: fields["#search"].value }));
-""", str(JS / "core.js"), str(JS / "services.js"))
-    assert shown == {"draws": 1, "service": "hbo", "search": ""}  # the filters cleared, then one wall for that service
+""",
+        str(JS / "core.js"),
+        str(JS / "services.js"),
+    )
+    assert shown == {
+        "draws": 1,
+        "service": "hbo",
+        "search": "",
+    }  # the filters cleared, then one wall for that service
 
 
 def test_a_device_search_of_spaces_filters_nothing():
     src = (JS / "cookies-cdm.js").read_text()
-    assert "cdmQuery.trim().toLowerCase()" in src and "!cdmQuery.trim() ||" in src  # the same trimmed query the empty line names
+    assert (
+        "cdmQuery.trim().toLowerCase()" in src and "!cdmQuery.trim() ||" in src
+    )  # the same trimmed query the empty line names

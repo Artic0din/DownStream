@@ -1,5 +1,6 @@
 """Errors shown clearly: in the error colour, announced, tied to their field, and the cause first (#280).
 Each script runs the page's own code in Node, on a small stand-in for the DOM."""
+
 import json
 import re
 import shutil
@@ -72,13 +73,18 @@ function sandbox(named = {}) {
 def node(body, *args):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
-    out = subprocess.run(["node", "-e", FAKE_DOM + body, "--", str(JS / "core.js"), *args], capture_output=True, text=True)
+    out = subprocess.run(
+        ["node", "-e", FAKE_DOM + body, "--", str(JS / "core.js"), *args],
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
 
 def test_initial_state_failure_shows_one_alert_and_retry_across_routes():
-    shown = node(r"""
+    shown = node(
+        r"""
 const src = read(process.argv[2]), shared = $("#initial-state-error");
 shared.hidden = true;
 let reloads = 0;
@@ -95,17 +101,31 @@ vm.runInContext(src.slice(src.lastIndexOf("\n(async () => {")), ctx).then(() => 
   retry?.onclick?.();
   console.log(JSON.stringify([shared.hidden, alert?.role, alert?.kids[0].textContent, retry?.textContent, reloads]));
 });
-""", str(JS / "setup.js"))
-    assert shown == [False, "alert", "Could not load app data: Service unavailable", "Try again", 1]
+""",
+        str(JS / "setup.js"),
+    )
+    assert shown == [
+        False,
+        "alert",
+        "Could not load app data: Service unavailable",
+        "Try again",
+        1,
+    ]
     assert re.search(r'<main[^>]*>\s*<div id="initial-state-error" hidden></div>', HTML)
-    assert re.search(r"#initial-state-error:not\(\[hidden\]\) ~ section \{\s*display: none;", CSS)
+    assert re.search(
+        r"#initial-state-error:not\(\[hidden\]\) ~ section \{\s*display: none;", CSS
+    )
 
 
 def rule_colour(selector):
     """The colour of the last rule in the stylesheet that is exactly this selector (comments aside)."""
     css = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
     found = re.findall(r"(?:^|[}\s])" + re.escape(selector) + r"\s*\{([^}]*)\}", css)
-    colours = [m.group(1) for body in found if (m := re.search(r"(?<![-\w])color:\s*([^;]+)", body))]
+    colours = [
+        m.group(1)
+        for body in found
+        if (m := re.search(r"(?<![-\w])color:\s*([^;]+)", body))
+    ]
     return colours[-1].strip() if colours else None
 
 
@@ -114,7 +134,15 @@ def test_an_error_in_a_dialog_is_in_the_error_colour_not_the_muted_one():
     assert rule_colour(".modal p.status-warn") == "var(--warn)"
 
 
-@pytest.mark.parametrize("id,role", [("remote-error", "alert"), ("jobopts-err", "alert"), ("folder-err", "alert"), ("sel-noservice", "status")])
+@pytest.mark.parametrize(
+    "id,role",
+    [
+        ("remote-error", "alert"),
+        ("jobopts-err", "alert"),
+        ("folder-err", "alert"),
+        ("sel-noservice", "status"),
+    ],
+)
 def test_a_dialog_message_is_announced_when_it_is_written(id, role):
     tag = re.search(rf'<p [^>]*id="{id}"[^>]*>', HTML).group(0)
     assert f'role="{role}"' in tag
@@ -137,8 +165,11 @@ const noMessage = new Fake("input"); ctx.markInvalid(noMessage); out.noMessage =
 console.log(JSON.stringify(out));
 """)
     assert seen == {
-        "on": [True, "true", "help say"], "twice": [True, "true", "help say"], "off": [False, None, "help"],
-        "bare": [None, None], "noMessage": ["true", None],
+        "on": [True, "true", "help say"],
+        "twice": [True, "true", "help say"],
+        "off": [False, None, "help"],
+        "bare": [None, None],
+        "noMessage": ["true", None],
     }
 
 
@@ -159,31 +190,45 @@ const fieldOf = (text) => inputs.find((i) => labelOf(i)?.textContent.replace(/ O
 
 
 def test_the_setup_says_which_fields_are_needed_and_which_are_optional():
-    seen = node(WIZARD + r"""
+    seen = node(
+        WIZARD
+        + r"""
 const text = (name) => labelOf(fieldOf(name)).textContent;
 console.log(JSON.stringify({
   required: ["Setup code", "Password", "Confirm password", "Sonarr URL", "Downloads folder, as Sonarr sees it"].map((n) => fieldOf(n).required === true),
   optional: ["TMDB API key", "Unshackle command", "Downloads folder"].map(text),
   needed: ["Setup code", "Password"].map(text),
 }));
-""", str(JS / "setup.js"))
+""",
+        str(JS / "setup.js"),
+    )
     assert seen == {
         "required": [True] * 5,
-        "optional": ["TMDB API key Optional", "Unshackle command Optional", "Downloads folder Optional"],
+        "optional": [
+            "TMDB API key Optional",
+            "Unshackle command Optional",
+            "Downloads folder Optional",
+        ],
         "needed": ["Setup code", "Password"],
     }
 
 
 def test_the_setup_ties_a_fields_help_to_it():
-    seen = node(WIZARD + r"""
+    seen = node(
+        WIZARD
+        + r"""
 const password = fieldOf("Password"), help = made.find((n) => n.id === `${password.id}-help`);
 console.log(JSON.stringify({ described: password.getAttribute("aria-describedby") === `${password.id}-help`, help: help.textContent }));
-""", str(JS / "setup.js"))
+""",
+        str(JS / "setup.js"),
+    )
     assert seen == {"described": True, "help": "At least 8 characters."}
 
 
 def test_a_wrong_setup_field_is_invalid_and_described_by_its_message_until_it_is_edited():
-    seen = node(WIZARD + r"""
+    seen = node(
+        WIZARD
+        + r"""
 const code = fieldOf("Setup code"), password = fieldOf("Password");
 const panelInput = made.find((n) => n.className === "wiz-panel");
 const state = () => ({ invalid: code.getAttribute("aria-invalid"), described: code.getAttribute("aria-describedby"),
@@ -195,14 +240,18 @@ gateForm.onsubmit({ preventDefault() {} }).then(() => {
   out.focused = code.focused === true;
   console.log(JSON.stringify(out));
 });
-""", str(JS / "setup.js"))
+""",
+        str(JS / "setup.js"),
+    )
     assert seen["after"]["invalid"] == "true"
     assert seen["after"]["bubbles"][0][:2] == ["alert", "Enter the setup code"]
     assert seen["pointsAtBubble"] and seen["focused"]
 
 
 def test_the_passwords_strength_and_match_are_read_out_and_the_mismatch_is_tied_to_its_field():
-    seen = node(WIZARD + r"""
+    seen = node(
+        WIZARD
+        + r"""
 const [password, confirm] = [fieldOf("Password"), fieldOf("Confirm password")];
 const match = made.find((n) => n.classes.has("pw-match")), meter = made.find((n) => n.classes.has("pw-meter"));
 const out = { matchRole: match.role, meterRegion: meter.parent.role };  // both exist before they are filled
@@ -213,23 +262,34 @@ confirm.value = "abcdefghij";
 confirm.oninput();
 out.same = [match.textContent, confirm.getAttribute("aria-invalid"), confirm.getAttribute("aria-describedby")];
 console.log(JSON.stringify(out));
-""", str(JS / "setup.js"))
+""",
+        str(JS / "setup.js"),
+    )
     assert seen == {
-        "matchRole": "status", "meterRegion": "status",
+        "matchRole": "status",
+        "meterRegion": "status",
         "mismatch": ["Passwords do not match", "true", True],
         "same": ["Passwords match", None, None],
     }
 
 
 def test_editing_a_wrong_setup_field_takes_its_flag_and_its_message_away():
-    seen = node(WIZARD + r"""
+    seen = node(
+        WIZARD
+        + r"""
 const code = fieldOf("Setup code"), panel = made.find((n) => n.className === "wiz-panel");
 gateForm.onsubmit({ preventDefault() {} }).then(() => {
   panel.fire("input", { target: code });
   console.log(JSON.stringify({ invalid: code.getAttribute("aria-invalid"), described: code.getAttribute("aria-describedby") === `${code.id}-help`, bubbles: panel.querySelectorAll(".field-error").length }));
 });
-""", str(JS / "setup.js"))
-    assert seen == {"invalid": None, "described": True, "bubbles": 0}  # only its help is left
+""",
+        str(JS / "setup.js"),
+    )
+    assert seen == {
+        "invalid": None,
+        "described": True,
+        "bubbles": 0,
+    }  # only its help is left
 
 
 PASSWORD_BUTTON = r"""
@@ -247,7 +307,9 @@ const say = (id) => [$(`#${id}`).getAttribute("aria-invalid"), $(`#${id}`).focus
 
 def test_the_password_button_stays_on_and_says_what_is_missing_on_the_field():
     assert not re.search(r'id="pw-change"[^>]*\bdisabled\b', HTML)
-    seen = node(PASSWORD_BUTTON + r"""
+    seen = node(
+        PASSWORD_BUTTON
+        + r"""
 (async () => {
   const out = {};
   set("", "newpassword", "newpassword");
@@ -265,7 +327,9 @@ def test_the_password_button_stays_on_and_says_what_is_missing_on_the_field():
   out.fine = [called, say("pw-again")[0], $("#pw-change").disabled];
   console.log(JSON.stringify(out));
 })();
-""", str(JS / "settings-options.js"))
+""",
+        str(JS / "settings-options.js"),
+    )
     assert seen == {
         "noCurrent": ["true", True, "Enter your current password", True],
         "short": ["true", True, "Password must be at least 8 characters", None],
@@ -276,16 +340,21 @@ def test_the_password_button_stays_on_and_says_what_is_missing_on_the_field():
 
 
 def test_a_password_the_server_refuses_is_said_on_its_field():
-    seen = node(PASSWORD_BUTTON + r"""
+    seen = node(
+        PASSWORD_BUTTON
+        + r"""
 answer = new Error("The current password is wrong");
 set("old", "newpassword", "newpassword");
 $("#pw-change").onclick().then(() => console.log(JSON.stringify([...say("pw-current"), $("#pw-current-say").textContent, $("#pw-change").disabled])));
-""", str(JS / "settings-options.js"))
+""",
+        str(JS / "settings-options.js"),
+    )
     assert seen == ["true", True, "The current password is wrong", False]
 
 
 def test_the_download_window_says_a_half_set_window_beside_the_to_field():
-    seen = node(r"""
+    seen = node(
+        r"""
 const ctx = sandbox({ S: { config: { settings: {} } } });
 vm.runInContext(grab(read(process.argv[2]), /^function renderLearnWindow\(\)[\s\S]*?^}\n/m), ctx);
 const [from, to, say, err] = ["#ax-from", "#ax-to", "#ax-window-say", "#ax-window-err"].map($);
@@ -294,15 +363,25 @@ const out = {};
 from.value = "23:00"; ctx.renderLearnWindow(); out.half = state();
 to.value = "06:00"; ctx.renderLearnWindow(); out.both = state();
 console.log(JSON.stringify(out));
-""", str(JS / "quality.js"))
-    assert seen["half"] == [[False, None, None], [True, "true", "ax-window-err"], ["Set both a start and an end time, or neither.", ""]]
+""",
+        str(JS / "quality.js"),
+    )
+    assert seen["half"] == [
+        [False, None, None],
+        [True, "true", "ax-window-err"],
+        ["Set both a start and an end time, or neither.", ""],
+    ]
     assert seen["both"][:2] == [[False, None, None]] * 2
     assert seen["both"][2][0] == ""
-    assert "#ax-window-err" not in HTML and 'id="ax-window-err"' in HTML.split('id="ax-to"')[1].split("</section>")[0]
+    assert (
+        "#ax-window-err" not in HTML
+        and 'id="ax-window-err"' in HTML.split('id="ax-to"')[1].split("</section>")[0]
+    )
 
 
 def test_a_failed_lookup_is_an_error_with_a_way_to_try_again():
-    seen = node(r"""
+    seen = node(
+        r"""
 const failedBox = (text, retry) => ({ failed: text, retry });
 const src = read(process.argv[2]);
 let tries = 0;
@@ -323,13 +402,24 @@ ctx.renderUpgradeGroups().then(() => {
     console.log(JSON.stringify(out));
   }, 20);
 });
-""", str(JS / "quality.js"))
-    assert seen["text"] == "Could not look it up: DownStream can't be reached" and seen["retry"] == "function"
-    assert seen["lib"] == ["lib-check err", "DownStream can't be reached", "Try again", True]
+""",
+        str(JS / "quality.js"),
+    )
+    assert (
+        seen["text"] == "Could not look it up: DownStream can't be reached"
+        and seen["retry"] == "function"
+    )
+    assert seen["lib"] == [
+        "lib-check err",
+        "DownStream can't be reached",
+        "Try again",
+        True,
+    ]
 
 
 def test_a_cookie_dialog_with_nothing_to_save_flags_the_text_it_is_about():
-    seen = node(r"""
+    seen = node(
+        r"""
 const failed = (t) => new Fake("div", { role: "alert", text: t });
 const ctx = sandbox({ failed });
 $("#ck-service").value = "ITV"; $("#ck-profile").value = "default"; $("#ck-text").value = "  ";
@@ -339,13 +429,21 @@ const text = $("#ck-text"), out = { invalid: text.getAttribute("aria-invalid"), 
 $("#ck-text").oninput();
 out.edited = [text.getAttribute("aria-invalid"), text.getAttribute("aria-describedby"), $("#ck-error").kids.length];
 console.log(JSON.stringify(out));
-""", str(JS / "cookies-cdm.js"))
-    assert seen == {"invalid": "true", "described": "ck-error", "focused": True, "said": "Pick a file or paste the cookies.",
-                    "edited": [None, None, 0]}
+""",
+        str(JS / "cookies-cdm.js"),
+    )
+    assert seen == {
+        "invalid": "true",
+        "described": "ck-error",
+        "focused": True,
+        "said": "Pick a file or paste the cookies.",
+        "edited": [None, None, 0],
+    }
 
 
 def test_adding_cookies_never_saves_over_a_profile_that_has_a_file():
-    seen = node(r"""
+    seen = node(
+        r"""
 const saved = [];
 const ctx = sandbox({ failed: (t) => new Fake("div", { role: "alert", text: t }), S: { services: ["HULU", "ZONE"] }, svcName: (s) => s,
   servicesCookies: { folder: "/cookies", files: { HULU: [{ profile: "default" }, { profile: "kids" }] } },
@@ -377,20 +475,36 @@ const save = () => { $("#ck-text").value = "cookies"; return $("#ck-form").onsub
   out.saved = saved;
   console.log(JSON.stringify(out));
 })();
-""", str(JS / "cookies-cdm.js"))
+""",
+        str(JS / "cookies-cdm.js"),
+    )
     assert seen == {
         "first": ["default", False],
         "another": ["", False],  # "default" has its file: not offered again
-        "blank": {"saved": [], "said": "Enter a profile name.", "invalid": "true", "focused": True},
-        "taken": {"saved": [], "said": "This profile already has a cookie file. Pick another name, or use Replace on that file.",
-                  "invalid": "true", "described": "ck-error", "focused": True},
+        "blank": {
+            "saved": [],
+            "said": "Enter a profile name.",
+            "invalid": "true",
+            "focused": True,
+        },
+        "taken": {
+            "saved": [],
+            "said": "This profile already has a cookie file. Pick another name, or use Replace on that file.",
+            "invalid": "true",
+            "described": "ck-error",
+            "focused": True,
+        },
         "edited": [None, 0],
-        "saved": [["work", False], ["kids", True]],  # Add forbids overwrite; Replace allows it
+        "saved": [
+            ["work", False],
+            ["kids", True],
+        ],  # Add forbids overwrite; Replace allows it
     }
 
 
 def test_a_notification_address_field_that_is_wrong_is_flagged_and_described():
-    seen = node(r"""
+    seen = node(
+        r"""
 const input = new Fake("input", { name: "url" });
 nodes["#nt-fields [name=url]"] = input;
 $("#nt-fields").querySelectorAll = () => [input];
@@ -399,8 +513,15 @@ vm.runInContext(grab(read(process.argv[2]), /^function ntBuilt\(\)[\s\S]*?^}\n/m
 ctx.ntBuilt();
 const out = { invalid: input.getAttribute("aria-invalid"), described: input.getAttribute("aria-describedby"), focused: input.focused === true, said: $("#nt-d-result").kids[0].textContent };
 console.log(JSON.stringify(out));
-""", str(JS / "settings-options.js"))
-    assert seen == {"invalid": "true", "described": "nt-d-result", "focused": True, "said": "Paste the webhook address"}
+""",
+        str(JS / "settings-options.js"),
+    )
+    assert seen == {
+        "invalid": "true",
+        "described": "nt-d-result",
+        "focused": True,
+        "said": "Paste the webhook address",
+    }
 
 
 def test_the_settings_password_checks_are_in_regions_that_exist_before_they_are_filled():
@@ -409,7 +530,9 @@ def test_the_settings_password_checks_are_in_regions_that_exist_before_they_are_
 
 
 def test_editing_a_password_after_a_rejection_keeps_what_is_still_wrong_said_to_a_screen_reader():
-    seen = node(PASSWORD_BUTTON.replace("pwCheck() {}, ", "") + r"""
+    seen = node(
+        PASSWORD_BUTTON.replace("pwCheck() {}, ", "")
+        + r"""
 vm.runInContext(grab(src, /^function pwStrength[\s\S]*?^}\n/m) + grab(src, /^function pwCheck[\s\S]*?^}\n/m) + grab(src, /^\$\("#pw-new"\)\.oninput = .*\n/m), ctx);
 const edit = (id, value) => { $(`#${id}`).value = value; $(`#${id}`).oninput({ target: { id } }); };
 (async () => {
@@ -424,16 +547,32 @@ const edit = (id, value) => { $(`#${id}`).value = value; $(`#${id}`).oninput({ t
   out.matched = say("pw-again")[0];
   console.log(JSON.stringify(out));
 })();
-""", str(JS / "settings-options.js"))
-    assert seen == {"stillShort": "true", "newOk": None, "mismatch": ["true", True], "matched": None}
+""",
+        str(JS / "settings-options.js"),
+    )
+    assert seen == {
+        "stillShort": "true",
+        "newOk": None,
+        "mismatch": ["true", True],
+        "matched": None,
+    }
 
 
 def test_editing_another_notification_field_clears_the_flag_with_its_message():
     src = (JS / "settings-options.js").read_text()
-    assert 'querySelectorAll("input").forEach((i) => markInvalid(i, $("#nt-d-result"), false)); $("#nt-d-result").replaceChildren();' in src
+    assert (
+        'querySelectorAll("input").forEach((i) => markInvalid(i, $("#nt-d-result"), false)); $("#nt-d-result").replaceChildren();'
+        in src
+    )
 
 
 def test_picking_a_country_clears_the_flag_on_the_box_that_was_flagged():
     src = (JS / "setup.js").read_text()
-    pick = src[src.index("const pick = (c) => {"):src.index("};", src.index("const pick = (c) => {"))]
-    assert "markInvalid(input, null, false)" in pick  # the visible box, not the hidden input the input event comes from
+    pick = src[
+        src.index("const pick = (c) => {") : src.index(
+            "};", src.index("const pick = (c) => {")
+        )
+    ]
+    assert (
+        "markInvalid(input, null, false)" in pick
+    )  # the visible box, not the hidden input the input event comes from
