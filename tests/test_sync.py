@@ -5149,6 +5149,41 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
     assert json.loads(newest.read_text())["outcome"] == "failed"
 
 
+def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync.UNSHACKLE, "services", lambda: [{"tag": "ATVP", "url": "https://tv.apple.com"}])
+    ep = {"id": 205, "seasonNumber": 2, "episodeNumber": 5, "series": {"title": "Show"}}
+    rest = ("If its source is another one, the added audio may be a few seconds out of step; another team's release of the "
+            "same stream is fine. Add the audio to it, or download the whole episode again?")
+
+    def asked(want, service):
+        sync.INBOX_FILE.unlink(missing_ok=True)
+        sync.ask_audio(ep, {"service": service}, want, {"path": "/tv/Show - S02E05.mkv", "sceneName": "Show.S02E05.WEB-DL-OTHER"})
+        [item] = json.loads(sync.INBOX_FILE.read_text())["items"]
+        assert item["action"] == {"kind": "confirm-audio", "id": "audio:205", "episode": 205, "service": service,
+                                  "label": "Show S02E05", "text": item["message"]}
+        return item["message"]
+
+    assert asked("fr", "ATVP") == ("The French audio is on Apple TV+, but the file you have (Show.S02E05.WEB-DL-OTHER) "
+                                   f"doesn't say it comes from Apple TV+. {rest}")
+    assert asked("pt-BR", "ATVP").startswith("The Portuguese (Brazil) audio is on Apple TV+,")
+    assert asked("en-US", "ATVP").startswith("The English audio is on Apple TV+,")  # a region Sonarr has no name for: its language
+    assert asked("xx", "ZZZ") == ("The xx audio is on ZZZ, but the file you have (Show.S02E05.WEB-DL-OTHER) "
+                                  f"doesn't say it comes from ZZZ. {rest}")  # no name known: as written
+
+    class Stalled:  # another serve, slow or down: never waited on for a name the main one has
+        def services(self):
+            raise AssertionError("another serve was asked")
+    monkeypatch.setattr(sync, "BACKENDS", {"other": Stalled()})
+    assert asked("fr", "ATVP").startswith("The French audio is on Apple TV+,")
+    monkeypatch.setattr(sync, "BACKENDS", {})
+
+    def down():
+        raise sync.UnshackleError("unshackle serve is unreachable")
+    monkeypatch.setattr(sync.UNSHACKLE, "services", down)
+    assert asked("fr", "ATVP").startswith("The French audio is on ATVP, but")  # Unshackle down: the tag, no error
+
+
 def test_audio_only_authentication_failure_is_kept_as_evidence(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()

@@ -57,6 +57,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **The audio question in the bell names the language and the service.** It now reads "The French audio is on
+  Apple TV+" instead of "The fr audio is on ATVP". A language or service with no known name still shows its code.
+  Questions already in the bell keep their old wording. (#503)
 - Updated the bundled Unshackle Docker image pin to the v7.0.0 fork merge (`306f167b`), refreshed the `unshackle.yaml` editor key suggestions (`wide_output`, `dl.skip_missing`, `dl.sub_font`, `language_tags.audio_contain_all`, `muxing.default_subtitle_type`, `subtitle.ass_style`, `subtitle.dedupe_codecs`), and updated the `--worst` help text to reflect that `-q/--quality` is no longer required.
 - **Interface accessibility, layout, copy, typography, color, and motion polish.** Resolved 52 interface audit findings across the web UI and server errors: added hollow-ring shapes and day-cell status counts on the Schedule month view, exposed horizontal scrollbars and scroll-edge fades across all horizontal strip controls (preserving the cue under reduced motion), added tooltips to truncated titles, aligned DOM reading order with visual order, wired `markInvalid` across every validated input, announced series filter counts and moved the save bar status to a dedicated live region, converted spoiler titles to native buttons, added screen-reader text for switched-off libraries and episode row details, paused toasts on hover/focus with 5s default timing, unified switches and modal sticky actions, added safe-area insets and `dvh` viewport sizing, lifted `--fs-caption` to `0.75rem`, distinguished `--live` in orange from `--err`/`--warn`, removed overshoot easing, added `non-scaling-stroke` on icons, unified DownStream naming/filenames (`downstream-` backups while still reading legacy `unshacklarr-` files), replaced pointer-only "click" copy with "select", added clear next-step remedies to server errors and empty states, and synced all nine locales.
 - **Sonarr's v5 API only.** Every call to Sonarr now goes through `/api/v5`, no longer a mix of v3 and v5.
@@ -164,6 +167,20 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
+  Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
+  checking any series and is shown as stopped. (#507)
+- **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
+  just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
+  shows the error instead, as it does for a series never looked up. (#504)
+- **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
+  by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
+  download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
+  other. Finds from a check made before this version stay listed until the next check, and the list shows as before
+  when Sonarr can't be reached. (#524)
+- Refused a new device file whose name a device of the other kind already has, so adding `foo.prd` next to a Widevine `foo` no longer gives `unshackle.yaml`'s `cdm:` section one name for two devices. (#527)
+- Refused a new device file whose name a remote CDM already has, so adding `foo.wvd` while `unshackle.yaml` lists a remote CDM called `foo` no longer leaves services set to `foo` reaching only one of the two. (#542)
+- Said "A device file is at most 750 KB" when an added device file is bigger. Before, a file from about 750 KB to 1 MB failed with a technical message about the request size. Real Widevine and PlayReady device files are a few KB, so the lower limit leaves room for any of them. (#527)
 - Kept a sign-in's newest state on the Services page when answers arrive out of order, so a slow refresh no longer brings back Sign in while one runs, and a slow answer to Sign in no longer shows a finished sign-in as running.
 - Searched and listed with the profile and proxy settings under `dl:` in `unshackle.yaml`, as downloads do, so the Episodes tab, programme searches and the daily service check no longer call a title or service unavailable that downloads reach. (#326)
 - Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)

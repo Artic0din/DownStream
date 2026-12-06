@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import importlib
 import json
@@ -3355,7 +3356,7 @@ def test_the_yaml_editor_files_are_served_and_know_unshackle_keys():
 
 
 def test_a_service_is_named_as_people_know_it():
-    from unshacklarr.web import service_name
+    from unshacklarr.sync import service_name
     name = lambda tag, help_="", url="": service_name({"tag": tag, "help": help_, "url": url})
     assert name("RMCP", "Service code for RMC+ (https://www.rmcplus.fr)") == "RMC+"
     assert name("DSNP", "Service code for Disney+ Streaming Service (https://disneyplus.com).") == "Disney+"
@@ -5405,6 +5406,34 @@ def test_a_failed_suggestion_lookup_keeps_the_cached_entry(tmp_path, monkeypatch
     reply = asyncio.run(ask_suggest(web, 1))
     assert json.loads(reply.text)["checked"] == old["checked"]
     assert json.loads(web.TMDB_CACHE.read_text()) == {"1": old}
+
+
+@pytest.mark.parametrize("failure", ["tmdb", "unshackle"])
+def test_a_failed_lookup_for_new_countries_does_not_show_the_old_regions_links(tmp_path, monkeypatch, failure):
+    web = suggest_module(tmp_path, monkeypatch)
+    old = {"countries": ["AU"], "checked": "2020-01-01T00:00:00+00:00", "map": web.SUGGEST_MAP,
+           "links": [{"service": "TEN", "url": "https://10.com.au/1", "country": "AU", "kind": "native"}]}
+    web.TMDB_CACHE.write_text(json.dumps({"1": old}))
+    monkeypatch.setattr(web, "read_config", lambda: {"tmdb_countries": ["GB"]})
+    error = web.requests.ConnectionError("down") if failure == "tmdb" else web.UnshackleError("no services")
+
+    def tmdb_links(tmdb_id, country, domains):
+        raise error
+
+    monkeypatch.setattr(web, "tmdb_links", tmdb_links)
+    with pytest.raises(web.web.HTTPBadGateway) as refused:
+        asyncio.run(ask_suggest(web, 1))
+    assert refused.value.text == (web.tmdb_error(error) if failure == "tmdb" else web.no_credentials(error))
+    assert json.loads(web.TMDB_CACHE.read_text()) == {"1": old}
+    with pytest.raises(web.web.HTTPBadGateway):  # nothing cached: refused as before
+        asyncio.run(ask_suggest(web, 2))
+
+    monkeypatch.setattr(web, "tmdb_links", lambda tmdb_id, country, domains: [
+        {"service": "iP", "url": "https://bbc.co.uk/iplayer/1", "country": country, "kind": "native"}])
+    reply = json.loads(asyncio.run(ask_suggest(web, 1)).text)
+    fresh = json.loads(web.TMDB_CACHE.read_text())["1"]
+    assert reply["checked"] == fresh["checked"] != old["checked"] and fresh["countries"] == ["GB"]
+    assert [l["url"] for l in fresh["links"]] == ["https://bbc.co.uk/iplayer/1"]
 
 
 def test_accepted_audio_languages_are_language_codes(tmp_path, monkeypatch):
@@ -8269,6 +8298,65 @@ def test_a_replaced_episode_leaves_upgrades_for_good_and_a_check_asked_while_one
     assert _raises(lambda: asyncio.run(web.upgrades_action(Req())), web.web.HTTPConflict)
 
 
+def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
+    # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
+    # Replace would download over that new file
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: X, title: t, ladder: L}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [{"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+                                                         {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "Show"}})
+    eps = [{"id": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": 70,
+            "episodeFile": {"id": 70, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}}}]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: eps)
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {"service": "X", "title_id": "t", "wanted": [wanted]})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    monkeypatch.setattr(sync, "list_tracks", lambda *a: [{"title": {"season": 1, "number": 1}, "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}]}])
+    web.scan_upgrades()
+    assert [i["episodeFileId"] for i in web.read_json(web.upgrades_file(""), {})["items"]] == [70]  # the file it was checked against
+    seen = web.read_json(web.upgrades_seen_file(""), {})
+    del seen["1"]["item"]["episodeFileId"]  # an answer kept from before: its find gets the file id back when reused
+    web.write_atomic(web.upgrades_seen_file(""), json.dumps(seen))
+    monkeypatch.setattr(sync, "list_tracks", lambda *a: pytest.fail("a kept answer is not asked again"))
+    web.scan_upgrades()
+    assert [i["episodeFileId"] for i in web.read_json(web.upgrades_file(""), {})["items"]] == [70]
+
+    found = {"episodeId": 1, "tvdbId": 1, "sxxeyy": "S01E01", "episodeFileId": 70}
+    changed = {"episodeId": 2, "tvdbId": 1, "sxxeyy": "S01E02", "episodeFileId": 71}
+    deleted = {"episodeId": 3, "tvdbId": 2, "sxxeyy": "S01E01", "episodeFileId": 72}
+    legacy = {"episodeId": 4, "tvdbId": 2, "sxxeyy": "S01E02"}  # found before the file id was kept: listed until the next check
+    items = [found, changed, deleted, legacy]
+    for name in ("", "sonarr-4k"):
+        web.write_atomic(web.upgrades_file(name), json.dumps({"checked": "2026-10-08T00:55:36+00:00", "items": items}))
+    monkeypatch.setattr(sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k", "quality_ladder": "4K"}})
+    files_now = {1: 70, 2: 81, 3: 0, 4: 90}  # S01E02 replaced by Sonarr itself, the other series' S01E01 deleted
+    asked = []
+
+    def sonarr_get(path, **p):
+        asked.append((path, (sync.instance() or {}).get("name", ""), list(p["episodeIds"])))
+        return [{"id": i, "hasFile": bool(files_now[i]), "episodeFileId": files_now[i]} for i in p["episodeIds"]]
+    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+    listed = lambda **q: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query=q))).text)  # noqa: E731
+    assert listed()["items"] == [{**found, "running": False}, {**legacy, "running": False}]
+    assert listed(sonarr="sonarr-4k")["items"] == [{**found, "running": False}, {**legacy, "running": False}]
+    assert listed(tvdb="1") == {"items": [{**found, "running": False}], "scanned": False}
+    assert listed(tvdb="2", sonarr="sonarr-4k") == {"items": [{**legacy, "running": False}], "scanned": False}
+    assert asked == [("episode", "", [1, 2, 3]), ("episode", "sonarr-4k", [1, 2, 3]), ("episode", "", [1, 2]), ("episode", "sonarr-4k", [3])]
+
+    def down(path, **p):
+        raise web.requests.ConnectionError("Connection refused")
+    monkeypatch.setattr(sync, "sonarr_get", down)
+    assert listed()["items"] == [{**i, "running": False} for i in items]  # Sonarr not reached: the finds as they were
+    assert listed(tvdb="2", sonarr="sonarr-4k") == {"items": [{**deleted, "running": False}, {**legacy, "running": False}], "scanned": False}
+
+
 def test_an_upgrades_check_with_serve_down_keeps_its_finds_and_is_tried_again(tmp_path, monkeypatch):
     # a check while unshackle serve is down: the episode's last find stays listed, the check isn't dated (the
     # scheduled one tries again at the next hourly look), and a series set up since stays waiting for its own
@@ -10676,13 +10764,13 @@ def test_mounted_multi_document_cdm_config_is_read_only(tmp_path, monkeypatch, b
     from unshacklarr import cdm, web
 
     conf = tmp_path / "unshackle.yaml"
+    cdm.add(conf, tmp_path / "WVDs", tmp_path / "PRDs", "local.wvd", b"WVD")
     original = b"dl: {}\n---\n[\n" if broken else b"dl: {}\n---\nbrowse: {}\n"
     conf.write_bytes(original)
     monkeypatch.setitem(web.sonarr_sync.SETTINGS, "unshackle_config_dir", str(tmp_path))
     monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [])
     monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
-    cdm.add(tmp_path / "WVDs", tmp_path / "PRDs", "local.wvd", b"WVD")
     app = aiohttp_web.Application()
     app.router.add_get("/api/cdm", web.list_cdm)
     app.router.add_get("/api/cdm/routes", web.list_cdm_routes)
@@ -10771,6 +10859,79 @@ def test_a_language_check_sonarr_refuses_can_be_asked_again(tmp_path, monkeypatc
     with pytest.raises(web.web.HTTPBadGateway):
         asyncio.run(web.languages_action(Request()))
     assert web.language_scan["running"] is False
+
+
+def language_check_web(tmp_path, monkeypatch, status):
+    """A web whose Sonarr has one set-up series to check and answers system/status with status(). Returns it, the
+    other Sonarr paths a check asked for, and a semaphore released as each check ends."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text("settings: {audio_accept: 'fr,en', audio_prefer: fr}\nseries:\n  1: {service: X, title: a}\n")
+    asked, ended = [], threading.Semaphore(0)
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "Show"}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **p: status() if path == "system/status" else asked.append(path) or [])
+    scan = web.scan_languages
+    monkeypatch.setattr(web, "scan_languages", lambda: (scan(), ended.release()))
+    return web, asked, ended
+
+
+@responses.activate
+def test_a_language_check_stopped_while_sonarr_is_asked_scans_nothing(tmp_path, monkeypatch):
+    # Stop clicked while Sonarr's status is on its way: the check that follows ends at once, said stopped (#507)
+    from aiohttp.test_utils import TestClient, TestServer
+    asking, answer = threading.Event(), threading.Event()
+    web, asked, ended = language_check_web(tmp_path, monkeypatch, lambda: (asking.set(), answer.wait(5)))
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            check = asyncio.create_task(client.post("/api/languages/check", headers=page))
+            assert await asyncio.to_thread(asking.wait, 5)
+            stop = await client.post("/api/languages/stop", headers=page)
+            answer.set()
+            return [r.status for r in (stop, await check)]
+    assert asyncio.run(go()) == [200, 200]
+    assert ended.acquire(timeout=5)
+    assert "episode" not in asked and web.language_scan["done"] == 0 and web.language_scan["running"] is False
+    assert web.read_json(web.LANGUAGES_FILE, {})["stopped"] is True
+
+
+def test_a_stop_left_over_does_not_cancel_the_next_language_check(tmp_path, monkeypatch):
+    # A Stop sent with no check going on, or to a check whose Sonarr status then failed, does not end the next check
+    asking, answer, down = threading.Event(), threading.Event(), []
+
+    def status():
+        if down:
+            asking.set()
+            answer.wait(5)
+            raise down.pop()
+    web, asked, ended = language_check_web(tmp_path, monkeypatch, status)
+
+    class Request:
+        def __init__(self, action):
+            self.match_info = {"action": action}
+
+    def checked_to_the_end():
+        return ended.acquire(timeout=5) and web.language_scan["done"] == 1 and not web.read_json(web.LANGUAGES_FILE, {})["stopped"]
+
+    asyncio.run(web.languages_action(Request("stop")))
+    asyncio.run(web.languages_action(Request("check")))
+    assert checked_to_the_end()
+
+    down.append(web.requests.ConnectionError("down"))
+
+    async def stop_then_fail():
+        check = asyncio.create_task(web.languages_action(Request("check")))
+        assert await asyncio.to_thread(asking.wait, 5)
+        await web.languages_action(Request("stop"))
+        answer.set()
+        with pytest.raises(web.web.HTTPBadGateway):
+            await check
+    asyncio.run(stop_then_fail())
+    assert web.language_scan["running"] is False
+    asyncio.run(web.languages_action(Request("check")))
+    assert checked_to_the_end() and asked == ["episode", "episodefile"] * 2
 
 
 def test_interface_audit_error_messages_and_legacy_backup_names(tmp_path, monkeypatch):
@@ -11243,7 +11404,7 @@ def test_v1_audio_confirmation_survives_queue_restore(tmp_path, monkeypatch, cho
         output = tmp_path / "audio-add"
         monkeypatch.setattr(sync, "library_file", lambda _: library)
         monkeypatch.setattr(sync, "episode_folder", lambda _: output)
-        monkeypatch.setattr(sync, "backend_for", lambda *_: SimpleNamespace(name="test"))
+        monkeypatch.setattr(sync, "backend_for", lambda *_: SimpleNamespace(name="test", services=lambda: []))
         monkeypatch.setattr(sync, "download_request", lambda *_: {})
         monkeypatch.setattr(sync, "duration_of", lambda _: 60.0)
         monkeypatch.setattr(sync, "mkv_tracks", lambda _: [{"type": "audio", "id": 0}])
@@ -13227,8 +13388,8 @@ def test_cdm_routes_api_reads_and_saves_only_route_and_device_metadata(tmp_path,
     web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = cdm.folders(conf)
-    cdm.add(wvds, prds, "l3.wvd", b"WVD device payload fixture")
-    cdm.add(wvds, prds, "tv.prd", b"PRD device payload fixture")
+    cdm.add(conf, wvds, prds, "l3.wvd", b"WVD device payload fixture")
+    cdm.add(conf, wvds, prds, "tv.prd", b"PRD device payload fixture")
     (wvds / "fallback.PRD").write_bytes(b"PRD device payload fixture")
     conf.write_text(
         "cdm:\n  default: l3\n  NF:\n    widevine: l3\n    playready: tv\n"
@@ -13371,7 +13532,7 @@ def test_cdm_action_resolves_directories_after_raw_yaml_save(tmp_path, monkeypat
     before = "directories:\n  wvds: old_devices\ncdm:\n  NF: old\n"
     intervening = before.replace("old_devices", "new_devices")
     conf.write_text(before)
-    cdm.add(tmp_path / "new_devices", tmp_path / "PRDs", "new.wvd", b"WVD")
+    cdm.add(conf, tmp_path / "new_devices", tmp_path / "PRDs", "new.wvd", b"WVD")
     lock = cdm.ROUTE_LOCK
     raw_saved = False
 
@@ -13452,7 +13613,7 @@ def test_cdm_api_hides_config_credentials_aliased_into_routes(tmp_path, monkeypa
 
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = cdm.folders(conf)
-    cdm.add(wvds, prds, "old.wvd", b"WVD")
+    cdm.add(conf, wvds, prds, "old.wvd", b"WVD")
     conf.write_text(
         "decrypt_labs_api_key: &labs fixture-labs\n"
         "provider_password: &provider fixture-provider\n"
@@ -13525,8 +13686,8 @@ def test_cdm_route_response_uses_the_written_snapshot_even_if_yaml_changes_again
 
     conf = tmp_path / "unshackle.yaml"
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "beta.wvd", b"WVD")
-    cdm.add(*paths[1:], "alpha.wvd", b"WVD")
+    cdm.add(*paths, "beta.wvd", b"WVD")
+    cdm.add(*paths, "alpha.wvd", b"WVD")
     conf.write_text(
         "cdm:\n  NF: beta\n  AMZN: {profile: ' leading-space', remote: '@lab'}\n"
         "remote_cdm:\n  - {name: '@lab', type: widevine}\n  - {name: '@lab', type: playready}\n"
@@ -13571,7 +13732,7 @@ def test_cdm_history_preserves_serialized_edits_during_same_clock_tick(tmp_path,
     initial = "cdm:\n  default: old\n"
     conf.write_text(initial)
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "CONFIG_HISTORY", tmp_path / "history")
     monkeypatch.setattr(web, "datetime", FrozenClock)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
@@ -13724,7 +13885,7 @@ def test_cdm_endpoints_filter_remote_config_metadata(tmp_path, monkeypatch, endp
     conf = tmp_path / "unshackle.yaml"
     conf.write_text(cases[case])
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     info = {"info": {"company": f"https://fixture-user:fixture-pass@cdm.invalid/{marker}"},
             "short-info": {"serial": "abc"},
@@ -13818,7 +13979,7 @@ def test_cdm_delete_api_targets_the_selected_playready_device(tmp_path, monkeypa
     conf = tmp_path / "unshackle.yaml"
     conf.write_text("cdm: {}\n")
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "play.prd", b"PRD")
+    cdm.add(*paths, "play.prd", b"PRD")
     file, directory = paths[2] / "play.prd", paths[2] / "play"
     directory.mkdir()
     tests = tmp_path / "cdm-tests.json"
@@ -13847,6 +14008,61 @@ def test_cdm_delete_api_targets_the_selected_playready_device(tmp_path, monkeypa
     assert json.loads(tests.read_text()) == ({} if folder is False else {"PlayReady:play": {"ok": True}})
 
 
+@pytest.mark.parametrize(("over", "status"), [(0, 200), (1, 400), (150_000, 413)])
+def test_cdm_add_api_takes_a_device_file_up_to_its_limit_and_states_the_limit_past_it(tmp_path, monkeypatch, over, status):
+    """The file arrives as base64 in JSON: a file at the limit gets through aiohttp's 1 MiB body limit, and one past
+    either limit is refused in DownStream's words, never aiohttp's."""
+    from aiohttp import web as aiohttp_web
+    from aiohttp.test_utils import TestClient, TestServer
+    from unshacklarr import cdm, web
+
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("cdm: {}\n")
+    paths = (conf, *cdm.folders(conf))
+    monkeypatch.setattr(web, "cdm_paths", lambda: paths)
+    monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
+    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
+    monkeypatch.setattr(web, "UNSHACKLE", SimpleNamespace(configure=lambda _: None, settings={}, services=lambda: []))
+    app = aiohttp_web.Application()  # as web.app: no client_max_size of its own
+    app.router.add_post("/api/cdm/{action:add}", web.cdm_action)
+    data = base64.b64encode(b"WVD" + bytes(cdm.MAX_SIZE + over - 3)).decode()
+
+    async def go():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/cdm/add", json={"filename": "big.wvd", "data": data})
+            return response.status, await response.text()
+
+    code, body = asyncio.run(go())
+    assert code == status
+    if over:
+        assert body == f"A device file is at most {cdm.MAX_SIZE // 1000} KB"
+        assert not (paths[1] / "big.wvd").exists()
+    else:
+        assert (paths[1] / "big.wvd").stat().st_size == cdm.MAX_SIZE
+        assert [d["name"] for d in json.loads(body)["devices"]] == ["big"]
+
+
+def test_cdm_add_api_refuses_a_device_file_named_like_a_remote_cdm(tmp_path, monkeypatch):
+    from aiohttp import web as aiohttp_web
+    from aiohttp.test_utils import TestClient, TestServer
+    from unshacklarr import cdm, web
+
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("remote_cdm:\n  - {name: foo, device_type: ANDROID, host: 'https://cdm.example/', secret: k}\n")
+    paths = (conf, *cdm.folders(conf))
+    monkeypatch.setattr(web, "cdm_paths", lambda: paths)
+    app = aiohttp_web.Application()
+    app.router.add_post("/api/cdm/{action:add}", web.cdm_action)
+
+    async def go():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/cdm/add", json={"filename": "foo.wvd", "data": base64.b64encode(b"WVD").decode()})
+            return response.status, await response.text()
+
+    assert asyncio.run(go()) == (400, "foo is already a device's or a remote CDM's name")
+    assert sorted(p.name for p in tmp_path.rglob("*")) == ["unshackle.yaml"]
+
+
 def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypatch):
     from unshacklarr import cdm, web
 
@@ -13860,8 +14076,8 @@ def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypa
         "  - {name: too_large, security_level: 12345}\n"
     )
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "valid.wvd", b"WVD\x02\x02\x03")
-    cdm.add(*paths[1:], "out_of_range.wvd", b"WVD\x02\x02\x0a")
+    cdm.add(*paths, "valid.wvd", b"WVD\x02\x02\x03")
+    cdm.add(*paths, "out_of_range.wvd", b"WVD\x02\x02\x0a")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [])
 
@@ -13903,7 +14119,7 @@ def test_cdm_api_masks_config_credentials_in_device_test_errors(tmp_path, monkey
     prefix = "dl: {}\n---\n" if config_shape == "multiple" else ""
     initial = f"{prefix}auth: {{headers: [{marker}, k19, q7, and, at, q4]}}\ncdm: {{NF: old}}\n"
     conf.write_text(initial)
-    cdm.add(tmp_path / "WVDs", tmp_path / "PRDs", "old.wvd", b"WVD")
+    cdm.add(conf, tmp_path / "WVDs", tmp_path / "PRDs", "old.wvd", b"WVD")
     cache = tmp_path / "cdm_tests.json"
     monkeypatch.setattr(web, "CDM_TESTS", cache)
     monkeypatch.setitem(web.sonarr_sync.SETTINGS, "unshackle_config_dir", str(tmp_path))
@@ -13959,7 +14175,7 @@ def test_cdm_api_masks_single_char_rotated_credentials(tmp_path, monkeypatch, so
     conf = tmp_path / "unshackle.yaml"
     conf.write_text("auth: {headers: [x]}\ncdm: {NF: old}\n")
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     cache = tmp_path / "cdm_tests.json"
     monkeypatch.setattr(web, "CDM_TESTS", cache)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
@@ -14017,7 +14233,7 @@ def test_cdm_api_masks_url_credentials_in_prose(tmp_path, monkeypatch, credentia
     conf = tmp_path / "unshackle.yaml"
     conf.write_text(f"auth: {{headers: [{credential}]}}\n")
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm_tests.json")
     monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
@@ -14051,7 +14267,7 @@ def test_cdm_diagnostic_paths_mask_short_credentials(tmp_path, monkeypatch, sour
     initial = "auth: {headers: [q4, q7, at]}\ncdm: {NF: tv_sl3000}\n"
     conf.write_text(initial)
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "tv_sl3000.prd", b"PRD")
+    cdm.add(*paths, "tv_sl3000.prd", b"PRD")
     error = (
         "Rejected [q4] [z82] [at]. Upstream rejected q4. "
         "GET https://cdm.invalid/playready?key=q7&hdnea=fixture. "
