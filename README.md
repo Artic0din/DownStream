@@ -407,7 +407,7 @@ unshackle dl -al en -w S01E01 NF 81040344
 
 This downloads the first episode with its original Korean video and English audio.
 A dub language the title does not carry still fails with "not found in audio tracks".
-A `lang` value under `dl:` in `unshackle.yaml` also applies to video, so remove it or override it with `-vl`.
+A `lang` value under `dl:` in the Unshackle config file also applies to video, so remove it or override it with `-vl`.
 Unshacklarr, Sonarr, or any other caller that requests a dub language should send `-al <lang>`, not `-l <lang>`.
 
 ### Runtime material

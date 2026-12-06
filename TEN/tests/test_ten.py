@@ -320,6 +320,19 @@ def test_search_returns_nothing_without_usable_results_or_a_direct_match(results
     assert list(service.search()) == []
 
 
+def test_search_returns_nothing_for_punctuation_only_query_without_calling_endpoint() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(status_code=400, text="blank query rejected"),
+    )
+    service = make_service(title="!!!", session=session)
+
+    assert list(service.search()) == []
+    assert session.calls == []
+
+
 def test_ten_is_discovered_with_the_v6_service_contract() -> None:
     service = load_service(REPOSITORY_ROOT / "TEN/__init__.py")
     assert service.__name__ == "TEN"

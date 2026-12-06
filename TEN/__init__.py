@@ -292,6 +292,8 @@ class TEN(Service):
     def search(self) -> Generator[SearchResult, None, None]:
         slug = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
         search_query = re.sub(r"[^a-z0-9]+", " ", self.title.lower()).strip()
+        if not search_query:
+            return
         direct_url = f"https://10.com.au/{slug}"
         direct_data: dict[str, Any] = {}
         if self.TITLE_RE.fullmatch(direct_url):

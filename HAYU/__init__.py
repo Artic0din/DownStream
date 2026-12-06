@@ -410,9 +410,14 @@ class HAYU(Service):
             show_id = identifier(result.get("id"), "search result ID")
             url = f"https://www.hayu.com/show/{show_id}"
             try:
-                if self.parse_title(url) != ("show", show_id):
-                    continue
+                parsed = self.parse_title(url)
             except ValueError:
+                parsed = None
+            if parsed != ("show", show_id):
+                logging.getLogger("HAYU").warning(
+                    "Hayu search skipped result %r; generated show URL was not accepted",
+                    show_id,
+                )
                 continue
             yield make_search_result(
                 SearchResult,

@@ -527,7 +527,7 @@ SEARCH_CASES: tuple[SearchContractCase, ...] = (
     SearchContractCase(
         "TEN",
         "!!!",
-        ("https://10.com.au/valid-show",),
+        (),
         _prepare_noop,
         _ten_punctuation_query_respond,
         case_id="TEN-punctuation-query",

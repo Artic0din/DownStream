@@ -82,6 +82,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Routed all DASH and HLS manifest fetches and track conversions through `provider_http` so signed manifest URLs cannot leak into transport or parser errors across any adapter, and enforced this with a convention check.
+- Made 10 search return no results for punctuation-only queries instead of calling the search endpoint with a blank query.
+- Made Hayu warn when a search result's generated show URL is not accepted by the title parser, instead of dropping it silently.
 - Validated Hayu search show IDs and 10 direct-probe URLs against their title parsers before emitting search results, and added a cross-adapter contract test confirming every adapter's `search()` result IDs open cleanly in `get_titles()`.
 - Classified refused and expired saved sessions on Stan, Amazon Prime Video, Apple TV+, Hayu, HBO Max, Paramount+, and 7plus as authentication failures (`AUTH_FAILED`, HTTP 401) instead of `INVALID_INPUT` (HTTP 400), and made Stan fall through to interactive re-pairing when both a stored pairing and a retained cookie export are refused (#451).
 - Fixed HBO Max `--all-drm` sending the secondary DRM system's licence challenge to the primary DRM system's licence URL by tracking per-DRM licence URLs and fetching the secondary scheme's playback URL on demand (#441).

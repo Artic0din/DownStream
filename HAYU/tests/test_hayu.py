@@ -2974,6 +2974,45 @@ def test_search_returns_nothing_for_a_query_without_shows() -> None:
     assert list(service.search()) == []
 
 
+def test_search_warns_and_skips_when_show_url_is_not_accepted(caplog: pytest.LogCaptureFixture) -> None:
+    service = make_service(
+        {
+            (
+                "GET",
+                "https://api.example/content/search?q=mixed&portabilityEcho=true&platform=web",
+            ): {
+                "shows": {
+                    "items": [
+                        {
+                            "id": "not-a-number",
+                            "title": "Broken ID",
+                            "description": "Should be skipped with a warning.",
+                        },
+                        {
+                            "id": "29518376363",
+                            "title": "Below Deck",
+                            "description": "Upstairs and downstairs worlds collide at sea.",
+                        },
+                    ]
+                }
+            },
+        },
+        title="mixed",
+        content_type="query",
+        content_id="mixed",
+    )
+    caplog.set_level("WARNING", logger="HAYU")
+
+    results = list(service.search())
+
+    assert [result.id for result in results] == ["https://www.hayu.com/show/29518376363"]
+    assert any(
+        record.levelno == logging.WARNING and "not-a-number" in record.getMessage()
+        for record in caplog.records
+        if record.name == "HAYU"
+    )
+
+
 def test_get_tracks_clears_a_parser_fallback_original_flag_for_inferred_language() -> None:
     # An "und" manifest makes the parser apply the fallback and mark the stream
     # original before this loop sees it; an inferred language must clear that too.

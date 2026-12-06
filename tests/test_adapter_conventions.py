@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -31,7 +32,22 @@ REPO_DOCS = (
     ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
 )
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
-BACKTICK_PATH_RE = re.compile(r"`((?:docs|reference|tests|\.github|[A-Z]{2,})/[A-Za-z0-9_./-]+)`")
+# Nested paths under known roots, plus bare root filenames with a repo-file extension.
+BACKTICK_PATH_RE = re.compile(
+    r"`("
+    r"(?:docs|reference|tests|\.github|[A-Z]{2,})/[A-Za-z0-9_./-]+"
+    r"|"
+    r"[A-Za-z0-9_-]+\.(?:md|toml|py|json|txt|lock|yml|yaml|cfg|ini|rst)"
+    r")`"
+)
+
+
+def local_doc_path(target: str) -> str | None:
+    """Return a local relative path from a markdown link, without query or fragment."""
+    if target.startswith(("http://", "https://", "mailto:", "#")):
+        return None
+    path = unquote(urlsplit(target).path)
+    return path or None
 
 
 def parse(path: Path) -> ast.Module:
@@ -196,14 +212,26 @@ def test_readme_auth_and_cdm_table_matches_adapters() -> None:
     assert drift == [], "README Authentication and CDM table drifted from adapter code"
 
 
+def test_backtick_path_re_matches_root_filenames() -> None:
+    assert BACKTICK_PATH_RE.findall("`AGENTS.md` and `pyproject.toml`") == ["AGENTS.md", "pyproject.toml"]
+    assert BACKTICK_PATH_RE.findall("`docs/netflix-4k.md`") == ["docs/netflix-4k.md"]
+    assert BACKTICK_PATH_RE.findall("`idp.hayu.com` `disneyplus.com` `glt_...`") == []
+
+
+def test_local_doc_path_strips_query_and_fragment() -> None:
+    assert local_doc_path("README.md?plain=1") == "README.md"
+    assert local_doc_path("AGENTS.md#section") == "AGENTS.md"
+    assert local_doc_path("docs/netflix-4k.md?plain=1#setup") == "docs/netflix-4k.md"
+    assert local_doc_path("https://example.com/README.md") is None
+    assert local_doc_path("#anchor-only") is None
+
+
 @pytest.mark.parametrize("doc", REPO_DOCS, ids=lambda path: str(path.relative_to(ROOT)))
 def test_repo_docs_reference_existing_paths(doc: Path) -> None:
     text = doc.read_text(encoding="utf-8")
     missing: list[str] = []
     for target in MARKDOWN_LINK_RE.findall(text):
-        if target.startswith(("http://", "https://", "mailto:", "#")):
-            continue
-        rel = target.split("#", 1)[0]
+        rel = local_doc_path(target)
         if rel and not (doc.parent / rel).exists():
             missing.append(rel)
     for rel in BACKTICK_PATH_RE.findall(text):
