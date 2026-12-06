@@ -119,28 +119,44 @@ def write_cookie_file(cookie_jar: MozillaCookieJar, path: Path) -> None:
 
 
 def save_cookies(
-    path: Path, cookies: CookieJar, baseline: dict[CookieKey, tuple] | None = None
+    path: Path, cookies: CookieJar, baseline: dict[CookieKey, tuple] | None = None, seed: bool = False
 ) -> dict[CookieKey, tuple]:
     """Merge a session's cookies into the cookie file at ``path``; return their state, the next save's ``baseline``.
 
     With ``baseline`` (:func:`snapshot_login_cookies` of the jar the session loaded, or this function's last return), a
     cookie is written only when the session added it or changed what a file row holds of it (:func:`row_state`), so a
-    newer value a sign-in saved to the file stays. With none, every cookie is written. A save that writes no cookie
-    leaves the file alone, so it never recreates one a sign-in removed as an empty file that fails to load.
+    newer value a sign-in saved to the file stays. With none, every cookie is written. With ``seed``, for a session
+    whose cookies came from Firefox, not this file, a cookie is also written when the file holds no row for it
+    (:func:`cookie_slot`). A save that writes no cookie leaves the file alone, so it never recreates one a sign-in
+    removed as an empty file that fails to load.
     """
     if hasattr(cookies, "jar"):
         cookies = cookies.jar
 
+    valid = [cookie for cookie in cookies if cookie.name and cookie.domain]
+    slot_scopes: dict[CookieKey, set[CookieKey]] = {}
+    for cookie in valid:
+        slot_scopes.setdefault(cookie_slot(cookie), set()).add(cookie_scope_key(cookie))
+
     state: dict[CookieKey, tuple] = {}
     with cookie_file_lock(path):
         cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
+        held_slots = {cookie_slot(c) for c in cookie_jar}
+        held_scopes = {cookie_scope_key(c) for c in cookie_jar}
         changed = False
-        for cookie in cookies:
-            if not cookie.name or not cookie.domain:
-                continue
+        for cookie in valid:
             key = cookie_key(cookie)
+            slot = cookie_slot(cookie)
             state[key] = cookie_state(cookie)
-            if baseline is None or key not in baseline or row_state(baseline[key]) != row_state(state[key]):
+            missing_on_disk = (
+                cookie_scope_key(cookie) not in held_scopes if len(slot_scopes[slot]) > 1 else slot not in held_slots
+            )
+            if (
+                baseline is None
+                or key not in baseline
+                or row_state(baseline[key]) != row_state(state[key])
+                or (seed and missing_on_disk)
+            ):
                 cookie_jar.set_cookie(cookie)
                 changed = True
         if changed:
@@ -154,6 +170,11 @@ CookieKey = tuple[str, str, str]
 def cookie_key(cookie: Cookie) -> CookieKey:
     """(domain, path, name), the row a cookie file holds a cookie in."""
     return cookie.domain or "", "/" if cookie.path is None else cookie.path, cookie.name
+
+
+def cookie_scope_key(cookie: Cookie) -> CookieKey:
+    """Case- and IPv6-normalized key that keeps the leading dot distinguishing host-only from domain-wide cookies."""
+    return (cookie.domain or "").strip("[]").lower(), cookie_key(cookie)[1], cookie.name
 
 
 def cookie_slot(cookie: Cookie) -> CookieKey:
