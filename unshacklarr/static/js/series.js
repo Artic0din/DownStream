@@ -91,7 +91,7 @@ export function liveRuns(fn) {
   const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id)),
     ...left.filter(w => !streamed.some(c => c.episodeId === w.episodeId && c.instance === w.instance))]);
   const poll = () => {
-    const mine = ++polls, more = () => mine === polls && (waiting.length || left.length) && (again = setTimeout(poll, 3000));
+    const mine = ++polls, more = e => mine === polls && (e || waiting.length || left.length) && (again = setTimeout(poll, 3000));
     clearTimeout(again);
     api('/api/runs?live=1').then(cards => {
       if (mine !== polls) return;

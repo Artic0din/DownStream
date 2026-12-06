@@ -345,9 +345,9 @@ export function live(fn) {
 function watch() {
   const mine = stream = new EventSource('/api/runs/live');
   mine.onmessage = e => {
-    const before = runs?.map(card => card.id).join();
+    const before = runs?.map(card => card.id).join(), was = queue;
     runs = JSON.parse(e.data), queue = e.lastEventId;  // the message's id: web.py runs_live
-    if (runs.map(card => card.id).join() !== before || Date.now() - askedAt > 5000) ask();
+    if (runs.map(card => card.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
     counts();
     watchers.forEach(fn => fn(runs, queue));
   };

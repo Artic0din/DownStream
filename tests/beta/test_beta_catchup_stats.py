@@ -283,6 +283,18 @@ def test_catch_up_hides_an_episode_queued_in_another_tab_behind_a_download_going
     expect(tick(page, "Episode 4")).to_have_count(0)
 
 
+def test_catch_up_reads_the_queue_again_when_the_read_its_mark_asked_for_fails(downstream, tmp_path, page):
+    answers = [{"json": []}]
+    queue(page, answers)
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    until(page, lambda: not answers)
+    expect(tick(page, "Episode 4")).to_be_visible()
+    answers += [{"status": 500}, {"json": [card(1004, "waiting")]}]  # queued in another tab; the first read of it fails
+    live[0].fulfill(**sse([], mark="1"))  # nothing else going on: no card known to wait
+    expect(tick(page, "Episode 4")).to_have_count(0, timeout=8000)  # read again 3 s on
+
+
 def queue(page: Page, answers: list) -> list[Route]:
     """/api/runs?live=1 answered with each of answers in turn (fulfill's arguments), then held: returns the reads held."""
     held: list[Route] = []

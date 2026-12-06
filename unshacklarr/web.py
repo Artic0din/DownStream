@@ -7942,9 +7942,9 @@ async def runs_live(request):
             live = await asyncio.to_thread(live_cards) if sonarr_sync.EpisodeRun.active else []  # idle: no thread
             data = json.dumps(live)
             # The waiting queue, which the cards leave out, as the message's id: a page reads the queue again when it
-            # changes (an episode queued or taken out in another tab, #569). A checksum: short, for the browser to send back
+            # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
             ids = ",".join(sorted(sonarr_sync.waiting))
-            mark = str(zlib.crc32(ids.encode())) if ids else ""
+            mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
             if data != last or mark != queue:
                 head = f"id: {mark}\n" if mark != queue else ""
                 await response.write(f"{head}data: {data}\n\n".encode())
