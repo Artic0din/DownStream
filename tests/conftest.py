@@ -1,8 +1,12 @@
 import os
+import tempfile
 
-# The tests point the app at temporary folders with UNSHACKLARR_DATA: a DOWNSTREAM_DATA exported in the shell would
-# win over it and send their writes to a real install.
+# Importing the app loads config.yaml from its data folder, by default this machine's install (#585): every test gets a
+# temporary one, and a test that needs its own sets UNSHACKLARR_DATA itself. A DOWNSTREAM_DATA exported in the shell
+# would win over both and send the tests' writes to a real install.
 os.environ.pop("DOWNSTREAM_DATA", None)
+DATA = tempfile.TemporaryDirectory(prefix="downstream-tests-")  # removed when the run ends
+os.environ["UNSHACKLARR_DATA"] = DATA.name
 
 # The settings the app reads from the environment (sync.SETTINGS_FROM_ENV, TZ aside): exported in the shell, they would
 # send the tests to a real Sonarr or unshackle (#581). A test that needs one sets it itself.
