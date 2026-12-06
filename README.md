@@ -159,6 +159,15 @@ services:
 
 Browser-cookie fallback ignores this setting.
 
+AMZN downloads the manifest from the CDN Amazon lists first in its playback response, and from Akamai or the first listed CDN when Amazon lists none. Set `cdn` to a name or a list of names to override that order; names match case-insensitively:
+
+```yaml
+services:
+  AMZN:
+    preferences:
+      cdn: [fastly, cloudfront]
+```
+
 ### NF
 
 NF takes either a Widevine or a PlayReady CDM, so both paths stay available.

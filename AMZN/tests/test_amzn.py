@@ -2030,3 +2030,60 @@ def test_playback_ux_locale_follows_the_service_default_language(
     method, _, kwargs = service.session.calls[-1]
     assert method == "POST"
     assert kwargs["params"]["uxLocale"] == expected
+
+
+CDN_URL_SETS = [
+    {"cdn": "Cloudfront", "url": "https://media.example.test/cloudfront.mpd"},
+    {"cdn": "Akamai", "url": "https://media.example.test/akamai.mpd"},
+    {"cdn": "Fastly", "url": "https://media.example.test/fastly.mpd"},
+]
+
+
+def selected_cdn(playback_urls: dict[str, object], preferences: object = None) -> str | None:
+    service = object.__new__(AMZN)
+    service.config = {"preferences": preferences}
+    chosen = service._select_manifest_candidate(CDN_URL_SETS, playback_urls)
+    return chosen and chosen["cdn"]
+
+
+def test_configured_cdn_overrides_amazon_order_and_akamai() -> None:
+    policy = {"failoverPolicy": {"cdnOrder": ["cloudfront", "akamai", "fastly"]}}
+
+    assert selected_cdn(policy, {"cdn": "FASTLY"}) == "Fastly"
+    assert selected_cdn(policy, {"cdn": ["missing", "fastly", "cloudfront"]}) == "Fastly"
+
+
+def test_amazon_cdn_order_selects_its_first_listed_cdn_without_configuration() -> None:
+    assert selected_cdn({"failoverPolicy": {"cdnOrder": ["fastly", "akamai"]}}) == "Fastly"
+
+
+@pytest.mark.parametrize("policy", [{}, {"failoverPolicy": {}}, {"failoverPolicy": {"cdnOrder": []}}])
+def test_missing_cdn_order_keeps_akamai_first(policy: dict[str, object]) -> None:
+    assert selected_cdn(policy) == "Akamai"
+
+
+def test_unmatched_cdn_choices_fall_back_to_akamai_then_the_first_candidate() -> None:
+    service = object.__new__(AMZN)
+    service.config = {}
+    only_cloudfront = [CDN_URL_SETS[0], CDN_URL_SETS[2]]
+
+    assert selected_cdn({"failoverPolicy": {"cdnOrder": ["other"]}}) == "Akamai"
+    assert service._select_manifest_candidate(only_cloudfront, {}) == CDN_URL_SETS[0]
+    assert service._select_manifest_candidate([], {}) is None
+
+
+@pytest.mark.parametrize(
+    "preferences",
+    [{"cdn": 1}, {"cdn": ["akamai", 2]}, {"cdn": {"a": "b"}}, "akamai", {"cdn": ""}, {"cdn": ["  "]}],
+)
+def test_invalid_cdn_preference_is_rejected(preferences: object) -> None:
+    with pytest.raises(
+        ValueError,
+        match="must be a string or a list of strings|must be an object|must be non-empty strings",
+    ):
+        selected_cdn({}, preferences)
+
+
+def test_configured_cdn_uses_exact_match_not_substring() -> None:
+    assert selected_cdn({}, {"cdn": "a"}) == "Akamai"
+    assert selected_cdn({}, {"cdn": "fast"}) == "Akamai"

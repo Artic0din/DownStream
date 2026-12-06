@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Made Amazon Prime Video download its manifest from the CDN Amazon lists first, and added an optional `preferences.cdn` setting to choose another, while responses without a CDN order still use Akamai first (#578).
 - Made Disney+ downloads of dubbed titles end with the programme instead of the dubbing-studio credit card that Disney+ appends to the video, audio and subtitles (#569).
 - Added ABC iview recap, intro and end-credits chapters to episodes resolved from a show URL, from the cue points in the show and season catalogue (#566).
 - Made Disney+ start the Credits chapter at the first frame of the end credits instead of at the later Up Next prompt, and take the intro from Disney+'s older intro labels when the newer ones are missing (#580).

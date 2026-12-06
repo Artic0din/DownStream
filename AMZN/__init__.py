@@ -17,7 +17,7 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import PurePosixPath
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 import click
@@ -920,6 +920,41 @@ class AMZN(Service):
             raise ValueError("Amazon profile preference must be a non-negative integer")
         return configured_index
 
+    def _configured_cdn_order(self) -> list[str]:
+        raw_preferences = self.config.get("preferences")
+        if raw_preferences is not None and not isinstance(raw_preferences, dict):
+            raise ValueError("Amazon preferences must be an object")
+        configured = (raw_preferences or {}).get("cdn")
+        if configured is None:
+            return []
+        names = [configured] if isinstance(configured, str) else configured
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError("Amazon cdn preference must be a string or a list of strings")
+        cleaned = [name.strip().lower() for name in names if name.strip()]
+        if not cleaned and names:
+            raise ValueError("Amazon cdn preference entries must be non-empty strings")
+        return cleaned
+
+    def _select_manifest_candidate(
+        self, candidates: list[dict[str, Any]], playback_urls: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Pick the manifest CDN: configured preference, then Amazon's failover order, then Akamai, then the first."""
+        policy = playback_urls.get("failoverPolicy")
+        amazon_order = policy.get("cdnOrder") if isinstance(policy, dict) else None
+        if not isinstance(amazon_order, list):
+            amazon_order = []
+        preferred = self._configured_cdn_order() + [
+            name.strip().lower() for name in amazon_order if isinstance(name, str) and name.strip()
+        ]
+        for name in preferred:
+            for candidate in candidates:
+                if str(candidate.get("cdn", "")).strip().lower() == name:
+                    return candidate
+        for candidate in candidates:
+            if "akamai" in str(candidate.get("cdn", "")).lower():
+                return candidate
+        return candidates[0] if candidates else None
+
     def _tv_profile_id(self, *, refreshed_access: bool = False) -> str:
         tv = self._tv_session
         if tv is None:
@@ -1393,10 +1428,7 @@ class AMZN(Service):
         candidates = [
             require_object(item, "manifest") for item in require_list(playback_urls.get("urlSets"), "manifest URLs")
         ]
-        manifest = next(
-            (candidate for candidate in candidates if "akamai" in str(candidate.get("cdn", "")).lower()),
-            candidates[0] if candidates else None,
-        )
+        manifest = self._select_manifest_candidate(candidates, playback_urls)
         if manifest is None:
             raise ValueError("Amazon returned no DASH manifest")
         manifest_url = self._https_url(manifest.get("url"), "manifest")
