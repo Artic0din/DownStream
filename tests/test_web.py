@@ -8655,6 +8655,7 @@ def test_a_series_check_a_service_failed_in_part_still_lists_what_it_found(tmp_p
 
 
 def test_a_full_check_a_service_failed_in_part_still_lists_what_it_found(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
     # #541: a failed full check keeps the last full check's date, so a download between the two hid what it found.
     # Its fresh finds go by this check, the kept ones by the check that made them
     web = reloaded_web(tmp_path, monkeypatch)
@@ -8693,6 +8694,18 @@ def test_a_full_check_a_service_failed_in_part_still_lists_what_it_found(tmp_pat
     assert listed() == ["S01E01"]  # found after its download: listed. S01E02's kept find was made before its download: done
     assert web.scan_upgrades("") is False  # and failed again, each find still goes by the check that made it
     assert listed() == ["S01E01"]
+
+    # #568 review: an answer the failed check reused, not asked again, goes by the check that made it. S01E01 was
+    # asked two days ago and replaced a day ago, its file not in Sonarr yet: the reused find stays done
+    asked, since = (datetime.now(timezone.utc) - timedelta(days=n) for n in (2, 1))
+    seen = web.read_json(web.upgrades_seen_file(""), {})
+    seen["11"]["checked"] = asked.isoformat()
+    web.write_atomic(web.upgrades_seen_file(""), json.dumps(seen))
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": asked.isoformat(), "items": [seen["11"]["item"], kept],
+                                                       "series_checked": {}, "scanned": [1]}))
+    cards[0]["ended"] = since.isoformat()
+    assert web.scan_upgrades("") is False
+    assert listed() == ["S01E02"]  # S01E02's kept find, made after its download in October: listed
 
 
 def test_an_upgrades_check_with_serve_down_keeps_its_finds_and_is_tried_again(tmp_path, monkeypatch):
