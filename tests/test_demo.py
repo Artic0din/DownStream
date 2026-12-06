@@ -1,8 +1,11 @@
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).parent.parent
 
@@ -30,3 +33,34 @@ def test_the_tour_card_takes_the_themes_colours_not_a_fixed_dark_one():
     card = card[:card.index("}")]
     assert "background: var(--panel);" in card and "border: 1px solid var(--line);" in card
     assert not re.search(r"#[0-9a-f]{6}", card, re.I), card
+
+
+# demo.js in node, the page's globals stubbed: what its fetch answers for one request
+DEMO_FETCH = r"""
+const fs = require("fs"), vm = require("vm");
+const [js, recorded, path, body] = process.argv.slice(1);
+const anything = new Proxy(function () {}, { get: (t, k) => k === Symbol.toPrimitive ? () => "" : anything, apply: () => anything });
+const store = () => ({ getItem: (k) => k === "downstream-demo" ? JSON.stringify({ configured: true, logged: true }) : null, setItem() {} });  // set up, signed in
+class XMLHttpRequest { open() {} setRequestHeader() {} send() { this.responseText = fs.readFileSync(recorded, "utf8"); } }
+const window = { fetch: async () => { throw new Error("not the demo's"); }, WebSocket: class {} };
+const ctx = vm.createContext({ window, document: anything, navigator: {}, location: { href: "http://demo/" }, localStorage: store(),
+  sessionStorage: store(), addEventListener() {}, XMLHttpRequest, URL, Response, TextEncoder, structuredClone, setTimeout, setInterval, clearInterval, console, Intl });
+vm.runInContext(fs.readFileSync(js, "utf8"), ctx);
+window.fetch(path, { method: "POST", body }).then(async (r) => { console.log(JSON.stringify({ status: r.status, text: await r.text() })); process.exit(); });  // its download timers never stop
+"""
+
+
+def test_test_this_series_gets_the_recorded_answer(tmp_path):
+    """Test this series sends savedTvdbId, not tvdbId: the demo refused it for every series (#564)."""
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    recorded = tmp_path / "data.json"
+    subprocess.run([sys.executable, str(ROOT / "demo" / "record.py"), str(recorded)], check=True, capture_output=True, cwd=ROOT)
+    tvdb = next(k.split()[-1] for k in json.loads(recorded.read_text())["routes"] if k.startswith("POST /api/probe "))
+    body = json.dumps({"show": {}, "seriesId": 1, "savedTvdbId": int(tvdb), "title": "x"})
+    out = subprocess.run(["node", "-e", DEMO_FETCH, "--", str(ROOT / "demo" / "demo.js"), str(recorded), "/api/probe", body],
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    answer = json.loads(out.stdout)
+    assert answer["status"] == 200, answer["text"]
+    assert json.loads(answer["text"])["checks"]
