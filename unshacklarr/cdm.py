@@ -1276,6 +1276,8 @@ def add(wvds: Path, prds: Path, filename: str, content: bytes) -> dict:
         target = folder / f"{path.stem}{suffix}"
         if target.exists() or (folder / path.stem).exists():
             raise CdmError(f"{path.stem} is already there: delete it first to replace it")
+        if any(d["name"] == path.stem for d in devices(wvds, prds)):  # cdm: routes by name alone, whatever the kind
+            raise CdmError(f"{path.stem} is already a device's or a remote CDM's name")
         write_atomic(target, content, shared_or_private(folder))  # a private key
         return describe(target, kind)
 
