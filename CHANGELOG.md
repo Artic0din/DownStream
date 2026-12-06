@@ -161,6 +161,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
+  Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
+  checking any series and is shown as stopped. (#507)
 - **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
   by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
   download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
