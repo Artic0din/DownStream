@@ -33,7 +33,7 @@ export function render(root) {
     const n = sel.size, get = root.querySelector('[data-get]');
     if (!get) return;
     root.querySelector('[data-count]').textContent = n ? `${n} Selected` : 'Select Episodes';
-    get.disabled = !n;
+    get.disabled = !n && !seen;  // while a download is asked, the busy button stays: a second press is ignored
     for (const b of root.querySelectorAll('[data-all]')) {
       const label = [...b.closest('section').querySelectorAll('.tick')].every(x => x.checked) ? 'Deselect All' : 'Select All';
       b.textContent = label, b.setAttribute('aria-label', `${label} of ${b.dataset.all}`);
@@ -45,7 +45,7 @@ export function render(root) {
     const shown = offered(), cards = new Map();
     for (const id of sel) if (shown && !shown.some(e => e.episodeId === id)) sel.delete(id);
     shown?.forEach(e => cards.set(e.tvdbId, [...cards.get(e.tvdbId) || [], e]));
-    fill(at('bar'), !shown || shown.length ? bar : '');
+    fill(at('bar'), !shown || shown.length || seen ? bar : '');
     fill(at('note'), refusal ? `<div class="group callout"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Queued</div>
       <div class="s">${esc(refusal)}</div></div><span></span></div></div>` : '');
     fill(at('list'), !shown ? loading : shown.length ? `<div class="scards">${[...cards.values()].map(eps => card(eps, sel)).join('')}</div>`

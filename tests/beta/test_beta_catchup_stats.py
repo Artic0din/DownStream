@@ -181,6 +181,7 @@ def test_catch_up_reads_again_when_a_download_ends_while_its_list_is_read(downst
     expect(tick(page, "Episode 3")).to_have_count(0)
     held: list[Route] = []
     page.route(re.compile(r"/api/missing(\?.*)?$"), lambda route: held.append(route))
+    page.get_by_label("Aired", exact=True).focus()  # as a person changes it
     page.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
     until(page, lambda: held and len(live) > 1)
     first, polls = held[0].fetch(), polled(page)
@@ -190,6 +191,7 @@ def test_catch_up_reads_again_when_a_download_ends_while_its_list_is_read(downst
     held[0].fulfill(response=first)
     expect(page.get_by_role("heading", name="Nothing Missing")).to_be_visible()
     expect(page.locator("#live")).to_have_text("0 missing episodes")  # what is shown, not what the older list said
+    expect(page.get_by_label("Aired", exact=True)).to_be_focused()  # back on it after the second read too
 
 
 def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer(downstream, tmp_path, page):
@@ -204,7 +206,29 @@ def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer
     live[0].fulfill(**sse([run(1003)], []))  # it started and failed before the server's answer came
     until(page, lambda: len(polls) > 1)
     held[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")  # the page has had the answer
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
+
+
+def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
+    held: list[Route] = []
+    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    page.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")  # Episode 4 alone
+    tick(page, "Episode 4").check()
+    page.get_by_role("button", name="Download").click()
+    until(page, lambda: held and live)
+    polls = polled(page)
+    live[0].fulfill(**sse([run(1004)], []))  # it started and failed before the server's answer came: offered again
+    until(page, lambda: len(polls) > 1)
+    expect(tick(page, "Episode 4")).not_to_be_checked()  # its row drawn again, the selection gone with it
+    tick(page, "Episode 4").check()
+    page.locator("[data-get]").click(force=True)  # pressed again, whatever it shows
+    page.wait_for_timeout(300)
+    assert len(held) == 1, "a second download was asked while the first was out"
+    held[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")
 
 
 def test_catch_up_reads_the_missing_list_again_when_a_download_ends(downstream, tmp_path, page):
