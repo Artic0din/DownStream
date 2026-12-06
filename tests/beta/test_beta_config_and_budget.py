@@ -15,11 +15,9 @@ from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, PASTED_TITLE, 
 
 STATIC = Path(unshacklarr.__file__).parent / "static"
 OWN_CODE = {".html", ".css", ".js", ".json"}  # as #447 counts; the catalogs it deletes count until then
-MAX_LINES = 5_183  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (108),
-# Where to Watch #489 (80), the Schedule (#460: 191, the kit's switch among them), and Catch-Up and Stats (#461, 237);
-# a later screen brings its own lines there: Unshackle, unshackle.yaml, Backups and Sign Out Other Devices, #463 (529),
-# Audio and Languages, #459 (467), Quality and Upgrades, #458 (510), a series' upgrades, #497 (80), Devices, #462 (246),
-# and what holds a series' downloads, #498 (85)
+# One file per issue, named by its number: the lines it adds, then what they are. A file each, not a dict, so two
+# branches that each add an entry merge without a conflict; the budget is their sum.
+LINE_BUDGET = Path(__file__).parent / "line_budget"
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
 # 100 KB, and the 5,490 bytes the shell grew in #488 (the sidebar's places, a route and a stylesheet for each screen
 # to come, the rows and badges), rounded up to 6 KB, and the 2,101 bytes of the shell's password sheet, banner and sizes
@@ -80,7 +78,8 @@ def test_the_new_ui_keeps_to_its_line_budget():
              for p in STATIC.rglob("*") if p.suffix in OWN_CODE}
     lines = {name: len(text) for name, text in files.items()}
     largest = sorted(lines.items(), key=lambda item: -item[1])[:5]
-    assert sum(lines.values()) <= MAX_LINES, f"{sum(lines.values())} lines; the largest: {largest}"
+    budget = sum(int(p.read_text(encoding="utf8").split()[0]) for p in LINE_BUDGET.iterdir() if p.name.isdigit())
+    assert sum(lines.values()) <= budget, f"{sum(lines.values())} lines, {budget} budgeted; the largest: {largest}"
     long = {name: max(map(len, text)) for name, text in files.items() if any(len(line) > MAX_LINE_LENGTH for line in text)}
     assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
 
