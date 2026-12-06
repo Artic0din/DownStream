@@ -60,7 +60,7 @@ from unshackle.core.downloaders import (
     set_speed_limit,
 )
 from unshackle.core.downloaders.vod_renewal import download_renewing
-from unshackle.core.drm import held_key, own_cipher, verify
+from unshackle.core.drm import held_key, key_probe, own_cipher, verify
 from unshackle.core.drm.discovery import fairplay_only
 from unshackle.core.drm.key_resolution import ContentKeyResolver, needs_no_cdm_system
 from unshackle.core.drm.verify import has_encrypted_sample_entry
@@ -3436,6 +3436,7 @@ class dl:
             debug_logger=self.debug_logger,
         )
         verify.DECRYPT_HOOK = self.keys.decrypt_verified
+        key_probe.PROBE_HOOK = partial(key_probe.settle, self.keys)
 
     def cdm_for(self, system: str, quality: int | None = None) -> object | None:
         """Get the CDM for one DRM system, ``widevine``, ``playready`` or a DRM plugin id.
