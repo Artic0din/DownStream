@@ -26,7 +26,7 @@ export function render(root) {
     if (busyNow) return `<span class="status"><span class="spin" aria-hidden="true"></span>${busyNow}</span>`;
     const t = d.test;
     if (!t) return '<div class="status">Not Tested</div>';
-    if (t.ok) return `<div class="status ok">${glyph('ok', 'check')}Passed · ${when(t.at)} · ${t.keys} ${t.keys === 1 ? 'key' : 'keys'}</div>`;
+    if (t.ok) return `<div class="status ok">${glyph('ok', 'check')}Passed · ${when(t.at)} · ${esc(t.keys)} ${t.keys === 1 ? 'key' : 'keys'}</div>`;
     return `<div class="status bad">${glyph('bad', 'x')}${t.revoked ? 'Revoked' : 'Failed'} · ${when(t.at)}</div>${t.error ? `<div class="s">${esc(t.error)}</div>` : ''}`;
   };
   const card = (d, i, ro) => {
@@ -121,18 +121,19 @@ export function render(root) {
     }
   }
 
-  async function run(at, d, word, path, body, ok) {
-    const k = key(d);
+  // A device's own action: its card waits; the answer goes to the device as now listed, which another action may have redrawn
+  async function run(attr, d, word, path, body, ok) {
+    const k = key(d), at = () => `[${attr}="${D.devices.findIndex(x => key(x) === k)}"]`;
     st[k] = word;
     delete errs[k];
-    redraw(at);
+    redraw(at());
     say(`${word} ${d.name}`);
     const answer = await api(path, body).catch(e => e);
     if (!alive) return;
     delete st[k];
     if (answer instanceof Error) errs[k] = answer.message, say(answer.message);
-    else ok(answer);
-    redraw(at);
+    else ok(answer, D.devices.find(x => key(x) === k));
+    redraw(at());
   }
 
   function remoteSheet(r) {
@@ -144,9 +145,10 @@ export function render(root) {
       ${field('device_name', 'Device Name', { value: r?.device_name, attrs: 'autocomplete="off" spellcheck="false" placeholder="L1"' })}</div>`, {
       action: 'Save',
       submit: async form => {
-        // what the form does not show of an edited one goes back as it was, so a save never resets it
-        const kept = Object.fromEntries(['device_type', 'system_id', 'security_level'].filter(k => r?.[k] !== undefined).map(k => [k, r[k]]));
-        const answer = await api('/api/cdm/remote-save', { form: { ...kept, ...values(form) }, was: r?.name || null });
+        // what the form does not show of an edited one goes back as it was, unless its kind changed: a save never resets it
+        const v = values(form), same = r && v.type === r.type;
+        const kept = Object.fromEntries(['device_type', 'system_id', 'security_level'].filter(k => same && r[k] !== undefined).map(k => [k, r[k]]));
+        const answer = await api('/api/cdm/remote-save', { form: { ...kept, ...v }, was: r?.name || null });
         if (!alive) return;
         [D, refused, addErr] = [answer, '', ''];
         say(`${values(form).name} saved`);
@@ -178,14 +180,14 @@ export function render(root) {
     if ('remote' in b.dataset) return remoteSheet(D.remote[b.dataset.remote] || null);
     const d = D.devices[b.dataset.test ?? b.dataset.reprov ?? b.dataset.del], r = D.remote[b.dataset.remdel];
     if (b.dataset.test) {
-      return run(`[data-test="${b.dataset.test}"]`, d, 'Testing', '/api/cdm/test', { kind: d.kind, name: d.name }, t => {
-        d.test = t;
+      return run('data-test', d, 'Testing', '/api/cdm/test', { kind: d.kind, name: d.name }, (t, now) => {
+        if (now) now.test = t;
         say(t.ok ? `${d.name} passed` : `${d.name}: ${t.revoked ? 'revoked' : 'failed'}`);
       });
     }
     if (b.dataset.reprov) {
       if (!await confirmed(`Reprovision ${d.name}?`, 'Reprovision', 'DownStream keeps a copy of the current file first.', false) || !alive) return;
-      return run(`[data-reprov="${b.dataset.reprov}"]`, d, 'Reprovisioning', '/api/cdm/reprovision', { name: d.name }, answer => {
+      return run('data-reprov', d, 'Reprovisioning', '/api/cdm/reprovision', { name: d.name }, answer => {
         D = answer.state;
         say(`${d.name} reprovisioned; the old file is kept`);
       });

@@ -1,11 +1,7 @@
 /* Devices (#462), loaded with its screen: devices.js. Only what the kit doesn't draw */
-.titlebar.pg { flex-wrap: wrap; align-items: flex-end; }  /* the heading first; actions that don't fit wrap under it */
-.titlebar.pg > h1 { flex: 1 1 auto; }
-.titlebar.pg > .tb-acts { margin-left: 0; flex-wrap: wrap; }
 label.btn { cursor: pointer; }  /* Add Device: a file input inside its button */
 label.btn:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; box-shadow: 0 0 0 6px var(--focus-halo); }
 .btn.off { cursor: default; background: var(--control-2); color: var(--label-3); pointer-events: none; }
-.mt { font-family: var(--mono); font-size: 0.92em; }
 .svc-grid.one { grid-template-columns: 1fr; }
 .svc.dev h2.mt { font: 600 var(--t-body)/1.25 var(--mono); overflow-wrap: anywhere; }
 .svc.dev .s.mt { overflow-wrap: anywhere; }

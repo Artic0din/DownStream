@@ -3,6 +3,8 @@ sees it. A refusal shows in the server's own words, so each test asks the server
 import base64
 import re
 
+import yaml
+
 from playwright.sync_api import Page, expect
 
 from beta_harness import (HEADERS, PLAYREADY, REVOKED, WIDEVINE, assert_accessible, configured, device_file, devised, wait_until)
@@ -123,6 +125,16 @@ def test_a_remote_device_is_edited_without_its_secret(downstream, tmp_path, scre
     sheet.get_by_role("button", name="Save").click()
     expect(card(page, "pywv")).to_contain_text("pixel")
     assert "pywv-secret" in (tmp_path / YAML).read_text()  # kept: an empty Secret leaves it as it was
+    # Another kind: none of the old kind's fields go back with it
+    card(page, "pywv").get_by_role("button", name="Edit pywv").click()
+    sheet = page.get_by_role("dialog", name="pywv")
+    sheet.get_by_label("Kind").select_option("playready")
+    sheet.get_by_label("Host").fill("https://cdm.example.com/playready")
+    sheet.get_by_label("Secret").fill("pr-secret")
+    sheet.get_by_role("button", name="Save").click()
+    closed(page)
+    saved = yaml.safe_load((tmp_path / YAML).read_text())["remote_cdm"][0]
+    assert (saved["device_type"], saved["security_level"]) == ("PLAYREADY", 3000) and "system_id" not in saved
 
 
 def test_no_devices_and_a_refused_file(downstream, tmp_path, screen: Page):
