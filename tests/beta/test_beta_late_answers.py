@@ -136,9 +136,10 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
     assert after["live"] == ""
 
 
-@pytest.mark.parametrize("hash", ["#/series", "#/series/900001"])
-def test_a_failure_while_the_next_screen_loads_draws_nothing(downstream, tmp_path, page, hash):
-    """Left for a screen whose module is still loading, the old root still shows: a failure then is not drawn in it (#545, #546)."""
+@pytest.mark.parametrize(("hash", "answer"), [("#/series", "failed"), ("#/series/900001", "failed"), ("#/series/900001", "gone")])
+def test_a_late_answer_while_the_next_screen_loads_draws_nothing(downstream, tmp_path, page, hash, answer):
+    """Left for a screen whose module is still loading, the old root still shows: a failure then is not drawn in it (#545, #546),
+    nor a series that left Sonarr meanwhile (#587)."""
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.add_init_script(NET)
@@ -152,7 +153,11 @@ def test_a_failure_while_the_next_screen_loads_draws_nothing(downstream, tmp_pat
     page.evaluate("() => { window.leftRoot = document.querySelector('main'); }")
     before = seen(page)
     for route in state:
-        route.fulfill(status=500, content_type="text/plain", body="Late failure")
+        if answer == "failed":
+            route.fulfill(status=500, content_type="text/plain", body="Late failure")
+        else:
+            body = route.fetch().json()
+            route.fulfill(json={**body, "series": [s for s in body["series"] if s["tvdbId"] != int(PARAMS["tvdb"])]})
     page.wait_for_function(IDLE)
     assert seen(page) == before
     module[0].continue_()
