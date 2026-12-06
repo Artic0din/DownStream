@@ -6995,9 +6995,10 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             # the series checked (those with a file the ladder could better): Episodes then goes by what was found for them
             scanned = sorted({w[0]["tvdbId"] for w in work} | (set(before.get("scanned") or []) if only else set()))
             # a full check is dated from its start: a replace that ended during it is hidden as done. One a service
-            # failed keeps the last date, so the scheduled check tries again at the next hourly look
+            # failed keeps the last date, so the scheduled check tries again at the next hourly look. A series checked
+            # on its own never dates it (None until a full check), else the scheduler would think the rest were checked
             checked = before.get("checked") if only else last.get("checked") if failed else now.isoformat()
-            write_atomic(upgrades_file(name), json.dumps({"checked": checked or (now.isoformat() if only else None),
+            write_atomic(upgrades_file(name), json.dumps({"checked": checked,
                                                     "items": found, "stopped": upgrade_scan["stop"] or bool(before.get("stopped")),
                                                     "series_checked": alone, "scanned": scanned}))
         return not failed
@@ -7244,9 +7245,11 @@ async def upgrades(request):
     name = (inst or {}).get("name", "")
     last = await asyncio.to_thread(read_json, upgrades_file(name), {})
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
-    # replaced since the check: gone from the list; being replaced now: said so
+    # replaced since its series was checked (on its own, else in the full check): gone from the list; being replaced now: said so
     mine = [c for c in cards if c.get("instance", "") == name]  # that Sonarr's copies only
-    done = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "downloaded" and (c.get("ended") or "") > (last.get("checked") or "")}
+    alone = last.get("series_checked") or {}
+    done = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "downloaded"
+            and (c.get("ended") or "") > (alone.get(str(c.get("tvdbId"))) or last.get("checked") or "")}
     busy = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "running"}
     items = [{**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy} for i in last.get("items") or [] if (i["tvdbId"], i["sxxeyy"]) not in done]
     tvdb = request.query.get("tvdb", "")

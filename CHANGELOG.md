@@ -166,6 +166,10 @@ Every change worth knowing, newest first. The format follows
   download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
   other. Finds from a check made before this version stay listed until the next check, and the list shows as before
   when Sonarr can't be reached. (#524)
+- **Checking one series in Upgrades no longer hides what it finds, or delays the scheduled check.** A replace you made
+  after the last full check hid the upgrade a later Check of that series found. Each find is now hidden only by a
+  replace made after its own series was checked. Checking one series before any full check no longer counts as a full
+  check, so the scheduled check of every series still runs on time. (#525)
 - Kept a sign-in's newest state on the Services page when answers arrive out of order, so a slow refresh no longer brings back Sign in while one runs, and a slow answer to Sign in no longer shows a finished sign-in as running.
 - Searched and listed with the profile and proxy settings under `dl:` in `unshackle.yaml`, as downloads do, so the Episodes tab, programme searches and the daily service check no longer call a title or service unavailable that downloads reach. (#326)
 - Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)
