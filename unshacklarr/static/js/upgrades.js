@@ -1,7 +1,7 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
 import { S, LATE, api, busy, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
-import { amb, ask, fill, ladderOf, mini, plural } from './series.js';
+import { amb, ask, fill, ladderOf, mini, pages, plural } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const head = (acts = '') => `<div class="titlebar pg sub"><h1 class="large" id="view-h" tabindex="-1">Upgrades</h1><div class="tb-acts" data-k="acts">${acts}</div></div>`;
@@ -32,8 +32,7 @@ export function render(root) {
   }
   const bySeries = () => [...Map.groupBy(U.items, i => i.tvdbId).values()];
   // The main Sonarr's series (another's only: no id) a check passes over, worked out from the config as upgrade_candidates does (web.py): upgrades off, or no ladder
-  // for it nor for a season on a page of its own, which may be on another service (sync.py season_page)
-  const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
+  // for it nor for a season on a page of its own (pages)
   const skipped = () => (S?.series || []).filter(s => s.id != null).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
     .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
   const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !U.errors;
