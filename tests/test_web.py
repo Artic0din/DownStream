@@ -8064,7 +8064,7 @@ def test_a_download_keeps_the_services_best_as_its_upgrades_answer(tmp_path, mon
     importlib.reload(unshacklarr.sync)
     web = importlib.reload(unshacklarr.web)
     sync = web.sonarr_sync
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     ladder = {"name": "L", "steps": [{"codec": "HEVC", "min": 1080, "max": 1080}, {"codec": "AVC", "min": 1080, "max": 1080}]}
     (tmp_path / "config.yaml").write_text("series:\n  1: {service: X, title: t, ladder: L}\n")

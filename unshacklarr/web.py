@@ -8275,7 +8275,7 @@ async def v1_start_download(request):
 
 async def v1_stop(request):
     """Stop a download: one running is cancelled, one still queued leaves the queue."""
-    if m := re.fullmatch(r"waiting-(?:([0-9a-f]+)-)?(\d+)", run_id := request.match_info["run_id"]):  # a queued card (queued_id)
+    if m := re.fullmatch(r"waiting-(?:([0-9a-f]+)-)?(\d+)", request.match_info["run_id"]):  # a queued card (queued_id)
         card_id = f"waiting-{m.group(1)}-{int(m.group(2))}" if m.group(1) else f"waiting-{int(m.group(2))}"
         card = await asyncio.to_thread(sonarr_sync.take_out, card_id)
         if card is None:

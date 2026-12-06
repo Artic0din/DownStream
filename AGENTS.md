@@ -4,7 +4,7 @@ Repository rules for `Artic0din/Unshacklarr` (shipped as DownStream). Global rul
 
 ## Branches
 
-- Beta UI work (screens, shell, the play D wordmark) targets `feat/beta-ui-rebuild`, not `main`. The approved design lives in `docs/design/beta-ui` on that branch.
+- Beta UI work (screens, shell, the play D wordmark) targets `feat/beta-ui-rebuild`, not `main`. The approved design and the rules of a UI build live in `docs/design/beta-ui/README.md` on that branch.
 - Everything else targets `main`.
 
 ## Names
@@ -13,6 +13,8 @@ The Python package and module are `unshacklarr`; the command, image and product 
 
 ## Checks
 
+- `uvx ruff@0.17.6 check --select F .`
+- `TZ=Europe/Paris uv run --group test pytest -q`
 - CI is defined twice, in `.github/workflows/` and `.forgejo/workflows/`. A change to one gets the matching change in the other.
 
 ## Changelog

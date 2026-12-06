@@ -766,7 +766,6 @@ def test_a_download_with_its_own_proxy_uses_it_queued_episodes_too_and_leaves_th
 
 def test_the_next_download_starts_while_the_one_before_is_imported(tmp_path, monkeypatch):
     import threading, time
-    import time
     from pathlib import Path
     sync = load(tmp_path, monkeypatch)
     events, importing, go_on = [], threading.Event(), threading.Event()
@@ -891,7 +890,6 @@ def test_in_a_job_an_episode_has_one_card_whatever_its_tries(tmp_path, monkeypat
 
 def test_a_paused_job_ends_its_download_then_waits(tmp_path, monkeypatch):
     import threading, time
-    import time
     sync = load(tmp_path, monkeypatch)
     started = []
 
@@ -4785,7 +4783,7 @@ def test_episodes_picked_in_another_sonarr_download_for_it_with_its_ladder(tmp_p
 
 
 def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    load(tmp_path, monkeypatch)
     import unshacklarr.web
     web = importlib.reload(unshacklarr.web)
     with_4k(web.sonarr_sync)
@@ -4814,7 +4812,7 @@ def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatc
 
 
 def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    load(tmp_path, monkeypatch)
     import unshacklarr.web
     web = importlib.reload(unshacklarr.web)
     web.write_config({**web.read_config(), "series": {1: {"service": "X", "title": "t"}, 2: {"service": "X", "title": "u"}}})
@@ -5347,7 +5345,7 @@ def test_a_failed_audio_join_leaves_no_partial_file_for_import(tmp_path, monkeyp
 
 
 def test_a_failed_audio_add_never_deletes_through_a_folder_swapped_for_a_link(tmp_path, monkeypatch):
-    code, audio = 2, "audio.mkv"
+    code = 2
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "film.mkv").write_bytes(b"keep me")
