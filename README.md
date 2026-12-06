@@ -600,7 +600,8 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | `#/settings/unshackle`, with `/yaml` | `unshackle.js` | `unshackle.css` |
 | `#/settings/backups` | `backups.js` | `backups.css` |
 
-`detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs.
+`detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs,
+and `ask(ids)`, which asks for downloads, as Catch-Up does too.
 `schedule.js` takes a series' logo, backdrop and a day's words from `./series.js` too.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 Its params are the address's named groups (`tvdb`, `view`, `run`, `ladder`).

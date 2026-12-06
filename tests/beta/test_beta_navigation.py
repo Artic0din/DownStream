@@ -13,14 +13,14 @@ from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, ric
 
 FIVE = ["Series", "Schedule", "Downloads", "Services", "Settings"]
 UNDER = {"Downloads": ["Catch-Up", "Upgrades", "Stats"], "Services": ["Devices"]}  # the sidebar's only
-# a route, the place the sidebar marks for it and the one the tab bar marks
+# a route, the place the sidebar marks for it and the one the tab bar marks (not Catch-Up: on a phone its selection bar stands in for the tab bar)
 PLACES = [("#/series", "Series", "Series"), ("#/series/900001/episodes", "Series", "Series"), ("#/schedule", "Schedule", "Schedule"),
-          ("#/downloads/catchup", "Catch-Up", "Downloads"), ("#/downloads/languages", "Downloads", "Downloads"),
+          ("#/downloads/languages", "Downloads", "Downloads"),
           ("#/services/devices", "Devices", "Services"), ("#/settings/quality/new", "Settings", "Settings"),
           ("#/settings/unshackle/yaml", "Settings", "Settings"), ("#/downloads", "Downloads", "Downloads"),
           ("#/downloads/upgrades", "Upgrades", "Downloads"), ("#/downloads/stats", "Stats", "Downloads"), ("#/services", "Services", "Services"),
           ("#/settings", "Settings", "Settings"), ("#/settings/audio", "Settings", "Settings"), ("#/settings/backups", "Settings", "Settings")]
-TITLES = ["Series", "Series", "Schedule", "Catch-Up", "Languages", "Devices", "Quality", "Unshackle",  # each route's own name, in the tab's title
+TITLES = ["Series", "Series", "Schedule", "Languages", "Devices", "Quality", "Unshackle",  # each route's own name, in the tab's title
           "Downloads", "Upgrades", "Stats", "Services", "Settings", "Audio", "Backups"]
 
 
@@ -65,8 +65,8 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name(re.compile(rf"^{side if wide(screen) else tab}\b"))
         expect(nav(screen).locator("[aria-current]")).to_have_count(1)
         expect(screen).to_have_title(f"{title} – DownStream")
-    go(screen, "#/downloads/catchup")
-    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()  # until its build lands
+    go(screen, "#/downloads/upgrades")
+    expect(screen.get_by_role("heading", name="Can’t Load Upgrades")).to_be_visible()  # until its build lands
     assert_accessible(screen)
 
 
@@ -206,8 +206,8 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
             expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute("href", f"#/downloads/{href}")
         expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
-        rows.get_by_role("link", name="Stats").click()  # a place not built yet: Languages is (#459)
-        expect(screen.get_by_role("heading", name="Can’t Load Stats")).to_be_visible()
+        rows.get_by_role("link", name="Upgrades").click()  # a place not built yet: Languages (#459) and Stats (#461) are
+        expect(screen.get_by_role("heading", name="Can’t Load Upgrades")).to_be_visible()
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Downloads, 1 needs you")
 
     place(screen, "Services").click()

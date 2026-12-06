@@ -422,6 +422,23 @@ def seed_downloads(data: Path) -> None:
         (waiting / f"Harbor.Lights.{folder[-6:]}.1080p.WEB-DL.mkv").write_bytes(bytes(4096))
 
 
+HISTORY = [("S01E01", "ATVP", 0, 4, "downloaded"), ("S01E02", "ATVP", 1, 6, "downloaded"), ("S01E03", "DSNP", 1, 2, "failed"),
+           ("S01E04", "ATVP", 20, 10, "downloaded"), ("S01E05", "ATVP", 50, 3, "downloaded")]  # (episode, service, days ago, minutes, outcome)
+
+
+def seed_history(data: Path) -> None:
+    """Downloads that ended over the last eight weeks and before, for Stats: four of the last 30 days, one of 50 days ago."""
+    runs = data / "runs"
+    runs.mkdir(exist_ok=True)
+    for n, (episode, service, days, minutes, outcome) in enumerate(HISTORY):
+        started = SEEDED - timedelta(days=days)
+        run = f"{started:%Y%m%d-%H%M%S}-00010{n}-900001-{episode}"
+        (runs / f"{run}.json").write_text(json.dumps({
+            "id": run, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": episode, "service": service, "kind": "manual",
+            "started": started.isoformat(), "ended": (started + timedelta(minutes=minutes)).isoformat(), "outcome": outcome,
+            "step": "done", "tracks": [], "cause": "" if outcome == "downloaded" else "session expired", "detail": "", "attempts": 1}))
+
+
 def ask_audio(episode: int = 1003, *, watched: bool = False) -> str:
     """An audio question waiting in the inbox, as sync.py asks it of a file from another source; the answer's key.
     watched: the episode is watched for French, as when the hourly check asks, so the server takes an answer to it."""

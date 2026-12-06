@@ -34,6 +34,19 @@ export function episodesOf(s) {
   const { id, sonarr } = home(s);
   return api(`/api/series/${id}/episodes${sonarr ? `?sonarr=${encodeURIComponent(sonarr)}` : ''}`);
 }
+// Episodes downloaded. retry: as the failed attempt was asked (its numbering, Replace anyway and audio, which the server keeps
+// and gives a whole request the first it finds), so each episode is asked by itself. A refusal (the server admits ASKED_AT_ONCE
+// downloads, web.py) stops it, and what was queued before stays queued. words: both said together, the refusal not lost under the count
+export async function ask(ids, { sonarr = '', retry = false } = {}) {
+  const queued = [];
+  let refusal = '';
+  for (const episodeIds of retry ? ids.map(id => [id]) : [ids]) {
+    const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}) }).then(() => null, e => e);
+    if (error) { refusal = error.message; break; }
+    queued.push(...episodeIds);
+  }
+  return { queued, refusal, words: [queued.length && `${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ') };
+}
 // art: a clearlogo is drawn for a dark stage, so where there is none the name is written
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
