@@ -7005,11 +7005,12 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             if only:  # the checked series replace their own finds; the rest, and when it was checked, stay
                 found = [i for i in before.get("items") or [] if i.get("tvdbId") not in only] + found
             got = {i.get("episodeId") for i in found}
-            found += [i for i in last.get("items") or [] if i.get("episodeId") in failed and i.get("episodeId") not in got]
-            # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh. One a
-            # service failed keeps its last date, as it keeps its last finds: they are judged by the check that made them
-            bad = {w[0]["tvdbId"] for w in work if w[3]["id"] in failed}
-            alone = {**(before.get("series_checked") or {}), **{str(t): now.isoformat() for t in only - bad}} if only else {}
+            # a find kept as its service failed keeps the date of the check that made it: Upgrades judges it by that
+            dated = last.get("series_checked") or {}
+            found += [{**i, "checked": i.get("checked") or dated.get(str(i.get("tvdbId"))) or last.get("checked")}
+                      for i in last.get("items") or [] if i.get("episodeId") in failed and i.get("episodeId") not in got]
+            # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh
+            alone = {**(before.get("series_checked") or {}), **{str(t): now.isoformat() for t in only}} if only else {}
             # the series checked (those with a file the ladder could better): Episodes then goes by what was found for them
             scanned = sorted({w[0]["tvdbId"] for w in work} | (set(before.get("scanned") or []) if only else set()))
             # a full check is dated from its start: a replace that ended during it is hidden as done. One a service
@@ -7264,13 +7265,16 @@ async def upgrades(request):
     name = (inst or {}).get("name", "")
     last = await asyncio.to_thread(read_json, upgrades_file(name), {})
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
-    # replaced since its series was checked (on its own, else in the full check): gone from the list; being replaced now: said so
+    # replaced since the check that found it (its own date when a service failed, else its series' on its own, else the
+    # full check's): gone from the list; being replaced now: said so
     mine = [c for c in cards if c.get("instance", "") == name]  # that Sonarr's copies only
     alone = last.get("series_checked") or {}
-    done = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "downloaded"
-            and (c.get("ended") or "") > (alone.get(str(c.get("tvdbId"))) or last.get("checked") or "")}
+    since = lambda i: i.get("checked") or alone.get(str(i["tvdbId"])) or last.get("checked") or ""  # noqa: E731
+    ended = {(c.get("tvdbId"), c.get("sxxeyy")): c.get("ended") or "" for c in sorted(mine, key=lambda c: c.get("ended") or "")
+             if c.get("outcome") == "downloaded"}  # each episode's last download
     busy = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "running"}
-    items = [{**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy} for i in last.get("items") or [] if (i["tvdbId"], i["sxxeyy"]) not in done]
+    items = [{**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy} for i in last.get("items") or []
+             if ended.get((i["tvdbId"], i["sxxeyy"]), "") <= since(i)]
     tvdb = request.query.get("tvdb", "")
     if one := tvdb.isascii() and tvdb.isdigit():  # a series' Episodes: its finds only
         items = [i for i in items if i["tvdbId"] == int(tvdb)]
