@@ -3800,6 +3800,33 @@ def test_an_offset_before_the_first_episode_asks_for_none_and_a_schedule_dates_o
     assert len(set(sync.broadcast_dates(plan, eps).values())) == 1
 
 
+@responses.activate
+def test_an_episode_picked_by_hand_that_an_offset_puts_before_the_first_ends_in_a_card(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    config = tmp_path / "config.yaml"
+    config.write_text(config.read_text().replace("since:", "episode_offset: -1, since:"))
+    responses.get(f"{SONARR}/api/v5/episode", json=[episode(111, 1, 1)])
+    calls = []
+    use_tools(monkeypatch, sync, fake_tools(calls, lambda out, wanted: out.mkdir(), {}))
+    sync.main([101])
+    assert not calls  # nothing asked of the service
+    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())  # what Activity and Catch-Up (#509) learn it by
+    assert (card["episodeId"], card["outcome"], bool(card["ended"])) == (101, "failed", True)
+
+
+@responses.activate
+def test_a_release_check_that_an_offset_puts_before_the_first_episode_leaves_no_card(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    config = tmp_path / "config.yaml"
+    config.write_text(config.read_text().replace("since:", "episode_offset: -1, since:"))
+    responses.get(f"{SONARR}/api/v5/episode", json=[episode(111, 1, 1)])
+    calls = []
+    use_tools(monkeypatch, sync, fake_tools(calls, lambda out, wanted: out.mkdir(), {}))
+    sync.main([101], kind="burst")  # the release watch's own pick (web.py): nobody asked, so no failure to show
+    assert not calls
+    assert not list((tmp_path / "runs").glob("*.json"))  # a failed burst card would stop the window's checks (web.burst_failed)
+
+
 def test_a_link_planted_in_the_downloads_folder_is_never_written_through(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     victim = tmp_path / "victim.txt"
