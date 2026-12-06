@@ -298,6 +298,31 @@ export function confirmed(title, action, text = '') {
   return new Promise(resolve => d.addEventListener('close', () => resolve(d.returnValue === 'yes'), { once: true }));
 }
 
+// A sheet that asks for the password, then runs work(password). A wrong one is marked on its field and kept, selected to
+// type over; other refusals show under the form. The password lives only in this sheet: never kept, never sent elsewhere.
+export function withPassword(title, action, work, before = '') {
+  const ask = (value = '', err = '') => {
+    const d = sheet(title, `${before}<div class="group">${field('password', 'Password', { type: 'password', value, err,
+      attrs: 'autocomplete="current-password"' })}</div><div class="stack"><button class="btn primary block lg">${esc(action)}</button></div>`, {
+      submit: async form => {
+        const typed = form.password.value;
+        try { await work(typed); } catch (e) { if (e.status !== 403) throw e; ask(typed, e.message); }
+      } });
+    const pw = d.querySelector('[name="password"]'), go = d.querySelector('.primary'), check = () => go.setAttribute('aria-disabled', String(!pw.value));
+    pw.addEventListener('input', check);  // every refused try counts toward the lockout: nothing is sent empty
+    d.addEventListener('close', () => pw.remove(), { once: true });  // the password goes with its sheet, typed or drawn back in
+    check();
+    if (err) pw.select();
+    return d;
+  };
+  return ask();
+}
+
+// A message over a screen's content: cls ok, warn, bad (an alert) or '' (news); text and action are markup
+export const banner = (cls, icon, title, text = '', action = '') => `<div class="group callout" role="${cls === 'bad' ? 'alert' : 'status'}" tabindex="-1">
+  <div class="banner">${glyph(`${cls} lg`, icon)}<div><div class="t">${title}</div>${text ? `<div class="s">${text}</div>` : ''}</div>${action || '<span></span>'}</div></div>`;
+export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+
 /* ---------- Live downloads: one stream, from entering the app to signing in again ---------- */
 let stream = null, runs = null;  // the downloads going on, as the stream last sent them
 const watchers = new Set();

@@ -148,7 +148,7 @@ def test_a_count_answered_after_signing_out_leaves_the_counts_to_the_next_sign_i
     screen.goto(f"{server.url}/#/series")
     expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
     place(screen, "Settings").click()  # asks again once the first is answered
-    screen.get_by_role("main").get_by_role("button", name="Sign Out").click()
+    screen.get_by_role("main").get_by_role("button", name="Sign Out", exact=True).click()
     expect(screen.get_by_label("Password")).to_be_visible()
     held[0].fulfill(json={"running": 0, "queued": 0, "approvals": [], "audio_questions": 0})
     screen.get_by_label("Password").fill(PASSWORD)
