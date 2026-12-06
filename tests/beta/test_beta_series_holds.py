@@ -82,3 +82,22 @@ def test_remote_login_question_is_answered_where_the_check_waits(downstream, tmp
     wait_until(lambda: "481207" in server.unshackle.answers)
     expect(question).to_have_count(0, timeout=10_000)  # answered: the listing goes on, and ends
     expect(screen.get_by_text(re.compile(r"^Season 1 · \d+ episodes$"))).to_be_visible()  # the listing ended
+
+
+def test_the_series_own_question_comes_before_one_naming_no_service(downstream, tmp_path, screen: Page):
+    server = downstream(configured(tmp_path))
+    server.unshackle.remotes = ["vault"]
+    server.unshackle.logins = [{"id": "a1", "service": "ATVP", "remote": "vault", "prompt": "Apple TV+ code"},
+                               {"id": "b2", "service": None, "remote": "vault", "prompt": "Another PIN"}]  # told after: newer in the inbox
+    server.web.UNSHACKLE.configure(server.web.UNSHACKLE.settings)
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series/900001")
+    wait_until(lambda: len([i for i in server.web.sonarr_sync.read_inbox()["items"] if i.get("action", {}).get("kind") == "input"]) == 2, 10)
+    screen.get_by_role("button", name="Check", exact=True).click()
+
+    expect(screen.get_by_role("heading", name="Apple TV+ code")).to_be_visible(timeout=10_000)
+    expect(screen.get_by_role("heading", name="Another PIN")).to_have_count(0)
+    server.unshackle.logins[1]["prompt"] = None  # the other listing is not this test's: its question goes
+    screen.get_by_role("textbox", name="Apple TV+ code").fill("1234")
+    screen.get_by_role("button", name="Send").click()
+    wait_until(lambda: "1234" in server.unshackle.answers)

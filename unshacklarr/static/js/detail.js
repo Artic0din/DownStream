@@ -141,8 +141,8 @@ const holdOf = (s, u) => (held(s, u) ? `<div class="group"><div class="banner">$
   <div class="s">No episode of it downloads by itself until Sonarr monitors it.</div></div><span></span></div>${sonarrPage(s)}</div>` : '');  // both, when both hold it
 // Its page in the Sonarr its episodes come from: /series/<slug> (web.py series_entry)
 function sonarrPage(s) {
-  const { sonarr } = home(s), o = sonarr ? S.config.settings.sonarrs?.find(o => o.name === sonarr) : S.config.settings;  // its address in a browser first
-  const url = sonarr ? o?.public_url || o?.url : o.sonarr_public_url || o.sonarr_url;
+  const { sonarr } = home(s), o = S.config.settings;  // the main one's address in a browser first; the others have only one
+  const url = sonarr ? o.sonarrs?.find(x => x.name === sonarr)?.url : o.sonarr_public_url || o.sonarr_url;
   return url && s.titleSlug ? `<a class="cell go" href="${esc(url.replace(/\/+$/, ''))}/series/${esc(s.titleSlug)}" target="_blank" rel="noreferrer">
     <span>Open in Sonarr</span>${ic('chev', 'chev')}</a>` : '';
 }
@@ -160,8 +160,9 @@ function remoteAsks(slot, s, services, waiting) {
   const read = () => api('/api/inbox').then(box => {
     if (!slot.isConnected) on = false;
     if (!on) return;
-    const ours = a => services.includes(a.service) || !S.services.includes(a.service);  // one whose service it can't name: maybe ours
-    const item = box.items.find(i => i.action?.kind === 'input' && i.action.id?.startsWith('rl-') && !i.action.done && ours(i.action));
+    const open = box.items.filter(i => i.action?.kind === 'input' && i.action.id?.startsWith('rl-') && !i.action.done);
+    // its own service's question first; one whose service it can't name only when none is: maybe ours
+    const item = open.find(i => services.includes(i.action.service)) || open.find(i => !S.services.includes(i.action.service));
     if (item && item.id !== shown?.id && item.id !== sent) say(item.action.text);
     fill(slot, (shown = item) ? card(item.action) : '');
   }, () => {}).finally(() => { if (on) timer = setTimeout(read, 2000); });
