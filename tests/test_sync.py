@@ -5167,8 +5167,16 @@ def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeyp
     assert asked("fr", "ATVP") == ("The French audio is on Apple TV+, but the file you have (Show.S02E05.WEB-DL-OTHER) "
                                    f"doesn't say it comes from Apple TV+. {rest}")
     assert asked("pt-BR", "ATVP").startswith("The Portuguese (Brazil) audio is on Apple TV+,")
+    assert asked("en-US", "ATVP").startswith("The English audio is on Apple TV+,")  # a region Sonarr has no name for: its language
     assert asked("xx", "ZZZ") == ("The xx audio is on ZZZ, but the file you have (Show.S02E05.WEB-DL-OTHER) "
                                   f"doesn't say it comes from ZZZ. {rest}")  # no name known: as written
+
+    class Stalled:  # another serve, slow or down: never waited on for a name the main one has
+        def services(self):
+            raise AssertionError("another serve was asked")
+    monkeypatch.setattr(sync, "BACKENDS", {"other": Stalled()})
+    assert asked("fr", "ATVP").startswith("The French audio is on Apple TV+,")
+    monkeypatch.setattr(sync, "BACKENDS", {})
 
     def down():
         raise sync.UnshackleError("unshackle serve is unreachable")

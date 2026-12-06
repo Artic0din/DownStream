@@ -4391,9 +4391,9 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
     label = f"{ep['series']['title']} S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     name = Path(str(file.get("sceneName") or file.get("path") or "")).name
     code = LANGS.get(want.lower(), want.lower())  # French, not fr, from Sonarr's names; a code with none as written
-    language = next((n.title() for n, c in SONARR_LANGUAGES.items() if c == code), want)
-    try:  # Apple TV+, not ATVP; the tag when Unshackle has no service by it or doesn't answer
-        service = next((service_name(s) for s in all_services() if s["tag"] == show["service"]), show["service"])
+    language = next((n.title() for c in (code, code.split("-")[0]) for n, k in SONARR_LANGUAGES.items() if k == c), want)
+    try:  # Apple TV+, not ATVP, from the serve it downloads with; the tag when that has no service by it or doesn't answer
+        service = next((service_name(s) for s in backend_for(show["service"]).services() if s["tag"] == show["service"]), show["service"])
     except UnshackleError:
         service = show["service"]
     text = (f"The {language} audio is on {service}, but the file you have ({name}) doesn't say it comes from {service}. "
