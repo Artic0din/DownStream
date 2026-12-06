@@ -3356,7 +3356,7 @@ def test_the_yaml_editor_files_are_served_and_know_unshackle_keys():
 
 
 def test_a_service_is_named_as_people_know_it():
-    from unshacklarr.web import service_name
+    from unshacklarr.sync import service_name
     name = lambda tag, help_="", url="": service_name({"tag": tag, "help": help_, "url": url})
     assert name("RMCP", "Service code for RMC+ (https://www.rmcplus.fr)") == "RMC+"
     assert name("DSNP", "Service code for Disney+ Streaming Service (https://disneyplus.com).") == "Disney+"
