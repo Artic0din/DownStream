@@ -213,6 +213,7 @@ def test_catch_up_offers_again_an_episode_whose_download_never_started(downstrea
     tick(page, "^Harbor Lights Episode 3").check()
     page.get_by_role("button", name="Download").click()
     expect(page.locator("#live")).to_have_text("1 episode queued")
+    expect(tick(page, "^Harbor Lights Episode 3")).to_have_count(0)  # queued: not offered until its card is read
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible(timeout=5000)  # its card read, 2 s after the answer
     page.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
@@ -236,6 +237,23 @@ def test_catch_up_offers_again_an_episode_taken_out_of_the_queue_elsewhere(downs
     expect(tick(page, "Episode 4")).to_be_visible(timeout=5000)  # the history read again 2 s on
 
 
+def test_catch_up_keeps_hiding_an_episode_queued_again_in_its_job_after_a_try_that_failed(downstream, tmp_path, page):
+    answer(page, "download", QUEUED)
+    cards: list = []
+    reads = history(page, cards)
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    expect(tick(page, "Episode 4")).to_be_visible()
+    live[0].fulfill(**sse([run(1001)]))  # another download going on: Episode 4 waits its turn
+    tick(page, "Episode 4").check()
+    page.get_by_role("button", name="Download").click()
+    cards += [card(1004, "waiting"), card(1004, "failed")]  # its job tried it before: that try's card is still there
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    until(page, lambda: reads)
+    until(page, lambda: len(reads) > 1)  # read again 2 s on: the first answer was taken in
+    expect(tick(page, "Episode 4")).to_have_count(0)  # waiting again: not offered
+
+
 def test_catch_up_offers_again_an_episode_it_saw_queued_once_taken_out_of_the_queue(downstream, tmp_path, page):
     queue: list = []
     page.route(re.compile(r"/api/runs\?live=1$"), lambda route: route.fulfill(json=queue))
@@ -246,7 +264,45 @@ def test_catch_up_offers_again_an_episode_it_saw_queued_once_taken_out_of_the_qu
     live[0].fulfill(**sse([run(1001)]))
     expect(tick(page, "Episode 4")).to_have_count(0)
     queue.clear()  # taken out of the queue; the live downloads still list only the other one
-    expect(tick(page, "Episode 4")).to_be_visible(timeout=5000)  # the queue read again 3 s on
+    expect(tick(page, "Episode 4")).to_be_visible(timeout=8000)  # two reads of the queue without it, 3 s apart
+
+
+def queue(page: Page, answers: list) -> list[Route]:
+    """/api/runs?live=1 answered with each of answers in turn (fulfill's arguments), then held: returns the reads held."""
+    held: list[Route] = []
+    page.route(re.compile(r"/api/runs\?live=1$"), lambda route: route.fulfill(**answers.pop(0)) if answers else held.append(route))
+    return held
+
+
+def waited(downstream, tmp_path, page: Page, answers: list) -> list[Route]:
+    """Catch-Up open, and Episode 4 seen waiting its turn behind another download, queued in another tab."""
+    held = queue(page, answers)
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    until(page, lambda: not answers)
+    expect(tick(page, "Episode 4")).to_be_visible()
+    answers.append({"json": [card(1004, "waiting")]})
+    live[0].fulfill(**sse([run(1001)]))
+    expect(tick(page, "Episode 4")).to_have_count(0)
+    return held
+
+
+def test_catch_up_keeps_hiding_an_episode_whose_turn_came_until_its_download_is_listed(downstream, tmp_path, page):
+    answers = [{"json": []}]
+    held = waited(downstream, tmp_path, page, answers)
+    answers.append({"json": []})  # its turn: out of the queue, its download not yet listed by the live downloads
+    until(page, lambda: not answers)
+    until(page, lambda: held)  # read again 3 s on: the read without it was taken in
+    expect(tick(page, "Episode 4")).to_have_count(0)
+    held[0].fulfill(json=[])  # still not listed: taken out of the queue
+    expect(tick(page, "Episode 4")).to_be_visible()
+
+
+def test_catch_up_reads_the_queue_again_after_a_read_that_failed(downstream, tmp_path, page):
+    answers = [{"json": []}]
+    waited(downstream, tmp_path, page, answers)
+    answers += [{"status": 500}, {"json": []}, {"json": []}]  # taken out of the queue in another tab; one read fails
+    expect(tick(page, "Episode 4")).to_be_visible(timeout=12000)  # the queue read again, 3 s apart
 
 
 def test_catch_up_reads_again_when_a_download_ends_while_its_list_is_read(downstream, tmp_path, page):

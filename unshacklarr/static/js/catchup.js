@@ -84,7 +84,8 @@ export function render(root) {
   const check = () => {
     if (checking || !sent.size || !root.isConnected) return;
     checking = setTimeout(() => api('/api/runs').then(cards => {
-      const over = [...sent].filter(([id, job]) => cards.some(c => c.batch === job && c.episodeId === id && !c.instance && c.outcome !== 'running'));
+      const of = ([id, job]) => cards.filter(c => c.batch === job && c.episodeId === id && !c.instance);  // a try before may have left its card
+      const over = [...sent].filter(s => of(s).length && !of(s).some(c => c.outcome === 'running'));
       over.forEach(([id]) => sent.delete(id));
       if (over.length && root.isConnected) items ? load(false, true) : stale = true;
     }, () => {}).finally(() => { checking = 0; check(); }), 2000);

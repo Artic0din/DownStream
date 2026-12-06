@@ -84,17 +84,21 @@ export const queued = c => c.waiting || c.step === 'queued';  // waiting its tur
 // The downloads going on, from the live stream, and those waiting their turn, which only /api/runs?live=1 lists: read when
 // the screen is drawn, and again whenever the stream's set of runs changes (a turn taken), not on each tick
 export function liveRuns(fn) {
-  let streamed = [], waiting = [], ids = null, polls = 0, again = 0;
-  const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id))]);
+  // left: out of the queue at the last read, kept for one more until the stream lists its download (its turn came)
+  let streamed = [], waiting = [], left = [], ids = null, polls = 0, again = 0;
+  const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id)),
+    ...left.filter(w => !streamed.some(c => c.episodeId === w.episodeId && c.instance === w.instance))]);
   const poll = () => {
-    const mine = ++polls;
+    const mine = ++polls, more = () => mine === polls && (waiting.length || left.length) && (again = setTimeout(poll, 3000));
     clearTimeout(again);
     api('/api/runs?live=1').then(cards => {
       if (mine !== polls) return;
-      waiting = cards.filter(c => c.waiting);
+      const now = cards.filter(c => c.waiting);
+      left = waiting.filter(w => !now.some(c => c.id === w.id));
+      waiting = now;
       tell();
-      if (waiting.length) again = setTimeout(poll, 3000);  // taken out in another tab: unseen by the stream
-    }, () => {});
+      more();  // taken out in another tab: unseen by the stream
+    }, more);  // a read that failed: the next one
   };
   const stop = live(cards => {
     const now = cards.map(c => c.id).sort().join();
