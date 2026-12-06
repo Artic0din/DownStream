@@ -34,6 +34,28 @@ def sample(pattern: str) -> str:
 
 CASES = [pytest.param(sample(pattern), file, id=sample(pattern)) for pattern, file in ROUTES]
 
+# What the page has asked and been answered (its body read, or no answer at all), and its timers of 100 ms or less still
+# to run (say waits 50 ms): the test waits on these, not on a guess at how long a screen takes
+NET = """(() => {
+  const net = window.net = { asked: 0, done: 0, soon: new Set() }, fetch = window.fetch, set = window.setTimeout, clear = window.clearTimeout;
+  window.fetch = (...args) => {
+    net.asked++;
+    return fetch(...args).then(r => {
+      const text = r.text.bind(r);
+      r.text = () => text().finally(() => net.done++);
+      return r;
+    }, e => { net.done++; throw e; });
+  };
+  window.setTimeout = (fn, ms, ...args) => {
+    const id = set(() => { net.soon.delete(id); fn(...args); }, ms);
+    if (!(ms > 100)) net.soon.add(id);
+    return id;
+  };
+  window.clearTimeout = id => { net.soon.delete(id); clear(id); };
+})()"""
+FRAMES = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(net.soon.size ? -1 : net.asked))))"
+IDLE = "() => net.done === net.asked && !net.soon.size"  # polled each frame: what an answer led to has run by the next one
+
 
 def test_every_route_is_read():
     assert len(ROUTES) == len(re.findall(r"^\s*\[", BLOCK, re.M))  # a route written another way would be left out without a case
@@ -79,6 +101,7 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.set_viewport_size({"width": 1280, "height": 800})
+    page.add_init_script(NET)
     page.goto(f"{server.url}/{elsewhere}")
     settled(page)
 
@@ -86,9 +109,14 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
     page.route(re.compile(r"/api/(?!runs/live$)"), lambda route: held.append(route) if holding[0] else route.fallback())
     keep, drawn = "() => { window.leftRoot = document.querySelector('main'); }", "() => document.querySelector('main') !== window.leftRoot"
     page.evaluate(keep)
+    base = page.evaluate("() => net.asked")
     go(page, hash)
     page.wait_for_function(drawn)  # a new root: the screen asked for, not the one before it
-    page.wait_for_timeout(300)  # what the screen asks on opening, all of it asked by now
+
+    def opened() -> bool:  # every request the screen asks on opening is held, and two frames on it asks no more
+        asked = page.evaluate(FRAMES)
+        return asked - base == len(held) and page.evaluate(FRAMES) == asked
+    until(page, opened)
     page.evaluate(keep)  # the screen to be left: nothing may be drawn into its root once it is gone
     holding[0] = False
 
@@ -98,7 +126,7 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
     before = seen(page)
     for route in held:  # none held: a screen that asks nothing has nothing to answer late
         route.continue_()
-    page.wait_for_timeout(500)  # the answers in, and anything said after them (say waits 50 ms)
+    page.wait_for_function(IDLE)  # the answers in, what they led to asked and answered too, and anything said after them
     after = seen(page)
     assert after == before
     assert after["live"] == ""
