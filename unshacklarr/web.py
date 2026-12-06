@@ -78,7 +78,7 @@ def sonarr_failure(error: Exception, name: str = "") -> str:
     who, detail = f"Sonarr {name}" if name else "Sonarr", no_credentials(error)
     if not sonarr_answered(error):
         return f"Sonarr {name} is unreachable: {detail}" if name else (
-            f"Can't reach Sonarr. Check its address in Settings › Connections › Sonarr and that Sonarr is running, then try again. ({detail})")
+            f"Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. ({detail})")
     if (
         isinstance(error, requests.HTTPError)
         and error.response is not None
@@ -983,7 +983,7 @@ def tmdb_error(e: requests.RequestException) -> str:
     if status == 404:
         return "TMDB has no series with this id: Sonarr's TMDB id may be wrong"
     if status == 401:
-        return "TMDB refused the API key: check it in Settings › Connections › Sonarr"
+        return "TMDB refused the API key"
     if status:
         return f"TMDB answered {status}"
     return f"TMDB is unreachable ({type(e).__name__})"
@@ -1227,7 +1227,7 @@ def specs_of(tag: str) -> list[dict]:
     entry = next((s for s in sonarr_sync.backend_for(tag).services() if s["tag"] == tag), None)
     specs = with_remote(tag, options.service_specs(entry) if entry else [])
     if entry is None and not specs:
-        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Settings › Services & Devices › Services.")
+        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
     return specs
 
 
@@ -1477,7 +1477,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         picks = {}
         if backend := str(levels.get("backend") or ""):
             if backend not in {b["name"] for b in settings.get("backends") or []}:
-                raise web.HTTPBadRequest(text=f"{service} downloads with the Unshackle server {backend}, which is not in Settings › Connections › Unshackle")
+                raise web.HTTPBadRequest(text=f"{service} downloads with the Unshackle server {backend}, which is not set up")
             picks["backend"] = backend
         if ladder := check_ladder_name(levels.get("ladder"), ladders, service):
             picks["ladder"] = ladder
@@ -1609,7 +1609,7 @@ def check_ladder_name(name, ladders: list[dict], where: str) -> str:
     """A ladder picked by name: one of them, off (none), or empty (the level before decides)."""
     name = str(name or "")
     if name and name != "off" and name not in {lad["name"] for lad in ladders}:
-        raise web.HTTPBadRequest(text=f"{where} uses the quality ladder {name}, which is not in Settings › Quality & Upgrades › Quality")
+        raise web.HTTPBadRequest(text=f"{where} uses the quality ladder {name}, which is not in Settings › Quality")
     return name
 
 
@@ -1700,7 +1700,7 @@ NUMBER_SETTINGS = {  # name: (smallest, largest)
     "upgrade_recheck_days": (0, 3650), "upgrade_max_age_years": (0, 100),
     "upgrade_check_days": (0, 365), "upgrade_recheck_spread": (0, 90),
 }
-NUMBER_NAMES = {"upgrade_check_days": "Check Every", "upgrade_recheck_days": "Ask Again After",  # as Settings › Quality names
+NUMBER_NAMES = {"upgrade_check_days": "Check Every", "upgrade_recheck_days": "Ask Again After",  # as Settings › Quality, Upgrades names
                 "upgrade_recheck_spread": "Spread Rechecks", "upgrade_max_age_years": "Aired Within"}  # them, which shows a refusal as is
 
 
@@ -2982,14 +2982,14 @@ def check_alerts(now: datetime | None = None) -> None:
     told, problems = read_json(ALERTS_FILE, {}), {}
     unknown = []  # what could not be checked now: what was told of it stands, never told twice
     if events.get("disk", True) and (full := sonarr_sync.free_space_problem()):
-        problems["disk"] = ("error", "The downloads folder is almost full", f"{full}. Make room, or lower the room kept free in Settings › Connections › Unshackle, Folders.")
+        problems["disk"] = ("error", "The downloads folder is almost full", f"{full}. Make room, or lower the room kept free.")
     if events.get("disk", True) and sonarr_sync.SONARR:  # Sonarr's library folders too: where the files end up
         keep = float(sonarr_sync.SETTINGS.get("min_free_gb") or 0)
         full_roots = [str(r["path"]).rstrip("/") for r in sonarr_sync.root_folders() if keep and r.get("freeSpace") is not None and r["freeSpace"] / 1e9 < keep]
         if full_roots:
             problems["library"] = ("error", "A library folder is almost full",
                                    f"Less than {keep:g} GB free in {', '.join(full_roots)}: nothing is downloaded for its series. Make room, "
-                                   "or lower the room kept free in Settings › Connections › Unshackle, Folders.")
+                                   "or lower the room kept free.")
     if events.get("precheck", True) and (services := remote_unsupported(read_config())):
         problems["remote"] = ("error", "--remote is not supported", f"Series of {', '.join(services)} use it: their downloads will fail. "
                                                                    "Update Unshackle to a version after 6.0.0.")
@@ -3003,11 +3003,11 @@ def check_alerts(now: datetime | None = None) -> None:
                 name = f"{service} {f['profile']}".strip()
                 left = (f["expires"] - now.timestamp()) / 86400 if f.get("expires") else None
                 if f.get("expired"):
-                    problems[f"cookies:{name}"] = ("error", f"{name} cookies have expired", "Its downloads will fail: replace them in Settings › Services & Devices › Services.", service)
+                    problems[f"cookies:{name}"] = ("error", f"{name} cookies have expired", "Its downloads will fail: replace them in Services.", service)
                 elif left is not None and 0 <= left < 7:
                     days = max(1, math.floor(left + 0.5))  # as cookieStatus (cookies-cdm.js) counts them: Math.round, a half up
                     problems[f"cookies:{name}"] = ("warning", f"{name} cookies expire in {days} days" if days > 1 else f"{name} cookies expire in 1 day",
-                                                    "Replace them before they expire, in Settings › Services & Devices › Services.", service)
+                                                    "Replace them before they expire, in Services.", service)
     if events.get("cdm", True):
         try:
             state = cdm_state()
@@ -3031,7 +3031,7 @@ def check_alerts(now: datetime | None = None) -> None:
             if not test.get("ok"):
                 word = "was revoked" if test.get("revoked") else "failed its test"
                 problems[f"cdm:{d['kind']}:{d['name']}"] = ("error", f"CDM {d['name']} {word}",
-                                                             f"{test.get('error') or 'No license'}. Used by {', '.join(d['used_by'])}: see Settings › Services & Devices › Devices (CDM).")
+                                                             f"{test.get('error') or 'No license'}. Used by {', '.join(d['used_by'])}: see Services › Devices.")
     for key, (level, title, message, *service) in problems.items():  # a cookie file's: the service it signs in to
         if told.get(key) != title:
             sonarr_sync.notify(settings, level, title, message, key=key, service=service[0] if service else None)
@@ -3181,7 +3181,7 @@ def cookies_folder() -> Path:
     if UNSHACKLE.mode == "local":
         return UNSHACKLE.local.cookies_dir(str(sonarr_sync.SETTINGS.get("unshackle_command") or ""))
     raise UnshackleError("DownStream cannot see Unshackle's Cookies folder: mount it and set its path "
-                         "in Settings › Connections › Unshackle (COOKIES_DIR with Docker)")
+                         "in Settings › Unshackle (COOKIES_DIR with Docker)")
 
 
 def services_in_use() -> list[str]:
@@ -3319,7 +3319,7 @@ def cdm_paths() -> tuple[Path, Path, Path]:
             return found["config"], found["wvds"], found["prds"]
         raise UnshackleError("This Unshackle has no unshackle.yaml yet")
     raise UnshackleError("DownStream cannot see Unshackle's config: mount its folder (unshackle.yaml, WVDs, PRDs) "
-                         "and set its path in Settings › Connections › Unshackle (UNSHACKLE_CONFIG_DIR with Docker)")
+                         "and set its path in Settings › Unshackle (UNSHACKLE_CONFIG_DIR with Docker)")
 
 
 def _current_cdm_secrets() -> set[str]:
@@ -3811,7 +3811,7 @@ async def unshackle_yaml(request):
 
     def save():
         with cdm.ROUTE_LOCK:
-            conflict = "unshackle.yaml changed since you opened it (Settings › Services & Devices › Devices (CDM) writes to it too): open it again"
+            conflict = "unshackle.yaml changed since you opened it (Services › Devices writes to it too): open it again"
             try:
                 text = cdm.regular(path).read_text(encoding="utf8")
             except cdm.CdmError as e:
@@ -3830,7 +3830,7 @@ async def unshackle_yaml(request):
 
 
 async def allow_proxies(_):
-    """Settings › Connections › Unshackle: DownStream's key allowed Unshackle 6's own proxies (serve.users.<key>.server_proxy), in
+    """Services: DownStream's key allowed Unshackle 6's own proxies (serve.users.<key>.server_proxy), in
     unshackle.yaml, the file before kept in the editor's history. serve reads it at its next start."""
     key = str(sonarr_sync.SETTINGS.get("unshackle_api_key") or "")
     if UNSHACKLE.mode == "local" or not key:
@@ -3880,14 +3880,14 @@ def cache_folder() -> Path:
     if UNSHACKLE.mode == "local":
         return UNSHACKLE.local.paths(str(sonarr_sync.SETTINGS.get("unshackle_command") or ""))["cache"]
     raise UnshackleError("DownStream cannot see Unshackle's Cache folder: mount it and set its path "
-                         "in Settings › Connections › Unshackle (CACHE_DIR with Docker)")
+                         "in Settings › Unshackle (CACHE_DIR with Docker)")
 
 
 def clear_service_cache(tag: str) -> int:
     """Empty one service's folder of Unshackle's cache (its logins, tokens and sessions): the bytes freed."""
     services = {s["tag"]: s for s in UNSHACKLE.services()}
     if tag not in services:
-        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Settings › Services & Devices › Services.")
+        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
     if ((read_config().get("service_defaults") or {}).get(tag) or {}).get("backend"):
         raise web.HTTPBadRequest(text=f"{tag} downloads on another Unshackle server: clear its cache there")
     if any(j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in UNSHACKLE.jobs()):
@@ -4977,7 +4977,7 @@ def sonarr_named(name: str) -> dict | None:
     if not name:
         return None
     if name not in sonarr_sync.SONARRS:
-        raise web.HTTPBadRequest(text=f"No Sonarr named {name} in Settings › Connections › Sonarr")
+        raise web.HTTPBadRequest(text=f"No Sonarr named {name}")
     return sonarr_sync.SONARRS[name]
 
 
@@ -5076,7 +5076,7 @@ async def series_language(request):
     """A series' page, Sonarr 5: its titles in the language where you watch, as its service names its episodes."""
     tvdb, name = int(request.match_info["tvdb"]), metadata_language()
     if not name:
-        raise web.HTTPBadRequest(text="Set your country in Settings › General › Region first: the language comes from it")
+        raise web.HTTPBadRequest(text="Set your country first: the language comes from it")
     try:
         await asyncio.to_thread(set_series_language, tvdb, name)
     except requests.RequestException as e:
@@ -7064,7 +7064,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
 
 
 async def upgrade_groups(_):
-    """Settings › Quality & Upgrades › Upgrades: the release group each set-up series' downloads carry, grouped, and where it is set."""
+    """Settings › Quality, Release Groups: the release group each set-up series' downloads carry, grouped, and where it is set."""
     config = read_config()
 
     def found():
@@ -7217,7 +7217,7 @@ def sonarr_dirs(path: str) -> dict:
 
 
 async def library_browse(request):
-    """Settings › Downloading › Download options › Audio upgrade: the folders to pick the library from, as Sonarr (side=sonarr) or DownStream sees them."""
+    """Settings › Audio, Library Folders: the folders to pick the library from, as Sonarr (side=sonarr) or DownStream sees them."""
     side, path = request.query.get("side"), request.query.get("path", "").strip()[:1024]
     inst = sonarr_named(request.query.get("sonarr", ""))  # another Sonarr's folders, as it sees them
     if side == "local":
@@ -7325,7 +7325,7 @@ async def upgrades_action(request):
         listed = body.get("series") if isinstance(body.get("series"), list) else []
         only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
         if sonarr_sync.unset_ladder(inst):
-            raise web.HTTPBadRequest(text=f"Choose a quality ladder for Sonarr {inst['name']} in Settings › Connections › Sonarr first")
+            raise web.HTTPBadRequest(text=f"Choose a quality ladder for Sonarr {inst['name']} first")
         upgrade_scan["running"] = True  # at once: a second click before the thread starts is not a second check
         threading.Thread(target=scan_upgrades, args=((inst or {}).get("name", ""), only), daemon=True).start()
     return web.json_response({"running": upgrade_scan["running"]})
@@ -8379,7 +8379,7 @@ async def session(request):
     body = {"configured": bool(auth.get("password")), "logged_in": logged_in(request, auth) or bool(by_proxy)}
     if by_proxy:
         body["proxy_user"] = by_proxy
-    if body["logged_in"]:  # for Settings › General › Account & Backups: until when, and since when the password is the same
+    if body["logged_in"]:  # for Settings › Account: until when, and since when the password is the same
         body["expires"] = read_session(request.cookies[SESSION_COOKIE])[0] if logged_in(request, auth) else None
         body["password_changed"] = auth.get("changed")
         body["api_key"] = {"set": bool(auth.get("api_key")), "created": auth.get("api_key_created")}
