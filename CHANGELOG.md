@@ -161,6 +161,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
+  proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
+  saved credentials, as downloads do. (#474)
 - **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
   just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
   shows the error instead, as it does for a series never looked up. (#504)

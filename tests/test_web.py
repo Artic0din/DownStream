@@ -4212,6 +4212,39 @@ def test_notification_tokens_and_proxy_passwords_never_reach_the_browser(tmp_pat
         pass
 
 
+def test_checking_a_series_asks_through_its_proxy_with_the_saved_credentials(tmp_path, monkeypatch):
+    # #474: the page holds a series' proxy credentials masked and sends them so to Check; the saved ones are put back,
+    # and a mask that matches no saved value is refused as on save, never handed to Unshackle
+    from aiohttp.test_utils import TestClient, TestServer
+    web = reloaded_web(tmp_path, monkeypatch)
+    proxy = "http://user:pw456@proxy.example.com:8080"
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+                      "series": {7: {"service": "X", "title": "show-1", "options": {"--proxy": proxy}}}})
+    asked = []
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: asked.append((path, k.get("json"))) or
+                        {"titles": [], "services": [{"tag": "X", "cli_params": []}], "config": {}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: [] if path == "episode" else {})
+    shown = web.public_config(web.read_config())["series"][7]  # as the page holds it
+    assert shown["options"]["--proxy"] == f"http://{web.MASK}@proxy.example.com:8080"
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            replies = []
+            for show, tvdb in ((shown, 7), ({**shown, "options": {"--proxy": f"http://{web.MASK}@other.example.com:8080"}}, 7), (shown, 8)):
+                r = await client.post("/api/probe", json={"show": show, "seriesId": 0, "tvdbId": tvdb, "title": "Show"}, headers=page)
+                replies.append((r.status, await r.text()))
+            return replies
+
+    checked, other_proxy, unsaved = asyncio.run(go())
+    assert checked[0] == 200, checked[1]
+    listed = [body for path, body in asked if path == "/api/list-titles"]
+    assert len(listed) == 1 and listed[0]["proxy"] == proxy  # once: the two refused below never reach Unshackle
+    for status, text in (other_proxy, unsaved):
+        assert status == 400 and "Type the proxy's credentials of --proxy again" in text
+
+
 def test_a_new_password_or_logging_out_others_forgets_every_push_device(tmp_path, monkeypatch):
     import asyncio
     from aiohttp.test_utils import TestClient, TestServer
