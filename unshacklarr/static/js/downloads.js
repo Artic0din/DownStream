@@ -316,14 +316,14 @@ function onClick(e) {
     return link.focus({ preventScroll: true });
   }
   if (!b) return;
-  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry)), i = S.leftovers.find(f => f.folder === d.delete), inLog = params.run;
+  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry)), i = S.leftovers.find(f => f.folder === d.delete);
   if ('sync' in d) sync();
   if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${d.stop}/stop`, {}));
   if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));
   if (d.unqueue && c) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/download', { episodeIds: [c.episodeId], retry: true,
     ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }),
-    () => inLog && inLog === params.run && narrow() && location.replace('#/downloads'));  // its run folds into the retry: back to the list
+    () => location.hash === `#/downloads/log/${c.id}` && narrow() && location.replace('#/downloads'));  // its run folds into the retry: back to the list
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
   if (d.copy) navigator.clipboard.writeText(d.copy).then(() => say('Code copied'), error => say(error.message));
