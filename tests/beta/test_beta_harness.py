@@ -353,6 +353,33 @@ def test_path_upgrades_and_quality(downstream, tmp_path, page):
     assert groups == {"groups": [], "none": [900001]}  # Release Groups: none set
 
 
+def test_path_a_series_upgrades(downstream, tmp_path, page):
+    """A series' upgrades (#497): its finds and whether a check covered it, a check of it alone, Stop, and a mixed
+    download: the missing episode beside nothing, the upgrades replacing their files."""
+    server = downstream(upgradable(tmp_path))
+    server.log_in(page)
+    server.web.UPGRADE_PAUSE = 0
+    mine = lambda: page.request.get(f"{server.url}/api/upgrades?tvdb=900001").json()  # noqa: E731
+    assert mine() == {"items": [], "scanned": False}  # Check for Upgrades
+
+    r = page.request.post(f"{server.url}/api/upgrades/check", data={"series": [900001]}, headers=HEADERS)
+    assert r.ok, r.text()
+    wait_until(lambda: not upgrades(server, page)["scan"]["running"] and mine()["scanned"], 15)
+    assert [(i["episodeId"], i["file"], i["better"]) for i in mine()["items"]] == [
+        (1001, "720p AVC SDR", "1080p AVC SDR"), (1002, "720p AVC SDR", "1080p AVC SDR")]  # 2 Upgrades
+
+    server.web.upgrade_scan.update(running=True, series="Harbor Lights")  # Checking for Upgrades, with Stop
+    r = page.request.post(f"{server.url}/api/upgrades/stop", headers=HEADERS)
+    assert r.ok, r.text()
+    assert upgrades(server, page)["scan"]["stopping"] is True
+    server.web.upgrade_scan.update(running=False, series="", stop=False)
+
+    for body in ({"episodeIds": [1003]}, {"episodeIds": [1001, 1002], "replace": True}):
+        r = page.request.post(f"{server.url}/api/download", data=body, headers=HEADERS)
+        assert r.ok, r.text()
+    wait_until(lambda: jobs_for(server, "S01E03") and (jobs_for(server, "S01E01") or jobs_for(server, "S01E02")), 15)
+
+
 def test_the_navigation_counts_the_audio_questions_waiting(downstream, tmp_path, page):
     """Downloads' badge (#488): /api/busy counts each audio question until it is answered."""
     import unshacklarr.sync
