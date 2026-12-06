@@ -4213,22 +4213,86 @@ def test_the_live_stream_ends_when_its_session_expires(tmp_path, monkeypatch):
     import hmac
     import time
     from aiohttp.test_utils import TestClient, TestServer
-    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
-    expires = int(time.time()) + 2  # valid when the stream opens, over within 2 s
+    web, auth, ticks = live_stream_app(tmp_path, monkeypatch)
+    expires = int(time.time()) + 3600  # valid for an hour: however slow the setup, the stream opens signed in
     signed = f"{expires}.0123456789abcdef"
     cookie = f"{signed}.{hmac.new(auth['secret'].encode(), signed.encode(), 'sha256').hexdigest()}"
+    real_time = time.time
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
             client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: cookie})
             stream = await client.get("/api/runs/live")
             first = await next_event(stream)
-            await stream_end(stream, wait=5)
-            return stream.status, first, time.time()
+            monkeypatch.setattr(web.time, "time", lambda: real_time() + 7200)  # two hours on: the session is over
+            before = len(ticks)
+            await stream_end(stream)
+            return stream.status, first, len(ticks) - before
 
-    status, first, ended = asyncio.run(go())
+    status, first, ticks_after = asyncio.run(go())
     assert (status, first) == (200, b"data: []\n\n")
-    assert ended > expires  # open until the session's end, closed after it
+    assert ticks_after <= 10  # within one re-check of the session's end
+
+
+def test_the_live_stream_ends_when_the_password_is_taken_out_of_the_config(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, ticks = live_stream_app(tmp_path, monkeypatch)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            first = await next_event(stream)
+            web.write_config({**web.read_config(), "auth": {"secret": auth["secret"]}})  # by hand: setup again, new requests get a 403
+            before = len(ticks)
+            await stream_end(stream)
+            return stream.status, first, len(ticks) - before
+
+    status, first, ticks_after = asyncio.run(go())
+    assert (status, first) == (200, b"data: []\n\n")
+    assert ticks_after <= 10  # within one re-check: the session's signature alone lets nothing in
+
+
+def test_a_header_passed_through_before_proxy_sign_in_was_on_does_not_keep_the_live_stream_open(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, ticks = live_stream_app(tmp_path, monkeypatch)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live", headers={"Remote-User": "owner"})  # the client's own: proxy sign-in is off
+            first = await next_event(stream)
+            web.sonarr_sync.SETTINGS.update(proxy_auth_header="Remote-User", proxy_auth_from="127.0.0.1/32")  # turned on since
+            logout = await client.post("/api/logout", headers={"X-Unshackle": "1"})
+            before = len(ticks)
+            await stream_end(stream)
+            return stream.status, first, logout.status, len(ticks) - before
+
+    status, first, logout, ticks_after = asyncio.run(go())
+    assert (status, first, logout) == (200, b"data: []\n\n", 200)
+    assert ticks_after <= 10  # the proxy never vouched for that header: the logged-out cookie was all it had
+
+
+def test_the_live_stream_reads_the_config_off_the_event_loop(tmp_path, monkeypatch):
+    import threading
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
+    read_auth, on_loop = web.read_auth, []
+
+    def watched():
+        on_loop.append(threading.current_thread() is threading.main_thread())  # asyncio.run's loop runs on the main thread
+        return read_auth()
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            await next_event(stream)
+            monkeypatch.setattr(web, "read_auth", watched)  # after the middleware's own read
+            await next_event(stream)  # the keep-alive 15 s on: three re-checks since
+
+    asyncio.run(go())
+    assert on_loop and not any(on_loop)  # re-checked, and never on the loop: a slow disk holds up no other request
 
 
 def test_a_live_stream_still_signed_in_keeps_its_data_and_keep_alives(tmp_path, monkeypatch):

@@ -7781,10 +7781,11 @@ async def runs_live(request):
                                            "X-Accel-Buffering": "no"})  # a reverse proxy must not hold it back
     await response.prepare(request)
     last, quiet, unchecked = None, 0.0, 0.0
+    by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
     try:
         while True:
             if unchecked >= 5:  # signed out, expired or a new password since it opened: the stream ends with the sign-in
-                if not await asyncio.to_thread(signed_in, request, read_auth()):  # the revoked list read off the loop
+                if not await asyncio.to_thread(lambda: signed_in(request, read_auth(), by_proxy)):  # config and revoked list off the loop
                     break
                 unchecked = 0.0
             live = await asyncio.to_thread(live_cards) if sonarr_sync.EpisodeRun.active else []  # idle: no thread
@@ -8306,10 +8307,14 @@ async def password_required(request, handler):
     return await handler(request)
 
 
-def signed_in(request, auth: dict) -> bool:
-    """What password_required lets in: a session, the reverse proxy's user, or the API key. runs_live asks again
-    as it streams, so a sign-in that ends ends the stream too."""
-    return logged_in(request, auth) or bool(proxy_user(request)) or api_key_ok(request, auth)
+def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
+    """What password_required lets in: a session, the reverse proxy's user, or the API key, once a password is set.
+    runs_live asks again as it streams, so a sign-in that ends ends the stream too; it passes whom the proxy vouched
+    for when it opened (by_proxy), as a header the proxy passed through before proxy sign-in was on was never its word."""
+    proxied = proxy_user(request)
+    if by_proxy is not None and proxied != by_proxy:
+        proxied = ""
+    return bool(auth.get("password")) and (logged_in(request, auth) or bool(proxied) or api_key_ok(request, auth))
 
 
 async def session(request):
