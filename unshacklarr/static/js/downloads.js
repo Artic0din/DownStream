@@ -273,7 +273,7 @@ function syncState(log) {
 }
 // One action of a row or a card: its button busy meanwhile, and the server's words under it when refused. A row still
 // there afterwards (the same question asked again, a job held by Pause All, a refresh refused) gives its button back.
-const act = (button, label, key, call) => busy(button, label, async () => {
+const act = (button, label, key, call, done) => busy(button, label, async () => {
   const visit = root, error = await call().then(() => null, e => e);
   if (root !== visit) return LATE;  // the screen was left before the answer came, opened again or not: nothing to say or keep
   if (error) {
@@ -283,6 +283,7 @@ const act = (button, label, key, call) => busy(button, label, async () => {
     return LATE;
   }
   delete S.err[key];
+  done?.();  // what follows an answer: only one of this visit's, and not refused
   await refresh();
   if (button.isConnected) return LATE;
 });
@@ -321,8 +322,8 @@ function onClick(e) {
   if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));
   if (d.unqueue && c) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/download', { episodeIds: [c.episodeId], retry: true,
-    ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) })
-    .then(() => params.run && narrow() && location.replace('#/downloads')));  // its run folds into the retry: back to the list
+    ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }),
+    () => location.hash === `#/downloads/log/${c.id}` && narrow() && location.replace('#/downloads'));  // its run folds into the retry: back to the list
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
   if (d.copy) navigator.clipboard.writeText(d.copy).then(() => say('Code copied'), error => say(error.message));
