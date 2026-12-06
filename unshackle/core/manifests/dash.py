@@ -87,6 +87,10 @@ CICP_CHANNEL_LAYOUTS: dict[int, float | str] = {
 }
 
 
+CEA608_SCHEME = "urn:scte:dash:cc:cea-608:2015"
+CEA708_SCHEME = "urn:scte:dash:cc:cea-708:2015"
+
+
 class MissingLanguageError(ValueError):
     """A manifest track has no language, and the fallback language is missing or invalid."""
 
@@ -408,6 +412,7 @@ class DASH:
                             track_codec, codecs, get("supplementalCodecs")
                         )
                         video_args["stereo"] = Video.is_stereo(codecs, get("supplementalCodecs"))
+                        video_args["closed_captions"] = self.get_closed_captions(adaptation_set, rep)
                     elif content_type == "audio":
                         track_type = Audio
                         track_args = dict(
@@ -1491,6 +1496,72 @@ class DASH:
             (x.get("schemeIdUri"), x.get("value")) == ("urn:mpeg:dash:role:2011", "caption")
             for x in adaptation_set.findall("Role")
         )
+
+    @staticmethod
+    def get_closed_captions(adaptation_set: Element, representation: Element | None = None) -> list[dict[str, Any]]:
+        """The CEA-608/708 captions the Accessibility descriptors declare, in the shape HLS gives Video.closed_captions.
+
+        A value lists ``channel=language`` entries split by ``;`` (SCTE 214-1, DASH-IF IOP): ``CC1=eng`` or ``1=eng``
+        for CEA-608 channels 1 to 4, ``1=lang:eng,war:1,er:1`` or ``SERVICE1=eng`` for CEA-708 services 1 to 63, or a
+        bare language that takes the channel of its position. Unknown sub-parameters are ignored, a malformed entry
+        is skipped, and the first entry for a channel wins, Representation before AdaptationSet.
+        """
+        prefixes = {CEA608_SCHEME: ("CC", 4), CEA708_SCHEME: ("SERVICE", 63)}
+        captions: dict[str, dict[str, Any]] = {}
+        bare_schemes: list[str] = []
+        for descriptor in DASH.find_elements("Accessibility", adaptation_set, representation, both=True):
+            scheme = prefixes.get((descriptor.get("schemeIdUri") or "").strip().lower())
+            if not scheme:
+                continue
+            prefix, last = scheme
+            raw_value = descriptor.get("value")
+            if raw_value is None:
+                if prefix not in bare_schemes:
+                    bare_schemes.append(prefix)
+                continue
+            for position, raw in enumerate(raw_value.split(";"), start=1):
+                item = raw.strip()
+                if not item:
+                    continue
+                channel, sep, params = (part.strip() for part in item.partition("="))
+                if not sep:
+                    channel, params = str(position), item
+                    if not tag_is_valid(params):
+                        continue
+                elif not params:
+                    continue
+                digits = channel.upper().removeprefix(prefix)
+                if not (digits.isascii() and digits.isdigit() and len(digits) <= 2) or not 1 <= int(digits) <= last:
+                    continue
+                language = None
+                invalid_lang = False
+                for param in params.split(","):
+                    key, _, val = (x.strip() for x in param.rpartition(":"))
+                    if key.lower() in ("", "lang"):
+                        if not tag_is_valid(val):
+                            invalid_lang = True
+                            continue
+                        if not val.lower().startswith("und"):
+                            language = str(Language.get(val))
+                        invalid_lang = False
+                        break
+                if invalid_lang and language is None:
+                    continue
+                instream_id = f"{prefix}{int(digits)}"
+                captions.setdefault(
+                    instream_id,
+                    {"language": language, "name": None, "instream_id": instream_id, "characteristics": None},
+                )
+        if not captions:
+            for prefix in bare_schemes:
+                instream_id = f"{prefix}1"
+                captions[instream_id] = {
+                    "language": None,
+                    "name": None,
+                    "instream_id": instream_id,
+                    "characteristics": None,
+                }
+        return list(captions.values())
 
     @staticmethod
     def get_sample_rate(value: str | None) -> int | None:
