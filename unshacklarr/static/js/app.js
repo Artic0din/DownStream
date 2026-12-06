@@ -386,7 +386,8 @@ function counts() {
 }
 
 /* ---------- Shell and routes ---------- */
-let turn = 0, leave = () => {};
+export let turn = 0;  // one more per change of view: a screen left stays connected until the next one draws (#545)
+let leave = () => {};
 
 // The sidebar marks the place listed nearest the hash, the tab bar its section
 function shell(hash) {

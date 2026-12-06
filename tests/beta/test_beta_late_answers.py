@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Page
+from playwright.sync_api import Page, expect
 
 import unshacklarr
 from beta_harness import configured
@@ -33,9 +33,7 @@ def sample(pattern: str) -> str:
     return hash
 
 
-XFAIL = {("#/series", "failed"): "#545", ("#/series/900001", "failed"): "#546"}  # (hash, answer): the issue that fixes it
-CASES = [pytest.param(sample(pattern), file, answer, id=f"{sample(pattern)}-{answer}",
-                      marks=[pytest.mark.xfail(strict=True, reason=XFAIL[sample(pattern), answer])] if (sample(pattern), answer) in XFAIL else [])
+CASES = [pytest.param(sample(pattern), file, answer, id=f"{sample(pattern)}-{answer}")
          for pattern, file in ROUTES for answer in ("answered", "failed")]
 
 # What the page has asked and been answered (its body read, or no answer at all), and its timers of 100 ms or less still
@@ -121,6 +119,8 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
         asked = page.evaluate(FRAMES)
         return asked - base == len(held) and page.evaluate(FRAMES) == asked
     until(page, opened)
+    # /api/counts is the shell's, asked on every view: a screen that asks nothing of its own has no late answer to test
+    assert any(not r.request.url.endswith("/api/counts") for r in held), f"{hash} asked nothing of its own on opening"
     page.evaluate(keep)  # the screen to be left: nothing may be drawn into its root once it is gone
     holding[0] = False
 
@@ -128,9 +128,32 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
     page.wait_for_function(drawn)
     settled(page)
     before = seen(page)
-    for route in held:  # none held: a screen that asks nothing has nothing to answer late
+    for route in held:
         route.continue_() if answer == "answered" else route.fulfill(status=500, content_type="text/plain", body="Late failure")
     page.wait_for_function(IDLE)  # the answers in, what they led to asked and answered too, and anything said after them
     after = seen(page)
     assert after == before
     assert after["live"] == ""
+
+
+@pytest.mark.parametrize("hash", ["#/series", "#/series/900001"])
+def test_a_failure_while_the_next_screen_loads_draws_nothing(downstream, tmp_path, page, hash):
+    """Left for a screen whose module is still loading, the old root still shows: a failure then is not drawn in it (#545, #546)."""
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.add_init_script(NET)
+    state, module = [], []
+    page.route(re.compile(r"/api/state$"), lambda route: state.append(route))
+    page.route(re.compile(r"/js/stats\.js(\?|$)"), lambda route: module.append(route))
+    page.goto(f"{server.url}/{hash}")
+    until(page, lambda: len(state) > 0)
+    go(page, "#/downloads/stats")
+    until(page, lambda: len(module) > 0)
+    page.evaluate("() => { window.leftRoot = document.querySelector('main'); }")
+    before = seen(page)
+    for route in state:
+        route.fulfill(status=500, content_type="text/plain", body="Late failure")
+    page.wait_for_function(IDLE)
+    assert seen(page) == before
+    module[0].continue_()
+    expect(page.get_by_role("heading", name="Stats")).to_be_visible()

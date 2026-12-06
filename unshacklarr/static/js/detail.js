@@ -1,7 +1,7 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, save, say, sheet, skeleton, state, svc,
-  unmark, when } from 'app';
+  turn, unmark, when } from 'app';
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, weekday } from './series.js';
 
@@ -554,7 +554,7 @@ function episodes(root, s, u, watch) {
 }
 
 export function render(root, { tvdb, view }) {
-  const stops = [], watch = fn => stops.push(liveRuns(fn)), seen = S?.series.find(s => s.tvdbId === +tvdb);
+  const stops = [], watch = fn => stops.push(liveRuns(fn)), seen = S?.series.find(s => s.tvdbId === +tvdb), mine = turn;
   root.innerHTML = view === 'episodes' ? `${epTop(tvdb, seen?.title)}<div class="eplist">${skHead}${skEps(6, '<span></span>')}</div>`
     : `${seen ? hero(seen, '') : '<h1 class="sr" id="view-h">Series</h1><div class="sk feature-sk" aria-hidden="true"></div>'}${skHead}${skeleton(3)}`;
   state().then(() => {
@@ -562,6 +562,6 @@ export function render(root, { tvdb, view }) {
     if (!root.isConnected) return;
     if (!s) return paint(root, failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
     (!u || view === 'setup' ? setUp : view === 'episodes' ? episodes : detail)(root, s, u, watch);
-  }, e => paint(root, loadFailed(e)));
+  }, e => mine === turn && paint(root, loadFailed(e)));
   return () => stops.forEach(stop => stop());
 }
