@@ -38,7 +38,7 @@ def closing(rx: str, i: int) -> int:
 
 def views(rx: str, name: str | None = None) -> list[str]:
     """Each hash a route's pattern reads as: each alternative of a group, an optional group left out and put in, and in
-    the param `name`, an alternative that is not a plain word given its PARAMS value."""
+    the param `name`, an alternative that is not a plain word (letters, digits, - and _) given its PARAMS value."""
     alts, depth, last, i = [], 0, 0, 0
     while i < len(rx):
         if rx[i] == "|" and not depth:
@@ -48,7 +48,7 @@ def views(rx: str, name: str | None = None) -> list[str]:
         i += 2 if rx[i] == "\\" else 1
     hashes = []
     for alt in [*alts, rx[last:]]:
-        if name and not re.fullmatch(r"\w+", alt):
+        if name and not re.fullmatch(r"[\w-]+", alt):
             hashes.append(PARAMS[name])
             continue
         heads, i = [""], 0
@@ -150,7 +150,7 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
         seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(page)
-    page.set_viewport_size({"width": 1280, "height": 800})
+    page.set_viewport_size({"width": 390 if FAILED_RUN in hash else 1280, "height": 800})  # a run's log is a screen of its own on a phone
     page.add_init_script(NET)
     page.goto(f"{server.url}/{elsewhere}")
     settled(page)
