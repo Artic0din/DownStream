@@ -9,7 +9,7 @@
 .airs { display: grid; gap: var(--s4); }
 .air { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: var(--s3); align-items: center; min-width: 0; border-radius: var(--r-thumb); }
 .air:focus-visible { outline-offset: 4px; }
-.air .shot { position: relative; } .air .thumb.sk { width: auto; height: auto; }
+.air .shot { position: relative; }
 .air .time { position: absolute; left: 6px; top: 6px; padding: 3px 7px; border-radius: 7px; background: oklch(0.16 0 0 / 0.78); color: oklch(1 0 0);
   font: 700 var(--t-cap)/1.1 var(--font); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 .atext { min-width: 0; } .atext .t { font: 600 var(--t-sub)/1.3 var(--font); }
