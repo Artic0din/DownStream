@@ -1,0 +1,104 @@
+"""An answer that arrives after its screen was left draws nothing and says nothing (LATE in app.js, #513).
+
+One case for each route in app.js's ROUTES, read from the file: a route added there is a case here. Every request
+the screen makes on opening is held, the page leaves for another screen, then they are answered.
+"""
+import re
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import Page
+
+import unshacklarr
+from beta_harness import configured
+
+APP = Path(unshacklarr.__file__).parent / "static" / "js" / "app.js"
+PARAMS = {"tvdb": "900001"}  # a required param's value: Harbor Lights, managed in configured()
+ELSEWHERE = ["#/downloads/stats", "#/settings"]  # where the page goes: the first of another module, drawn once
+BLOCK = APP.read_text().split("const ROUTES = [", 1)[1].split("\n];", 1)[0]
+ROUTES = re.findall(r"^\s*\[/(.+)/, '[^']+', '([^']+)'", BLOCK, re.M)  # (its JS pattern, its module)
+
+
+def matches(pattern: str, hash: str) -> bool:
+    return bool(re.fullmatch(pattern.replace("(?<", "(?P<"), hash))  # a JS named group, as Python names it
+
+
+def sample(pattern: str) -> str:
+    """The route's plainest hash: its optional parts left out, a required param given its PARAMS value."""
+    hash = re.sub(r"\(\?:(?:[^()\\]|\\.|\((?:[^()\\]|\\.)*\))*\)\?", "", pattern.strip("^$"))
+    hash = re.sub(r"\(\?<(\w+)>(?:[^()\\]|\\.)*\)", lambda m: PARAMS[m[1]], hash)
+    hash = re.sub(r"\\(.)", r"\1", hash)
+    assert matches(pattern, hash), f"{hash} does not match its route {pattern}"
+    return hash
+
+
+CASES = [pytest.param(sample(pattern), file, id=sample(pattern)) for pattern, file in ROUTES]
+
+
+def test_every_route_is_read():
+    assert len(ROUTES) == len(re.findall(r"^\s*\[", BLOCK, re.M))  # a route written another way would be left out without a case
+
+
+def go(page: Page, hash: str) -> None:
+    page.evaluate("hash => { location.hash = hash; }", hash)
+
+
+def until(page: Page, check) -> None:
+    """Playwright hands a request to its route only while the test waits on the page."""
+    for _ in range(100):
+        if check():
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError("still not true after 5 s")
+
+
+def seen(page: Page) -> dict:
+    """What a late answer must leave as it is: the screen now shown, the place, what is said, focus, an open sheet, and
+    the left screen's own root, which nothing is drawn into once it is gone."""
+    return page.evaluate("""() => ({ main: document.querySelector('main').innerHTML, live: document.getElementById('live').textContent,
+        hash: location.hash, title: document.title, open: document.querySelectorAll('dialog[open]').length,
+        focus: document.activeElement?.outerHTML.slice(0, 200), left: window.leftRoot.innerHTML })""")
+
+
+def settled(page: Page) -> str:
+    """The screen drawn whole: no row still loading, and the same twice in a row."""
+    last = None
+
+    def same() -> bool:
+        nonlocal last
+        now = page.evaluate("() => document.querySelector('main:not(:has(.sk))')?.innerHTML ?? null")
+        done, last = now is not None and now == last, now
+        return done
+    until(page, same)
+    return last
+
+
+@pytest.mark.parametrize(("hash", "module"), CASES)
+def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, tmp_path, page, hash, module):
+    elsewhere = next(h for h in ELSEWHERE if next(f for p, f in ROUTES if matches(p, h)) != module)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(f"{server.url}/{elsewhere}")
+    settled(page)
+
+    held, holding = [], [True]
+    page.route(re.compile(r"/api/(?!runs/live$)"), lambda route: held.append(route) if holding[0] else route.fallback())
+    keep, drawn = "() => { window.leftRoot = document.querySelector('main'); }", "() => document.querySelector('main') !== window.leftRoot"
+    page.evaluate(keep)
+    go(page, hash)
+    page.wait_for_function(drawn)  # a new root: the screen asked for, not the one before it
+    page.wait_for_timeout(300)  # what the screen asks on opening, all of it asked by now
+    page.evaluate(keep)  # the screen to be left: nothing may be drawn into its root once it is gone
+    holding[0] = False
+
+    go(page, elsewhere)  # left before any answer
+    page.wait_for_function(drawn)
+    settled(page)
+    before = seen(page)
+    for route in held:  # none held: a screen that asks nothing has nothing to answer late
+        route.continue_()
+    page.wait_for_timeout(500)  # the answers in, and anything said after them (say waits 50 ms)
+    after = seen(page)
+    assert after == before
+    assert after["live"] == ""
