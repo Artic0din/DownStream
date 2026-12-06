@@ -5075,8 +5075,9 @@ PART_NUMBER = re.compile(
 
 def plain_title(text: str) -> str:
     """A title to compare: no accents, case, punctuation or "(1/2)"; TVDB's part "(2)" as the services write it, "part 2"
-    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X")."""
-    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X").
+    "&" is "and", as 10 writes Sonarr's "Bronte & Billy"."""
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower().replace("&", " and ")
     text = re.sub(r"\(\s*(\d{1,2})\s*\)\s*$", r" part \1", re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", "", text).rstrip())
     text = COMPOUND_PART.sub(lambda m: f"part {TENS_WORDS[m[1]] + NUMBER_WORDS.index(m[2]) + 1}", text)
     text = re.sub(r"[^a-z0-9]+", " ", text).strip()
@@ -5089,15 +5090,14 @@ GENERIC_TITLE = re.compile(r"(tba|tbd|tbc|episode|episodio|folge|aflevering|emis
 def usable_title(text: str | None) -> str:
     """A title worth comparing, plain; "" for none, a placeholder ("TBA", "Episode 3") or one written mostly
     in another alphabet (TMDB's Japanese title of an anime, before its translations). An episode number
-    ahead of the name goes (Molotov's "E6 Franck Dubosc", TVDB's "PAGE 14 Donjon" for Netflix's "Donjon")."""
+    ahead of the name goes (Molotov's "E6 Franck Dubosc", TVDB's "PAGE 14 Donjon" for Netflix's "Donjon", 10's
+    "S1 Ep. 1 - Bronte and Billy")."""
     letters = [c for c in text or "" if c.isalpha()]
     latin = sum(unicodedata.normalize("NFKD", c).encode("ascii", "ignore").isalpha() for c in letters)
     if letters and latin * 2 < len(letters):  # another alphabet: "修行DEディナー" is not a title "de"
         return ""
-    plain = plain_title(text or "")
-    if GENERIC_TITLE.fullmatch(plain):
-        return ""
-    return re.sub(r"^(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain)
+    plain = re.sub(r"^(s\d+ ?)?(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain_title(text or ""))
+    return "" if GENERIC_TITLE.fullmatch(plain) else plain  # after the number: "S1 Ep. 1 - TBA" is a placeholder too
 
 
 PART_MARKER = re.compile(r"\(\s*\d+\s*/\s*\d+\s*\)")  # "(1 / 2)": a part of an episode, its slash joins no stories

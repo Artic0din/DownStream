@@ -169,6 +169,9 @@ Every change worth knowing, newest first. The format follows
   DVD, so its new episodes waited for a numbering check although nothing had changed. It is now recorded with the
   order of the Sonarr the series is in. A Sonarr removed or given another address in the same Settings save no longer
   supplies that order. (#478)
+- **10's English episode titles are no longer taken for another language.** 10 starts each title with "S1 Ep. 1 - "
+  and writes "and" where Sonarr writes "&". The series page then hid Other title warnings and left Sonarr's own titles
+  out when matching episodes. The prefix is now dropped and "&" read as "and" before titles are compared. (#530)
 - **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
   proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
   saved credentials, as downloads do. (#474)
