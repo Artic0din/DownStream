@@ -4297,6 +4297,42 @@ def test_a_save_refuses_a_start_date_that_is_not_a_date(tmp_path, monkeypatch):
     assert web.read_config()["series"][7]["since"] == "2026-10-01T00:00:00+00:00"
 
 
+@pytest.mark.parametrize("main, other, sent, stamped", [
+    ([], [{"seasonType": "dvd"}], None, "dvd"),  # #478: only in another Sonarr, numbered there in DVD order
+    ([{}], [{"seasonType": "dvd"}], None, "official"),  # in the main Sonarr, which gives no order: the main one's, as before
+    ([{"seasonType": "dvd"}], None, None, "dvd"),  # in the main Sonarr, the other one down
+    ([], None, None, "official"),  # the other Sonarr down: no order known
+    ([], [], None, "official"),  # in no Sonarr
+    ([], [{"seasonType": "dvd"}], "netflix", "netflix"),  # an order sent: kept as given
+], ids=["other-dvd", "main-no-order", "main-dvd", "other-down", "in-none", "sent"])
+@responses.activate
+def test_numbering_saved_without_its_order_takes_the_order_of_the_sonarr_the_series_is_in(tmp_path, monkeypatch, main, other, sent, stamped):
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    four_k = {"name": "sonarr-4k", "url": "http://sonarr4k:8989", "api_key": "k4", "quality_ladder": "1080p"}
+    web.write_config({**web.read_config(), "settings": {"sonarr_url": "http://sonarr:8989", "sonarr_api_key": "k", "sonarrs": [four_k]}})
+    orders = [{"type": "official", "name": "Aired Order"}, {"type": "dvd", "name": "DVD Order"}]
+    serie = lambda id, extra: {"id": id, "tvdbId": 5, "title": "Show", "seasonTypes": orders, **extra}
+    responses.get("http://sonarr:8989/api/v5/series", json=[serie(10, s) for s in main])
+    if other is None:
+        web.health["sonarrs"] = {"sonarr-4k": {"ok": False}}
+    else:
+        responses.get("http://sonarr4k:8989/api/v5/series", json=[serie(77, s) for s in other])
+    web.sonarr_series()  # the page loaded: both libraries read, as the Series page reads them
+    web.sonarrs_of_series()
+    show = {"service": "NF", "title": "https://example.com/show", "episode_map": {"S01E05": "S01E04"},
+            **({"sonarr_order": sent} if sent else {})}
+
+    async def body():
+        return as_page_sends(web, {"series": {"5": show}})
+    asyncio.run(web.save_config(SimpleNamespace(json=body)))
+    saved = web.read_config()["series"][5]
+    assert saved["episode_map"] == {"S01E05": "S01E04"}
+    assert saved["sonarr_order"] == stamped
+    if not sent and (main or other):  # the sync of the Sonarr it is in does not hold it: nothing changed there
+        assert web.sonarr_sync.order_changed(saved, serie(10 if main else 77, (main or other)[0])) == ""
+
+
 def test_a_save_keeps_what_the_server_changed_since_the_page_loaded(tmp_path, monkeypatch):
     # a password changed during the wait on Unshackle, and a release time learnt after the page loaded (#29)
     import asyncio
