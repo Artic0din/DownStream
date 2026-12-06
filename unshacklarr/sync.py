@@ -5969,6 +5969,10 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
             if not service_sxxeyy:
                 if batch and durable:
                     job_store().fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
+                if manual and kind not in AUTOMATIC:  # picked by hand: a card says why, where Catch-Up learns it is over (#509), not a silent skip
+                    EpisodeRun(ep, show, kind, sxxeyy, batch).finish(
+                        "failed", f"The series' episode offset puts {sxxeyy} before the first episode on {show['service']}",
+                        "Check the series' numbering")
                 continue  # the episode offset puts it before the service's first episode
             out = episode_folder(ep)
             if out.is_symlink():  # a link named like ours (another writer of the shared folder): never downloaded through,

@@ -44,17 +44,18 @@ export function episodesOf(s) {
 }
 // Episodes downloaded. retry: as the failed attempt was asked (its numbering, Replace anyway and audio, which the server keeps
 // and gives a whole request the first it finds), so each episode is asked by itself. A refusal (the server admits ASKED_AT_ONCE
-// downloads, web.py) stops it, and what was queued before stays queued. words: both said together, the refusal not lost under the count
+// downloads, web.py) stops it, and what was queued before stays queued. words: both said together, the refusal not lost under the count.
+// job: the last queued's, its cards' batch
 export async function ask(ids, { sonarr = '', retry = false, replace = false } = {}) {
   const queued = [];
-  let refusal = '';
+  let refusal = '', job;
   for (const episodeIds of Array.isArray(ids[0]) ? ids : retry ? ids.map(id => [id]) : [ids]) {  // groups: one job each (Upgrades)
     const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}) })
-      .then(() => null, e => e);
+      .then(a => void (job = a?.job_id), e => e);
     if (error) { refusal = error.message; break; }
     queued.push(...episodeIds);
   }
-  return { queued, refusal, words: [queued.length && `${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ') };
+  return { queued, job, refusal, words: [queued.length && `${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ') };
 }
 // art: a clearlogo is drawn for a dark stage, so where there is none the name is written
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
@@ -83,15 +84,21 @@ export const queued = c => c.waiting || c.step === 'queued';  // waiting its tur
 // The downloads going on, from the live stream, and those waiting their turn, which only /api/runs?live=1 lists: read when
 // the screen is drawn, and again whenever the stream's set of runs changes (a turn taken), not on each tick
 export function liveRuns(fn) {
-  let streamed = [], waiting = [], ids = null, polls = 0;
-  const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id))]);
+  // left: out of the queue at the last read, kept for one more until the stream lists its download (its turn came)
+  let streamed = [], waiting = [], left = [], ids = null, polls = 0, again = 0;
+  const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id)),
+    ...left.filter(w => !streamed.some(c => c.episodeId === w.episodeId && c.instance === w.instance))]);
   const poll = () => {
-    const mine = ++polls;
+    const mine = ++polls, more = () => mine === polls && (waiting.length || left.length) && (again = setTimeout(poll, 3000));
+    clearTimeout(again);
     api('/api/runs?live=1').then(cards => {
       if (mine !== polls) return;
-      waiting = cards.filter(c => c.waiting);
+      const now = cards.filter(c => c.waiting);
+      left = waiting.filter(w => !now.some(c => c.id === w.id));
+      waiting = now;
       tell();
-    }, () => {});
+      more();  // taken out in another tab: unseen by the stream
+    }, more);  // a read that failed: the next one
   };
   const stop = live(cards => {
     const now = cards.map(c => c.id).sort().join();
@@ -103,7 +110,7 @@ export function liveRuns(fn) {
     tell();
   });
   if (ids === null) poll();  // the stream has said nothing yet
-  return stop;
+  return () => { stop(); clearTimeout(again); polls++; };  // an answer still out is dropped
 }
 
 /* ---------- The library ---------- */
