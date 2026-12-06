@@ -124,3 +124,55 @@ def test_outage_text_avoids_downstream_sign_in_words(path: Path) -> None:
             continue
         offending += [f"{node.lineno}: {text}" for text in texts if DOWNSTREAM_LOGIN.search(text)]
     assert offending == [], "DownStream would ask the user to sign in again instead of retrying the outage"
+
+
+def _readme_auth_cdm_rows() -> dict[str, dict[str, bool]]:
+    lines = (ROOT / "README.md").read_text().splitlines()
+    rows: dict[str, dict[str, bool]] = {}
+    in_table = False
+    for line in lines:
+        if line.strip().startswith("| Tag | Name | .wvd | .prd | Pairing | Cookies | User/Pass |"):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.strip().startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 7 or cells[0].startswith("---"):
+            continue
+        tag = cells[0].strip("`")
+        assert tag not in rows, f"README Authentication and CDM table lists duplicate tag {tag}"
+        marks = cells[2:7]
+        assert all(mark in {"✓", "✗"} for mark in marks), (
+            f"README Authentication and CDM row for {tag} has invalid capability mark: {marks}"
+        )
+        rows[tag] = {
+            "wvd": cells[2] == "✓",
+            "prd": cells[3] == "✓",
+            "pairing": cells[4] == "✓",
+            "cookies": cells[5] == "✓",
+            "credentials": cells[6] == "✓",
+        }
+    assert in_table, "README.md is missing the Authentication and CDM table header"
+    return rows
+
+
+def test_readme_auth_and_cdm_table_matches_adapters() -> None:
+    rows = _readme_auth_cdm_rows()
+    assert sorted(rows) == TAGS, "README Authentication and CDM table must list every adapter tag"
+    drift = []
+    for tag in TAGS:
+        cls = service_class(tag)
+        methods = {node.name for node in cls.body if isinstance(node, ast.FunctionDef)}
+        declared_auth = set(auth_methods(tag))
+        expected = {
+            "wvd": "get_widevine_license" in methods,
+            "prd": "get_playready_license" in methods,
+            "pairing": "pairing" in declared_auth,
+            "cookies": "cookies" in declared_auth,
+            "credentials": "credentials" in declared_auth,
+        }
+        if rows[tag] != expected:
+            drift.append(f"{tag}: README={rows[tag]} code={expected}")
+    assert drift == [], "README Authentication and CDM table drifted from adapter code"

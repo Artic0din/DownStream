@@ -146,6 +146,7 @@ class AMZN(Service):
     ALIASES = ("Amazon", "PrimeVideo")
     AUTH_METHODS = ("pairing", "cookies")
     COOKIE_DOMAINS = ("primevideo.com", "amazon.com.au")
+    SIGNIN_DOMAINS = ("primevideo.com", "amazon.com.au", "amazon.com")
     ID_RE = re.compile(r"(?:[A-Z0-9]{10,32}|amzn1\.dv\.gti\.[a-z0-9-]{8,})", re.IGNORECASE)
     SEASON_SUFFIX_RE = re.compile(r"[\s:\-–—]+(?:Season|Series)\s+\d+\s*$", re.IGNORECASE)
 
@@ -416,6 +417,11 @@ class AMZN(Service):
         return True
 
     @classmethod
+    def _signin_domain(cls, domain: str) -> bool:
+        normalized = domain.lstrip(".").lower()
+        return any(normalized == allowed or normalized.endswith(f".{allowed}") for allowed in cls.SIGNIN_DOMAINS)
+
+    @classmethod
     def _authentication_rejected(cls, response: Response) -> bool:
         if response.status_code == 401:
             return True
@@ -426,7 +432,7 @@ class AMZN(Service):
         urls = [final_url, *(str(getattr(item, "url", "") or "") for item in history)]
         parsed = [urlsplit(url) for url in urls if url]
         return any(
-            cls._provider_cookie_domain(item.hostname or "")
+            cls._signin_domain(item.hostname or "")
             and (item.path.lower() == "/ap/signin" or item.path.lower().startswith("/ap/signin/"))
             for item in parsed
         )

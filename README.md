@@ -65,7 +65,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `DSNP` | Disney+ | ✓ | ✓ | ✓ | ✗ | ✓ |
 | `HAYU` | Hayu | ✓ | ✗ | ✓ | ✓ | ✗ |
 | `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✓ | ✗ |
-| `NF` | Netflix | ✓ | ✗ | ✗ | ✓ | ✓ |
+| `NF` | Netflix | ✓ | ✓ | ✗ | ✓ | ✓ |
 | `NINE` | 9Now | ✓ | ✓ | ✓ | ✗ | ✗ |
 | `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SBS` | SBS On Demand | ✓ | ✓ | ✓ | ✗ | ✗ |

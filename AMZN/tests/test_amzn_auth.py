@@ -546,6 +546,28 @@ def test_cookie_fallback_rejects_authentication_cookie_near_expiry(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://www.primevideo.com/ap/signin", True),
+        ("https://www.amazon.com.au/ap/signin", True),
+        ("https://www.amazon.com/ap/signin", True),
+        ("https://www.amazon.com/ap/signin/ref=atv", True),
+        ("https://evil.example/ap/signin", False),
+        ("https://www.amazon.com.au/gp/video/mystuff", False),
+    ],
+)
+def test_authentication_rejected_checks_signin_hosts_independently_of_cookie_domains(
+    url: str,
+    expected: bool,
+) -> None:
+    response = http_response(200)
+    response.url = url
+    assert AMZN._authentication_rejected(response) is expected
+    assert AMZN._provider_cookie_domain("amazon.com") is False
+    assert AMZN._provider_cookie_domain(".amazon.com") is False
+
+
+@pytest.mark.parametrize(
     ("status_code", "rejected_url"),
     [
         (401, "https://www.primevideo.test/playback"),
