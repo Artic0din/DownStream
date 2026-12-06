@@ -14,9 +14,10 @@ from typing import Literal
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import click
-from requests import HTTPError, RequestException
+from requests import HTTPError
 
 from unshackle.core.constants import AnyTrack
+from unshackle.core.cdm.detect import is_playready_cdm
 from unshackle.core.authentication import AuthenticationFailure, AuthenticationObservation, AuthenticationState
 from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH, HLS
@@ -39,6 +40,10 @@ GIGYA_COOKIE_DOMAIN = "7plus.com.au"
 # 7plus serves them publicly through images.swm.digital/image?u=<encoded-url>.
 INTERNAL_IMAGE_HOST = "imagemap.swm.digital"
 IMAGE_PROXY_URL = "https://images.swm.digital/image"
+PLAYREADY_LICENSE_HEADERS = {
+    "Content-Type": "text/xml; charset=utf-8",
+    "SOAPAction": '"http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense"',
+}
 _PAYLOAD = PayloadValidator("7plus")
 require_object = _PAYLOAD.object
 require_list = _PAYLOAD.list
@@ -86,6 +91,8 @@ class SEVEN(Service):
         else:
             self.title_path, self.episode_id = "", None
         self._widevine_license_url: str | None = None
+        self._playready_license_url: str | None = None
+        self.drm_system = "playready" if is_playready_cdm(getattr(ctx.obj, "cdm", None)) else "widevine"
         self._auth_api_key: str | None = None
         self._auth_token: str | None = None
         self._auth_token_expires_at = 0
@@ -548,13 +555,16 @@ class SEVEN(Service):
         self.require_identity(require_string(media.get("reference_id"), "playback identity"), str(title.id))
 
         sources = require_list(media.get("sources"), "playback sources")
+        dash_sources = [
+            source
+            for raw_source in sources
+            if (source := require_object(raw_source, "playback source")).get("type") == "application/dash+xml"
+        ]
+        # 7plus lists dual Widevine+PlayReady sources before PlayReady-only ones, so pick the first
+        # source that carries the loaded CDM's key system and fall back to the first DASH source.
         dash_source = next(
-            (
-                source
-                for raw_source in sources
-                if (source := require_object(raw_source, "playback source")).get("type") == "application/dash+xml"
-            ),
-            None,
+            (source for source in dash_sources if self._key_system_url(source, self._active_key_system) is not None),
+            dash_sources[0] if dash_sources else None,
         )
         hls_url = next(
             (
@@ -566,17 +576,24 @@ class SEVEN(Service):
         )
         # Prefer DASH: protected 7plus HLS can offer only FairPlay, while DASH carries Widevine.
         if dash_source:
-            key_systems = dash_source.get("key_systems")
-            if key_systems is not None:
-                widevine = require_object(
-                    require_object(key_systems, "DRM key systems").get("com.widevine.alpha"),
-                    "Widevine key system",
-                )
-                self._widevine_license_url = require_string(widevine.get("license_url"), "Widevine licence URL")
+            wv_url = self._key_system_url(dash_source, "com.widevine.alpha")
+            pr_url = self._key_system_url(dash_source, "com.microsoft.playready")
+            self._widevine_license_url = wv_url
+            self._playready_license_url = pr_url
+            if (
+                dash_source.get("key_systems") is not None
+                and self.drm_system == "widevine"
+                and wv_url is None
+            ):
+                raise ValueError("7plus returned invalid Widevine key system")
             tracks = DASH.from_url(
                 require_string(dash_source.get("src"), "DASH source URL"),
                 session=self.session,
             ).to_tracks(language=title.language or "en")
+            # Keep signed licence URLs on the service instance (never in track.data/title.data)
+            # so remote Unshackle clients cannot read raw licence tickets from serialized tracks.
+            by_title = self.__dict__.setdefault("_license_urls_by_title", {})
+            by_title[str(title.id)] = {"widevine": wv_url, "playready": pr_url}
         elif hls_url:
             tracks = HLS.from_url(self.disable_ad_rule(hls_url), session=self.session).to_tracks(
                 language=title.language or "en"
@@ -589,17 +606,58 @@ class SEVEN(Service):
             title.data["duration_ms"] = media.get("duration")
         return tracks
 
+    @property
+    def _active_key_system(self) -> str:
+        return (
+            "com.microsoft.playready"
+            if getattr(self, "drm_system", "widevine") == "playready"
+            else "com.widevine.alpha"
+        )
+
+    @staticmethod
+    def _key_system_url(source: JsonObject, key_system: str) -> str | None:
+        key_systems = source.get("key_systems")
+        if key_systems is None:
+            return None
+        entry = require_object(key_systems, "DRM key systems").get(key_system)
+        if entry is None:
+            return None
+        return _PAYLOAD.https_url(require_object(entry, "key system").get("license_url"), "licence")
+
+    def _resolve_license_url(self, title: Title_T, system: str, fallback: str | None) -> str | None:
+        title_id = getattr(title, "id", None)
+        by_title = getattr(self, "_license_urls_by_title", None)
+        if title_id is not None and isinstance(by_title, dict):
+            entry = by_title.get(str(title_id))
+            if isinstance(entry, dict) and isinstance(entry.get(system), str):
+                return entry[system]
+        return fallback
+
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        if not self._widevine_license_url:
+        url = self._resolve_license_url(title, "widevine", self._widevine_license_url)
+        if not url:
             raise RuntimeError("7plus did not provide a Widevine licence URL")
-        try:
-            response = self.session.post(
-                self._widevine_license_url,
-                data=challenge,
-                headers={"Content-Type": "application/octet-stream"},
-            )
-        except RequestException:
-            raise HTTPError("7plus licence request failed") from None
+        return self._post_license(url, challenge, {"Content-Type": "application/octet-stream"})
+
+    def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
+        url = self._resolve_license_url(title, "playready", self._playready_license_url)
+        if not url:
+            raise RuntimeError("7plus did not provide a PlayReady licence URL")
+        license_bytes = self._post_license(url, challenge, PLAYREADY_LICENSE_HEADERS)
+        if not license_bytes:
+            raise HTTPError("7plus returned an empty PlayReady licence")
+        return license_bytes
+
+    def _post_license(self, url: str, challenge: bytes, headers: dict[str, str]) -> bytes:
+        response = provider_request(
+            self.session,
+            "POST",
+            url,
+            service="7plus",
+            operation="licence request",
+            data=challenge,
+            headers=headers,
+        )
         if response.status_code >= 400:
             raise HTTPError(f"7plus licence request failed with HTTP {response.status_code}")
         return response.content

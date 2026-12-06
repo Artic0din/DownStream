@@ -69,7 +69,7 @@ When developing locally, use the absolute path to your checkout instead.
 | `NINE` | 9Now | ✓ | ✓ | ✓ | ✗ | ✗ |
 | `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `SBS` | SBS On Demand | ✓ | ✓ | ✓ | ✗ | ✗ |
-| `SEVEN` | 7plus | ✓ | ✗ | ✓ | ✓ | ✗ |
+| `SEVEN` | 7plus | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `STAN` | Stan | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
 
@@ -81,7 +81,7 @@ When developing locally, use the absolute path to your checkout instead.
 - SBS authenticates with Android TV pairing stored in a private session file.
 - STAN accepts cookies, or a paired TV session stored in a private session file.
 - TEN authenticates with TV pairing stored in a private session file.
-- AMZN, DSNP, HMAX, NINE, PMTP, SBS, and STAN pick Widevine or PlayReady from the loaded CDM. NINE and SBS need a CDM only for DRM-protected titles.
+- AMZN, DSNP, HMAX, NINE, PMTP, SBS, SEVEN, and STAN pick Widevine or PlayReady from the loaded CDM. NINE and SBS need a CDM only for DRM-protected titles.
 - AUBC, BINGE, HAYU, NINE, SEVEN, and TEN search without signing in. NF search needs cookies, even when playback uses the credentials login.
 - ATVP search needs cookies: it lists only titles the account can play (Apple TV+, subscribed channels and purchases), and searching for `purchases` lists the account's purchased movies and shows.
 - AUBC, BINGE, NINE, SBS, SEVEN, STAN, and TEN are geofenced to Australia.
