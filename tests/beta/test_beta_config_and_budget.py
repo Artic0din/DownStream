@@ -77,7 +77,7 @@ def test_the_new_ui_keeps_to_its_line_budget():
              for p in STATIC.rglob("*") if p.suffix in OWN_CODE}
     lines = {name: len(text) for name, text in files.items()}
     largest = sorted(lines.items(), key=lambda item: -item[1])[:5]
-    budget = sum(int(p.read_text(encoding="utf8").split()[0]) for p in LINE_BUDGET.glob("[0-9]*"))
+    budget = sum(int(p.read_text(encoding="utf8").split()[0]) for p in LINE_BUDGET.iterdir() if p.name.isdigit())
     assert sum(lines.values()) <= budget, f"{sum(lines.values())} lines, {budget} budgeted; the largest: {largest}"
     long = {name: max(map(len, text)) for name, text in files.items() if any(len(line) > MAX_LINE_LENGTH for line in text)}
     assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
