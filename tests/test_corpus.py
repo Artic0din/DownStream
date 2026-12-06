@@ -38,6 +38,7 @@ def test_each_episode_is_found_where_it_is_on_the_service(path, monkeypatch):
     assert not wrong, f"{case['title']}: {len(wrong)} episodes found elsewhere than before (now, before): {dict(list(wrong.items())[:5])}"
     if "titlesAgree" in found:  # said by the page's check since Sonarr 5's titles in your language
         if case.get("known_bug_titles"):  # where each episode is found still holds above
+            assert found["titlesAgree"] != case["expect"]["titlesAgree"], "fixed: drop known_bug_titles from the case"
             pytest.xfail(case["known_bug_titles"])
         assert found["titlesAgree"] == case["expect"]["titlesAgree"]
 
