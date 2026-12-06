@@ -1048,8 +1048,12 @@ def sonarr_series() -> list[dict]:
 
 
 def known_order(tvdb: int) -> str:
-    """The episode order the main Sonarr numbers a series in, from the library already read (never asked here)."""
-    return str((sonarr_sync._series_by_tvdb.get("", (0.0, {}))[1].get(tvdb) or {}).get("seasonType") or "official")
+    """The episode order the Sonarr a series is in numbers it in, the main one first, from the libraries already read
+    (never asked here: a save does not wait on a Sonarr). Official when none has it."""
+    for key in ("", *sonarr_sync.SONARRS):
+        if serie := sonarr_sync._series_by_tvdb.get(key, (0.0, {}))[1].get(tvdb):
+            return str(serie.get("seasonType") or "official")
+    return "official"
 
 
 def series_entry(s: dict) -> dict:

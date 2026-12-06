@@ -161,6 +161,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Saving a series' numbering no longer holds its downloads when the series is only in another Sonarr.** The
+  numbering was recorded as set for the aired order even when that Sonarr numbers the series in another order, such as
+  DVD, so its new episodes waited for a numbering check although nothing had changed. It is now recorded with the
+  order of the Sonarr the series is in. (#478)
 - **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
   by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
   download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
