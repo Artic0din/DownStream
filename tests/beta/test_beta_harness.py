@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import yaml
 
-from beta_harness import (API_KEY, CONNECTIONS, DAV_URL, FREED, LOG_LINE, offsite, tooled, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
+from beta_harness import (API_KEY, AUDIO, CONNECTIONS, DAV_URL, FREED, LOG_LINE, offsite, tooled, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
                           MOVED_DOWNLOADS, NOW, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
                           UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, ask_audio, configured,
@@ -332,6 +332,45 @@ def test_the_navigation_counts_the_audio_questions_waiting(downstream, tmp_path,
     assert questions() == 2
     unshacklarr.sync.close_question(first)  # answered: what web.py does with an answer to it
     assert questions() == 1
+
+
+def test_path_8_audio_and_languages(downstream, tmp_path, page):
+    """Audio and Languages (#459): the settings saved, the library's folders found, a check of the files' audio, each
+    kind of row acted on, and an audio question answered."""
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    library = tmp_path / "library"
+    (library / "Harbor Lights" / "Season 01").mkdir(parents=True)
+    (library / "Harbor Lights" / "Season 01" / "Harbor Lights - S01E01.mkv").write_bytes(b"")
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    r = save_config(page, server.url, {"settings": {**settings, **AUDIO, "upgrade_mode": "add_track", "upgrade_days": 14,
+                                                    "library_sonarr_root": "/tv", "library_local_root": str(library)}})
+    assert r.ok, r.text()
+    assert {k: server.config()["settings"][k] for k in AUDIO} == AUDIO
+    browsed = page.request.get(f"{server.url}/api/library/browse", params={"side": "local", "path": str(tmp_path)}).json()
+    assert str(library) in browsed["dirs"]
+    found = page.request.get(f"{server.url}/api/library/check", params={"sonarr_root": "/tv", "local_root": str(library)}).json()
+    assert found["ok"], found
+
+    assert page.request.post(f"{server.url}/api/languages/check", headers=HEADERS).ok
+    wait_until(lambda: not page.request.get(f"{server.url}/api/languages").json()["scan"]["running"])
+    items = {i["episodeId"]: i for i in page.request.get(f"{server.url}/api/languages").json()["items"]}
+    assert {k: (i["lacks"], i["audio"], i["want"]) for k, i in items.items()} == {1001: ("accepted", ["ja"], "en, fr"), 1002: ("preferred", ["en"], "fr")}
+    assert page.request.post(f"{server.url}/api/languages/wait", data={"episodeIds": [1002]}, headers=HEADERS).json() == {"watched": 1}
+    assert page.request.get(f"{server.url}/api/languages").json()["items"][1]["waiting"]
+    assert page.request.post(f"{server.url}/api/download", data={"episodeIds": [1001], "replace": True}, headers=HEADERS).ok
+    wait_until(lambda: jobs_for(server, "S01E01"), 15)
+
+    ask_audio(1004, watched=True)
+    questions = lambda: page.request.get(f"{server.url}/api/busy").json()["audio_questions"]  # noqa: E731
+    assert questions() == 1
+    items = page.request.get(f"{server.url}/api/inbox").json()["items"]  # the download's question to the phone is among them
+    assert [i["action"]["episode"] for i in items if (i["action"] or {}).get("kind") == "confirm-audio" and not i["action"].get("done")] == [1004]
+    r = page.request.post(f"{server.url}/api/audio-upgrade/1004", data={"choice": "whole"}, headers=HEADERS)
+    assert r.ok, r.text()
+    assert questions() == 0
+    runs = lambda: page.request.get(f"{server.url}/api/runs").json()  # noqa: E731
+    wait_until(lambda: any(c["sxxeyy"] == "S01E04" for c in runs()))  # queued behind S01E01, or downloading
 
 
 def test_path_8_unshackle_tools_unshackle_yaml_and_backups(downstream, tmp_path, page):

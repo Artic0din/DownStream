@@ -41,6 +41,10 @@ NOW = datetime.now(timezone.utc).replace(microsecond=0)
 SERIES = [(1, 900001, "Harbor Lights", "https://tv.apple.com/show/harbor-lights", 1),
           (2, 900002, "The Long Field", "https://tv.apple.com/show/the-long-field", 2)]
 AIRED_DAYS_AGO = [40, 30, 20, 3, -7]  # E01 to E05; E03 and E04 aired but missing, E05 not out yet
+# Audio (#459): the languages a file must have one of and the one preferred; the tracks of the episodes' files by
+# episode id (Sonarr 5's mediaInfo): E01 has none accepted, E02 lacks the preferred one, the others have both
+AUDIO = {"audio_accept": "en, fr", "audio_prefer": "fr"}
+TRACKS = {1001: (["jpn"], []), 1002: (["eng"], ["fre"])}
 # unshackle.yaml with serve.dashboard.key: what the Unshackle screen's log and the drain before a restart need
 DASHBOARD_KEY = "dashboard-key-for-the-beta-tests"
 UNSHACKLE_YAML = f"serve:\n  api_secret: x\n  dashboard:\n    key: {DASHBOARD_KEY}\n"
@@ -118,6 +122,15 @@ class FakeSonarr:
     def series(self, sid: int) -> dict:
         return series(sid, self.episodes(sid))  # its file count follows what was imported
 
+    @staticmethod
+    def file(e: dict) -> dict:
+        """An episode's file, its audio tracks and forced subtitles as TRACKS has them, else English and French."""
+        audio, forced = TRACKS.get(e["id"], (["eng", "fre"], []))
+        name = f"{SERIES[e['seriesId'] - 1][2]} - S01E{e['episodeNumber']:02}.mkv"
+        return {"id": e["episodeFileId"], "seriesId": e["seriesId"], "path": f"/tv/{SERIES[e['seriesId'] - 1][2]}/Season 01/{name}",
+                "relativePath": f"Season 01/{name}", "mediaInfo": {"audioStreams": [{"language": a} for a in audio],
+                                                                   "subtitleStreams": [{"language": f, "forced": True} for f in forced]}}
+
     def seen(self, path: str) -> Path:
         return self.downloads / path.removeprefix(f"{SONARR_DOWNLOADS}/")
 
@@ -167,6 +180,8 @@ class FakeSonarr:
             return [{"path": f"{folder}/{f.name}", "quality": {"quality": {"name": "WEBDL-1080p"}},
                      "languages": [{"id": 1, "name": "English"}], "rejections": []}
                     for f in sorted(self.seen(folder).glob("*.mkv"))]
+        if path == "episodefile" and "seriesId" in params:
+            return [self.file(e) for e in self.episodes(int(params["seriesId"])) if e["hasFile"]]
         if path in ("episodefile", "language"):
             return []
         if path == "rootfolder":
@@ -424,10 +439,13 @@ def seed_history(data: Path) -> None:
             "step": "done", "tracks": [], "cause": "" if outcome == "downloaded" else "session expired", "detail": "", "attempts": 1}))
 
 
-def ask_audio(episode: int = 1003) -> str:
-    """An audio question waiting in the inbox, as sync.py asks it of a file from another source; the answer's key."""
+def ask_audio(episode: int = 1003, *, watched: bool = False) -> str:
+    """An audio question waiting in the inbox, as sync.py asks it of a file from another source; the answer's key.
+    watched: the episode is watched for French, as when the hourly check asks, so the server takes an answer to it."""
     import unshacklarr.sync  # as the test's server loaded it again
-    ep = {"id": episode, "series": {"title": "Harbor Lights"}, "seasonNumber": 1, "episodeNumber": episode % 1000}
+    ep = {"id": episode, "series": {"title": "Harbor Lights", "tvdbId": 900001}, "seasonNumber": 1, "episodeNumber": episode % 1000}
+    if watched:
+        unshacklarr.sync.note_upgrade(ep, {"service": "ATVP"}, f"S01E{episode % 1000:02}", "fr")
     unshacklarr.sync.ask_audio(ep, {"service": "ATVP"}, "fr", {"path": f"/tv/Harbor Lights/S01E0{episode % 1000}.mkv"})
     return f"audio:{episode}"
 

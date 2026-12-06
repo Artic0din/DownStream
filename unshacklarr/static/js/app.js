@@ -71,6 +71,9 @@ export const day = (at, o = { day: 'numeric', month: 'short', ...(year(at) === y
   new Date(at).toLocaleDateString('en-AU', { ...HERE, ...o });
 export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
 export const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
+const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
+// A language code's English name ("orig": the series' own); a code the browser doesn't know, as written
+export const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
 // The file a file input holds, read: { name, size, text }, or null when none is chosen; one that can't be read throws, worded
 export async function chosen(input) {
   const picked = input.files[0];
@@ -349,8 +352,9 @@ function watch() {
 
 /* ---------- The navigation's badges ---------- */
 let busyNow = null, asking = null, again = false, askedAt = 0;  // /api/counts last answered, the ask out, one more wanted, when asked
-// shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view
-function ask() {
+// shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view.
+// A screen that changed what is counted (an audio question answered) asks too.
+export function ask() {
   askedAt = Date.now();
   if (asking) return void (again = true);  // the answer on its way may be older than what asks now: asked again once it lands
   const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})

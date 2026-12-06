@@ -1,0 +1,10 @@
+/* Audio: a refused save over the form, the days' field and its unit, the library's paths and the folder picker */
+.callout { margin-bottom: var(--s5); }
+.numin { display: flex; align-items: center; gap: var(--s2); }
+.numin .field { flex: none; width: 96px; text-align: end; }
+.unit { flex: none; font-size: var(--t-foot); color: var(--label-2); }
+.mt { font-family: var(--mono); font-size: 0.92em; font-variant-numeric: tabular-nums; }
+.path { font-family: var(--mono); font-size: var(--t-cap); overflow-wrap: anywhere; }
+.pathbar { display: flex; align-items: center; gap: var(--s2); min-height: 44px; margin-bottom: var(--s3); font-size: var(--t-foot); color: var(--label-2); }
+.fold { color: var(--label-2); }
+@container main (min-width: 680px) { form.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s8); align-items: start; } }
