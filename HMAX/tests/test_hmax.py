@@ -361,6 +361,66 @@ def test_get_titles_reads_every_page_of_a_long_season() -> None:
     ]
 
 
+def opening_season_payload(meta: object) -> dict[str, Any]:
+    payload = episode_payload()
+    collection = next(item for item in payload["included"] if item["type"] == "collection")
+    # Season 2 is the only other season; drop it so only the opening season is under test.
+    collection["attributes"]["component"]["filters"][0]["options"].pop()
+    if meta is not None:
+        collection["meta"] = meta
+    return payload
+
+
+OPENING_URL = (
+    "https://api.example.test/cms/collections/episodes-collection"
+    "?include=default&pf[show.id]=show-id&pf[seasonNumber]=1"
+)
+CONTENT_URL = "https://api.example.test/cms/routes/show/show-id?include=default"
+
+
+def opening_page(episode_ids: list[str]) -> dict[str, Any]:
+    page = season_page(episode_ids, 1)
+    for entry in page["included"]:
+        entry["attributes"]["seasonNumber"] = 1
+    return page
+
+
+def test_get_titles_makes_no_extra_request_for_a_one_page_opening_season() -> None:
+    session = FakeSession({("GET", CONTENT_URL): FakeResponse(payload=opening_season_payload({"itemsTotalPages": 1}))})
+
+    titles = service_with("show/show-id", session).get_titles()
+
+    assert [title.id for title in titles] == ["episode-1", "episode-2"]
+    assert [call[1] for call in session.calls] == [CONTENT_URL]
+
+
+def test_get_titles_reads_the_remaining_pages_of_a_long_opening_season() -> None:
+    session = FakeSession(
+        {
+            ("GET", CONTENT_URL): FakeResponse(payload=opening_season_payload({"itemsTotalPages": 3})),
+            ("GET", f"{OPENING_URL}&page[items.number]=2"): FakeResponse(payload=opening_page(["episode-3"])),
+            ("GET", f"{OPENING_URL}&page[items.number]=3"): FakeResponse(payload=opening_page(["episode-4"])),
+        }
+    )
+
+    titles = service_with("show/show-id", session).get_titles()
+
+    assert [title.id for title in titles] == ["episode-1", "episode-2", "episode-3", "episode-4"]
+    assert [call[1] for call in session.calls] == [
+        CONTENT_URL,
+        f"{OPENING_URL}&page[items.number]=2",
+        f"{OPENING_URL}&page[items.number]=3",
+    ]
+
+
+@pytest.mark.parametrize("meta", [{}, {"itemsTotalPages": 0}, {"itemsTotalPages": "2"}, {"itemsTotalPages": True}])
+def test_get_titles_rejects_an_opening_season_with_an_invalid_page_count(meta: object) -> None:
+    session = FakeSession({("GET", CONTENT_URL): FakeResponse(payload=opening_season_payload(meta))})
+
+    with pytest.raises(ValueError, match="page count"):
+        service_with("show/show-id", session).get_titles()
+
+
 @pytest.mark.parametrize("total_pages", [None, 0, -1, "2", True, 2.0])
 def test_get_titles_rejects_a_season_without_a_valid_page_count(total_pages: object) -> None:
     content_url = "https://api.example.test/cms/routes/show/show-id?include=default"

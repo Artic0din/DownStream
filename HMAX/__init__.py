@@ -783,10 +783,16 @@ class HMAX(Service):
 
             selected = set(require_list(season_filter.get("initiallySelectedOptionIds", []), "selected seasons"))
             collection_id = require_string(item.get("id"), "episode collection ID")
+            opening_pages: list[list[JsonObject]] = []
             seasons: list[list[JsonObject]] = []
+            # The opening season's first page is already in `included`; its
+            # collection item carries the paging counters. Without them (no
+            # meta) there is nothing more to fetch.
+            opening_meta = item.get("meta")
             for value in require_list(season_filter.get("options"), "season options"):
                 option = require_object(value, "season option")
-                if option.get("id") in selected:
+                opening = option.get("id") in selected
+                if opening and opening_meta is None:
                     continue
                 parameter = require_string(option.get("parameter"), "season parameter")
                 if not re.fullmatch(r"pf\[seasonNumber\]=\d+", parameter):
@@ -797,18 +803,22 @@ class HMAX(Service):
                     content_id=self.content_id,
                     parameter=parameter,
                 )
-                response = self._authenticated_request("GET", url)
-                raise_for_status(response, "season request")
-                payload = require_object(response.json(), "season response")
-                seasons.append(
-                    [
-                        require_object(entry, "season item")
-                        for entry in require_list(payload.get("included"), "season included")
-                    ]
-                )
-                # Pages past the end return 200 with no meta, so the page
-                # count read from page 1 is the only reliable stop.
-                meta = require_object(require_object(payload.get("data"), "season data").get("meta"), "season meta")
+                target = opening_pages if opening else seasons
+                if opening:
+                    meta = require_object(opening_meta, "season meta")
+                else:
+                    response = self._authenticated_request("GET", url)
+                    raise_for_status(response, "season request")
+                    payload = require_object(response.json(), "season response")
+                    target.append(
+                        [
+                            require_object(entry, "season item")
+                            for entry in require_list(payload.get("included"), "season included")
+                        ]
+                    )
+                    # Pages past the end return 200 with no meta, so the page
+                    # count read from page 1 is the only reliable stop.
+                    meta = require_object(require_object(payload.get("data"), "season data").get("meta"), "season meta")
                 total_pages = require_integer(meta.get("itemsTotalPages"), "season page count")
                 if total_pages < 1:
                     raise ValueError("HBO Max returned invalid season page count")
@@ -816,13 +826,13 @@ class HMAX(Service):
                     response = self._authenticated_request("GET", f"{url}&page[items.number]={page}")
                     raise_for_status(response, "season request")
                     page_payload = require_object(response.json(), "season page response")
-                    seasons.append(
+                    target.append(
                         [
                             require_object(entry, "season item")
                             for entry in require_list(page_payload.get("included"), "season page included")
                         ]
                     )
-            return seasons
+            return [*opening_pages, *seasons]
         return []
 
     def _belongs_to_content(self, item: JsonObject) -> bool:
