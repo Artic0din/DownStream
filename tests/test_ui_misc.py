@@ -1956,3 +1956,16 @@ def test_cdm_route_buttons_keep_slot_padding_and_space_the_action_label():
     css = load_css()
     assert ".cdm-route .btn.small.cdm-slot {" in css
     assert ".cdm-route-actions .btn { display: inline-flex; align-items: baseline; gap: var(--sp-1-5); }" in css
+
+
+def test_the_series_page_reads_10s_titles_as_sonarrs():
+    # 10's "S1 Ep. 1 - " ahead of each title and "and" for Sonarr's "&": the same title, as the server reads them (#530)
+    shown = node(r"""
+const src = read(process.argv[1]);
+const ctx = sandbox({ icon: () => "", epAvail: {}, epTitlesAgree: null });
+vm.runInContext(grab(src, /const plainTitle = [^\n]*\n/) + grab(src, /function agreement\b[\s\S]*?\n}\n/), ctx);
+const said = (sonarr, service) => { const s = ctx.agreement({ id: 1, title: sonarr }, "S01E01", [{ name: service }], "TEN"); return s.textContent ?? s.kids.at(-1); };
+console.log(JSON.stringify([said("Bronte & Billy", "S1 Ep. 1 - Bronte and Billy"), said("Mark & Jo", "S01E01 - Mark and Jo"),
+                            said("Mark & Jo", "S1 Ep. 2 - Toyah and Brett")]));
+""", str(JS / "series.js"))
+    assert shown == ["Same title", "Same title", "Other title"]
