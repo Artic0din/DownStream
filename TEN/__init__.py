@@ -174,6 +174,10 @@ class TEN(Service):
             timeout=PAIRING_REQUEST_TIMEOUT,
         )
         if response.status_code in {400, 401, 403}:
+            self.log.warning(
+                "TEN refused the saved session renewal (HTTP %d); pairing a new device",
+                response.status_code,
+            )
             return None
         if response.status_code in {408, 425, 429} or response.status_code >= 500:
             raise ProviderUnavailableError(

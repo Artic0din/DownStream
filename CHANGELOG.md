@@ -78,6 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Made 10 Play log the HTTP status when it refuses to renew a saved session, instead of re-pairing silently (#440).
 - Stopped Paramount+ search from listing collections that could not be downloaded, and made an unsupported Paramount+ link fail with a message naming the accepted links instead of doing nothing (#644).
 - Stopped Stan search from listing a result whose id is not a numeric programme id, which then failed to open (#645).
 - Stopped Apple TV+ purchases search from listing an owned title under an ID that could not be opened (#646).

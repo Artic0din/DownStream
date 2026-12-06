@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import stat
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -87,6 +88,7 @@ def make_service(
 ) -> TEN:
     service = TEN.__new__(TEN)
     service.title = title
+    service.log = logging.getLogger("TEN")
     service.access_token = None
     service._access_token_expires_at = 0
     service.config = {
@@ -513,6 +515,37 @@ def test_authenticate_pairs_when_saved_refresh_is_rejected(monkeypatch: pytest.M
         "expiresAt": 4_600,
     }
     assert service.access_token == "paired-access"
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+def test_a_refused_refresh_logs_its_http_status_without_secrets_and_repairs(
+    status_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session_path = tmp_path / "TEN.json"
+    write_session(
+        session_path,
+        {"accessToken": "revoked-access", "refreshToken": "revoked-refresh", "expiresAt": 900},
+    )
+    session = FakeSession()
+    session.add("POST", REFRESH_URL, FakeResponse(status_code=status_code, text="refused revoked-refresh"))
+    service = make_service(session=session, session_file=session_path)
+    paired = {"accessToken": "paired-access", "refreshToken": "paired-refresh", "expiresIn": 3_600}
+    monkeypatch.setattr(ten_module.time, "time", lambda: 1_000)
+    monkeypatch.setattr(ten_module, "auth_header", lambda: "signed-at-request-time")
+    monkeypatch.setattr(service, "_pair_interactively", lambda: paired)
+    caplog.set_level("WARNING", logger="TEN")
+
+    service.authenticate()
+
+    assert service.access_token == "paired-access"
+    warnings = [record.getMessage() for record in caplog.records if record.name == "TEN"]
+    assert warnings == [f"TEN refused the saved session renewal (HTTP {status_code}); pairing a new device"]
+    logged = " ".join(warnings)
+    for secret in ("revoked-access", "revoked-refresh", REFRESH_URL):
+        assert secret not in logged
 
 
 def test_authenticate_rejects_a_saved_session_without_a_refresh_token(
@@ -1402,8 +1435,9 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
     assert service.access_token == "paired-access"
     warnings = [record.getMessage() for record in caplog.records if record.name == "TEN"]
     assert warnings == [
+        "TEN refused the saved session renewal (HTTP 401); pairing a new device",
         "TEN session could not be stored; this run continues, and the next run renews the saved session "
-        "or re-pairs: disk full"
+        "or re-pairs: disk full",
     ]
     assert json.loads(session_path.read_text()) == saved
 
