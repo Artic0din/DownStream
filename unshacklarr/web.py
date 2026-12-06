@@ -6657,8 +6657,13 @@ async def _download(request):
         **({"audio": audio} if audio else {}),
         **({"extra": extra} if extra is not None else {}),
     )
-    # before admission and its deadline (Sonarr may take longer), and not for the same request again while its job is on
-    if found_for and await asyncio.to_thread(store.check_admission, normalized) is None:
+    # before admission and its deadline (Sonarr may take longer). A job it overlaps answers it as admission would, and
+    # at once: that job may end before admission looks again, which would then admit it unchecked
+    if found_for and (prior := await asyncio.to_thread(store.check_admission, normalized)) is not None:
+        if isinstance(prior, jobs.Refused):
+            raise admission_refusal(prior)
+        return web.json_response({"running": True, "outcome": prior.outcome, "job_id": prior.job_id})
+    if found_for:
         try:
             why = await asyncio.to_thread(on_sonarr, inst, file_changed, found_for)
         except requests.RequestException as e:

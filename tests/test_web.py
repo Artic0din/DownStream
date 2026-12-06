@@ -8873,6 +8873,12 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
     files_now[1] = 30  # its replacement imported while its job is still on: the same Replace again is that job, not refused
     again = send({"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10, "2": 20}})
     assert json.loads(again.text)["outcome"] == "already_queued" and started == [([1, 2], True)]
+    # that job ends between the look that found it and admission's own: answered as that job, never admitted unchecked
+    looks, store_look = iter([web.jobs.AlreadyQueued("job-1")]), web.jobs.JobStore.check_admission
+    monkeypatch.setattr(web.jobs.JobStore, "check_admission", lambda self, request: next(looks, None))
+    again = send({"episodeIds": [3], "replace": True, "episodeFileIds": {"3": 99}})
+    assert json.loads(again.text) == {"running": True, "outcome": "already_queued", "job_id": "job-1"} and started == [([1, 2], True)]
+    monkeypatch.setattr(web.jobs.JobStore, "check_admission", store_look)
 
     import time
     monkeypatch.setattr(web, "ADMISSION_TIMEOUT", 0.2)
