@@ -1643,7 +1643,7 @@ def test_loading_cdm_replaces_stale_cached_rules_when_disk_changes(
 
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
-    cdm.add(wvds, prds, "wv1.wvd", b"WVD")
+    cdm.add(conf, wvds, prds, "wv1.wvd", b"WVD")
     conf.write_text(yaml.safe_dump({"cdm": disk_cdm}, sort_keys=False), encoding="utf8")
     state = {"folder": str(tmp_path), "services": [], **cdm.state(conf, wvds, prds)}
     seeded = {"default": "browser", "NF": prev_nf}
@@ -1703,8 +1703,8 @@ def test_loading_falsy_non_container_cdm_routes_agrees_with_preflight(
 
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
-    cdm.add(wvds, prds, "old.wvd", b"WVD")
-    cdm.add(wvds, prds, "tv.prd", b"PRD")
+    cdm.add(conf, wvds, prds, "old.wvd", b"WVD")
+    cdm.add(conf, wvds, prds, "tv.prd", b"PRD")
     conf.write_text(source, encoding="utf8")
     raw_cdm = yaml.safe_load(source)["cdm"]
     state = {"folder": str(tmp_path), "services": [], **cdm.state(conf, wvds, prds)}
@@ -1745,7 +1745,7 @@ def test_loading_cdm_replaces_stale_unicode_device_when_redacted_rule_changes(tm
 
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
-    cdm.add(wvds, prds, "tv_é1.wvd", b"WVD")
+    cdm.add(conf, wvds, prds, "tv_é1.wvd", b"WVD")
     conf.write_text(
         yaml.safe_dump({"tvdb_pin": "secret_cdm", "cdm": {"default": "browser", "NF": "secret_cdm"}}, sort_keys=False),
         encoding="utf8",
