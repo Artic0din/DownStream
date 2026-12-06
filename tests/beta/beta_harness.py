@@ -70,7 +70,7 @@ def episodes(sid: int) -> list[dict]:
         has_file = n < 3
         out.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
                     "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
-                    "hasFile": has_file, "monitored": True, "episodeFileId": sid * 1000 + n if has_file else 0})
+                    "hasFile": has_file, "monitored": True, "episodeFileId": sid * 1000 + n + 500 if has_file else 0})
     return out
 
 
@@ -384,10 +384,11 @@ def upgrades(server, page: Page) -> dict:
 
 def with_files(route: Route) -> None:
     """GET /api/upgrades with each find's file id, which the page sends back with Replace (#535). main's server records it
-    (#533), this branch's may not yet: the fake Sonarr's file of an episode is the episode's id (episodes), so the same either way."""
+    (#533), this branch's may not yet: the fake Sonarr's file of an episode is its id plus 500 (episodes), so the same either way,
+    and never the episode's own id, so a page that sent episode ids for file ids fails."""
     answer = route.fetch()
     found = answer.json()
-    route.fulfill(response=answer, json={**found, "items": [{"episodeFileId": i["episodeId"], **i} for i in found["items"]]})
+    route.fulfill(response=answer, json={**found, "items": [{"episodeFileId": i["episodeId"] + 500, **i} for i in found["items"]]})
 
 
 def checked(server, page: Page) -> dict:

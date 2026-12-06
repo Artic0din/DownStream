@@ -66,7 +66,7 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     bar.get_by_role("button", name="Download").click()
     expect(screen.locator("#live")).to_have_text("3 episodes queued")
     # the missing one beside nothing; the upgrades replacing their files, each the file its find was for (#535)
-    assert asked == [{"episodeIds": [1003]}, {"episodeIds": [1001, 1002], "replace": True, "episodeFileIds": {"1001": 1001, "1002": 1002}}]
+    assert asked == [{"episodeIds": [1003]}, {"episodeIds": [1001, 1002], "replace": True, "episodeFileIds": {"1001": 1501, "1002": 1502}}]
     expect(screen.get_by_role("checkbox", name=re.compile("S01E0[123]"))).to_have_count(0)  # queued: no longer to pick
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
 

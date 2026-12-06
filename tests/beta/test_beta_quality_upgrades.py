@@ -358,8 +358,8 @@ def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(down
     page.get_by_role("button", name="Download").click()
     expect(on_screen(page, CHANGED)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {CHANGED}")
-    assert asked == [{"episodeIds": [1001], "replace": True, "episodeFileIds": {"1001": 1001}},
-                     {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2001}}]  # each series' own
+    assert asked == [{"episodeIds": [1001], "replace": True, "episodeFileIds": {"1001": 1501}},
+                     {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2501}}]  # each series' own
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
 
 
