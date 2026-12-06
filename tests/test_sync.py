@@ -1,9 +1,11 @@
 import asyncio
 import importlib
 import json
+import os
 import shutil
 import re
 import subprocess
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -48,6 +50,27 @@ def load(tmp_path, monkeypatch):
     monkeypatch.setattr(module.UNSHACKLE, "dl_config", lambda: {})
     monkeypatch.setattr(module.UNSHACKLE, "cdm_config", lambda: {})
     return module
+
+
+def test_the_app_reads_no_setting_from_the_shell(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    sync = importlib.reload(unshacklarr.sync)
+    settings = sync.load_settings({})
+    assert {k: settings[k] for k in sync.SETTINGS_FROM_ENV if k != "timezone"} == \
+        {k: sync.SETTINGS_DEFAULTS[k] for k in sync.SETTINGS_FROM_ENV if k != "timezone"}
+
+
+def test_a_sonarr_set_in_the_shell_stays_out_of_the_tests(tmp_path, monkeypatch):
+    """A shell with SONARR_URL (or any other setting) exported must not send the suite to that service (#581)."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    names = importlib.reload(unshacklarr.sync).SETTINGS_FROM_ENV.values()
+    shell = {**os.environ, **{name: "http://127.0.0.1:9" for name in names if name != "TZ"}}
+    test = f"{__file__}::test_the_app_reads_no_setting_from_the_shell"
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test],
+                         env=shell, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout[-2000:]
 
 
 def episode(tvdb, season, number, title="Show", aired=None):
