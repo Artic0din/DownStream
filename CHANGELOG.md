@@ -171,6 +171,9 @@ Every change worth knowing, newest first. The format follows
   series set a proxy with a username and password for another Sonarr's copies, renaming that Sonarr in Settings made
   Check and Test this series refuse until you typed the credentials again. They now use the saved ones, as Save does.
   (#563)
+- **Upgrades drops the finds of a series deleted from Sonarr.** They stayed listed until the next upgrades check, and
+  Select all, Replace failed for every find with a Sonarr error. Load the list again and they're gone, and Replace of
+  the rest goes ahead. (#571)
 - **Test this series works in the demo.** It was refused for every series, even one already set up. It now shows the
   recorded result, as Check does. (#564)
 - **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
