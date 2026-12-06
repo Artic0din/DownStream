@@ -4241,6 +4241,7 @@ def test_checking_a_series_asks_through_its_proxy_with_the_saved_credentials(tmp
     assert checked[0] == 200, checked[1]
     listed = [body for path, body in asked if path == "/api/list-titles"]
     assert len(listed) == 1 and listed[0]["proxy"] == proxy  # once: the two refused below never reach Unshackle
+    assert [path for path, _ in asked].count("/api/list-titles") == 1 and asked[-1][0] == "/api/list-titles"  # nothing after it
     for status, text in (other_proxy, unsaved):
         assert status == 400 and "Type the proxy's credentials of --proxy again" in text
 
