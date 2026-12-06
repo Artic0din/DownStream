@@ -2840,10 +2840,10 @@
   "len(got)"
  ],
  "The {0} audio is on {1}, but the file you have ({2}) doesn't say it comes from {3}. If its source is another one, the added audio may be a few seconds out of step; another team's release of the same stream is fine. Add the audio to it, or download the whole episode again?": [
-  "want",
-  "show['service']",
+  "language",
+  "service",
   "name",
-  "show['service']"
+  "service"
  ],
  "The {0} audio lasts {1} s and the file {2} s, so the audio was not added": [
   "want",
