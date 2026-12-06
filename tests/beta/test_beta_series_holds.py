@@ -81,7 +81,7 @@ def test_remote_login_question_is_answered_where_the_check_waits(downstream, tmp
 
     wait_until(lambda: "481207" in server.unshackle.answers)
     expect(question).to_have_count(0, timeout=10_000)  # answered: the listing goes on, and ends
-    expect(screen.get_by_text(re.compile(r"^Season 1 · \d+ episodes$"))).to_be_visible()  # the listing ended
+    expect(screen.locator("#main").get_by_text(re.compile(r"^Season 1 · \d+ episodes$"))).to_be_visible()  # the listing ended
 
 
 def test_the_series_own_question_comes_before_one_naming_no_service(downstream, tmp_path, screen: Page):
