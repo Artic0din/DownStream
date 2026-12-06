@@ -11213,7 +11213,7 @@ def test_v1_audio_confirmation_survives_queue_restore(tmp_path, monkeypatch, cho
         output = tmp_path / "audio-add"
         monkeypatch.setattr(sync, "library_file", lambda _: library)
         monkeypatch.setattr(sync, "episode_folder", lambda _: output)
-        monkeypatch.setattr(sync, "backend_for", lambda *_: SimpleNamespace(name="test"))
+        monkeypatch.setattr(sync, "backend_for", lambda *_: SimpleNamespace(name="test", services=lambda: []))
         monkeypatch.setattr(sync, "download_request", lambda *_: {})
         monkeypatch.setattr(sync, "duration_of", lambda _: 60.0)
         monkeypatch.setattr(sync, "mkv_tracks", lambda _: [{"type": "audio", "id": 0}])
