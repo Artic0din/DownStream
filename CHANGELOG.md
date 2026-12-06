@@ -161,6 +161,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
+  just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
+  shows the error instead, as it does for a series never looked up. (#504)
 - **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
   by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
   download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
