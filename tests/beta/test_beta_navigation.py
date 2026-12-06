@@ -206,8 +206,8 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
             expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute("href", f"#/downloads/{href}")
         expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
-        rows.get_by_role("link", name=re.compile("^Languages")).click()
-        expect(screen.get_by_role("heading", name="Can’t Load Languages")).to_be_visible()
+        rows.get_by_role("link", name="Stats").click()  # a place not built yet: Languages is (#459)
+        expect(screen.get_by_role("heading", name="Can’t Load Stats")).to_be_visible()
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Downloads, 1 needs you")
 
     place(screen, "Services").click()
