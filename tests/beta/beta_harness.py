@@ -532,9 +532,9 @@ def assert_accessible(page: Page) -> None:
 
 
 def on_screen(where: Page | Locator, text: str | re.Pattern, *, exact: bool = False) -> Locator:
-    """Text a person sees: in main or the open sheet (or in where, a part of the page), never #live, the screen reader's
+    """Text a person sees: in the open sheet, else in main (or in where, a part of the page), never #live, the screen reader's
     copy, which page.get_by_text also finds and an open sheet holds. Assert an announcement on page.locator("#live")."""
-    page, scope = (where, where.locator("main, dialog[open]")) if isinstance(where, Page) else (where.page, where)
+    page, scope = (where, where.locator("body:not(:has(dialog[open])) main, dialog[open]")) if isinstance(where, Page) else (where.page, where)
     return scope.get_by_text(text, exact=exact).and_(page.locator(":not(#live)"))
 
 
