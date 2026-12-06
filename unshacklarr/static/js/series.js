@@ -50,7 +50,7 @@ export async function ask(ids, { sonarr = '', retry = false, replace = false, fi
   let refusal = '';
   for (const episodeIds of Array.isArray(ids[0]) ? ids : retry ? ids.map(id => [id]) : [ids]) {  // groups: one job each (Upgrades)
     const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
-      ...(files ? { episodeFileIds: Object.fromEntries(episodeIds.filter(id => files[id]).map(id => [id, files[id]])) } : {}) })
+      ...(files && { episodeFileIds: files(episodeIds) }) })
       .then(() => null, e => e);
     if (error) { refusal = error.message; break; }
     queued.push(...episodeIds);

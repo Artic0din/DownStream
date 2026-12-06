@@ -116,7 +116,8 @@ export function render(root) {
   // Each sends the file its finds were checked against: the server refuses to replace one Sonarr has changed since (#535)
   const download = button => busy(button, 'Downloading', async () => {
     const groups = bySeries().map(list => list.filter(i => picked.has(i.episodeId)).map(i => i.episodeId)).filter(g => g.length);
-    const { queued, refusal, words } = await ask(groups, { replace: true, files: Object.fromEntries(U.items.filter(i => i.episodeFileId).map(i => [i.episodeId, i.episodeFileId])) });
+    const files = ids => Object.fromEntries(U.items.filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
+    const { queued, refusal, words } = await ask(groups, { replace: true, files });
     if (gone) return LATE;
     queued.forEach(id => { sent.add(id); picked.delete(id); });
     refused = refusal;

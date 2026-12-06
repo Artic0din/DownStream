@@ -547,7 +547,7 @@ function episodes(root, s, u, watch) {
     if (t?.matches('[data-get]')) {
       const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
       // the file each upgrade was found for: the server refuses to replace one Sonarr has changed since (#535)
-      const files = Object.fromEntries((U?.items || []).filter(i => i.episodeFileId).map(i => [i.episodeId, i.episodeFileId]));
+      const files = ids => Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
       download([[of('miss'), { sonarr: where.sonarr }], [of('up'), { sonarr: where.sonarr, replace: true, files }]], t, sent, refresh);
     }
   });
