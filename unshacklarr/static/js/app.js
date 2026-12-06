@@ -98,11 +98,11 @@ function seat() {
   if (announcer.parentNode !== host) host.append(announcer);
 }
 let saying;  // what is said next takes the place of what has not been said yet: one thing is read out, not both
-export function say(text) {
+export function say(text, from) {  // from: the screen it is said of; left by the time it is read, nothing is said
   seat();
   announcer.textContent = '';
   clearTimeout(saying);
-  saying = setTimeout(() => { announcer.textContent = text; }, 50);
+  saying = setTimeout(() => { if (!from || from.isConnected) announcer.textContent = text; }, 50);
 }
 // A group of rows still loading, under the screen's heading: drawn at once, replaced by what comes
 export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
