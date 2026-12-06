@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import importlib
 import json
@@ -5287,6 +5288,34 @@ def test_a_failed_suggestion_lookup_keeps_the_cached_entry(tmp_path, monkeypatch
     reply = asyncio.run(ask_suggest(web, 1))
     assert json.loads(reply.text)["checked"] == old["checked"]
     assert json.loads(web.TMDB_CACHE.read_text()) == {"1": old}
+
+
+@pytest.mark.parametrize("failure", ["tmdb", "unshackle"])
+def test_a_failed_lookup_for_new_countries_does_not_show_the_old_regions_links(tmp_path, monkeypatch, failure):
+    web = suggest_module(tmp_path, monkeypatch)
+    old = {"countries": ["AU"], "checked": "2020-01-01T00:00:00+00:00", "map": web.SUGGEST_MAP,
+           "links": [{"service": "TEN", "url": "https://10.com.au/1", "country": "AU", "kind": "native"}]}
+    web.TMDB_CACHE.write_text(json.dumps({"1": old}))
+    monkeypatch.setattr(web, "read_config", lambda: {"tmdb_countries": ["GB"]})
+    error = web.requests.ConnectionError("down") if failure == "tmdb" else web.UnshackleError("no services")
+
+    def tmdb_links(tmdb_id, country, domains):
+        raise error
+
+    monkeypatch.setattr(web, "tmdb_links", tmdb_links)
+    with pytest.raises(web.web.HTTPBadGateway) as refused:
+        asyncio.run(ask_suggest(web, 1))
+    assert refused.value.text == (web.tmdb_error(error) if failure == "tmdb" else web.no_credentials(error))
+    assert json.loads(web.TMDB_CACHE.read_text()) == {"1": old}
+    with pytest.raises(web.web.HTTPBadGateway):  # nothing cached: refused as before
+        asyncio.run(ask_suggest(web, 2))
+
+    monkeypatch.setattr(web, "tmdb_links", lambda tmdb_id, country, domains: [
+        {"service": "iP", "url": "https://bbc.co.uk/iplayer/1", "country": country, "kind": "native"}])
+    reply = json.loads(asyncio.run(ask_suggest(web, 1)).text)
+    fresh = json.loads(web.TMDB_CACHE.read_text())["1"]
+    assert reply["checked"] == fresh["checked"] != old["checked"] and fresh["countries"] == ["GB"]
+    assert [l["url"] for l in fresh["links"]] == ["https://bbc.co.uk/iplayer/1"]
 
 
 def test_accepted_audio_languages_are_language_codes(tmp_path, monkeypatch):
@@ -13859,6 +13888,40 @@ def test_cdm_delete_api_targets_the_selected_playready_device(tmp_path, monkeypa
         assert directory.is_dir() is (not folder)
         assert json.loads(body)["devices"][0]["folder"] is (not folder)
     assert json.loads(tests.read_text()) == ({} if folder is False else {"PlayReady:play": {"ok": True}})
+
+
+@pytest.mark.parametrize(("over", "status"), [(0, 200), (1, 400), (150_000, 413)])
+def test_cdm_add_api_takes_a_device_file_up_to_its_limit_and_states_the_limit_past_it(tmp_path, monkeypatch, over, status):
+    """The file arrives as base64 in JSON: a file at the limit gets through aiohttp's 1 MiB body limit, and one past
+    either limit is refused in DownStream's words, never aiohttp's."""
+    from aiohttp import web as aiohttp_web
+    from aiohttp.test_utils import TestClient, TestServer
+    from unshacklarr import cdm, web
+
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("cdm: {}\n")
+    paths = (conf, *cdm.folders(conf))
+    monkeypatch.setattr(web, "cdm_paths", lambda: paths)
+    monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
+    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
+    monkeypatch.setattr(web, "UNSHACKLE", SimpleNamespace(configure=lambda _: None, settings={}, services=lambda: []))
+    app = aiohttp_web.Application()  # as web.app: no client_max_size of its own
+    app.router.add_post("/api/cdm/{action:add}", web.cdm_action)
+    data = base64.b64encode(b"WVD" + bytes(cdm.MAX_SIZE + over - 3)).decode()
+
+    async def go():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/cdm/add", json={"filename": "big.wvd", "data": data})
+            return response.status, await response.text()
+
+    code, body = asyncio.run(go())
+    assert code == status
+    if over:
+        assert body == f"A device file is at most {cdm.MAX_SIZE // 1000} KB"
+        assert not (paths[1] / "big.wvd").exists()
+    else:
+        assert (paths[1] / "big.wvd").stat().st_size == cdm.MAX_SIZE
+        assert [d["name"] for d in json.loads(body)["devices"]] == ["big"]
 
 
 def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypatch):

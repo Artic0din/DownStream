@@ -2255,8 +2255,9 @@ def test_cdm_route_remote_classification_and_name_resolution(cdm_routes):
     from unshacklarr import cdm
 
     conf, wvds, prds = cdm_routes
-    add(wvds, prds, "tv.wvd", b"WVD")
-    add(wvds, prds, "tv_folder.wvd", b"WVD")
+    # names the other kind already has: written as they would be by hand, since add refuses them
+    (wvds / "tv.wvd").write_bytes(b"WVD")
+    (wvds / "tv_folder.wvd").write_bytes(b"WVD")
     add(prds, prds, "tv_sl3000.prd", b"PRD")
     (prds / "tv_sl3000").mkdir()
     with conf.open("a") as file:
@@ -2610,6 +2611,41 @@ def test_cdm_device_mutations_hold_the_route_lock(cdm_routes, monkeypatch, actio
         monkeypatch.setattr(type(conf), "unlink", observe_unlink)
         cdm.delete(conf, wvds, prds, "new", "Widevine")
     assert seen == ([True] if action == "add" else [True, True])
+
+
+def _local_device_named_foo(wvds: Path, prds: Path, taken: str) -> None:
+    if taken == "PlayReady folder":
+        (prds / "foo").mkdir(parents=True)
+    elif taken == "PlayReady in WVDs":
+        wvds.mkdir(parents=True)
+        (wvds / "foo.prd").write_bytes(b"PRD")
+    else:
+        add(wvds, prds, "foo.wvd" if taken == "Widevine" else "foo.prd", b"WVD" if taken == "Widevine" else b"PRD")
+
+
+@pytest.mark.parametrize("taken", ["Widevine", "PlayReady", "PlayReady folder", "PlayReady in WVDs"])
+@pytest.mark.parametrize("suffix", [".wvd", ".prd"])
+def test_a_new_device_file_cannot_take_a_name_any_local_device_has(tmp_path, taken, suffix):
+    """unshackle.yaml's cdm: section routes by name alone: foo.wvd and foo.prd side by side make foo mean two devices."""
+    wvds, prds = folders(tmp_path / "unshackle.yaml")
+    _local_device_named_foo(wvds, prds, taken)
+    before = sorted(tmp_path.rglob("foo*"))
+    same_kind = (suffix, taken) in {(".wvd", "Widevine"), (".prd", "PlayReady"), (".prd", "PlayReady folder")}
+    with pytest.raises(CdmError) as error:
+        add(wvds, prds, f"foo{suffix}", b"WVD" if suffix == ".wvd" else b"PRD")
+    assert str(error.value) == ("foo is already there: delete it first to replace it" if same_kind
+                                else "foo is already a device's or a remote CDM's name")
+    assert sorted(tmp_path.rglob("foo*")) == before
+
+
+@pytest.mark.parametrize("taken", ["Widevine", "PlayReady", "PlayReady folder", "PlayReady in WVDs"])
+def test_a_remote_cdm_cannot_take_a_name_any_local_device_has(tmp_path, taken):
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("cdm: {}\n")
+    _local_device_named_foo(*folders(conf), taken)
+    with pytest.raises(CdmError, match="^foo is already a device's or a remote CDM's name$"):
+        remote_save(conf, {"name": "foo", "type": "widevine", "host": "https://cdm.example/", "secret": "k"}, None)
+    assert conf.read_text() == "cdm: {}\n"
 
 
 @pytest.mark.parametrize("empty", ["{}", "null", "~"])

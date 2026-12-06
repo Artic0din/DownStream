@@ -2036,15 +2036,17 @@ async def suggest(request):
         return any("kind" not in (link or {}) for link in entry.get("links") or [])
 
     if suggest_stale(hit) or request.query.get("refresh"):
+        # Only links checked for the saved countries may stand in for a failed lookup: another region's mislead.
+        kept = hit if hit and hit.get("countries") == countries else None
         try:
             domains = await asyncio.to_thread(service_domains)
             found = await asyncio.gather(*(asyncio.to_thread(tmdb_links, int(tmdb_id), c, domains) for c in countries))
         except UnshackleError as e:
-            if not hit:
+            if not kept:
                 raise web.HTTPBadGateway(text=no_credentials(e))
             found = None
         except requests.RequestException as e:
-            if not hit:
+            if not kept:
                 raise web.HTTPBadGateway(text=tmdb_error(e))
             found = None  # keep the old links rather than show nothing
         if found is not None:
@@ -3436,8 +3438,13 @@ async def list_cdm_routes(_):
 
 
 async def cdm_action(request):
-    body = await json_object(request)
     action = request.match_info["action"]
+    try:
+        body = await json_object(request)
+    except web.HTTPRequestEntityTooLarge:
+        if action != "add":
+            raise
+        raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, text=cdm.TOO_LARGE) from None
     folder = body["folder"] if "folder" in body else None
 
     def mutate() -> tuple[cdm.CdmRoute, dict] | None:
