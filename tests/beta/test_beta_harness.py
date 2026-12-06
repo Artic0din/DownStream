@@ -3,11 +3,13 @@
 Each test drives the backend endpoints a pending path of test_beta_core_paths.py (or the config round trip) clicks
 through, and asserts the same server effect: what a pending test waits on is shown possible with these fakes.
 """
+import base64
 from datetime import datetime, timedelta, timezone
 
 import yaml
 
-from beta_harness import (API_KEY, AUDIO, CONNECTIONS, DAV_URL, FREED, LOG_LINE, offsite, tooled, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
+from beta_harness import (API_KEY, AUDIO, CONNECTIONS, DAV_URL, FREED, KEYS, LOG_LINE, PLAYREADY, REVOKED, WIDEVINE, device_file, devised, offsite,
+                          tooled, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
                           MOVED_DOWNLOADS, NOW, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
                           UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, ask_audio, checked,
@@ -485,3 +487,50 @@ def test_path_8_unshackle_tools_unshackle_yaml_and_backups(downstream, tmp_path,
     name = page.request.get(f"{server.url}/api/state").json()["backups"]["saved"][0]["name"]
     assert post("/api/backups/download", {"password": "wrong", "name": name}).status == 403
     assert "900001" in post("/api/backups/download", {"password": PASSWORD, "name": name}).json()["text"]
+
+
+def test_path_9_decryption_devices(downstream, tmp_path, page):
+    """Devices (#462), each step through the API: list, test, add, choose, delete, reprovision and the remote ones.
+    No device file's bytes and no remote secret ever come back."""
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    devised(server)
+    post = lambda path, body: page.request.post(f"{server.url}{path}", data=body, headers=HEADERS)  # noqa: E731
+    listed = lambda: page.request.get(f"{server.url}/api/cdm").json()  # noqa: E731
+    D = listed()
+    assert D["folder"] == str(tmp_path / "unshackle") and D["services"] == ["ATVP", "DSNP"] and not D["read_only"]
+    assert [(d["name"], d["kind"], d["used_by"], d["info"]["model"]) for d in D["devices"]] == [
+        (WIDEVINE, "Widevine", ["default"], "Pixel 6"), (PLAYREADY, "PlayReady", [], "Smart TV")]
+    assert D["routes"]["default"]["devices"] == [WIDEVINE] and D["devices"][1]["info"]["reprovisionable"]
+
+    tested = post("/api/cdm/test", {"kind": "Widevine", "name": WIDEVINE}).json()
+    assert (tested["ok"], tested["keys"]) == (True, KEYS) and listed()["devices"][0]["test"]["ok"]
+
+    # Add: the file as base64, refused unless it is one; the revoked one tests as revoked
+    wvd = base64.b64encode(device_file("Widevine")).decode()
+    refused = post("/api/cdm/add", {"filename": f"{REVOKED}.wvd", "data": base64.b64encode(b"not a device").decode()})
+    assert (refused.status, refused.text()) == (400, "Not a Widevine device: a .wvd file starts with WVD")
+    added = post("/api/cdm/add", {"filename": f"{REVOKED}.wvd", "data": wvd})
+    assert added.ok and REVOKED in [d["name"] for d in added.json()["devices"]] and wvd not in added.text()
+    assert (tmp_path / "unshackle" / "WVDs" / f"{REVOKED}.wvd").read_bytes() == device_file("Widevine")
+    revoked = post("/api/cdm/test", {"kind": "Widevine", "name": REVOKED}).json()
+    assert (revoked["ok"], revoked["revoked"]) == (False, True)
+
+    # Choose: a service's device, then delete refused while it is used, allowed once the service is back on the default
+    chosen = post("/api/cdm/choose", {"service": "ATVP", "device": REVOKED}).json()
+    assert chosen["routes"]["ATVP"]["devices"] == [REVOKED] and f"ATVP: {REVOKED}" in (tmp_path / "unshackle" / "unshackle.yaml").read_text()
+    in_use = post("/api/cdm/delete", {"name": REVOKED, "kind": "Widevine", "folder": False})
+    assert (in_use.status, in_use.text()) == (400, f"{REVOKED} is used by ATVP: pick another device for them first")
+    assert "ATVP" not in post("/api/cdm/choose", {"service": "ATVP", "device": None}).json()["routes"]
+    assert post("/api/cdm/delete", {"name": REVOKED, "kind": "Widevine", "folder": False}).ok
+    assert not (tmp_path / "unshackle" / "WVDs" / f"{REVOKED}.wvd").exists()
+
+    reprovisioned = post("/api/cdm/reprovision", {"name": PLAYREADY}).json()
+    assert reprovisioned["backup"] == f"{PLAYREADY}.prd.bak" and server.unshackle.tested == [WIDEVINE, REVOKED, f"reprovision {PLAYREADY}"]
+
+    # Remote: saved with its secret, which only shows as saved; deleted
+    saved = post("/api/cdm/remote-save", {"form": {"name": "labs", "type": "decrypt_labs", "secret": "remote-secret-0001", "device_name": "L1"}})
+    assert [(r["name"], r["has_secret"]) for r in saved.json()["remote"]] == [("labs", True)] and "remote-secret-0001" not in saved.text()
+    no_host = post("/api/cdm/remote-save", {"form": {"name": "pywv", "type": "widevine", "secret": "x"}})
+    assert (no_host.status, no_host.text()) == (400, "Its address: http(s)://…")
+    assert post("/api/cdm/remote-delete", {"name": "labs"}).json()["remote"] == []

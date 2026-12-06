@@ -293,13 +293,14 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
 }
 
 // A question before what can't be undone: Cancel, focused first, or the action. Resolves true for the action only.
-export function confirmed(title, action, text = '') {
+// danger false: an action that keeps what it replaces, not drawn in red.
+export function confirmed(title, action, text = '', danger = true) {
   const d = modal('confirm');
   d.setAttribute('role', 'alertdialog');
   d.setAttribute('aria-labelledby', 'confirm-t');
   text ? d.setAttribute('aria-describedby', 'confirm-d') : d.removeAttribute('aria-describedby');
   d.innerHTML = `<h2 id="confirm-t">${esc(title)}</h2>${text ? `<p id="confirm-d">${esc(text)}</p>` : ''}<form method="dialog">
-    <button class="btn lg" autofocus>Cancel</button><button class="btn lg danger" value="yes">${esc(action)}</button></form>`;
+    <button class="btn lg" autofocus>Cancel</button><button class="btn lg ${danger ? 'danger' : 'primary'}" value="yes">${esc(action)}</button></form>`;
   d.showModal();
   return new Promise(resolve => d.addEventListener('close', () => resolve(d.returnValue === 'yes'), { once: true }));
 }

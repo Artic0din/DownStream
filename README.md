@@ -653,7 +653,8 @@ It imports what it shares from `app`:
   The dialog's `close` event tells the screen, and calling `sheet()` while one is open replaces what it shows.
   Every sheet on a screen is the same `<dialog>`, so listen for `close` with `{ once: true }`.
   A change of view leaves the screen, then closes it: the screen still hears, and knows it has gone.
-- `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
+- `confirmed(title, action, text, danger)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
+  `danger` `false` draws the action as the primary button, not a red one, for one that keeps what it replaces.
 - `withPassword(title, action, work, before)` asks for the password in a sheet, then runs `await work(password)`; `before` is markup above the field.
   A 403 marks the field with the server's words and keeps what was typed, selected; anything else `work` throws shows under the form.
   The password is never kept: `work` sends it with the one request that needs it.
