@@ -427,6 +427,39 @@ def test_replace_keeps_a_file_sonarr_imported_while_the_replacement_downloaded(t
     assert [c["name"] for c in commands()] == ["ManualImport"]
 
 
+@responses.activate
+def test_a_retried_replace_is_checked_against_its_own_files_not_the_jobs_first(tmp_path, monkeypatch):
+    # #570: a retry's own options replace the job's; the file the first attempt was checked against no longer counts
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(111, 2, 5), "hasFile": True, "episodeFileId": 11}])
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+
+    def dl(out, wanted):
+        out.mkdir()
+        (out / "Show.S02E05.mkv").touch()
+
+    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
+    sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
+
+    def retried(first: int, retry: dict, batch: str) -> int:
+        item = jobs.episode_item(None, 205)
+        options = {"kind": "manual", "replace": True, "episode_file_ids": {"205": first},
+                   "item_options": {item.id: {"kind": "retry", "replace": True, **retry}}}
+        sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (item,), options), job_id=batch)
+        return sync.main([205], replace=True, batch=batch)
+
+    assert retried(10, {}, "20261206-100000-aaaaaa") == 0  # the retry checked nothing: Sonarr's file 11 is replaced
+    assert [c["name"] for c in commands()] == ["ManualImport"]
+
+    shutil.rmtree(tmp_path / "unshackle-111-S02E05", ignore_errors=True)
+    responses.calls.reset()
+    assert retried(11, {"episode_file_ids": {"205": 10}}, "20261206-100001-bbbbbb") == 0  # checked against 10: file 11 stays
+    assert not commands()
+
+
 def test_options_stack_defaults_then_service_then_series(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = {
