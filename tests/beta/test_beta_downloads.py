@@ -239,12 +239,35 @@ def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_pat
     expect(screen.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
 
 
-def test_a_retry_from_a_phones_log_goes_back_to_downloads(downstream, tmp_path, page):
+def test_a_retry_from_a_log_goes_back_to_downloads_on_a_phone_only(downstream, tmp_path, screen):
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}", seed=True)
+    screen.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    expect(screen.get_by_role("button", name="Retrying")).to_have_count(0)  # answered, and the screen read again
+    expect(screen.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
+    phone = screen.viewport_size["width"] == 390
+    assert screen.evaluate("location.hash") == ("#/downloads" if phone else f"#/downloads/log/{FAILED_RUN}")
+
+
+OTHER = {**FAILED, "id": FAILED_RUN.replace("S01E03", "S01E07"), "sxxeyy": "S01E07", "episodeId": 1007}
+
+
+@pytest.mark.parametrize("then", [OTHER, FAILED], ids=["another log", "the same log, a new visit"])
+def test_a_retry_answered_after_a_log_was_opened_again_leaves_it_open(downstream, tmp_path, page, then):
     page.set_viewport_size({"width": 390, "height": 844})
-    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}", seed=True)
+    held = []
+    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    answer(page, "runs", [FAILED, OTHER])
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
-    expect(page.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
-    assert page.evaluate("location.hash") == "#/downloads"
+    page.get_by_role("main").get_by_role("link", name="Downloads").click()  # back, then a log, before the server answers
+    page.get_by_role("link", name=re.compile(f"^Harbor Lights {then['sxxeyy']}")).click()
+    expect(page.get_by_role("log", name=f"Harbor Lights {then['sxxeyy']} log")).to_be_visible()
+    assert held, "the retry was not asked"
+    held[0].fulfill(content_type="application/json", body="{}")
+    page.wait_for_timeout(300)
+    assert page.evaluate("location.hash") == f"#/downloads/log/{then['id']}"
+    expect(page.get_by_role("log", name=f"Harbor Lights {then['sxxeyy']} log")).to_be_visible()
+    expect(page.locator("#live")).not_to_contain_text("S01E03")
 
 
 def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_path, page):

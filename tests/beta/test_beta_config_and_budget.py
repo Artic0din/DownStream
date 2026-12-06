@@ -15,11 +15,11 @@ from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, PASTED_TITLE, 
 
 STATIC = Path(unshacklarr.__file__).parent / "static"
 OWN_CODE = {".html", ".css", ".js", ".json"}  # as #447 counts; the catalogs it deletes count until then
-MAX_LINES = 5_183  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (108),
+MAX_LINES = 5_184  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (108),
 # Where to Watch #489 (80), the Schedule (#460: 191, the kit's switch among them), and Catch-Up and Stats (#461, 237);
 # a later screen brings its own lines there: Unshackle, unshackle.yaml, Backups and Sign Out Other Devices, #463 (529),
 # Audio and Languages, #459 (467), Quality and Upgrades, #458 (510), a series' upgrades, #497 (80), Devices, #462 (246),
-# and what holds a series' downloads, #498 (85)
+# and what holds a series' downloads, #498 (85); a Retry's answer kept to the log it was pressed in, #485 (1)
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
 # 100 KB, and the 5,490 bytes the shell grew in #488 (the sidebar's places, a route and a stylesheet for each screen
 # to come, the rows and badges), rounded up to 6 KB, and the 2,101 bytes of the shell's password sheet, banner and sizes
