@@ -129,53 +129,54 @@ function numbering(u) {
   const name = esc(svc(u.service)), moved = (what, n) => +n ? [`${what} moved by ${+n > 0 ? '+' : ''}${+n}`] : [];
   const hand = Object.keys(u.episode_map || {}).length;
   return [...Object.entries(u.season_map || {}).map(([a, b]) => `Sonarr season ${esc(a)} is season ${esc(b)} on ${name}`),
-    ...moved('Seasons', u.season_offset), ...moved('Episodes', u.episode_offset),
+    ...moved('Seasons', u.season_offset).map(m => u.season_offset_from > 1 ? `${m} from season ${esc(u.season_offset_from)}` : m),
+    ...moved('Episodes', u.episode_offset),
     ...hand ? [plural(hand, 'episode placed by hand', 'episodes placed by hand')] : []].join(' · ');
 }
-const holdOf = (s, u) => held(s, u) ? `<div class="group"><div class="banner">${glyph('warn lg', 'pause')}<div><div class="t">New Episodes Held</div>
+const holdOf = (s, u) => (held(s, u) ? `<div class="group"><div class="banner">${glyph('warn lg', 'pause')}<div><div class="t">New Episodes Held</div>
   <div class="s">Sonarr now numbers ${esc(s.title)} in ${esc(orderName(s, s.order))}. Its numbering was set for ${esc(orderName(s, u.sonarr_order))}.</div></div>
   <span></span></div><div class="cell"><div><div class="t">Numbering</div><div class="s">${numbering(u)}</div></div></div>
   <button class="cell go" type="button" data-keep>Keep Numbering</button><a class="cell go" href="#/series/${s.tvdbId}/setup"><span>Set Up Numbering</span>
-  ${ic('chev', 'chev')}</a></div>`
-  : unmonitored(s) ? `<div class="group"><div class="banner">${glyph('lg', 'pause')}<div><div class="t">Not Monitored in Sonarr</div>
-  <div class="s">No episode of it downloads by itself until Sonarr monitors it.</div></div><span></span></div>${sonarrPage(s)}</div>` : '';
+  ${ic('chev', 'chev')}</a></div>` : '') + (unmonitored(s) ? `<div class="group"><div class="banner">${glyph('lg', 'pause')}<div><div class="t">Not Monitored in Sonarr</div>
+  <div class="s">No episode of it downloads by itself until Sonarr monitors it.</div></div><span></span></div>${sonarrPage(s)}</div>` : '');  // both, when both hold it
 // Its page in the Sonarr its episodes come from: /series/<slug> (web.py series_entry)
 function sonarrPage(s) {
-  const { sonarr } = home(s), url = sonarr ? S.config.settings.sonarrs?.find(o => o.name === sonarr)?.url : S.config.settings.sonarr_url;
+  const { sonarr } = home(s), o = sonarr ? S.config.settings.sonarrs?.find(o => o.name === sonarr) : S.config.settings;  // its address in a browser first
+  const url = sonarr ? o?.public_url || o?.url : o.sonarr_public_url || o.sonarr_url;
   return url && s.titleSlug ? `<a class="cell go" href="${esc(url.replace(/\/+$/, ''))}/series/${esc(s.titleSlug)}" target="_blank" rel="noreferrer">
     <span>Open in Sonarr</span>${ic('chev', 'chev')}</a>` : '';
 }
 // A remote server's login question (web.py check_remote_logins, in GET /api/inbox) while a search or check waits on it: drawn
-// in slot and answered there (POST /api/remote-logins/<login>/input). Only the service asked: an older question left open (a
+// in slot and answered there (POST /api/remote-logins/<login>/input). Only the services listed: an older question left open (a
 // restart forgets which were told) is another's. Asked every 2 s; the call returned, or the screen left, stops it.
-function remoteAsks(slot, s, service, waiting) {
-  let timer = 0, sent = '', on = true, shown = null;
-  const key = a => `${a.login}\n${a.text}`;  // asked again after an answer (a wrong code): a new question
+function remoteAsks(slot, s, services, waiting) {
+  let timer = 0, sent = '', on = true, shown = null;  // shown, sent: inbox items; asked again after an answer, a new item
   const card = a => `<section class="stage card ask" aria-labelledby="rq-${esc(a.login)}">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy"><div class="who">${glyph('warn', 'ask')}Needs Your Answer</div><div class="ttl"><b>${esc(svc(a.service))}</b>${a.remote
     ? ` · Remote server ${esc(a.remote)}` : ''}</div><h2 class="q ${[...a.text].length > 90 ? 'long' : ''}" id="rq-${esc(a.login)}">${esc(a.text)}</h2>
-    ${sent === key(a) ? `<div class="wait" role="status"><span class="spin" aria-hidden="true"></span>${waiting}</div>`
+    ${sent === shown?.id ? `<div class="wait" role="status"><span class="spin" aria-hidden="true"></span>${waiting}</div>`
     : `<form data-remote="${esc(a.login)}" novalidate><input class="field" name="answer" aria-labelledby="rq-${esc(a.login)}" autocomplete="one-time-code"
     ${/\b\d+-digit\b/i.test(a.text) ? 'inputmode="numeric"' : ''}><button class="btn primary">Send</button></form>`}</div></section>`;
   const read = () => api('/api/inbox').then(box => {
     if (!slot.isConnected) on = false;
     if (!on) return;
-    const a = box.items.map(i => i.action).find(a => a?.kind === 'input' && a.id?.startsWith('rl-') && !a.done && a.service === service);
-    if (a && key(a) !== (shown && key(shown)) && sent !== key(a)) say(a.text);
-    fill(slot, (shown = a) ? card(a) : '');
+    const ours = a => services.includes(a.service) || !S.services.includes(a.service);  // one whose service it can't name: maybe ours
+    const item = box.items.find(i => i.action?.kind === 'input' && i.action.id?.startsWith('rl-') && !i.action.done && ours(i.action));
+    if (item && item.id !== shown?.id && item.id !== sent) say(item.action.text);
+    fill(slot, (shown = item) ? card(item.action) : '');
   }, () => {}).finally(() => { if (on) timer = setTimeout(read, 2000); });
   const submit = e => {
     const form = e.target.closest('[data-remote]');
     if (!form) return;
     e.preventDefault();
-    const login = form.dataset.remote, answer = form.answer.value.trim();
+    const login = form.dataset.remote, answer = form.answer.value.trim(), item = shown;
     busy(form.querySelector('button'), 'Sending', async () => {
       unoops(form);
       const error = await api(`/api/remote-logins/${encodeURIComponent(login)}/input`, { response: answer }).then(() => null, e => e);
       if (!on || !slot.isConnected) return LATE;
       if (error) { oops(form, error.message); return LATE; }
-      sent = key(shown);  // the next read, already timed, shows the question gone or asked again
-      fill(slot, card(shown));
+      sent = item.id;  // the next read, already timed, shows the question gone or asked again
+      if (shown === item) fill(slot, card(item.action));
       say('Sent');
       return LATE;
     });
@@ -292,7 +293,7 @@ function detail(root, s, u, watch) {
     });
     if (t?.matches('[data-check]')) busy(t, 'Checking', async () => {
       const ask = { show: u, seriesId: where.id, title: s.title, tvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) };
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s, u.service, 'Listing episodes');
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(u).map(p => p.service), 'Listing episodes');
       const p = await api('/api/probe', ask).catch(e => e).finally(stop);
       if (!root.isConnected) return LATE;  // left since: another screen is not told of it
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
@@ -413,7 +414,7 @@ function setUp(root, s, u) {
     if (!idle()) return;
     st.query = st.title.trim();
     busy(form.querySelector('.frow .btn'), 'Searching', async () => {
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s, st.service, 'Searching');
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, [st.service], 'Searching');
       const answer = await answered(api('/api/series/search', { show: { service: st.service }, query: st.query })).finally(stop);
       if (answer === LATE) return LATE;
       if (answer instanceof Error) {  // refused: why, under the field; typing takes it back
@@ -459,7 +460,7 @@ function setUp(root, s, u) {
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s, st.service, 'Listing episodes');
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages({ ...u, service: st.service }).map(p => p.service), 'Listing episodes');
       const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
       if (p === LATE) return LATE;
