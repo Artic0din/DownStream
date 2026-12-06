@@ -5978,14 +5978,14 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
                     if manual:
                         run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
                         run.failure_stage = "storage"
-                        run.finish("failed", full, "Make room in the downloads folder, or lower the room kept free in Settings")
+                        run.finish("failed", full, "Make room in the downloads folder")
                     continue
                 if not observing and (full := library_space_problem(ep["series"])):
                     print(f"{label}: {full}", flush=True)
                     if manual:
                         run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
                         run.failure_stage = "storage"
-                        run.finish("failed", full, "Make room in the library, or lower the room kept free in Settings")
+                        run.finish("failed", full, "Make room in the library")
                     continue
                 run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
                 if numbering is not None:  # this download's own numbering: a retry asks the service the same again
