@@ -4753,6 +4753,29 @@ def ladder_of(show: dict, config: dict) -> dict | None:
     return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
 
 
+def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: bool | None = None) -> str:
+    """What an Upgrades answer was judged by: the episode's ladder, its name and steps, and --generate-dv when a step is
+    Hybrid (HDR10+ alone then fills it). A kept answer is reused only while these are the same (#505).
+    generate_dv: the one its request was judged with; None reads the series' own now, to compare a kept answer with."""
+    if not ladder:
+        return ""
+    hybrid = any(step.get("range") == "HYBRID" for step in ladder["steps"])
+    dv = hybrid and (generate_dv_of(show, config) if generate_dv is None else generate_dv)
+    judged = [ladder["name"], ladder["steps"]] + (["generate_dv"] if dv else [])
+    return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def generate_dv_of(show: dict, config: dict) -> bool:
+    """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
+    service, then every series), else the dl: in its Unshackle's unshackle.yaml. False when that can't be asked."""
+    try:
+        if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
+            return True
+        return bool(options.from_dl_config(backend_for(show["service"], config).dl_config(), show["service"]).get("generate_dv"))
+    except (UnshackleError, requests.RequestException, ValueError):
+        return False
+
+
 HEIGHTS = (4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240)  # the classes a picture is called by
 
 
@@ -4891,16 +4914,17 @@ def drop_upgrade_find(name: str, tvdb, sxxeyy) -> None:
             write_atomic(path, json.dumps({**found, "items": kept}))
 
 
-def note_download_answer(episode_id: int, show: dict, config: dict) -> None:
+def note_download_answer(episode_id: int, show: dict, config: dict, generate_dv: bool) -> None:
     """The service's best, just read for this download, kept as the episode's Upgrades answer: the file it brings is
-    not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au)."""
+    not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au).
+    generate_dv: its request's, the one apply_ladder judged it with."""
     name = (instance() or {}).get("name", "")
     path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
     ours = release_group_of(show, config)[0] if SETTINGS.get("upgrade_other_groups") else ""
     with upgrades_lock:
         seen = read_json(path, {})
         seen[str(episode_id)] = {"checked": datetime.now(timezone.utc).isoformat(), "file": None, "item": None,
-                                 "groups": ours, "download": True}
+                                 "groups": ours, "ladder": ladder_stamp(ladder_of(show, config), show, config, generate_dv), "download": True}
         write_atomic(path, json.dumps(seen))
 
 
@@ -6116,7 +6140,7 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
                             and ep.get("id")
                             and not use.get("asked_video")
                         ):
-                            note_download_answer(ep["id"], show, config)  # its best now: Upgrades needn't ask again soon
+                            note_download_answer(ep["id"], show, config, bool(request.get("generate_dv")))  # its best now: Upgrades needn't ask again soon
                         asked = {k: v for k, v in request.items() if k not in ("service", "title_id", "wanted", "output_dir", "debug")}
                         trace(f"asking for {request['service']} {request['title_id']} {wanted}, into {request['output_dir']}")
                         trace("options: " + (", ".join(f"{k}={options.HIDDEN.sub('//***@', str(v))}" for k, v in asked.items()) or "none"))  # no proxy password in the log
