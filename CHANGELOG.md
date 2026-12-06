@@ -8,6 +8,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Security
 
+- **Activity's live view stops when you sign out.** An Activity page left open kept getting download updates after
+  signing out, after the session ran out or after a new password, until the page was closed. It now stops within
+  about 5 seconds. (#468)
 - **cryptography 51.0.0.** Its wheels carry OpenSSL 4.1.1, which includes the December 2026 security fixes.
   The app uses cryptography for push notifications and offsite backups.
 - **Error messages drop the query of every web address.** A signed media link such as `seg.mp4?hdnea=…` reached the
@@ -114,6 +117,9 @@ Every change worth knowing, newest first. The format follows
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)
+- **The audio question in the bell names the language and the service.** It now reads "The French audio is on
+  Apple TV+" instead of "The fr audio is on ATVP". A language or service with no known name still shows its code.
+  Questions already in the bell keep their old wording. (#503)
 - Updated the bundled Unshackle Docker image pin to the v7.0.0 fork merge (`306f167b`), refreshed the `unshackle.yaml` editor key suggestions (`wide_output`, `dl.skip_missing`, `dl.sub_font`, `language_tags.audio_contain_all`, `muxing.default_subtitle_type`, `subtitle.ass_style`, `subtitle.dedupe_codecs`), and updated the `--worst` help text to reflect that `-q/--quality` is no longer required.
 - **Interface accessibility, layout, copy, typography, color, and motion polish.** Resolved 52 interface audit findings across the web UI and server errors: added hollow-ring shapes and day-cell status counts on the Schedule month view, exposed horizontal scrollbars and scroll-edge fades across all horizontal strip controls (preserving the cue under reduced motion), added tooltips to truncated titles, aligned DOM reading order with visual order, wired `markInvalid` across every validated input, announced series filter counts and moved the save bar status to a dedicated live region, converted spoiler titles to native buttons, added screen-reader text for switched-off libraries and episode row details, paused toasts on hover/focus with 5s default timing, unified switches and modal sticky actions, added safe-area insets and `dvh` viewport sizing, lifted `--fs-caption` to `0.75rem`, distinguished `--live` in orange from `--err`/`--warn`, removed overshoot easing, added `non-scaling-stroke` on icons, unified DownStream naming/filenames (`downstream-` backups while still reading legacy `unshacklarr-` files), replaced pointer-only "click" copy with "select", added clear next-step remedies to server errors and empty states, and synced all nine locales.
 - **Sonarr's v5 API only.** Every call to Sonarr now goes through `/api/v5`, no longer a mix of v3 and v5.
@@ -221,6 +227,36 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Saving a series' numbering no longer holds its downloads when the series is only in another Sonarr.** The
+  numbering was recorded as set for the aired order even when that Sonarr numbers the series in another order, such as
+  DVD, so its new episodes waited for a numbering check although nothing had changed. It is now recorded with the
+  order of the Sonarr the series is in. A Sonarr removed or given another address in the same Settings save no longer
+  supplies that order. (#478)
+- **10's English episode titles are no longer taken for another language.** 10 starts each title with "S1 Ep. 1 - "
+  and writes "and" where Sonarr writes "&". The series page then hid Other title warnings and left Sonarr's own titles
+  out when matching episodes. The prefix is now dropped and "&" read as "and" before titles are compared. (#530)
+- **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
+  proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
+  saved credentials, as downloads do. (#474)
+- **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
+  Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
+  checking any series and is shown as stopped. (#507)
+- **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
+  just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
+  shows the error instead, as it does for a series never looked up. (#504)
+- **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
+  by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
+  download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
+  other. Finds from a check made before this version stay listed until the next check, and the list shows as before
+  when Sonarr can't be reached. (#524)
+- **Checking one series in Upgrades no longer hides what it finds, or delays the scheduled check.** A replace you made
+  after the last full check hid the upgrade a later Check of that series found. Each find is now hidden only by a
+  replace made after the check that found it, also when a service failed for another season of that series and its
+  last finds were kept. Checking one series before any full check no longer counts as a full check, including one
+  made before this version, so the scheduled check of every series still runs on time. (#525)
+- Refused a new device file whose name a device of the other kind already has, so adding `foo.prd` next to a Widevine `foo` no longer gives `unshackle.yaml`'s `cdm:` section one name for two devices. (#527)
+- Refused a new device file whose name a remote CDM already has, so adding `foo.wvd` while `unshackle.yaml` lists a remote CDM called `foo` no longer leaves services set to `foo` reaching only one of the two. (#542)
+- Said "A device file is at most 750 KB" when an added device file is bigger. Before, a file from about 750 KB to 1 MB failed with a technical message about the request size. Real Widevine and PlayReady device files are a few KB, so the lower limit leaves room for any of them. (#527)
 - Kept a sign-in's newest state on the Services page when answers arrive out of order, so a slow refresh no longer brings back Sign in while one runs, and a slow answer to Sign in no longer shows a finished sign-in as running.
 - Searched and listed with the profile and proxy settings under `dl:` in `unshackle.yaml`, as downloads do, so the Episodes tab, programme searches and the daily service check no longer call a title or service unavailable that downloads reach. (#326)
 - Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)

@@ -346,6 +346,32 @@ def backend_for(tag: str, config: dict | None = None) -> Unshackle:
     return UNSHACKLE
 
 
+SERVICE_BRANDS = {
+    "netflix.com": "Netflix", "tv.apple.com": "Apple TV+", "primevideo.com": "Prime Video", "disneyplus.com": "Disney+",
+    "paramountplus.com": "Paramount+", "hbomax.com": "HBO Max", "max.com": "HBO Max", "hayu.com": "hayu",
+    "binge.com.au": "Binge", "stan.com.au": "Stan", "sbs.com.au": "SBS On Demand", "7plus.com.au": "7plus",
+    "iview.abc.net.au": "ABC iview", "9now.com.au": "9Now", "10.com.au": "10", "10play.com.au": "10",
+    "amazon.com": "Prime Video", "amazon.fr": "Prime Video", "amazon.de": "Prime Video",
+}
+
+
+def service_name(service: dict) -> str:
+    """What people call a service: its site's brand ("Apple TV+" for tv.apple.com), else the name in its help
+    ("Service code for RMC+ (https://…)"), else its site ("rmcplus.fr"), else its tag."""
+    first = (service.get("help") or "").strip().split("\n")[0]
+    url = str(service.get("url") or "").split(",")[0].strip() or next(iter(re.findall(r"https?://[^\s,]+", first)), "")
+    try:
+        site = (urlparse(url.rstrip(").;:")).hostname or "").removeprefix("www.")
+    except ValueError:  # a malformed URL ("https://[…]"): named from its help or tag
+        site = ""
+    m = re.match(r"Service (?:code )?(?:for|pour) (.+?)(?:\s*[(\[—]|\.?$)", first)
+    name = re.sub(r"(?:'s)? streaming service$|,? streaming service$", "", m.group(1), flags=re.IGNORECASE).strip() if m else ""
+    if not name or name.startswith("http"):
+        name = site
+    brand = next((b for domain, b in SERVICE_BRANDS.items() if site == domain or site.endswith("." + domain)), "")
+    return brand or name or service["tag"]
+
+
 def all_services() -> list[dict]:
     """Every service a series can pick: the main unshackle serve's, then those only another one has (with its name)."""
     services = list(UNSHACKLE.services())
@@ -2848,7 +2874,7 @@ def follow_job(backend, payload: dict, run: EpisodeRun | None, poll: float, job_
     timed: dict[str, list] = {}  # each track's [first seen, done]: how long it took
     labels: dict[str, str] = {}  # a track's key (its part and its place, or its label from an older serve): its label
     titles: list[str] = []
-    misses, since, hinted, quiet_count, stop_asked, busy_since = 0, time.monotonic(), False, 0, False, None
+    misses, since, hinted, stop_asked, busy_since = 0, time.monotonic(), False, False, None
     secret_approval_fragments: set[str] = set()
 
     def give_up() -> None:
@@ -4379,7 +4405,13 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
     source), or not (another team's release of the same stream). The person says, in the bell; asked once, not hourly."""
     label = f"{ep['series']['title']} S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     name = Path(str(file.get("sceneName") or file.get("path") or "")).name
-    text = (f"The {want} audio is on {show['service']}, but the file you have ({name}) doesn't say it comes from {show['service']}. "
+    code = LANGS.get(want.lower(), want.lower())  # French, not fr, from Sonarr's names; a code with none as written
+    language = next((n.title() for c in (code, code.split("-")[0]) for n, k in SONARR_LANGUAGES.items() if k == c), want)
+    try:  # Apple TV+, not ATVP, from the serve it downloads with; the tag when that has no service by it or doesn't answer
+        service = next((service_name(s) for s in backend_for(show["service"]).services() if s["tag"] == show["service"]), show["service"])
+    except UnshackleError:
+        service = show["service"]
+    text = (f"The {language} audio is on {service}, but the file you have ({name}) doesn't say it comes from {service}. "
             "If its source is another one, the added audio may be a few seconds out of step; another team's release of the same "
             "stream is fine. Add the audio to it, or download the whole episode again?")
     with upgrades_lock:

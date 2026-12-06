@@ -1,0 +1,580 @@
+{
+ "title": "House Hunters Australia",
+ "tvdb": 463087,
+ "show": {
+  "service": "TEN",
+  "title": "https://10.com.au/house-hunters-australia"
+ },
+ "tmdb_key": true,
+ "country": "AU",
+ "inputs": {
+  "service": [
+   {
+    "type": "episode",
+    "name": "S1 Ep. 1 - Bronte and Billy",
+    "id": "tpv250508yjfkn",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/3320fc0c7ad06577fce345cb0a84347ebf5f1d16bb20abecaa3ec242eb869b11/thumb-6_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 1,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 3 - Bridget and Paul",
+    "id": "tpv250513fbxdi",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/f3f62f63eb4aeb1645ecfbdd77afff6c40c9f9a147c9d32ab124cf98c7741b35/thumb-6_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 2,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 2 - Mel and Matt",
+    "id": "tpv250508nghzw",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/306bf77f25a31fab7b8bdbfb787254ca33df55147bbbcf2a8db29810405fe5e2/thumb-80_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 3,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 4 - Toyah and Brett",
+    "id": "tpv250513kqdpn",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/b807385790a0b74ec2bb509d3f3d934fb819a41bd367e850a4a0685fe342b572/thumb-6_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 4,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 5 - Ayfer and Lomo",
+    "id": "tpv250520bcmdr",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/0797e1805a69d622579c861bb732553c6cf35dd0c2f998f8046439489915aaba/thumb-53_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 5,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 6 - Lauren and Brittany",
+    "id": "tpv250520rdncy",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/520d7d36fcb5e3e54bc2dcb981c6c078cc159103879e2c1a138ec624e8be563d/thumb-40_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 6,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 7 - Primrose and Brendon",
+    "id": "tpv250603hyrnl",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/01c28f0e9434a201bffca2a4b26daffba5816a81581d18b1b669fc491af19c1c/thumb-6_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 7,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 8 - Jenny and Stella",
+    "id": "tpv250603yhkpx",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/c79820bf03973e58b299a0197fc32074c4397ce9283ca6cfeb4e448eaeea9d5a/thumb-6_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 8,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 9 - Darren and Ryan",
+    "id": "tpv250610kgouv",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/1e4dc6f83084df585c22b0ecc61d4c8ad5d11457e685aa704b1c4652280bb264/thumb-60_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 9,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   },
+   {
+    "type": "episode",
+    "name": "S1 Ep. 10 - Mark and Jo",
+    "id": "tpv250610thkos",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": "https://10play.com.au/ip/vs/10PlayImages/05beaa0f5050052b51b7928b6294cc080dcd87fed6dcd4806c9983783868d04d/thumb-40_0.jpg?image-profile=image_small&io=landscape",
+    "year": null,
+    "series_title": "House Hunters Australia",
+    "season": 1,
+    "number": 10,
+    "series_cover_url": "https://10.com.au/ip/s3/2025/04/29/d0bd34db4249610aa28ac0bf6bf8a898-1376776.jpg?image-profile=image_poster&io=portrait"
+   }
+  ],
+  "episodes": [
+   {
+    "id": 66626,
+    "seasonNumber": 1,
+    "episodeNumber": 1,
+    "title": "Bronte & Billy",
+    "airDate": "2025-05-11",
+    "airDateUtc": "2025-05-11T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 66627,
+    "seasonNumber": 1,
+    "episodeNumber": 2,
+    "title": "Mel & Matt",
+    "airDate": "2025-05-11",
+    "airDateUtc": "2025-05-11T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 66757,
+    "seasonNumber": 1,
+    "episodeNumber": 3,
+    "title": "Bridget & Paul",
+    "airDate": "2025-05-16",
+    "airDateUtc": "2025-05-16T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 66782,
+    "seasonNumber": 1,
+    "episodeNumber": 4,
+    "title": "Toyah & Brett",
+    "airDate": "2025-05-16",
+    "airDateUtc": "2025-05-16T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 66866,
+    "seasonNumber": 1,
+    "episodeNumber": 5,
+    "title": "Ayfer & Lomo",
+    "airDate": "2025-05-23",
+    "airDateUtc": "2025-05-23T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 66867,
+    "seasonNumber": 1,
+    "episodeNumber": 6,
+    "title": "Lauren & Brittany",
+    "airDate": "2025-05-23",
+    "airDateUtc": "2025-05-23T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 67484,
+    "seasonNumber": 1,
+    "episodeNumber": 7,
+    "title": "Primrose & Brendon",
+    "airDate": "2025-06-06",
+    "airDateUtc": "2025-06-06T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 67485,
+    "seasonNumber": 1,
+    "episodeNumber": 8,
+    "title": "Jenny & Stella",
+    "airDate": "2025-06-06",
+    "airDateUtc": "2025-06-06T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 67995,
+    "seasonNumber": 1,
+    "episodeNumber": 9,
+    "title": "Darren & Ryan",
+    "airDate": "2025-06-13",
+    "airDateUtc": "2025-06-13T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 67996,
+    "seasonNumber": 1,
+    "episodeNumber": 10,
+    "title": "Mark & Jo",
+    "airDate": "2025-06-13",
+    "airDateUtc": "2025-06-13T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 68031,
+    "seasonNumber": 1,
+    "episodeNumber": 11,
+    "title": "Clare & Brid",
+    "airDate": "2025-06-20",
+    "airDateUtc": "2025-06-20T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 68032,
+    "seasonNumber": 1,
+    "episodeNumber": 12,
+    "title": "Andy & Jen",
+    "airDate": "2025-06-20",
+    "airDateUtc": "2025-06-20T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 68083,
+    "seasonNumber": 1,
+    "episodeNumber": 13,
+    "title": "Sandra & Elias",
+    "airDate": "2025-06-27",
+    "airDateUtc": "2025-06-27T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 68084,
+    "seasonNumber": 1,
+    "episodeNumber": 14,
+    "title": "Sophia & Lulu",
+    "airDate": "2025-06-27",
+    "airDateUtc": "2025-06-27T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 68406,
+    "seasonNumber": 1,
+    "episodeNumber": 15,
+    "title": "Jack & Jackie",
+    "airDate": "2025-07-04",
+    "airDateUtc": "2025-07-04T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 68407,
+    "seasonNumber": 1,
+    "episodeNumber": 16,
+    "title": "Cathy & Mitch",
+    "airDate": "2025-07-04",
+    "airDateUtc": "2025-07-04T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 69859,
+    "seasonNumber": 1,
+    "episodeNumber": 17,
+    "title": "Bec & Ben",
+    "airDate": "2025-07-11",
+    "airDateUtc": "2025-07-11T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 69860,
+    "seasonNumber": 1,
+    "episodeNumber": 18,
+    "title": "Christine & Stelios",
+    "airDate": "2025-07-11",
+    "airDateUtc": "2025-07-11T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 70132,
+    "seasonNumber": 1,
+    "episodeNumber": 19,
+    "title": "Sabina & Andy",
+    "airDate": "2025-07-18",
+    "airDateUtc": "2025-07-18T09:30:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 70133,
+    "seasonNumber": 1,
+    "episodeNumber": 20,
+    "title": "Leela & Dean",
+    "airDate": "2025-07-18",
+    "airDateUtc": "2025-07-18T09:50:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": null
+   }
+  ],
+  "series": {
+   "tvdbId": 463087,
+   "tmdbId": 272285,
+   "title": "House Hunters Australia"
+  },
+  "tmdb": [
+   {
+    "names": [
+     "Bronte and Billy"
+    ],
+    "air_date": "2025-05-11",
+    "season": 1,
+    "number": 1
+   },
+   {
+    "names": [
+     "Mel and Matt"
+    ],
+    "air_date": "2025-05-11",
+    "season": 1,
+    "number": 2
+   },
+   {
+    "names": [
+     "Bridget and Paul"
+    ],
+    "air_date": "2025-05-16",
+    "season": 1,
+    "number": 3
+   },
+   {
+    "names": [
+     "Toyah and Brett"
+    ],
+    "air_date": "2025-05-16",
+    "season": 1,
+    "number": 4
+   },
+   {
+    "names": [
+     "Ayfer and Lomo"
+    ],
+    "air_date": "2025-05-23",
+    "season": 1,
+    "number": 5
+   },
+   {
+    "names": [
+     "Lauren and Brittany"
+    ],
+    "air_date": "2025-05-23",
+    "season": 1,
+    "number": 6
+   },
+   {
+    "names": [
+     "Primrose and Brendon"
+    ],
+    "air_date": "2025-06-06",
+    "season": 1,
+    "number": 7
+   },
+   {
+    "names": [
+     "Jenny and Stella"
+    ],
+    "air_date": "2025-06-06",
+    "season": 1,
+    "number": 8
+   },
+   {
+    "names": [
+     "Darren and Ryan"
+    ],
+    "air_date": "2025-06-13",
+    "season": 1,
+    "number": 9
+   },
+   {
+    "names": [
+     "Mark and Jo"
+    ],
+    "air_date": "2025-06-13",
+    "season": 1,
+    "number": 10
+   },
+   {
+    "names": [
+     "Clare and Brid"
+    ],
+    "air_date": "2025-06-20",
+    "season": 1,
+    "number": 11
+   },
+   {
+    "names": [
+     "Andy and Jen"
+    ],
+    "air_date": "2025-06-20",
+    "season": 1,
+    "number": 12
+   },
+   {
+    "names": [
+     "Sandra and Elias"
+    ],
+    "air_date": "2025-06-27",
+    "season": 1,
+    "number": 13
+   },
+   {
+    "names": [
+     "Sophia and Lulu"
+    ],
+    "air_date": "2025-06-27",
+    "season": 1,
+    "number": 14
+   },
+   {
+    "names": [
+     "Jack and Jackie"
+    ],
+    "air_date": "2025-07-04",
+    "season": 1,
+    "number": 15
+   },
+   {
+    "names": [
+     "Cathy and Mitch"
+    ],
+    "air_date": "2025-07-04",
+    "season": 1,
+    "number": 16
+   },
+   {
+    "names": [
+     "Bec and Ben"
+    ],
+    "air_date": "2025-07-11",
+    "season": 1,
+    "number": 17
+   },
+   {
+    "names": [
+     "Christine and Stelios"
+    ],
+    "air_date": "2025-07-11",
+    "season": 1,
+    "number": 18
+   },
+   {
+    "names": [
+     "Sabina and Andy"
+    ],
+    "air_date": "2025-07-18",
+    "season": 1,
+    "number": 19
+   },
+   {
+    "names": [
+     "Leela and Dean"
+    ],
+    "air_date": "2025-07-18",
+    "season": 1,
+    "number": 20
+   }
+  ],
+  "tvdb": {}
+ },
+ "expect": {
+  "available": {
+   "66626": {
+    "service": "S01E01",
+    "name": "S1 Ep. 1 - Bronte and Billy",
+    "match": "title"
+   },
+   "66627": {
+    "service": "S01E03",
+    "name": "S1 Ep. 2 - Mel and Matt",
+    "match": "title"
+   },
+   "66757": {
+    "service": "S01E02",
+    "name": "S1 Ep. 3 - Bridget and Paul",
+    "match": "title"
+   },
+   "66782": {
+    "service": "S01E04",
+    "name": "S1 Ep. 4 - Toyah and Brett",
+    "match": "title"
+   },
+   "66866": {
+    "service": "S01E05",
+    "name": "S1 Ep. 5 - Ayfer and Lomo",
+    "match": "title"
+   },
+   "66867": {
+    "service": "S01E06",
+    "name": "S1 Ep. 6 - Lauren and Brittany",
+    "match": "title"
+   },
+   "67484": {
+    "service": "S01E07",
+    "name": "S1 Ep. 7 - Primrose and Brendon",
+    "match": "title"
+   },
+   "67485": {
+    "service": "S01E08",
+    "name": "S1 Ep. 8 - Jenny and Stella",
+    "match": "title"
+   },
+   "67995": {
+    "service": "S01E09",
+    "name": "S1 Ep. 9 - Darren and Ryan",
+    "match": "title"
+   },
+   "67996": {
+    "service": "S01E10",
+    "name": "S1 Ep. 10 - Mark and Jo",
+    "match": "title"
+   }
+  },
+  "titlesAgree": true,
+  "season_map": {}
+ }
+}
