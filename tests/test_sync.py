@@ -412,8 +412,12 @@ def test_replace_keeps_a_file_sonarr_imported_while_the_replacement_downloaded(t
         return sync.main([205], replace=True, batch=batch)
 
     sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
+    seen = sync.DATA / "upgrades_seen.json"  # this download's Upgrades answer, waiting for the file it brings
+    seen.write_text(json.dumps({"205": {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True},
+                                "206": {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True}}))
     assert replace_checked_against(10, "20261206-100000-aaaaaa") == 0  # not a failure: Sonarr keeps its file
     assert not commands()  # file 11 is not overwritten
+    assert list(json.loads(seen.read_text())) == ["206"]  # file 11 is not the one it brought: no answer for it
     assert (tmp_path / "unshackle-111-S02E05" / "Show.S02E05.mkv").exists()  # waits in the downloads folder
     [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
     assert card["outcome"] == "kept" and card["cause"] == (
@@ -6194,6 +6198,23 @@ def test_a_job_takes_in_only_episodes_with_its_own_replace_choice(tmp_path, monk
     sync.waiting.pop("waiting-9", None)
     with sync.on_instance({"name": "sonarr-4k"}):
         assert sync.queued_card(ep, show, "manual", "J")["instance"] == "sonarr-4k"
+
+
+def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked_against(tmp_path, monkeypatch):
+    # #570: a cancelled Replace queued again after its turn is appended to the running job, freshly read from Sonarr;
+    # it still carries the file it was checked against, for the import to look at again
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    batch = "20261206-100000-aaaaaa"
+    options = {"kind": "manual", "replace": True, "episode_file_ids": {"9": 10}}
+    sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 9),), options), job_id=batch)
+    job = {"episodes": [], "stubs": {}, "closed": False, "replace": True}
+    monkeypatch.setitem(sync.running_jobs, batch, job)
+    ep = {"id": 9, "seasonNumber": 2, "episodeNumber": 2, "series": {"title": "Cat's Eyes", "tvdbId": 433161}}
+    assert sync.add_to_job(batch, ep, {"service": "DSNP"}, replace=True)
+    assert [e["checkedFileId"] for e in job["episodes"]] == [10]
+    sync.waiting.pop("waiting-9", None)
 
 
 def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_another_sonarr_queued(tmp_path, monkeypatch):
