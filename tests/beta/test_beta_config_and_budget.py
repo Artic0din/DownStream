@@ -25,8 +25,9 @@ MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as o
 # in series.js and Catch-Up's place in app.css (#461), and the 1,674 bytes of Quality and Upgrades' share (#458: a pushed
 # screen's title bar, a refusal's callout, a poster in a row, saving several units, a series' ladder), and the 250 bytes of
 # Devices' remote icon and its plain question (#462), and the 1,350 bytes of a series held or not monitored in the library
-# (#498: its flag, the hero's held state). Back to 100 KB once the core screens' styles leave app.css.
-MAX_FIRST_LOAD = 106 * 1024 + 2_101 + 1_168 + 1_674 + 250 + 1_350
+# (#498: its flag, the hero's held state), and the 295 bytes of series.js reading a queue again while one waits and
+# keeping each download's job (#509). Back to 100 KB once the core screens' styles leave app.css.
+MAX_FIRST_LOAD = 106 * 1024 + 2_101 + 1_168 + 1_674 + 250 + 1_350 + 295
 
 
 def rich_install(downstream, tmp_path, page: Page):

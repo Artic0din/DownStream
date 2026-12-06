@@ -22,7 +22,7 @@ function card(eps, sel) {
 }
 
 export function render(root) {
-  const sel = new Set(), sent = new Set();  // picked; queued from here, until the live downloads list them
+  const sel = new Set(), sent = new Map();  // picked; queued from here (by its job), until the live downloads list them
   let items = null, days = '', refusal = '', going = new Set(), asked = 0, stale = false, seen = null;  // seen: what the downloads listed while one was asked
   root.innerHTML = `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Catch-Up</h1><div data-k="bar">${bar}</div></div>
     <div class="filter fcell"><label for="cu-days">Aired</label><select class="field" id="cu-days" disabled>${DAYS.map(([v, l]) =>
@@ -78,6 +78,17 @@ export function render(root) {
     if (ended && !items) stale = true;
     else if (items) ended ? load(false, true) : draw();
   });
+  // One the live downloads never listed (failed between two of their looks, never started, taken out of the queue
+  // elsewhere) is over once its job's card in the history no longer runs: ended or cut off (#509)
+  let checking = 0;
+  const check = () => {
+    if (checking || !sent.size || !root.isConnected) return;
+    checking = setTimeout(() => api('/api/runs').then(cards => {
+      const over = [...sent].filter(([id, job]) => cards.some(c => c.batch === job && c.episodeId === id && !c.instance && c.outcome !== 'running'));
+      over.forEach(([id]) => sent.delete(id));
+      if (over.length && root.isConnected) items ? load(false, true) : stale = true;
+    }, () => {}).finally(() => { checking = 0; check(); }), 2000);
+  };
   filter.addEventListener('change', () => { days = filter.value; sel.clear(); load(true); });
   root.addEventListener('change', e => {
     if (!e.target.matches('.tick')) return;
@@ -94,10 +105,11 @@ export function render(root) {
       say(`${sel.size} selected`);
     }
     if (t?.matches('[data-get]')) busy(t, 'Downloading', async () => {
-      const ran = seen = new Set(going), { queued, refusal: no, words } = await ask([...sel]);
+      const ran = seen = new Set(going), { queued, job, refusal: no, words } = await ask([...sel]);
       seen = null;
       if (!root.isConnected) return LATE;  // left since: nothing to draw or say
-      queued.forEach(id => ran.has(id) || sent.add(id));  // listed already, maybe ended: the live downloads say when
+      queued.forEach(id => ran.has(id) || sent.set(id, job));  // listed already, maybe ended: the live downloads say when
+      check();
       refusal = no;
       draw();
       if (!sel.size) root.querySelector('h1').focus();  // Download is off now, or gone with the rows
