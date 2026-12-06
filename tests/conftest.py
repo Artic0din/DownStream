@@ -1,3 +1,4 @@
+import atexit
 import os
 import tempfile
 
@@ -5,7 +6,8 @@ import tempfile
 # temporary one, and a test that needs its own sets UNSHACKLARR_DATA itself. A DOWNSTREAM_DATA exported in the shell
 # would win over both and send the tests' writes to a real install.
 os.environ.pop("DOWNSTREAM_DATA", None)
-DATA = tempfile.TemporaryDirectory(prefix="downstream-tests-")  # removed when the run ends
+DATA = tempfile.TemporaryDirectory(prefix="downstream-tests-")
+atexit.register(DATA.cleanup)  # removed when the run ends, without the ResourceWarning of an implicit cleanup
 os.environ["UNSHACKLARR_DATA"] = DATA.name
 
 # The settings the app reads from the environment (sync.SETTINGS_FROM_ENV, TZ aside): exported in the shell, they would

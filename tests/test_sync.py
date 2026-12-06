@@ -78,6 +78,7 @@ INSTALL_SONARR = "http://sonarr-of-this-machine.invalid"
 
 def test_importing_the_app_loads_no_install_of_this_machine():
     from unshacklarr import sync  # as most tests do, with no data folder of their own
+    assert sync.DATA != sync.default_data_dir()
     assert sync.SONARR != INSTALL_SONARR, f"the tests loaded {sync.CONFIG_FILE}"
 
 
