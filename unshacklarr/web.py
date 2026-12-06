@@ -7300,7 +7300,7 @@ async def upgrades_action(request):
         raise web.HTTPConflict(text=f"A check of {upgrade_scan.get('sonarr') or 'Sonarr'} is running"
                                     f"{': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''}. Try again once it ends.")
     else:
-        inst = sonarr_named(str(body.get("sonarr") or "")) if request.can_read_body else None
+        inst = sonarr_named(str(body.get("sonarr") or ""))  # the body is read: can_read_body is False by now (#565)
         listed = body.get("series") if isinstance(body.get("series"), list) else []
         only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
         if sonarr_sync.unset_ladder(inst):

@@ -8517,6 +8517,39 @@ def test_two_upgrade_checks_sent_together_start_one_scan(tmp_path, monkeypatch):
     assert scans == [("", set())]
 
 
+def test_an_upgrades_check_of_another_sonarr_checks_that_sonarr(tmp_path, monkeypatch):
+    # #565: once the body was read, can_read_body was False, so the "sonarr" it named was dropped: the main one was checked
+    import time
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    scans = []
+    monkeypatch.setattr(web, "scan_upgrades", lambda name="", only=None: scans.append((name, only)))
+    monkeypatch.setattr(web.sonarr_sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k", "quality_ladder": "4K"},
+                                                     "sonarr-nl": {"name": "sonarr-nl"}})
+    web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            h = {"X-Unshackle": "1"}
+            unset = await client.post("/api/upgrades/check", json={"sonarr": "sonarr-nl"}, headers=h)
+            assert not web.upgrade_scan["running"]  # a refused check claims nothing
+            named = await client.post("/api/upgrades/check", json={"sonarr": "sonarr-4k", "series": [121361]}, headers=h)
+            return unset.status, await unset.text(), named.status
+
+    unset, text, named = asyncio.run(go())
+    assert unset == 400 and "Choose a quality ladder for Sonarr sonarr-nl" in text
+    assert named == 200
+    for _ in range(200):  # the scan runs in its own thread
+        if scans:
+            break
+        time.sleep(0.01)
+    assert scans == [("sonarr-4k", {121361})]
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file

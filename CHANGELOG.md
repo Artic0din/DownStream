@@ -170,6 +170,8 @@ Every change worth knowing, newest first. The format follows
 - **Two Upgrades checks started together run as one.** Clicking Check in two tabs at once, or twice quickly, could
   start two checks that wrote over each other's finds and showed the wrong progress. The second is now told a check
   is already running. (#506)
+- **Check on a second Sonarr's Upgrades checks that Sonarr.** It checked the main Sonarr instead. For a Sonarr with no
+  quality ladder chosen, it now asks you to choose one first. (#565)
 - **Saving a series' numbering no longer holds its downloads when the series is only in another Sonarr.** The
   numbering was recorded as set for the aired order even when that Sonarr numbers the series in another order, such as
   DVD, so its new episodes waited for a numbering check although nothing had changed. It is now recorded with the
