@@ -231,6 +231,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
+  episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
+  file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
 - **Two Upgrades checks started together run as one.** Clicking Check in two tabs at once, or twice quickly, could
   start two checks that wrote over each other's finds and showed the wrong progress. The second is now told a check
   is already running. (#506)
