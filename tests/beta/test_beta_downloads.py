@@ -241,8 +241,10 @@ def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_pat
 
 def test_a_retry_from_a_log_goes_back_to_downloads_on_a_phone_only(downstream, tmp_path, screen):
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}", seed=True)
-    screen.get_by_role("button", name="Retry Harbor Lights S01E03").click()
-    expect(screen.get_by_role("button", name="Retrying")).to_have_count(0)  # answered, and the screen read again
+    with screen.expect_response(re.compile(r"/api/download$")) as asked:
+        screen.get_by_role("button", name="Retry Harbor Lights S01E03").click()
+    assert asked.value.ok  # asked and answered, so the wide log staying open below is after a retry, not instead of one
+    expect(screen.get_by_role("button", name="Retrying")).to_have_count(0)  # and the screen read again
     expect(screen.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
     phone = screen.viewport_size["width"] == 390
     assert screen.evaluate("location.hash") == ("#/downloads" if phone else f"#/downloads/log/{FAILED_RUN}")
