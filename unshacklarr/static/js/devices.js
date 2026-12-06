@@ -5,6 +5,7 @@ import { S, api, banner, busy, confirmed, day, empty, esc, failed, field, glyph,
 const back = `<div class="navrow narrow-only"><a class="back" href="#/services">${ic('back')}Services</a></div>`;
 const head = (acts = '') => `${back}<div class="titlebar pg"><h1 class="large" id="view-h">Devices</h1>${acts && `<div class="tb-acts">${acts}</div>`}</div>`;
 const sec = (id, title, n = null) => `<div class="sec"><h2 id="${id}">${title}${n === null ? '' : ` <span class="n num">${n}</span>`}</h2></div>`;
+const NAME = /^[A-Za-z0-9][\w.@ -]{0,150}$/;
 const KINDS = [['decrypt_labs', 'Decrypt Labs'], ['widevine', 'Widevine, pywidevine serve'], ['playready', 'PlayReady, remote']];
 const key = d => `${d.kind}:${d.name}`;
 const find = (o, tag) => o?.[Object.keys(o || {}).find(k => k.toLowerCase() === tag.toLowerCase())];
@@ -18,7 +19,8 @@ const base64 = file => new Promise((resolve, reject) => {
 });
 
 export function render(root) {
-  let D, alive = true, tab = 'devices', st = {}, errs = {}, addErr = '', refused = '';
+  let D, alive = true, tab = 'devices', st = {}, errs = {}, addErr = '', refused = '', asked = 0, took = 0;
+  const take = (answer, mine) => { if (mine > took) [D, took] = [answer, mine]; };  // an older change's answer never undoes a newer one
   const named = tag => tag === 'default' ? 'Default' : svc(D?.services.find(t => t.toLowerCase() === tag.toLowerCase()) || tag);
   const users = used => used.length ? esc(used.map(named).join(', ')) : 'Nothing';
   root.innerHTML = `${head()}${skeleton(3)}${skeleton(2)}<span class="sr" role="status">Loading devices</span>`;
@@ -50,12 +52,13 @@ export function render(root) {
     <button type="button" class="icon-btn trash" data-remdel="${i}" aria-label="Delete ${esc(r.name)}" ${ro ? 'disabled' : ''}>${ic('trash')}</button></div></section>`;
   // Each service's device: one choice each; a rule by profile, quality or DRM is changed in unshackle.yaml
   const routes = ro => {
-    const names = [...new Set([...D.devices.filter(d => d.routable).map(d => d.name), ...D.remote.map(r => r.name)])];
+    // what choose takes: a routable device under a name unshackle.yaml can hold (cdm.NAME), and never none, the No Device choice
+    const names = [...new Set([...D.devices, ...D.remote].filter(d => d.routable !== false && NAME.test(d.name) && d.name !== 'none').map(d => d.name))];
     const row = tag => {
       // unshackle.yaml's own key may differ in case (choose matches it so); a mapping by DRM, a dict, choose refuses
       const r = find(D.routes, tag), m = find(D.map, tag), cur = !r ? '' : r.no_cdm ? 'none' : r.devices[0] || '';
       if (r?.advanced || (m && typeof m === 'object')) {
-        return `<a class="cell go" href="#/settings/unshackle/yaml"><div><div>${esc(named(tag))}</div><div class="s">${esc(r.devices.join(' or '))}</div></div>
+        return `<a class="cell go" href="#/settings/unshackle/yaml"><div><div>${esc(named(tag))}</div><div class="s">${esc((r?.devices || []).join(' or '))}</div></div>
           <span class="trail">In unshackle.yaml${ic('chev', 'chev')}</span></a>`;
       }
       const opts = [...(tag !== 'default' ? [['', 'Default']] : cur ? [] : [['', 'Not Set']]), ...names.map(n => [n, n]), ...(tag === 'default' ? [] : [['none', 'No Device']])];
@@ -103,10 +106,10 @@ export function render(root) {
 
   // A change to the devices: the server answers with them all again, or refuses in its own words
   async function change(path, body, { ok, bad, at = '', okAt = at }) {
-    const answer = await api(path, body).catch(e => e);
+    const mine = ++asked, answer = await api(path, body).catch(e => e);
     if (!alive) return;
     if (answer instanceof Error) return bad(answer.message), say(answer.message), redraw(at);
-    D = answer;
+    take(answer, mine);
     say(ok);
     redraw(okAt);
   }
@@ -130,11 +133,11 @@ export function render(root) {
     delete errs[k];
     redraw(at());
     say(`${word} ${d.name}`);
-    const answer = await api(path, body).catch(e => e);
+    const mine = ++asked, answer = await api(path, body).catch(e => e);
     if (!alive) return;
     delete st[k];
     if (answer instanceof Error) errs[k] = answer.message, say(answer.message);
-    else ok(answer, D.devices.find(x => key(x) === k));
+    else ok(answer, D.devices.find(x => key(x) === k), mine);
     redraw(at());
   }
 
@@ -150,9 +153,10 @@ export function render(root) {
         // what the form does not show of an edited one goes back as it was, unless its kind changed: a save never resets it
         const v = values(form), same = r && v.type === r.type;
         const kept = Object.fromEntries(['device_type', 'system_id', 'security_level'].filter(k => same && r[k] !== undefined).map(k => [k, r[k]]));
-        const answer = await api('/api/cdm/remote-save', { form: { ...kept, ...v }, was: r?.name || null });
+        const mine = ++asked, answer = await api('/api/cdm/remote-save', { form: { ...kept, ...v }, was: r?.name || null });
         if (!alive) return;
-        [D, refused, addErr] = [answer, '', ''];
+        take(answer, mine);
+        [refused, addErr] = ['', ''];
         say(`${values(form).name} saved`);
         draw();
       } });
@@ -189,8 +193,8 @@ export function render(root) {
     }
     if (b.dataset.reprov) {
       if (!await confirmed(`Reprovision ${d.name}?`, 'Reprovision', 'DownStream keeps a copy of the current file first.', false) || !alive) return;
-      return run('data-reprov', d, 'Reprovisioning', '/api/cdm/reprovision', { name: d.name }, answer => {
-        D = answer.state;
+      return run('data-reprov', d, 'Reprovisioning', '/api/cdm/reprovision', { name: d.name }, (answer, now, mine) => {
+        take(answer.state, mine);
         say(`${d.name} reprovisioned; the old file is kept`);
       });
     }
