@@ -4446,7 +4446,7 @@ TEST_THIS_SERIES = r"""
 const fs = require("fs"), vm = require("vm");
 const src = fs.readFileSync(process.argv[1], "utf8"), s = JSON.parse(process.argv[2]), conf = JSON.parse(process.argv[3]);
 const sent = [], node = () => ({ setAttribute() {}, removeAttribute() {}, replaceChildren() {} });
-const ctx = { probeSeq: 0, current: s, S: { config: { series: { [s.tvdbId]: conf } } }, $: node, loading: (t) => t, slowHint: () => 0,
+const ctx = { probeSeq: 0, current: s, S: { config: { series: { [s.tvdbId]: conf }, settings: JSON.parse(process.argv[4] || "{}") } }, $: node, loading: (t) => t, slowHint: () => 0,
   clearTimeout() {}, svcName: (t) => t, api: (path, opts) => { sent.push({ path, body: JSON.parse(opts.body) }); return new Promise(() => {}); } };
 vm.createContext(ctx);
 vm.runInContext(src.match(/\$\("#d-probe"\)\.onclick = (async \(\) => \{[\s\S]*?\n\});/)[1], ctx)();
@@ -4491,6 +4491,100 @@ def test_testing_a_series_asks_through_its_proxy_with_the_saved_credentials_and_
     assert [body["proxy"] for path, body in asked if path == "/api/list-titles"] == [proxy]
     assert "pw456" not in text and "pw456" not in click.stdout
     assert searched == [] and not web.SERVICE_LISTS.exists() and web.read_config() == saved
+
+
+# The series page's real Check click (askService), its request caught: argv as TEST_THIS_SERIES, then the settings.
+CHECK_SERIES = r"""
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8"), s = JSON.parse(process.argv[2]), conf = JSON.parse(process.argv[3]);
+const sent = [];
+const ctx = { current: null, epSonarr: "", S: { services: [], sonarrsOf: {}, config: { series: { [s.tvdbId]: conf }, settings: JSON.parse(process.argv[4]) } },
+  $: () => null, seriesSvcs: () => "X", slowHint: () => 0, clearTimeout() {}, toast() {}, savedSonarr: (name) => name,
+  api: (path, opts) => { sent.push({ path, body: JSON.parse(opts.body) }); return new Promise(() => {}); } };
+vm.createContext(ctx);
+vm.runInContext(src.match(/async function askService\b[\s\S]*?\n}\n/)[0], ctx);
+ctx.askService(s);
+console.log(JSON.stringify(sent));
+"""
+
+
+def probe_with_saved(web, monkeypatch, body):
+    """POST /api/probe as the logged-in page, the services stubbed: its reply, and each per-Sonarr proxy the probe got."""
+    from aiohttp.test_utils import TestClient, TestServer
+    got, real = [], web.probe_series
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: {"titles": [], "services": [{"tag": "X", "cli_params": []}], "config": {}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: [] if path == "episode" else {})
+    monkeypatch.setattr(web, "seasons_elsewhere", lambda *a: {})
+    monkeypatch.setattr(web, "probe_series", lambda show, *a: got.append(
+        {name: per["options"]["--proxy"] for name, per in show["sonarrs"].items()}) or real(show, *a))
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            r = await client.post("/api/probe", json=body, headers=page)
+            return r.status, await r.text()
+
+    return (*asyncio.run(go()), got)
+
+
+@pytest.mark.parametrize("click", ["check", "test"])
+def test_check_and_test_this_series_find_a_renamed_sonarrs_saved_proxy_credentials(tmp_path, monkeypatch, click):
+    # #563: renaming a Sonarr moves each series' settings for it to the new name in the page (moveSonarrRefs), saved
+    # or not; Check and Test this series find their masked proxy credentials by the Sonarr's address, as Save does
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    web = reloaded_web(tmp_path, monkeypatch)
+    config = web.read_config()
+    web.write_config({**config, "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+                      "settings": {**config["settings"], "sonarrs": [{"name": "sonarr-2", "url": "http://s2:8989"}]},
+                      "series": {1: {"service": "X", "title": "t", "sonarrs": {"sonarr-2": {"options": {"--proxy": "http://u:pw789@p:2"}}}}}})
+    saved = web.read_config()
+    page = web.public_config(saved)
+    page["settings"]["sonarrs"][0]["name"] = "sonarr-uhd"
+    page["series"][1]["sonarrs"] = {"sonarr-uhd": page["series"][1]["sonarrs"].pop("sonarr-2")}
+    script, file = (CHECK_SERIES, "series.js") if click == "check" else (TEST_THIS_SERIES, "settings-services.js")
+    clicked = subprocess.run(["node", "-e", script, "--", str(STATIC / "js" / file),
+                              json.dumps({"tvdbId": 1, "id": 10, "title": "Show"}), json.dumps(page["series"][1]), json.dumps(page["settings"])],
+                             capture_output=True, text=True)
+    assert clicked.returncode == 0, clicked.stderr
+    [sent] = json.loads(clicked.stdout)
+    assert sent["path"] == "/api/probe" and sent["body"]["sonarrs"] == [{"name": "sonarr-uhd", "url": "http://s2:8989"}]
+    status, text, got = probe_with_saved(web, monkeypatch, sent["body"])
+    assert status == 200, text
+    assert got == [{"sonarr-uhd": "http://u:pw789@p:2"}]
+    assert "pw789" not in text and web.read_config() == saved  # the rename is the page's until Save
+
+
+@pytest.mark.parametrize("change,got", [
+    (None, [{"sonarr-a": "http://u:pwA@p:2", "sonarr-b": "http://u:pwB@p:2"}]),  # both kept their names: as before
+    ({"name": "sonarr-a"}, []),  # sonarr-a removed as sonarr-b took its name, or its address: asked again, as on Save
+    ({"url": "http://a:8989"}, []),
+    # an address no Sonarr has picks none: the name alone counts, as with no list sent
+    ({"url": "http://elsewhere:8989"}, [{"sonarr-b": "http://u:pwB@p:2"}]),
+    ({"name": "sonarr-c", "url": "http://elsewhere:8989"}, [])])
+def test_checking_a_series_never_puts_back_another_sonarrs_proxy_credentials(tmp_path, monkeypatch, change, got):
+    web = reloaded_web(tmp_path, monkeypatch)
+    config = web.read_config()
+    web.write_config({**config, "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+                      "settings": {**config["settings"], "sonarrs": [{"name": "sonarr-a", "url": "http://a:8989"},
+                                                                     {"name": "sonarr-b", "url": "http://b:8989"}]},
+                      "series": {1: {"service": "X", "title": "t", "sonarrs": {"sonarr-a": {"options": {"--proxy": "http://u:pwA@p:2"}},
+                                                                               "sonarr-b": {"options": {"--proxy": "http://u:pwB@p:2"}}}}}})
+    page = web.public_config(web.read_config())
+    sonarrs, show = page["settings"]["sonarrs"], page["series"][1]
+    if change:
+        moved = {**sonarrs[1], **change}
+        sonarrs, show = [moved], {**show, "sonarrs": {moved["name"]: show["sonarrs"]["sonarr-b"]}}
+    body = {"show": show, "seriesId": 10, "tvdbId": 1, "title": "Show", "sonarrs": [{"name": i["name"], "url": i["url"]} for i in sonarrs]}
+    status, text, probed = probe_with_saved(web, monkeypatch, body)
+    assert probed == got
+    if got:
+        assert status == 200, text
+    else:
+        assert (status, text) == (400, "Type the proxy's credentials of --proxy again")
 
 
 def test_a_new_password_or_logging_out_others_forgets_every_push_device(tmp_path, monkeypatch):

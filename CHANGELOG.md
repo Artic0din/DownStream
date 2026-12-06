@@ -167,6 +167,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Check and Test this series no longer ask for a proxy's credentials again after you rename a Sonarr.** If a
+  series set a proxy with a username and password for another Sonarr's copies, renaming that Sonarr in Settings made
+  Check and Test this series refuse until you typed the credentials again. They now use the saved ones, as Save does.
+  (#563)
 - **Upgrades drops the finds of a series deleted from Sonarr.** They stayed listed until the next upgrades check, and
   Select all, Replace failed for every find with a Sonarr error. Load the list again and they're gone, and Replace of
   the rest goes ahead. (#571)
