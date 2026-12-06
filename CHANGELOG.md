@@ -192,7 +192,9 @@ Every change worth knowing, newest first. The format follows
   on an unchanged ladder are not asked again early. The first check after updating asks every episode once. (#505)
 - **An Upgrades check asks again after a series moves to another service or title page.** An episode's last answer
   was kept for Ask again after even when its series had moved since, so Upgrades could list a better copy found on the
-  old service, and Replace then asked the new one for it. The next check now asks the new service or page. (#572)
+  old service, and Replace then asked the new one for it. The next check now asks the new service or page. It also asks
+  again after Per service moves the service to another Unshackle, or the series' numbering changes. While the new
+  service cannot be asked, the old service's find is no longer listed. (#572)
 - **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
   proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
   saved credentials, as downloads do. (#474)

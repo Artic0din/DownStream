@@ -8895,6 +8895,69 @@ def test_a_kept_upgrade_answer_is_asked_again_once_its_series_moves_to_another_s
     assert check() == [("A", "u")]
 
 
+def upgrade_series_on(tmp_path, monkeypatch, tracks):
+    """One series on service A, its S01E01 an AVC 1080p file (step 2 of HEVC, then AVC), listed by tracks(show, request)."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    hevc, avc = {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080}, {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: A, title: t, ladder: L}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [hevc, avc]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}})
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [
+        {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": 70,
+         "episodeFile": {"id": 70, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}, "dateAdded": "2020-01-01T00:00:00Z"}}])
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {"service": show["service"], "title_id": show["title"], "wanted": [wanted]})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    monkeypatch.setattr(sync, "list_tracks", lambda show, config, request, ladder=None: tracks(show, request))
+    return web, config
+
+
+def test_a_kept_upgrade_answer_is_asked_again_once_its_service_moves_to_another_unshackle_or_its_numbering_changes(tmp_path, monkeypatch):
+    # #572 review: an answer was reused after Per service moved its service to another Unshackle, or after the series'
+    # numbering changed which episode the service is asked for
+    asked = []
+    web, config = upgrade_series_on(tmp_path, monkeypatch, lambda show, request: asked.append(request["wanted"]) or [])
+
+    def check() -> list:
+        asked.clear()
+        web.scan_upgrades()
+        return asked
+    assert check() == [["S01E01"]]
+    assert check() == []
+    config["service_defaults"] = {"A": {"backend": "other"}}  # A downloads with another Unshackle now
+    assert check() == [["S01E01"]]
+    assert check() == []
+    config["series"][1]["episode_offset"] = 1  # Sonarr's S01E01 is the service's S01E02
+    assert check() == [["S01E02"]]
+    assert check() == []
+
+
+def test_a_failed_upgrade_check_keeps_a_find_only_from_where_its_series_is_asked_now(tmp_path, monkeypatch):
+    # #572 review: a find stays while its own service can't be asked; one from the service the series moved from is not
+    # listed while the new service fails
+    down = set()
+
+    def tracks(show, request):
+        if show["service"] in down:
+            raise web.UnshackleError(f"{show['service']} is down")
+        return [{"title": {"season": 1, "number": 1}, "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}]}]
+    web, config = upgrade_series_on(tmp_path, monkeypatch, tracks)
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "upgrade_recheck_days", 0)  # each check asks again
+    listed = lambda: [i["episodeId"] for i in web.read_json(web.upgrades_file(""), {})["items"]]  # noqa: E731
+    assert web.scan_upgrades() is True and listed() == [1]
+    down.add("A")
+    assert web.scan_upgrades() is False and listed() == [1]  # A down: its find stays
+    config["series"][1]["service"] = "B"
+    down.add("B")
+    assert web.scan_upgrades() is False and listed() == []  # moved to B, B down: A's find is not B's
+
+
 def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates_the_full_check(tmp_path, monkeypatch):
     # #525: a download between the full check and a check of one series hid what that series' check found; and a
     # series checked before any full check dated the full check, so the scheduled one waited upgrade_check_days
