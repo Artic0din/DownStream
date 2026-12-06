@@ -1,7 +1,8 @@
 """An answer that arrives after its screen was left draws nothing and says nothing (LATE in app.js, #513).
 
 One case for each route in app.js's ROUTES, read from the file: a route added there is a case here. Every request
-the screen makes on opening is held, the page leaves for another screen, then they are answered.
+the screen makes on opening is held, the page leaves for another screen, then they are answered: each as the server
+answers it, and again each as a failure (a 500).
 """
 import re
 from pathlib import Path
@@ -32,7 +33,10 @@ def sample(pattern: str) -> str:
     return hash
 
 
-CASES = [pytest.param(sample(pattern), file, id=sample(pattern)) for pattern, file in ROUTES]
+XFAIL = {("#/series", "failed"): "#545", ("#/series/900001", "failed"): "#546"}  # (hash, answer): the issue that fixes it
+CASES = [pytest.param(sample(pattern), file, answer, id=f"{sample(pattern)}-{answer}",
+                      marks=[pytest.mark.xfail(strict=True, reason=XFAIL[sample(pattern), answer])] if (sample(pattern), answer) in XFAIL else [])
+         for pattern, file in ROUTES for answer in ("answered", "failed")]
 
 # What the page has asked and been answered (its body read, or no answer at all), and its timers of 100 ms or less still
 # to run (say waits 50 ms): the test waits on these, not on a guess at how long a screen takes
@@ -95,8 +99,8 @@ def settled(page: Page) -> str:
     return last
 
 
-@pytest.mark.parametrize(("hash", "module"), CASES)
-def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, tmp_path, page, hash, module):
+@pytest.mark.parametrize(("hash", "module", "answer"), CASES)
+def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, tmp_path, page, hash, module, answer):
     elsewhere = next(h for h in ELSEWHERE if next(f for p, f in ROUTES if matches(p, h)) != module)
     server = downstream(configured(tmp_path))
     server.log_in(page)
@@ -125,7 +129,7 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
     settled(page)
     before = seen(page)
     for route in held:  # none held: a screen that asks nothing has nothing to answer late
-        route.continue_()
+        route.continue_() if answer == "answered" else route.fulfill(status=500, content_type="text/plain", body="Late failure")
     page.wait_for_function(IDLE)  # the answers in, what they led to asked and answered too, and anything said after them
     after = seen(page)
     assert after == before
