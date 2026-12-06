@@ -121,13 +121,14 @@ class FakeSonarr:
         self.stored: dict[str, bytes] = {}  # what reached the offsite WebDAV folder, by file name
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
         self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
+        self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
 
     def episodes(self, sid: int) -> list[dict]:
         return [{**e, "hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else e
                 for e in episodes(sid) + [e for e in self.added if e["seriesId"] == sid]]
 
     def series(self, sid: int) -> dict:
-        return series(sid, self.episodes(sid))  # its file count follows what was imported
+        return {**series(sid, self.episodes(sid)), **self.changed.get(sid, {})}  # its file count follows what was imported
 
     @staticmethod
     def file(e: dict) -> dict:
@@ -239,6 +240,8 @@ class FakeUnshackle:
         self.unsearchable: set[str] = set()  # services whose search finds nothing
         self.described: list[dict] | None = []  # the devices serve describes (GET /api/cdm/devices)
         self.tested: list[str] = []  # the devices serve was asked to test, then to reprovision, in order
+        self.remotes: list[str] = []  # its remote_services: a listing through one may wait on a login
+        self.logins: list[dict] = []  # remote logins waiting on the person: a listing waits until each prompt is answered
 
     def call(self, method: str, path: str, secret: str | None = None, **kwargs):
         """Unshackle.call, set on the class: its own self is not passed."""
@@ -249,7 +252,7 @@ class FakeUnshackle:
         if (method, path) == ("GET", "/api/services"):
             return {"services": SERVICES}
         if (method, path) == ("GET", "/api/config"):
-            return {"config": {"dl": {}, "cdm": {}}}
+            return {"config": {"dl": {}, "cdm": {}, **({"remote_services": self.remotes} if self.remotes else {})}}
         if (method, path) == ("GET", "/api/env/check"):
             return {"checks": [{"name": "ffmpeg", "installed": True, "required": True}, {"name": "dovi_tool", "installed": False, "required": False}]}
         if key == "dashboard" and secret == DASHBOARD_KEY:
@@ -260,7 +263,14 @@ class FakeUnshackle:
             self.maintenance.append(rest.removeprefix("jobs/"))
             return {"freed_bytes": FREED} if rest == "clear-temp" else {}
         if (method, path) == ("GET", "/api/remote/logins"):
-            return {"logins": []}
+            return {"logins": self.logins}
+        if method == "POST" and key == "remote" and rest.startswith("logins/") and rest.endswith("/input"):
+            login = next((lg for lg in self.logins if lg["id"] == rest.split("/")[1]), None)
+            if login is None:
+                raise self.error(404, "no such login")
+            self.answers.append(body.get("response"))
+            login["prompt"] = None
+            return {}
         if (method, path) == ("GET", "/api/cdm/devices") and self.described is not None:  # None: an Unshackle without the route
             return {"devices": self.described}
         if (method, path) == ("POST", "/api/cdm/devices/test"):
@@ -277,6 +287,9 @@ class FakeUnshackle:
             return {"results": [{"id": url.rsplit("/", 1)[1], "title": title, "url": url, "type": "series"}
                                 for _, _, title, url, _ in SERIES if body.get("query", "").lower() in title.lower()]}
         if (method, path) == ("POST", "/api/list-titles"):
+            end = time.monotonic() + 10
+            while any(lg.get("prompt") for lg in self.logins) and time.monotonic() < end:  # the remote's login, then the listing
+                time.sleep(0.05)
             title, season = next(((t, s) for _, _, t, url, s in SERIES if body.get("title_id") in (url, url.rsplit("/", 1)[1])),
                                  (None, None))
             if title is None:

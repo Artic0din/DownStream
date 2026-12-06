@@ -4356,7 +4356,8 @@ def check_remote_logins() -> None:
             service = lg.get("service") or "The service"
             sonarr_sync.notify(read_config()["notifications"], "warning", f"{service} asks you something",
                                f"{lg['prompt']}\nAnswer in DownStream, for the remote server {lg.get('remote')}.",
-                               action={"kind": "input", "id": f"rl-{lid}", "text": lg["prompt"], "service": service, "login": lid})
+                               action={"kind": "input", "id": f"rl-{lid}", "text": lg["prompt"], "service": service, "login": lid,
+                                       "remote": str(lg.get("remote") or "")})  # the series screens name the server asking
     for lid in [k for k in told_logins if k not in asking]:
         told_logins.pop(lid)
         sonarr_sync.inbox_resolve(f"rl-{lid}")

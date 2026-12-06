@@ -59,6 +59,13 @@ export async function ask(ids, { sonarr = '', retry = false, replace = false } =
 // art: a clearlogo is drawn for a dark stage, so where there is none the name is written
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
+// Held for its episode order (sync.py order_changed): numbering of its own, set for another order than Sonarr numbers it in now
+const NUMBERING = ['season_map', 'season_offset', 'season_offset_from', 'episode_offset', 'episode_map'];
+export const held = (s, u = S.config.series[s.tvdbId]) => !!u?.sonarr_order && (s.order || 'official') !== u.sonarr_order
+  && NUMBERING.some(k => u[k] && (typeof u[k] !== 'object' || Object.keys(u[k]).length));
+const proper = n => n === n.toUpperCase() ? n : n[0].toLowerCase() + n.slice(1);  // DVD stays, Aired reads as aired
+export const orderName = (s, t) => s.orders?.[t] ? `${proper(s.orders[t])} order` : t === 'official' ? 'aired order' : `${t} order`;
+export const unmonitored = s => s.monitored === false;  // the sync takes none of its episodes (sync.py)
 export const amb = s => s.fanart || s.poster ? `<div class="amb" aria-hidden="true">${img(s.fanart || s.poster)}</div>` : '';
 /* ---------- Drawing ---------- */
 const drawn = new WeakMap();  // each slot's markup: a live change redraws only the slots it changed, keeping focus in them
@@ -104,6 +111,8 @@ function tileState(s, cards) {
   const mine = cards.filter(c => c.tvdbId === s.tvdbId), run = mine.find(running);
   if (mine.some(c => c.prompt)) return { flag: ['warn', 'ask', 'Question'] };
   if (S.health[s.tvdbId]) return { flag: ['bad', 'bang', 'Failing'] };
+  if (held(s)) return { flag: ['warn', 'pause', 'Held'] };
+  if (unmonitored(s)) return { flag: ['neutral', 'pause', 'Unmonitored'] };
   if (run) return { line: progress(run), sub: `Downloading · ${pct(progress(run))}` };
   if (mine.some(c => !queued(c))) return { line: 100, sub: 'Finishing' };
   if (mine.some(c => c.paused)) return { flag: ['neutral', 'pause', 'Paused'] };
@@ -111,7 +120,7 @@ function tileState(s, cards) {
 }
 // Its status shows once: a flag on the poster, or the line under it; else when its next episode comes, or where from
 function tile(s, cards) {
-  const u = S.config.series[s.tvdbId], st = u ? tileState(s, cards) : {}, r = release(s.tvdbId, s.nextAiring), n = u && s.missing;
+  const u = S.config.series[s.tvdbId], st = u ? tileState(s, cards) : {}, r = release(s.tvdbId, s.nextAiring), n = u && !unmonitored(s) && s.missing;
   const sub = st.sub || (upcoming(r) ? soon(r) : u ? svc(u.service) : s.network || '');
   const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', ');
   return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster" aria-hidden="true">${img(s.poster)}`
@@ -122,10 +131,13 @@ function tile(s, cards) {
     ${s.poster ? `<div class="name ell" aria-hidden="true">${esc(s.title)}</div>` : ''}<span class="sr">${esc(name)}</span>
     <div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
-// The feature: a question waiting, else a download running, else the next episode to come, of a managed series
+// The feature: a question waiting, else a series held for its episode order, else a download running, else the next
+// episode to come, of a managed series
 function pick(cards) {
   const of = c => S.config.series[c.tvdbId] && S.series.find(s => s.tvdbId === c.tvdbId);
-  const c = cards.find(c => c.prompt && of(c)) || cards.find(c => running(c) && of(c));
+  const asking = cards.find(c => c.prompt && of(c)), hold = S.series.find(s => held(s));
+  if (!asking && hold) return { kind: 'held', s: hold };
+  const c = asking || cards.find(c => running(c) && of(c));
   if (c) return { kind: c.prompt ? 'ask' : 'run', s: of(c), c };
   const s = S.series.filter(s => S.config.series[s.tvdbId] && upcoming(release(s.tvdbId, s.nextAiring)))
     .sort((a, b) => a.nextAiring.localeCompare(b.nextAiring))[0];
@@ -133,15 +145,18 @@ function pick(cards) {
 }
 function feature({ kind, s, c }, next) {
   const status = kind === 'ask' ? `<span class="status warn">${glyph('warn', 'ask')}Needs Your Answer</span>`
+    : kind === 'held' ? `<span class="status warn">${glyph('warn', 'pause')}New Episodes Held</span>`
     : kind === 'run' ? `<span class="status">${glyph('', 'down')}Downloading · <span class="num">${pct(progress(c))}</span></span>`
     : `<span class="status">${glyph('', 'clock')}New Episode ${esc(soon(release(s.tvdbId, s.nextAiring)))}</span>`;
   const e = next?.tvdb === s.tvdbId && next.e;
-  const meta = c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}` : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
+  const meta = kind === 'held' ? `Sonarr now numbers it in ${esc(orderName(s, s.order))}`
+    : c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}` : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
   return `<section class="stage card feature" aria-labelledby="ft-h"><div class="in">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy">${status}${logo(s, 'h2', s.fanart)}${meta ? `<div class="meta">${meta}</div>` : ''}
     ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
     ${kind === 'ask' ? '<a class="btn primary" href="#/downloads">Answer</a>' : ''}
-    <a class="btn ${kind === 'ask' ? '' : 'primary'}" href="#/series/${s.tvdbId}">Open Series</a></div></div></div></section>`;
+    <a class="btn ${kind === 'ask' ? '' : 'primary'}" href="#/series/${s.tvdbId}">${kind === 'held' ? 'Check Numbering' : 'Open Series'}</a>
+    </div></div></div></section>`;
 }
 const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search')}<input type="search" aria-label="Search Series" placeholder="Search"
   autocomplete="off" spellcheck="false"></form>`;
