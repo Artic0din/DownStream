@@ -4994,6 +4994,12 @@ class Missing(Exception):
 
 class Kept(Exception):
     """Sonarr keeps the file it has: the download is no better."""
+    heading = "Not better"
+
+
+class FileChanged(Kept):
+    """Sonarr keeps the file it has: it is not the one the Replace was checked against (#570)."""
+    heading = "Not replaced"
 
 
 # A Sonarr busy importing or moving big files answers its reads late: 43 s for the series list during a batch import.
@@ -5072,6 +5078,11 @@ def import_episode(ep: dict, out: Path, replace: bool = False) -> None:
     # One import at a time per Sonarr: several big files moved at once make it answer too late (by mj23au, #10);
     # the downloads still run side by side
     with IMPORT_LOCKS.setdefault(sonarr_url(), threading.Lock()):
+        # Replace from an upgrade find: Sonarr's file looked at again after any wait for this lock, just before the import
+        if replace and (checked := ep.get("checkedFileId")):
+            now = sonarr_get(f"episode/{ep['id']}")
+            if now.get("hasFile") and now.get("episodeFileId") != checked:
+                raise FileChanged("Sonarr imported another file for this episode while the replacement downloaded")
         old_file = ep.get("episodeFileId") if ep.get("hasFile") else None
         for round_ in (1, 2):  # once more when Sonarr said it imported but moved nothing (by mj23au, #10)
             for attempt in range(1, IMPORT_ASKS + 1):
@@ -5440,7 +5451,10 @@ def main(episode_ids: list[int] | None = None, replace: bool = False, kind: str 
                 raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} in Settings › Connections › Sonarr first")
             with on_instance(inst):
                 episodes = chosen_episodes(episode_ids)
-                if batch and job_store().get_job(batch):
+                if batch and (record := job_store().get_job(batch)):
+                    checked = record.request.effective_options.get("episode_file_ids") or {}
+                    for ep in episodes:  # Replace from upgrade finds: the file each was checked against, again on import (#570)
+                        ep["checkedFileId"] = checked.get(str(ep["id"]))
                     by_id = {ep["id"]: ep for ep in episodes}
                     episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
                     for episode_id in dict.fromkeys(episode_ids):
@@ -5877,9 +5891,9 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
         except Kept as e:
             # Deliberate: the library keeps its better (or equal) file; ours waits in the downloads folder.
             run.say(f"{label}: not imported, the library keeps its file: {e}")
-            run.finish("kept", f"Not better: {e}", f"The download waits in {seen_by('sonarr_downloads', out)}")
+            run.finish("kept", f"{e.heading}: {e}", f"The download waits in {seen_by('sonarr_downloads', out)}")
             notify_series(show, settings, "warning", f"Kept the existing file: {label}",
-                   f"Not better: {e}.\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.", batch=batch)
+                   f"{e.heading}: {e}.\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.", batch=batch)
             return
         except (RuntimeError, subprocess.CalledProcessError, requests.RequestException) as e:
             # The files stay in the downloads folder: nothing is imported, nothing is downloaded again.
