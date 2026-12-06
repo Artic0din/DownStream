@@ -560,7 +560,7 @@ export function render(root, { tvdb, view }) {
   state().then(() => {
     const s = S.series.find(s => s.tvdbId === +tvdb), u = s && S.config.series[tvdb];
     if (!root.isConnected) return;
-    if (!s) return paint(root, failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
+    if (!s) return mine === turn && paint(root, failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
     (!u || view === 'setup' ? setUp : view === 'episodes' ? episodes : detail)(root, s, u, watch);
   }, e => mine === turn && paint(root, loadFailed(e)));
   return () => stops.forEach(stop => stop());
