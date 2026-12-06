@@ -8,17 +8,21 @@ from pathlib import Path
 
 import pytest
 
+from conftest import SCHEDULER_SIGN_IN_WORDS
+
 ROOT = Path(__file__).resolve().parents[1]
 TAGS = sorted(path.parent.name for path in ROOT.glob("*/__init__.py"))
 PROVIDER_HTTP_CALLS = {"request", "poll_request", "raise_if_outage", "classify_error", "provider_request"}
 # DSNP/bootstrap.py is a standalone terminal command, not a hook Unshackle calls, so it may print.
 TERMINAL_COMMANDS = {Path("DSNP/bootstrap.py")}
-# DownStream's LOGIN pattern (Unshacklarr unshacklarr/sync.py): matching text asks the user to sign in again.
-DOWNSTREAM_LOGIN = re.compile(
-    r"\b40[13]\b|unauthori[sz]ed|forbidden|not logged|\blog ?in(?![a-z])|\bsign ?in(?![a-z])|cookie|expired|session|"
-    r"invalid token|access token|credential|authenticat",
-    re.IGNORECASE,
+REPO_DOCS = (
+    ROOT / "AGENTS.md",
+    ROOT / "CLAUDE.md",
+    ROOT / "README.md",
+    ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
 )
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
+BACKTICK_PATH_RE = re.compile(r"`((?:docs|reference|tests|\.github|[A-Z]{2,})/[A-Za-z0-9_./-]+)`")
 
 
 def parse(path: Path) -> ast.Module:
@@ -122,7 +126,7 @@ def test_outage_text_avoids_downstream_sign_in_words(path: Path) -> None:
             texts = [string_text(keyword.value) for keyword in node.keywords if keyword.arg in {"service", "operation"}]
         else:
             continue
-        offending += [f"{node.lineno}: {text}" for text in texts if DOWNSTREAM_LOGIN.search(text)]
+        offending += [f"{node.lineno}: {text}" for text in texts if SCHEDULER_SIGN_IN_WORDS.search(text)]
     assert offending == [], "DownStream would ask the user to sign in again instead of retrying the outage"
 
 
@@ -176,3 +180,19 @@ def test_readme_auth_and_cdm_table_matches_adapters() -> None:
         if rows[tag] != expected:
             drift.append(f"{tag}: README={rows[tag]} code={expected}")
     assert drift == [], "README Authentication and CDM table drifted from adapter code"
+
+
+@pytest.mark.parametrize("doc", REPO_DOCS, ids=lambda path: str(path.relative_to(ROOT)))
+def test_repo_docs_reference_existing_paths(doc: Path) -> None:
+    text = doc.read_text(encoding="utf-8")
+    missing: list[str] = []
+    for target in MARKDOWN_LINK_RE.findall(text):
+        if target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        rel = target.split("#", 1)[0]
+        if rel and not (doc.parent / rel).exists():
+            missing.append(rel)
+    for rel in BACKTICK_PATH_RE.findall(text):
+        if not (ROOT / rel.rstrip("/")).exists():
+            missing.append(rel)
+    assert missing == [], f"{doc.relative_to(ROOT)} references missing repository paths: {missing}"

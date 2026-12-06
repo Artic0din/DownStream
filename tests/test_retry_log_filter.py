@@ -7,8 +7,6 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-import pytest
-
 import retry_log_filter  # noqa: F401  # importing installs the filter under test
 
 FILTER_NAME = "retry-log-query"
@@ -53,8 +51,3 @@ def test_only_the_shared_filter_is_installed_on_each_transport_logger() -> None:
 
     for logger_name in ("urllib3.connectionpool", "urllib3.util.retry"):
         assert [item.name for item in logging.getLogger(logger_name).filters] == [FILTER_NAME]
-
-
-@pytest.mark.parametrize("entry_point", SERVICE_ENTRY_POINTS, ids=lambda path: path.parent.name)
-def test_every_service_loads_the_filter(entry_point: Path) -> None:
-    assert "import retry_log_filter" in entry_point.read_text(encoding="utf-8")

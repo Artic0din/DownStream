@@ -84,7 +84,7 @@ def provider_requests(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 # Unshacklarr's sign-in matcher (LOGIN in unshacklarr/sync.py): an error with one of these words asks for a new sign-in.
-_SCHEDULER_SIGN_IN_WORDS = re.compile(
+SCHEDULER_SIGN_IN_WORDS = re.compile(
     r"\b40[13]\b|unauthori[sz]ed|forbidden|not logged|\blog ?in(?![a-z])|\bsign ?in(?![a-z])|cookie|expired|session|"
     r"invalid token|access token|credential|authenticat",
     re.IGNORECASE,
@@ -99,7 +99,7 @@ def assert_retryable_outage() -> Callable[[BaseException], None]:
         classified = categorize_exception(error)
         assert classified.error_code != APIErrorCode.AUTH_FAILED
         assert classified.retryable
-        assert not _SCHEDULER_SIGN_IN_WORDS.search(str(error))
+        assert not SCHEDULER_SIGN_IN_WORDS.search(str(error))
 
     return check
 
@@ -108,7 +108,7 @@ def assert_retryable_outage() -> Callable[[BaseException], None]:
 def assert_not_login_failure() -> Callable[[BaseException], None]:
     def check(error: BaseException) -> None:
         assert categorize_exception(error).error_code != APIErrorCode.AUTH_FAILED
-        assert not _SCHEDULER_SIGN_IN_WORDS.search(str(error))
+        assert not SCHEDULER_SIGN_IN_WORDS.search(str(error))
 
     return check
 
@@ -116,7 +116,7 @@ def assert_not_login_failure() -> Callable[[BaseException], None]:
 @pytest.fixture
 def assert_scheduler_login_failure() -> Callable[[BaseException], None]:
     def check(error: BaseException) -> None:
-        assert _SCHEDULER_SIGN_IN_WORDS.search(str(error))
+        assert SCHEDULER_SIGN_IN_WORDS.search(str(error))
 
     return check
 

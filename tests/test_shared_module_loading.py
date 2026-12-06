@@ -18,7 +18,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVICE_TAG = "SEVEN"
-SHARED_MODULES = ("session_files", "provider_http", "payloads")
+SHARED_MODULES = tuple(sorted(path.stem for path in REPO_ROOT.glob("*.py") if path.stem != "conftest"))
 SHARED_MODULE = "session_files"
 
 # Runs inside the clean interpreter: configure the services directory the way conftest.py does,
@@ -65,9 +65,10 @@ def scratch_services_dir(
         ignore=shutil.ignore_patterns("tests", "__pycache__"),
     )
     # The service imports these other shared modules on its own; they are not the module under test.
-    for helper_module in ("retry_log_filter.py", "session_files.py", "provider_http.py", "payloads.py"):
-        if helper_module == f"{module_name}.py":
+    for helper_name in SHARED_MODULES:
+        if helper_name == module_name:
             continue
+        helper_module = f"{helper_name}.py"
         (services_dir / helper_module).write_text((REPO_ROOT / helper_module).read_text(encoding="utf-8"))
     entry = services_dir / SERVICE_TAG / "__init__.py"
     future_import = "from __future__ import annotations\n"

@@ -7,7 +7,7 @@ Fixes #NNN
 
 ## Documentation checked
 
-List the relevant pages from `reference/unshackle-docs/pages/` and the Unshackle fork commit the tests ran against.
+List the relevant repository docs or references checked and the Unshackle fork commit the tests ran against.
 
 ## Validation
 
