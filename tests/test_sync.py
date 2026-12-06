@@ -73,6 +73,30 @@ def test_a_sonarr_set_in_the_shell_stays_out_of_the_tests(tmp_path, monkeypatch)
     assert out.returncode == 0, out.stdout[-2000:]
 
 
+INSTALL_SONARR = "http://sonarr-of-this-machine.invalid"
+
+
+def test_importing_the_app_loads_no_install_of_this_machine():
+    from unshacklarr import sync  # as most tests do, with no data folder of their own
+    assert sync.SONARR != INSTALL_SONARR, f"the tests loaded {sync.CONFIG_FILE}"
+
+
+def test_an_install_on_this_machine_stays_out_of_the_tests(tmp_path, monkeypatch):
+    """Importing the app loads config.yaml from its data folder: under the tests, never this machine's install (#585)."""
+    for name in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    import unshacklarr.sync
+    install = unshacklarr.sync.default_data_dir()  # in the home just set, as this platform places it
+    install.mkdir(parents=True)
+    (install / "config.yaml").write_text(f"settings: {{sonarr_url: '{INSTALL_SONARR}'}}\n")
+    monkeypatch.delenv("UNSHACKLARR_DATA", raising=False)
+    monkeypatch.delenv("DOWNSTREAM_DATA", raising=False)
+    test = f"{__file__}::test_importing_the_app_loads_no_install_of_this_machine"
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test],
+                         env=dict(os.environ), capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout[-2000:]
+
+
 def episode(tvdb, season, number, title="Show", aired=None):
     aired = aired or days_ago(2)  # recent enough for the automatic sync, late enough for a warning
     return {
