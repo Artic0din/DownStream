@@ -800,6 +800,19 @@ def real_options(opts: dict, saved: dict) -> dict:
     return out
 
 
+def real_series(show: dict, before: dict | None, was: dict) -> None:
+    """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
+    Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
+    for level in OPTION_LEVELS:
+        show[level] = real_options(show.get(level), (before or {}).get(level))
+    if isinstance(show.get("fallback"), dict):
+        show["fallback"]["service_options"] = real_options(show["fallback"].get("service_options"), ((before or {}).get("fallback") or {}).get("service_options"))
+    for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
+        for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
+            if isinstance(per, dict) and level in per:
+                per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
+
+
 def real_config(body: dict, saved: dict) -> None:
     """What the browser sends back, its masked secrets replaced by the saved ones."""
     body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
@@ -823,15 +836,7 @@ def real_config(body: dict, saved: dict) -> None:
         elif old := by_url or by_name:
             was[name] = old.get("name")
     for key, show in (body.get("series") or {}).items():
-        before = saved["series"].get(int(key)) if str(key).isdigit() else None
-        for level in OPTION_LEVELS:
-            show[level] = real_options(show.get(level), (before or {}).get(level))
-        if isinstance(show.get("fallback"), dict):
-            show["fallback"]["service_options"] = real_options(show["fallback"].get("service_options"), ((before or {}).get("fallback") or {}).get("service_options"))
-        for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
-            for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
-                if isinstance(per, dict) and level in per:
-                    per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
+        real_series(show, saved["series"].get(int(key)) if str(key).isdigit() else None, was)
     notifications = body.get("notifications") or {}
     urls = [t["url"] for t in sonarr_sync.notification_targets(saved["notifications"])]
     for target in notifications.get("targets") or []:
@@ -5932,6 +5937,8 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
+    # the page holds a proxy's credentials masked: the saved series' are put back, as on save
+    real_series(show, read_config()["series"].get(int(body["tvdbId"])) if body.get("tvdbId") else None, {})
     show = {**show, "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()}}
     inst = None
     try:

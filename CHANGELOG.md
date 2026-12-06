@@ -164,6 +164,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
+  proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
+  saved credentials, as downloads do. (#474)
 - **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
   Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
   checking any series and is shown as stopped. (#507)
