@@ -135,6 +135,7 @@ class TitleSource(metaclass=ABCMeta):
     ANIME: bool = False
     METADATA_PROVIDER: str | None = None
     DAILY: bool = False
+    LICENSE_FIRST: bool = False
 
     ctx: click.Context
     log: logging.Logger

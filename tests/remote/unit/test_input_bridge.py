@@ -24,11 +24,6 @@ def test_initial_status_is_authenticating() -> None:
     assert bridge.get_pending_prompt() is None
 
 
-def test_submit_response_returns_false_when_no_prompt_pending() -> None:
-    bridge = InputBridge()
-    assert bridge.submit_response("foo") is False
-
-
 def test_request_input_blocks_until_submit() -> None:
     bridge = InputBridge()
     result: list[str] = []

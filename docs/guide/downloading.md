@@ -66,6 +66,9 @@ with `--skip-dl`.
 `--list` prints the tracks a title exposes and stops before selection. `--list-titles`
 prints every title the service returned and stops before `--wanted`/`--latest-episode`/`--latest-episodes`
 filtering. `--skip-dl` runs the licence step but skips the segment download.
+`--license-first` runs the licence step of every track of a title before any segment of that title downloads,
+so a failed licence stops the run before that title downloads data. The download then sends no second licence.
+A service can turn it on for every run with [`LICENSE_FIRST`](../reference/api/service.md).
 
 ## Choosing quality
 
@@ -324,7 +327,7 @@ unshackle dl -a AAC -ab 320 EXAMPLE 81234567
     A service can offer both a CD FLAC and a hi-res FLAC. The two have the same codec, so
     the bitrate is what separates them. Use `--list` to read the bitrates, then give `-ab`
     the one you want. When the service gives them, `--list` also shows the bit depth and
-    sample rate, such as "24-bit / 96 kHz".
+    sample rate of a song, such as "24-bit / 96 kHz". A movie or an episode does not show them.
 
 ## Languages
 
@@ -921,9 +924,9 @@ tracks from those URLs. If such an export does not give the title a language, `o
 value: select the languages with `-l` and `-vl`.
 
 Each exported track keeps the values that the service set on it, also when the import parses
-the manifest again: for example Atmos, the bit depth, the sample rate and the note at the end of
-its `--list` line. A track that the export does not hold shows only what the manifest gives. A
-song imports as a song, with its artist, album and track number. An export that an older
+the manifest again: for example Atmos, the note at the end of its `--list` line, and the bit
+depth and sample rate of a song. A track that the export does not hold shows only what the
+manifest gives. A song imports as a song, with its artist, album and track number. An export that an older
 unshackle wrote records a song as a movie. Its import then stops at the video selection, because
 a song has no video track. Export the song again.
 

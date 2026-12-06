@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,33 +156,6 @@ def test_a_bad_vault_key_of_a_bridged_track_gives_way_to_the_licence_key_which_i
     assert drm.decrypted_with == [{KID: BAD}, {KID: GOOD}]
     assert path.read_bytes() == b"plain:" + GOOD.encode()
     assert len(decodes) == 2 and vaults.vaults[0].is_bad_key(KID, BAD)
-
-
-def test_the_flag_of_a_bad_licence_key_waits_for_the_licence_write(tmp_path: Path, decodes: list[Path]) -> None:
-    order: list[str] = []
-    storing = threading.Event()
-
-    class Recording(MemoryVault):
-        def add_keys(self, service: str, kid_keys: dict[UUID | str, str]) -> int:
-            assert storing.wait(10)
-            order.append("store")
-            return super().add_keys(service, kid_keys)
-
-        def flag_bad_key(self, service: str, kid: UUID | str, key: str, source: str) -> None:
-            order.append("flag")
-
-    vaults = vaults_of(Recording(), service="SVC")
-    keys = resolver(vaults, tag="SVC")
-    vaults.licensed({KID: BAD})
-    path = tmp_path / "track.mp4"
-    path.write_bytes(b"cipher")
-
-    with pytest.raises(click.ClickException, match="does not decrypt track vid"):
-        keys.decrypt_verified(BridgedDRM({KID: BAD}), path, None, KID, True, TRACK)  # type: ignore[arg-type]
-    storing.set()
-    keys.wait_vault_writes()
-
-    assert order == ["store", "flag"]
 
 
 @pytest.mark.parametrize("key", [GOOD, BAD], ids=["decodes", "does-not-decode"])

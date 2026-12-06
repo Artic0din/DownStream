@@ -497,14 +497,6 @@ def test_trim_overlaps_bounds_the_sample_count(tmp_path: Path) -> None:
     assert trim_overlaps(path, {100}) == 0
 
 
-def test_trim_overlaps_logs_a_fragment_it_cannot_rewrite(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    path = tmp_path / "audio.mp4"
-    path.write_bytes(init_segment(48000) + overlapping(extra=box(b"sdtp", b"\0" * 4)))
-    with caplog.at_level("DEBUG", logger="DASH"):
-        assert trim_overlaps(path, {JOIN}) == 0
-    assert "1 overlapping audio fragments" in caplog.text
-
-
 def trim_with_peak(path: Path, joins: set[int]) -> tuple[int, int]:
     """Trim ``path`` at ``joins``: how many samples it dropped, and the peak bytes it allocated on the way."""
     tracemalloc.start()

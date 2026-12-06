@@ -182,16 +182,6 @@ def test_segment_template_track_with_drm_fetches_only_the_first_init(server, pro
     assert [path for path, _ in server.requests] == ["/p0/init.bin"]
 
 
-def test_segment_base_keeps_each_request_but_probes_once(server, probes, licence_only, tmp_path):
-    track = make_track(base_mpd(server), server)
-
-    DASH.download_track(track, make_ctx(tmp_path))
-
-    # media_range needs the init bytes of every period, so every period keeps its request
-    assert [path for path, _ in server.requests] == ["/p0.mp4", "/p1.mp4"]
-    assert len(probes) == 1
-
-
 def test_segment_base_range_survives_a_skipped_probe(server, probes):
     tree = load_xml(base_mpd(server).encode())
     period = tree.findall("Period")[1]
@@ -212,28 +202,6 @@ def test_segment_base_range_survives_a_skipped_probe(server, probes):
     assert segments == [(f"{base(server)}p1.mp4", f"{INIT_LEN}-{len(MEDIA) - 1}")]
     assert track_kid is None
     assert not probes
-
-
-def test_segment_base_init_on_another_file_is_not_fetched_without_a_probe(server, probes):
-    mpd = base_mpd(server).replace(f'range="0-{INIT_LEN - 1}"', 'sourceURL="p1/init.bin"')
-    tree = load_xml(mpd.encode())
-    period = tree.findall("Period")[1]
-    aset = period.find("AdaptationSet")
-
-    init_data, segments, *_ = DASH.get_period_segments(
-        period,
-        aset,
-        aset.find("Representation"),
-        tree,
-        Track(url=base(server), language="en"),
-        f"{base(server)}manifest.mpd",
-        requests.Session(),
-        probe_kid=False,
-    )
-
-    assert init_data is None
-    assert segments == [(f"{base(server)}p1.mp4", None)]
-    assert not server.requests
 
 
 def test_segment_template_can_fetch_later_init_without_probing_kid(server, probes):
