@@ -24,6 +24,7 @@ from requests.cookies import create_cookie
 from unshackle.core import login
 from unshackle.core.config import config
 from unshackle.core.session import RnetSession
+from unshackle.core.utils.firefox_cookie_extractor import LOCAL_STORAGE_DOMAIN
 
 HEADER = "# Netscape HTTP Cookie File\n"
 SAVES_PER_PROCESS = 100
@@ -531,3 +532,126 @@ def test_subsequent_save_after_initial_seed_does_not_reseed_removed_cookie(tmp_p
 
     baseline = login.save_cookies(file, session.cookies, baseline, False)
     assert _names(login.load_cookie_file(file)) == {"a": "1"}
+
+
+def _with_local_storage(jar: CookieJar, **values: str) -> CookieJar:
+    """``jar`` with a Firefox LocalStorage value for each of ``values``, as the extractor adds them."""
+    for name, value in values.items():
+        cookie: Cookie = create_cookie(
+            name, value, domain=LOCAL_STORAGE_DOMAIN, discard=True, rest={"origin": "https://www.example.com"}
+        )
+        jar.set_cookie(cookie)
+    return jar
+
+
+def _rows(file: Path) -> dict[tuple[str, str], str]:
+    return {(c.domain, c.name): c.value for c in login.load_cookie_file(file)}
+
+
+@pytest.mark.parametrize(
+    ("use_baseline", "seed"),
+    [
+        pytest.param(False, False, id="no-baseline"),
+        pytest.param(True, True, id="firefox-seed"),
+        pytest.param(True, False, id="later-save"),
+    ],
+)
+@SESSIONS
+def test_save_cookies_never_writes_a_local_storage_value(
+    tmp_path: Path, make_session: Callable[[], Any], use_baseline: bool, seed: bool
+) -> None:
+    file = tmp_path / "EXAMPLE.txt"
+    firefox = _with_local_storage(_jar(sid="ff"), token="ff-token")
+    session = make_session()
+    session.cookies.update(firefox)
+    session.cookies.update(_with_local_storage(_jar(sid="rotated"), token="rotated-token"))
+
+    login.save_cookies(file, session.cookies, login.snapshot_login_cookies(firefox) if use_baseline else None, seed)
+
+    assert _rows(file) == {(".example.com", "sid"): "rotated"}
+
+
+def test_a_save_drops_a_local_storage_row_an_earlier_save_wrote(tmp_path: Path) -> None:
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("sid", "old") + f"{LOCAL_STORAGE_DOMAIN}\tTRUE\t/\tFALSE\t0\ttoken\tleaked\n", "utf8")
+    session, baseline = _dl_session(requests.Session, file)
+
+    session.cookies.update(_with_local_storage(_jar(sid="NEW"), token="fresh"))
+    login.save_cookies(file, session.cookies, baseline)
+
+    assert _rows(file) == {(".example.com", "sid"): "NEW"}
+
+
+def test_a_sign_in_never_saves_a_local_storage_value(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1") + f"{LOCAL_STORAGE_DOMAIN}\tTRUE\t/\tFALSE\t0\ttoken\tleaked\n", "utf8")
+
+    login.save_login_cookies("EXAMPLE", None, _with_local_storage(_jar(session="NEW"), token="fresh"))
+
+    assert _rows(file) == {(".example.com", "a"): "1", (".example.com", "session"): "NEW"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_expiring_last_http_cookie_in_shared_symlink_preserves_profile_links(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Removing an emptied shared cookie file unlinks the resolved target and keeps profile symlinks intact."""
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    shared = tmp_path / "shared.txt"
+    shared.write_text(
+        HEADER + _row("sid", "old") + ".localstorage\tTRUE\t/\tFALSE\t0\tauth\tleaked\n",
+        "utf8",
+    )
+    (tmp_path / "EXAMPLE").mkdir()
+    home_link = tmp_path / "EXAMPLE" / "home.txt"
+    work_link = tmp_path / "EXAMPLE" / "work.txt"
+    home_link.symlink_to(shared)
+    work_link.symlink_to(shared)
+
+    class _ExpiredJar:
+        jar = CookieJar()
+        server_expired = {(".example.com", "/", "sid")}
+
+    login.save_login_cookies("EXAMPLE", "work", _ExpiredJar())
+
+    assert not shared.exists()
+    assert home_link.is_symlink()
+    assert work_link.is_symlink()
+    assert login.get_cookie_path("EXAMPLE", "home") is None
+    assert login.get_cookie_path("EXAMPLE", "work") is None
+
+    # A later sign-in reuses the preserved dangling symlink and recreates the shared target for both profiles.
+    login.save_login_cookies("EXAMPLE", "work", _jar(sid="FRESH"))
+    assert shared.exists()
+    assert _names(login.load_cookie_file(home_link)) == {"sid": "FRESH"}
+    assert _names(login.load_cookie_file(work_link)) == {"sid": "FRESH"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_named_profile_sign_in_does_not_revive_dangling_default_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Expiring a symlinked default file must not let a named profile without its own file overwrite default."""
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    shared_default = tmp_path / "default_shared.txt"
+    shared_default.write_text(HEADER + _row("sid", "default-old"), "utf8")
+    (tmp_path / "EXAMPLE").mkdir()
+    default_link = tmp_path / "EXAMPLE" / "default.txt"
+    default_link.symlink_to(shared_default)
+
+    class _ExpiredJar:
+        jar = CookieJar()
+        server_expired = {(".example.com", "/", "sid")}
+
+    login.save_login_cookies("EXAMPLE", None, _ExpiredJar())
+    assert not shared_default.exists()
+    assert default_link.is_symlink()
+
+    # Signing in as `work` (which has no cookie file) must write EXAMPLE/work.txt, not revive default_shared.txt.
+    login.save_login_cookies("EXAMPLE", "work", _jar(sid="WORK_ONLY"))
+    assert not shared_default.exists()
+    assert login.get_cookie_path("EXAMPLE", None) is None
+    work_file = tmp_path / "EXAMPLE" / "work.txt"
+    assert work_file.exists()
+    assert _names(login.load_cookie_file(work_file)) == {"sid": "WORK_ONLY"}
