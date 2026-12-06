@@ -8492,11 +8492,6 @@ def test_two_upgrade_checks_sent_together_start_one_scan(tmp_path, monkeypatch):
     scans = []
     monkeypatch.setattr(web, "scan_upgrades", lambda name="", only=None: scans.append((name, only)))
     read_body = web.json_object
-
-    async def slow_body(request):  # a body still arriving: the other request is handled meanwhile
-        await asyncio.sleep(0.05)
-        return await read_body(request)
-    monkeypatch.setattr(web, "json_object", slow_body)
     web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
 
     async def go():
@@ -8504,6 +8499,15 @@ def test_two_upgrade_checks_sent_together_start_one_scan(tmp_path, monkeypatch):
             h = {"X-Unshackle": "1"}
             refused = (await client.post("/api/upgrades/check", data="[", headers=h)).status
             assert not web.upgrade_scan["running"]  # a refused check claims nothing
+            arrived, both_in = [], asyncio.Event()
+
+            async def met_body(request):  # each body read ends once both requests are at theirs: both are handled
+                arrived.append(request)
+                if len(arrived) == 2:
+                    both_in.set()
+                await asyncio.wait_for(both_in.wait(), 5)
+                return await read_body(request)
+            monkeypatch.setattr(web, "json_object", met_body)
             both = await asyncio.gather(*[client.post("/api/upgrades/check", json={}, headers=h) for _ in range(2)])
             return refused, sorted(r.status for r in both), [await r.text() for r in both]
 
