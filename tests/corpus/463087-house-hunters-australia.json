@@ -7,7 +7,6 @@
  },
  "tmdb_key": true,
  "country": "AU",
- "known_bug_titles": "10's \"S1 Ep. 1 - \" ahead of each title is not dropped, so its English titles are taken for another language than Sonarr's (#530)",
  "inputs": {
   "service": [
    {

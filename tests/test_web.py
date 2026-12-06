@@ -4018,6 +4018,17 @@ def test_tvdbs_own_titles_in_your_language_match_a_service_that_numbers_nothing(
     assert web.usable_title("Été à Tokyo") == "ete a tokyo" and web.usable_title("Ranma ½") != ""
 
 
+def test_tens_season_and_episode_ahead_of_each_title_is_dropped():
+    from unshacklarr.web import usable_title
+    # House Hunters Australia on 10: "S1 Ep. 1 - " ahead of each title, and "and" where Sonarr writes "&" (#530)
+    assert usable_title("S1 Ep. 1 - Bronte and Billy") == usable_title("Bronte & Billy") == "bronte and billy"
+    assert usable_title("S12 Ep. 104 - Toyah and Brett") == "toyah and brett"
+    assert usable_title("S1 Ep. 10 - Mark and Jo") == usable_title("Mark & Jo") == usable_title("Mark&Jo") == "mark and jo"
+    assert usable_title("S1 Ep. 1") == "s1 ep 1"  # nothing after it: kept
+    assert usable_title("Ep 1 Bronte and Billy") == usable_title("Episode 1 Bronte and Billy") == "bronte and billy"
+    assert usable_title("Sea Change") == "sea change" and usable_title("S Club 7") == "s club 7"
+
+
 def test_a_series_network_says_its_country(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
     import unshacklarr.sync

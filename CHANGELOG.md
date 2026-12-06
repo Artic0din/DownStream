@@ -161,6 +161,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **10's English episode titles are no longer taken for another language.** 10 starts each title with "S1 Ep. 1 - "
+  and writes "and" where Sonarr writes "&". The series page then hid Other title warnings and left Sonarr's own titles
+  out when matching episodes. The prefix is now dropped and "&" read as "and" before titles are compared. (#530)
 - **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
   Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
   checking any series and is shown as stopped. (#507)
