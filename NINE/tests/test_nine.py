@@ -610,7 +610,7 @@ def test_failed_playback_does_not_replace_cached_chapters() -> None:
 
     with (
         patch("NINE.DASH.from_url", side_effect=ValueError("invalid manifest")),
-        pytest.raises(ValueError, match="invalid manifest"),
+        pytest.raises(ValueError, match="9Now returned an invalid DASH manifest"),
     ):
         service.get_tracks(title)
 

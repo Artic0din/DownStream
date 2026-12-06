@@ -28,6 +28,7 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapter, Chapters, Tracks, Video
 
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
+from provider_http import load_manifest, manifest_tracks
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore
 
@@ -534,12 +535,12 @@ class STAN(Service):
         title_data["playback"] = media
 
         # videoUrl is already a usable DASH URL, so this path skips the Android TV manifest proxy.
-        manifest = DASH.from_url(manifest_url, session=self.session)
+        manifest = load_manifest(DASH, manifest_url, session=self.session, service="Stan")
         self._unwrap_nested_widevine_pssh(manifest.manifest)
         language = self._audio_language(title_data)
         if title.language is None and language:
             title.language = Language.get(language)
-        tracks = manifest.to_tracks(language=title.language or "en")
+        tracks = manifest_tracks(manifest, service="Stan", language=title.language or "en", kind="DASH")
         for track in tracks:
             track.data["stan_playback"] = media
         if self.drm_system == "widevine":

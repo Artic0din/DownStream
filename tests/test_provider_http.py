@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import requests
+from unshackle.core.manifests import MissingLanguageError
 from unshackle.core.session import MaxRetriesError
 
 from provider_http import (
@@ -13,6 +14,9 @@ from provider_http import (
     ProviderTransportError,
     ProviderUnavailableError,
     clone_session,
+    load_manifest,
+    load_manifest_tracks,
+    manifest_tracks,
     poll_request,
     raise_if_outage,
     request,
@@ -372,3 +376,86 @@ def test_classify_error_treats_transient_http_errors_as_retryable_outage(
     assert str(classified) == f"Demo show catalogue is temporarily unavailable (HTTP {status_code})"
     assert_retryable_outage(classified)
     assert poll_request(RequestOnlySession(error), "GET", SECRET_URL, service="Demo", operation="pairing poll") is None
+
+
+@pytest.mark.parametrize("stage", ["from_url", "to_tracks"])
+@pytest.mark.parametrize("parser_error", [ValueError, SyntaxError])
+def test_load_manifest_tracks_redacts_parser_errors_without_chaining(
+    parser_error: type[Exception],
+    stage: str,
+) -> None:
+    class FakeManifest:
+        def to_tracks(self, *, language: object) -> object:
+            raise parser_error(f"cannot parse {SECRET_URL} for {language}")
+
+    class DASH:
+        @staticmethod
+        def from_url(*, url: str, session: object) -> FakeManifest:
+            if stage == "from_url":
+                raise parser_error(f"cannot parse {url}")
+            return FakeManifest()
+
+    with pytest.raises(
+        ValueError, match=rf"^Demo returned an invalid DASH manifest \({parser_error.__name__}\)$"
+    ) as raised:
+        load_manifest_tracks(DASH, SECRET_URL, session=object(), service="Demo", language="en")
+
+    assert "super-secret-token" not in str(raised.value)
+    assert "auth.example.test" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_load_manifest_classifies_transport_errors_without_leaking_url(
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
+    class HLS:
+        @staticmethod
+        def from_url(*, url: str, session: object) -> object:
+            raise requests.ConnectionError(f"GET {url} failed")
+
+    with pytest.raises(ProviderUnavailableError, match="Demo HLS manifest request") as raised:
+        load_manifest(HLS, SECRET_URL, session=object(), service="Demo")
+
+    assert "super-secret-token" not in str(raised.value)
+    assert "auth.example.test" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert_retryable_outage(raised.value)
+
+
+def test_manifest_tracks_preserves_missing_language_error() -> None:
+    class FakeManifest:
+        def to_tracks(self, *, language: object) -> object:
+            raise MissingLanguageError("fallback language required")
+
+    with pytest.raises(MissingLanguageError, match="fallback language required"):
+        manifest_tracks(FakeManifest(), service="Demo", language=None, kind="DASH")
+
+
+def test_load_manifest_classifies_attached_http_status_on_connection_error(
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
+    class DASH:
+        @staticmethod
+        def from_url(*, url: str, session: object) -> object:
+            raise requests.ConnectionError(f"GET {url} failed", response=StubResponse(404))
+
+    with pytest.raises(ProviderTransportError, match=r"^Demo DASH manifest request failed \(HTTP 404\)$") as refused:
+        load_manifest(DASH, SECRET_URL, session=object(), service="Demo")
+
+    assert "super-secret-token" not in str(refused.value)
+    assert refused.value.retryable is False
+
+    class DASHOutage:
+        @staticmethod
+        def from_url(*, url: str, session: object) -> object:
+            raise requests.ConnectionError(f"GET {url} failed", response=StubResponse(503))
+
+    with pytest.raises(
+        ProviderUnavailableError, match=r"^Demo DASH manifest request is temporarily unavailable \(HTTP 503\)$"
+    ) as outage:
+        load_manifest(DASHOutage, SECRET_URL, session=object(), service="Demo", kind="DASH")
+
+    assert "super-secret-token" not in str(outage.value)
+    assert_retryable_outage(outage.value)

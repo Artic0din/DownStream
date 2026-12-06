@@ -28,7 +28,13 @@ from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Title
 from unshackle.core.tracks import Chapters, Tracks
 
 from payloads import JsonObject, PayloadValidator, jwt_expiry, optional_https_url, make_search_result, with_artwork
-from provider_http import ProviderRequestError, clone_session, request as provider_request
+from provider_http import (
+    ProviderRequestError,
+    clone_session,
+    load_manifest,
+    manifest_tracks,
+    request as provider_request,
+)
 import retry_log_filter  # noqa: F401
 from session_files import (
     SessionFileBusyError as _SessionFileBusyError,
@@ -790,7 +796,7 @@ class BINGE(Service):
 
             title_data = require_object(title.data, "title data")
             title_data["playback"] = playback
-            manifest = DASH.from_url(manifest_url, session=self.session, timeout=30)
+            manifest = load_manifest(DASH, manifest_url, session=self.session, service="Binge", timeout=30)
             parsed_url = urlsplit(manifest.url)
             query = [
                 (name, value)
@@ -800,7 +806,7 @@ class BINGE(Service):
             manifest.url = urlunsplit(parsed_url._replace(query=urlencode(query)))
             title.language = self._manifest_language(manifest)
             # An ambiguous manifest keeps explicit language selection working, and marks no track as original.
-            tracks = manifest.to_tracks(language=title.language or "en")
+            tracks = manifest_tracks(manifest, service="Binge", language=title.language or "en", kind="DASH")
             if title.language is None:
                 for track in tracks:
                     track.is_original_lang = False

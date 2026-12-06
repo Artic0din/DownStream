@@ -882,7 +882,9 @@ def test_get_tracks_rejects_non_https_provider_urls() -> None:
         service.get_tracks(SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en")))
 
 
-def test_manifest_transport_error_does_not_leak_the_signed_query() -> None:
+def test_manifest_transport_error_does_not_leak_the_signed_query(
+    assert_retryable_outage: Callable[[BaseException], None],
+) -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
@@ -896,12 +898,14 @@ def test_manifest_transport_error_does_not_leak_the_signed_query() -> None:
     transport_error = RequestsConnectionError("GET https://cdn.example.test/primary.mpd?sig=fake-signature failed")
 
     with patch("HMAX.DASH.from_url", side_effect=transport_error):
-        with pytest.raises(ValueError, match="HBO Max manifest request failed") as raised:
+        with pytest.raises(ProviderUnavailableError, match="HBO Max DASH manifest request") as raised:
             service.get_tracks(title)
 
     assert "fake-signature" not in str(raised.value)
+    assert "cdn.example.test" not in str(raised.value)
     assert raised.value.__cause__ is None
-    assert raised.value.__suppress_context__
+    assert raised.value.__context__ is None
+    assert_retryable_outage(raised.value)
 
 
 @pytest.mark.parametrize("stage", ["from_url", "to_tracks"])

@@ -879,7 +879,7 @@ def test_get_tracks_uses_clear_hls_when_the_run_has_no_widevine_cdm(cdm: object)
     ):
         service.get_tracks(dash_title(dash_streams()))
 
-    assert hls_from_url.call_args.args[0].startswith("https://media.example.test/master.m3u8?hdnea=")
+    assert hls_from_url.call_args.kwargs["url"].startswith("https://media.example.test/master.m3u8?hdnea=")
 
 
 @pytest.mark.parametrize(
@@ -928,7 +928,7 @@ def test_get_tracks_uses_avc_dash_when_the_hevc_group_lists_no_manifest() -> Non
     ):
         service.get_tracks(dash_title(streams))
 
-    assert from_url.call_args.args[0] == f"{DASH_BASE}/mpegdash/1080.mpd"
+    assert from_url.call_args.kwargs["url"] == f"{DASH_BASE}/mpegdash/1080.mpd"
 
 
 @pytest.mark.parametrize(
@@ -948,7 +948,7 @@ def test_get_tracks_uses_the_first_well_formed_dash_group(group: str, value: obj
     with patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)) as from_url:
         service.get_tracks(dash_title(streams))
 
-    assert from_url.call_args.args[0] == expected_url
+    assert from_url.call_args.kwargs["url"] == expected_url
 
 
 def test_get_tracks_uses_avc_dash_when_only_avc_is_requested() -> None:
@@ -958,7 +958,7 @@ def test_get_tracks_uses_avc_dash_when_only_avc_is_requested() -> None:
     with patch.object(aubc_module.DASH, "from_url", return_value=fake_dash(1080)) as from_url:
         service.get_tracks(dash_title(dash_streams()))
 
-    assert from_url.call_args.args[0] == f"{DASH_BASE}/mpegdash/1080.mpd"
+    assert from_url.call_args.kwargs["url"] == f"{DASH_BASE}/mpegdash/1080.mpd"
 
 
 @pytest.mark.parametrize(
@@ -1030,7 +1030,7 @@ def test_get_tracks_falls_back_to_clear_hls_when_protected_dash_fails(failure: s
     ):
         service.get_tracks(dash_title(dash_streams()))
 
-    assert hls_from_url.call_args.args[0].startswith("https://media.example.test/master.m3u8?hdnea=")
+    assert hls_from_url.call_args.kwargs["url"].startswith("https://media.example.test/master.m3u8?hdnea=")
 
 
 def test_get_tracks_logs_the_dash_fallback_without_the_signed_manifest_url() -> None:
@@ -1110,7 +1110,7 @@ def test_dash_only_invalid_url_is_classified_as_a_transport_failure() -> None:
     ):
         service.get_tracks(dash_title(streams))
 
-    assert from_url.call_args.args[0] == signed_url
+    assert from_url.call_args.kwargs["url"] == signed_url
     assert "secret-token" not in str(raised.value)
     assert "stream.mpd" not in str(raised.value)
     assert raised.value.__cause__ is None

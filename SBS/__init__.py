@@ -15,7 +15,7 @@ import click
 from langcodes import Language
 
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
-from provider_http import ProviderUnavailableError, request as provider_request
+from provider_http import ProviderUnavailableError, load_manifest_tracks, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -567,7 +567,9 @@ class SBS(Service):
 
         manifest_url = self._https_url(provider.get("url"), "manifest")
         # unk, not None: the HLS parser can fail on the und fallback for an unknown language.
-        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language or "unk")
+        tracks = load_manifest_tracks(
+            HLS, manifest_url, session=self.session, service="SBS", language=title.language or "unk"
+        )
 
         for raw_track in require_list(provider.get("textTracks"), "text tracks"):
             text_track = require_object(raw_track, "text track")
@@ -619,7 +621,9 @@ class SBS(Service):
         )
         response.raise_for_status()
         manifest_url = self._https_url(require_object(response.json(), "DAI stream").get("stream_manifest"), "manifest")
-        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language or "unk")
+        tracks = load_manifest_tracks(
+            HLS, manifest_url, session=self.session, service="SBS", language=title.language or "unk"
+        )
         for track in tracks:
             track.OnSegmentFilter = _is_dai_ad_segment
         return tracks

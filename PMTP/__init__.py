@@ -30,7 +30,7 @@ from payloads import (
     service_default,
     with_artwork,
 )
-from provider_http import ProviderRequestError, clone_session
+from provider_http import ProviderRequestError, ProviderTransportError, clone_session, load_manifest_tracks
 from session_files import SessionStore, ensure_user_present
 
 from .catalogue import (
@@ -721,21 +721,26 @@ class PMTP(Service):
         manifest_error = None
         try:
             if raw_url.endswith(".mpd") or "mpd" in raw_url.lower():
-                dash_manifest = DASH.from_url(url=raw_url, session=self.session)
-                tracks = dash_manifest.to_tracks(language=title.language)
+                tracks = load_manifest_tracks(
+                    DASH, raw_url, session=self.session, service="Paramount+", language=title.language, kind="DASH"
+                )
             elif raw_url.endswith(".m3u8") or "m3u8" in raw_url.lower():
-                hls_manifest = HLS.from_url(url=raw_url, session=self.session)
-                tracks = hls_manifest.to_tracks(language=title.language)
+                tracks = load_manifest_tracks(
+                    HLS, raw_url, session=self.session, service="Paramount+", language=title.language, kind="HLS"
+                )
             else:
                 self._fail(" - Unsupported manifest type (not DASH or HLS).")
-        except requests.exceptions.InvalidURL:
-            manifest_error = " - Manifest URL is malformed; cannot fetch tracks."
-        except requests.RequestException as exc:
-            manifest_error = f" - Manifest request failed ({type(exc).__name__}); cannot fetch tracks."
-        except (ValueError, SyntaxError) as exc:
-            manifest_error = f" - Manifest is invalid ({type(exc).__name__}); cannot fetch tracks."
+        except ProviderTransportError as exc:
+            if "(InvalidURL)" in str(exc):
+                manifest_error = " - Manifest URL is malformed; cannot fetch tracks."
+            else:
+                manifest_error = f" - Manifest request failed ({exc}); cannot fetch tracks."
+        except ProviderRequestError as exc:
+            manifest_error = f" - Manifest request failed ({exc}); cannot fetch tracks."
+        except ValueError as exc:
+            manifest_error = f" - Manifest is invalid ({exc}); cannot fetch tracks."
         if manifest_error:
-            # Fail outside the except handler so a raw signed URL never chains via __context__.
+            # Fail outside the except handler so nothing chains via __context__.
             self._fail(manifest_error)
 
         if not tracks.videos and not tracks.audio:

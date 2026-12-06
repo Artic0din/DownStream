@@ -31,6 +31,7 @@ from payloads import (
     make_search_result,
     with_artwork,
 )
+from provider_http import load_manifest_tracks
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore
 
@@ -594,7 +595,9 @@ class DSNP(Service):
             message="Disney+ returned invalid manifest URL",
         )
         self._playback[str(title.id)] = playback
-        tracks = HLS.from_url(manifest_url, session=self.session).to_tracks(language=title.language)
+        tracks = load_manifest_tracks(
+            HLS, manifest_url, session=self.session, service="Disney+", language=title.language
+        )
         for track in tracks:
             track.OnSegmentFilter = _is_dub_card_segment
         self._align_title_language(title, tracks)

@@ -2477,7 +2477,7 @@ def test_failed_get_tracks_preserves_existing_cue_points(monkeypatch: pytest.Mon
     title.data["cue_points"] = existing
 
     monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: (_ for _ in ()).throw(ValueError("bad manifest")))
-    with pytest.raises(ValueError, match="bad manifest"):
+    with pytest.raises(ValueError, match="7plus returned an invalid DASH manifest"):
         service.get_tracks(title)
 
     assert title.data["cue_points"] == existing

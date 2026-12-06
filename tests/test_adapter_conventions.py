@@ -12,7 +12,16 @@ from conftest import SCHEDULER_SIGN_IN_WORDS
 
 ROOT = Path(__file__).resolve().parents[1]
 TAGS = sorted(path.parent.name for path in ROOT.glob("*/__init__.py"))
-PROVIDER_HTTP_CALLS = {"request", "poll_request", "raise_if_outage", "classify_error", "provider_request"}
+PROVIDER_HTTP_CALLS = {
+    "request",
+    "poll_request",
+    "raise_if_outage",
+    "classify_error",
+    "provider_request",
+    "load_manifest",
+    "manifest_tracks",
+    "load_manifest_tracks",
+}
 # DSNP/bootstrap.py is a standalone terminal command, not a hook Unshackle calls, so it may print.
 TERMINAL_COMMANDS = {Path("DSNP/bootstrap.py")}
 REPO_DOCS = (
@@ -201,3 +210,17 @@ def test_repo_docs_reference_existing_paths(doc: Path) -> None:
         if not (ROOT / rel.rstrip("/")).exists():
             missing.append(rel)
     assert missing == [], f"{doc.relative_to(ROOT)} references missing repository paths: {missing}"
+
+
+@pytest.mark.parametrize("tag", TAGS)
+def test_adapters_load_manifests_through_provider_http(tag: str) -> None:
+    direct = [
+        f"{path.name}:{node.lineno} {ast.unparse(node.func)}()"
+        for path in adapter_modules(tag)
+        for node in ast.walk(parse(path))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "from_url"
+    ]
+    assert direct == [], (
+        "use provider_http.load_manifest or provider_http.load_manifest_tracks so signed manifest URLs "
+        "stay out of transport and parser errors"
+    )

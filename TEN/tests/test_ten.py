@@ -1279,10 +1279,12 @@ def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     expected_tracks = Tracks()
     expected_tracks.add(video)
 
+    expected_session = session
+
     class FakeHLS:
         @classmethod
-        def from_url(cls, url: str, used_session: FakeSession) -> FakeHLS:
-            assert (url, used_session) == (manifest_url, session)
+        def from_url(cls, url: str, session: FakeSession) -> FakeHLS:
+            assert (url, session) == (manifest_url, expected_session)
             return cls()
 
         def to_tracks(self, language: str) -> Tracks:
@@ -1337,7 +1339,8 @@ def test_tracks_repairs_a_rejected_playback_session(monkeypatch: pytest.MonkeyPa
 
     class FakeHLS:
         @classmethod
-        def from_url(cls, _url: str, _session: FakeSession) -> FakeHLS:
+        def from_url(cls, url: str, session: FakeSession) -> FakeHLS:
+            del url, session
             return cls()
 
         def to_tracks(self, language: str) -> Tracks:

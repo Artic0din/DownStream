@@ -28,7 +28,14 @@ from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
 from .pairing import DevicePairing, LinkedAccount
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
-from provider_http import ProviderRequestError, classify_error, request as provider_request
+from provider_http import (
+    ProviderRequestError,
+    classify_error,
+    load_manifest,
+    load_manifest_tracks,
+    manifest_tracks,
+    request as provider_request,
+)
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -507,15 +514,10 @@ class AUBC(Service):
         dash_error: BaseException | None = None
         try:
             tracks = self.dash_tracks(stream_groups, title.id, language)
-        except (requests.RequestException, ProviderRequestError, ValueError, SyntaxError) as error:
+        except (ProviderRequestError, ValueError) as error:
             if not {"hls-latest", "hls"} & stream_groups.keys():
-                dash_error = (
-                    classify_error(error, service="ABC iview", operation="DASH manifest request")
-                    if isinstance(error, requests.RequestException)
-                    else error
-                )
+                dash_error = error
             else:
-                # Transport and parser errors can quote the signed manifest URL; only Molt's own errors are already redacted.
                 reason = error if isinstance(error, ProviderRequestError) else type(error).__name__
                 self.log.warning(f"ABC iview protected DASH is unavailable, using clear HLS: {reason}")
             tracks = None
@@ -576,16 +578,8 @@ class AUBC(Service):
         )
         if manifest_url is None:
             raise ValueError("ABC iview returned no DASH manifest")
-        invalid_manifest = False
-        try:
-            manifest = DASH.from_url(manifest_url, session=self.session)
-            tracks = manifest.to_tracks(language=language)
-        except requests.RequestException:
-            raise
-        except (ValueError, SyntaxError):
-            invalid_manifest = True
-        if invalid_manifest:
-            raise ValueError("ABC iview returned an invalid DASH manifest") from None
+        manifest = load_manifest(DASH, manifest_url, session=self.session, service="ABC iview")
+        tracks = manifest_tracks(manifest, service="ABC iview", language=language, kind="DASH")
         if quality == "720" and urlsplit(manifest_url).path.endswith("/720.mpd"):
             tracks = self.probe_1080(manifest_url, manifest, language) or tracks
         # Fetched here only so a refused key falls back to HLS; it expires in about a minute.
@@ -597,9 +591,9 @@ class AUBC(Service):
         parsed = urlsplit(url_720)
         url_1080 = urlunsplit(parsed._replace(path=parsed.path.removesuffix("720.mpd") + "1080.mpd"))
         try:
-            manifest = DASH.from_url(url_1080, session=self.session)
-            tracks = manifest.to_tracks(language=language)
-        except (requests.RequestException, ValueError, SyntaxError):
+            manifest = load_manifest(DASH, url_1080, session=self.session, service="ABC iview")
+            tracks = manifest_tracks(manifest, service="ABC iview", language=language, kind="DASH")
+        except (ProviderRequestError, ValueError):
             return None
         duration = manifest.manifest.get("mediaPresentationDuration")
         if duration is None or duration != manifest_720.manifest.get("mediaPresentationDuration"):
@@ -629,7 +623,9 @@ class AUBC(Service):
             raise ValueError("ABC iview returned no HLS manifest")
 
         signed_manifest_url = self.sign_manifest_url(manifest_url, house_number)
-        return HLS.from_url(signed_manifest_url, session=self.session).to_tracks(language=language)
+        return load_manifest_tracks(
+            HLS, signed_manifest_url, session=self.session, service="ABC iview", language=language
+        )
 
     def drm_customdata(self, house_number: str) -> str:
         # The JWT carries only the client ID: a paired account identifier changes neither it nor the key.

@@ -36,7 +36,7 @@ from payloads import (
     make_search_result,
     with_artwork,
 )
-from provider_http import request as provider_request
+from provider_http import load_manifest_tracks, request as provider_request
 import retry_log_filter  # noqa: F401
 
 
@@ -720,7 +720,9 @@ class ATVP(Service):
                 "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
                 "is_external": True,
             }
-        tracks = HLS.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        tracks = load_manifest_tracks(
+            HLS, manifest_url, session=self.session, service="Apple TV+", language=title.language
+        )
         for audio in tracks.audio:
             # Before CDN grouping: rate-less stereo groups would otherwise collapse into one alternate set.
             audio.bitrate = audio.bitrate or self._group_bitrate(audio)

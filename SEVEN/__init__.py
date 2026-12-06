@@ -26,7 +26,7 @@ from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Tracks
 from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, make_search_result, with_artwork
-from provider_http import request as provider_request
+from provider_http import load_manifest_tracks, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -582,17 +582,24 @@ class SEVEN(Service):
             self._playready_license_url = pr_url
             if dash_source.get("key_systems") is not None and self.drm_system == "widevine" and wv_url is None:
                 raise ValueError("7plus returned invalid Widevine key system")
-            tracks = DASH.from_url(
+            tracks = load_manifest_tracks(
+                DASH,
                 require_string(dash_source.get("src"), "DASH source URL"),
                 session=self.session,
-            ).to_tracks(language=title.language or "en")
+                service="7plus",
+                language=title.language or "en",
+            )
             # Keep signed licence URLs on the service instance (never in track.data/title.data)
             # so remote Unshackle clients cannot read raw licence tickets from serialized tracks.
             by_title = self.__dict__.setdefault("_license_urls_by_title", {})
             by_title[str(title.id)] = {"widevine": wv_url, "playready": pr_url}
         elif hls_url:
-            tracks = HLS.from_url(self.disable_ad_rule(hls_url), session=self.session).to_tracks(
-                language=title.language or "en"
+            tracks = load_manifest_tracks(
+                HLS,
+                self.disable_ad_rule(hls_url),
+                session=self.session,
+                service="7plus",
+                language=title.language or "en",
             )
         else:
             raise ValueError("7plus returned no DASH or HLS source")

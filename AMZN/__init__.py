@@ -23,7 +23,7 @@ from urllib.parse import urljoin, urlsplit
 import click
 from langcodes import Language
 from langcodes.tag_parser import LanguageTagError
-from requests import RequestException, Response, Session
+from requests import Response, Session
 from requests.adapters import HTTPAdapter
 from requests.cookies import create_cookie
 
@@ -36,7 +36,12 @@ from payloads import (
     service_default,
     with_artwork,
 )
-from provider_http import classify_error, clone_session, raise_if_outage, request as provider_request
+from provider_http import (
+    clone_session,
+    load_manifest,
+    manifest_tracks,
+    request as provider_request,
+)
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -47,7 +52,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
-from unshackle.core.session import MaxRetriesError, TimeoutHTTPAdapter
+from unshackle.core.session import TimeoutHTTPAdapter
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
 
@@ -1398,30 +1403,15 @@ class AMZN(Service):
         return playback_urls, session_handoff_token
 
     def _living_room_manifest(self, manifest_url: str) -> DASH:
-        # Classify manifest failures through provider_http so exceptions never leak PVExchangeV1 signed URLs.
         if self._tv_http is None:
             raise RuntimeError("Amazon paired TV playback is unavailable")
-        transport_failure: RuntimeError | None = None
-        response_failure: Response | None = None
-        try:
-            return DASH.from_url(
-                url=manifest_url,
-                session=self._tv_http,
-                timeout=TV_REQUEST_TIMEOUT_SECONDS,
-            )
-        except (RequestException, MaxRetriesError) as error:
-            response = getattr(error, "response", None)
-            if isinstance(response, Response):
-                response_failure = response
-            else:
-                transport_failure = classify_error(error, service="Amazon", operation="manifest request")
-
-        if transport_failure is not None:
-            raise transport_failure
-        if response_failure is None:
-            raise RuntimeError("Amazon manifest request failed")
-        raise_if_outage(response_failure, service="Amazon", operation="manifest request")
-        raise RuntimeError(f"Amazon manifest request failed (HTTP {response_failure.status_code})")
+        return load_manifest(
+            DASH,
+            manifest_url,
+            session=self._tv_http,
+            service="Amazon",
+            timeout=TV_REQUEST_TIMEOUT_SECONDS,
+        )
 
     def get_tracks(self, title: Title_T) -> Tracks:
         response, envelope = self._request_playback(title)
@@ -1445,12 +1435,12 @@ class AMZN(Service):
         dash = (
             self._living_room_manifest(manifest_url)
             if playback_family == "living_room"
-            else DASH.from_url(url=manifest_url, session=self.session)
+            else load_manifest(DASH, manifest_url, session=self.session, service="Amazon")
         )
         title.language = (
             title.language or self._default_audio_language(playback_urls) or self._manifest_audio_language(dash)
         )
-        tracks = dash.to_tracks(language=title.language)
+        tracks = manifest_tracks(dash, service="Amazon", language=title.language, kind="DASH")
         for track in tracks:
             track_data = require_object(track.data, "track data")
             amzn_data = require_object(track_data.setdefault("amzn", {}), "Amazon track data")

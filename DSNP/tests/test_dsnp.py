@@ -1977,7 +1977,7 @@ def test_playback_chapters_and_widevine_license() -> None:
         tracks = service.get_tracks(title)
 
     assert isinstance(tracks, Tracks)
-    from_url.assert_called_once_with(manifest_url, session=session)
+    from_url.assert_called_once_with(url=manifest_url, session=session)
     assert session.calls[0][2]["headers"]["Authorization"] == "Bearer test-session"
     assert "Authorization" not in session.headers
     assert (

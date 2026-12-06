@@ -28,7 +28,7 @@ from unshackle.core.tracks import Chapter, Chapters, Subtitle, Tracks
 
 from payloads import JsonObject, PayloadValidator, optional_https_url, make_search_result, with_artwork
 import retry_log_filter  # noqa: F401
-from provider_http import clone_session
+from provider_http import clone_session, load_manifest_tracks
 from session_files import SessionStore, ensure_user_present
 
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
@@ -531,7 +531,7 @@ class NINE(Service):
                 details = self._mapping(raw_details, f"{system} DRM data")
                 self._license_urls[system] = self._https_url(details.get("license_url"), f"{system} licence")
 
-        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language)
+        tracks = load_manifest_tracks(DASH, manifest_url, session=self.session, service="9Now", language=title.language)
         text_tracks = playback.get("text_tracks", [])
         if not isinstance(text_tracks, list):
             raise ValueError("9Now text tracks are invalid")

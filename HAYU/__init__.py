@@ -38,6 +38,7 @@ from payloads import (
     make_search_result,
     with_artwork,
 )
+from provider_http import load_manifest_tracks
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -590,7 +591,9 @@ class HAYU(Service):
             raise ValueError("Hayu playback request failed") from None
         self._complete_cookie_playback_recovery()
         # The parser needs a fallback for unlabelled video; "unk" preserves the absence of evidence.
-        tracks = DASH.from_url(url=manifest_url, session=self.session).to_tracks(language=title.language or "unk")
+        tracks = load_manifest_tracks(
+            DASH, manifest_url, session=self.session, service="Hayu", language=title.language or "unk"
+        )
         inferred = bool(title_data.get("language_inferred"))
         for track in tracks:
             relabelled = (

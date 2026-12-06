@@ -12,7 +12,7 @@ import click
 from requests import HTTPError, RequestException
 
 from payloads import PayloadValidator, optional_https_url, make_search_result, with_artwork
-from provider_http import ProviderUnavailableError, request as provider_request
+from provider_http import ProviderUnavailableError, load_manifest_tracks, request as provider_request
 import retry_log_filter  # noqa: F401
 from session_files import SessionStore, ensure_user_present
 
@@ -401,7 +401,9 @@ class TEN(Service):
         if not isinstance(manifest_url, str) or not manifest_url:
             raise ValueError("TEN DAI response did not include an HLS manifest")
 
-        tracks = HLS.from_url(manifest_url, self.session).to_tracks(language=ORIGINAL_LANGUAGE)
+        tracks = load_manifest_tracks(
+            HLS, manifest_url, session=self.session, service="10 Play", language=ORIGINAL_LANGUAGE
+        )
         # 10 Play muxes audio inside its HLS video variants, so each video track carries the audio language.
         for video in tracks.videos:
             video.data["audio_language"] = ORIGINAL_LANGUAGE

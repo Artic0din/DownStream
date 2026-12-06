@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import requests
+from unshackle.core.manifests import MissingLanguageError
 from unshackle.core.session import MaxRetriesError, failure_reason
 
 
@@ -24,6 +25,9 @@ __all__ = [
     "ProviderUnavailableError",
     "classify_error",
     "clone_session",
+    "load_manifest",
+    "load_manifest_tracks",
+    "manifest_tracks",
     "poll_request",
     "raise_if_outage",
     "request",
@@ -119,10 +123,10 @@ def classify_error(error: BaseException, *, service: str, operation: str) -> Pro
         return ProviderTransportError(f"{service} {operation} failed ({type(error).__name__})")
     if isinstance(error, MaxRetriesError) and _is_rnet_tls_failure(error):
         return ProviderTransportError(f"{service} {operation} failed (SSLError)")
-    if isinstance(error, requests.HTTPError):
+    if isinstance(error, requests.RequestException):
         response = getattr(error, "response", None)
         status_code = getattr(response, "status_code", None)
-        if isinstance(status_code, int):
+        if isinstance(status_code, int) and status_code >= 400:
             if status_code in _TRANSIENT_POLL_STATUSES or status_code >= 500:
                 return ProviderUnavailableError(
                     f"{service} {operation} is temporarily unavailable (HTTP {status_code})"
@@ -211,3 +215,76 @@ def clone_session(source: Any, *, headers: Mapping[str, str] | None = None) -> r
     if headers:
         cloned.headers.update(headers)
     return cloned
+
+
+def _manifest_kind(parser_or_manifest: Any, kind: str | None) -> str:
+    if kind is not None:
+        return kind
+    if isinstance(parser_or_manifest, type):
+        return parser_or_manifest.__name__
+    name = getattr(parser_or_manifest, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    return type(parser_or_manifest).__name__
+
+
+def load_manifest(
+    parser: Any,
+    url: str,
+    *,
+    session: Any,
+    service: str,
+    kind: str | None = None,
+    **kwargs: object,
+) -> Any:
+    """Fetch and parse a DASH or HLS manifest without leaking its signed URL in errors."""
+    manifest_kind = _manifest_kind(parser, kind)
+    transport_error: ProviderRequestError | None = None
+    parser_error_name: str | None = None
+    try:
+        return parser.from_url(url=url, session=session, **kwargs)
+    except (requests.RequestException, MaxRetriesError) as error:
+        transport_error = classify_error(error, service=service, operation=f"{manifest_kind} manifest request")
+    except (ValueError, SyntaxError) as error:
+        parser_error_name = type(error).__name__
+    # Raise outside the except block so neither __cause__ nor __context__ retains the signed URL.
+    if transport_error is not None:
+        raise transport_error
+    raise ValueError(f"{service} returned an invalid {manifest_kind} manifest ({parser_error_name})")
+
+
+def manifest_tracks(
+    manifest: Any,
+    *,
+    service: str,
+    language: Any,
+    kind: str | None = None,
+    **kwargs: object,
+) -> Any:
+    """Convert a parsed manifest to Tracks without leaking its signed URL in parser errors."""
+    manifest_kind = _manifest_kind(manifest, kind)
+    parser_error_name: str | None = None
+    try:
+        return manifest.to_tracks(language=language, **kwargs)
+    except MissingLanguageError:
+        raise
+    except (ValueError, SyntaxError) as error:
+        parser_error_name = type(error).__name__
+    # Raise outside the except block so the parser text, which can quote the signed URL, never chains.
+    raise ValueError(f"{service} returned an invalid {manifest_kind} manifest ({parser_error_name})")
+
+
+def load_manifest_tracks(
+    parser: Any,
+    url: str,
+    *,
+    session: Any,
+    service: str,
+    language: Any,
+    kind: str | None = None,
+    **kwargs: object,
+) -> Any:
+    """Fetch a DASH or HLS manifest and convert it to Tracks with URL-redacted errors."""
+    manifest_kind = _manifest_kind(parser, kind)
+    manifest = load_manifest(parser, url, session=session, service=service, kind=manifest_kind, **kwargs)
+    return manifest_tracks(manifest, service=service, language=language, kind=manifest_kind)
