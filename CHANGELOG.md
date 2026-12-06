@@ -28,6 +28,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- Added the Unshackle, unshackle.yaml and Backups screens to the new interface: jobs, upkeep, the log, tools and
+  features; the file's editor with its earlier versions; automatic, offsite and saved backups; and Settings' Sign Out
+  Other Devices. (#463)
 - Added direct film and episode downloads without Sonarr. Selected files stay in the requested downloads folder. (#417)
 - Added separate Widevine and PlayReady devices and a preferred DRM setting for default and per-service CDM routes. (#414)
 - Added the shared DevKit pull request check, which rejects non-conventional titles and commit messages, agent attribution and forbidden paths such as `node_modules`.

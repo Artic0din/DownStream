@@ -145,7 +145,7 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     expect(sidebar.get_by_role("img", name="DownStream", include_hidden=True)).to_have_count(1)  # the logo sits in it,
     expect(screen.get_by_role("navigation").get_by_role("img", name="DownStream")).to_have_count(0)  # unread: the sidebar's name says it
     nav(screen, "Settings").click()
-    screen.get_by_role("button", name="Sign Out").click()
+    screen.get_by_role("button", name="Sign Out", exact=True).click()
     expect(sign_in).to_be_visible()
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
