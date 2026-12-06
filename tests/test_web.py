@@ -2327,6 +2327,33 @@ def test_a_live_stream_still_signed_in_keeps_its_data_and_keep_alives(tmp_path, 
     assert ticked > 30 and not ended  # past several re-checks, still open
 
 
+def test_a_live_stream_marks_each_change_to_the_waiting_queue_which_its_cards_leave_out(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
+    waiting: dict = {}
+    monkeypatch.setattr(web.sonarr_sync, "waiting", waiting)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            events = [await next_event(stream)]
+            waiting["waiting-1004"] = {}  # queued in another tab behind a download: none starts or ends
+            events.append(await next_event(stream))
+            waiting.clear()  # taken out of the queue
+            events.append(await next_event(stream))
+            waiting["waiting-1004"] = {}
+            mark = events[1].split(b"\n")[0].removeprefix(b"id: ").decode()
+            back = await client.get("/api/runs/live", headers={"Last-Event-ID": mark})  # the browser back after a drop
+            fresh = await client.get("/api/runs/live")  # a new EventSource: no mark yet
+            return events + [await next_event(back), await next_event(fresh)], mark
+
+    events, mark = asyncio.run(go())
+    assert mark.isdigit()  # short: the browser sends it back on each reconnect
+    assert events == [b"data: []\n\n", f"id: {mark}\ndata: []\n\n".encode(), b"id: \ndata: []\n\n",
+                      b"data: []\n\n", f"id: {mark}\ndata: []\n\n".encode()]
+
+
 def test_a_live_stream_signed_in_by_the_proxy_stays_open_until_the_proxy_sign_in_goes(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
     web, _, ticks = live_stream_app(tmp_path, monkeypatch)

@@ -83,7 +83,8 @@ export const mux = c => String(c.live?.phase || '').startsWith('mux');
 export const running = c => !c.waiting && !c.prompt && c.step === 'downloading' && !mux(c);
 export const queued = c => c.waiting || c.step === 'queued';  // waiting its turn, or started and not yet downloading
 // The downloads going on, from the live stream, and those waiting their turn, which only /api/runs?live=1 lists: read when
-// the screen is drawn, and again whenever the stream's set of runs changes (a turn taken), not on each tick
+// the screen is drawn, and again whenever the stream's set of runs (a turn taken) or its mark of the queue changes (queued or
+// taken out in another tab), not on each tick
 export function liveRuns(fn) {
   // left: out of the queue at the last read, kept for one more until the stream lists its download (its turn came)
   let streamed = [], waiting = [], left = [], ids = null, polls = 0, again = 0;
@@ -98,11 +99,11 @@ export function liveRuns(fn) {
       left = waiting.filter(w => !now.some(c => c.id === w.id));
       waiting = now;
       tell();
-      more();  // taken out in another tab: unseen by the stream
+      more();  // one left: until the stream lists its download
     }, more);  // a read that failed: the next one
   };
-  const stop = live(cards => {
-    const now = cards.map(c => c.id).sort().join();
+  const stop = live((cards, queue) => {
+    const now = [queue, ...cards.map(c => c.id).sort()].join();
     streamed = cards;
     if (now !== ids) {
       ids = now;

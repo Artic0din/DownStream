@@ -7931,6 +7931,7 @@ async def runs_live(request):
                                            "X-Accel-Buffering": "no"})  # a reverse proxy must not hold it back
     await response.prepare(request)
     last, quiet, unchecked = None, 0.0, 0.0
+    queue = request.headers.get("Last-Event-ID", "")  # the queue's mark the browser has, which it sends back on reconnecting
     by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
     try:
         while True:
@@ -7940,9 +7941,14 @@ async def runs_live(request):
                 unchecked = 0.0
             live = await asyncio.to_thread(live_cards) if sonarr_sync.EpisodeRun.active else []  # idle: no thread
             data = json.dumps(live)
-            if data != last:
-                await response.write(f"data: {data}\n\n".encode())
-                last, quiet = data, 0.0
+            # The waiting queue, which the cards leave out, as the message's id: a page reads the queue again when it
+            # changes (an episode queued or taken out in another tab, #569). A checksum: short, for the browser to send back
+            ids = ",".join(sorted(sonarr_sync.waiting))
+            mark = str(zlib.crc32(ids.encode())) if ids else ""
+            if data != last or mark != queue:
+                head = f"id: {mark}\n" if mark != queue else ""
+                await response.write(f"{head}data: {data}\n\n".encode())
+                last, queue, quiet = data, mark, 0.0
             elif quiet >= 15:
                 await response.write(b": still here\n\n")  # keeps proxies from closing an idle stream
                 quiet = 0.0
