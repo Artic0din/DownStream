@@ -7292,13 +7292,14 @@ async def upgrades(request):
 
 async def upgrades_action(request):
     """Start a check (in the background: it takes a pause per episode), or stop the one going on."""
+    # the body first: no wait between the running test and its claim, else two checks sent together both run (#506)
+    body = await json_object(request) if request.match_info["action"] == "check" and request.can_read_body else {}
     if request.match_info["action"] == "stop":
         upgrade_scan["stop"] = True
     elif upgrade_scan["running"]:  # by mj23au: said, not dropped without a word (a scheduled check may have started)
         raise web.HTTPConflict(text=f"A check of {upgrade_scan.get('sonarr') or 'Sonarr'} is running"
                                     f"{': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''}. Try again once it ends.")
     else:
-        body = await json_object(request) if request.can_read_body else {}
         inst = sonarr_named(str(body.get("sonarr") or "")) if request.can_read_body else None
         listed = body.get("series") if isinstance(body.get("series"), list) else []
         only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses

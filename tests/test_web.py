@@ -8297,6 +8297,44 @@ def test_a_replaced_episode_leaves_upgrades_for_good_and_a_check_asked_while_one
     assert _raises(lambda: asyncio.run(web.upgrades_action(Req())), web.web.HTTPConflict)
 
 
+def test_two_upgrade_checks_sent_together_start_one_scan(tmp_path, monkeypatch):
+    # #506: each passed the running test, then waited on its body, then both claimed the check: two scans
+    import asyncio
+    import time
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    scans = []
+    monkeypatch.setattr(web, "scan_upgrades", lambda name="", only=None: scans.append((name, only)))
+    read_body = web.json_object
+
+    async def slow_body(request):  # a body still arriving: the other request is handled meanwhile
+        await asyncio.sleep(0.05)
+        return await read_body(request)
+    monkeypatch.setattr(web, "json_object", slow_body)
+    web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            h = {"X-Unshackle": "1"}
+            refused = (await client.post("/api/upgrades/check", data="[", headers=h)).status
+            assert not web.upgrade_scan["running"]  # a refused check claims nothing
+            both = await asyncio.gather(*[client.post("/api/upgrades/check", json={}, headers=h) for _ in range(2)])
+            return refused, sorted(r.status for r in both), [await r.text() for r in both]
+
+    refused, statuses, texts = asyncio.run(go())
+    assert refused == 400
+    assert statuses == [200, 409] and any("is running" in t for t in texts)
+    for _ in range(200):  # the scan runs in its own thread
+        if scans:
+            break
+        time.sleep(0.01)
+    assert scans == [("", set())]
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file
