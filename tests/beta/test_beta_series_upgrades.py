@@ -12,6 +12,7 @@ from beta_harness import NOW, SONARR_KEY, SONARR_URL, assert_accessible, checked
 
 SLOW = 5_000  # a running check is read again every 1.5 s
 BETTER = "720p AVC SDR → 1080p AVC SDR"
+SETTLED = "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 BUSY = "A check of Sonarr is running: The Long Field. Try again once it ends."
 
 
@@ -58,6 +59,7 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     screen.get_by_role("checkbox", name=re.compile("S01E03")).check()
     bar = screen.get_by_role("toolbar", name="Selection")
     expect(bar.get_by_role("status")).to_have_text("3 Selected")
+    screen.wait_for_function(SETTLED)  # Download's fill eased in: scanned mid-way, its contrast is the animation's
     assert_accessible(screen)
     bar.get_by_role("button", name="Download").click()
     expect(screen.locator("#live")).to_have_text("3 episodes queued")
@@ -132,3 +134,18 @@ def test_a_check_refused_says_why_under_missing(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Check for Upgrades").click()
     expect(screen.locator("main").get_by_text(BUSY)).to_be_visible()
     expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # to try again
+
+
+def test_another_sonarrs_check_of_the_same_title_is_not_shown(downstream, tmp_path, page):
+    server = opened(downstream, tmp_path, page, before=lambda server: server.web.upgrade_scan.update(
+        running=True, series="Harbor Lights", sonarr="4K"))
+    expect(page.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # its own Stop would stop the other Sonarr's
+    expect(page.get_by_text("Checking for Upgrades")).to_have_count(0)
+    server.web.upgrade_scan.update(running=False, series="", sonarr="")
+
+
+def test_a_full_check_with_nothing_to_better_counts_as_checked(downstream, tmp_path, page):
+    def full(server):  # a full check that listed no file of it: every file on its ladder's best step
+        server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "scanned": []}))
+    opened(downstream, tmp_path, page, before=full)
+    expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)

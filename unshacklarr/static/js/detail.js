@@ -82,18 +82,19 @@ const download = (asks, button, sent, done) => busy(button, 'Downloading', async
   return LATE;
 });
 // A series' upgrades (GET /api/upgrades?tvdb=: its finds, and whether a check covered it) and the check going on (GET
-// /api/upgrades scan, which only the whole list gives); fn draws them. Read again every 1.5 s while a check runs
+// /api/upgrades scan, which only the whole list gives); fn draws them. Read again every 1.5 s while a check runs, and after a
+// read that failed during one. The scan first: a check marks itself ended only once its finds are written (web.py scan_upgrades_in)
 function upgradesOf(root, s, fn) {
   const q = home(s).sonarr ? `sonarr=${encodeURIComponent(home(s).sonarr)}` : '';
-  let asked = 0, timer = 0;
+  let asked = 0, timer = 0, running = false;
   const read = () => {
     const mine = ++asked;
     clearTimeout(timer);
-    return Promise.all([api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`), api(`/api/upgrades${q && `?${q}`}`)]).then(([U, all]) => {
+    return api(`/api/upgrades${q && `?${q}`}`).then(all => api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`).then(U => [U, all])).then(([U, all]) => {
       if (mine !== asked || !root.isConnected) return;
       fn(U, all);
-      if (all.scan.running) timer = setTimeout(read, 1500);
-    }, () => {});  // not read: nothing drawn of them
+      if ((running = all.scan.running)) timer = setTimeout(read, 1500);
+    }, () => { if (running && mine === asked && root.isConnected) timer = setTimeout(read, 1500); });  // else nothing drawn of them
   };
   return read;
 }
@@ -125,7 +126,7 @@ const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'S
 /* ---------- Detail: what is missing, and where it comes from ---------- */
 function detail(root, s, u, watch) {
   const sent = new Set(), where = home(s);
-  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0, U = null, scan = null, ours = false;
+  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0, U = null, all = null, scan = null, ours = false;
   // as the server counts what is missing (web.py missing_of_managed): specials and episodes not monitored are not
   const missing = () => (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
   const idle = () => missing().filter(e => !trail(e, cards, sent));
@@ -155,18 +156,23 @@ function detail(root, s, u, watch) {
   // Its upgrades beside Missing: the check going on with Stop, how many (opening Episodes), Check for Upgrades when never
   // checked and it has a ladder, else nothing
   const up = () => {
-    if (scan?.running && (ours || scan.series === s.title)) return `<span class="sec-acts"><span class="status"><span class="spin" aria-hidden="true"></span>${
-      scan.stopping ? 'Stopping' : 'Checking for Upgrades'}</span><button class="btn sm" type="button" data-upstop ${scan.stopping ? 'disabled' : ''}>Stop</button></span>`;
+    // this Sonarr's check of it: by name, or the one asked from here before it names a series
+    if (scan?.running && scan.sonarr === where.sonarr && (scan.series === s.title || ours && !scan.series)) return `<span class="sec-acts">
+      <span class="status"><span class="spin" aria-hidden="true"></span>${scan.stopping ? 'Stopping' : 'Checking for Upgrades'}</span>
+      <button class="btn sm" type="button" data-upstop ${scan.stopping ? 'disabled' : ''}>Stop</button></span>`;
     const n = (U?.items || []).filter(i => !i.running && !sent.has(i.episodeId) && !cards.some(c => c.episodeId === i.episodeId)).length;
     if (n) return `<a class="jump" href="#/series/${s.tvdbId}/episodes">${plural(n, 'Upgrade', 'Upgrades')}${ic('chev')}</a>`;
-    return U && !U.scanned && !noLadder(s, u) ? '<button class="btn sm" type="button" data-upcheck>Check for Upgrades</button>' : '';
+    // never checked: not by its own check, nor a full check since it was set up (one with nothing to better leaves it unlisted)
+    const never = U && !U.scanned && (!all?.checked || (u.since || '') > all.checked);
+    return never && !noLadder(s, u) ? '<button class="btn sm" type="button" data-upcheck>Check for Upgrades</button>' : '';
   };
-  const upgrades = upgradesOf(root, s, (answer, all) => {
-    const ended = ours && !all.scan.running;  // a check asked from here: its end is said
-    U = answer, scan = all.scan, ours = ours && !ended;
+  const upgrades = upgradesOf(root, s, (answer, whole) => {
+    // a check asked from here: its end is said; stopped if it was seen stopping (the file's stopped may be an older check's)
+    const ended = ours && !whole.scan.running, stopped = scan?.stopping;
+    U = answer, all = whole, scan = whole.scan, ours = ours && !ended;
     fill(at('up'), up());
-    if (ended) say(all.stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
-      : all.errors ? 'Check incomplete' : 'No upgrades found');  // as Upgrades says it
+    if (ended) say(stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
+      : whole.errors ? 'Check incomplete' : 'No upgrades found');  // as Upgrades says it
   });
   const draw = () => {
     const rows = missing(), e = eps && nextEp(eps), r = e && release(s.tvdbId, e.airDateUtc);
