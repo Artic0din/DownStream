@@ -6637,13 +6637,7 @@ async def _download(request):
         raise web.HTTPBadRequest(text='"episodeFileIds" maps episode ids to the file id each was checked against')
     found_for = {int(k): v for k, v in found_for.items() if int(k) in ids}
 
-    def check_new_job() -> None:  # not for the same request again while its job is on (admit_download)
-        try:
-            why = on_sonarr(inst, file_changed, found_for)
-        except requests.RequestException as e:
-            raise web.HTTPBadGateway(text=sonarr_failure(e, sonarr_name)) from e
-        if why:
-            raise web.HTTPConflict(text=why, headers={"X-Admission-Code": "file_changed"})
+    def check_new_job() -> None:
         if why := on_sonarr(inst, cdm_refusal, ids):
             raise web.HTTPBadRequest(text=why)
         if why := still_on_serve(ids, sonarr_name):
@@ -6661,6 +6655,14 @@ async def _download(request):
         **({"audio": audio} if audio else {}),
         **({"extra": extra} if extra is not None else {}),
     )
+    # before admission and its deadline (Sonarr may take longer), and not for the same request again while its job is on
+    if found_for and await asyncio.to_thread(store.check_admission, normalized) is None:
+        try:
+            why = await asyncio.to_thread(on_sonarr, inst, file_changed, found_for)
+        except requests.RequestException as e:
+            raise web.HTTPBadGateway(text=sonarr_failure(e, sonarr_name)) from e
+        if why:
+            raise web.HTTPConflict(text=why, headers={"X-Admission-Code": "file_changed"})
     if retry and previous:
         if jobs.activity_retry_duplicate(previous, normalized):
             return web.json_response({"running": True, "outcome": "already_queued", "job_id": batch})
