@@ -623,6 +623,7 @@ It imports what it shares from `app`:
   `failed(label, title, message)` draws a whole section that didn't load: its heading and a Try Again button.
 - `goRow(href, label, trail, attrs)` draws a row to another screen; `trail` is markup on its right, such as a count, and `attrs` is markup added to the link.
   `badge(n)` draws the amber count of `n` things waiting on the user, or nothing for 0; the link's `aria-label` says it, with `needing(name, n)`: `Languages, 1 needs you`.
+  `ask()` asks `/api/counts` again for the badges, as a screen does once it has changed what they count, such as an audio question answered.
 - `skeleton(rows = 3)` draws a group of rows still loading, under the heading, until the content comes.
 - `paint(root, html)` draws a whole screen again, once it has loaded; focus inside the screen goes to its heading, and focus elsewhere stays.
 - `field(name, label, { value, type, err, note, attrs, trail })` draws an input with its label, its error or note linked to it.
@@ -630,6 +631,7 @@ It imports what it shares from `app`:
   `unmark(input)` takes the input's error back, as the next edit should.
 - `day(at)` and `time(at)` word a moment as Melbourne reads it: `3 Dec` (with the year when not this one), `13:12`.
   `day(at, options)` words other parts of the day, such as `{ weekday: 'short' }`; `when(at)` is the time today, else the day.
+- `language(code)` names a language code in English (`fr`: French, `orig`: Original), or gives the code when the browser doesn't know it.
 - `S` is `/api/state` as last loaded, `null` until then; `state()` loads it again, and an answer older than the one kept is dropped.
   `svc(tag)` names a service as `S` has it, or gives the tag until `S` has loaded.
 - `values(form)` reads a form's fields into an object, by name.

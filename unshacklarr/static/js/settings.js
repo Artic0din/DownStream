@@ -1,12 +1,9 @@
 // Settings: the connections to Sonarr and Unshackle and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, goRow, ic, paint, save, say, sheet, skeleton, values } from 'app';
+import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values } from 'app';
 
 const KEYS = ['sonarr_api_key', 'unshackle_api_key'];  // saved, never shown: sent only when typed
 const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], unshackle: ['unshackle_mode', 'unshackle_url', 'unshackle_api_key', 'unshackle_command'] };
 const MASK = '••••••••••';
-const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
-// A language code's English name ("orig": the series' own); a code the browser doesn't know, as written
-const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
 const password = (label = 'Password') => field('password', label, { type: 'password', attrs: 'autocomplete="current-password"' });
 const title = '<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Settings</h1></div>';
 const sec = (id, name, extra = '') => `<div class="sec"><h2 ${id ? `id="${id}"` : ''}>${name}</h2>${extra}</div>`;

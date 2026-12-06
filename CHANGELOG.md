@@ -59,6 +59,11 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Audio and Languages in the new interface.** Audio sets the accepted and preferred audio languages, named as you
+  type them, what happens once the preferred audio comes, and the library's folder as Sonarr and DownStream see it,
+  checked and browsed. Languages checks every file's audio, downloads again or watches the ones without it, and
+  answers the audio questions waiting; the Downloads badge counts one fewer with each answer. (#459)
+
 - **The new interface's navigation reaches every screen.** The tab bar adds Schedule; the sidebar lists Catch-Up,
   Upgrades and Stats under Downloads and Devices under Services; on a phone, Downloads, Services and Settings end with
   rows to the screens inside them. The Downloads badge also counts the audio questions waiting, which `/api/busy` now
