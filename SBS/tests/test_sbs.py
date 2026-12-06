@@ -565,6 +565,25 @@ def test_playback_entitlement_denial_does_not_repair_authentication(
     assert authentication_observations == []
 
 
+def test_series_listing_404_names_the_series_without_the_catalogue_url() -> None:
+    service = make_service(None, title_kind="series", title_id="apollo-has-fallen")
+    service.session.get = lambda url, **kwargs: FakeResponse(None, status_code=404)  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="apollo-has-fallen") as raised:
+        service.get_titles()
+
+    assert "was not found" in str(raised.value)
+    assert "catalogue.example.test" not in str(raised.value)
+
+
+def test_series_listing_keeps_the_http_error_for_other_failures() -> None:
+    service = make_service(None, title_kind="series", title_id="rogue-heroes")
+    service.session.get = lambda url, **kwargs: FakeResponse(None, status_code=500)  # type: ignore[method-assign]
+
+    with pytest.raises(requests.HTTPError, match="HTTP 500"):
+        service.get_titles()
+
+
 def test_get_titles_maps_current_episode_metadata() -> None:
     service = make_service(stream_payload())
 
