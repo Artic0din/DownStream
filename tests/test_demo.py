@@ -56,11 +56,15 @@ def test_test_this_series_gets_the_recorded_answer(tmp_path):
         pytest.skip("node is not installed")
     recorded = tmp_path / "data.json"
     subprocess.run([sys.executable, str(ROOT / "demo" / "record.py"), str(recorded)], check=True, capture_output=True, cwd=ROOT)
-    tvdb = next(k.split()[-1] for k in json.loads(recorded.read_text())["routes"] if k.startswith("POST /api/probe "))
+    routes = json.loads(recorded.read_text())["routes"]
+    probes = [k for k in routes if k.startswith("POST /api/probe ")]
+    key = probes[-1]  # not the first, whose answer a demo ignoring the series would also give
+    assert routes[key] != routes[probes[0]]
+    tvdb = key.split()[-1]
     body = json.dumps({"show": {}, "seriesId": 1, "savedTvdbId": int(tvdb), "title": "x"})
     out = subprocess.run(["node", "-e", DEMO_FETCH, "--", str(ROOT / "demo" / "demo.js"), str(recorded), "/api/probe", body],
                          capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     answer = json.loads(out.stdout)
     assert answer["status"] == 200, answer["text"]
-    assert json.loads(answer["text"])["checks"]
+    assert {**json.loads(answer["text"]), "checked": None} == {**routes[key], "checked": None}
