@@ -6568,6 +6568,18 @@ async def direct_download(body: dict) -> web.Response:
     return web.json_response({"running": True, "outcome": result.outcome, "job_id": result.job_id})
 
 
+def file_changed(found_for: dict[int, int]) -> str:
+    """Why Replace from upgrade finds is refused: an episode's file in Sonarr (on_sonarr's) is no longer the one its find
+    was checked against, imported or removed while the list was open (#535). "" when each still is."""
+    now = {e["id"]: e for e in sonarr_sync.chosen_episodes(list(found_for))} if found_for else {}
+    moved = [now.get(i) or {} for i, file in found_for.items() if (now.get(i) or {}).get("episodeFileId") != file]
+    if not moved:
+        return ""
+    names = ", ".join(f"{e['series']['title']} S{e['seasonNumber']:02}E{e['episodeNumber']:02}" for e in moved if e) or "these episodes"
+    return (f"Nothing was replaced: Sonarr's {'file' if len(moved) == 1 else 'files'} for {names} "
+            f"{'has' if len(moved) == 1 else 'have'} changed since this list loaded. Load the list again to see what is still worth replacing.")
+
+
 async def _download(request):
     body = await json_object(request)
     if DIRECT_ONLY_KEYS.intersection(body) and SONARR_KEYS.intersection(body):
@@ -6620,6 +6632,12 @@ async def _download(request):
     if previous and previous.request.direct:
         raise web.HTTPBadRequest(text="Use itemIds to retry a direct download")
     inst = sonarr_named(sonarr_name)
+    found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)
+    if not isinstance(found_for, dict) or not all(
+        k.isascii() and k.isdigit() and len(k) < 16 and type(v) is int and v > 0 for k, v in found_for.items()
+    ):
+        raise web.HTTPBadRequest(text='"episodeFileIds" maps episode ids to the file id each was checked against')
+    found_for = {int(k): v for k, v in found_for.items() if int(k) in ids}
 
     def check_new_job() -> None:
         if why := on_sonarr(inst, cdm_refusal, ids):
@@ -6639,6 +6657,19 @@ async def _download(request):
         **({"audio": audio} if audio else {}),
         **({"extra": extra} if extra is not None else {}),
     )
+    # before admission and its deadline (Sonarr may take longer). A job it overlaps answers it as admission would, and
+    # at once: that job may end before admission looks again, which would then admit it unchecked
+    if found_for and (prior := await asyncio.to_thread(store.check_admission, normalized)) is not None:
+        if isinstance(prior, jobs.Refused):
+            raise admission_refusal(prior)
+        return web.json_response({"running": True, "outcome": prior.outcome, "job_id": prior.job_id})
+    if found_for:
+        try:
+            why = await asyncio.to_thread(on_sonarr, inst, file_changed, found_for)
+        except requests.RequestException as e:
+            raise web.HTTPBadGateway(text=sonarr_failure(e, sonarr_name)) from e
+        if why:
+            raise web.HTTPConflict(text=why, headers={"X-Admission-Code": "file_changed"})
     if retry and previous:
         if jobs.activity_retry_duplicate(previous, normalized):
             return web.json_response({"running": True, "outcome": "already_queued", "job_id": batch})
