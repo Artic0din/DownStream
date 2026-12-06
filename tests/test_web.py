@@ -2439,29 +2439,33 @@ def test_checking_a_series_asks_through_its_proxy_with_the_saved_credentials(tmp
 
 
 def test_a_preview_check_uses_the_saved_proxy_credentials_and_keeps_nothing(tmp_path, monkeypatch):
-    # the beta's Set Up checks with no tvdbId, so nothing is kept until it is saved; "credentials" names the saved series
+    # #552: Set Up's Check sends the series' settings as the page holds them, its proxy's credentials masked, and no
+    # tvdbId; savedTvdbId puts the saved ones back without keeping the listing or searching other services
     from aiohttp.test_utils import TestClient, TestServer
     web = reloaded_web(tmp_path, monkeypatch)
     proxy = "http://user:pw456@proxy.example.com:8080"
     web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"},
                       "series": {7: {"service": "X", "title": "show-1", "options": {"--proxy": proxy}}}})
-    asked = []
+    saved = web.read_config()
+    asked, searched = [], []
     monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: asked.append((path, k.get("json"))) or
                         {"titles": [], "services": [{"tag": "X", "cli_params": []}], "config": {}})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: [] if path == "episode" else {})
-    shown = web.public_config(web.read_config())["series"][7]
+    monkeypatch.setattr(web, "seasons_elsewhere", lambda *a: searched.append(a) or {})
+    shown = web.public_config(saved)["series"][7]  # as the page holds it
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
             page = {"X-Unshackle": "1"}
             await client.post("/api/login", json={"password": "password1"}, headers=page)
-            r = await client.post("/api/probe", json={"show": shown, "seriesId": 0, "credentials": 7, "title": "Show"}, headers=page)
+            r = await client.post("/api/probe", json={"show": shown, "seriesId": 0, "savedTvdbId": 7, "title": "Show"}, headers=page)
             return r.status, await r.text()
 
     status, text = asyncio.run(go())
     assert status == 200, text
     assert [body["proxy"] for path, body in asked if path == "/api/list-titles"] == [proxy]
-    assert "7" not in web.read_json(web.SERVICE_LISTS, {})
+    assert "pw456" not in text
+    assert searched == [] and not web.SERVICE_LISTS.exists() and web.read_config() == saved
 
 
 def test_a_new_password_or_logging_out_others_forgets_every_push_device(tmp_path, monkeypatch):
@@ -6627,6 +6631,127 @@ def test_a_replaced_episode_leaves_upgrades_for_good_and_a_check_asked_while_one
     monkeypatch.setitem(web.upgrade_scan, "running", True)
     monkeypatch.setitem(web.upgrade_scan, "series", "Bake Off")
     assert _raises(lambda: asyncio.run(web.upgrades_action(Req())), web.web.HTTPConflict)
+
+
+def test_two_upgrade_checks_sent_together_start_one_scan(tmp_path, monkeypatch):
+    # #506: each passed the running test, then waited on its body, then both claimed the check: two scans
+    import asyncio
+    import time
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    scans = []
+    monkeypatch.setattr(web, "scan_upgrades", lambda name="", only=None: scans.append((name, only)))
+    read_body = web.json_object
+    web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            h = {"X-Unshackle": "1"}
+            refused = (await client.post("/api/upgrades/check", data="[", headers=h)).status
+            assert not web.upgrade_scan["running"]  # a refused check claims nothing
+            arrived, both_in = [], asyncio.Event()
+
+            async def met_body(request):  # each body read ends once both requests are at theirs: both are handled
+                arrived.append(request)
+                if len(arrived) == 2:
+                    both_in.set()
+                await asyncio.wait_for(both_in.wait(), 5)
+                return await read_body(request)
+            monkeypatch.setattr(web, "json_object", met_body)
+            both = await asyncio.gather(*[client.post("/api/upgrades/check", json={}, headers=h) for _ in range(2)])
+            return refused, sorted(r.status for r in both), [await r.text() for r in both]
+
+    refused, statuses, texts = asyncio.run(go())
+    assert refused == 400
+    assert statuses == [200, 409] and any("is running" in t for t in texts)
+    for _ in range(200):  # the scan runs in its own thread
+        if scans:
+            break
+        time.sleep(0.01)
+    assert scans == [("", set())]
+
+
+def test_an_upgrades_check_of_another_sonarr_checks_that_sonarr(tmp_path, monkeypatch):
+    # #565: once the body was read, can_read_body was False, so the "sonarr" it named was dropped: the main one was checked
+    import time
+    from aiohttp.test_utils import TestClient, TestServer
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    scans = []
+    monkeypatch.setattr(web, "scan_upgrades", lambda name="", only=None: scans.append((name, only)))
+    monkeypatch.setattr(web.sonarr_sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k", "quality_ladder": "4K"},
+                                                     "sonarr-nl": {"name": "sonarr-nl"}})
+    web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            h = {"X-Unshackle": "1"}
+            unset = await client.post("/api/upgrades/check", json={"sonarr": "sonarr-nl"}, headers=h)
+            assert not web.upgrade_scan["running"]  # a refused check claims nothing
+            named = await client.post("/api/upgrades/check", json={"sonarr": "sonarr-4k", "series": [121361]}, headers=h)
+            return unset.status, await unset.text(), named.status
+
+    unset, text, named = asyncio.run(go())
+    assert unset == 400 and "Choose a quality ladder for Sonarr sonarr-nl" in text
+    assert named == 200
+    for _ in range(200):  # the scan runs in its own thread
+        if scans:
+            break
+        time.sleep(0.01)
+    assert scans == [("sonarr-4k", {121361})]
+
+
+def test_a_scheduled_upgrades_check_and_a_clicked_one_together_start_one_scan(tmp_path, monkeypatch):
+    # the scheduled check tests and claims in a worker thread: a thread switch between a test and its claim let both in
+    import time
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    scans, met = [], threading.Event()
+
+    def scan(name="", only=None):
+        scans.append((name, only))
+        met.set()
+    monkeypatch.setattr(web, "scan_upgrades", scan)
+    monkeypatch.setattr(web, "upgrade_check_due", lambda now: [("", set())])
+
+    class Claim:  # the claim's lock, saying when the other thread waits on it
+        lock = threading.Lock()
+
+        def __enter__(self):
+            if self.lock.locked():
+                met.set()
+            self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+    monkeypatch.setattr(web, "upgrade_claim", Claim())
+    scheduled = threading.Thread(target=web.run_scheduled_upgrades, args=(None,))
+
+    def between(inst):  # the click, between its running test and its claim: the scheduled check starts
+        scheduled.start()
+        met.wait(5)  # it waits on the claim, or has claimed and started a scan of its own
+        return False
+    monkeypatch.setattr(web.sonarr_sync, "unset_ladder", between)
+
+    class Req:
+        match_info, can_read_body = {"action": "check"}, False
+    assert json.loads(asyncio.run(web.upgrades_action(Req())).text) == {"running": True}
+    scheduled.join(5)
+    for _ in range(200):  # the click's scan runs in its own thread
+        if scans:
+            break
+        time.sleep(0.01)
+    assert scans == [("", set())]  # the click's; the scheduled check found it running
 
 
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):

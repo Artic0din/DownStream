@@ -463,7 +463,7 @@ function setUp(root, s, u) {
       unoops(t.parentElement);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages({ ...u, service: st.service }).map(p => p.service), 'Listing episodes');
-      const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, credentials: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
+      const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, savedTvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
       if (p === LATE) return LATE;
       if (p instanceof Error) oops(t.parentElement, p.message);

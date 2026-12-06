@@ -6001,9 +6001,9 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
-    # the page holds a proxy's credentials masked: the saved series' are put back, as on save; a preview, which keeps
-    # nothing and so sends no tvdbId, names the series in "credentials"
-    saved = body.get("tvdbId") or body.get("credentials")
+    # the page holds a proxy's credentials masked: the saved series' are put back, as on save. Set Up's Check names it
+    # by savedTvdbId alone: a tvdbId also keeps the listing and searches the other services
+    saved = body.get("tvdbId") or body.get("savedTvdbId")
     real_series(show, read_config()["series"].get(int(saved)) if saved else None, {})
     show = {**show, "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()}}
     inst = None
@@ -6849,6 +6849,7 @@ def upgrades_file(name: str = "") -> Path:
 UPGRADE_PAUSE = 2.0  # seconds between two episodes asked of a service
 upgrade_scan = {"running": False, "done": 0, "total": 0, "series": "", "errors": 0, "stop": False, "sonarr": ""}
 upgrade_errors: dict[str, int] = {}  # each Sonarr's last check that ended: its failures (upgrade_scan is the one running)
+upgrade_claim = threading.Lock()  # a check's running test and its claim as one step: the scheduled check runs in a worker thread
 upgrade_pending: set[int] = set()  # series set up since, to check once (upgrade_check_new), by mj23au
 
 
@@ -7349,20 +7350,22 @@ async def upgrades(request):
 
 async def upgrades_action(request):
     """Start a check (in the background: it takes a pause per episode), or stop the one going on."""
-    if request.match_info["action"] == "stop":
-        upgrade_scan["stop"] = True
-    elif upgrade_scan["running"]:  # by mj23au: said, not dropped without a word (a scheduled check may have started)
-        raise web.HTTPConflict(text=f"A check of {upgrade_scan.get('sonarr') or 'Sonarr'} is running"
-                                    f"{': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''}. Try again once it ends.")
-    else:
-        body = await json_object(request) if request.can_read_body else {}
-        inst = sonarr_named(str(body.get("sonarr") or "")) if request.can_read_body else None
-        listed = body.get("series") if isinstance(body.get("series"), list) else []
-        only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
-        if sonarr_sync.unset_ladder(inst):
-            raise web.HTTPBadRequest(text=f"Choose a quality ladder for Sonarr {inst['name']} in Settings › Connections › Sonarr first")
-        upgrade_scan["running"] = True  # at once: a second click before the thread starts is not a second check
-        threading.Thread(target=scan_upgrades, args=((inst or {}).get("name", ""), only), daemon=True).start()
+    # the body first: no wait between the running test and its claim, else two checks sent together both run (#506)
+    body = await json_object(request) if request.match_info["action"] == "check" and request.can_read_body else {}
+    with upgrade_claim:  # no await in here: a second request would wait on the loop's own thread
+        if request.match_info["action"] == "stop":
+            upgrade_scan["stop"] = True
+        elif upgrade_scan["running"]:  # by mj23au: said, not dropped without a word (a scheduled check may have started)
+            raise web.HTTPConflict(text=f"A check of {upgrade_scan.get('sonarr') or 'Sonarr'} is running"
+                                        f"{': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''}. Try again once it ends.")
+        else:
+            inst = sonarr_named(str(body.get("sonarr") or ""))  # the body is read: can_read_body is False by now (#565)
+            listed = body.get("series") if isinstance(body.get("series"), list) else []
+            only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
+            if sonarr_sync.unset_ladder(inst):
+                raise web.HTTPBadRequest(text=f"Choose a quality ladder for Sonarr {inst['name']} in Settings › Connections › Sonarr first")
+            upgrade_scan["running"] = True  # at once: a second click before the thread starts is not a second check
+            threading.Thread(target=scan_upgrades, args=((inst or {}).get("name", ""), only), daemon=True).start()
     return web.json_response({"running": upgrade_scan["running"]})
 
 
@@ -7396,9 +7399,10 @@ def upgrade_check_due(now: datetime) -> list[tuple[str, set]]:
 def run_scheduled_upgrades(now: datetime) -> None:
     pending, ok = set(upgrade_pending), True
     for name, only in upgrade_check_due(now):
-        if upgrade_scan["running"]:  # one clicked meanwhile: the rest next hour
-            return
-        upgrade_scan["running"] = True
+        with upgrade_claim:
+            if upgrade_scan["running"]:  # one clicked meanwhile: the rest next hour
+                return
+            upgrade_scan["running"] = True
         print(f"Upgrades: a scheduled check of {name or 'Sonarr'}" + (f", {len(only)} series just set up" if only else ""), flush=True)
         ok = scan_upgrades(name, only or None) is not False and ok
         if upgrade_scan["stop"]:  # Stop clicked: no other Sonarr after it, the series set up still waiting

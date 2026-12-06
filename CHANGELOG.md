@@ -227,6 +227,11 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Two Upgrades checks started together run as one.** Clicking Check in two tabs at once, or twice quickly, could
+  start two checks that wrote over each other's finds and showed the wrong progress. The second is now told a check
+  is already running. (#506)
+- **Check on a second Sonarr's Upgrades checks that Sonarr.** It checked the main Sonarr instead. For a Sonarr with no
+  quality ladder chosen, it now asks you to choose one first. (#565)
 - **Saving a series' numbering no longer holds its downloads when the series is only in another Sonarr.** The
   numbering was recorded as set for the aired order even when that Sonarr numbers the series in another order, such as
   DVD, so its new episodes waited for a numbering check although nothing had changed. It is now recorded with the
@@ -238,6 +243,8 @@ Every change worth knowing, newest first. The format follows
 - **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
   proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
   saved credentials, as downloads do. (#474)
+- **Test this series works for a series behind a proxy that needs a username and password.** It asked you to type
+  the proxy's credentials again. It now uses the saved ones, and still saves nothing. (#552)
 - **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
   Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
   checking any series and is shown as stopped. (#507)
