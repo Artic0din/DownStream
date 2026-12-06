@@ -102,7 +102,7 @@ def serve(app: aioweb.Application) -> tuple[str, Callable[[], None]]:
 
 
 @pytest.fixture
-def downstream(tmp_path, monkeypatch):
+def downstream(tmp_path, monkeypatch, request):
     """start(config) runs the server: config None is a new install, else it is written as config.yaml (the password
     is set to harness.PASSWORD). backup puts that config in backups/, as an automatic backup."""
     servers, stops = [], []
@@ -150,6 +150,8 @@ def downstream(tmp_path, monkeypatch):
                     or server.web.servicecheck.state()["running"])  # servicecheck is not loaded again each test
 
     yield start
+    if "page" in request.fixturenames:  # a route handler still fetching from the server stopped below fails the test
+        request.getfixturevalue("page").unroute_all(behavior="ignoreErrors")
     for stop in stops:  # first: the page outlives its server, and what it asked last would start once idle was seen
         stop()
     for server in servers:  # a download left running would write its end into the next test's data folder
