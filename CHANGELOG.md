@@ -164,6 +164,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
+  episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
+  file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
 - **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
   proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
   saved credentials, as downloads do. (#474)

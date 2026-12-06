@@ -122,7 +122,10 @@ const ctx = { $, el, URL, URLSearchParams, LOCALE: "en", KIND: {}, DOCK: {},
       return ok({});
     }
     if (path === "/api/runs?live=1") throw new Error("Catch up should not check runs");
-    if (path.startsWith("/api/upgrades")) return ok({ items: [], scan: {} });
+    if (path.startsWith("/api/upgrades")) return ok({ items: scenario !== "upgrade-replace" ? [] : [
+      { episodeId: 123, tvdbId: 72, series: "Example", sxxeyy: "S01E05", episodeFileId: 10 },
+      { episodeId: 456, tvdbId: 72, series: "Example", sxxeyy: "S02E01" },  // found before the file id was kept
+    ], scan: {} });
     return ok({ items: [
       { episodeId: 123, tvdbId: 72, series: "Example", sxxeyy: "S01E05" },
       { episodeId: 456, tvdbId: 72, series: "Example", sxxeyy: "S02E01" },
@@ -174,6 +177,14 @@ vm.runInContext(`let picked_run;\n` +
     const retry = $("#cd-foot").children.find((b) => b.dataset?.fk === "retry");
     walk($("#cd-main")).find((n) => n.dataset?.fk === "card:run0").onclick();
     console.log(JSON.stringify({ folded, groups: groups ?? null, expanded: text(), retry: retry.textContent, primary: retry.className.includes("primary") }));
+    return;
+  }
+  if (scenario === "upgrade-replace") {
+    await ctx.showUpgrades();
+    const button = (fk) => walk($("#cd-main")).find((n) => n.dataset?.fk === fk);
+    button("all").onclick();
+    await button("go").onclick({ target: button("go") });
+    console.log(JSON.stringify(posts));
     return;
   }
   if (scenario === "upgrades") {
@@ -460,6 +471,12 @@ def test_job_lists_affected_episodes_only_when_failure_reasons_differ():
 
 def test_upgrades_explains_which_files_the_quality_ladder_selects():
     assert node(ACTIVITY_ACTIONS, str(JS), "upgrades")[0].split(".")[0] == "Your quality ladder decides which files can be upgraded"
+
+
+def test_upgrades_replace_sends_the_file_each_find_was_checked_against():
+    # #535: the server refuses to replace a file Sonarr imported after the list loaded
+    assert node(ACTIVITY_ACTIONS, str(JS), "upgrade-replace") == [{"path": "/api/download", "body": {
+        "episodeIds": [123, 456], "replace": True, "episodeFileIds": {"123": 10}}}]
 
 
 SWITCHER = r"""

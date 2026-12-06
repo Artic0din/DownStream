@@ -8389,6 +8389,67 @@ def test_a_series_check_a_service_failed_in_part_still_lists_what_it_found(tmp_p
     assert listed() == ["S01E01"]
 
 
+def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tmp_path, monkeypatch):
+    # #535: the find was for file 10; Sonarr imported file 11 while the list was open. Replace would overwrite file 11
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "still_on_serve", lambda ids, name: "")
+    started, asked = [], []
+    monkeypatch.setattr(web, "run_sync", lambda ids, **k: started.append((list(ids), k.get("replace", False))))
+    monkeypatch.setattr(sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k"}})
+    files_now = {1: 11, 2: 20}
+
+    def sonarr_get(path, **p):
+        asked.append((path, (sync.instance() or {}).get("name", ""), list(p["episodeIds"])))
+        return [{"id": i, "seriesId": 7, "seasonNumber": 1, "episodeNumber": i, "series": {"title": "Show"},
+                 "hasFile": bool(files_now[i]), "episodeFileId": files_now[i]} for i in p["episodeIds"]]
+    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+
+    class Request:
+        def __init__(self, body): self.body = body
+        async def json(self): return self.body
+    send = lambda body: asyncio.run(web.download(Request(body)))  # noqa: E731
+
+    with pytest.raises(web.web.HTTPConflict) as refused:
+        send({"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10, "2": 20}})
+    assert refused.value.text == ("Nothing was replaced: Sonarr's file for Show S01E01 has changed since this list loaded. "
+                                  "Load the list again to see what is still worth replacing.")
+    assert refused.value.headers["X-Admission-Code"] == "file_changed"
+    assert started == [] and asked == [("episode", "", [1, 2])]  # nothing downloaded
+
+    files_now[1] = 0  # deleted from Sonarr since: not the file the find was for either
+    with pytest.raises(web.web.HTTPConflict) as refused:
+        send({"episodeIds": [1], "replace": True, "episodeFileIds": {"1": 10}, "sonarr": "sonarr-4k"})
+    assert "Sonarr's file for Show S01E01 has changed" in refused.value.text
+    assert started == [] and asked[-1] == ("episode", "sonarr-4k", [1])  # that Sonarr's file, not the main one's
+
+    files_now.update({1: 12, 2: 21})
+    with pytest.raises(web.web.HTTPConflict) as refused:
+        send({"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10, "2": 20}})
+    assert "Sonarr's files for Show S01E01, Show S01E02 have changed" in refused.value.text and started == []
+
+    files_now.update({1: 10, 2: 20})  # each still the file its find was for: replaced
+    send({"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10, "2": 20}})
+    assert started == [([1, 2], True)]
+
+    asked.clear()
+    send({"episodeIds": [3], "replace": True})  # without the field (an older page, the API): as before, Sonarr not asked first
+    send({"episodeIds": [4], "replace": True, "episodeFileIds": {}})  # finds made before the file id was kept
+    assert started[1:] == [([3], True), ([4], True)] and asked == []
+
+    for bad in ([10], {"1": "10"}, {"x": 10}, {"1": 0}, {"1": True}):
+        with pytest.raises(web.web.HTTPBadRequest):
+            send({"episodeIds": [1], "replace": True, "episodeFileIds": bad})
+
+    def down(path, **p):
+        raise web.requests.ConnectionError("Connection refused")
+    monkeypatch.setattr(sync, "sonarr_get", down)
+    with pytest.raises(web.web.HTTPBadGateway) as unreached:  # not asked: not replaced
+        send({"episodeIds": [1], "replace": True, "episodeFileIds": {"1": 10}})
+    assert unreached.value.text.startswith("Can't reach Sonarr") and len(started) == 3
+
+
 def test_an_upgrades_check_with_serve_down_keeps_its_finds_and_is_tried_again(tmp_path, monkeypatch):
     # a check while unshackle serve is down: the episode's last find stays listed, the check isn't dated (the
     # scheduled one tries again at the next hourly look), and a series set up since stays waiting for its own
