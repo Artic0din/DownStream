@@ -8711,6 +8711,47 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
     assert listed(tvdb="2", sonarr="sonarr-4k") == {"items": [{**deleted, "running": False}, {**legacy, "running": False}], "scanned": False}
 
 
+def test_an_upgrade_find_for_a_series_deleted_from_sonarr_is_left_out_and_replace_of_the_rest_goes_ahead(tmp_path, monkeypatch):
+    # #571: Sonarr refuses a whole episodeIds ask when one of its episodes is gone, so a deleted series' finds stayed
+    # listed, and Select all, Replace failed for every find
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "still_on_serve", lambda ids, name: "")
+    started, asked = [], []
+    monkeypatch.setattr(web, "run_sync", lambda ids, **k: started.append((list(ids), k.get("replace", False))))
+    kept = [{"episodeId": i, "tvdbId": 1, "sxxeyy": f"S01E0{i}", "episodeFileId": 70 + i} for i in (1, 2)]
+    deleted = {"episodeId": 3, "tvdbId": 2, "sxxeyy": "S01E01", "episodeFileId": 73}
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": "2026-10-08T00:55:36+00:00", "items": [kept[0], deleted, kept[1]]}))
+    sonarr, status = {1: 71, 2: 72}, 500  # the second series deleted from Sonarr, its episode with it
+
+    def sonarr_get(path, **p):
+        asked.append(list(p["episodeIds"]))
+        if set(p["episodeIds"]) - set(sonarr):  # as Sonarr: "Expected query to return 2 rows but returned 1"
+            answer = web.requests.Response()
+            answer.status_code = status
+            raise web.requests.HTTPError(f"{status} Server Error", response=answer)
+        return [{"id": i, "seriesId": 7, "seasonNumber": 1, "episodeNumber": i, "series": {"title": "Show"},
+                 "hasFile": True, "episodeFileId": sonarr[i]} for i in p["episodeIds"]]
+    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+    listed = lambda **q: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query=q))).text)["items"]  # noqa: E731
+    items = listed()
+    assert items == [{**i, "running": False} for i in kept]
+    assert asked == [[1, 3, 2], [1, 2], [3]]  # refused as a whole: asked again per series, the deleted one refused again
+    assert listed(tvdb="2") == []
+
+    class Request:
+        async def json(self):  # Select all, Replace: the list's finds and the file each was checked against
+            return {"episodeIds": [i["episodeId"] for i in items], "replace": True,
+                    "episodeFileIds": {str(i["episodeId"]): i["episodeFileId"] for i in items}}
+    asyncio.run(web.download(Request()))
+    assert started == [([1, 2], True)]
+
+    status = 401  # Sonarr refusing every ask (its API key changed): the finds as they were, not an empty list
+    sonarr.clear()
+    assert listed() == [{**i, "running": False} for i in (kept[0], deleted, kept[1])]
+
+
 def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_against_changes(tmp_path, monkeypatch):
     # #505: an answer kept upgrade_recheck_days was reused after a ladder edit, so Upgrades listed (and Replace downloaded)
     # an episode found under the old ladder. Kept only while the episode's ladder, steps and all, is the same
