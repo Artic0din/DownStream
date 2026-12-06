@@ -7057,7 +7057,7 @@ def scan_languages() -> None:
     """Each set-up series' files, as Sonarr 5 reads their tracks: those with none of the accepted audio languages, or
     without the preferred one. One episode list and one file list per series; nothing downloaded."""
     config, found = read_config(), []
-    language_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False)
+    language_scan.update(running=True, done=0, total=0, series="", errors=0)  # stop: cleared by languages_action
     try:
         shows = {int(k): v for k, v in (config.get("series") or {}).items() if v.get("service") and v.get("title")}
         series = [(tvdb, s) for tvdb, s in sonarr_sync.sonarr_series(set(shows)).items() if tvdb in shows]
@@ -7118,6 +7118,7 @@ async def languages_action(request):
         language_scan["stop"] = True
     elif not language_scan["running"]:
         language_scan["running"] = True  # before the wait below: a second click meanwhile (another tab) is not a second check
+        language_scan["stop"] = False  # here, not in the scan: a Stop sent during the wait ends the check
         try:  # its answer at once, not a scan that fails out of sight
             await asyncio.to_thread(sonarr_sync.sonarr_get, "system/status")
         except requests.RequestException as e:

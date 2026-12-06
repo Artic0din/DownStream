@@ -161,6 +161,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
+  Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
+  checking any series and is shown as stopped. (#507)
 - **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
   just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
   shows the error instead, as it does for a series never looked up. (#504)

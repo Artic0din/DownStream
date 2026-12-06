@@ -10743,6 +10743,79 @@ def test_a_language_check_sonarr_refuses_can_be_asked_again(tmp_path, monkeypatc
     assert web.language_scan["running"] is False
 
 
+def language_check_web(tmp_path, monkeypatch, status):
+    """A web whose Sonarr has one set-up series to check and answers system/status with status(). Returns it, the
+    other Sonarr paths a check asked for, and a semaphore released as each check ends."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text("settings: {audio_accept: 'fr,en', audio_prefer: fr}\nseries:\n  1: {service: X, title: a}\n")
+    asked, ended = [], threading.Semaphore(0)
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "Show"}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **p: status() if path == "system/status" else asked.append(path) or [])
+    scan = web.scan_languages
+    monkeypatch.setattr(web, "scan_languages", lambda: (scan(), ended.release()))
+    return web, asked, ended
+
+
+@responses.activate
+def test_a_language_check_stopped_while_sonarr_is_asked_scans_nothing(tmp_path, monkeypatch):
+    # Stop clicked while Sonarr's status is on its way: the check that follows ends at once, said stopped (#507)
+    from aiohttp.test_utils import TestClient, TestServer
+    asking, answer = threading.Event(), threading.Event()
+    web, asked, ended = language_check_web(tmp_path, monkeypatch, lambda: (asking.set(), answer.wait(5)))
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            check = asyncio.create_task(client.post("/api/languages/check", headers=page))
+            assert await asyncio.to_thread(asking.wait, 5)
+            stop = await client.post("/api/languages/stop", headers=page)
+            answer.set()
+            return [r.status for r in (stop, await check)]
+    assert asyncio.run(go()) == [200, 200]
+    assert ended.acquire(timeout=5)
+    assert "episode" not in asked and web.language_scan["done"] == 0 and web.language_scan["running"] is False
+    assert web.read_json(web.LANGUAGES_FILE, {})["stopped"] is True
+
+
+def test_a_stop_left_over_does_not_cancel_the_next_language_check(tmp_path, monkeypatch):
+    # A Stop sent with no check going on, or to a check whose Sonarr status then failed, does not end the next check
+    asking, answer, down = threading.Event(), threading.Event(), []
+
+    def status():
+        if down:
+            asking.set()
+            answer.wait(5)
+            raise down.pop()
+    web, asked, ended = language_check_web(tmp_path, monkeypatch, status)
+
+    class Request:
+        def __init__(self, action):
+            self.match_info = {"action": action}
+
+    def checked_to_the_end():
+        return ended.acquire(timeout=5) and web.language_scan["done"] == 1 and not web.read_json(web.LANGUAGES_FILE, {})["stopped"]
+
+    asyncio.run(web.languages_action(Request("stop")))
+    asyncio.run(web.languages_action(Request("check")))
+    assert checked_to_the_end()
+
+    down.append(web.requests.ConnectionError("down"))
+
+    async def stop_then_fail():
+        check = asyncio.create_task(web.languages_action(Request("check")))
+        assert await asyncio.to_thread(asking.wait, 5)
+        await web.languages_action(Request("stop"))
+        answer.set()
+        with pytest.raises(web.web.HTTPBadGateway):
+            await check
+    asyncio.run(stop_then_fail())
+    assert web.language_scan["running"] is False
+    asyncio.run(web.languages_action(Request("check")))
+    assert checked_to_the_end() and asked == ["episode", "episodefile"] * 2
+
+
 def test_interface_audit_error_messages_and_legacy_backup_names(tmp_path, monkeypatch):
     web = reloaded_web(tmp_path, monkeypatch)
     msg = web.sonarr_failure(RuntimeError("timed out"))
