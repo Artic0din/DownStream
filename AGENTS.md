@@ -4,7 +4,7 @@ Repository rules for `Artic0din/Unshacklarr` (shipped as DownStream). Global rul
 
 ## Branches
 
-- Beta UI work (screens, shell, the play D wordmark) targets `feat/beta-ui-rebuild`, not `main`. The approved design lives in `docs/design/beta-ui` on that branch.
+- Beta UI work (screens, shell, the play D wordmark) targets `feat/beta-ui-rebuild`, not `main`. The approved design and the rules of a UI build live in `docs/design/beta-ui/README.md` on that branch.
 - Everything else targets `main`.
 
 ## Names
