@@ -171,6 +171,8 @@ Every change worth knowing, newest first. The format follows
   episode's file only when you clicked it, so a file Sonarr imported during the download was overwritten. It now looks
   again just before importing: if Sonarr has another file, that file stays and Activity shows the run as Kept, with
   the download waiting in the downloads folder. (#570)
+- **Test this series works in the demo.** It was refused for every series, even one already set up. It now shows the
+  recorded result, as Check does. (#564)
 - **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
   episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
   file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
