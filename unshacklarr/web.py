@@ -7295,7 +7295,8 @@ async def library_test(request):
 
 def files_now(finds: list[dict]) -> dict[int, int | None]:
     """Each find's episode -> its file in Sonarr now (on_sonarr's). Sonarr refuses a whole ask with a 500 when one of its
-    episodes is gone (a series deleted): asked again per series then, and a series it still refuses is left out."""
+    episodes is gone (a series deleted): asked again per series then, and a series it still refuses is left out once
+    Sonarr no longer has it, else its finds kept as they are (a 500 of Sonarr's own)."""
     per = sonarr_sync.SONARR_IDS_PER_REQUEST
 
     def ask(group: list[dict]) -> dict[int, int | None] | None:
@@ -7311,9 +7312,12 @@ def files_now(finds: list[dict]) -> dict[int, int | None]:
     if (files := ask(finds)) is not None:
         return files
     files = {}
-    # shortcut: one episode gone from a series Sonarr still has leaves out its other finds too, until the next check; ask per episode if that turns up
+    # shortcut: one episode gone from a series Sonarr still has keeps all its finds listed, that one too, until the next check; ask per episode if that turns up
     for tvdb in dict.fromkeys(i["tvdbId"] for i in finds):
-        files.update(ask([i for i in finds if i["tvdbId"] == tvdb]) or {})
+        group = [i for i in finds if i["tvdbId"] == tvdb]
+        if (got := ask(group)) is None and sonarr_sync.sonarr_get("series", tvdbId=tvdb):
+            got = {i["episodeId"]: i.get("episodeFileId") for i in group}
+        files.update(got or {})
     return files
 
 
@@ -7336,10 +7340,11 @@ async def upgrades(request):
     tvdb = request.query.get("tvdb", "")
     if one := tvdb.isascii() and tvdb.isdigit():  # a series' Episodes: its finds only
         items = [i for i in items if i["tvdbId"] == int(tvdb)]
-    if finds := [i for i in items if i.get("episodeFileId")]:  # a find made before the file id was kept: as before
+    if items:
         try:  # another file in Sonarr now (imported by itself, or none), or no episode (its series deleted): the find was for the one before
-            files = await asyncio.to_thread(on_sonarr, inst, files_now, finds)
-            items = [i for i in items if not i.get("episodeFileId") or files.get(i["episodeId"]) == i["episodeFileId"]]
+            files = await asyncio.to_thread(on_sonarr, inst, files_now, items)
+            # a find made before the file id was kept: listed while its episode is
+            items = [i for i in items if i["episodeId"] in files and (not i.get("episodeFileId") or files[i["episodeId"]] == i["episodeFileId"])]
         except requests.RequestException:  # Sonarr not reached: the finds as they are, not no list
             pass
     if one:  # and whether the check covered it at all
