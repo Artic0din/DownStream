@@ -83,7 +83,7 @@ export function render(root) {
   // The folders of one side, a folder at a time; Choose puts the one shown in its field
   function browse(side) {
     const [name, title] = ROOTS[side], input = form[name];
-    let turn = 0, shown = null;
+    let turn = 0, shown = null, last = null;  // last: the folder listed last, the way back from one that can't be
     const open = (body, path, parent = null) => {  // parent: the server's, once it has listed the folder
       const d = sheet(title, `<div class="pathbar">${parent ? `<button class="icon-btn" type="button" data-to="${esc(parent)}"
         aria-label="Up a folder">${ic('back', 'b')}</button>` : ''}<span class="mt ell" title="${esc(path)}">${esc(path || '/')}</span></div>${body}`, {
@@ -109,10 +109,10 @@ export function render(root) {
       if (!alive || mine !== turn || !d.open) return;
       if (got instanceof Error) {
         open(`<div class="group"><div class="inline-err">${ic('alert')}<span>${esc(got.message)}</span></div>
-          <button class="cell go" type="button" data-to="${esc(path)}">Try Again</button></div>`, path);
+          <button class="cell go" type="button" data-to="${esc(path)}">Try Again</button></div>`, path, last === path ? null : last);
         return say(got.message);
       }
-      shown = got.path;
+      shown = last = got.path;
       open(`<div class="group">${got.dirs.map(dir => `<button class="cell lead go" type="button" data-to="${esc(dir)}">${ic('folder', 'fold')}
         <span class="ell">${esc(dir.split(/[\\/]/).pop() || dir)}</span>${ic('chev', 'chev')}</button>`).join('') || '<div class="cell"><span class="quiet">No Folders Here</span></div>'}</div>`,
         got.path, got.parent);

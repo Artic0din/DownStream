@@ -358,3 +358,20 @@ def test_a_check_short_of_a_series_says_so(downstream, tmp_path, screen):
     answer(screen, "languages", scan(scan={"running": False, "done": 2, "total": 2, "series": "", "errors": 1}))
     screen.get_by_role("button", name="Check Languages").click()
     expect(screen.locator("#live")).to_have_text("Not every series could be checked")
+
+
+def test_a_folder_that_cannot_be_listed_goes_back_to_the_last_one(downstream, tmp_path, screen):
+    library = tmp_path / "library"
+    (library / "Harbor Lights").mkdir(parents=True)
+    locked = library / "locked"
+    locked.mkdir(mode=0)  # listed in its parent, but not readable itself
+    try:
+        open_at(downstream, tmp_path, screen, "settings/audio", upgrade_mode="add_track", library_local_root=str(library))
+        screen.get_by_role("button", name="Browse DownStream’s folders").click()
+        sheet = screen.get_by_role("dialog", name="As DownStream Sees It")
+        sheet.get_by_role("button", name="locked", exact=True).click()
+        expect(sheet.get_by_role("button", name="Try Again")).to_be_visible()
+        sheet.get_by_role("button", name="Up a folder").click()
+        expect(sheet.get_by_role("button", name="Harbor Lights", exact=True)).to_be_visible()
+    finally:
+        locked.chmod(0o755)
