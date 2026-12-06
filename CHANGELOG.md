@@ -285,6 +285,7 @@ Every change worth knowing, newest first. The format follows
   picked by hand that the series' episode offset puts before the service's first episode now has a failed card in
   Activity saying so, instead of nothing. (#509)
 - The beta's Catch-Up and Series show an episode queued in another tab as queued within a few seconds, and the sidebar's Downloads count goes up with it, so the same episode is no longer offered twice. (#569)
+- The beta's Quality screen no longer says a release group is set in "Download options", a screen the beta doesn't have: a group set in DownStream shows its tag alone.
 - Kept a sign-in's newest state on the Services page when answers arrive out of order, so a slow refresh no longer brings back Sign in while one runs, and a slow answer to Sign in no longer shows a finished sign-in as running.
 - Searched and listed with the profile and proxy settings under `dl:` in `unshackle.yaml`, as downloads do, so the Episodes tab, programme searches and the daily service check no longer call a title or service unavailable that downloads reach. (#326)
 - Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)
