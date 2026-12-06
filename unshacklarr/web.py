@@ -5105,10 +5105,8 @@ def usable_title(text: str | None) -> str:
     latin = sum(unicodedata.normalize("NFKD", c).encode("ascii", "ignore").isalpha() for c in letters)
     if letters and latin * 2 < len(letters):  # another alphabet: "修行DEディナー" is not a title "de"
         return ""
-    plain = plain_title(text or "")
-    if GENERIC_TITLE.fullmatch(plain):
-        return ""
-    return re.sub(r"^(s\d+ )?(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain)
+    plain = re.sub(r"^(s\d+ ?)?(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain_title(text or ""))
+    return "" if GENERIC_TITLE.fullmatch(plain) else plain  # after the number: "S1 Ep. 1 - TBA" is a placeholder too
 
 
 PART_MARKER = re.compile(r"\(\s*\d+\s*/\s*\d+\s*\)")  # "(1 / 2)": a part of an episode, its slash joins no stories

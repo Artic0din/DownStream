@@ -4024,7 +4024,9 @@ def test_tens_season_and_episode_ahead_of_each_title_is_dropped():
     assert usable_title("S1 Ep. 1 - Bronte and Billy") == usable_title("Bronte & Billy") == "bronte and billy"
     assert usable_title("S12 Ep. 104 - Toyah and Brett") == "toyah and brett"
     assert usable_title("S1 Ep. 10 - Mark and Jo") == usable_title("Mark & Jo") == usable_title("Mark&Jo") == "mark and jo"
-    assert usable_title("S1 Ep. 1") == "s1 ep 1"  # nothing after it: kept
+    assert usable_title("S1 Ep. 1") == "s1 ep 1" and usable_title("S01E01") == "s01e01"  # nothing after it: kept
+    assert usable_title("S01E01 - Bronte & Billy") == "bronte and billy"
+    assert usable_title("S1 Ep. 1 - TBA") == usable_title("S1E1 - TBA") == usable_title("Ep 3 Episode 3") == ""  # a placeholder still
     assert usable_title("Ep 1 Bronte and Billy") == usable_title("Episode 1 Bronte and Billy") == "bronte and billy"
     assert usable_title("Sea Change") == "sea change" and usable_title("S Club 7") == "s club 7"
 
