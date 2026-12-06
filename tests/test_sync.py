@@ -413,6 +413,80 @@ def test_a_library_file_is_only_replaced_by_a_better_one(tmp_path, monkeypatch):
     assert [c["name"] for c in commands()] == ["ManualImport"]
 
 
+@responses.activate
+def test_replace_keeps_a_file_sonarr_imported_while_the_replacement_downloaded(tmp_path, monkeypatch):
+    # #570: Replace was checked against file 10 (#535); Sonarr imported file 11 during the download
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(111, 2, 5), "hasFile": True, "episodeFileId": 10}])
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+
+    def dl(out, wanted):
+        out.mkdir()
+        (out / "Show.S02E05.mkv").touch()
+
+    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
+
+    def replace_checked_against(file_id, batch):
+        options = {"kind": "manual", "replace": True, "episode_file_ids": {"205": file_id}}
+        sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 205),), options), job_id=batch)
+        return sync.main([205], replace=True, batch=batch)
+
+    sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
+    seen = sync.DATA / "upgrades_seen.json"  # this download's Upgrades answer, waiting for the file it brings
+    seen.write_text(json.dumps({"205": {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True},
+                                "206": {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True}}))
+    assert replace_checked_against(10, "20261206-100000-aaaaaa") == 0  # not a failure: Sonarr keeps its file
+    assert not commands()  # file 11 is not overwritten
+    assert list(json.loads(seen.read_text())) == ["206"]  # file 11 is not the one it brought: no answer for it
+    assert (tmp_path / "unshackle-111-S02E05" / "Show.S02E05.mkv").exists()  # waits in the downloads folder
+    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert card["outcome"] == "kept" and card["cause"] == (
+        "Not replaced: Sonarr imported another file for this episode while the replacement downloaded")
+    [warning] = discord_messages()
+    assert "Kept the existing file: Show S02E05" in warning and "Not replaced" in warning
+
+    shutil.rmtree(tmp_path / "unshackle-111-S02E05")
+    responses.calls.reset()
+    assert replace_checked_against(11, "20261206-100001-bbbbbb") == 0  # still the file it was checked against: replaced
+    assert [c["name"] for c in commands()] == ["ManualImport"]
+
+
+@responses.activate
+def test_a_retried_replace_is_checked_against_its_own_files_not_the_jobs_first(tmp_path, monkeypatch):
+    # #570: a retry's own options replace the job's; the file the first attempt was checked against no longer counts
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(111, 2, 5), "hasFile": True, "episodeFileId": 11}])
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+
+    def dl(out, wanted):
+        out.mkdir()
+        (out / "Show.S02E05.mkv").touch()
+
+    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
+    sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
+
+    def retried(first: int, retry: dict, batch: str) -> int:
+        item = jobs.episode_item(None, 205)
+        options = {"kind": "manual", "replace": True, "episode_file_ids": {"205": first},
+                   "item_options": {item.id: {"kind": "retry", "replace": True, **retry}}}
+        sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (item,), options), job_id=batch)
+        return sync.main([205], replace=True, batch=batch)
+
+    assert retried(10, {}, "20261206-100000-aaaaaa") == 0  # the retry checked nothing: Sonarr's file 11 is replaced
+    assert [c["name"] for c in commands()] == ["ManualImport"]
+
+    shutil.rmtree(tmp_path / "unshackle-111-S02E05", ignore_errors=True)
+    responses.calls.reset()
+    assert retried(11, {"episode_file_ids": {"205": 10}}, "20261206-100001-bbbbbb") == 0  # checked against 10: file 11 stays
+    assert not commands()
+
+
 def test_options_stack_defaults_then_service_then_series(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = {
@@ -6147,6 +6221,23 @@ def test_a_job_takes_in_only_episodes_with_its_own_replace_choice(tmp_path, monk
     sync.waiting.pop("waiting-9", None)
     with sync.on_instance({"name": "sonarr-4k"}):
         assert sync.queued_card(ep, show, "manual", "J")["instance"] == "sonarr-4k"
+
+
+def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked_against(tmp_path, monkeypatch):
+    # #570: a cancelled Replace queued again after its turn is appended to the running job, freshly read from Sonarr;
+    # it still carries the file it was checked against, for the import to look at again
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    batch = "20261206-100000-aaaaaa"
+    options = {"kind": "manual", "replace": True, "episode_file_ids": {"9": 10}}
+    sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 9),), options), job_id=batch)
+    job = {"episodes": [], "stubs": {}, "closed": False, "replace": True}
+    monkeypatch.setitem(sync.running_jobs, batch, job)
+    ep = {"id": 9, "seasonNumber": 2, "episodeNumber": 2, "series": {"title": "Cat's Eyes", "tvdbId": 433161}}
+    assert sync.add_to_job(batch, ep, {"service": "DSNP"}, replace=True)
+    assert [e["checkedFileId"] for e in job["episodes"]] == [10]
+    sync.waiting.pop("waiting-9", None)
 
 
 def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_another_sonarr_queued(tmp_path, monkeypatch):

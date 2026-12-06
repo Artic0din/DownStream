@@ -326,6 +326,18 @@ def test_a_hostile_line_cannot_make_translation_slow(tmp_path, monkeypatch):
     i18n.catalog.cache_clear()
 
 
+@pytest.mark.parametrize("lang", ["de", "es", "fr", "it", "ja", "pt-BR", "ru", "zh-CN"])
+def test_every_language_says_why_a_replace_kept_the_file_sonarr_imported(lang):
+    """#570: a Replace that found another Sonarr file on import, its card and its notification, none of it in English."""
+    from tools.i18n.extract import server_texts
+    from unshacklarr import i18n
+    said = server_texts((I18N.parents[1] / "sync.py").read_text())
+    assert {"Not replaced: {0}", "Not replaced: {0}.", "Not better: {0}", "Not better: {0}."} <= said.keys()  # whole texts
+    why = "Not replaced: Sonarr imported another file for this episode while the replacement downloaded"
+    for text in (why, why + "."):
+        assert not re.search(r"Not replaced|Sonarr imported|replacement", i18n.tr(text, lang)), (lang, i18n.tr(text, lang))
+
+
 def test_the_extractor_does_not_backtrack_on_a_long_code_literal():
     import time
     from tools.i18n.extract import wanted

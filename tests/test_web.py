@@ -9296,6 +9296,25 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
     assert unreached.value.text.startswith("Can't reach Sonarr") and len(started) == 4
 
 
+def test_replace_from_an_upgrade_find_keeps_its_file_with_the_job(tmp_path, monkeypatch):
+    # #570: the file each find was checked against goes with the job, for the import to look at again
+    from types import SimpleNamespace
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [
+        {"id": i, "seriesId": 7, "seasonNumber": 1, "episodeNumber": i, "series": {"title": "Show"},
+         "hasFile": True, "episodeFileId": 10 * i} for i in p["episodeIds"]])
+    started = []
+    monkeypatch.setattr(sync, "main", lambda ids, **kw: started.append(kw["batch"]))
+    body = {"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10}}
+    asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body))))
+    for thread in web.sync_threads:
+        thread.join()
+    record, = sync.job_store().load()
+    assert started == [record.id] and record.request.runtime_options()["episode_file_ids"] == {"1": 10}
+
+
 def test_a_full_check_a_service_failed_in_part_still_lists_what_it_found(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     # #541: a failed full check keeps the last full check's date, so a download between the two hid what it found.

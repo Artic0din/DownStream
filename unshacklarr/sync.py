@@ -1011,11 +1011,19 @@ def queued_card(ep: dict, show: dict, kind: str, batch: str | None, replace: boo
             **({"audio_override": audio} if audio else {})}  # and its audio language
 
 
+def checked_file_id(record: jobs.DownstreamJob, sonarr: str | None, episode_id: int) -> int | None:
+    """Replace from upgrade finds: the file this attempt (a retry's own) was checked against, again on import (#570)."""
+    options = record.request.options_for_item(jobs.episode_item(sonarr or None, episode_id).id)
+    return (options.get("episode_file_ids") or {}).get(str(episode_id))
+
+
 def add_to_job(batch: str, ep: dict, show: dict, replace: bool = False, first: bool = False) -> bool:
     """An episode into a running job's queue (queued again, retried): in its place if it was cancelled
     before its turn, else at the end, one download at a time; first: next, before the episodes still to come (a retry). False when the job took its last episode, or
     replaces files and this one doesn't (or the other way round): then it starts on its own."""
     sonarr = (instance() or {}).get("name", "")
+    if record := job_store().get_job(batch):  # read from Sonarr afresh: the file it was checked against, as main() sets it
+        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
     with jobs_lock:
         candidates = [
             j for j in batch_jobs.get(batch, [])
@@ -4916,6 +4924,17 @@ def note_download_answer(episode_id: int, show: dict, config: dict, generate_dv:
         write_atomic(path, json.dumps(seen))
 
 
+def forget_download_answer(episode_id: int) -> None:
+    """A download's answer still waiting for its file, dropped: Sonarr's next file is not the one it brings (#570)."""
+    name = (instance() or {}).get("name", "")
+    path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
+    with upgrades_lock:
+        seen = read_json(path, {})
+        if (seen.get(str(episode_id)) or {}).get("download"):
+            del seen[str(episode_id)]
+            write_atomic(path, json.dumps(seen))
+
+
 def common_language(order: list[str], parts: list[list[dict]]) -> str | None:
     """The first language of the order every part has a track in: exactly first, then by base language, as
     first_language goes (en-US, fr with en-GB and fr: fr)."""
@@ -4999,6 +5018,10 @@ class Kept(Exception):
     """Sonarr keeps the file it has: the download is no better."""
 
 
+class FileChanged(Kept):
+    """Sonarr keeps the file it has: it is not the one the Replace was checked against (#570)."""
+
+
 # A Sonarr busy importing or moving big files answers its reads late: 43 s for the series list during a batch import.
 SONARR_READ_TIMEOUT = 120
 
@@ -5075,6 +5098,11 @@ def import_episode(ep: dict, out: Path, replace: bool = False) -> None:
     # One import at a time per Sonarr: several big files moved at once make it answer too late (by mj23au, #10);
     # the downloads still run side by side
     with IMPORT_LOCKS.setdefault(sonarr_url(), threading.Lock()):
+        # Replace from an upgrade find: Sonarr's file looked at again after any wait for this lock, just before the import
+        if replace and (checked := ep.get("checkedFileId")):
+            now = sonarr_get(f"episode/{ep['id']}")
+            if now.get("hasFile") and now.get("episodeFileId") != checked:
+                raise FileChanged("Sonarr imported another file for this episode while the replacement downloaded")
         old_file = ep.get("episodeFileId") if ep.get("hasFile") else None
         for round_ in (1, 2):  # once more when Sonarr said it imported but moved nothing (by mj23au, #10)
             for attempt in range(1, IMPORT_ASKS + 1):
@@ -5443,7 +5471,9 @@ def main(episode_ids: list[int] | None = None, replace: bool = False, kind: str 
                 raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} in Settings › Connections › Sonarr first")
             with on_instance(inst):
                 episodes = chosen_episodes(episode_ids)
-                if batch and job_store().get_job(batch):
+                if batch and (record := job_store().get_job(batch)):
+                    for ep in episodes:
+                        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
                     by_id = {ep["id"]: ep for ep in episodes}
                     episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
                     for episode_id in dict.fromkeys(episode_ids):
@@ -5880,9 +5910,13 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
         except Kept as e:
             # Deliberate: the library keeps its better (or equal) file; ours waits in the downloads folder.
             run.say(f"{label}: not imported, the library keeps its file: {e}")
-            run.finish("kept", f"Not better: {e}", f"The download waits in {seen_by('sonarr_downloads', out)}")
+            changed = isinstance(e, FileChanged)  # each reason a whole text, for tools/i18n/extract.py to find
+            if changed:  # Upgrades would take this download's answer for the file Sonarr imported meanwhile
+                forget_download_answer(ep["id"])
+            run.finish("kept", f"Not replaced: {e}" if changed else f"Not better: {e}", f"The download waits in {seen_by('sonarr_downloads', out)}")
             notify_series(show, settings, "warning", f"Kept the existing file: {label}",
-                   f"Not better: {e}.\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.", batch=batch)
+                   (f"Not replaced: {e}." if changed else f"Not better: {e}.")
+                   + f"\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.", batch=batch)
             return
         except (RuntimeError, subprocess.CalledProcessError, requests.RequestException) as e:
             # The files stay in the downloads folder: nothing is imported, nothing is downloaded again.

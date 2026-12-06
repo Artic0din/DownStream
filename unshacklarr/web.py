@@ -6663,6 +6663,7 @@ async def _download(request):
         ids, sonarr_name, kind, replace, numbering,
         **({"audio": audio} if audio else {}),
         **({"extra": extra} if extra is not None else {}),
+        **({"episode_file_ids": {str(i): file for i, file in found_for.items()}} if found_for else {}),  # checked again on import (#570)
     )
     # before admission and its deadline (Sonarr may take longer). A job it overlaps answers it as admission would, and
     # at once: that job may end before admission looks again, which would then admit it unchecked

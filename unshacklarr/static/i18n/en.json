@@ -1682,6 +1682,13 @@
  "Not better: {0}.": [
   "e"
  ],
+ "Not replaced: {0}": [
+  "e"
+ ],
+ "Not replaced: {0}.": [
+  "e"
+ ],
+ "Sonarr imported another file for this episode while the replacement downloaded": [],
  "Not checked yet": [],
  "Not checked yet.": [],
  "Not connected": [],
