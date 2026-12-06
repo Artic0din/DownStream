@@ -3436,8 +3436,13 @@ async def list_cdm_routes(_):
 
 
 async def cdm_action(request):
-    body = await json_object(request)
     action = request.match_info["action"]
+    try:
+        body = await json_object(request)
+    except web.HTTPRequestEntityTooLarge:
+        if action != "add":
+            raise
+        raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, text=cdm.TOO_LARGE) from None
     folder = body["folder"] if "folder" in body else None
 
     def mutate() -> tuple[cdm.CdmRoute, dict] | None:

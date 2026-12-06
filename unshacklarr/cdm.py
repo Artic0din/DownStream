@@ -29,7 +29,8 @@ from unshacklarr.files import mask_credentials, no_credentials, shared_or_privat
 
 NAME = re.compile(r"[A-Za-z0-9][\w.@ -]{0,150}")  # device names as seen: letters, digits, _ . - @ and spaces
 SERVICE = re.compile(r"[A-Za-z0-9][\w-]{0,39}")
-MAX_SIZE = 1_000_000
+MAX_SIZE = 750_000  # its base64 in POST /api/cdm/add's JSON stays under aiohttp's 1 MiB body limit
+TOO_LARGE = f"A device file is at most {MAX_SIZE // 1000} KB"
 NO_CDM = "none"  # a service set to it uses no CDM at all (no DRM): Unshackle's cdm: section, as the fork reads it
 # remote_cdm entries the page edits, by kind: {key: label}; custom_api and others stay in unshackle.yaml
 REMOTE_KINDS = {
@@ -1268,7 +1269,9 @@ def add(wvds: Path, prds: Path, filename: str, content: bytes) -> dict:
     kind, magic = KINDS[suffix]
     if not NAME.fullmatch(path.stem) or "/" in filename or "\\" in filename:  # a name, never a path
         raise CdmError(f"Not a usable device name: {path.stem!r}")
-    if len(content) > MAX_SIZE or not content.startswith(magic):
+    if len(content) > MAX_SIZE:
+        raise CdmError(TOO_LARGE)
+    if not content.startswith(magic):
         raise CdmError(f"Not a {kind} device: a {suffix} file starts with {magic.decode()}")
     with ROUTE_LOCK:
         folder = wvds if kind == "Widevine" else prds
