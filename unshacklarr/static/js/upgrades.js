@@ -1,7 +1,7 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
 import { S, LATE, api, busy, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
-import { amb, fill, ladderOf, mini, plural, queue } from './series.js';
+import { amb, ask, fill, ladderOf, mini, plural } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const head = (acts = '') => `<div class="titlebar pg sub"><h1 class="large" id="view-h" tabindex="-1">Upgrades</h1><div class="tb-acts" data-k="acts">${acts}</div></div>`;
@@ -104,7 +104,7 @@ export function render(root) {
     });
   }
   // Check or Stop: asked, then read again; a check refused (one is running) says why under the title bar
-  const ask = (button, what) => busy(button, what === 'check' ? 'Checking' : 'Stopping', async () => {
+  const act = (button, what) => busy(button, what === 'check' ? 'Checking' : 'Stopping', async () => {
     const error = await api(`/api/upgrades/${what}`, {}).then(() => null, e => e);
     if (!gone) await load();  // read first: a read clears the line below
     if (gone || !error) return LATE;
@@ -116,7 +116,7 @@ export function render(root) {
   // One download per series, each replacing its files; a refusal stops the rest, and what was queued before it stays queued
   const download = button => busy(button, 'Downloading', async () => {
     const groups = bySeries().map(list => list.filter(i => picked.has(i.episodeId)).map(i => i.episodeId)).filter(g => g.length);
-    const { queued, refusal, words } = await queue(groups, { replace: true });
+    const { queued, refusal, words } = await ask(groups, { replace: true });
     if (gone) return LATE;
     queued.forEach(id => { sent.add(id); picked.delete(id); });
     refused = refusal;
@@ -135,8 +135,8 @@ export function render(root) {
   });
   root.addEventListener('click', e => {
     const b = e.target.closest('button');
-    if (b?.matches('[data-check]')) ask(b, 'check');
-    if (b?.matches('[data-stop]')) ask(b, 'stop');
+    if (b?.matches('[data-check]')) act(b, 'check');
+    if (b?.matches('[data-stop]')) act(b, 'stop');
     if (b?.matches('[data-get]')) download(b);
     if (b?.dataset.all) {
       const ticks = [...b.closest('.scard').querySelectorAll('.tick')], on = !ticks.every(t => t.checked);

@@ -97,6 +97,9 @@ Every change worth knowing, newest first. The format follows
 - **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
   and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
   and the series hidden from the Schedule, shown again with one switch. (#460)
+- **Catch-Up and Stats in the new interface.** Catch-Up lists the missing episodes of the managed series by series,
+  aired in the last 7, 30 or 90 days or ever, to pick and download together; a refusal says why and keeps the
+  selection. Stats adds up the download history: the last 30 days, eight weeks, and each service. (#461)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)

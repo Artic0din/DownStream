@@ -601,7 +601,7 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | `#/settings/backups` | `backups.js` | `backups.css` |
 
 `detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs,
-and `queue(groups, extra)`, which asks for downloads group by group, each a job of its own, and stops at the first refusal: what was queued stays queued.
+and `ask(ids, options)`, which asks for downloads, as Catch-Up and Upgrades do too; given groups of ids, it asks group by group.
 `schedule.js` takes a series' logo, backdrop and a day's words from `./series.js` too.
 `upgrades.js` and `quality.js` take a series' poster in a row (`mini`) and the ladder it downloads with (`ladderOf`) from `./series.js` too.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
