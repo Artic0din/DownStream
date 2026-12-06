@@ -5,7 +5,7 @@ import { S, api, banner, busy, confirmed, day, empty, esc, failed, field, glyph,
 const back = `<div class="navrow narrow-only"><a class="back" href="#/services">${ic('back')}Services</a></div>`;
 const head = (acts = '') => `${back}<div class="titlebar pg"><h1 class="large" id="view-h">Devices</h1>${acts && `<div class="tb-acts">${acts}</div>`}</div>`;
 const sec = (id, title, n = null) => `<div class="sec"><h2 id="${id}">${title}${n === null ? '' : ` <span class="n num">${n}</span>`}</h2></div>`;
-const NAME = /^[A-Za-z0-9][\w.@ -]{0,150}$/;
+const NAME = /^[A-Za-z0-9][\p{L}\p{N}_.@ -]{0,150}$/u;  // cdm.NAME: Python's \w takes any letter or digit, not only ASCII
 const KINDS = [['decrypt_labs', 'Decrypt Labs'], ['widevine', 'Widevine, pywidevine serve'], ['playready', 'PlayReady, remote']];
 const key = d => `${d.kind}:${d.name}`;
 const find = (o, tag) => o?.[Object.keys(o || {}).find(k => k.toLowerCase() === tag.toLowerCase())];

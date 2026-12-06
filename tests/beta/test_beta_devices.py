@@ -185,11 +185,13 @@ def test_routes_as_unshackle_yaml_writes_them(downstream, tmp_path, screen: Page
     def routes(server):
         (server.data / YAML).write_text(f"serve:\n  api_secret: x\ncdm:\n  atvp: {PLAYREADY}\n  DSNP:\n    widevine: {WIDEVINE}\n")
         (server.data / "unshackle" / "WVDs" / "none.wvd").write_bytes(device_file("Widevine"))  # its name is No Device's value
+        (server.data / "unshackle" / "WVDs" / "Café.wvd").write_bytes(device_file("Widevine"))  # a name cdm.NAME takes
 
     visit(downstream, tmp_path, page, before=routes)
     show(page, "In Use")
     expect(page.get_by_label("Device for Apple TV+")).to_have_value(PLAYREADY)
     expect(page.get_by_label("Device for Apple TV+").locator('option[value="none"]')).to_have_text("No Device")
+    expect(page.get_by_label("Device for Apple TV+").locator('option[value="Café"]')).to_have_count(1)
     show(page, "Devices")
     expect(card(page, PLAYREADY)).to_contain_text("Apple TV+")  # used by, as its name
     show(page, "In Use")
