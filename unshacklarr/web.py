@@ -6926,9 +6926,8 @@ def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
     another episode's title (Channel 4's S04E01 is another episode); else the series' numbering, as before."""
     own = sonarr_sync.service_episode(show, e["seasonNumber"], e["episodeNumber"])
     hit = lists.get(str(serie["tvdbId"]))
-    if not hit or hit.get("service") != show.get("service") or hit.get("title") != str(show.get("title")) \
-            or hit.get("v") != SERVICE_LIST_FORMAT:  # a 1.4.0 listing can't tell a very title from a close one
-        return own  # no listing, or one of another service or URL: nothing to go by
+    if not same_listing(hit, show) or hit.get("v") != SERVICE_LIST_FORMAT:  # a 1.4.0 listing can't tell a very title from a close one
+        return own  # no listing, or one of another service, URL or numbering: nothing to go by
     available = hit.get("available") or {}
     found = available.get(str(e["id"]))
     if found and (found.get("match") != "title" or found.get("same")):  # a title only when the very title (#12)
@@ -6960,6 +6959,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
     now = datetime.now(timezone.utc)
     keep_days = float(sonarr_sync.SETTINGS.get("upgrade_recheck_days", 30) or 0)
     seen = read_json(upgrades_seen_file(name), {})
+    judged, elsewhere = {k: v.get("ladder") for k, v in seen.items()}, set()  # elsewhere: failed, their last find of another service, page or ladder
     lists = {} if inst else read_json(SERVICE_LISTS, {})  # kept with the main Sonarr's episode ids only
     try:
         work = upgrade_candidates(config, only)
@@ -7006,7 +7006,10 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     listed = sonarr_sync.list_tracks(show, config, request, ladder) or []
                 except (UnshackleError, ValueError) as err:
                     upgrade_scan["errors"] += 1
-                    failed.update(w[3]["id"] for w in wanted.values())  # their last finds stay until they are asked
+                    failed.update(w[3]["id"] for w in wanted.values())  # their last finds stay until they are asked,
+                    # unless judged elsewhere (#572); --generate-dv either way, as an outage can't tell it
+                    here = {sonarr_sync.ladder_stamp(ladder, show, config, dv) for dv in (False, True)} | {None}
+                    elsewhere.update(w[3]["id"] for w in wanted.values() if judged.get(str(w[3]["id"])) not in here)
                     print(f"Upgrades: {serie['title']} {', '.join(wanted)}: {err}", flush=True)
                     continue
                 finally:
@@ -7049,7 +7052,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             # a find kept as its service failed keeps the date of the check that made it: Upgrades judges it by that
             dated = last.get("series_checked") or {}
             found += [{**i, "checked": i.get("checked") or dated.get(str(i.get("tvdbId"))) or last.get("checked")}
-                      for i in last.get("items") or [] if i.get("episodeId") in failed and i.get("episodeId") not in got]
+                      for i in last.get("items") or [] if i.get("episodeId") in failed - elsewhere and i.get("episodeId") not in got]
             # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh
             alone = {**(before.get("series_checked") or {}), **{str(t): now.isoformat() for t in only}} if only else {}
             # the series checked (those with a file the ladder could better): Episodes then goes by what was found for them
