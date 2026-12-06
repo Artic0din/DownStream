@@ -46,11 +46,12 @@ export function episodesOf(s) {
 // and gives a whole request the first it finds), so each episode is asked by itself. A refusal (the server admits ASKED_AT_ONCE
 // downloads, web.py) stops it, and what was queued before stays queued. words: both said together, the refusal not lost under the count.
 // job: the last queued's, its cards' batch
-export async function ask(ids, { sonarr = '', retry = false, replace = false } = {}) {
+export async function ask(ids, { sonarr = '', retry = false, replace = false, files } = {}) {
   const queued = [];
   let refusal = '', job;
   for (const episodeIds of Array.isArray(ids[0]) ? ids : retry ? ids.map(id => [id]) : [ids]) {  // groups: one job each (Upgrades)
-    const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}) })
+    const error = await api('/api/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
+      ...(files && { episodeFileIds: files(episodeIds) }) })
       .then(a => void (job = a?.job_id), e => e);
     if (error) { refusal = error.message; break; }
     queued.push(...episodeIds);

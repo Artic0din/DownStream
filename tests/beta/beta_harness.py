@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from axe_playwright_python.sync_playwright import Axe
-from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Locator, Page, Route, TimeoutError as PlaywrightTimeoutError
 
 from unshacklarr.backend import UnshackleError
 
@@ -70,7 +70,7 @@ def episodes(sid: int) -> list[dict]:
         has_file = n < 3
         out.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
                     "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
-                    "hasFile": has_file, "monitored": True, "episodeFileId": sid * 1000 + n if has_file else 0})
+                    "hasFile": has_file, "monitored": True, "episodeFileId": sid * 1000 + n + 500 if has_file else 0})
     return out
 
 
@@ -380,6 +380,15 @@ def upgradable(data: Path) -> dict:
 
 def upgrades(server, page: Page) -> dict:
     return page.request.get(f"{server.url}/api/upgrades").json()
+
+
+def with_files(route: Route) -> None:
+    """GET /api/upgrades with each find's file id, which the page sends back with Replace (#535). main's server records it
+    (#533), this branch's may not yet: the fake Sonarr's file of an episode is its id plus 500 (episodes), so the same either way,
+    and never the episode's own id, so a page that sent episode ids for file ids fails."""
+    answer = route.fetch()
+    found = answer.json()
+    route.fulfill(response=answer, json={**found, "items": [{"episodeFileId": i["episodeId"] + 500, **i} for i in found["items"]]})
 
 
 def checked(server, page: Page) -> dict:

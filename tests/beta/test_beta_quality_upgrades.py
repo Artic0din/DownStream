@@ -9,10 +9,13 @@ from datetime import timedelta
 
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, SERIES, assert_accessible, checked, jobs_for, on_screen, save_config, upgradable, upgrades, wait_until
+from beta_harness import (NOW, SERIES, assert_accessible, checked, jobs_for, on_screen, save_config, upgradable, upgrades, wait_until,
+                          with_files)
 
 SPREAD = "Spread Rechecks must be between 0 and 90"
 FULL = "Too many downloads requested at once: wait for some to finish"
+CHANGED = ("Nothing was replaced: Sonarr's file for The Long Field S01E01 has changed since this list loaded. "
+           "Load the list again to see what is still worth replacing.")  # as web.py file_changed words it
 SLOW = 5_000  # the page reads a running check again every 1.5 s
 SETTLED = "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"  # Download's fill, eased in
 
@@ -334,6 +337,29 @@ def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, 
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {FULL}")
     assert [a["episodeIds"] for a in asked] == [[1001], [2001]] and all(a["replace"] is True for a in asked)
     expect(page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b"))).to_be_checked()  # still to send
+    wait_until(lambda: jobs_for(server, "S01E01"), 15)
+
+
+def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(downstream, tmp_path, page):
+    # #535: Replace sends the file each find was checked against; the server refuses one Sonarr has imported since
+    server = downstream(both(upgradable(tmp_path)))
+    server.log_in(page)
+    checked(server, page)
+    asked = []
+
+    def answer(route: Route):  # the first series' episode is still that file; the second's has changed in Sonarr
+        asked.append(route.request.post_data_json)
+        route.fallback() if len(asked) == 1 else route.fulfill(status=409, body=CHANGED, content_type="text/plain")
+    page.route(re.compile(r"/api/upgrades$"), with_files)
+    page.route(re.compile(r"/api/download$"), answer)
+    page.goto(f"{server.url}/#/downloads/upgrades")
+    pick(page, "Episode 1").check()
+    page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
+    page.get_by_role("button", name="Download").click()
+    expect(on_screen(page, CHANGED)).to_be_visible()
+    expect(page.locator("#live")).to_have_text(f"1 episode queued. {CHANGED}")
+    assert asked == [{"episodeIds": [1001], "replace": True, "episodeFileIds": {"1001": 1501}},
+                     {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2501}}]  # each series' own
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
 
 

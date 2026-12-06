@@ -8,7 +8,8 @@ import re
 
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, SONARR_KEY, SONARR_URL, assert_accessible, checked, configured, jobs_for, on_screen, upgradable, wait_until
+from beta_harness import (NOW, SONARR_KEY, SONARR_URL, assert_accessible, checked, configured, jobs_for, on_screen, upgradable, wait_until,
+                          with_files)
 
 SLOW = 5_000  # a running check is read again every 1.5 s
 BETTER = "720p AVC SDR → 1080p AVC SDR"
@@ -51,7 +52,8 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
 
 
 def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_path, screen):
-    server = opened(downstream, tmp_path, screen, "/episodes", before=lambda server: checked(server, screen))
+    server = opened(downstream, tmp_path, screen, "/episodes",
+                    before=lambda server: (checked(server, screen), screen.route(re.compile(r"/api/upgrades\?tvdb="), with_files)))
     asked = []
     screen.on("request", lambda r: asked.append(r.post_data_json) if r.url.endswith("/api/download") else None)
     screen.get_by_role("button", name="Select Upgrades, Season 1").click()
@@ -63,8 +65,8 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     assert_accessible(screen)
     bar.get_by_role("button", name="Download").click()
     expect(screen.locator("#live")).to_have_text("3 episodes queued")
-    # the missing one beside nothing; the upgrades replacing their files
-    assert asked == [{"episodeIds": [1003]}, {"episodeIds": [1001, 1002], "replace": True}]
+    # the missing one beside nothing; the upgrades replacing their files, each the file its find was for (#535)
+    assert asked == [{"episodeIds": [1003]}, {"episodeIds": [1001, 1002], "replace": True, "episodeFileIds": {"1001": 1501, "1002": 1502}}]
     expect(screen.get_by_role("checkbox", name=re.compile("S01E0[123]"))).to_have_count(0)  # queued: no longer to pick
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
 
