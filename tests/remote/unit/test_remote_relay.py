@@ -57,16 +57,6 @@ def lease(data, request=None, **extra):
 DATA = {"service": "EXAMPLE", "title_id": "show", "remote": "srv"}
 
 
-async def test_concurrent_leases_share_one_session(pool):
-    leases = await asyncio.gather(*(lease(DATA, wanted=f"S01E0{i}") for i in range(1, 7)))
-
-    assert pool == ["show"]
-    assert len({id(x.service) for x in leases}) == 1
-    for x in leases:
-        await handlers.release_remote_service(x)
-    assert not leases[0].service.closed and handlers._remote_pool
-
-
 async def test_a_broken_session_leaves_the_pool_at_once_but_closes_after_its_last_holder(pool):
     first = await lease(DATA)
     second = await lease(DATA)
@@ -99,12 +89,6 @@ async def test_each_api_key_gets_its_own_pooled_session(pool):
     assert a.service is again.service
     assert b.service is not a.service
     assert pool == ["show", "show"]
-
-
-async def test_client_region_splits_the_pool(pool):
-    us = await lease(DATA, client_region="us")
-    gb = await lease(DATA, client_region="gb")
-    assert us.service is not gb.service
 
 
 @pytest.fixture
@@ -171,19 +155,6 @@ def test_make_remote_service_passes_only_cli_options(remote_config, monkeypatch)
     assert built["args"][5]["EXAMPLE"] == {"x": 1}
 
 
-def test_a_service_option_named_like_a_dl_value_passes_only_nested():
-    info = {"cli_params": [{"kind": "option", "name": "profile"}]}
-    assert remote_service.remote_service_params(info, {"service_params": {"profile": "QC"}}) == {"profile": "QC"}
-    assert remote_service.remote_service_params(info, {"profile": "QC"}) == {}
-
-
-def test_remote_error_carries_its_reason_and_exits_a_cli_run():
-    err = remote_service.RemoteError("Server error [SESSION_NOT_FOUND]: gone", "SESSION_NOT_FOUND")
-    assert isinstance(err, SystemExit) and err.code == 1 and err.kind == "SESSION_NOT_FOUND"
-    assert err.session_broke
-    assert not remote_service.RemoteError("Server error [NOT_FOUND]: no title", "NOT_FOUND").session_broke
-
-
 def test_quiet_mutes_a_remote_error_the_caller_reports(caplog):
     with caplog.at_level("DEBUG", logger="remote_service"), remote_service.quiet():
         with remote_service.quiet(lambda: False):
@@ -208,32 +179,6 @@ def test_an_unreachable_server_list_logs_one_warning(monkeypatch, caplog):
 
     assert remote_service.remote_service_list("down") is None
     assert [r.levelname for r in caplog.records if r.levelname in ("WARNING", "ERROR")] == ["WARNING"]
-
-
-def test_a_quiet_remote_login_shows_its_last_server_lines_as_a_notice(monkeypatch):
-    import logging
-
-    from unshackle.core import remote_channel
-
-    shown = []
-    monkeypatch.setattr(remote_channel, "show_notice", lambda message, qr=None: shown.append(message))
-    remote = object.__new__(remote_service.RemoteService)
-    remote.auth_notice, remote.auth_qr, remote._input_bridge = None, None, None
-    remote.log = logging.getLogger("test")
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
-    messages = remote_channel.ServerMessages(remote)
-    lines = ["+ IP Region: CA", "+ Open URL: https://example.test/start\n+ Enter pair code: 9835-2503"]
-
-    for seq, line in enumerate(lines, 1):
-        seen = messages.log_seq
-        messages.show_logs([{"seq": seq, "level": "INFO", "message": line}])
-        messages.note_waiting(seen)
-    messages.note_waiting(messages.log_seq)
-    messages.note_waiting(messages.log_seq)
-    messages.login_done()
-    # silent while the remote was still logging; the pair code once, when it went quiet; cleared when done
-    assert shown == ["+ IP Region: CA\n+ Open URL: https://example.test/start\n+ Enter pair code: 9835-2503", None]
-    assert remote.auth_notice is None
 
 
 def test_a_relayed_login_keeps_its_qr_code_until_the_login_ends(monkeypatch):

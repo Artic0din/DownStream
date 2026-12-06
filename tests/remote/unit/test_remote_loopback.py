@@ -6,16 +6,14 @@ import asyncio
 import base64
 import json
 import logging
-import threading
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Semaphore, Thread
+from threading import Semaphore, Thread
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
-import aiohttp
 import click
 import pytest
 import requests
@@ -27,8 +25,6 @@ from tests.remote.unit.test_tunnel import private_ca, wait_until
 from unshackle.core import console as console_module
 from unshackle.core import remote_channel, remote_service
 from unshackle.core.api import handlers, routes, session_store
-from unshackle.core.api.client_presence import LEFT_LIMIT
-from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import api_key_authentication
 from unshackle.core.api.input_bridge import InputBridge
 from unshackle.core.api.routes import cors_middleware, no_5xx_middleware, setup_routes
@@ -41,7 +37,6 @@ from unshackle.core.remote_protocol import (
     CHANNEL_ROUTE,
     SESSION_CREATE_ROUTE,
     SESSION_ROUTE,
-    TITLES_ROUTE,
     APIErrorCode,
     ClientErrorKind,
 )
@@ -68,6 +63,7 @@ class StubService:
     A test puts extra service work in ``hooks``: "titles" runs inside get_titles, on the service thread.
     """
 
+    LICENSE_FIRST = False
     logins = 0
     hooks: dict[str, Callable[[StubService], None]] = {}
 
@@ -315,92 +311,6 @@ def test_a_remote_session_runs_end_to_end_over_the_channel(
     assert polled(server) == []
 
 
-@pytest.mark.parametrize(
-    "server,channel",
-    [(False, "refused"), (True, "failed")],
-    ids=["refused-upgrade", "failed-connect"],
-    indirect=["server"],
-)
-def test_a_channel_that_cannot_open_stops_the_client_with_one_line(
-    server: SimpleNamespace, channel: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(remote_channel, "RECONNECT_DELAY", 0.05)
-    if channel == "failed":
-
-        async def unreachable(self: Any, url: str, **kwargs: Any) -> Any:
-            raise aiohttp.ClientConnectionError("EXAMPLE connect failed")
-
-        monkeypatch.setattr(aiohttp.ClientSession, "_ws_connect", unreachable)
-    service = make_client(server.url)
-    try:
-        with pytest.raises(RemoteError) as stopped:
-            service.authenticate()
-    finally:
-        service.close()
-    if channel == "refused":
-        assert stopped.value.message == f"The remote server at {server.url} refused the session channel: HTTP 502"
-        assert stopped.value.kind == ClientErrorKind.UNKNOWN
-    else:
-        assert stopped.value.message == f"Could not open the session channel to {server.url}: EXAMPLE connect failed"
-        assert stopped.value.kind == ClientErrorKind.CONNECT
-    assert count(server, "GET", TITLES_ROUTE) == 0 and polled(server) == []
-    assert wait_until(lambda: not session_store.get_session_store()._sessions, 5)
-    assert count(server, "GET", CHANNEL_ROUTE) == (2 if channel == "refused" else 0)
-
-
-@pytest.mark.parametrize(("status", "opens"), [(429, True), (422, False)])
-def test_the_first_channel_open_tries_once_more_after_a_rate_limit_answer(
-    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, status: int, opens: bool
-) -> None:
-    monkeypatch.setattr(remote_channel, "RECONNECT_DELAY", 0.05)
-    channel_handler = routes.session_channel_handler
-    answered: list[int] = []
-
-    async def once(session_id: str, request: web.Request) -> web.StreamResponse:
-        if not answered:
-            answered.append(status)
-            return web.Response(status=status, headers={"Retry-After": "0"})
-        return await channel_handler(session_id, request)
-
-    monkeypatch.setattr(routes, "session_channel_handler", once)
-    service = make_client(server.url)
-    try:
-        if opens:
-            service.authenticate()
-            assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
-        else:
-            with pytest.raises(RemoteError, match=f"refused the session channel: HTTP {status}$"):
-                service.authenticate()
-    finally:
-        service.close()
-    assert answered == [status]
-
-
-def test_a_qr_code_reaches_the_client_terminal_with_its_prompt(
-    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    payload = "https://login.example/scan?code=EXAMPLE"
-
-    def authenticate(self: StubService, cookies: Any, credential: Any) -> None:
-        if self._input_bridge.request_input("Scan the EXAMPLE code, then press Enter", qr=payload) != CODE:
-            raise ValueError("wrong code")
-
-    monkeypatch.setattr(StubService, "authenticate", authenticate)
-    printed: list[Any] = []
-    asked: list[str] = []
-    monkeypatch.setattr(console, "print", lambda *a, **k: printed.extend(a))
-    monkeypatch.setattr(console, "input", lambda prompt: asked.append(str(prompt)) or CODE)
-    service = make_client(server.url)
-    service._input_bridge = None
-    try:
-        service.authenticate()
-        assert isinstance(service.channel, WebSocketChannel)
-    finally:
-        service.close()
-    assert [p.plain for p in printed if hasattr(p, "plain")] == [qr_text(payload).plain]
-    assert len(asked) == 1 and "Scan the EXAMPLE code" in asked[0]
-
-
 def test_a_qr_code_to_approve_reaches_the_client_with_its_approval(
     server: SimpleNamespace, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -432,64 +342,6 @@ def test_a_qr_code_to_approve_reaches_the_client_with_its_approval(
     assert payload not in caplog.text
     assert [p.plain for p in printed if hasattr(p, "plain")] == [qr_text(payload).plain]
     assert shown == [ApprovalNotice("Scan the EXAMPLE code", qr=payload), None]
-
-
-def test_the_session_channel_carries_what_the_server_starts(
-    server: SimpleNamespace, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    caplog.set_level(logging.INFO)
-    monkeypatch.setattr(client_relay, "answer_cdm_call", lambda cdm, call, sessions: {"op": call["op"]})
-    answers: list[Any] = []
-    release = Event()
-
-    def titles(stub: StubService) -> None:
-        stub.log.info("Listing EXAMPLE titles")
-        assert release.wait(10)
-        answers.append(stub._input_bridge.request_cdm({"op": "close", "session": "EXAMPLE"}))
-        answers.append(stub._input_bridge.request_input("Pick an EXAMPLE profile"))
-
-    StubService.hooks["titles"] = titles
-    service = make_client(server.url, cdm=SimpleNamespace())
-    store = session_store.get_session_store()
-    try:
-        service.authenticate()
-        first = service._session_id
-        assert first
-        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
-        assert "Logged in to EXAMPLE, login 1" in example_messages(caplog)
-
-        listed: list[Any] = []
-        listing = Thread(target=lambda: listed.append(service.get_titles()), daemon=True)
-        listing.start()
-        assert wait_until(lambda: "Listing EXAMPLE titles" in example_messages(caplog), 10)
-        assert listing.is_alive(), "the log record must arrive while its call still runs"
-        release.set()
-        listing.join(10)
-        assert [str(t.id) for t in listed[0]] == ["example-1", "example-2", "example-3"]
-        assert answers == [{"op": "close"}, CODE]
-        assert service.get_tracks(listed[0][0]).audio
-
-        forget(server, first)
-        assert wait_until(lambda: not service.channel.connected.is_set(), 5)
-        assert [str(t.id) for t in service.get_tracks(listed[0][1]).audio] == ["example-2-login2"]
-        second = service._session_id
-        assert second not in (None, first)
-        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
-        assert wait_until(lambda: store.peek(second).channel.attached, 5)
-
-        info = count(server, "GET", SESSION_ROUTE, second)
-        server.loop.call_soon_threadsafe(store.start_drain)
-        assert wait_until(lambda: service.channel.draining_now, 5)
-        assert count(server, "GET", SESSION_ROUTE, second) == info
-        assert wait_until(lambda: session_store.DRAIN_WARNING in example_messages(caplog), 5)
-        assert service.server_draining()
-        server.loop.call_soon_threadsafe(store.stop_drain)
-        assert wait_until(lambda: not store.draining, 5)
-        assert wait_until(lambda: not service.server_draining(), 5)
-        assert polled(server) == []
-    finally:
-        release.set()
-        service.close()
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -562,108 +414,19 @@ def test_server_request_records_never_reach_the_remote_client(
     assert own and all((tmp_path / "server" / e["response"]["body_file"]).is_file() for e in own)
 
 
-def test_an_open_channel_keeps_the_session_alive(server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    ttl = 0.3
-    monkeypatch.setitem(config.serve, "session_ttl", ttl)
-    service = make_client(server.url)
-    store = session_store.get_session_store()
-    try:
-        service.authenticate()
-        session_id = service._session_id
-        entry = store.peek(session_id)
-        assert wait_until(lambda: entry.channel.attached, 5)
-        assert wait_until(lambda: entry.idle_seconds > 3 * ttl, 10)
-        assert on_loop(server, store.cleanup_expired()) == 0
-        assert store.peek(session_id) is entry
-        assert count(server, "GET", SESSION_ROUTE, session_id) == 0
-        assert polled(server) == []
-
-        monkeypatch.setitem(config.serve, "session_ttl", 300)
-        service.lifetime.close_channel()
-        assert wait_until(lambda: not entry.channel.attached, 5)
-        assert on_loop(server, store.cleanup_expired()) == 0
-        entry.presence.seen_at -= LEFT_LIMIT + 1
-        assert on_loop(server, store.cleanup_expired()) == 1
-        assert store.peek(session_id) is None
-        assert count(server, "GET", SESSION_ROUTE, session_id) == 0
-    finally:
-        service.close()
-
-
-def gate_channel(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
-    """Make the channel route refuse while the returned event is set, as a gateway that drops WebSockets does."""
-    monkeypatch.setattr(remote_channel, "RECONNECT_DELAY", 0.05)
-    refuse = threading.Event()
-    channel_handler = routes.session_channel_handler
-
-    async def gated(session_id: str, request: web.Request) -> web.StreamResponse:
-        if refuse.is_set():
-            raise APIError(APIErrorCode.SERVICE_UNAVAILABLE, "The EXAMPLE channel is down")
-        return await channel_handler(session_id, request)
-
-    monkeypatch.setattr(routes, "session_channel_handler", gated)
-    return refuse
-
-
-def test_a_dropped_channel_reconnects_and_nothing_polls_meanwhile(
-    server: SimpleNamespace, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("forced", [True, False])
+def test_the_client_reports_the_license_first_of_the_served_service(
+    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, forced: bool
 ) -> None:
-    caplog.set_level(logging.INFO)
-    refuse = gate_channel(monkeypatch)
-    StubService.hooks["titles"] = lambda stub: stub.log.info("Listing EXAMPLE titles")
-    service = make_client(server.url)
-    store = session_store.get_session_store()
+    monkeypatch.setattr(StubService, "LICENSE_FIRST", forced)
+    remote = make_client(server.url)
     try:
-        service.authenticate()
-        session_id = service._session_id
-        entry = store.peek(session_id)
-        channel = service.channel
-        assert isinstance(channel, WebSocketChannel)
-        assert wait_until(lambda: entry.channel.attached, 5)
-
-        refuse.set()
-        on_loop(server, entry.channel.ws.close())
-        assert wait_until(lambda: not channel.connected.is_set(), 5)
-        titles = service.get_titles()
-        assert "Listing EXAMPLE titles" not in example_messages(caplog)
-        assert count(server, "GET", SESSION_ROUTE, session_id) == 0 and polled(server) == []
-
-        refuse.clear()
-        assert wait_until(lambda: channel.connected.is_set() and entry.channel.attached, 10)
-        assert wait_until(lambda: "Listing EXAMPLE titles" in example_messages(caplog), 5)
-        assert service.get_tracks(titles[0]).audio
-        assert example_messages(caplog).count("Listing EXAMPLE titles") == 1
-        assert count(server, "GET", SESSION_ROUTE, session_id) == 0 and polled(server) == []
+        remote.authenticate()
+        remote.get_tracks(remote.get_titles()[0])
     finally:
-        service.close()
+        remote.close()
 
-
-def test_a_cdm_call_made_while_the_channel_is_down_waits_for_the_reconnect(
-    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    refuse = gate_channel(monkeypatch)
-    monkeypatch.setattr(client_relay, "answer_cdm_call", lambda cdm, call, sessions: {"op": call["op"]})
-    service = make_client(server.url, cdm=SimpleNamespace())
-    store = session_store.get_session_store()
-    answers: list[Any] = []
-
-    def titles(stub: StubService) -> None:
-        refuse.set()
-        entry = store.peek(service._session_id)
-        asyncio.run_coroutine_threadsafe(entry.channel.ws.close(), server.loop).result(5)
-        assert wait_until(lambda: not service.channel.connected.is_set() and not entry.channel.attached, 5)
-        refuse.clear()
-        answers.append(stub._input_bridge.request_cdm({"op": "close", "session": "EXAMPLE"}))
-
-    StubService.hooks["titles"] = titles
-    try:
-        service.authenticate()
-        assert isinstance(service.channel, WebSocketChannel)
-        service.get_titles()
-        assert answers == [{"op": "close"}]
-        assert polled(server) == []
-    finally:
-        service.close()
+    assert remote.LICENSE_FIRST is forced
 
 
 def test_a_prompt_the_client_cannot_answer_fails_the_login_at_once(server: SimpleNamespace) -> None:

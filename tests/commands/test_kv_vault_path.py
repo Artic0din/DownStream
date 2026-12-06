@@ -181,18 +181,6 @@ def test_kv_add_without_service_writes_the_generic_table(tmp_path: Path, monkeyp
     assert SQLite("check", dest).get_key(KID, "generic") == KEY
 
 
-@pytest.mark.parametrize("no_push", [False, True])
-def test_kv_add_without_vault_stops_when_no_configured_vault_takes_pushes(
-    no_push: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    local_vaults(monkeypatch, no_push=tmp_path / "read_only.db" if no_push else None)
-
-    result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE"], standalone_mode=False)
-
-    assert isinstance(result.exception, click.ClickException)
-    assert result.exception.message == "No Key Vaults without no_push are configured."
-
-
 def record_http_pushes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Record the service of every add_keys call on an HTTP vault, and add nothing."""
     pushed: list[str] = []

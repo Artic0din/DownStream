@@ -538,6 +538,45 @@ def download_tracks_in_passes(
             DOWNLOAD_CANCELLED.clear()  # never leave a failed track's cancel set for later code
 
 
+def license_before_download(
+    tracks: Iterable[AnyTrack],
+    max_concurrent: int,
+    run_one: Callable[[AnyTrack, int], None],
+    on_track_downloaded: Callable[[AnyTrack], None],
+    *,
+    skip_subtitle_errors: bool,
+) -> None:
+    """Run each track of a title as a licence-only download, as ``--skip-dl`` does (``--license-first``).
+
+    The download after it finds the content keys held and sends no licence. A failed licence raises before any
+    segment of the title downloads; a subtitle that ``skip_subtitle_errors`` lets fail is left to the download.
+    The service gets no TRACK_DOWNLOADED event for a track that has no file yet.
+    """
+    DOWNLOAD_LICENCE_ONLY.set()
+    events.unsubscribe(events.Types.TRACK_DOWNLOADED, on_track_downloaded)
+    try:
+        download_tracks_in_passes(
+            tracks,
+            max_concurrent,
+            run_one,
+            skip_subtitle_errors=skip_subtitle_errors,
+            on_subtitle_skipped=lambda _: None,
+        )
+    finally:
+        DOWNLOAD_LICENCE_ONLY.clear()
+        events.subscribe(events.Types.TRACK_DOWNLOADED, on_track_downloaded)
+
+
+def without_skip_states(progress: Callable[..., None], **kwargs: Any) -> None:
+    """Pass an update to ``progress``, but not the SKIPPING or SKIPPED state that ends a licence-only download.
+
+    A SKIPPED track that a failed licence cancelled still shows SKIPPED.
+    """
+    state = kwargs.get("downloaded")
+    if state != "[yellow]SKIPPING" and (state != "[yellow]SKIPPED" or DOWNLOAD_CANCELLED.is_set()):
+        progress(**kwargs)
+
+
 DISK_NEED_FACTOR = 2
 """Times its estimated track size that a title needs on the temp volume: each encrypted track and its decrypted copy."""
 
@@ -1342,6 +1381,12 @@ class dl:
         "--skip-dl", is_flag=True, default=False, help="Skip downloading while still retrieving the decryption keys."
     )
     @click.option(
+        "--license-first",
+        is_flag=True,
+        default=False,
+        help="Get the content keys of every track of a title before any track of the title downloads.",
+    )
+    @click.option(
         "--all-drm",
         is_flag=True,
         default=False,
@@ -1985,6 +2030,7 @@ class dl:
         range_fallback: bool = False,
         existing_file_policy: str | None = None,
         nfo: bool | None = None,
+        license_first: bool = False,
         *_: Any,
         **__: Any,
     ) -> RunOutcome:
@@ -2646,9 +2692,10 @@ class dl:
                     exact_match=exact_lang,
                 )
 
+            music = isinstance(title, Song)
             if list_:
                 redraw_header([audio for audio in title.tracks.audio if not acodec or audio.codec in acodec])
-                available_tracks, _ = title.tracks.tree()
+                available_tracks, _ = title.tracks.tree(music=music)
                 print_listing(listing_panel(available_tracks, "Available Tracks"))
                 continue
 
@@ -2684,7 +2731,7 @@ class dl:
                 settle_post_script_group(title)
                 continue
 
-            selected_tracks, tracks_progress_callables = title.tracks.tree(add_progress=True)
+            selected_tracks, tracks_progress_callables = title.tracks.tree(add_progress=True, music=music)
 
             log_event(
                 "track_select",
@@ -2787,9 +2834,13 @@ class dl:
                         prepare_drm_for: Callable[[AnyTrack], partial],
                         progress_callables: list[partial],
                         disk_check: DiskCheck | None,
+                        licence_only: bool = False,
                     ) -> None:
+                        if licence_only and isinstance(track, Subtitle) and not track.drm:
+                            return
                         # read before the download, whose decrypt of a held-key DRM clears track.drm
                         held = next((drm for drm in track.drm or [] if held_key(drm)), None)
+                        progress = progress_callables[i]
                         download_renewing(
                             track,
                             title,
@@ -2803,13 +2854,13 @@ class dl:
                                 max_workers=workers,
                                 adaptive_workers=adaptive_workers,
                                 download_processes=download_processes,
-                                progress=progress_callables[i],
-                                on_segments=disk_check.add_segments if disk_check else None,
+                                progress=partial(without_skip_states, progress) if licence_only else progress,
+                                on_segments=disk_check.add_segments if disk_check and not licence_only else None,
                                 sample_decrypter=service.sample_decrypter(track),
                                 fairplay_bridge=service.fairplay_bridge() is not None,
                             ),
                         )
-                        if self.export:
+                        if self.export and not licence_only:
                             self.export.record(title, track, held)
 
                     def on_subtitle_skipped(track: Subtitle, *, title: Title_T) -> None:
@@ -2823,16 +2874,25 @@ class dl:
 
                     skipped_before = len(self.skipped_subtitles)
                     grow_session_pool(service.session, downloads * (workers or default_max_workers()))
+                    run_one = partial(
+                        download_track,
+                        title=title,
+                        prepare_drm_for=prepare_drm_for,
+                        progress_callables=tracks_progress_callables,
+                        disk_check=disk_check,
+                    )
+                    if (license_first or service.LICENSE_FIRST) and not skip_dl:
+                        license_before_download(
+                            title.tracks,
+                            downloads,
+                            partial(run_one, licence_only=True),
+                            service.on_track_downloaded,
+                            skip_subtitle_errors=skip_subtitle_errors,
+                        )
                     download_tracks_in_passes(
                         title.tracks,
                         downloads,
-                        partial(
-                            download_track,
-                            title=title,
-                            prepare_drm_for=prepare_drm_for,
-                            progress_callables=tracks_progress_callables,
-                            disk_check=disk_check,
-                        ),
+                        run_one,
                         skip_subtitle_errors=skip_subtitle_errors,
                         on_subtitle_skipped=partial(on_subtitle_skipped, title=title),
                     )

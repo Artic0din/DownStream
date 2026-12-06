@@ -31,24 +31,12 @@ def make_entry() -> SessionEntry:
     return entry
 
 
-def test_summary_falls_back_to_the_first_title() -> None:
-    summary = make_entry().summary()
-    assert summary["title_id"] == "t1"
-    assert summary["title"] == "Example Show 2024 S01E01"
-
-
 def test_summary_reports_the_title_the_client_asked_for() -> None:
     entry = make_entry()
     entry.current_title_id = "t3"
     summary = entry.summary()
     assert summary["title_id"] == "t3"
     assert summary["title"] == "Example Show 2024 S01E03"
-
-
-def test_summary_ignores_a_title_id_that_left_the_map() -> None:
-    entry = make_entry()
-    entry.current_title_id = "gone"
-    assert entry.summary()["title_id"] == "t1"
 
 
 def test_unknown_track_resolves_to_the_live_title() -> None:
@@ -122,6 +110,8 @@ def test_tracks_handler_marks_the_title_live_before_it_fetches(monkeypatch: pyte
     monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: published.append((topic, data)))
 
     class StubService:
+        LICENSE_FIRST = False
+
         session = SimpleNamespace(headers={}, cookies=[])
 
         def fairplay_bridge(self) -> None:

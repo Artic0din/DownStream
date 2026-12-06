@@ -17,7 +17,7 @@ from typing import Any
 from langcodes import Language
 from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TaskID, TextColumn, TimeRemainingColumn
-from rich.table import Table
+from rich.table import Column, Table
 from rich.tree import Tree
 
 from unshackle.core import binaries
@@ -294,7 +294,8 @@ class Tracks:
             if lines
         )
 
-    def tree(self, add_progress: bool = False) -> tuple[Tree, list[Callable[..., None]]]:
+    def tree(self, add_progress: bool = False, music: bool = False) -> tuple[Tree, list[Callable[..., None]]]:
+        """The track listing; ``music`` shows the bit depth and sample rate of each audio track."""
         all_tracks = [*list(self), *self.chapters, *self.attachments]
 
         progress_callables = []
@@ -307,6 +308,8 @@ class Tracks:
                 track_type_plural = track_type.__name__ + ("s" if track_type != Audio and num_tracks != 1 else "")
                 tracks_tree = tree.add(f"[repr.number]{num_tracks}[/] {track_type_plural}")
                 for track in tracks:
+                    text = track.line(resolution=True) if music and isinstance(track, Audio) else str(track)
+                    label = escape(text[6:])
                     if add_progress and track_type not in (Chapter, Attachment):
                         progress = Progress(
                             SpinnerColumn(finished_text=""),
@@ -314,7 +317,9 @@ class Tracks:
                             "•",
                             TimeRemainingColumn(compact=True, elapsed_when_finished=True),
                             "•",
-                            TextColumn("[progress.data.speed]{task.fields[downloaded]}"),
+                            TextColumn(
+                                "[progress.data.speed]{task.fields[downloaded]}", table_column=Column(min_width=11)
+                            ),
                             console=console,
                             speed_estimate_period=10,
                         )
@@ -351,11 +356,11 @@ class Tracks:
 
                         progress_callables.append(update_track_progress)
                         track_table = Table.grid()
-                        track_table.add_row(escape(str(track)[6:]), style="text2")
+                        track_table.add_row(label, style="text2")
                         track_table.add_row(progress)
                         tracks_tree.add(track_table)
                     else:
-                        tracks_tree.add(escape(str(track)[6:]), style="text2")
+                        tracks_tree.add(label, style="text2")
 
             # Show Closed Captions right after Subtitles (even if no subtitle tracks exist)
             if track_type is Subtitle:
