@@ -30,6 +30,7 @@ def card(page: Page, name: str):
 
 def show(page: Page, which: str) -> None:
     """A phone shows the devices or what uses them, by its switch; wide, both are there."""
+    expect(page.locator(".devcols")).to_be_attached()  # drawn, not still loading
     switch = page.get_by_role("radio", name=re.compile(rf"^{which}"))
     if switch.is_visible():
         switch.check()
@@ -61,6 +62,7 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
     page.locator("input[data-add]").set_input_files(files=[{"name": f"{REVOKED}.wvd", "mimeType": "application/octet-stream",
                                                           "buffer": device_file("Widevine")}])
     expect(card(page, REVOKED)).to_be_visible()
+    expect(page.get_by_text("Not Added")).to_have_count(0)
     assert (tmp_path / "unshackle" / "WVDs" / f"{REVOKED}.wvd").read_bytes() == device_file("Widevine")
     card(page, REVOKED).get_by_role("button", name=f"Test {REVOKED}").click()
     expect(card(page, REVOKED).get_by_text("The device is revoked: the licence server refused it")).to_be_visible()
@@ -174,3 +176,23 @@ def test_read_only_and_not_described(downstream, tmp_path, screen: Page):
     show(page, "In Use")
     expect(page.get_by_label("Device for Apple TV+")).to_be_disabled()
     assert_accessible(page)
+
+
+def test_routes_as_unshackle_yaml_writes_them(downstream, tmp_path, screen: Page):
+    """No default yet, a service's key in another case, and a choice by DRM, which only unshackle.yaml changes."""
+    page = screen
+
+    def routes(server):
+        (server.data / YAML).write_text(f"serve:\n  api_secret: x\ncdm:\n  atvp: {PLAYREADY}\n  DSNP:\n    widevine: {WIDEVINE}\n")
+
+    visit(downstream, tmp_path, page, before=routes)
+    show(page, "In Use")
+    expect(page.get_by_label("Device for Apple TV+")).to_have_value(PLAYREADY)
+    show(page, "Devices")
+    expect(card(page, PLAYREADY)).to_contain_text("Apple TV+")  # used by, as its name
+    show(page, "In Use")
+    expect(page.get_by_role("link", name=re.compile(r"^Disney\+.*In unshackle\.yaml"))).to_be_visible()
+    default = page.get_by_label("Device for Default")
+    expect(default).to_have_value("")
+    default.select_option(WIDEVINE)
+    wait_until(lambda: f"default: {WIDEVINE}" in (tmp_path / YAML).read_text())

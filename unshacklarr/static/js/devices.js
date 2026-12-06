@@ -6,9 +6,8 @@ const back = `<div class="navrow narrow-only"><a class="back" href="#/services">
 const head = (acts = '') => `${back}<div class="titlebar pg"><h1 class="large" id="view-h">Devices</h1>${acts && `<div class="tb-acts">${acts}</div>`}</div>`;
 const sec = (id, title, n = null) => `<div class="sec"><h2 id="${id}">${title}${n === null ? '' : ` <span class="n num">${n}</span>`}</h2></div>`;
 const KINDS = [['decrypt_labs', 'Decrypt Labs'], ['widevine', 'Widevine, pywidevine serve'], ['playready', 'PlayReady, remote']];
-const named = tag => tag === 'default' ? 'Default' : svc(tag);
-const users = used => used.length ? esc(used.map(named).join(', ')) : 'Nothing';
 const key = d => `${d.kind}:${d.name}`;
+const find = (o, tag) => o?.[Object.keys(o || {}).find(k => k.toLowerCase() === tag.toLowerCase())];
 const option = (v, l, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`;
 // The file as base64, read here: its bytes go to the server once and are not kept
 const base64 = file => new Promise((resolve, reject) => {
@@ -20,6 +19,8 @@ const base64 = file => new Promise((resolve, reject) => {
 
 export function render(root) {
   let D, alive = true, tab = 'devices', st = {}, errs = {}, addErr = '', refused = '';
+  const named = tag => tag === 'default' ? 'Default' : svc(D?.services.find(t => t.toLowerCase() === tag.toLowerCase()) || tag);
+  const users = used => used.length ? esc(used.map(named).join(', ')) : 'Nothing';
   root.innerHTML = `${head()}${skeleton(3)}${skeleton(2)}<span class="sr" role="status">Loading devices</span>`;
 
   const test = (d, busyNow) => {
@@ -51,12 +52,13 @@ export function render(root) {
   const routes = ro => {
     const names = [...new Set([...D.devices.filter(d => d.routable).map(d => d.name), ...D.remote.map(r => r.name)])];
     const row = tag => {
-      const r = D.routes[tag], cur = !r ? '' : r.no_cdm ? 'none' : r.devices[0] || '';
-      if (r?.advanced) {
+      // unshackle.yaml's own key may differ in case (choose matches it so); a mapping by DRM, a dict, choose refuses
+      const r = find(D.routes, tag), m = find(D.map, tag), cur = !r ? '' : r.no_cdm ? 'none' : r.devices[0] || '';
+      if (r?.advanced || (m && typeof m === 'object')) {
         return `<a class="cell go" href="#/settings/unshackle/yaml"><div><div>${esc(named(tag))}</div><div class="s">${esc(r.devices.join(' or '))}</div></div>
           <span class="trail">In unshackle.yaml${ic('chev', 'chev')}</span></a>`;
       }
-      const opts = [...(tag === 'default' ? [] : [['', 'Default']]), ...names.map(n => [n, n]), ...(tag === 'default' ? [] : [['none', 'No Device']])];
+      const opts = [...(tag !== 'default' ? [['', 'Default']] : cur ? [] : [['', 'Not Set']]), ...names.map(n => [n, n]), ...(tag === 'default' ? [] : [['none', 'No Device']])];
       if (cur && !opts.some(([v]) => v === cur)) opts.push([cur, cur]);  // a device unshackle.yaml names that is not here
       return `<div class="cell"><span>${esc(named(tag))}</span><select class="field inline" data-route="${esc(tag)}" aria-label="Device for ${esc(named(tag))}"
         ${ro ? 'disabled' : ''}>${opts.map(([v, l]) => option(v, l, cur)).join('')}</select></div>`;
@@ -84,8 +86,8 @@ export function render(root) {
   // Drawn again with focus back where it was, or on the first message over the page
   function redraw(at = '') {
     draw();
-    const el = (at && root.querySelector(at)) || ((addErr || refused) && root.querySelector('.callout'));
-    el?.focus();
+    const el = at ? root.querySelector(at) : null;
+    (el || ((addErr || refused) ? root.querySelector('.callout') : null))?.focus();
   }
 
   async function load() {
