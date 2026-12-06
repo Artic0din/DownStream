@@ -1,6 +1,6 @@
 // Series (#451): every Sonarr series, managed and not, with what each is doing. detail.js draws one of them;
 // the words, dates and art the two share are here.
-import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, say, state, svc } from 'app';
+import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, say, state, svc, turn } from 'app';
 
 /* ---------- Words, dates and art ---------- */
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -180,7 +180,7 @@ export function render(root) {
     <div id="series-box" class="narrow-only" hidden>${searchBox('')}</div><div data-body><div class="sk feature-sk" aria-hidden="true"></div>
     <div class="sec" aria-hidden="true"><i class="sk"></i></div><div class="grid" aria-hidden="true">${'<div><div class="poster sk"></div><i class="sk"></i></div>'.repeat(9)}</div>
     <span class="sr" role="status">Loading series</span></div>`;
-  const body = root.querySelector('[data-body]'), jump = root.querySelector('[data-jump]');
+  const body = root.querySelector('[data-body]'), jump = root.querySelector('[data-jump]'), mine = turn;
   const refresh = () => {
     const p = !q && pick(cards);
     if (p?.kind === 'next' && (nextOf?.tvdb !== p.s.tvdbId || nextOf.at !== p.s.nextAiring)) {
@@ -234,6 +234,6 @@ export function render(root) {
     cards = c;
     if (S) refresh();
   });
-  state().then(() => root.isConnected && draw(), e => paint(root, loadFailed(e)));
+  state().then(() => root.isConnected && draw(), e => mine === turn && paint(root, loadFailed(e)));
   return stop;
 }
