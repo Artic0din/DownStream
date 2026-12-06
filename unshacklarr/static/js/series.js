@@ -12,6 +12,8 @@ export function ladderOf(C, u = {}) {
   const name = u.ladder || C.service_defaults[u.service]?.ladder || C.settings.quality_ladder || '';
   return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
 }
+// A series and each season on a page of its own, which may be on another service (sync.py season_page): what a check asks
+export const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
 export const progress = c => Number(c.live?.progress) || 0;  // a number, whatever the stream carries
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });

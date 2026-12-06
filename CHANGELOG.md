@@ -94,6 +94,10 @@ Every change worth knowing, newest first. The format follows
   each service and each series uses, with the upgrade settings and the release groups. A ladder renamed or deleted
   is renamed or dropped everywhere it is used, in the same save. A refused upgrade setting is named as Quality names
   it, such as Spread Rechecks. (#458)
+- **A series' upgrades in the new interface.** A series shows how many of its files can be bettered, opening its
+  episodes; Check for Upgrades checks that series alone, and a check going on shows with Stop. Episodes marks each
+  file that can be bettered, with Select Upgrades for a season beside Select Missing, and a download of both replaces
+  the upgraded files and adds the missing ones. (#497)
 - **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
   and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
   and the series hidden from the Schedule, shown again with one switch. (#460)

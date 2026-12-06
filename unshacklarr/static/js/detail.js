@@ -2,8 +2,8 @@
 // 'setup' or 'episodes'.
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, save, say, sheet, skeleton, state, svc,
   unmark, when } from 'app';
-import { aired, amb, ask, code, episodesOf, fill, home, liveRuns, loadFailed, logo, mux, nextEp, pct, plural, progress, queued, release, running,
-  thisYear, weekday } from './series.js';
+import { aired, amb, ask, code, episodesOf, fill, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, pages, pct, plural, progress, queued, release,
+  running, thisYear, weekday } from './series.js';
 
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
 // What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
@@ -66,15 +66,46 @@ function follow(watch, s, sent, fn) {
     fn(cards = c, ended);
   });
 }
-const download = (ids, button, sent, done, options) => busy(button, 'Downloading', async () => {
-  const at = button.closest('.acts, .titlebar, .ep') || button;
+// asks: [ids, options] in turn (Episodes: the missing, then the upgrades replacing their files); a refusal stops the rest
+const download = (asks, button, sent, done) => busy(button, 'Downloading', async () => {
+  const at = button.closest('.acts, .titlebar, .ep') || button, queued = [];
+  let refusal = '';
   unoops(at);
-  const { queued, refusal, words } = await ask(ids, options);
+  for (const [ids, options] of asks.filter(([ids]) => ids.length)) {
+    const a = await ask(ids, options);
+    queued.push(...a.queued), refusal = a.refusal;
+    if (refusal) break;
+  }
   if (refusal) oops(at, refusal);
   queued.forEach(id => sent.add(id));
-  if (queued.length) { say(words); done(); }
+  if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ')); done(); }
   return LATE;
 });
+// A series' upgrades (GET /api/upgrades?tvdb=: its finds, and whether a check covered it) and the check going on (GET
+// /api/upgrades scan, which only the whole list gives); fn draws them. Read again every 1.5 s while a check runs, and after a
+// read that failed during one. The scan first: a check marks itself ended only once its finds are written (web.py scan_upgrades_in)
+function upgradesOf(root, s, fn) {
+  const q = home(s).sonarr ? `sonarr=${encodeURIComponent(home(s).sonarr)}` : '';
+  let asked = 0, timer = 0, running = false;
+  const read = () => {
+    const mine = ++asked;
+    clearTimeout(timer);
+    return api(`/api/upgrades${q && `?${q}`}`).then(all => api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`).then(U => [U, all])).then(([U, all]) => {
+      if (mine !== asked || !root.isConnected) return;
+      fn(U, all);
+      if ((running = all.scan.running)) timer = setTimeout(read, 1500);
+    }, () => { if (running && mine === asked && root.isConnected) timer = setTimeout(read, 1500); });  // else nothing drawn of them
+  };
+  return read;
+}
+// No ladder, as the server finds it (web.py upgrade_candidates): upgrades off for the series, or no ladder for it nor a season
+// on a page of its own, by its own, its service's, then Settings'; in another Sonarr, its ladder first, and none chosen: no check
+function noLadder(s, u) {
+  const { sonarr } = home(s), o = sonarr && S.config.settings.sonarrs?.find(x => x.name === sonarr);
+  if (o && !o.quality_ladder) return true;  // sync.py unset_ladder: a check is refused
+  const own = o && o.quality_ladder !== 'series' ? { ladder: o.quality_ladder } : {};  // sync.py instance_config
+  return !!u.skip_upgrades || !pages(u).some(p => ladderOf(S.config, { ...p, ...own }));
+}
 let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered
 // A save, then where it leads, unless the screen was left meanwhile; refused, the server's words under what was pressed
 const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'Saving', async () => {
@@ -95,7 +126,7 @@ const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'S
 /* ---------- Detail: what is missing, and where it comes from ---------- */
 function detail(root, s, u, watch) {
   const sent = new Set(), where = home(s);
-  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0;
+  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0, U = null, all = null, scan = null, ours = false;
   // as the server counts what is missing (web.py missing_of_managed): specials and episodes not monitored are not
   const missing = () => (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
   const idle = () => missing().filter(e => !trail(e, cards, sent));
@@ -117,19 +148,41 @@ function detail(root, s, u, watch) {
     const n = idle().length, act = h ? `${ic('retry')}Retry` : `${ic('down')}Download ${plural(n, 'Episode', 'Episodes')}`;
     fill(at('acts'), `${n ? `<button class="btn primary lg" type="button" data-all>${act}</button>` : ''}
       <a class="btn lg ${n || !eps ? '' : 'primary'}" href="#/series/${s.tvdbId}/episodes">All Episodes</a>`);
+    fill(at('up'), up());
     root.querySelectorAll('[data-ep]').forEach(el => fill(el, trail(eps.find(e => e.id === +el.dataset.ep), cards, sent)
       || `<button class="btn sm" type="button" data-dl="${el.dataset.ep}" aria-label="${h ? 'Retry' : 'Download'} ${esc(s.title)} ${el.dataset.sx}">${
         h ? `${ic('retry')}Retry` : 'Download'}</button>`));
   };
+  // Its upgrades beside Missing: the check going on with Stop, how many (opening Episodes), Check for Upgrades when never
+  // checked and it has a ladder, else nothing
+  const up = () => {
+    // this Sonarr's check of it: by name, or the one asked from here before it names a series
+    if (scan?.running && scan.sonarr === where.sonarr && (scan.series === s.title || ours && !scan.series)) return `<span class="sec-acts">
+      <span class="status"><span class="spin" aria-hidden="true"></span>${scan.stopping ? 'Stopping' : 'Checking for Upgrades'}</span>
+      <button class="btn sm" type="button" data-upstop ${scan.stopping ? 'disabled' : ''}>Stop</button></span>`;
+    const n = (U?.items || []).filter(i => !i.running && !sent.has(i.episodeId) && !cards.some(c => c.episodeId === i.episodeId)).length;
+    if (n) return `<a class="jump" href="#/series/${s.tvdbId}/episodes">${plural(n, 'Upgrade', 'Upgrades')}${ic('chev')}</a>`;
+    // never checked: not by its own check, nor a full check since it was set up (one with nothing to better leaves it unlisted)
+    const never = U && !U.scanned && (!all?.checked || (u.since || '') > all.checked);
+    return never && !noLadder(s, u) ? '<button class="btn sm" type="button" data-upcheck>Check for Upgrades</button>' : '';
+  };
+  const upgrades = upgradesOf(root, s, (answer, whole) => {
+    // a check asked from here: its end is said; stopped if it was seen stopping (the file's stopped may be an older check's)
+    const ended = ours && !whole.scan.running, stopped = scan?.stopping;
+    U = answer, all = whole, scan = whole.scan, ours = ours && !ended;
+    fill(at('up'), up());
+    if (ended) say(stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
+      : whole.errors ? 'Check incomplete' : 'No upgrades found');  // as Upgrades says it
+  });
   const draw = () => {
     const rows = missing(), e = eps && nextEp(eps), r = e && release(s.tvdbId, e.airDateUtc);
     fill(at('missing'), err ? `<div class="sec"><h2>Missing</h2></div><div class="group"><div class="inline-err">${ic('alert')}<span>${esc(err)}</span></div>
       <button class="cell go" type="button" data-again>Try Again</button></div>`
       : !eps ? `<div class="sec"><h2>Missing</h2></div>${skEps(3)}`
-      : rows.length ? `<div class="sec"><h2>Missing <span class="n num" aria-hidden="true">${rows.length}</span></h2></div><div class="eps">${rows.map(e =>
+      : rows.length ? `<div class="sec"><h2>Missing <span class="n num" aria-hidden="true">${rows.length}</span></h2><span data-k="up"></span></div><div class="eps">${rows.map(e =>
         `<div class="ep">${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div></div>
         <div class="trail" data-ep="${e.id}" data-sx="${code(e)}"></div></div>`).join('')}</div>`
-      : `<div class="sec"><h2>Missing</h2></div><p class="quiet">${!eps.length ? 'No Episodes in Sonarr'
+      : `<div class="sec"><h2>Missing</h2><span data-k="up"></span></div><p class="quiet">${!eps.length ? 'No Episodes in Sonarr'
         : eps.some(aired) ? 'Every aired episode is in Sonarr.' : 'No episodes have aired'}</p>`);
     fill(at('next'), r ? `<div class="sec"><h2>Next</h2></div><div class="group"><div class="cell"><div><div class="t">${epLine(code(e), e.title)}</div>
       <div class="s">${later(r)}</div></div></div></div>` : '');
@@ -154,13 +207,27 @@ function detail(root, s, u, watch) {
     if (!ended) return refresh();
     load();
     healthy();
+    upgrades();  // a file replaced is no longer an upgrade
   });
   load();
+  upgrades();
   root.addEventListener('click', async e => {
     const t = e.target.closest('button');
     if (t?.matches('[data-again]')) eps = null, load();
-    if (t?.matches('[data-dl]')) download([+t.dataset.dl], t, sent, refresh, retry());
-    if (t?.matches('[data-all]')) download(idle().map(e => e.id), t, sent, refresh, retry());
+    if (t?.matches('[data-dl]')) download([[[+t.dataset.dl], retry()]], t, sent, refresh);
+    if (t?.matches('[data-all]')) download([[idle().map(e => e.id), retry()]], t, sent, refresh);
+    // A check of this series alone, or Stop; refused (one is running), the server's words under Missing
+    for (const [k, path] of [['upcheck', 'check'], ['upstop', 'stop']]) if (t?.matches(`[data-${k}]`)) busy(t, k === 'upcheck' ? 'Checking' : 'Stopping', async () => {
+      const sec = t.closest('.sec');
+      unoops(sec);
+      const error = await api(`/api/upgrades/${path}`, path === 'stop' ? {} : { series: [s.tvdbId], ...(where.sonarr ? { sonarr: where.sonarr } : {}) })
+        .then(() => null, e => e);
+      if (!root.isConnected) return LATE;
+      if (error) oops(sec, error.message);
+      else ours = ours || path === 'check';
+      await upgrades();
+      return LATE;
+    });
     if (t?.matches('[data-check]')) busy(t, 'Checking', async () => {
       const ask = { show: u, seriesId: where.id, title: s.title, tvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) };
       const p = await api('/api/probe', ask).catch(e => e);
@@ -345,29 +412,33 @@ function setUp(root, s, u) {
   });
 }
 
-/* ---------- Episodes: pick the missing ones and download them ---------- */
+/* ---------- Episodes: pick the missing ones and the upgrades, and download them ---------- */
 const epTop = (tvdb, title = 'Series') => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${tvdb}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1><div class="selbar material" role="toolbar" aria-label="Selection">
   <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div></div></div>`;
 function episodes(root, s, u, watch) {
   const sent = new Set(), where = home(s);
-  let eps = null, cards = [], asked = 0;
+  let eps = null, cards = [], asked = 0, U = null;
   const size = f => (f && [f.height && `${f.height}p`, f.size && `${(f.size / 1e9).toFixed(1)} GB`].filter(Boolean).join(' · ')) || 'On disk';
+  // An episode whose file the service has better (an upgrade found): ticked, it downloads again replacing its file
   function row(e) {
-    const t = trail(e, cards, sent), f = e.hasFile && size(e.file);
-    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${f ? `<div class="s narrow-only">${f}</div>` : ''}</div>`;
+    const t = trail(e, cards, sent), f = e.hasFile && size(e.file), up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
+    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${up ? `<div class="up">${ic('up')}<span>${esc(up.file)} → ${
+      esc(up.better)}</span></div>` : f ? `<div class="s narrow-only">${f}</div>` : ''}</div>`;
     if (t) return `<div class="ep"><span></span>${body}<div class="trail">${t}</div></div>`;
+    if (up) return `<label class="ep pick upg"><input class="tick" type="checkbox" value="${e.id}" data-kind="up">${body}<span></span></label>`;
     if (f) return `<div class="ep disk"><span></span>${body}<div class="trail wide-only">${f}</div></div>`;
     if (!aired(e)) return `<div class="ep dim"><span></span>${body}<div class="trail">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'Not announced'}</div></div>`;
-    return `<label class="ep pick"><input class="tick" type="checkbox" value="${e.id}">${body}<span></span></label>`;
+    return `<label class="ep pick"><input class="tick" type="checkbox" value="${e.id}" data-kind="miss">${body}<span></span></label>`;
   }
-  // The count and Download follow the ticks; a season's Select Missing turns to Deselect once all of them are ticked
+  // The count and Download follow the ticks; a season's Select Missing (Upgrades) turns to Deselect once all of them are ticked
+  const ticksOf = b => [...b.closest('section').querySelectorAll(`.tick[data-kind="${b.dataset.kind}"]`)];
   const count = () => {
     const n = root.querySelectorAll('.tick:checked').length;
     root.querySelector('[data-count]').textContent = n ? `${n} Selected` : 'Select Episodes';
     root.querySelector('[data-get]').disabled = !n;
     for (const b of root.querySelectorAll('[data-season]')) {
-      const ticks = [...b.closest('section').querySelectorAll('.tick')], label = `${ticks.every(x => x.checked) ? 'Deselect' : 'Select'} Missing`;
+      const ticks = ticksOf(b), label = `${ticks.every(x => x.checked) ? 'Deselect' : 'Select'} ${b.dataset.kind === 'up' ? 'Upgrades' : 'Missing'}`;
       b.hidden = !ticks.length, b.textContent = label, b.setAttribute('aria-label', `${label}, ${b.dataset.season}`);
     }
   };
@@ -386,22 +457,25 @@ function episodes(root, s, u, watch) {
     if (!root.isConnected) return;
     if (!again) paint(root, `${epTop(s.tvdbId, s.title)}${!eps.length ? empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')
       : `<div class="eplist">${seasons.map(n => `<section aria-labelledby="sn-${n}"><div class="sec"><h2 id="sn-${n}">${n ? `Season ${n}` : 'Specials'}</h2>
-      <button class="btn sm" type="button" data-season="${n ? `Season ${n}` : 'Specials'}" hidden></button></div><div class="eps">${eps.filter(e => e.seasonNumber === n)
+      <span class="sec-acts">${['miss', 'up'].map(k => `<button class="btn sm" type="button" data-season="${n ? `Season ${n}` : 'Specials'}" data-kind="${k}" hidden>
+      </button>`).join('')}</span></div><div class="eps">${eps.filter(e => e.seasonNumber === n)
         .map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`).join('')}</div>`}`);
     refresh();
   }
-  follow(watch, s, sent, (c, ended) => { cards = c; if (ended) load(); else if (eps) refresh(); });
+  const upgrades = upgradesOf(root, s, answer => { U = answer; if (eps) refresh(); });
+  follow(watch, s, sent, (c, ended) => { cards = c; if (ended) load(), upgrades(); else if (eps) refresh(); });
   load();
+  upgrades();
   root.addEventListener('change', count);
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
     if (t?.dataset.season) {
-      const ticks = [...t.closest('section').querySelectorAll('.tick')], all = ticks.every(x => x.checked);
+      const ticks = ticksOf(t), all = ticks.every(x => x.checked);
       ticks.forEach(x => { x.checked = !all; }), count();
     }
     if (t?.matches('[data-get]')) {
-      const ticked = [...root.querySelectorAll('.tick:checked')];
-      download(ticked.map(x => +x.value), t, sent, () => { ticked.forEach(x => { x.checked = false; }); refresh(); }, { sonarr: where.sonarr });
+      const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
+      download([[of('miss'), { sonarr: where.sonarr }], [of('up'), { sonarr: where.sonarr, replace: true }]], t, sent, refresh);
     }
   });
 }

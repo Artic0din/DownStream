@@ -300,7 +300,7 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
     changed(page, "state", only_there)
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
-    page.get_by_role("button", name="Check").click()
+    page.get_by_role("button", name="Check", exact=True).click()  # its ladder offers Check for Upgrades too
     expect(page.locator("main").get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
     page.get_by_role("button", name="Download Harbor Lights S01E04").click()
     wait_until(lambda: any(c.get("instance") == "sonarr-4k" for c in server.web.live_run_cards()), 10)
