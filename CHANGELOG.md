@@ -88,6 +88,12 @@ Every change worth knowing, newest first. The format follows
 - **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
   the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
   folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
+- **Upgrades and Quality in the new interface.** Upgrades checks every series on a quality ladder for better copies
+  on its service, shows what each file would become, and downloads the ones picked in place of their files; it says
+  which series a check passes over and why. Quality edits the ladders, step by step, and which ladder the default,
+  each service and each series uses, with the upgrade settings and the release groups. A ladder renamed or deleted
+  is renamed or dropped everywhere it is used, in the same save. A refused upgrade setting is named as Quality names
+  it, such as Spread Rechecks. (#458)
 - **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
   and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
   and the series hidden from the Schedule, shown again with one switch. (#460)

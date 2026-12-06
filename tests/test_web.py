@@ -4065,12 +4065,15 @@ def test_other_servers_keep_their_key_hidden_and_ladders_are_checked(tmp_path, m
     assert ladders == [{"name": "Mine", "steps": [{"codec": "HEVC", "range": "DV", "min": 2160, "max": 0}]}]
     assert web.check_ladder_name("off", ladders, "x") == "off" and web.check_ladder_name("", ladders, "x") == ""
     for bad in ([{"name": "A", "steps": []}], [{"name": "A", "steps": [{"codec": "MPEG2"}]}],
-                [{"name": "A", "steps": [{"min": 1080, "max": 720}]}], [{"name": "off", "steps": [{}]}]):
+                [{"name": "A", "steps": [{"min": 1080, "max": 720}]}], [{"name": "off", "steps": [{}]}],
+                [{"name": "series", "steps": [{}]}]):  # "series": another Sonarr's Same as Each Series
         try:
             web.check_ladders(bad)
             raise AssertionError(bad)
         except aioweb.HTTPBadRequest:
             pass
+    kept = [{"name": "series", "steps": [{}]}]  # saved before the name was refused: a save or a restore keeps working
+    assert [lad["name"] for lad in web.check_ladders(kept, kept)] == ["series"]
     try:
         web.check_ladder_name("Gone", ladders, "S")
         raise AssertionError("a deleted ladder")
@@ -4167,6 +4170,29 @@ def test_ladder_languages_networks_and_the_catch_up_list(tmp_path, monkeypatch):
     assert [e["episodeId"] for e in web.missing_of_managed(30, now)] == [2]
     (web.sonarr_sync.DOWNLOADS / "unshackle-1-S01E02").mkdir(parents=True)
     assert [e["episodeId"] for e in web.missing_of_managed(30, now)] == []  # already waiting in the downloads folder
+
+
+def test_each_sonarrs_last_check_keeps_its_own_failures(tmp_path, monkeypatch):
+    # The scan state is shared, one check at a time: a later check of another Sonarr must not clear or lend its failures
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import requests
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    monkeypatch.setattr(web.sonarr_sync, "read_file", lambda: {"series": {}})
+
+    def unreachable(config, only=None):
+        raise requests.ConnectionError("down")
+    monkeypatch.setattr(web, "upgrade_candidates", unreachable)
+    assert web.scan_upgrades_in(None, "") is False and web.scan_upgrades_in(None, "4K") is False
+    assert web.upgrade_errors == {"": 1, "4K": 1}
+    monkeypatch.setattr(web, "upgrade_candidates", lambda config, only=None: [])
+    assert web.scan_upgrades_in(None, "") is True and web.scan_upgrades_in(None, "4K") is True
+    assert web.upgrade_errors == {"": 0, "4K": 0}
+    monkeypatch.setattr(web, "upgrade_candidates", unreachable)
+    web.scan_upgrades_in(None, "4K")
+    assert web.upgrade_errors == {"": 0, "4K": 1}  # the main Sonarr's clean check stays clean
 
 
 def test_upgrades_find_the_files_a_service_has_on_an_earlier_step(tmp_path, monkeypatch):
@@ -6136,6 +6162,21 @@ def test_upgrades_are_checked_by_themselves_their_answers_spread_and_a_new_serie
     now_series = {1: {"service": "X", "title": "t"}, 2: {"service": "X", "title": "u"}, 3: {"service": "Y", "title": "v"},
                   4: {"service": "Y", "title": "w", "skip_upgrades": True}, 5: {"service": "", "title": ""}}
     assert web.newly_set_up(now_series, was) == {2, 3}
+
+
+def test_an_upgrade_number_out_of_range_is_named_as_settings_quality_names_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.web
+    web = importlib.reload(unshacklarr.web)
+    # the page shows the server's words as they are: its field is Spread Rechecks, not upgrade_recheck_spread
+    for key, name, low, high in [("upgrade_check_days", "Check Every", 0, 365), ("upgrade_recheck_days", "Ask Again After", 0, 3650),
+                                 ("upgrade_recheck_spread", "Spread Rechecks", 0, 90), ("upgrade_max_age_years", "Aired Within", 0, 100)]:
+        with pytest.raises(web.web.HTTPBadRequest) as refused:
+            web.check_settings({key: high + 1}, {})
+        assert refused.value.text == f"{name} must be between {low} and {high}"
+    with pytest.raises(web.web.HTTPBadRequest) as refused:
+        web.check_settings({"sync_every_hours": 99}, {})
+    assert refused.value.text == "sync_every_hours must be between 1 and 24"  # a setting no beta screen shows: as before
 
 
 def test_a_download_keeps_the_services_best_as_its_upgrades_answer(tmp_path, monkeypatch):

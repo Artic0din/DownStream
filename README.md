@@ -601,8 +601,9 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | `#/settings/backups` | `backups.js` | `backups.css` |
 
 `detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs,
-and `ask(ids)`, which asks for downloads, as Catch-Up does too.
+and `ask(ids, options)`, which asks for downloads, as Catch-Up and Upgrades do too; given groups of ids, it asks group by group.
 `schedule.js` takes a series' logo, backdrop and a day's words from `./series.js` too.
+`upgrades.js` and `quality.js` take a series' poster in a row (`mini`) and the ladder it downloads with (`ladderOf`) from `./series.js` too.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 Its params are the address's named groups (`tvdb`, `view`, `run`, `ladder`).
 A module or stylesheet that doesn't load, such as a screen not built yet, shows that screen's Can't Load.
@@ -660,6 +661,7 @@ It imports what it shares from `app`:
   It can take focus, for a refusal drawn after a sheet closes.
 - `size(bytes)` words a file's size: `19 KB`, `340.0 MB`.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
+  `save(config, { unit: edits, … })` saves several in one go, as a ladder renamed with every unit that names it: the server refuses them one at a time.
   `config` is the `config` of `/api/state` or of `GET /api/config` (which answers without asking Sonarr), or what the last save resolved to; it holds no secret.
   `edits` holds only the keys the screen shows, a secret only when typed, or is `null` to stop managing a series.
   A section that is a list (`tmdb_countries`) takes the whole new list.
@@ -679,6 +681,7 @@ It imports what it shares from `app`:
 buttons (`.btn` with `.primary`, `.sm`, `.lg`, `.block` or `.danger`, and `.icon-btn` with an `aria-label`),
 status (`.status` and `.glyph` with `.ok`, `.warn` or `.bad`; `.glyph.lg`),
 layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`),
+a pushed screen's title bar (`.titlebar.pg.sub` with its actions in `.tb-acts`), a refusal over a form (`.group.callout` holding a `.banner`), a poster in a row (`.thumb.mini`),
 the stage, dark in both themes and lit by a series' art (`.stage` with `.card`, `.amb` and `.band` holding an image, `.copy` and `.acts`),
 a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, an approval's `.act-code` with its `.link` and `.code`,
 and `.mt`, monospaced text such as a file's name or path.

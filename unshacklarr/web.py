@@ -1385,7 +1385,7 @@ async def save_config(request):
 def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     """The config a Save writes: the page's, merged and unmasked, each value checked (400 on the first bad one)."""
     dl_specs = options.dl_specs()
-    ladders = check_ladders(body.get("quality_ladders"))
+    ladders = check_ladders(body.get("quality_ladders"), previous.get("quality_ladders") or ())
     series = {}
     for key, show in (body.get("series") or {}).items():
         service, title = show.get("service") or "", str(show.get("title") or "")
@@ -1561,7 +1561,7 @@ def check_fallback(alt: dict, known: dict | None, dl_specs: list[dict], key: str
     return {"service": service, "title": title, **({"service_options": own} if own else {}), **numbering}
 
 
-def check_ladders(given) -> list[dict]:
+def check_ladders(given, saved=()) -> list[dict]:
     """Quality ladders: each a name and its steps, in order: a codec and a range (empty: any), a height from min to max (0: no limit),
     a highest bitrate in kbps (0: none)."""
     out = []
@@ -1569,6 +1569,9 @@ def check_ladders(given) -> list[dict]:
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
+        if name == sonarr_sync.SAME_AS_SERIES and name not in {lad.get("name") for lad in saved}:  # another Sonarr's
+            # "Same as each series", not a ladder; one saved before it was refused (or restored) stays until renamed
+            raise web.HTTPBadRequest(text=f"A quality ladder can’t be named {name}: give it another name")
         if name in {o["name"] for o in out}:
             raise web.HTTPBadRequest(text=f"Two quality ladders are named {name}")
         steps = []
@@ -1697,6 +1700,8 @@ NUMBER_SETTINGS = {  # name: (smallest, largest)
     "upgrade_recheck_days": (0, 3650), "upgrade_max_age_years": (0, 100),
     "upgrade_check_days": (0, 365), "upgrade_recheck_spread": (0, 90),
 }
+NUMBER_NAMES = {"upgrade_check_days": "Check Every", "upgrade_recheck_days": "Ask Again After",  # as Settings › Quality names
+                "upgrade_recheck_spread": "Spread Rechecks", "upgrade_max_age_years": "Aired Within"}  # them, which shows a refusal as is
 
 
 URL = re.compile(r"https?://[^\s/]+(/[^\s]*)?")
@@ -1948,7 +1953,7 @@ def check_settings(body: dict, previous: dict) -> dict:
         except (TypeError, ValueError):
             raise web.HTTPBadRequest(text=f"{key} must be a number")
         if not low <= value <= high:
-            raise web.HTTPBadRequest(text=f"{key} must be between {low} and {high}")
+            raise web.HTTPBadRequest(text=f"{NUMBER_NAMES.get(key, key)} must be between {low} and {high}")
         settings[key] = int(value) if value.is_integer() else value
     settings["audio_accept"] = check_audio_accept(body.get("audio_accept"), "the settings")
     settings["subs_accept"] = check_audio_accept(body.get("subs_accept"), "the settings", "subtitles")
@@ -6836,6 +6841,7 @@ def upgrades_file(name: str = "") -> Path:
     return UPGRADES_FILE.with_name(f"upgrades_found-{name}.json") if name else UPGRADES_FILE
 UPGRADE_PAUSE = 2.0  # seconds between two episodes asked of a service
 upgrade_scan = {"running": False, "done": 0, "total": 0, "series": "", "errors": 0, "stop": False, "sonarr": ""}
+upgrade_errors: dict[str, int] = {}  # each Sonarr's last check that ended: its failures (upgrade_scan is the one running)
 upgrade_pending: set[int] = set()  # series set up since, to check once (upgrade_check_new), by mj23au
 
 
@@ -7048,6 +7054,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         print(f"Upgrades: {sonarr_failure(err, name)}", flush=True)
         return False
     finally:
+        upgrade_errors[name] = upgrade_scan["errors"]
         upgrade_scan.update(running=False, series="")
 
 
@@ -7296,6 +7303,7 @@ async def upgrades(request):
                                   "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {})})
     return web.json_response({"scan": {**{k: v for k, v in upgrade_scan.items() if k != "stop"}, "stopping": upgrade_scan["running"] and upgrade_scan["stop"]},
                               "checked": last.get("checked"), "items": items, "stopped": bool(last.get("stopped")),
+                              "errors": upgrade_errors.get(name, 0),
                               "seriesChecked": last.get("series_checked") or {}})
 
 

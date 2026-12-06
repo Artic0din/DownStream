@@ -65,8 +65,8 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name(re.compile(rf"^{side if wide(screen) else tab}\b"))
         expect(nav(screen).locator("[aria-current]")).to_have_count(1)
         expect(screen).to_have_title(f"{title} – DownStream")
-    go(screen, "#/downloads/upgrades")
-    expect(screen.get_by_role("heading", name="Can’t Load Upgrades")).to_be_visible()  # until its build lands
+    go(screen, "#/services/devices")
+    expect(screen.get_by_role("heading", name="Can’t Load Devices")).to_be_visible()  # until its build lands (#462)
     assert_accessible(screen)
 
 
@@ -206,8 +206,8 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
             expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute("href", f"#/downloads/{href}")
         expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
-        rows.get_by_role("link", name="Upgrades").click()  # a place not built yet: Languages (#459) and Stats (#461) are
-        expect(screen.get_by_role("heading", name="Can’t Load Upgrades")).to_be_visible()
+        rows.get_by_role("link", name="Upgrades").click()
+        expect(screen.get_by_role("heading", name="Upgrades", level=1)).to_be_visible()
         expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Downloads, 1 needs you")
 
     place(screen, "Services").click()
@@ -223,5 +223,5 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
         expect(row).to_have_text(re.compile(rf"^\s*{name}\s*{shows}\s*$"))
     assert_accessible(screen)
     main.get_by_role("link", name=re.compile("^Quality")).click()
-    expect(screen.get_by_role("heading", name="Can’t Load Quality")).to_be_visible()
+    expect(screen.get_by_role("heading", name="Quality", level=1)).to_be_visible()  # built (#458)
     expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Settings")

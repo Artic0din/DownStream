@@ -551,5 +551,8 @@ dialog[open]::backdrop { background: var(--scrim); }
 @container main (min-width: 920px) { .cols .ep { grid-template-columns: 160px minmax(0, 1fr) auto; } }
 @media (prefers-reduced-motion: reduce) { .line i, .poster { transition: none; } .tile:active .poster { scale: none; } }
 
-/* A screen pushed from Downloads: wide, its back is the sidebar's, so its title sits where a section's does */
+/* ---------- Kit: a screen pushed from its section, its title bar's actions, a callout, a poster in a row ---------- */
+.titlebar.pg { flex-wrap: wrap; align-items: flex-end; } .titlebar.pg > h1 { flex: 1 1 auto; } .titlebar.pg > .tb-acts { margin-left: 0; flex-wrap: wrap; }
 @container app (min-width: 800px) { .navrow.narrow-only + .titlebar { padding-top: var(--s8); } }
+.callout { margin-bottom: var(--s5); } .callout:focus { outline: none; }
+.mini { flex: none; width: 32px; aspect-ratio: 2 / 3; border-radius: var(--r-xs); } .mini .ic { width: 16px; height: 16px; }  /* with .thumb */
