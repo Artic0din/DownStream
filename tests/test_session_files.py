@@ -106,7 +106,7 @@ def test_session_store_lock_resolves_symlinked_parent_before_collapsing_dotdot(t
         try:
             with resolved_store.lock(timeout=0):
                 pass
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             contended.append(exc)
 
     with linked_store.lock():
@@ -322,7 +322,7 @@ def test_session_store_busy_error_is_retryable_and_avoids_sign_in_words(
             try:
                 with other.lock(timeout=0):
                     pass
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 held_error = exc
 
         worker = threading.Thread(target=contend)

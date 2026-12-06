@@ -5,6 +5,9 @@ requires-python = ">=3.11.5,<3.15"
 dependencies = []
 
 [dependency-groups]
+lint = [
+    "ruff>=0.11",
+]
 test = [
     "pytest>=9.0.3,<10",
     "unshackle @ git+https://github.com/Artic0din/unshackle.git@dev",
@@ -22,4 +25,4 @@ pythonpath = ["."]
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "W"]
+select = ["E4", "E7", "E9", "F", "W", "B", "RUF100"]

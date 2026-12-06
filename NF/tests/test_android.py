@@ -376,11 +376,14 @@ def test_authenticate_with_credentials_restores_valid_cache(
     assert service._playback.android.user_auth["scheme"] == "USER_ID_TOKEN"
 
 
+DEFAULT_ANDROID_KEY_ID = UUID("00000000-03d2-6749-0000-000000000000")
+
+
 def android_manifest(
     resolution: tuple[int, int],
     license_href: str,
     downloadable_id: str,
-    key_id: UUID = UUID("00000000-03d2-6749-0000-000000000000"),
+    key_id: UUID = DEFAULT_ANDROID_KEY_ID,
     content_profile: str = "playready-h264hpl40-dash",
 ) -> dict[str, object]:
     pssh = PSSH.new(system_id=UUID("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"), key_ids=[key_id])
