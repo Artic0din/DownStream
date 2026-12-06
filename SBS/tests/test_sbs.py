@@ -609,9 +609,7 @@ def test_get_titles_maps_a_standalone_watch_id_to_a_movie(entity_type: str) -> N
     titles = service.get_titles()
 
     assert isinstance(titles, Movies)
-    assert [(title.id, title.name) for title in titles] == [
-        ("2503607363604", "Nicolas Cage: Hollywood's Mad Genius")
-    ]
+    assert [(title.id, title.name) for title in titles] == [("2503607363604", "Nicolas Cage: Hollywood's Mad Genius")]
 
 
 def test_get_titles_uses_the_series_catalogue_language() -> None:
@@ -756,7 +754,9 @@ def test_get_tracks_skips_an_unusable_text_track_and_keeps_the_rest(
 ) -> None:
     payload = stream_payload()
     provider = payload["streamProviders"][0]
-    provider["textTracks"].insert(0, {"type": "SUBTITLE", "url": "https://media.example.test/subtitles/opaque", **unusable})
+    provider["textTracks"].insert(
+        0, {"type": "SUBTITLE", "url": "https://media.example.test/subtitles/opaque", **unusable}
+    )
     service = make_service(payload)
     manifest_tracks = stub_manifest(monkeypatch)
 

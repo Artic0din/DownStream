@@ -1115,7 +1115,13 @@ class HMAX(Service):
         if drm_system is not None and isinstance(raw_urls, dict):
             playready_level = self._playready_security_level_for(track) if drm_system == "playready" else None
             cache_key = f"playready:{playready_level}" if playready_level is not None else drm_system
-            lookup_keys = (cache_key, drm_system) if cache_key != drm_system and self.drm_system == "playready" and playready_level == self.playready_security_level else (cache_key,)
+            lookup_keys = (
+                (cache_key, drm_system)
+                if cache_key != drm_system
+                and self.drm_system == "playready"
+                and playready_level == self.playready_security_level
+                else (cache_key,)
+            )
             lock = self.__dict__.setdefault("_license_url_lock", threading.Lock())
             with lock:
                 for key in lookup_keys:

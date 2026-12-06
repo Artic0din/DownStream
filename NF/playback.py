@@ -282,7 +282,12 @@ def _v2_manifest(manifest: JsonObject) -> JsonObject:
     """Translate a camelCase cadmium v4 manifest into the v2 shape the service parses."""
     translated = dict(manifest)
     translated["video_tracks"] = [
-        {**group, "streams": [_v2_stream(stream, video=True) for stream in _require_list(group.get("streams"), "video streams")]}
+        {
+            **group,
+            "streams": [
+                _v2_stream(stream, video=True) for stream in _require_list(group.get("streams"), "video streams")
+            ],
+        }
         for group in _require_list(manifest.get("videoTracks"), "video tracks")
     ]
     translated["audio_tracks"] = [
@@ -290,8 +295,7 @@ def _v2_manifest(manifest: JsonObject) -> JsonObject:
         for track in manifest.get("audioTracks") or []
     ]
     translated["timedtexttracks"] = [
-        {**track, "ttDownloadables": track.get("downloadables")}
-        for track in manifest.get("textTracks") or []
+        {**track, "ttDownloadables": track.get("downloadables")} for track in manifest.get("textTracks") or []
     ]
     return translated
 

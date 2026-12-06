@@ -351,11 +351,14 @@ def test_public_search_capability_does_not_grant_authentication(tag: str, constr
         service.authenticate()
 
 
-@pytest.mark.parametrize(("tag", "key"), [
-    ("SBS", "auth_api_key"),
-    ("SEVEN", "api_key"),
-    ("AUBC", "profile_api_key"),
-])
+@pytest.mark.parametrize(
+    ("tag", "key"),
+    [
+        ("SBS", "auth_api_key"),
+        ("SEVEN", "api_key"),
+        ("AUBC", "profile_api_key"),
+    ],
+)
 def test_tv_pairing_adapters_ship_public_app_keys(tag: str, key: str) -> None:
     cfg = yaml.safe_load((ROOT / tag / "config.yaml").read_text(encoding="utf-8"))
     assert isinstance(cfg.get(key), str) and cfg[key].strip()
@@ -369,9 +372,7 @@ def _assert_auth_failed(exc: Exception) -> None:
     assert classified.http_status == 401
 
 
-def test_refused_session_errors_classify_as_auth_failed(
-    construct: Construct, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_refused_session_errors_classify_as_auth_failed(construct: Construct, monkeypatch: pytest.MonkeyPatch) -> None:
     # AMZN: search page redirecting to sign-in, and authenticated home rejecting browser cookies
     amzn = construct("AMZN", auth_only=False)
     amzn.endpoints["search"] = "https://www.primevideo.com/search"
@@ -499,9 +500,7 @@ def test_refused_session_errors_classify_as_auth_failed(
     outage_repairs: list[str] = []
     outage_fallbacks: list[str] = []
     monkeypatch.setattr(stan_outage._auth, "repair_rejected_paired_session", outage_repairs.append)
-    monkeypatch.setattr(
-        stan_outage._auth, "fallback_to_cookies", lambda token: outage_fallbacks.append(token) or False
-    )
+    monkeypatch.setattr(stan_outage._auth, "fallback_to_cookies", lambda token: outage_fallbacks.append(token) or False)
     with pytest.raises(ValueError, match="HTTP 500"):
         stan_outage._request_json("GET", "https://api.stan.com.au/cat/v12/programs/1.json")
     assert outage_repairs == []

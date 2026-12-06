@@ -515,7 +515,9 @@ class SBS(Service):
             headers={"Accept-Language": "en"},
         )
         if response.status_code == 404:
-            raise ValueError(f"SBS On Demand series {self.title_id} was not found; it may have been removed or the URL is wrong")
+            raise ValueError(
+                f"SBS On Demand series {self.title_id} was not found; it may have been removed or the URL is wrong"
+            )
         response.raise_for_status()
         catalogue = require_object(response.json(), "series catalogue")
         if require_string(catalogue.get("entityType"), "entity type") != "TV_SERIES":

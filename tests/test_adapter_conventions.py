@@ -65,7 +65,9 @@ def test_folder_class_and_command_share_the_tag(tag: str) -> None:
 @pytest.mark.parametrize("tag", TAGS)
 def test_adapter_installs_the_retry_log_filter(tag: str) -> None:
     imports = {
-        alias.name for node in parse(ROOT / tag / "__init__.py").body if isinstance(node, ast.Import)
+        alias.name
+        for node in parse(ROOT / tag / "__init__.py").body
+        if isinstance(node, ast.Import)
         for alias in node.names
     }
     assert "retry_log_filter" in imports
@@ -112,8 +114,11 @@ def test_pairing_adapter_splits_device_pairing_into_start_and_poll(tag: str) -> 
     assert {"start", "poll"} <= methods
 
 
-@pytest.mark.parametrize("path", [ROOT / "provider_http.py", *(path for tag in TAGS for path in adapter_modules(tag))],
-                         ids=lambda path: str(path.relative_to(ROOT)))
+@pytest.mark.parametrize(
+    "path",
+    [ROOT / "provider_http.py", *(path for tag in TAGS for path in adapter_modules(tag))],
+    ids=lambda path: str(path.relative_to(ROOT)),
+)
 def test_outage_text_avoids_downstream_sign_in_words(path: Path) -> None:
     offending = []
     for node in ast.walk(parse(path)):

@@ -1728,7 +1728,7 @@ def test_get_tracks_widevine_cdm_still_rejects_a_source_without_widevine(monkeyp
 def test_get_playready_license_posts_the_soap_challenge() -> None:
     soap_reply = (
         b'<?xml version="1.0" encoding="utf-8"?>'
-        b"<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        b'<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
         b"<soap:Body><AcquireLicenseResponse><AcquireLicenseResult>"
         b"<Response><LicenseResponse><Licenses><License>AA==</License></Licenses></LicenseResponse></Response>"
         b"</AcquireLicenseResult></AcquireLicenseResponse></soap:Body></soap:Envelope>"
@@ -1739,6 +1739,7 @@ def test_get_playready_license_posts_the_soap_challenge() -> None:
     returned = service.get_playready_license(challenge=b"<soap/>", title=object(), track=object())
     assert returned == soap_reply
     import xml.etree.ElementTree as ET
+
     root = ET.fromstring(returned)
     assert root.find(".//License").text == "AA=="
     assert service.session.calls == [
@@ -2395,7 +2396,10 @@ def test_get_tracks_keeps_cue_points_on_the_title(monkeypatch: pytest.MonkeyPatc
     service.get_tracks(title)
 
     assert title.data["cue_points"] == cues
-    assert [(c.timestamp, c.name) for c in service.get_chapters(title)] == [("00:00:00.000", None), ("00:21:38.000", "Credits")]
+    assert [(c.timestamp, c.name) for c in service.get_chapters(title)] == [
+        ("00:00:00.000", None),
+        ("00:21:38.000", "Credits"),
+    ]
 
 
 def test_chapters_map_recap_and_credits_and_ignore_ads() -> None:
@@ -2447,7 +2451,19 @@ def test_chapters_skip_out_of_range_subms_negative_and_past_duration_cues() -> N
     ]
     assert chapters_for(cues) == [("00:00:00.000", None), ("00:00:10.000", "Intro")]
 
-    title = type("Title", (), {"data": {"cue_points": [{"name": "intro", "time": 10, "type": "CODE"}, {"name": "credits", "time": 60, "type": "CODE"}], "duration_ms": 60_000}})()
+    title = type(
+        "Title",
+        (),
+        {
+            "data": {
+                "cue_points": [
+                    {"name": "intro", "time": 10, "type": "CODE"},
+                    {"name": "credits", "time": 60, "type": "CODE"},
+                ],
+                "duration_ms": 60_000,
+            }
+        },
+    )()
     chapters = make_service().get_chapters(title)
     assert [(c.timestamp, c.name) for c in chapters] == [("00:00:00.000", None), ("00:00:10.000", "Intro")]
 

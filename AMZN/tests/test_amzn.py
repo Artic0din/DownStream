@@ -827,7 +827,9 @@ def test_invalid_profile_preference_is_rejected_before_any_request(preferences: 
 def test_out_of_range_profile_index_reports_the_count_without_profile_names_or_ids() -> None:
     service = profile_service({"profile": 2})
 
-    with pytest.raises(ValueError, match=r"^Amazon profile preference 2 is outside the 2 available profiles$") as raised:
+    with pytest.raises(
+        ValueError, match=r"^Amazon profile preference 2 is outside the 2 available profiles$"
+    ) as raised:
         service._tv_actor_token()
 
     assert "Kids" not in str(raised.value)

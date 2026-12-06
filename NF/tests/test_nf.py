@@ -2024,9 +2024,7 @@ def test_get_titles_requests_metadata_in_the_service_default_language(
     assert service.session.calls[0][1]["params"]["languages"] == expected
 
 
-def test_get_titles_cached_separates_languages(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_get_titles_cached_separates_languages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(unshackle_config.directories, "cache", tmp_path)
 
     def build(lang: str, title_name: str) -> NF:

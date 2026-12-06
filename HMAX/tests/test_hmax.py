@@ -1096,9 +1096,7 @@ def test_all_drm_fetches_second_scheme_license_url_once_and_caches() -> None:
                 body = kwargs["json"]
                 assert isinstance(body, dict)
                 playback_calls.append(body)
-                return FakeResponse(
-                    payload={"drm": {"schemes": {"widevine": {"licenseUrl": widevine_url}}}}
-                )
+                return FakeResponse(payload={"drm": {"schemes": {"widevine": {"licenseUrl": widevine_url}}}})
             if url == playready_url:
                 return FakeResponse(content=b"pr-license")
             if url == widevine_url:
@@ -1171,9 +1169,7 @@ def test_all_drm_widevine_first_uses_selected_playready_cdm_security_level() -> 
                 playback_calls.append(body)
                 entered.set()
                 assert release.wait(timeout=5)
-                return FakeResponse(
-                    payload={"drm": {"schemes": {"playready": {"licenseUrl": playready_url}}}}
-                )
+                return FakeResponse(payload={"drm": {"schemes": {"playready": {"licenseUrl": playready_url}}}})
             if url == playready_url:
                 return FakeResponse(content=b"pr-sl150")
             raise AssertionError(f"Unexpected request: {method} {url}")

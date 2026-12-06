@@ -580,11 +580,7 @@ class SEVEN(Service):
             pr_url = self._key_system_url(dash_source, "com.microsoft.playready")
             self._widevine_license_url = wv_url
             self._playready_license_url = pr_url
-            if (
-                dash_source.get("key_systems") is not None
-                and self.drm_system == "widevine"
-                and wv_url is None
-            ):
+            if dash_source.get("key_systems") is not None and self.drm_system == "widevine" and wv_url is None:
                 raise ValueError("7plus returned invalid Widevine key system")
             tracks = DASH.from_url(
                 require_string(dash_source.get("src"), "DASH source URL"),
