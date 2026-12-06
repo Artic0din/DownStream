@@ -11,7 +11,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 import unshacklarr
-from beta_harness import configured
+from beta_harness import configured, on_screen
 
 APP = Path(unshacklarr.__file__).parent / "static" / "js" / "app.js"
 PARAMS = {"tvdb": "900001"}  # a required param's value: Harbor Lights, managed in configured()
@@ -148,7 +148,7 @@ def test_a_series_gone_from_sonarr_says_so_on_its_own_screen(downstream, tmp_pat
     server.log_in(page)
     page.route(re.compile(r"/api/state$"), gone)
     page.goto(f"{server.url}/#/series/{PARAMS['tvdb']}")
-    expect(page.get_by_role("heading", name="Can’t Find This Series")).to_be_visible()
+    expect(on_screen(page, "Can’t Find This Series")).to_be_visible()
 
 
 @pytest.mark.parametrize(("hash", "answer"), [("#/series", "failed"), ("#/series/900001", "failed"), ("#/series/900001", "gone")])
