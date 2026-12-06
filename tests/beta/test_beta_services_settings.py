@@ -10,7 +10,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (API_KEY, HEADERS, PASSWORD, SIGN_IN_PROMPT, SONARR_URL, UNSHACKLE_URL, FakeUnshackle, assert_accessible,
-                          configured, save_config, wait_until)
+                          configured, on_screen, save_config, wait_until)
 from unshacklarr import offsite
 
 MELBOURNE = ZoneInfo("Australia/Melbourne")
@@ -44,7 +44,7 @@ def test_unshackle_out_of_reach_is_the_screen(downstream, tmp_path, page: Page):
     page.route(re.compile(r"/api/status\?auth=1$"), lambda route: route.fulfill(json={"unshackle": {"ok": False, "error": error}}))
     visit(downstream, tmp_path, page, "services")
     expect(page.get_by_role("heading", name="Can’t Reach Unshackle")).to_be_visible()
-    expect(page.get_by_text(error)).to_be_visible()
+    expect(on_screen(page, error)).to_be_visible()
     expect(page.get_by_role("button", name="Try Again")).to_be_visible()
 
 
@@ -54,7 +54,7 @@ def test_a_refused_cookie_file_keeps_the_sheet_open_with_the_reason(downstream, 
     page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Add Cookies").click()
     page.get_by_role("dialog").get_by_label("Cookies").fill(pasted)
     page.get_by_role("dialog").get_by_role("button", name="Save").click()
-    expect(page.get_by_role("dialog").get_by_text(said(page, "/api/cookies", {"service": "ATVP", "profile": "", "text": pasted}))).to_be_visible()
+    expect(on_screen(page.get_by_role("dialog"), said(page, "/api/cookies", {"service": "ATVP", "profile": "", "text": pasted}))).to_be_visible()
     assert not list((tmp_path / "cookies").glob("*.txt"))
 
 
@@ -88,9 +88,9 @@ def test_a_sign_in_waiting_on_a_device_shows_its_link_and_code(downstream, tmp_p
     apple.get_by_role("button", name="Sign In").click()
     sheet = page.get_by_role("dialog")
     expect(sheet.get_by_role("link", name="www.stan.com.au/activate")).to_have_attribute("href", "https://www.stan.com.au/activate")
-    expect(sheet.get_by_text("7KQ2-X9", exact=True)).to_be_visible()
-    expect(sheet.get_by_text("7KQ2-X9", exact=True)).to_have_css("font-variant-numeric", "tabular-nums")  # digits in columns
-    expect(sheet.get_by_text("Waiting for approval")).to_be_visible()
+    expect(on_screen(sheet, "7KQ2-X9", exact=True)).to_be_visible()
+    expect(on_screen(sheet, "7KQ2-X9", exact=True)).to_have_css("font-variant-numeric", "tabular-nums")  # digits in columns
+    expect(on_screen(sheet, "Waiting for approval")).to_be_visible()
     page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")  # faded in
     assert_accessible(page)
     sheet.get_by_role("button", name="Cancel").click()
@@ -111,7 +111,7 @@ def test_a_refused_save_keeps_the_edits_and_says_why(downstream, tmp_path, page:
     sonarr = page.get_by_role("region", name="Sonarr")
     sonarr.get_by_label("URL").fill("http://sonarr.elsewhere.test:8989")  # its key belongs to the old address
     page.get_by_role("button", name="Save").click()
-    refusal = page.get_by_role("main").get_by_text("A new Sonarr URL needs its API key too")  # not the screen reader's copy
+    refusal = on_screen(page, "A new Sonarr URL needs its API key too")  # not the screen reader's copy
     expect(refusal).to_be_visible()
     assert server.config()["settings"]["sonarr_url"] == SONARR_URL
     expect(sonarr.get_by_label("URL")).to_have_value("http://sonarr.elsewhere.test:8989")
@@ -153,10 +153,10 @@ def test_an_encrypted_backup_asks_for_its_passphrase(downstream, tmp_path, page:
     with page.expect_file_chooser() as chooser:
         sheet.get_by_role("button", name="Choose File").click()
     chooser.value.set_files(sealed)
-    expect(sheet.get_by_text("downstream.yaml.enc")).to_be_visible()
+    expect(on_screen(sheet, "downstream.yaml.enc")).to_be_visible()
     sheet.get_by_label("Password").fill(PASSWORD)
     sheet.get_by_role("button", name="Restore").click()
-    expect(sheet.get_by_text("This backup is encrypted: type its passphrase")).to_be_visible()
+    expect(on_screen(sheet, "This backup is encrypted: type its passphrase")).to_be_visible()
     sheet.get_by_label("Passphrase").fill("a-beta-passphrase")
     sheet.get_by_role("button", name="Restore").click()
     expect(sheet).to_be_hidden()
@@ -168,8 +168,8 @@ def test_an_approval_in_unshackles_own_words_shows_every_line(downstream, tmp_pa
     server = visit(downstream, tmp_path, page, "services")
     page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In").click()
     sheet = page.get_by_role("dialog")
-    expect(sheet.get_by_text("Sign in to Stan on your TV")).to_be_visible()
-    expect(sheet.get_by_text("Go to stan.com.au/activate and enter 7KQ2-X9")).to_be_visible()
+    expect(on_screen(sheet, "Sign in to Stan on your TV")).to_be_visible()
+    expect(on_screen(sheet, "Go to stan.com.au/activate and enter 7KQ2-X9")).to_be_visible()
     expect(sheet.get_by_role("button", name="Copy Code")).to_have_count(0)
     sheet.get_by_role("button", name="Cancel").click()
     wait_until(lambda: not server.unshackle.sessions, 15)
@@ -420,7 +420,7 @@ def test_restoring_another_file_starts_afresh(downstream, tmp_path, page: Page):
     with page.expect_file_chooser() as chooser:
         sheet.get_by_role("button", name="Choose File").click()
     chooser.value.set_files(tmp_path / "plain.yaml")
-    expect(sheet.get_by_text("This file can’t be read")).to_be_visible()
+    expect(on_screen(sheet, "This file can’t be read")).to_be_visible()
     expect(sheet.get_by_role("button", name="Restore")).to_have_attribute("aria-disabled", "true")
     page.evaluate("delete File.prototype.text")  # Blob's own again
     with page.expect_file_chooser() as chooser:
@@ -428,11 +428,11 @@ def test_restoring_another_file_starts_afresh(downstream, tmp_path, page: Page):
     chooser.value.set_files(tmp_path / "sealed.yaml.enc")
     sheet.get_by_label("Password").fill(PASSWORD)
     sheet.get_by_role("button", name="Restore").click()
-    expect(sheet.get_by_text("This backup is encrypted: type its passphrase")).to_be_visible()
+    expect(on_screen(sheet, "This backup is encrypted: type its passphrase")).to_be_visible()
     with page.expect_file_chooser() as chooser:
         sheet.get_by_role("button", name="Choose File").click()
     chooser.value.set_files(tmp_path / "plain.yaml")
-    expect(sheet.get_by_text("This backup is encrypted: type its passphrase")).to_have_count(0)
+    expect(on_screen(sheet, "This backup is encrypted: type its passphrase")).to_have_count(0)
     expect(sheet.get_by_label("Passphrase")).to_have_count(0)
     sheet.get_by_role("button", name="Restore").click()
     expect(sheet).to_be_hidden()
@@ -468,10 +468,10 @@ def test_a_slow_file_does_not_take_the_place_of_the_one_chosen_after_it(downstre
         with page.expect_file_chooser() as chooser:
             sheet.get_by_role("button", name="Choose File").click()
         chooser.value.set_files(tmp_path / name)
-    expect(sheet.get_by_text("plain.yaml")).to_be_visible()
+    expect(on_screen(sheet, "plain.yaml")).to_be_visible()
     page.evaluate("window.slow.forEach(go => go())")  # the stalled read ends last
     page.wait_for_timeout(200)
-    expect(sheet.get_by_text("plain.yaml")).to_be_visible()
+    expect(on_screen(sheet, "plain.yaml")).to_be_visible()
     sheet.get_by_label("Password").fill(PASSWORD)
     with page.expect_request(re.compile(r"/api/restore$")) as sent:
         sheet.get_by_role("button", name="Restore").click()
@@ -500,7 +500,7 @@ def test_services_show_while_the_cookies_folder_is_unseen(downstream, tmp_path, 
     expect(page.get_by_role("button", name="Check All")).not_to_have_attribute("aria-disabled", "true")
     apple.get_by_role("button", name="Add Cookies").click()
     unseen = page.request.get(f"{server.url}/api/cookies").json()["error"]
-    expect(page.get_by_role("dialog").get_by_text(unseen)).to_be_visible()
+    expect(on_screen(page.get_by_role("dialog"), unseen)).to_be_visible()
 
 
 def test_a_cookie_file_that_cannot_be_read_is_shown_as_such(downstream, tmp_path, page: Page):
@@ -520,7 +520,7 @@ def test_check_all_holds_from_the_press_and_shows_what_it_found(downstream, tmp_
     check.dblclick()
     server.web.UNSHACKLE.proxy_refused = datetime.now(timezone.utc).isoformat()  # found by the check
     expect(page.get_by_role("region", name="Apple TV+").get_by_text("Passed")).to_be_visible(timeout=10_000)
-    expect(page.get_by_text("Unshackle Refused Its Proxies")).to_be_visible()
+    expect(on_screen(page, "Unshackle Refused Its Proxies")).to_be_visible()
     assert len(started) == 1
     expect(page.get_by_role("main").get_by_role("alert")).to_have_text("")
 
@@ -598,7 +598,7 @@ def test_a_sign_in_that_goes_on_after_an_answer_can_still_be_cancelled(downstrea
     sheet = page.get_by_role("dialog")
     sheet.get_by_label(SIGN_IN_PROMPT).fill("000000")
     sheet.get_by_role("button", name="Send").click()
-    expect(sheet.get_by_text("Signing in")).to_be_visible(timeout=5_000)
+    expect(on_screen(sheet, "Signing in")).to_be_visible(timeout=5_000)
     expect(sheet.get_by_label(SIGN_IN_PROMPT)).to_have_count(0)
     page.keyboard.press("Escape")
     expect(sheet).to_be_hidden()
@@ -639,7 +639,7 @@ def test_an_ended_sign_in_is_not_waiting(downstream, tmp_path, page: Page):
         json={"authentication_setups": [{"service": "ATVP", "backend": "", "state": "authenticated"}], "approvals": []}))
     visit(downstream, tmp_path, page, "services")
     expect(page.get_by_role("region", name="Apple TV+").get_by_role("button", name="Sign In")).to_be_visible()
-    expect(page.get_by_text("Sign-in waiting for you")).to_have_count(0)
+    expect(on_screen(page, "Sign-in waiting for you")).to_have_count(0)
 
 
 def test_a_redraw_keeps_focus_on_the_screen_and_leaves_it_elsewhere(downstream, tmp_path, page: Page):

@@ -5,7 +5,7 @@ import re
 from playwright.sync_api import Page, expect
 
 from beta_harness import (DAV_URL, DAV_USER, DAV_PASSWORD, HEADERS, LOG_LINE, PASSWORD, assert_accessible, configured,
-                          offsite, save_config, tooled)
+                          offsite, on_screen, save_config, tooled)
 
 YAML_PATH = "unshackle/unshackle.yaml"
 
@@ -48,19 +48,19 @@ def test_core_path_unshackle_its_yaml_and_backups(downstream, tmp_path, screen: 
     expect(page.get_by_role("log", name="Unshackle log")).to_contain_text(LOG_LINE)
     expect(page.get_by_role("button", name="Restart")).to_have_count(0)  # the harness's Unshackle is remote
     expect(page.get_by_role("progressbar", name="Harbor Lights S01E03")).to_be_visible()
-    expect(page.get_by_text("dovi_tool")).to_be_visible()
+    expect(on_screen(page, "dovi_tool")).to_be_visible()
     assert_accessible(page)
     page.get_by_role("button", name="Clear Temporary Files").click()
-    expect(page.locator("main").get_by_text("Freed 340.0 MB")).to_be_visible()  # also said, by the announcer
+    expect(on_screen(page, "Freed 340.0 MB")).to_be_visible()  # also said, by the announcer
     assert server.unshackle.maintenance == ["clear-temp"]
     page.get_by_role("button", name="Cancel Harbor Lights S01E03").click()
-    expect(page.get_by_text("No Jobs")).to_be_visible()
+    expect(on_screen(page, "No Jobs")).to_be_visible()
     assert server.unshackle.jobs["0f1e2d3c4b5a"]["status"] == "cancelled"
 
     page.get_by_role("link", name="unshackle.yaml").click()
     expect(page.get_by_role("dialog", name="unshackle.yaml")).to_be_visible()
     password(page, "wrong")
-    expect(page.get_by_role("dialog").get_by_text("Wrong password")).to_be_visible()
+    expect(on_screen(page.get_by_role("dialog"), "Wrong password")).to_be_visible()
     password(page)
     editor = page.get_by_role("textbox", name="unshackle.yaml")
     expect(editor).to_have_value((tmp_path / YAML_PATH).read_text())
@@ -68,13 +68,13 @@ def test_core_path_unshackle_its_yaml_and_backups(downstream, tmp_path, screen: 
     expect(editor).to_be_focused()
     assert_accessible(page)
     editor.fill(editor.input_value().replace("api_secret: x", "api_secret: y"))
-    expect(page.get_by_text("Edited", exact=True)).to_be_visible()
+    expect(on_screen(page, "Edited", exact=True)).to_be_visible()
     page.get_by_role("button", name="Save", exact=True).click()
     sheet = page.get_by_role("dialog", name="Save unshackle.yaml")
-    expect(sheet.get_by_text("api_secret: y")).to_be_visible()
+    expect(on_screen(sheet, "api_secret: y")).to_be_visible()
     password(page, action="Save")
-    expect(page.get_by_text(re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
-    expect(page.get_by_text("Restart Unshackle where it runs to use the new serve: settings.")).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
+    expect(on_screen(page, "Restart Unshackle where it runs to use the new serve: settings.")).to_be_visible()
     assert "api_secret: y" in (tmp_path / YAML_PATH).read_text()
 
     page.goto(f"{server.url}/#/settings/backups")
@@ -94,7 +94,7 @@ def test_core_path_unshackle_its_yaml_and_backups(downstream, tmp_path, screen: 
     page.get_by_role("button", name="Save and Send").click()
     expect(page.get_by_role("dialog", name="Save and Send a Backup")).to_be_visible()
     password(page, action="Save and Send")
-    expect(page.get_by_text(re.compile(r"^Sent "))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Sent "))).to_be_visible()
     assert len(server.sonarr.stored) == 1
     page.get_by_role("button", name=re.compile("^Download the backup of")).click()
     with page.expect_download() as download:
@@ -123,13 +123,13 @@ def test_unshackle_out_of_reach_and_a_log_it_cannot_give(downstream, tmp_path, p
     server = visit(downstream, tmp_path, page, "settings/unshackle", tools=False)  # no dashboard key: no log
     words = page.request.get(f"{server.url}/api/unshackle/log").text()
     assert words.startswith("To view a remote Unshackle log, set serve.dashboard.key")
-    expect(page.get_by_text(words)).to_be_visible()
+    expect(on_screen(page, words)).to_be_visible()
     expect(page.get_by_role("link", name="Open unshackle.yaml")).to_be_visible()
     error = "unshackle serve is unreachable at http://unshackle.test:8786: Connection refused"
     page.route(re.compile(r"/api/status\?full=1$"), lambda route: route.fulfill(json={"unshackle": {"ok": False, "error": error}}))
     page.reload()
     expect(page.get_by_role("heading", name="Can’t Reach Unshackle")).to_be_visible()
-    expect(page.get_by_text(error)).to_be_visible()
+    expect(on_screen(page, error)).to_be_visible()
     page.unroute(re.compile(r"/api/status\?full=1$"))
     page.get_by_role("button", name="Try Again").click()
     expect(page.get_by_role("heading", name="Maintenance")).to_be_visible()
@@ -144,9 +144,9 @@ def test_upkeep_and_a_cache_refused_say_so_on_their_row(downstream, tmp_path, pa
     page.get_by_role("alertdialog", name="Clear Unshackle’s Cache?").get_by_role("button", name="Cancel").click()
     assert server.unshackle.maintenance == []
     page.get_by_role("button", name="Refresh Service List").click()
-    expect(page.locator("main").get_by_text("Reloaded")).to_be_visible()
+    expect(on_screen(page, "Reloaded")).to_be_visible()
     assert server.unshackle.maintenance == ["refresh-services"]
-    expect(page.get_by_text("3 errors since serve started")).to_have_count(0)  # Disney+ is not in use here
+    expect(on_screen(page, "3 errors since serve started")).to_have_count(0)  # Disney+ is not in use here
 
 
 def test_unshackle_yaml_refusals_versions_and_a_missing_file(downstream, tmp_path, page: Page):
@@ -160,14 +160,14 @@ def test_unshackle_yaml_refusals_versions_and_a_missing_file(downstream, tmp_pat
     expect(page.get_by_role("alert")).to_contain_text("Not valid YAML, line ")
     page.get_by_role("button", name=re.compile(r"^Go to Line \d+$")).click()
     expect(editor).to_be_focused()
-    expect(page.get_by_text(re.compile(r"^Line \d+, Column 1$"))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Line \d+, Column 1$"))).to_be_visible()
 
     editor.fill(original + "# kept\n")
     (tmp_path / YAML_PATH).write_text(original + "# changed elsewhere\n")
     page.get_by_role("button", name="Save", exact=True).click()
     password(page, action="Save")
-    expect(page.get_by_text("Changed Since You Opened It", exact=True)).to_be_visible()
-    expect(page.get_by_text("unshackle.yaml changed since you opened it")).to_be_visible()
+    expect(on_screen(page, "Changed Since You Opened It", exact=True)).to_be_visible()
+    expect(on_screen(page, "unshackle.yaml changed since you opened it")).to_be_visible()
     page.get_by_role("button", name="Reopen").click()
     password(page)
     expect(editor).to_have_value(original + "# changed elsewhere\n")
@@ -175,18 +175,18 @@ def test_unshackle_yaml_refusals_versions_and_a_missing_file(downstream, tmp_pat
     editor.fill(original)
     page.get_by_role("button", name="Save", exact=True).click()
     password(page, action="Save")
-    expect(page.get_by_text(re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
     page.locator(".yv-side [data-version]").click()
     expect(page.get_by_role("dialog", name="Open This Version")).to_be_visible()
     password(page)
-    expect(page.get_by_text("Save to put it back.")).to_be_visible()
+    expect(on_screen(page, "Save to put it back.")).to_be_visible()
     expect(editor).to_have_value(original + "# changed elsewhere\n")
     assert_accessible(page)
     for kept in (server.data / "unshackle-yaml-history").glob("*.yaml"):
         kept.unlink()
     page.locator(".yv-side [data-version]").click()
     password(page)
-    expect(page.get_by_text("Version Not Available")).to_be_visible()
+    expect(on_screen(page, "Version Not Available")).to_be_visible()
 
     (tmp_path / YAML_PATH).unlink()
     page.reload()
@@ -202,7 +202,7 @@ def test_cancelling_the_password_goes_back_to_unshackle(downstream, tmp_path, pa
 
 def test_backups_refusals_a_failed_send_and_none_saved(downstream, tmp_path, page: Page):
     server = visit(downstream, tmp_path, page, "settings/backups", tools=False)
-    expect(page.get_by_text("No Backups Yet")).to_be_visible()
+    expect(on_screen(page, "No Backups Yet")).to_be_visible()
     assert_accessible(page)
     page.get_by_text("WebDAV", exact=True).click()
     page.get_by_label("Folder URL").fill(DAV_URL)
@@ -215,10 +215,10 @@ def test_backups_refusals_a_failed_send_and_none_saved(downstream, tmp_path, pag
 
     assert offsite(page, server, backup_remote_secret="wrong").ok  # saved, but the folder refuses it: the send failed
     page.reload()
-    expect(page.get_by_text(re.compile(r"^Failed "))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Failed "))).to_be_visible()
     page.get_by_role("button", name="Send a Backup Now").click()
     password(page, action="Send")
-    expect(page.get_by_text(re.compile(r"^Failed "))).to_be_visible()  # sent again, with the saved password: still refused
+    expect(on_screen(page, re.compile(r"^Failed "))).to_be_visible()  # sent again, with the saved password: still refused
     assert not server.sonarr.stored
 
     settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
@@ -233,7 +233,7 @@ def test_an_answer_after_leaving_draws_nothing(downstream, tmp_path, page: Page)
     held = []
     page.route(re.compile(r"/api/status\?full=1$"), lambda route: held.append(route))
     server = visit(downstream, tmp_path, page, "settings/unshackle")
-    expect(page.get_by_text("Checking Unshackle")).to_be_attached()
+    expect(on_screen(page, "Checking Unshackle")).to_be_attached()
     page.goto(f"{server.url}/#/settings/backups")
     expect(page.get_by_role("heading", name="Backups", level=1)).to_be_visible()
     held[0].continue_()
@@ -262,7 +262,7 @@ def test_an_offsite_save_keeps_the_schedule_being_edited(downstream, tmp_path, p
     page.get_by_label("Passphrase").fill("a long beta passphrase")
     page.get_by_role("button", name="Save and Send").click()
     password(page, action="Save and Send")
-    expect(page.get_by_text(re.compile(r"^Sent "))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Sent "))).to_be_visible()
     expect(automatic.get_by_label("Every")).to_have_value("14")  # not saved yet, and not lost
     expect(automatic.get_by_role("button", name="Save")).to_be_enabled()
     assert server.config()["settings"].get("backup_every_days") != 14
@@ -292,7 +292,7 @@ def test_the_password_leaves_the_page_with_its_sheet(downstream, tmp_path, page:
     sheet = page.get_by_role("dialog")
     sheet.get_by_label("Password").fill("wrong")
     sheet.get_by_role("button", name="Open").click()
-    expect(sheet.get_by_text("Wrong password")).to_be_visible()  # the retry draws the typed password back in
+    expect(on_screen(sheet, "Wrong password")).to_be_visible()  # the retry draws the typed password back in
     password(page)
     assert page.evaluate("document.querySelectorAll('[type=password]').length") == 0
     assert PASSWORD not in page.content()
@@ -326,4 +326,4 @@ def test_a_backups_folder_it_cannot_read_is_said(downstream, tmp_path, page: Pag
         json={**words, "backups": {"error": "Can’t read the backups folder /data/backups: Permission denied"}}))
     page.goto(f"{server.url}/#/settings/backups")
     expect(page.get_by_role("heading", name="Can’t Load Backups")).to_be_visible()
-    expect(page.get_by_text("Can’t read the backups folder /data/backups: Permission denied")).to_be_visible()
+    expect(on_screen(page, "Can’t read the backups folder /data/backups: Permission denied")).to_be_visible()

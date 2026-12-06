@@ -6,7 +6,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from beta_harness import FAILED_RUN, HEADERS, PASSWORD, assert_accessible, configured, seed_downloads
+from beta_harness import FAILED_RUN, HEADERS, PASSWORD, assert_accessible, configured, on_screen, seed_downloads
 
 DOWNLOADING = "This episode is downloading now: try again once it is done"  # web.py leftovers, 409
 APPROVAL = "Approve this device\nOpen: https://example.test/activate\nCode: ABCD-1234"  # an older core, as sync.py approval_from_job
@@ -61,7 +61,7 @@ def test_a_screen_that_cant_load_says_why(downstream, tmp_path, screen):
     answer(screen, "runs", "Sonarr didn’t answer", status=502)
     downloads(downstream, tmp_path, screen)
     expect(screen.get_by_role("heading", name="Can’t Load Downloads")).to_be_visible()
-    expect(screen.get_by_text("Sonarr didn’t answer")).to_be_visible()  # the server's words, as written
+    expect(on_screen(screen, "Sonarr didn’t answer")).to_be_visible()  # the server's words, as written
     expect(screen.get_by_role("button", name="Try Again")).to_be_visible()
     assert_accessible(screen)
 
@@ -87,13 +87,13 @@ def test_downloads_show_their_progress_an_approval_and_why_a_job_paused(downstre
     expect(approval.get_by_role("button", name="Stop Harbor Lights S01E06")).to_be_visible()
     progress = screen.get_by_role("progressbar", name="Harbor Lights S01E04")
     expect(progress).to_have_attribute("aria-valuenow", "42")  # 42.7 is not 43 done
-    expect(screen.get_by_text("42% · 3 of 5 tracks")).to_be_visible()
-    expect(screen.get_by_text("12.4 MB/s")).to_be_visible()
-    expect(screen.get_by_text("S01E04 · Low Tide")).to_be_visible()  # the episode's title (sync.py run card)
-    expect(screen.get_by_text("Joining 4 parts")).to_be_visible()
+    expect(on_screen(screen, "42% · 3 of 5 tracks")).to_be_visible()
+    expect(on_screen(screen, "12.4 MB/s")).to_be_visible()
+    expect(on_screen(screen, "S01E04 · Low Tide")).to_be_visible()  # the episode's title (sync.py run card)
+    expect(on_screen(screen, "Joining 4 parts")).to_be_visible()
     expect(screen.get_by_role("button", name="Stop Harbor Lights S01E05")).to_have_count(0)  # past stopping
-    expect(screen.get_by_text("S02E02, S02E03 · 1 of 3 done")).to_be_visible()
-    expect(screen.get_by_text("The proxy failed")).to_be_visible()  # sync.py pause_job's reason
+    expect(on_screen(screen, "S02E02, S02E03 · 1 of 3 done")).to_be_visible()
+    expect(on_screen(screen, "The proxy failed")).to_be_visible()  # sync.py pause_job's reason
     expect(screen.get_by_role("button", name="Resume Harbor Lights")).to_be_visible()
     assert_accessible(screen)
 
@@ -225,7 +225,7 @@ def test_a_pushed_screen_that_cant_load_says_why(downstream, tmp_path, page, whe
     answer(page, "runs", "Sonarr didn’t answer", status=502)
     downloads(downstream, tmp_path, page, where)
     expect(page.get_by_role("heading", name="Can’t Load Downloads")).to_be_visible()
-    expect(page.get_by_text("Sonarr didn’t answer")).to_be_visible()
+    expect(on_screen(page, "Sonarr didn’t answer")).to_be_visible()
     expect(page.get_by_role("button", name="Try Again")).to_be_visible()
     expect(page.locator("main .sk")).to_have_count(0)
     assert_accessible(page)
@@ -287,7 +287,7 @@ def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothin
 
     for step in (back, refused) if back_first else (refused, back):
         step()
-    expect(page.get_by_text("Sonarr didn’t answer")).to_have_count(0)  # nor drawn under it
+    expect(on_screen(page, "Sonarr didn’t answer")).to_have_count(0)  # nor drawn under it
 
 
 def test_the_log_of_a_run_no_longer_kept_says_so(downstream, tmp_path, page):
@@ -344,7 +344,7 @@ def test_a_sync_whose_answer_was_lost_shows_it_running(downstream, tmp_path, wid
     wide.get_by_role("button", name="Sync Now").click()
     expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
     wide.wait_for_timeout(300)
-    expect(wide.get_by_text("DownStream stopped answering")).to_have_count(0)
+    expect(on_screen(wide, "DownStream stopped answering")).to_have_count(0)
 
 
 def test_a_sync_that_ends_at_once_says_so(downstream, tmp_path, wide):
@@ -398,7 +398,7 @@ def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstrea
         step()
     assert wide.get_by_role("button", name="Sync Now").count() == 1  # at once: Synced would give way to it after 2 s
     expect(wide.locator("#live")).not_to_have_text("Synced")
-    expect(wide.get_by_text("Sonarr didn’t answer")).to_have_count(0)  # nor is the refusal the new visit's
+    expect(on_screen(wide, "Sonarr didn’t answer")).to_have_count(0)  # nor is the refusal the new visit's
 
 
 def test_a_read_asked_before_a_sync_started_does_not_end_it(downstream, tmp_path, wide):
@@ -457,7 +457,7 @@ def test_the_steps_after_a_download_and_a_question_for_digits(downstream, tmp_pa
     streams(wide, [ASKING, joining, muxing])
     answer(wide, "runs", [ASKING, joining, muxing])
     downloads(downstream, tmp_path, wide)
-    expect(wide.get_by_text("Joining", exact=True)).to_be_visible()
+    expect(on_screen(wide, "Joining", exact=True)).to_be_visible()
     expect(wide.get_by_role("progressbar", name="Harbor Lights S01E06")).to_have_attribute("aria-valuenow", "100")
     expect(wide.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_have_attribute("inputmode", "numeric")
     assert_accessible(wide)

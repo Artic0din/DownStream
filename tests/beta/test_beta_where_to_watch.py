@@ -6,7 +6,7 @@ import re
 
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import SERIES, assert_accessible, configured, wait_until
+from beta_harness import SERIES, assert_accessible, configured, on_screen, wait_until
 
 TMDB = 990002  # The Long Field's TMDB id (beta_harness.series)
 ADDRESS = SERIES[1][3]  # its page on Apple TV+, which the fake Unshackle lists
@@ -45,7 +45,7 @@ def test_where_to_watch_fills_in_set_up_and_saves_nothing_by_itself(downstream, 
     assert 900002 not in server.config()["series"]  # picking saves nothing
 
     screen.get_by_role("button", name="Check").click()
-    expect(screen.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # the probe found it there
+    expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # the probe found it there
     screen.get_by_role("button", name="Manage Series").click()
     managed = lambda: server.config()["series"].get(900002) or {}
     wait_until(lambda: (managed().get("service"), managed().get("title")) == ("ATVP", ADDRESS))
