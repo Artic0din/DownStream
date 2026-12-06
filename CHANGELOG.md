@@ -8,6 +8,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Security
 
+- **Activity's live view stops when you sign out.** An Activity page left open kept getting download updates after
+  signing out, after the session ran out or after a new password, until the page was closed. It now stops within
+  about 5 seconds. (#468)
 - **cryptography 51.0.0.** Its wheels carry OpenSSL 4.1.1, which includes the December 2026 security fixes.
   The app uses cryptography for push notifications and offsite backups.
 - **Error messages drop the query of every web address.** A signed media link such as `seg.mp4?hdnea=…` reached the

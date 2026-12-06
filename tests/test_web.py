@@ -4162,6 +4162,124 @@ def test_behind_the_listed_proxy_each_client_has_its_own_tries_and_none_can_lock
     assert owner == 200  # 35 wrong passwords in all, and the owner still signs in
 
 
+def live_stream_app(tmp_path, monkeypatch):
+    """The app set up, and /api/runs/live's half-second ticks shortened to 5 ms: each one is counted, so a test
+    measures the stream's own clock (re-check every 10 ticks, keep-alive after 30) without waiting for it."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    auth = {"password": "synth-hash", "secret": "synth-signing"}
+    web.write_config({**web.read_config(), "auth": auth})
+    real_sleep, ticks = asyncio.sleep, []
+
+    async def tick(delay, result=None):
+        if delay == 0.5:
+            ticks.append(delay)
+            delay = 0.005
+        return await real_sleep(delay, result)
+
+    monkeypatch.setattr(web.asyncio, "sleep", tick)
+    return web, auth, ticks
+
+
+async def next_event(stream, wait=2):
+    return await asyncio.wait_for(stream.content.readuntil(b"\n\n"), wait)
+
+
+async def stream_end(stream, wait=3):
+    """What the stream sends until it ends; a TimeoutError when it does not end."""
+    return await asyncio.wait_for(stream.content.read(), wait)
+
+
+def test_the_live_stream_ends_when_its_session_logs_out(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, ticks = live_stream_app(tmp_path, monkeypatch)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            first = await next_event(stream)
+            logout = await client.post("/api/logout", headers={"X-Unshackle": "1"})
+            before = len(ticks)
+            await stream_end(stream)
+            return stream.status, first, logout.status, len(ticks) - before
+
+    status, first, logout, ticks_after = asyncio.run(go())
+    assert (status, first, logout) == (200, b"data: []\n\n", 200)
+    assert ticks_after <= 10  # within one re-check (5 s): the logged-out cookie gets nothing more
+
+
+def test_the_live_stream_ends_when_its_session_expires(tmp_path, monkeypatch):
+    import hmac
+    import time
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
+    expires = int(time.time()) + 2  # valid when the stream opens, over within 2 s
+    signed = f"{expires}.0123456789abcdef"
+    cookie = f"{signed}.{hmac.new(auth['secret'].encode(), signed.encode(), 'sha256').hexdigest()}"
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: cookie})
+            stream = await client.get("/api/runs/live")
+            first = await next_event(stream)
+            await stream_end(stream, wait=5)
+            return stream.status, first, time.time()
+
+    status, first, ended = asyncio.run(go())
+    assert (status, first) == (200, b"data: []\n\n")
+    assert ended > expires  # open until the session's end, closed after it
+
+
+def test_a_live_stream_still_signed_in_keeps_its_data_and_keep_alives(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    web, auth, ticks = live_stream_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", {"20261206-0001": object()})
+    cards = [{"id": "20261206-0001", "step": "Downloading"}]
+    monkeypatch.setattr(web, "live_cards", lambda: cards)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            events = [await next_event(stream), await next_event(stream)]  # its cards, then a keep-alive 15 s later
+            cards[0] = {"id": "20261206-0001", "step": "Muxing"}
+            events.append(await next_event(stream))
+            return events, len(ticks), stream.content.at_eof()
+
+    events, ticked, ended = asyncio.run(go())
+    assert events == [b'data: [{"id": "20261206-0001", "step": "Downloading"}]\n\n', b": still here\n\n",
+                      b'data: [{"id": "20261206-0001", "step": "Muxing"}]\n\n']
+    assert ticked > 30 and not ended  # past several re-checks, still open
+
+
+def test_a_live_stream_signed_in_by_the_proxy_stays_open_until_the_proxy_sign_in_goes(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    web, _, ticks = live_stream_app(tmp_path, monkeypatch)
+    web.sonarr_sync.SETTINGS.update(proxy_auth_header="Remote-User", proxy_auth_from="127.0.0.1/32")  # the test client
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            stream = await client.get("/api/runs/live", headers={"Remote-User": "owner"})
+            events = [await next_event(stream), await next_event(stream)]
+            open_after = len(ticks)
+            web.sonarr_sync.SETTINGS.update(proxy_auth_header="")  # proxy sign-in turned off in Settings
+            await stream_end(stream)
+            return stream.status, events, open_after
+
+    status, events, open_after = asyncio.run(go())
+    assert (status, events) == (200, [b"data: []\n\n", b": still here\n\n"])
+    assert open_after >= 30  # kept through three re-checks while the proxy vouched for it
+
+
+def test_the_rule_the_live_stream_rechecks_accepts_the_api_key_where_the_middleware_does(tmp_path, monkeypatch):
+    from aiohttp.test_utils import make_mocked_request
+    web = reloaded_web(tmp_path, monkeypatch)
+    auth = {"password": "synth-hash", "secret": "synth-signing", "api_key": hashlib.sha256(b"the-key").hexdigest()}
+    assert web.signed_in(make_mocked_request("GET", "/api/v1/status", headers={"X-Api-Key": "the-key"}), auth)
+    assert not web.signed_in(make_mocked_request("GET", "/api/v1/status", headers={"X-Api-Key": "wrong"}), auth)
+    assert not web.signed_in(make_mocked_request("GET", "/api/runs/live", headers={"X-Api-Key": "the-key"}), auth)  # /api/v1 only
+
+
 def test_the_proxy_addresses_can_be_saved_without_proxy_sign_in(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
     import unshacklarr.sync
