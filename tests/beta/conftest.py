@@ -151,7 +151,9 @@ def downstream(tmp_path, monkeypatch, request):
 
     yield start
     if "page" in request.fixturenames:  # a route handler still fetching from the server stopped below fails the test
-        request.getfixturevalue("page").unroute_all(behavior="ignoreErrors")
+        page = request.getfixturevalue("page")
+        page.unroute_all(behavior="ignoreErrors")
+        page.route(ELSEWHERE, lambda route: route.abort())  # still offline until the page closes
     for stop in stops:  # first: the page outlives its server, and what it asked last would start once idle was seen
         stop()
     for server in servers:  # a download left running would write its end into the next test's data folder
