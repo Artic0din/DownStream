@@ -13,7 +13,7 @@ The Python package and module are `unshacklarr`; the command, image and product 
 
 ## Checks
 
-- `uvx ruff check --select F .`
+- `uvx ruff@0.17.6 check --select F .`
 - `TZ=Europe/Paris uv run --group test pytest -q`
 - CI is defined twice, in `.github/workflows/` and `.forgejo/workflows/`. A change to one gets the matching change in the other.
 
