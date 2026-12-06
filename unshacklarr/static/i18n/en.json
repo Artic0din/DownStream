@@ -146,6 +146,9 @@
   "upgrade_scan.get('sonarr') or 'Sonarr'",
   "': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''"
  ],
+ "A device file is at most {0} KB": [
+  "MAX_SIZE // 1000"
+ ],
  "A device is a .wvd (Widevine) or .prd (PlayReady) file": [],
  "A device of its own for…": [],
  "A device on a server: pywidevine serve, a PlayReady API, Decrypt Labs. Saved in unshackle.yaml.": [],
