@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Forwarded optional `SearchResult` `entitlement` and `channel` metadata in `payloads.make_search_result()` when supported by the installed Unshackle runtime, and populated them on Apple TV+ and Amazon Prime Video search results (#549).
 - Added PlayReady downloads for 7plus, chosen automatically when a PlayReady CDM is loaded (#608).
 - Added 7plus recap, intro and credits chapters to downloads, from the cue points in 7plus's playback response (#445).
 - Made Amazon Prime Video download its manifest from the CDN Amazon lists first, and added an optional `preferences.cdn` setting to choose another, while responses without a CDN order still use Akamai first (#578).

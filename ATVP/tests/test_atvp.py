@@ -1817,8 +1817,71 @@ def test_search_keeps_entitled_non_originals_and_marks_them() -> None:
 
     assert [result.title for result in results] == ["Severance", "Owned Film", "Channel Show"]
     assert results[0].label == "2022"
+    assert results[0].entitlement == "Available"
+    assert results[0].channel is None
     assert results[1].label == "2023 · Purchase"
+    assert results[1].entitlement == "Available"
+    assert results[1].channel is None
     assert results[2].label == "2023 · Paramount+"
+    assert results[2].entitlement == "Available"
+    assert results[2].channel == "Paramount+"
+
+
+def test_search_marks_purchased_show_as_episodes_available_without_channel() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    show = store_item(
+        id="umc.cmc.ownedshow",
+        type="Show",
+        title="Owned Show",
+        url="https://tv.apple.com/au/show/owned-show/umc.cmc.ownedshow",
+    )
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(show))),
+            ("GET", f"{base}/shows/umc.cmc.ownedshow"): FakeResponse(
+                payload=show_playables_payload(
+                    entitled_playable(
+                        "umc.cmc.owned-season-1",
+                        entitlementReason="Purchase",
+                        isItunes=True,
+                        assets=None,
+                        channelId="tvs.sbd.9001",
+                        serviceName="iTunes AU Catalog",
+                    )
+                )
+            ),
+        }
+    )
+    results = list(search_service(session).search())
+    assert len(results) == 1
+    assert results[0].label == "2023 · Purchase"
+    assert results[0].entitlement == "Episodes available"
+    assert results[0].channel is None
+
+
+def test_search_ignores_whitespace_only_channel_service_name() -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    show = store_item(
+        id="umc.cmc.blankchan",
+        type="Show",
+        title="Blank Channel Show",
+        url="https://tv.apple.com/au/show/blank-channel-show/umc.cmc.blankchan",
+    )
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(show))),
+            ("GET", f"{base}/shows/umc.cmc.blankchan"): FakeResponse(
+                payload=show_playables_payload(
+                    entitled_playable("umc.cmc.ep-1", channelId="tvs.sbd.9999", serviceName="   ")
+                )
+            ),
+        }
+    )
+    results = list(search_service(session).search())
+    assert len(results) == 1
+    assert results[0].label == "2023"
+    assert results[0].entitlement == "Available"
+    assert results[0].channel is None
 
 
 def test_search_drops_a_title_with_no_entitled_playable() -> None:
@@ -1948,8 +2011,12 @@ def test_search_purchases_lists_owned_movies_and_shows() -> None:
     assert results[0].id == "umc.cmc.purchasedmovie"
     assert results[0].url == "https://tv.apple.com/au/movie/owned-film/umc.cmc.purchasedmovie"
     assert results[0].label == "Purchased movie"
+    assert results[0].entitlement == "Available"
+    assert results[0].channel is None
     assert results[1].id == "umc.cmc.purchasedshow"
     assert results[1].label == "Purchased show"
+    assert results[1].entitlement == "Episodes available"
+    assert results[1].channel is None
 
     movie_call, show_call, lookup_call = get.call_args_list
     assert movie_call.args == (PURCHASES_URL,)

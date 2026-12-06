@@ -1784,9 +1784,13 @@ def test_search_yields_constructor_compatible_results() -> None:
     assert show.label == "TV Show"
     assert show.url == f"https://www.primevideo.com/detail/{ROGUE_ID}"
     assert show.description is None
+    assert show.entitlement == "Available"
+    assert show.channel is None
     assert movie.id == ROGUE_ONE_ID
     assert movie.label == "Movie"
     assert movie.url == f"https://www.primevideo.com/detail/{ROGUE_ONE_ID}"
+    assert movie.entitlement == "Available"
+    assert movie.channel is None
 
     called_url, kwargs = service.session.calls[0][1], service.session.calls[0][2]
     assert called_url == "https://www.primevideo.test/search"
@@ -1829,6 +1833,28 @@ def test_search_skips_titles_not_included_with_prime() -> None:
     )
 
     assert [result.title for result in service.search()] == ["Border Interceptors"]
+
+
+def test_search_omits_entitlement_when_card_attribute_is_absent() -> None:
+    card_without_attr = (
+        f'<article class="card" data-card-title="Border Interceptors" data-card-entity-type="TV Show" '
+        f'data-card-position="1" data-testid="card" role="listitem">'
+        f'<section class="card-section"><div><a class="card-link" href="/detail/{ROGUE_ID}">watch</a></div>'
+        f"</section></article>"
+    )
+    service = search_service(
+        FakeResponse(
+            None,
+            text=search_html(
+                card_without_attr,
+                search_card("Rogue One", "Movie", f"/detail/{ROGUE_ONE_ID}", 2, entitlement=""),
+            ),
+        )
+    )
+
+    results = list(service.search())
+    assert [result.title for result in results] == ["Border Interceptors", "Rogue One"]
+    assert all(result.entitlement is None and result.channel is None for result in results)
 
 
 def test_search_query_text_never_triggers_the_signin_guard() -> None:

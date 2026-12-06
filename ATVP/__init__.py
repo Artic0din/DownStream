@@ -329,6 +329,11 @@ class ATVP(Service):
                     continue
                 year = self._year(item)
                 source = self._source_label(playable)
+                entitlement = (
+                    "Episodes available"
+                    if item.get("type") == "Show" and playable.get("entitlementReason") == "Purchase"
+                    else "Available"
+                )
                 yield make_search_result(
                     SearchResult,
                     id_=title_id,
@@ -339,6 +344,8 @@ class ATVP(Service):
                         item,
                         ("shelfItemImage", "posterArt", "contentImage", "contentImage16X9", "shelfImageBackground"),
                     ),
+                    entitlement=entitlement,
+                    channel=self._channel_name(playable),
                 )
 
     @staticmethod
@@ -440,15 +447,21 @@ class ATVP(Service):
         candidates = playables if container else [p for p in playables if p.get("canonicalId") == title_id]
         return next((p for p in candidates if self._is_streamable(p)), None)
 
+    def _channel_name(self, playable: JsonObject) -> str | None:
+        """Partner channel display name for subscribed non-Apple-TV+ channels."""
+        if playable.get("entitlementReason") == "Purchase":
+            return None
+        channel = playable.get("channelId")
+        service_name = playable.get("serviceName")
+        if channel and channel != self.APPLE_TV_CHANNEL and isinstance(service_name, str) and service_name.strip():
+            return service_name.strip()
+        return None
+
     def _source_label(self, playable: JsonObject) -> str | None:
         """A search label for non-Apple-TV+ sources: purchases, and subscribed channels."""
         if playable.get("entitlementReason") == "Purchase":
             return "Purchase"
-        channel = playable.get("channelId")
-        service_name = playable.get("serviceName")
-        if channel and channel != self.APPLE_TV_CHANNEL and isinstance(service_name, str):
-            return service_name
-        return None
+        return self._channel_name(playable)
 
     def _purchases(self) -> Generator[SearchResult, None, None]:
         """List the account's owned iTunes movies and TV shows as searchable titles."""
@@ -502,6 +515,7 @@ class ATVP(Service):
                 label=f"Purchased {kind}",
                 url=content.get("url") if isinstance(content.get("url"), str) else None,
                 image=self._image_url(content, ("posterArt", "shelfItemImage", "contentImage", "contentImage16X9")),
+                entitlement="Episodes available" if kind == "show" else "Available",
             )
 
     def _lookup_purchase_ids(self, adam_ids: list[str]) -> dict[str, JsonObject]:

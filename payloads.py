@@ -172,8 +172,15 @@ def with_artwork(
 
 
 @lru_cache(maxsize=8)
-def _supports_search_image(cls: type[Any]) -> bool:
-    return "image" in inspect.signature(cls.__init__).parameters
+def _supported_search_kwargs(cls: type[Any]) -> frozenset[str]:
+    return frozenset(inspect.signature(cls.__init__).parameters)
+
+
+def _optional_trimmed_string(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed if trimmed else None
 
 
 def make_search_result(
@@ -185,24 +192,25 @@ def make_search_result(
     label: str | None = None,
     url: str | None = None,
     image: object = None,
+    entitlement: object = None,
+    channel: object = None,
 ) -> _T:
-    """Build a ``SearchResult``, omitting ``image`` on Unshackle runtimes without it."""
-    validated_image = optional_https_url(image)
-    if _supports_search_image(cls):
-        return cls(
-            id_=id_,
-            title=title,
-            description=description,
-            label=label,
-            url=url,
-            image=validated_image,
-        )
+    """Build a ``SearchResult``, omitting optional fields unsupported by the runtime."""
+    supported = _supported_search_kwargs(cls)
+    extra: dict[str, str | None] = {}
+    if "image" in supported:
+        extra["image"] = optional_https_url(image)
+    if "entitlement" in supported:
+        extra["entitlement"] = _optional_trimmed_string(entitlement)
+    if "channel" in supported:
+        extra["channel"] = _optional_trimmed_string(channel)
     return cls(
         id_=id_,
         title=title,
         description=description,
         label=label,
         url=url,
+        **extra,
     )
 
 

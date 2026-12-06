@@ -359,6 +359,63 @@ class TestMakeSearchResult:
         assert result.title == "Legacy Show"
         assert not hasattr(result, "image")
 
+    def test_make_search_result_forwards_entitlement_and_channel_when_supported(self) -> None:
+        from unshackle.core.search_result import SearchResult
+
+        from payloads import make_search_result
+
+        result = make_search_result(
+            SearchResult,
+            id_="123",
+            title="Show",
+            entitlement="Available",
+            channel="Paramount+",
+        )
+        assert result.entitlement == "Available"
+        assert result.channel == "Paramount+"
+
+        blank = make_search_result(
+            SearchResult,
+            id_="123",
+            title="Show",
+            entitlement="   ",
+            channel=123,
+        )
+        assert blank.entitlement is None
+        assert blank.channel is None
+
+    def test_make_search_result_omits_entitlement_and_channel_on_legacy_stub(self) -> None:
+        from payloads import make_search_result
+
+        class ImageOnlySearchResult:
+            def __init__(
+                self,
+                id_: str | int,
+                title: str,
+                description: str | None = None,
+                label: str | None = None,
+                url: str | None = None,
+                image: str | None = None,
+            ) -> None:
+                self.id = id_
+                self.title = title
+                self.description = description
+                self.label = label
+                self.url = url
+                self.image = image
+
+        result = make_search_result(
+            ImageOnlySearchResult,
+            id_="abc",
+            title="Legacy Show",
+            image="https://cdn.example.test/poster.jpg",
+            entitlement="Available",
+            channel="Paramount+",
+        )
+        assert result.image == "https://cdn.example.test/poster.jpg"
+        assert not hasattr(result, "entitlement")
+        assert not hasattr(result, "channel")
+
 
 class TestServiceDefault:
     """Unshackle #49 per-service default_language/default_country, safe on pre-#49 runtimes."""

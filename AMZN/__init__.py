@@ -688,7 +688,8 @@ class AMZN(Service):
 
         seen: set[str] = set()
         for card in parser.cards:
-            if card["entitlement"] == "Unentitled":
+            card_entitlement = card["entitlement"].strip().lower()
+            if card_entitlement == "unentitled":
                 # Not included with Prime: an Amazon Channel (Binge, Paramount+) or a store
                 # purchase. A Channel title is downloaded from the brand's own service.
                 continue
@@ -706,6 +707,7 @@ class AMZN(Service):
             if title_id in seen:
                 continue
             seen.add(title_id)
+            entitlement = "Available" if card_entitlement == "entitled" else None
             yield make_search_result(
                 SearchResult,
                 id_=title_id,
@@ -713,6 +715,7 @@ class AMZN(Service):
                 label=card["entity_type"] or None,
                 url=f"https://www.primevideo.com/detail/{title_id}",
                 image=optional_https_url(card["image"]),
+                entitlement=entitlement,
             )
 
     @staticmethod
