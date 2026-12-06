@@ -10646,13 +10646,13 @@ def test_mounted_multi_document_cdm_config_is_read_only(tmp_path, monkeypatch, b
     from unshacklarr import cdm, web
 
     conf = tmp_path / "unshackle.yaml"
+    cdm.add(conf, tmp_path / "WVDs", tmp_path / "PRDs", "local.wvd", b"WVD")
     original = b"dl: {}\n---\n[\n" if broken else b"dl: {}\n---\nbrowse: {}\n"
     conf.write_bytes(original)
     monkeypatch.setitem(web.sonarr_sync.SETTINGS, "unshackle_config_dir", str(tmp_path))
     monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [])
     monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
-    cdm.add(tmp_path / "WVDs", tmp_path / "PRDs", "local.wvd", b"WVD")
     app = aiohttp_web.Application()
     app.router.add_get("/api/cdm", web.list_cdm)
     app.router.add_get("/api/cdm/routes", web.list_cdm_routes)
@@ -13270,8 +13270,8 @@ def test_cdm_routes_api_reads_and_saves_only_route_and_device_metadata(tmp_path,
     web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = cdm.folders(conf)
-    cdm.add(wvds, prds, "l3.wvd", b"WVD device payload fixture")
-    cdm.add(wvds, prds, "tv.prd", b"PRD device payload fixture")
+    cdm.add(conf, wvds, prds, "l3.wvd", b"WVD device payload fixture")
+    cdm.add(conf, wvds, prds, "tv.prd", b"PRD device payload fixture")
     (wvds / "fallback.PRD").write_bytes(b"PRD device payload fixture")
     conf.write_text(
         "cdm:\n  default: l3\n  NF:\n    widevine: l3\n    playready: tv\n"
@@ -13414,7 +13414,7 @@ def test_cdm_action_resolves_directories_after_raw_yaml_save(tmp_path, monkeypat
     before = "directories:\n  wvds: old_devices\ncdm:\n  NF: old\n"
     intervening = before.replace("old_devices", "new_devices")
     conf.write_text(before)
-    cdm.add(tmp_path / "new_devices", tmp_path / "PRDs", "new.wvd", b"WVD")
+    cdm.add(conf, tmp_path / "new_devices", tmp_path / "PRDs", "new.wvd", b"WVD")
     lock = cdm.ROUTE_LOCK
     raw_saved = False
 
@@ -13495,7 +13495,7 @@ def test_cdm_api_hides_config_credentials_aliased_into_routes(tmp_path, monkeypa
 
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = cdm.folders(conf)
-    cdm.add(wvds, prds, "old.wvd", b"WVD")
+    cdm.add(conf, wvds, prds, "old.wvd", b"WVD")
     conf.write_text(
         "decrypt_labs_api_key: &labs fixture-labs\n"
         "provider_password: &provider fixture-provider\n"
@@ -13568,8 +13568,8 @@ def test_cdm_route_response_uses_the_written_snapshot_even_if_yaml_changes_again
 
     conf = tmp_path / "unshackle.yaml"
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "beta.wvd", b"WVD")
-    cdm.add(*paths[1:], "alpha.wvd", b"WVD")
+    cdm.add(*paths, "beta.wvd", b"WVD")
+    cdm.add(*paths, "alpha.wvd", b"WVD")
     conf.write_text(
         "cdm:\n  NF: beta\n  AMZN: {profile: ' leading-space', remote: '@lab'}\n"
         "remote_cdm:\n  - {name: '@lab', type: widevine}\n  - {name: '@lab', type: playready}\n"
@@ -13614,7 +13614,7 @@ def test_cdm_history_preserves_serialized_edits_during_same_clock_tick(tmp_path,
     initial = "cdm:\n  default: old\n"
     conf.write_text(initial)
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "CONFIG_HISTORY", tmp_path / "history")
     monkeypatch.setattr(web, "datetime", FrozenClock)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
@@ -13767,7 +13767,7 @@ def test_cdm_endpoints_filter_remote_config_metadata(tmp_path, monkeypatch, endp
     conf = tmp_path / "unshackle.yaml"
     conf.write_text(cases[case])
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     info = {"info": {"company": f"https://fixture-user:fixture-pass@cdm.invalid/{marker}"},
             "short-info": {"serial": "abc"},
@@ -13861,7 +13861,7 @@ def test_cdm_delete_api_targets_the_selected_playready_device(tmp_path, monkeypa
     conf = tmp_path / "unshackle.yaml"
     conf.write_text("cdm: {}\n")
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "play.prd", b"PRD")
+    cdm.add(*paths, "play.prd", b"PRD")
     file, directory = paths[2] / "play.prd", paths[2] / "play"
     directory.mkdir()
     tests = tmp_path / "cdm-tests.json"
@@ -13924,6 +13924,27 @@ def test_cdm_add_api_takes_a_device_file_up_to_its_limit_and_states_the_limit_pa
         assert [d["name"] for d in json.loads(body)["devices"]] == ["big"]
 
 
+def test_cdm_add_api_refuses_a_device_file_named_like_a_remote_cdm(tmp_path, monkeypatch):
+    from aiohttp import web as aiohttp_web
+    from aiohttp.test_utils import TestClient, TestServer
+    from unshacklarr import cdm, web
+
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("remote_cdm:\n  - {name: foo, device_type: ANDROID, host: 'https://cdm.example/', secret: k}\n")
+    paths = (conf, *cdm.folders(conf))
+    monkeypatch.setattr(web, "cdm_paths", lambda: paths)
+    app = aiohttp_web.Application()
+    app.router.add_post("/api/cdm/{action:add}", web.cdm_action)
+
+    async def go():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/cdm/add", json={"filename": "foo.wvd", "data": base64.b64encode(b"WVD").decode()})
+            return response.status, await response.text()
+
+    assert asyncio.run(go()) == (400, "foo is already a device's or a remote CDM's name")
+    assert sorted(p.name for p in tmp_path.rglob("*")) == ["unshackle.yaml"]
+
+
 def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypatch):
     from unshacklarr import cdm, web
 
@@ -13937,8 +13958,8 @@ def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypa
         "  - {name: too_large, security_level: 12345}\n"
     )
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "valid.wvd", b"WVD\x02\x02\x03")
-    cdm.add(*paths[1:], "out_of_range.wvd", b"WVD\x02\x02\x0a")
+    cdm.add(*paths, "valid.wvd", b"WVD\x02\x02\x03")
+    cdm.add(*paths, "out_of_range.wvd", b"WVD\x02\x02\x0a")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [])
 
@@ -13980,7 +14001,7 @@ def test_cdm_api_masks_config_credentials_in_device_test_errors(tmp_path, monkey
     prefix = "dl: {}\n---\n" if config_shape == "multiple" else ""
     initial = f"{prefix}auth: {{headers: [{marker}, k19, q7, and, at, q4]}}\ncdm: {{NF: old}}\n"
     conf.write_text(initial)
-    cdm.add(tmp_path / "WVDs", tmp_path / "PRDs", "old.wvd", b"WVD")
+    cdm.add(conf, tmp_path / "WVDs", tmp_path / "PRDs", "old.wvd", b"WVD")
     cache = tmp_path / "cdm_tests.json"
     monkeypatch.setattr(web, "CDM_TESTS", cache)
     monkeypatch.setitem(web.sonarr_sync.SETTINGS, "unshackle_config_dir", str(tmp_path))
@@ -14036,7 +14057,7 @@ def test_cdm_api_masks_single_char_rotated_credentials(tmp_path, monkeypatch, so
     conf = tmp_path / "unshackle.yaml"
     conf.write_text("auth: {headers: [x]}\ncdm: {NF: old}\n")
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     cache = tmp_path / "cdm_tests.json"
     monkeypatch.setattr(web, "CDM_TESTS", cache)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
@@ -14094,7 +14115,7 @@ def test_cdm_api_masks_url_credentials_in_prose(tmp_path, monkeypatch, credentia
     conf = tmp_path / "unshackle.yaml"
     conf.write_text(f"auth: {{headers: [{credential}]}}\n")
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "old.wvd", b"WVD")
+    cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm_tests.json")
     monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
@@ -14128,7 +14149,7 @@ def test_cdm_diagnostic_paths_mask_short_credentials(tmp_path, monkeypatch, sour
     initial = "auth: {headers: [q4, q7, at]}\ncdm: {NF: tv_sl3000}\n"
     conf.write_text(initial)
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths[1:], "tv_sl3000.prd", b"PRD")
+    cdm.add(*paths, "tv_sl3000.prd", b"PRD")
     error = (
         "Rejected [q4] [z82] [at]. Upstream rejected q4. "
         "GET https://cdm.invalid/playready?key=q7&hdnea=fixture. "
