@@ -293,10 +293,12 @@ class TEN(Service):
         slug = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
         search_query = re.sub(r"[^a-z0-9]+", " ", self.title.lower()).strip()
         direct_url = f"https://10.com.au/{slug}"
-        try:
-            direct_data = self._page_data(direct_url)
-        except (RequestException, ValueError):
-            direct_data = {}
+        direct_data: dict[str, Any] = {}
+        if self.TITLE_RE.fullmatch(direct_url):
+            try:
+                direct_data = self._page_data(direct_url)
+            except (RequestException, ValueError):
+                direct_data = {}
         seen_urls: set[str] = set()
         if self._has_catalogue_metadata(direct_data):
             yield make_search_result(

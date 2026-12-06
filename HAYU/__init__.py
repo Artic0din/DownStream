@@ -406,7 +406,13 @@ class HAYU(Service):
         shows = require_object(payload.get("shows"), "search shows")
         for item in require_list(shows.get("items") or [], "search results"):
             result = require_object(item, "search result")
-            url = f"https://www.hayu.com/show/{identifier(result.get('id'), 'search result ID')}"
+            show_id = identifier(result.get("id"), "search result ID")
+            url = f"https://www.hayu.com/show/{show_id}"
+            try:
+                if self.parse_title(url) != ("show", show_id):
+                    continue
+            except ValueError:
+                continue
             yield make_search_result(
                 SearchResult,
                 # Use the full show URL as id_ because parse_title rejects bare numeric IDs.
