@@ -6630,17 +6630,20 @@ async def _download(request):
     if previous and previous.request.direct:
         raise web.HTTPBadRequest(text="Use itemIds to retry a direct download")
     inst = sonarr_named(sonarr_name)
-    if (found_for := body.get("episodeFileIds")) is not None:  # Replace from upgrade finds: the file each was checked against
-        if not isinstance(found_for, dict) or not all(k.isascii() and k.isdigit() and type(v) is int and v > 0 for k, v in found_for.items()):
-            raise web.HTTPBadRequest(text='"episodeFileIds" maps episode ids to the file id each was checked against')
+    found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)
+    if not isinstance(found_for, dict) or not all(
+        k.isascii() and k.isdigit() and len(k) < 16 and type(v) is int and v > 0 for k, v in found_for.items()
+    ):
+        raise web.HTTPBadRequest(text='"episodeFileIds" maps episode ids to the file id each was checked against')
+    found_for = {int(k): v for k, v in found_for.items() if int(k) in ids}
+
+    def check_new_job() -> None:  # not for the same request again while its job is on (admit_download)
         try:
-            why = await asyncio.to_thread(on_sonarr, inst, file_changed, {int(k): v for k, v in found_for.items() if int(k) in ids})
+            why = on_sonarr(inst, file_changed, found_for)
         except requests.RequestException as e:
             raise web.HTTPBadGateway(text=sonarr_failure(e, sonarr_name)) from e
         if why:
             raise web.HTTPConflict(text=why, headers={"X-Admission-Code": "file_changed"})
-
-    def check_new_job() -> None:
         if why := on_sonarr(inst, cdm_refusal, ids):
             raise web.HTTPBadRequest(text=why)
         if why := still_on_serve(ids, sonarr_name):

@@ -8515,13 +8515,16 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
     files_now.update({1: 10, 2: 20})  # each still the file its find was for: replaced
     send({"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10, "2": 20}})
     assert started == [([1, 2], True)]
+    files_now[1] = 30  # its replacement imported while its job is still on: the same Replace again is that job, not refused
+    again = send({"episodeIds": [1, 2], "replace": True, "episodeFileIds": {"1": 10, "2": 20}})
+    assert json.loads(again.text)["outcome"] == "already_queued" and started == [([1, 2], True)]
 
     asked.clear()
     send({"episodeIds": [3], "replace": True})  # without the field (an older page, the API): as before, Sonarr not asked first
     send({"episodeIds": [4], "replace": True, "episodeFileIds": {}})  # finds made before the file id was kept
     assert started[1:] == [([3], True), ([4], True)] and asked == []
 
-    for bad in ([10], {"1": "10"}, {"x": 10}, {"1": 0}, {"1": True}):
+    for bad in (None, [10], {"1": "10"}, {"x": 10}, {"1": 0}, {"1": True}, {"1" * 5000: 10}):  # null is not the field left out
         with pytest.raises(web.web.HTTPBadRequest):
             send({"episodeIds": [1], "replace": True, "episodeFileIds": bad})
 
@@ -8529,7 +8532,7 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
         raise web.requests.ConnectionError("Connection refused")
     monkeypatch.setattr(sync, "sonarr_get", down)
     with pytest.raises(web.web.HTTPBadGateway) as unreached:  # not asked: not replaced
-        send({"episodeIds": [1], "replace": True, "episodeFileIds": {"1": 10}})
+        send({"episodeIds": [5], "replace": True, "episodeFileIds": {"5": 50}})
     assert unreached.value.text.startswith("Can't reach Sonarr") and len(started) == 3
 
 
