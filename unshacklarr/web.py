@@ -6900,6 +6900,15 @@ def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
     return own
 
 
+def full_check_date(last: dict) -> str | None:
+    """When the last full check of this upgrades file started, None before one. Until #525 a series checked on its own
+    before any full check dated it with that series' own date: not a full check."""
+    # shortcut: that series checked again on its own before #525 hides the old date until the first full check runs;
+    # mark a full check in the file if that turns up
+    checked = last.get("checked")
+    return None if checked in (last.get("series_checked") or {}).values() else checked
+
+
 def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> bool:
     """an answer younger than upgrade_recheck_days is reused for the same file; the rest is asked
     per series, UPGRADE_BATCH episodes in one list-tracks (each answer names its season and number). False when
@@ -6990,14 +6999,16 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                 found = [i for i in before.get("items") or [] if i.get("tvdbId") not in only] + found
             got = {i.get("episodeId") for i in found}
             found += [i for i in last.get("items") or [] if i.get("episodeId") in failed and i.get("episodeId") not in got]
-            # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh
-            alone = {**(before.get("series_checked") or {}), **{str(t): now.isoformat() for t in only}} if only else {}
+            # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh. One a
+            # service failed keeps its last date, as it keeps its last finds: they are judged by the check that made them
+            bad = {w[0]["tvdbId"] for w in work if w[3]["id"] in failed}
+            alone = {**(before.get("series_checked") or {}), **{str(t): now.isoformat() for t in only - bad}} if only else {}
             # the series checked (those with a file the ladder could better): Episodes then goes by what was found for them
             scanned = sorted({w[0]["tvdbId"] for w in work} | (set(before.get("scanned") or []) if only else set()))
             # a full check is dated from its start: a replace that ended during it is hidden as done. One a service
             # failed keeps the last date, so the scheduled check tries again at the next hourly look. A series checked
             # on its own never dates it (None until a full check), else the scheduler would think the rest were checked
-            checked = before.get("checked") if only else last.get("checked") if failed else now.isoformat()
+            checked = full_check_date(last) if only or failed else now.isoformat()
             write_atomic(upgrades_file(name), json.dumps({"checked": checked,
                                                     "items": found, "stopped": upgrade_scan["stop"] or bool(before.get("stopped")),
                                                     "series_checked": alone, "scanned": scanned}))
@@ -7312,7 +7323,7 @@ def upgrade_check_due(now: datetime) -> list[tuple[str, set]]:
         if sonarr_sync.unset_ladder(inst):
             continue
         name = (inst or {}).get("name", "")
-        last = read_json(upgrades_file(name), {}).get("checked")
+        last = full_check_date(read_json(upgrades_file(name), {}))
         if every and (not last or now - datetime.fromisoformat(last) >= timedelta(days=every)):
             due.append((name, set()))
         elif upgrade_pending:

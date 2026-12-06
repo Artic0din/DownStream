@@ -8258,6 +8258,29 @@ def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates
     monkeypatch.setitem(sync.SETTINGS, "upgrade_check_days", 7)
     assert web.upgrade_check_due(datetime.now(timezone.utc)) == [("", set())]  # the full check is still due, for every series
 
+    # a file from before this fix: a series checked before any full check dated it, with the series' own date
+    early = "2026-10-05T00:00:00+00:00"
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": early, "items": [], "series_checked": {"1": early}, "scanned": [1]}))
+    assert web.upgrade_check_due(datetime.fromisoformat(early) + timedelta(days=1)) == [("", set())]  # not a full check
+    web.scan_upgrades("", {1})  # checked again on its own: that date goes, it no longer can be told apart
+    assert web.read_json(web.upgrades_file(""), {})["checked"] is None
+    made = "2026-10-05T12:00:00+00:00"  # series 1 checked on its own after a full check: that one stays
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": full, "items": [], "series_checked": {"1": made}, "scanned": [1]}))
+    assert web.upgrade_check_due(datetime.fromisoformat(full) + timedelta(days=1)) == []
+
+    # a check of series 1 a service failed keeps its last finds, and the date of the check that made them
+    legacy = {"episodeId": 11, "tvdbId": 1, "sxxeyy": "S01E01"}  # from before finds kept their file: no look at Sonarr
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": full, "items": [legacy], "series_checked": {"1": made}, "scanned": [1]}))
+    cards[:] = cards[:2]  # series 1 downloaded the day after that check
+
+    def down(*a):
+        raise sync.UnshackleError("unshackle serve is unreachable at http://serve: Connection refused")
+    monkeypatch.setattr(sync, "list_tracks", down)
+    assert web.scan_upgrades("", {1}) is False
+    kept = web.read_json(web.upgrades_file(""), {})
+    assert kept["items"] == [legacy] and kept["series_checked"] == {"1": made}
+    assert listed() == []  # downloaded after the check that found it: done
+
 
 def test_an_upgrades_check_with_serve_down_keeps_its_finds_and_is_tried_again(tmp_path, monkeypatch):
     # a check while unshackle serve is down: the episode's last find stays listed, the check isn't dated (the
