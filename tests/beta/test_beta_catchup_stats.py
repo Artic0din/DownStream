@@ -208,6 +208,7 @@ def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer
     held[0].fulfill(json={})
     expect(page.locator("#live")).to_have_text("1 episode queued")  # the page has had the answer
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
+    expect(page.get_by_role("button", name="Download")).to_be_disabled()  # nothing picked once the ask is over
 
 
 def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
@@ -229,6 +230,7 @@ def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
     assert len(held) == 1, "a second download was asked while the first was out"
     held[0].fulfill(json={})
     expect(page.locator("#live")).to_have_text("1 episode queued")
+    expect(page.get_by_role("button", name="Download")).to_be_enabled()  # its busy state gone: the episode picked again can be asked
 
 
 def test_catch_up_reads_the_missing_list_again_when_a_download_ends(downstream, tmp_path, page):
