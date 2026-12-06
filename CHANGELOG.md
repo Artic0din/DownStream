@@ -170,6 +170,8 @@ Every change worth knowing, newest first. The format follows
 - **Upgrades drops the finds of a series deleted from Sonarr.** They stayed listed until the next upgrades check, and
   Select all, Replace failed for every find with a Sonarr error. Load the list again and they're gone, and Replace of
   the rest goes ahead. (#571)
+- **Test this series works in the demo.** It was refused for every series, even one already set up. It now shows the
+  recorded result, as Check does. (#564)
 - **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
   episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
   file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
