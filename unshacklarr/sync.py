@@ -100,7 +100,7 @@ from unshacklarr.backend import (
     authentication_observation,
 )
 from unshacklarr.cdm import NO_CDM
-from unshacklarr.files import no_credentials, read_json, write_atomic
+from unshacklarr.files import file_stamp, no_credentials, read_json, write_atomic
 from unshacklarr.push import Push
 
 
@@ -238,10 +238,9 @@ _READ = {"stamp": None, "config": {}}  # the file parsed once per change: a read
 
 def read_file() -> dict:
     try:
-        st = CONFIG_FILE.stat()
+        stamp = file_stamp(CONFIG_FILE)
     except FileNotFoundError:
         return {}
-    stamp = (st.st_mtime_ns, st.st_size)
     if _READ["stamp"] != stamp:
         text = CONFIG_FILE.read_text(encoding="utf8")
         _READ.update(stamp=stamp, config=yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {})

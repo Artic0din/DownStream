@@ -43,7 +43,7 @@ import yaml
 from aiohttp import web
 
 from unshacklarr import __version__, cdm, cookies, files, i18n, jobs, offsite, options, servicecheck
-from unshacklarr.files import CREDENTIALS, PRIVATE, mask_credentials, no_credentials, read_json, strip_url_secrets, write_atomic
+from unshacklarr.files import CREDENTIALS, PRIVATE, file_stamp, mask_credentials, no_credentials, read_json, strip_url_secrets, write_atomic
 from unshacklarr import sync as sonarr_sync  # the schedule shows the very downloads the sync will ask for
 from unshacklarr.backend import UnshackleError
 
@@ -660,10 +660,9 @@ _json_cache_lock = threading.Lock()
 
 
 def read_json_cached(path: Path, default, *, strict: bool = False, invalid_raises: bool = False):
-    """Read-only JSON cache keyed by (mtime_ns, size, ino); callers must not mutate the returned value."""
+    """Read-only JSON cache keyed by file_stamp(path); callers must not mutate the returned value."""
     try:
-        st = path.stat()
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        stamp = file_stamp(path)
     except OSError as error:
         _invalidate_json_cache(path)
         if strict and not isinstance(error, FileNotFoundError):
@@ -700,11 +699,10 @@ def _merge_json_cache(path: Path, lock: threading.Lock, updates: dict) -> bool:
 
 
 def _load_config_cached() -> dict:
-    """Parse SERIES_FILE only when its (mtime_ns, size, ino) stamp changes; returns the shared read-only dict."""
+    """Parse SERIES_FILE only when file_stamp(SERIES_FILE) changes; returns the shared read-only dict."""
     global config_read
     try:
-        st = SERIES_FILE.stat()
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        stamp = file_stamp(SERIES_FILE)
     except FileNotFoundError:
         stamp = ()
     before = config_read[0]  # read once: two requests may read the file at the same time
@@ -1088,7 +1086,7 @@ def page_html() -> str:
     phone that kept the old ones (iOS does, whatever no-cache says) gets the new ones with the new page."""
     global page_cache
     files = [HERE / "static" / "index.html", *(HERE / "static" / p.lstrip("/") for p in sorted(PAGE_FILES))]
-    stamp = tuple((f.stat().st_mtime_ns, f.stat().st_size) for f in files)
+    stamp = tuple(file_stamp(f) for f in files)
     if stamp != page_cache[0]:
         html = files[0].read_text(encoding="utf8")
         for path in PAGE_FILES:

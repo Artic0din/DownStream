@@ -12,6 +12,7 @@ import responses
 
 from test_sync import load
 from unshacklarr.backend import UnshackleError
+from unshacklarr.files import write_atomic
 
 NOW = datetime(2026, 11, 19, 3, 0, tzinfo=timezone.utc)
 ALLOWED = {"/api/search", "/api/list-titles", "/api/list-tracks"}
@@ -139,7 +140,10 @@ def test_tracks_pass_with_video_and_no_audio_list(check):
 
 
 def several(tmp_path, *lines):
-    (tmp_path / "config.yaml").write_text("series:\n" + "".join(f"  {tvdb}: {{service: RTLP, title: show-{tvdb}{extra}}}\n" for tvdb, extra in lines))
+    write_atomic(
+        tmp_path / "config.yaml",
+        "series:\n" + "".join(f"  {tvdb}: {{service: RTLP, title: show-{tvdb}{extra}}}\n" for tvdb, extra in lines),
+    )
 
 
 def test_another_series_stands_in_when_the_first_is_not_the_services_problem(check, tmp_path):

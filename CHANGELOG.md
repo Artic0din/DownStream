@@ -167,6 +167,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Settings saved twice in quick succession no longer leave the old ones in use.** On a filesystem with coarse
+  timestamps, two saves of the same size within one tick looked unchanged, so sync and the web app kept reading
+  the first version until something else changed the file. They now notice every save. (#519)
 - **Replace no longer overwrites a file Sonarr imported while the replacement downloaded.** Replace checked the
   episode's file only when you clicked it, so a file Sonarr imported during the download was overwritten. It now looks
   again just before importing: if Sonarr has another file, that file stays and Activity shows the run as Kept, with
