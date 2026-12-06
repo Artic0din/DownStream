@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from axe_playwright_python.sync_playwright import Axe
-from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Locator, Page, Route, TimeoutError as PlaywrightTimeoutError
 
 from unshacklarr.backend import UnshackleError
 
@@ -380,6 +380,14 @@ def upgradable(data: Path) -> dict:
 
 def upgrades(server, page: Page) -> dict:
     return page.request.get(f"{server.url}/api/upgrades").json()
+
+
+def with_files(route: Route) -> None:
+    """GET /api/upgrades with each find's file id, which the page sends back with Replace (#535). main's server records it
+    (#533), this branch's may not yet: the fake Sonarr's file of an episode is the episode's id (episodes), so the same either way."""
+    answer = route.fetch()
+    found = answer.json()
+    route.fulfill(response=answer, json={**found, "items": [{"episodeFileId": i["episodeId"], **i} for i in found["items"]]})
 
 
 def checked(server, page: Page) -> dict:
