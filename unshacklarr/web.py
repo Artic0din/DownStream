@@ -6947,7 +6947,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
     """an answer younger than upgrade_recheck_days is reused for the same file; the rest is asked
     per series, UPGRADE_BATCH episodes in one list-tracks (each answer names its season and number). False when
     Sonarr or a service could not be asked: the check is then tried again at the next hourly look."""
-    config, found, failed = sonarr_sync.read_file(), [], set()
+    config, found, failed, reused = sonarr_sync.read_file(), [], set(), {}
     config = sonarr_sync.instance_config(inst, config) if inst else config
     upgrade_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False, sonarr=name)
     now = datetime.now(timezone.utc)
@@ -6970,6 +6970,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                 upgrade_scan["done"] += 1  # answered lately, for this very file: not asked again
                 if hit.get("item"):  # labelled as the file is labelled now, and for this very file
                     found.append({**hit["item"], "file": file_label(w[4]), "episodeFileId": e.get("episodeFileId")})
+                    reused[e["id"]] = hit["checked"]
             else:
                 ask.setdefault((w[0]["id"], w[1]["service"], str(w[1].get("title"))), []).append(w)  # per series, service and page: one listing
         for chunks in ask.values():
@@ -7031,6 +7032,9 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             before = last if only else {}
             if only:  # the checked series replace their own finds; the rest, and when it was checked, stay
                 found = [i for i in before.get("items") or [] if i.get("tvdbId") not in only] + found
+            elif failed:  # a full check a service failed keeps the last date below: what it asked is dated by this
+                # check, an answer it reused by the check that made it
+                found = [{**i, "checked": reused.get(i["episodeId"], now.isoformat())} for i in found]
             got = {i.get("episodeId") for i in found}
             # a find kept as its service failed keeps the date of the check that made it: Upgrades judges it by that
             dated = last.get("series_checked") or {}
