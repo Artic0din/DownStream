@@ -6,7 +6,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from beta_harness import SONARR_URL, assert_accessible, configured, wait_until
+from beta_harness import SONARR_URL, assert_accessible, configured, on_screen, wait_until
 
 ORDERS = {"seasonType": "dvd", "seasonTypes": [{"type": "official", "name": "Aired"}, {"type": "dvd", "name": "DVD"}]}
 
@@ -31,14 +31,14 @@ def test_order_changed_holds_and_keep_numbering_lifts_it(downstream, tmp_path, s
     expect(screen.locator('.tile[href="#/series/900001"] .flag')).to_have_text("Held")
     feature.get_by_role("link", name="Check Numbering").click()
 
-    expect(screen.get_by_text("New Episodes Held")).to_be_visible()
-    expect(screen.get_by_text("Sonarr now numbers Harbor Lights in DVD order. Its numbering was set for aired order.")).to_be_visible()
+    expect(on_screen(screen, "New Episodes Held")).to_be_visible()
+    expect(on_screen(screen, "Sonarr now numbers Harbor Lights in DVD order. Its numbering was set for aired order.")).to_be_visible()
     expect(screen.locator(".banner + .cell")).to_contain_text(said)  # what Keep Numbering keeps
     expect(screen.get_by_role("link", name="Set Up Numbering")).to_have_attribute("href", "#/series/900001/setup")
     assert_accessible(screen)
     screen.get_by_role("button", name="Keep Numbering").click()
 
-    expect(screen.get_by_text("New Episodes Held")).to_have_count(0)
+    expect(on_screen(screen, "New Episodes Held")).to_have_count(0)
     show = server.web.read_config()["series"][900001]
     assert show["sonarr_order"] == "dvd"
     assert server.web.sonarr_sync.order_changed(show, {"title": "Harbor Lights", **ORDERS}) == ""  # the sync downloads it again
@@ -54,7 +54,7 @@ def test_unmonitored_series_lists_nothing_missing(downstream, tmp_path, screen: 
     expect(tile.locator(".count")).to_have_count(0)  # its episodes are not missing: the sync takes none of them
     tile.click()
 
-    expect(screen.get_by_text("Not Monitored in Sonarr")).to_be_visible()
+    expect(on_screen(screen, "Not Monitored in Sonarr")).to_be_visible()
     expect(screen.get_by_role("link", name="Open in Sonarr")).to_have_attribute("href", f"{SONARR_URL}/series/harbor-lights")
     expect(heading(screen, "Missing")).to_have_count(0)
     expect(screen.get_by_role("button", name="Download 2 Episodes")).to_have_count(0)

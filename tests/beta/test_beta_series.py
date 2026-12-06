@@ -13,7 +13,7 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (HEADERS, NOW, PASTED_TITLE, SEEDED, SERIES, SONARR_KEY, SONARR_URL, assert_accessible, configured, jobs_for,
-                          save_config, wait_until)
+                          on_screen, save_config, wait_until)
 
 DOWN = "Sonarr didn't answer: connection refused"  # a server's words for an answer the page shows as written
 MELBOURNE = pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")  # the one time zone DownStream is built for
@@ -164,7 +164,7 @@ def test_the_library_says_when_sonarr_has_none_is_down_or_is_still_answering(dow
     replace(screen, "state", 502, DOWN)
     screen.reload()
     expect(heading(screen, "Can’t Reach Sonarr")).to_be_visible()
-    expect(screen.get_by_text(DOWN)).to_be_visible()
+    expect(on_screen(screen, DOWN)).to_be_visible()
     assert_accessible(screen)
 
 
@@ -173,7 +173,7 @@ def test_a_series_shows_what_is_missing_and_downloads_one(downstream, tmp_path, 
     expect(heading(screen, "Harbor Lights")).to_be_visible()
     expect(heading(screen, "Missing")).to_be_visible()  # E03 and E04 aired without a file
     expect(screen.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
-    expect(screen.get_by_text("Not checked yet")).to_be_visible()
+    expect(on_screen(screen, "Not checked yet")).to_be_visible()
     assert_accessible(screen)
     screen.get_by_role("button", name="Download Harbor Lights S01E04").click()
     wait_until(lambda: jobs_for(server, "S01E04"), 15)
@@ -184,11 +184,11 @@ def test_a_series_shows_what_is_missing_and_downloads_one(downstream, tmp_path, 
 def test_a_series_checks_its_service_and_says_why_a_check_failed(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen, "/900001")
     screen.get_by_role("button", name="Check").click()
-    expect(screen.locator("main").get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()  # what the service lists
+    expect(on_screen(screen, re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()  # what the service lists
     replace(screen, "probe", 502, "Apple TV+ didn't answer")
     screen.get_by_role("button", name="Check").click()
-    expect(screen.locator("main").get_by_text("Check Failed")).to_be_visible()
-    expect(screen.locator("main").get_by_text("Apple TV+ didn't answer")).to_be_visible()
+    expect(on_screen(screen, "Check Failed")).to_be_visible()
+    expect(on_screen(screen, "Apple TV+ didn't answer")).to_be_visible()
 
 
 def test_a_series_whose_episodes_fail_to_load_tries_again(downstream, tmp_path, screen):
@@ -196,7 +196,7 @@ def test_a_series_whose_episodes_fail_to_load_tries_again(downstream, tmp_path, 
     server.log_in(screen)
     replace(screen, r"series/1/episodes", 502, DOWN)
     screen.goto(f"{server.url}/#/series/900001")
-    expect(screen.get_by_text(DOWN)).to_be_visible()
+    expect(on_screen(screen, DOWN)).to_be_visible()
     assert_accessible(screen)
     screen.unroute(re.compile(r"/api/series/1/episodes$"))
     screen.get_by_role("button", name="Try Again").click()
@@ -222,12 +222,12 @@ def test_set_up_shows_each_refusal_where_it_happened(downstream, tmp_path, scree
     expect(screen.get_by_label("Series", exact=True)).to_have_accessible_description(refusal)
     assert_accessible(screen)
     screen.get_by_label("Series", exact=True).fill("https://tv.apple.com/show/no-such-series")
-    expect(screen.get_by_text(refusal)).to_have_count(0)  # typing takes it back
+    expect(on_screen(screen, refusal)).to_have_count(0)  # typing takes it back
     picked(screen, "Apple TV+")
     with screen.expect_response(re.compile(r"/api/probe$")) as checked:
         screen.get_by_role("button", name="Check").click()
     assert not checked.value.ok
-    expect(screen.locator("main").get_by_text(checked.value.text())).to_be_visible()
+    expect(on_screen(screen, checked.value.text())).to_be_visible()
     assert 900002 not in server.config()["series"]
 
 
@@ -255,7 +255,7 @@ def test_a_save_refused_is_shown_under_save(downstream, tmp_path, screen):
     with screen.expect_response(re.compile(r"/api/config$")) as saved:
         screen.get_by_role("button", name="Save").click()
     assert saved.value.status == 409  # the same key changed both ways
-    expect(screen.locator("main").get_by_text(saved.value.text())).to_be_visible()
+    expect(on_screen(screen, saved.value.text())).to_be_visible()
 
 
 def test_episodes_select_a_season_missing_and_say_how_many(downstream, tmp_path, screen):
@@ -271,7 +271,7 @@ def test_episodes_select_a_season_missing_and_say_how_many(downstream, tmp_path,
     expect(get).to_be_enabled()
     assert_accessible(screen)
     screen.get_by_role("button", name="Deselect Missing, Season 1").click()
-    expect(screen.get_by_text("Select Episodes")).to_be_visible()
+    expect(on_screen(screen, "Select Episodes")).to_be_visible()
 
 
 def test_episodes_say_when_sonarr_lists_none_or_fails(downstream, tmp_path, screen):
@@ -284,7 +284,7 @@ def test_episodes_say_when_sonarr_lists_none_or_fails(downstream, tmp_path, scre
     replace(screen, r"series/1/episodes", 502, DOWN)
     screen.reload()
     expect(heading(screen, "Can’t Load Episodes")).to_be_visible()
-    expect(screen.get_by_text(DOWN)).to_be_visible()
+    expect(on_screen(screen, DOWN)).to_be_visible()
     assert_accessible(screen)
 
 
@@ -301,7 +301,7 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
     page.get_by_role("button", name="Check", exact=True).click()  # its ladder offers Check for Upgrades too
-    expect(page.locator("main").get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
     page.get_by_role("button", name="Download Harbor Lights S01E04").click()
     wait_until(lambda: any(c.get("instance") == "sonarr-4k" for c in server.web.live_run_cards()), 10)
     page.goto(f"{server.url}/#/series/900001/episodes")
@@ -429,7 +429,7 @@ def test_search_and_check_take_turns(downstream, tmp_path, page):
 def test_retry_repeats_the_numbering_of_the_attempt_it_retries(downstream, tmp_path, page):
     ran(tmp_path, "failed", 3, numbering={"season_map": {"1": 2}})  # the last attempt was given the service's numbering
     server = opened(downstream, tmp_path, page, "/900001")
-    expect(page.get_by_text("Last 3 Downloads Failed")).to_be_visible()
+    expect(on_screen(page, "Last 3 Downloads Failed")).to_be_visible()
     hero, banner = page.locator(".hero").bounding_box(), page.locator(".banner").bounding_box()
     assert banner["y"] - (hero["y"] + hero["height"]) >= 24  # apart from the hero, as the design has it
     page.get_by_role("button", name="Retry Harbor Lights S01E04").click()
@@ -459,7 +459,7 @@ def test_a_retry_refused_part_way_says_what_was_queued_and_why_it_stopped(downst
       new MutationObserver(() => live.textContent && window.said.push(live.textContent)).observe(live, { childList: true, characterData: true, subtree: true });
     }""")
     page.get_by_role("button", name="Retry", exact=True).click()
-    expect(page.locator("main").get_by_text("Too many downloads requested at once")).to_be_visible()
+    expect(on_screen(page, "Too many downloads requested at once")).to_be_visible()
     expect(page.locator("#live")).to_have_text("1 episode queued. Too many downloads requested at once")
     assert page.evaluate("window.said") == ["1 episode queued. Too many downloads requested at once"]  # both, in one announcement
     assert len(asked) == 2
@@ -504,7 +504,7 @@ def test_a_new_page_or_service_keeps_no_numbering_or_release_of_the_old_one(down
     with page.expect_request(re.compile(r"/api/probe$")) as check:  # checked as it will be saved: a map it needs is then suggested
         page.get_by_role("button", name="Check").click()
     assert check.value.post_data_json["show"]["season_map"] == {}
-    expect(page.locator("main").get_by_text(re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
+    expect(on_screen(page, re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900001]["service"] == "DSNP")
     saved = server.config()["series"][900001]
@@ -612,11 +612,11 @@ def test_a_failure_shown_goes_once_a_download_of_the_series_succeeds(downstream,
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Failing")
     page.goto(f"{server.url}/#/series/900001")
-    expect(page.get_by_text("Last 3 Downloads Failed")).to_be_visible()
+    expect(on_screen(page, "Last 3 Downloads Failed")).to_be_visible()
     ran(tmp_path, "downloaded", after=10)  # then a download of it succeeds
     until(page, lambda: live)
     live[0].fulfill(**sse([card(1004)], []))
-    expect(page.get_by_text("Last 3 Downloads Failed")).to_have_count(0)
+    expect(on_screen(page, "Last 3 Downloads Failed")).to_have_count(0)
     expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
 
 
@@ -716,8 +716,8 @@ def test_a_check_that_finds_no_episodes_says_so(downstream, tmp_path, page):
     replace(page, "probe", body=json.dumps({"titles": [], "series": "Harbor Lights", "count": 0, "seasons": [], "season_map": {}, "checked": iso(NOW)}))
     page.goto(f"{server.url}/#/series/900001/setup")
     page.get_by_role("button", name="Check").click()
-    expect(page.locator("main").get_by_text("No Episodes Found")).to_be_visible()
-    expect(page.get_by_text("Found", exact=True)).to_have_count(0)
+    expect(on_screen(page, "No Episodes Found")).to_be_visible()
+    expect(on_screen(page, "Found", exact=True)).to_have_count(0)
     expect(page.get_by_role("button", name="Save")).to_be_visible()
 
 
@@ -727,7 +727,7 @@ def test_the_service_sheet_says_why_unshackle_lists_none(downstream, tmp_path, p
     changed(page, "state", lambda state: {**state, "services": [], "unshackle_error": down})
     page.goto(f"{server.url}/#/series/900002")
     page.get_by_role("button", name=re.compile("^Service")).click()
-    expect(page.get_by_role("dialog").get_by_text(down)).to_be_visible()
+    expect(on_screen(page.get_by_role("dialog"), down)).to_be_visible()
     page.get_by_role("dialog").evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")  # scanned once in
     assert_accessible(page)
 
@@ -737,9 +737,9 @@ def test_a_series_says_when_sonarr_lists_no_episodes_or_none_has_aired(downstrea
     answers = [[], [ep(1, 1, iso(NOW + timedelta(days=3)))]]
     page.route(re.compile(r"/api/series/1/episodes$"), lambda route: route.fulfill(json=answers.pop(0) if len(answers) > 1 else answers[0]))
     page.goto(f"{server.url}/#/series/900001")
-    expect(page.get_by_text("No Episodes in Sonarr")).to_be_visible()
+    expect(on_screen(page, "No Episodes in Sonarr")).to_be_visible()
     page.reload()
-    expect(page.get_by_text("No episodes have aired")).to_be_visible()
+    expect(on_screen(page, "No episodes have aired")).to_be_visible()
 
 
 @MELBOURNE
@@ -775,7 +775,7 @@ def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(dow
     page.get_by_role("button", name="Manage Series").click()
     expect(heading(page, "Missing")).to_be_visible()
     expect(page.locator("[data-listing]")).to_contain_text(re.compile(r"· 4 episodes"))  # Detail checks it as now numbered
-    expect(page.get_by_text("Not checked yet")).to_have_count(0)
+    expect(on_screen(page, "Not checked yet")).to_have_count(0)
 
 
 def test_an_error_goes_once_the_form_changes_or_its_action_succeeds(downstream, tmp_path, page):
@@ -784,18 +784,17 @@ def test_an_error_goes_once_the_form_changes_or_its_action_succeeds(downstream, 
     page.get_by_label("Series", exact=True).fill("https://tv.apple.com/show/no-such-series")
     with page.expect_response(re.compile(r"/api/probe$")) as checked:
         page.get_by_role("button", name="Check").click()
-    shown = page.locator("main")  # not what was said of it
     refusal = checked.value.text()
-    expect(shown.get_by_text(refusal)).to_be_visible()
+    expect(on_screen(page, refusal)).to_be_visible()
     picked(page, "Disney+")
-    expect(shown.get_by_text(refusal)).to_have_count(0)  # a refusal of the other service
+    expect(on_screen(page, refusal)).to_have_count(0)  # a refusal of the other service
     page.goto(f"{server.url}/#/series/900001")
     replace(page, "download", 400, DOWN)
     page.get_by_role("button", name="Download 2 Episodes").click()
-    expect(shown.get_by_text(DOWN)).to_be_visible()
+    expect(on_screen(page, DOWN)).to_be_visible()
     page.unroute(re.compile(r"/api/download$"))
     page.get_by_role("button", name="Download 2 Episodes").click()
-    expect(shown.get_by_text(DOWN)).to_have_count(0)
+    expect(on_screen(page, DOWN)).to_have_count(0)
 
 
 def test_a_poster_is_named_by_what_it_shows(downstream, tmp_path, page):
@@ -819,7 +818,7 @@ def test_a_check_counts_each_season_of_a_page_of_its_own(downstream, tmp_path, p
     replace(page, "probe", body=json.dumps({"titles": titles, "series": "Harbor Lights", "count": 2, "seasons": [1], "season_map": {}, "checked": iso(NOW)}))
     page.goto(f"{server.url}/#/series/900001")
     page.get_by_role("button", name="Check").click()
-    expect(page.locator("main").get_by_text("Seasons 1–2 · 2 episodes")).to_be_visible()
+    expect(on_screen(page, "Seasons 1–2 · 2 episodes")).to_be_visible()
 
 
 def test_the_service_sheet_is_a_list_of_buttons_the_chosen_one_pressed(downstream, tmp_path, page):
