@@ -7817,9 +7817,14 @@ async def runs_live(request):
     response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
                                            "X-Accel-Buffering": "no"})  # a reverse proxy must not hold it back
     await response.prepare(request)
-    last, quiet = None, 0.0
+    last, quiet, unchecked = None, 0.0, 0.0
+    by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
     try:
         while True:
+            if unchecked >= 5:  # signed out, expired or a new password since it opened: the stream ends with the sign-in
+                if not await asyncio.to_thread(lambda: signed_in(request, read_auth(), by_proxy)):  # config and revoked list off the loop
+                    break
+                unchecked = 0.0
             live = await asyncio.to_thread(live_cards) if sonarr_sync.EpisodeRun.active else []  # idle: no thread
             data = json.dumps(live)
             if data != last:
@@ -7830,6 +7835,7 @@ async def runs_live(request):
                 quiet = 0.0
             await asyncio.sleep(0.5)
             quiet += 0.5
+            unchecked += 0.5
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     return response
@@ -8333,9 +8339,19 @@ async def password_required(request, handler):
         return await handler(request)
     if not auth.get("password"):
         raise web.HTTPForbidden(text="Set Unshackle up first")
-    if not (logged_in(request, auth) or proxy_user(request) or api_key_ok(request, auth)):
+    if not signed_in(request, auth):
         raise web.HTTPUnauthorized(text="Sign in first")
     return await handler(request)
+
+
+def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
+    """What password_required lets in: a session, the reverse proxy's user, or the API key, once a password is set.
+    runs_live asks again as it streams, so a sign-in that ends ends the stream too; it passes whom the proxy vouched
+    for when it opened (by_proxy), as a header the proxy passed through before proxy sign-in was on was never its word."""
+    proxied = proxy_user(request)
+    if by_proxy is not None and proxied != by_proxy:
+        proxied = ""
+    return bool(auth.get("password")) and (logged_in(request, auth) or bool(proxied) or api_key_ok(request, auth))
 
 
 async def session(request):
