@@ -171,6 +171,8 @@ Every change worth knowing, newest first. The format follows
   series set a proxy with a username and password for another Sonarr's copies, renaming that Sonarr in Settings made
   Check and Test this series refuse until you typed the credentials again. They now use the saved ones, as Save does.
   (#563)
+- **Test this series works in the demo.** It was refused for every series, even one already set up. It now shows the
+  recorded result, as Check does. (#564)
 - **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
   episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
   file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
