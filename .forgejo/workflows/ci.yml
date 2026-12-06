@@ -20,6 +20,7 @@ jobs:
           echo "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee  /tmp/uv.tgz" | sha256sum -c -
           tar xzf /tmp/uv.tgz -C /tmp && export PATH="/tmp/uv-x86_64-unknown-linux-gnu:$PATH"
           uv sync --locked --group test
+          uvx ruff check --select F .
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:

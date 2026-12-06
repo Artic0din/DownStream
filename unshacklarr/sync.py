@@ -2833,7 +2833,7 @@ def follow_job(backend, payload: dict, run: EpisodeRun | None, poll: float, job_
     timed: dict[str, list] = {}  # each track's [first seen, done]: how long it took
     labels: dict[str, str] = {}  # a track's key (its part and its place, or its label from an older serve): its label
     titles: list[str] = []
-    misses, since, hinted, quiet_count, stop_asked, busy_since = 0, time.monotonic(), False, 0, False, None
+    misses, since, hinted, stop_asked, busy_since = 0, time.monotonic(), False, False, None
     secret_approval_fragments: set[str] = set()
 
     def give_up() -> None:
