@@ -33,9 +33,7 @@ def sample(pattern: str) -> str:
     return hash
 
 
-XFAIL = {("#/series", "failed"): "#545", ("#/series/900001", "failed"): "#546"}  # (hash, answer): the issue that fixes it
-CASES = [pytest.param(sample(pattern), file, answer, id=f"{sample(pattern)}-{answer}",
-                      marks=[pytest.mark.xfail(strict=True, reason=XFAIL[sample(pattern), answer])] if (sample(pattern), answer) in XFAIL else [])
+CASES = [pytest.param(sample(pattern), file, answer, id=f"{sample(pattern)}-{answer}")
          for pattern, file in ROUTES for answer in ("answered", "failed")]
 
 # What the page has asked and been answered (its body read, or no answer at all), and its timers of 100 ms or less still

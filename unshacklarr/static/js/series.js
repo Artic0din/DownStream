@@ -234,6 +234,6 @@ export function render(root) {
     cards = c;
     if (S) refresh();
   });
-  state().then(() => root.isConnected && draw(), e => paint(root, loadFailed(e)));
+  state().then(() => root.isConnected && draw(), e => root.isConnected && paint(root, loadFailed(e)));
   return stop;
 }
