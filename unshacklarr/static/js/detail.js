@@ -126,9 +126,9 @@ const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'S
 /* ---------- What holds its downloads (#498) ---------- */
 // The numbering a person keeps, as Set-Up says it
 function numbering(u) {
-  const on = esc(svc(u.service)), moved = (what, n) => +n ? [`${what} moved by ${+n > 0 ? '+' : ''}${+n}`] : [];
+  const name = esc(svc(u.service)), moved = (what, n) => +n ? [`${what} moved by ${+n > 0 ? '+' : ''}${+n}`] : [];
   const hand = Object.keys(u.episode_map || {}).length;
-  return [...Object.entries(u.season_map || {}).map(([a, b]) => `Sonarr season ${esc(a)} is season ${esc(b)} on ${on}`),
+  return [...Object.entries(u.season_map || {}).map(([a, b]) => `Sonarr season ${esc(a)} is season ${esc(b)} on ${name}`),
     ...moved('Seasons', u.season_offset), ...moved('Episodes', u.episode_offset),
     ...hand ? [plural(hand, 'episode placed by hand', 'episodes placed by hand')] : []].join(' · ');
 }
@@ -146,20 +146,23 @@ function sonarrPage(s) {
     <span>Open in Sonarr</span>${ic('chev', 'chev')}</a>` : '';
 }
 // A remote server's login question (web.py check_remote_logins, in GET /api/inbox) while a search or check waits on it: drawn
-// in slot and answered there (POST /api/remote-logins/<login>/input). Asked every 2 s; the call returned stops it.
-function remoteAsks(slot, s) {
-  let timer = 0, sent = '', on = true;
+// in slot and answered there (POST /api/remote-logins/<login>/input). Only the service asked: an older question left open (a
+// restart forgets which were told) is another's. Asked every 2 s; the call returned, or the screen left, stops it.
+function remoteAsks(slot, s, service, waiting) {
+  let timer = 0, sent = '', on = true, shown = null;
+  const key = a => `${a.login}\n${a.text}`;  // asked again after an answer (a wrong code): a new question
   const card = a => `<section class="stage card ask" aria-labelledby="rq-${esc(a.login)}">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy"><div class="who">${glyph('warn', 'ask')}Needs Your Answer</div><div class="ttl"><b>${esc(svc(a.service))}</b>${a.remote
     ? ` · Remote server ${esc(a.remote)}` : ''}</div><h2 class="q ${[...a.text].length > 90 ? 'long' : ''}" id="rq-${esc(a.login)}">${esc(a.text)}</h2>
-    ${sent === a.login ? '<div class="wait" role="status"><span class="spin" aria-hidden="true"></span>Listing episodes</div>'
+    ${sent === key(a) ? `<div class="wait" role="status"><span class="spin" aria-hidden="true"></span>${waiting}</div>`
     : `<form data-remote="${esc(a.login)}" novalidate><input class="field" name="answer" aria-labelledby="rq-${esc(a.login)}" autocomplete="one-time-code"
     ${/\b\d+-digit\b/i.test(a.text) ? 'inputmode="numeric"' : ''}><button class="btn primary">Send</button></form>`}</div></section>`;
   const read = () => api('/api/inbox').then(box => {
+    if (!slot.isConnected) on = false;
     if (!on) return;
-    const a = box.items.map(i => i.action).find(a => a?.kind === 'input' && a.id?.startsWith('rl-') && !a.done);
-    if (a && !slot.querySelector(`[data-remote="${CSS.escape(a.login)}"]`) && sent !== a.login) say(a.text);
-    fill(slot, a ? card(a) : '');
+    const a = box.items.map(i => i.action).find(a => a?.kind === 'input' && a.id?.startsWith('rl-') && !a.done && a.service === service);
+    if (a && key(a) !== (shown && key(shown)) && sent !== key(a)) say(a.text);
+    fill(slot, (shown = a) ? card(a) : '');
   }, () => {}).finally(() => { if (on) timer = setTimeout(read, 2000); });
   const submit = e => {
     const form = e.target.closest('[data-remote]');
@@ -169,11 +172,11 @@ function remoteAsks(slot, s) {
     busy(form.querySelector('button'), 'Sending', async () => {
       unoops(form);
       const error = await api(`/api/remote-logins/${encodeURIComponent(login)}/input`, { response: answer }).then(() => null, e => e);
-      if (!on) return LATE;
+      if (!on || !slot.isConnected) return LATE;
       if (error) { oops(form, error.message); return LATE; }
-      sent = login;
+      sent = key(shown);  // the next read, already timed, shows the question gone or asked again
+      fill(slot, card(shown));
       say('Sent');
-      read();
       return LATE;
     });
   };
@@ -289,7 +292,7 @@ function detail(root, s, u, watch) {
     });
     if (t?.matches('[data-check]')) busy(t, 'Checking', async () => {
       const ask = { show: u, seriesId: where.id, title: s.title, tvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) };
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s);
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, u.service, 'Listing episodes');
       const p = await api('/api/probe', ask).catch(e => e).finally(stop);
       if (!root.isConnected) return LATE;  // left since: another screen is not told of it
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
@@ -410,7 +413,7 @@ function setUp(root, s, u) {
     if (!idle()) return;
     st.query = st.title.trim();
     busy(form.querySelector('.frow .btn'), 'Searching', async () => {
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s);
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, st.service, 'Searching');
       const answer = await answered(api('/api/series/search', { show: { service: st.service }, query: st.query })).finally(stop);
       if (answer === LATE) return LATE;
       if (answer instanceof Error) {  // refused: why, under the field; typing takes it back
@@ -456,7 +459,7 @@ function setUp(root, s, u) {
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s);
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, st.service, 'Listing episodes');
       const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
       if (p === LATE) return LATE;

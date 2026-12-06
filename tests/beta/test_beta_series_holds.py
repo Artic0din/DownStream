@@ -1,6 +1,8 @@
 """What holds a series' downloads (#498), at 390px and 1280px, against the real server and its fakes: Sonarr numbering
 Harbor Lights in another episode order than its numbering was set for, Sonarr not monitoring it, and a remote server's
 login question while its listing waits."""
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 
@@ -79,4 +81,4 @@ def test_remote_login_question_is_answered_where_the_check_waits(downstream, tmp
 
     wait_until(lambda: "481207" in server.unshackle.answers)
     expect(question).to_have_count(0, timeout=10_000)  # answered: the listing goes on, and ends
-    expect(screen.get_by_text("episodes", exact=False).first).to_be_visible()
+    expect(screen.get_by_text(re.compile(r"^Season 1 · \d+ episodes$"))).to_be_visible()  # the listing ended
