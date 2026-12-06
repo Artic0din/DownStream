@@ -149,7 +149,7 @@ class ATVP(Service):
             if cookie.name == name and self.APPLE_HOST_RE.fullmatch(cookie.domain.lower().lstrip("."))
         ]
         if not values:
-            raise ValueError(f"Apple TV+ cookies must include {name}")
+            raise ValueError(f"Apple TV+ authentication cookies must include {name}")
         return values[0]
 
     def _apple_https(self, url: str) -> bool:
@@ -466,7 +466,7 @@ class ATVP(Service):
     def _purchases(self) -> Generator[SearchResult, None, None]:
         """List the account's owned iTunes movies and TV shows as searchable titles."""
         if not self._user_token:
-            raise ValueError("Listing Apple TV+ purchases needs a signed-in session")
+            raise ValueError("Listing Apple TV+ purchases needs an authenticated signed-in session")
         url = self._endpoint("purchases")
         headers = {
             **{name: value for name, value in self._credentials(url).items() if value},
@@ -538,7 +538,7 @@ class ATVP(Service):
 
     def _reject_session(self) -> NoReturn:
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies"))
-        raise RuntimeError("ATVP: Apple TV+ rejected the session; export Apple TV+ cookies again")
+        raise RuntimeError("ATVP: Apple TV+ authentication rejected the session; export Apple TV+ cookies again")
 
     def _content(self, kind: str) -> tuple[JsonObject, list[JsonObject]] | None:
         url = self._endpoint(kind, api=self.api_base, id=self.title_id)

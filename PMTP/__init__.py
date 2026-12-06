@@ -390,7 +390,7 @@ class PMTP(Service):
                         AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
                     )
                     return
-                raise ValueError("Paramount+ paired session was not accepted")
+                raise ValueError("Paramount+ paired authentication session was not accepted")
             self._sessions.write({"cookies": paired.cookies})
             self._using_paired_session = True
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))

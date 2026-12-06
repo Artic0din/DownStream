@@ -36,7 +36,7 @@ from session_files import (
     ensure_user_present,
 )
 
-from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, renew_paired_token
+from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, _is_login_denial, renew_paired_token
 from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred
 
 
@@ -317,7 +317,7 @@ class StanSession:
                     # Without a file the approval lives in memory only, so every
                     # run would pair again and register another device.
                     raise ValueError(
-                        "Stan device pairing requires services.STAN.session_file; "
+                        "Stan authentication device pairing requires services.STAN.session_file; "
                         "set it, or export current app.stan.com.au cookies to STAN.txt"
                     )
                 if state is not None:
@@ -325,7 +325,42 @@ class StanSession:
                 self.pair_interactively()
                 self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
                 return
-        self.authenticate_cookies(cookies, self.cookie_session_value(cookies), credential)
+        try:
+            self.authenticate_cookies(
+                cookies,
+                self.cookie_session_value(cookies),
+                credential,
+                reject_denied_session=session_path is not None,
+            )
+        except SessionDeniedError as error:
+            if session_path is None:
+                raise
+            install_generation = getattr(error, "install_generation", None)
+            with self.lock:
+                # If another authentication replaced our cookie install while
+                # the exchange was in flight, leave that newer session intact.
+                if install_generation is not None and self._generation != install_generation:
+                    return
+                # The retained cookie export was refused by Stan's login service too:
+                # clear its cookies and fall through to interactive pairing instead
+                # of stranding the run on the rejected cookie export.
+                self._http().cookies.clear()
+                self._fallback_cookies = None
+            with self._session_state_under_lock() as (locked_path, locked_state, locked_endpoints, locked_due):
+                if locked_path is None:
+                    raise
+                if locked_state is not None:
+                    self._persisted_state = dict(locked_state)
+                if locked_state is not None and self.adopt_or_renew_paired_session(
+                    locked_state, endpoints_loaded=locked_endpoints, renewal_due=locked_due
+                ):
+                    self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+                    return
+                if state is not None or locked_state is not None:
+                    self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                self.pair_interactively()
+                self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+                return
         if state is not None:
             self._observe(
                 AuthenticationObservation(
@@ -369,13 +404,18 @@ class StanSession:
         session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
         expiry = _jwt_expiry(session_value)
         if expiry is None:
-            raise ValueError("Stan requires current app.stan.com.au cookies in STAN.txt")
+            raise ValueError("Stan authentication requires current app.stan.com.au cookies in STAN.txt")
         if expiry <= time.time():
-            raise ValueError("Stan session expired; sign in and export STAN.txt again")
+            raise ValueError("Stan login session expired; sign in and export STAN.txt again")
         return session_value
 
     def authenticate_cookies(
-        self, cookies: CookieJar | None, session_value: str, credential: Credential | None = None
+        self,
+        cookies: CookieJar | None,
+        session_value: str,
+        credential: Credential | None = None,
+        *,
+        reject_denied_session: bool = False,
     ) -> None:
         # Read the identity cookies before touching any state: an unchanged
         # session cookie keeps its streams only when the playback identity it
@@ -434,6 +474,7 @@ class StanSession:
             )
             self._authentication_recovery_pending = None
             self._generation += 1
+            install_generation = self._generation
         self._http().headers.update(
             {
                 "Content-Type": "application/json",
@@ -445,9 +486,16 @@ class StanSession:
 
         # Exchange while the cookie is fresh so a cookie that expires during
         # browsing cannot strand playback; if the login service is down the
-        # exchange stays deferred to the first stream as before.
+        # exchange stays deferred to the first stream as before. When falling
+        # back from a paired session, an explicit session denial propagates so
+        # the caller can fall through to interactive re-pairing instead of
+        # stranding the run on the rejected cookie export.
         try:
             self.playback_session()
+        except SessionDeniedError as error:
+            if reject_denied_session:
+                error.install_generation = install_generation  # type: ignore[attr-defined]
+                raise
         except (ValueError, ProviderUnavailableError):
             pass
 
@@ -468,6 +516,7 @@ class StanSession:
                 or self._fallback_cookies is not cookies
             ):
                 return False
+            previous_state = self._state
             self._fallback_cookies = None
             self._transitioning = True
             self._generation += 1
@@ -475,7 +524,16 @@ class StanSession:
             logging.getLogger("STAN").info(
                 "Stan authentication path: cookie_fallback after paired authentication rejection"
             )
-            self.authenticate_cookies(cookies, session_value)
+            try:
+                self.authenticate_cookies(cookies, session_value, reject_denied_session=True)
+            except SessionDeniedError as error:
+                install_generation = getattr(error, "install_generation", None)
+                with self.lock:
+                    if install_generation is None or self._generation == install_generation:
+                        self._http().cookies.clear()
+                        self._state = previous_state
+                        self._generation += 1
+                return False
             self._observe(
                 AuthenticationObservation(
                     AuthenticationState.FALLBACK,
@@ -785,7 +843,7 @@ class StanSession:
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         if response.status_code == 401:
-            raise SessionDeniedError("Stan approved the device but denied its account profiles")
+            raise SessionDeniedError("Stan approved the device but authentication denied its account profiles")
         if response.status_code >= 400:
             raise ValueError("Stan pairing profile request failed; check account access")
         try:
@@ -840,8 +898,11 @@ class StanSession:
             params={"jwToken": cookie},
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
-        if response.status_code in {401, 403}:
-            raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
+        if _is_login_denial(response):
+            raise SessionDeniedError(
+                "Stan authentication failed: session expired or access was denied; "
+                "export current Australian account cookies"
+            )
         if response.status_code >= 400:
             raise ValueError("Stan profile request failed; check account access")
         try:
@@ -916,8 +977,10 @@ class StanSession:
             headers={"Content-Type": FORM_CONTENT_TYPE},
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
-        if exchange_response.status_code in {401, 403}:
-            raise ValueError("Stan session exchange was denied; export current Australian account cookies")
+        if _is_login_denial(exchange_response):
+            raise SessionDeniedError(
+                "Stan authentication session exchange was denied; export current Australian account cookies"
+            )
         if exchange_response.status_code >= 400:
             raise ValueError("Stan session exchange failed; check account access")
         try:

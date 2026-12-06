@@ -242,7 +242,7 @@ class HAYU(Service):
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
             return
         if not gmid:
-            raise ValueError("Hayu cookies must include the idp.hayu.com gmid session cookie")
+            raise ValueError("Hayu authentication cookies must include the idp.hayu.com gmid session cookie")
         if paired is not None:
             self.observe_authentication(
                 AuthenticationObservation(

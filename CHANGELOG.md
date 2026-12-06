@@ -81,6 +81,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Classified refused and expired saved sessions on Stan, Amazon Prime Video, Apple TV+, Hayu, HBO Max, Paramount+, and 7plus as authentication failures (`AUTH_FAILED`, HTTP 401) instead of `INVALID_INPUT` (HTTP 400), and made Stan fall through to interactive re-pairing when both a stored pairing and a retained cookie export are refused (#451).
 - Fixed HBO Max `--all-drm` sending the secondary DRM system's licence challenge to the primary DRM system's licence URL by tracking per-DRM licence URLs and fetching the secondary scheme's playback URL on demand (#441).
 - Made HBO Max list every episode of a season with more than 100 episodes when it is the season the show page opens on, instead of stopping after the first page (#426).
 - Decoupled Amazon Prime Video sign-in redirect host detection from its Australia-only cookie domain list (recognising `amazon.com.au`, `amazon.com`, and `primevideo.com` `/ap/signin` redirects while title links outside `primevideo.com` and `amazon.com.au` remain refused), reconciled contradictory Paramount+ region notes in `[Unreleased]`, and fixed the drifted Netflix PlayReady cell in the README table with an automated convention check (#460).

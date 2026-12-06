@@ -141,7 +141,7 @@ class SEVEN(Service):
                 )
                 return
         if login_cookie is None:
-            raise ValueError("7plus requires signed-in cookies")
+            raise ValueError("7plus authentication requires signed-in cookies")
 
         self._auth_api_key = login_cookie.name.removeprefix("glt_")
         self._refresh_auth_token()
@@ -255,7 +255,7 @@ class SEVEN(Service):
             None,
         )
         if login_cookie is None:
-            raise ValueError("7plus requires signed-in cookies")
+            raise ValueError("7plus authentication requires signed-in cookies")
 
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         response = provider_request(

@@ -154,6 +154,12 @@ def _make_stan_session(
         assert result is not None
         return result
 
+    def apply_cookies(cookies: CookieJar | None, credential: Any) -> None:
+        events["cookies_applied"].append((cookies, credential))
+        if cookies is not None:
+            for cookie in cookies:
+                transport.cookies.set_cookie(cookie)
+
     auth = StanSession(
         store=store,
         http=transport,
@@ -161,7 +167,7 @@ def _make_stan_session(
         load_endpoints=load_endpoints,
         observe=events["observations"].append,
         wait_for_approval=wait_for_approval,
-        apply_cookies=lambda cookies, credential: events["cookies_applied"].append((cookies, credential)),
+        apply_cookies=apply_cookies,
         on_identity_change=lambda: events.__setitem__("identity_changes", events["identity_changes"] + 1),
         has_active_leases=lambda: bool(events["has_leases"]),
         initial_state=initial_state,
@@ -812,6 +818,233 @@ class TestStanSessionDirect:
 
         assert auth.snapshot.cookie_token == cookie_token
         assert auth.snapshot.playback_token == ""
+
+    @pytest.mark.parametrize(
+        ("status_code", "body"),
+        [
+            (400, b'{"errors":[{"code":"Streamco.Login.AccountDetailsChanged"}]}'),
+            (401, b'{"errors":[{"code":"Streamco.Login.UNAUTHORIZED"}]}'),
+            (403, b'{"errors":[{"code":"Streamco.Login.FORBIDDEN"}]}'),
+        ],
+        ids=["http-400-account-changed", "http-401", "http-403"],
+    )
+    def test_cookie_exchange_refusal_classifies_as_auth_failed(
+        self,
+        tmp_path: Path,
+        status_code: int,
+        body: bytes,
+    ) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        with pytest.raises(SessionDeniedError) as raised:
+            self._run_sign_in_request(
+                tmp_path,
+                "cookie-exchange",
+                make_response(body, status_code=status_code, headers={"Content-Type": "application/json"}),
+                cookie_token,
+            )
+
+        classified = categorize_exception(raised.value)
+        assert classified.error_code == APIErrorCode.AUTH_FAILED
+        assert classified.http_status == 401
+
+    def test_fallback_to_cookies_rejects_refused_cookie_and_preserves_paired_state(self, tmp_path: Path) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        transport = FakeTransport(
+            [
+                FakeResponse([{"id": "web-profile", "userId": "web-user", "isPrimary": True}]),
+                FakeResponse({"errors": [{"code": "Streamco.Login.AccountDetailsChanged"}]}, status_code=400),
+            ]
+        )
+        initial = SessionSnapshot(
+            paired=True,
+            session_value="dead-paired-token",
+            cookie_token="dead-paired-token",
+            device_id="tv-client",
+            profile_id="tv-profile",
+            playback_token="dead-paired-token",
+            playback_token_expiry=time.time() + 3600,
+            paired_profile_id="tv-profile",
+            paired_device_id="tv-device",
+        )
+        observations: list[object] = []
+        auth, _ = _make_stan_session(tmp_path, transport, initial_state=initial)
+        auth._observe = observations.append
+        auth.set_fallback_cookies(_cookie_jar(cookie_token))
+
+        assert auth.fallback_to_cookies("dead-paired-token") is False
+        assert auth.snapshot.paired is True
+        assert auth.snapshot.session_value == "dead-paired-token"
+        assert list(transport.cookies) == []
+        assert not any(
+            getattr(obs, "state", None) is not None and obs.state.value in {"fallback", "authenticated"}
+            for obs in observations
+        )
+
+    def test_authenticate_pairs_when_stored_pairing_and_cookie_exchange_are_both_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        paired_token = _jwt(int(time.time()) + 7200)
+        session_file = tmp_path / "stan-session.json"
+        session_file.write_text(
+            json.dumps(
+                {
+                    "jwToken": paired_token,
+                    "profileId": "tv-profile",
+                    "clientId": "tv-client",
+                    "deviceID": "tv-device",
+                    "rejected": True,
+                }
+            )
+        )
+        session_file.chmod(0o600)
+        transport = FakeTransport(
+            [
+                FakeResponse([{"id": "web-profile", "userId": "web-user", "isPrimary": True}]),
+                FakeResponse({"errors": [{"code": "Streamco.Login.AccountDetailsChanged"}]}, status_code=400),
+            ]
+        )
+        auth, _ = _make_stan_session(tmp_path, transport, session_file=session_file)
+        paired_calls: list[bool] = []
+        monkeypatch.setattr(auth, "pair_interactively", lambda: paired_calls.append(True))
+
+        auth.authenticate(_cookie_jar(cookie_token), None)
+
+        assert paired_calls == [True]
+        assert list(transport.cookies) == []
+        assert auth.fallback_cookies is None
+
+    @pytest.mark.parametrize(
+        ("status_code", "body"),
+        [
+            (403, {"errors": [{"code": "Streamco.Region.DENIED"}]}),
+            (403, {}),
+            (404, {}),
+            (503, {}),
+        ],
+        ids=["region-403", "bare-403", "http-404", "outage-503"],
+    )
+    def test_non_login_errors_do_not_trigger_re_pairing_during_strict_cookie_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        status_code: int,
+        body: dict[str, object],
+    ) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        paired_token = _jwt(int(time.time()) + 7200)
+        session_file = tmp_path / "stan-session.json"
+        session_file.write_text(
+            json.dumps(
+                {
+                    "jwToken": paired_token,
+                    "profileId": "tv-profile",
+                    "clientId": "tv-client",
+                    "deviceID": "tv-device",
+                    "rejected": True,
+                }
+            )
+        )
+        session_file.chmod(0o600)
+        transport = FakeTransport(
+            [
+                FakeResponse([{"id": "web-profile", "userId": "web-user", "isPrimary": True}]),
+                FakeResponse(body, status_code=status_code),
+            ]
+        )
+        auth, _ = _make_stan_session(tmp_path, transport, session_file=session_file)
+        paired_calls: list[bool] = []
+        monkeypatch.setattr(auth, "pair_interactively", lambda: paired_calls.append(True))
+
+        auth.authenticate(_cookie_jar(cookie_token), None)
+
+        assert paired_calls == []
+        assert auth.snapshot.paired is False
+        assert auth.snapshot.cookie_token == cookie_token
+        assert auth.snapshot.playback_token == ""
+
+    def test_mid_run_refused_cookie_fallback_proceeds_to_paired_session_repair(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        paired_token = _jwt(int(time.time()) + 7200)
+        session_file = tmp_path / "stan-session.json"
+        stored_state = {
+            "jwToken": paired_token,
+            "profileId": "tv-profile",
+            "clientId": "tv-client",
+            "deviceID": "tv-device",
+        }
+        session_file.write_text(json.dumps(stored_state))
+        session_file.chmod(0o600)
+        transport = FakeTransport(
+            [
+                FakeResponse([{"id": "web-profile", "userId": "web-user", "isPrimary": True}]),
+                FakeResponse({"errors": [{"code": "Streamco.Login.AccountDetailsChanged"}]}, status_code=400),
+                FakeResponse({"errors": [{"code": "Streamco.Login.UNAUTHORIZED"}]}, status_code=401),
+            ]
+        )
+        initial = SessionSnapshot(
+            paired=True,
+            session_value=paired_token,
+            cookie_token=paired_token,
+            device_id="tv-client",
+            profile_id="tv-profile",
+            playback_token=paired_token,
+            playback_token_expiry=time.time() + 3600,
+            paired_profile_id="tv-profile",
+            paired_device_id="tv-device",
+        )
+        auth, _ = _make_stan_session(tmp_path, transport, session_file=session_file, initial_state=initial)
+        auth._persisted_state = dict(stored_state)
+        auth.set_fallback_cookies(_cookie_jar(cookie_token))
+        repaired_calls: list[bool] = []
+        monkeypatch.setattr(auth, "pair_interactively", lambda: repaired_calls.append(True))
+
+        assert auth.fallback_to_cookies(paired_token) is False
+        assert list(transport.cookies) == []
+        auth.repair_rejected_paired_session(paired_token)
+        assert repaired_calls == [True]
+
+    def test_refused_cookie_fallback_does_not_clobber_newer_concurrent_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cookie_token = _jwt(int(time.time()) + 3600)
+        newer_paired_token = _jwt(int(time.time()) + 10800)
+        transport = FakeTransport([])
+        initial = SessionSnapshot(
+            paired=True,
+            session_value="dead-paired-token",
+            cookie_token="dead-paired-token",
+            device_id="tv-client",
+            profile_id="tv-profile",
+            playback_token="dead-paired-token",
+            playback_token_expiry=time.time() + 3600,
+            paired_profile_id="tv-profile",
+            paired_device_id="tv-device",
+        )
+        auth, _ = _make_stan_session(tmp_path, transport, initial_state=initial)
+        auth.set_fallback_cookies(_cookie_jar(cookie_token))
+
+        def concurrent_switch_then_deny() -> str:
+            # Simulate a newer session being installed while cookie exchange was in flight.
+            with auth.lock:
+                auth.replace_snapshot(
+                    paired=True,
+                    session_value=newer_paired_token,
+                    cookie_token=newer_paired_token,
+                    playback_token=newer_paired_token,
+                )
+                auth._generation += 1
+            transport.cookies.set("newer_cookie", "keep-me", domain=".stan.com.au")
+            raise SessionDeniedError("Stan authentication session exchange was denied")
+
+        monkeypatch.setattr(auth, "playback_session", concurrent_switch_then_deny)
+
+        assert auth.fallback_to_cookies("dead-paired-token") is False
+        assert auth.snapshot.paired is True
+        assert auth.snapshot.session_value == newer_paired_token
+        assert any(cookie.name == "newer_cookie" for cookie in transport.cookies)
 
 
 def _make_lease(

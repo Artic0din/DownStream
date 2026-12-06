@@ -593,7 +593,7 @@ def test_get_titles_maps_a_movie(authentication_observations: list[object]) -> N
     assert [item.state.value for item in authentication_observations] == ["authenticated"]
 
 
-COOKIE_REJECTION = re.escape("ATVP: Apple TV+ rejected the session; export Apple TV+ cookies again")
+COOKIE_REJECTION = re.escape("ATVP: Apple TV+ authentication rejected the session; export Apple TV+ cookies again")
 
 
 def test_get_titles_reports_cookie_rejection(authentication_observations: list[object]) -> None:

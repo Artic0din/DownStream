@@ -36,13 +36,16 @@ from .auth import (
     SessionSnapshot,
     StanSession,
 )
-from .pairing import FORM_CONTENT_TYPE, _provider_url
+from .pairing import FORM_CONTENT_TYPE, _is_login_denial, _provider_url
 from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
 
 
 class _PairedStreamRejected(RuntimeError):
     def __init__(self, rejected_token: str) -> None:
-        super().__init__("Stan session expired or access was denied; export current Australian account cookies")
+        super().__init__(
+            "Stan authentication failed: session expired or access was denied; "
+            "export current Australian account cookies"
+        )
         self.rejected_token = rejected_token
 
 
@@ -628,9 +631,10 @@ class STAN(Service):
             raise ValueError("Stan network request failed or returned invalid JSON") from None
         paired = self._auth.snapshot.paired
         paired_stream = paired and data is not None and "jwToken" in data and provider_url.endswith("/streams")
+        login_denial = _is_login_denial(response)
         rejected = False
         if paired:
-            rejected = response.status_code == 401
+            rejected = login_denial
             if not rejected:
                 try:
                     denial = response.json()
@@ -640,7 +644,12 @@ class STAN(Service):
                 rejected = isinstance(errors, list) and any(
                     isinstance(error, dict)
                     and (
-                        error.get("code") == "Streamco.Login.UNAUTHORIZED"
+                        (
+                            (200 <= response.status_code < 300 or response.status_code in {400, 403})
+                            and isinstance(error.get("code"), str)
+                            and error["code"].startswith("Streamco.Login.")
+                            and error["code"] != "Streamco.Login.UNAVAILABLE"
+                        )
                         or (paired_stream and error.get("code") == "Streamco.Concurrency.InvalidMPXToken")
                     )
                     for error in errors
@@ -677,8 +686,15 @@ class STAN(Service):
                 capture_headers=capture_headers,
                 _retry_paired_denial=False,
             )
+        if login_denial:
+            raise ValueError(
+                "Stan authentication failed: session expired or access was denied; "
+                "export current Australian account cookies"
+            )
         if response.status_code in {401, 403}:
-            raise ValueError("Stan session expired or access was denied; export current Australian account cookies")
+            raise ValueError(
+                f"Stan request was denied (HTTP {response.status_code}); check account access and title availability"
+            )
         try:
             payload = response.json()
         except (ValueError, json.JSONDecodeError):

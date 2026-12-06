@@ -14,6 +14,7 @@ import pytest
 import requests
 import yaml
 from requests.cookies import RequestsCookieJar
+from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.api.handlers import instantiate_service, serialize_approval
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, InputBridge, NoUserBridge
 from unshackle.core.authentication import AuthenticationObservation
@@ -358,3 +359,166 @@ def test_public_search_capability_does_not_grant_authentication(tag: str, constr
 def test_tv_pairing_adapters_ship_public_app_keys(tag: str, key: str) -> None:
     cfg = yaml.safe_load((ROOT / tag / "config.yaml").read_text(encoding="utf-8"))
     assert isinstance(cfg.get(key), str) and cfg[key].strip()
+
+
+def _assert_auth_failed(exc: Exception) -> None:
+    classified = categorize_exception(exc)
+    assert classified.error_code == APIErrorCode.AUTH_FAILED, (
+        f"Expected AUTH_FAILED (401) for {type(exc).__name__}({str(exc)!r}), got {classified.error_code.name}"
+    )
+    assert classified.http_status == 401
+
+
+def test_refused_session_errors_classify_as_auth_failed(
+    construct: Construct, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # AMZN: search page redirecting to sign-in, and authenticated home rejecting browser cookies
+    amzn = construct("AMZN", auth_only=False)
+    amzn.endpoints["search"] = "https://www.primevideo.com/search"
+    signin_reply = Mock(status_code=200, text="<html></html>", url="https://www.amazon.com.au/ap/signin", history=[])
+    monkeypatch.setattr(amzn, "_authenticated_request", Mock(return_value=signin_reply))
+    with pytest.raises(ValueError) as raised:
+        list(amzn.search())
+    _assert_auth_failed(raised.value)
+    amzn_home = construct("AMZN", auth_only=False)
+    monkeypatch.setattr(amzn_home.session, "get", Mock(return_value=signin_reply))
+    with pytest.raises(EnvironmentError) as raised:
+        amzn_home._request_authenticated_home("https://www.primevideo.com/")
+    _assert_auth_failed(raised.value)
+
+    # ATVP: rejected session + missing cookies + purchases without sign-in
+    atvp = construct("ATVP", auth_only=False)
+    with pytest.raises(RuntimeError) as raised:
+        atvp._reject_session()
+    _assert_auth_failed(raised.value)
+    with pytest.raises(ValueError) as raised:
+        atvp.authenticate(RequestsCookieJar(), None)
+    _assert_auth_failed(raised.value)
+    with pytest.raises(ValueError) as raised:
+        list(atvp._purchases())
+    _assert_auth_failed(raised.value)
+
+    # HAYU: missing gmid cookie with glt cookie present
+    hayu = construct("HAYU")
+    hayu._input_bridge = NoUserBridge()
+    hayu_jar = RequestsCookieJar()
+    hayu_jar.set("glt_" + hayu.config["gigya"]["site_id"], "synthetic", domain=".hayu.com")
+    with pytest.raises(ValueError) as raised:
+        hayu.authenticate(hayu_jar, None)
+    _assert_auth_failed(raised.value)
+
+    # HMAX: missing st cookie and rejected browser session
+    hmax = construct("HMAX")
+    hmax.config["session_file"] = ""
+    with pytest.raises(ValueError) as raised:
+        hmax.authenticate(RequestsCookieJar(), None)
+    _assert_auth_failed(raised.value)
+    hmax_jar = RequestsCookieJar()
+    hmax_jar.set("st", "synthetic", domain=".hbomax.com")
+    monkeypatch.setattr(hmax, "_install_authentication", Mock(return_value=False))
+    with pytest.raises(ValueError) as raised:
+        hmax._authenticate_cookies(hmax_jar, raise_if_rejected=True)
+    _assert_auth_failed(raised.value)
+    hmax_paired = construct("HMAX")
+    valid_payload = urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip("=")
+    monkeypatch.setattr(
+        hmax_paired,
+        "_pair_interactively",
+        Mock(return_value={"data": {"attributes": {"token": f"x.{valid_payload}.x"}}}),
+    )
+    monkeypatch.setattr(hmax_paired, "_install_authentication", Mock(return_value=False))
+    with pytest.raises(ValueError) as raised:
+        hmax_paired.authenticate(None, None)
+    _assert_auth_failed(raised.value)
+
+    # PMTP: newly paired session rejected by provider
+    pmtp = construct("PMTP")
+    monkeypatch.setattr(pmtp, "_pair_interactively", Mock(return_value=SimpleNamespace(cookies=[])))
+    monkeypatch.setattr(pmtp, "_install_cookie_fallback", Mock(return_value=False))
+    with pytest.raises(ValueError) as raised:
+        pmtp.authenticate(None, None)
+    _assert_auth_failed(raised.value)
+
+    # SEVEN: missing signed-in cookies when no pairing file is configured
+    seven = construct("SEVEN")
+    seven.config["session_file"] = ""
+    with pytest.raises(ValueError) as raised:
+        seven.authenticate(RequestsCookieJar(), None)
+    _assert_auth_failed(raised.value)
+
+    # STAN: missing cookie, expired cookie, and rejected stream error
+    stan_mod = import_module("STAN")
+    with pytest.raises(ValueError) as raised:
+        stan_mod.StanSession.cookie_session_value(RequestsCookieJar())
+    _assert_auth_failed(raised.value)
+    expired_payload = urlsafe_b64encode(b'{"exp":1}').decode().rstrip("=")
+    expired_jar = RequestsCookieJar()
+    expired_jar.set("streamco_token", f"x.{expired_payload}.x", domain=".stan.com.au")
+    with pytest.raises(ValueError) as raised:
+        stan_mod.StanSession.cookie_session_value(expired_jar)
+    _assert_auth_failed(raised.value)
+    _assert_auth_failed(stan_mod._PairedStreamRejected("expired-token"))
+
+    # STAN cookie path: region 403 must NOT misclassify as AUTH_FAILED
+    stan = construct("STAN", auth_only=False)
+    region_403 = Mock(status_code=403, headers={})
+    region_403.json.return_value = {"errors": [{"code": "Streamco.Region.DENIED"}]}
+    monkeypatch.setattr(stan.session, "request", Mock(return_value=region_403))
+    with pytest.raises(ValueError) as raised:
+        stan._request_json("GET", "https://api.stan.com.au/cat/v12/programs/1.json")
+    assert categorize_exception(raised.value).error_code != APIErrorCode.AUTH_FAILED
+
+    # STAN cookie path: HTTP 400 with Streamco.Login.* classifies as AUTH_FAILED
+    login_400 = Mock(status_code=400, headers={})
+    login_400.json.return_value = {"errors": [{"code": "Streamco.Login.AccountDetailsChanged"}]}
+    monkeypatch.setattr(stan.session, "request", Mock(return_value=login_400))
+    with pytest.raises(ValueError) as raised:
+        stan._request_json("GET", "https://api.stan.com.au/cat/v12/programs/1.json")
+    _assert_auth_failed(raised.value)
+
+    # STAN paired path: HTTP 403 with non-UNAUTHORIZED Streamco.Login.* triggers paired recovery
+    stan_paired = construct("STAN", auth_only=False)
+    stan_paired._auth.replace_snapshot(paired=True, session_value="old-paired", playback_token="old-paired")
+    login_403 = Mock(status_code=403, headers={})
+    login_403.json.return_value = {"errors": [{"code": "Streamco.Login.AccountDetailsChanged"}]}
+    ok_reply = Mock(status_code=200, headers={})
+    ok_reply.json.return_value = {"id": "1"}
+    monkeypatch.setattr(stan_paired.session, "request", Mock(side_effect=[login_403, ok_reply]))
+    repaired_tokens: list[str] = []
+    monkeypatch.setattr(stan_paired._auth, "repair_rejected_paired_session", repaired_tokens.append)
+    monkeypatch.setattr(stan_paired._auth, "mark_recovery_pending", lambda *_args, **_kwargs: (1, "fresh-paired"))
+    assert stan_paired._request_json("GET", "https://api.stan.com.au/cat/v12/programs/1.json") == {"id": "1"}
+    assert repaired_tokens == ["old-paired"]
+
+    # STAN paired path: HTTP 500 with Streamco.Login.UNAVAILABLE must NOT trigger sign-in recovery
+    stan_outage = construct("STAN", auth_only=False)
+    stan_outage._auth.replace_snapshot(paired=True, session_value="live-paired", playback_token="live-paired")
+    outage_500 = Mock(status_code=500, headers={})
+    outage_500.json.return_value = {"errors": [{"code": "Streamco.Login.UNAVAILABLE"}]}
+    monkeypatch.setattr(stan_outage.session, "request", Mock(return_value=outage_500))
+    outage_repairs: list[str] = []
+    outage_fallbacks: list[str] = []
+    monkeypatch.setattr(stan_outage._auth, "repair_rejected_paired_session", outage_repairs.append)
+    monkeypatch.setattr(
+        stan_outage._auth, "fallback_to_cookies", lambda token: outage_fallbacks.append(token) or False
+    )
+    with pytest.raises(ValueError, match="HTTP 500"):
+        stan_outage._request_json("GET", "https://api.stan.com.au/cat/v12/programs/1.json")
+    assert outage_repairs == []
+    assert outage_fallbacks == []
+
+    # STAN paired renewal: HTTP 400 with Streamco.Login.* raises SessionDeniedError -> AUTH_FAILED
+    stan_pairing = import_module("STAN.pairing")
+    renewal_session = Mock()
+    renewal_400 = Mock(status_code=400, headers={})
+    renewal_400.json.return_value = {"errors": [{"code": "Streamco.Login.AccountDetailsChanged"}]}
+    renewal_session.post.return_value = renewal_400
+    with pytest.raises(stan_pairing.SessionDeniedError) as raised:
+        stan_pairing.renew_paired_token(
+            renewal_session,
+            "https://api.stan.com.au/login/v1",
+            {"timezone": "Australia/Melbourne"},
+            "old-token",
+            "profile-1",
+        )
+    _assert_auth_failed(raised.value)

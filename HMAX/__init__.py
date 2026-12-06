@@ -171,7 +171,7 @@ class HMAX(Service):
             return
 
         if not self._authenticate_cookies(cookies, raise_if_rejected=True):
-            raise ValueError("HBO Max cookies must include the st cookie")
+            raise ValueError("HBO Max authentication cookies must include the st cookie")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
@@ -184,7 +184,7 @@ class HMAX(Service):
         device_id = self._session_device_id(session_value) or self.device_id
         if not self._install_authentication(session_token, device_id):
             if raise_if_rejected:
-                raise ValueError("HBO Max rejected the browser session")
+                raise ValueError("HBO Max rejected the browser authentication session")
             return False
         return True
 
@@ -389,7 +389,7 @@ class HMAX(Service):
                         AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
                     )
                     return False
-                raise ValueError("HBO Max rejected the newly paired session")
+                raise ValueError("HBO Max rejected the newly paired authentication session")
             self._sessions.write(paired)
             return was_paired
 

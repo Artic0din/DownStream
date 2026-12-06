@@ -357,7 +357,7 @@ class AMZN(Service):
             return response
 
         if not self._paired_authentication:
-            raise EnvironmentError("Amazon rejected browser cookies")
+            raise EnvironmentError("Amazon authentication rejected browser cookies")
 
         self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
         if self._install_cookie_fallback():
@@ -372,7 +372,7 @@ class AMZN(Service):
             response = self.session.get(home_url)
             response.raise_for_status()
             if PAIRED_HOME_MARKER not in response.text:
-                raise EnvironmentError("Amazon rejected browser cookies after paired-session fallback")
+                raise EnvironmentError("Amazon authentication rejected browser cookies after paired-session fallback")
             self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
             return response
 
@@ -682,7 +682,7 @@ class AMZN(Service):
                 "signin" in path or path.startswith("/ap/") or "captcha" in path for path in paths
             ):
                 raise ValueError(
-                    "Amazon returned the sign-in/challenge flow instead of the search page — "
+                    "Amazon authentication returned the sign-in/challenge flow instead of the search page — "
                     "refresh the Prime Video cookies"
                 )
 

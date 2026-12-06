@@ -125,7 +125,7 @@ def test_stan_cookie_fallback_completes_in_an_authenticated_remote_session() -> 
     auth.set_fallback_cookies(cookies)  # type: ignore[arg-type]
     auth.cookie_session_value = lambda _cookies: "cookie-session"  # type: ignore[method-assign]
     adopted: list[str] = []
-    auth.authenticate_cookies = lambda _cookies, value: adopted.append(value)  # type: ignore[method-assign]
+    auth.authenticate_cookies = lambda _cookies, value, **_kwargs: adopted.append(value)  # type: ignore[method-assign]
 
     assert auth.fallback_to_cookies("rejected") is True
     assert adopted == ["cookie-session"]
