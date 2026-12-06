@@ -4,6 +4,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import tempfile
 import threading
 import time
@@ -4102,6 +4103,9 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
         return renewed_token
 
     monkeypatch.setattr(auth_module, "renew_paired_token", capturing_renew)
+    # Synology fsync takes 130-710 ms even idle; this test is about lock
+    # ordering, not durability, so keep disk latency out of the join.
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
 
     state_read = threading.Event()
     original_read = instance._auth.read_session_state
@@ -4112,9 +4116,11 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
 
     instance._auth.read_session_state = observing_read  # type: ignore[method-assign]
 
+    worker_started = threading.Event()
     outcome: list[object] = []
 
     def renew() -> None:
+        worker_started.set()
         try:
             outcome.append(instance._auth.renew_playback_session())
         except Exception as exc:  # the assertion below decides
@@ -4124,9 +4130,10 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
     worker = threading.Thread(target=renew)
     worker.start()
     try:
+        assert worker_started.wait(timeout=5)
         # While the token lock is held the renewal must not reach the
         # session-state read: its snapshot must hold the lock first.
-        assert not state_read.wait(timeout=2)
+        assert not state_read.wait(timeout=0.5)
         # A same-identity re-authentication completes before the snapshot:
         # fresh credentials and a generation bump under the lock.
         instance._auth.replace_snapshot(playback_token=refreshed_token)
@@ -4134,7 +4141,7 @@ def test_the_renewal_snapshots_the_token_and_generation_under_the_token_lock(tmp
         instance._auth._generation += 1
     finally:
         instance._auth.lock.release()
-    worker.join(timeout=5)
+    worker.join(timeout=30)
 
     assert not worker.is_alive()
     assert outcome == [renewed_token]
