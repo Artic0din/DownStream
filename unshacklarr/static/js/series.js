@@ -1111,7 +1111,7 @@ function renderPreview() {
   $("#oneoff-preview").replaceChildren(...(rows.length ? [el("li", { className: "head" }, el("span", { textContent: "In Sonarr" }), el("span", { textContent: trWith("On {0}", svc) }))] : []), ...rows);
 }
 /* Whether the service's episode picked is Sonarr's: the same title, another one, or none there. */
-const plainTitle = (t) => (t || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\(\s*\d+\s*\/\s*\d+\s*\)/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+const plainTitle = (t) => (t || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/&/g, " and ").replace(/\(\s*\d+\s*\/\s*\d+\s*\)/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 /* Found on the service under another number than the series' numbering gives: by its title, or by Sonarr's
    absolute number (a service numbering an anime from its first episode). A Download asks for it as found. */
 const elsewhere = (e) => ["title", "absolute"].includes(epAvail?.[e.id]?.match);

@@ -592,7 +592,7 @@ def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_pa
 
     monkeypatch.setattr(web.requests, "get", fake_get)
     assert web.sonarr_series()[0]["title"] == "Old Library"
-    assert web.known_order(100) == "dvd"
+    assert web.known_order(100, web.read_config()["settings"]) == "dvd"
     monkeypatch.setattr(web, "SONARR_SERIES_TTL", 0)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         old_fetch = pool.submit(web.sonarr_series)
@@ -600,12 +600,12 @@ def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_pa
             assert started.wait(5), "old fetch never started"
             web.SERIES_FILE.write_text("settings: {sonarr_url: 'http://sonarr.test', sonarr_api_key: replacement-key}")
             assert web.read_config()["settings"]["sonarr_api_key"] == "replacement-key"
-            assert web.known_order(100) == "official"
+            assert web.known_order(100, web.read_config()["settings"]) == "official"
         finally:
             release.set()
         assert old_fetch.result(timeout=5)[0]["title"] == "Old Library"
 
-    assert web.known_order(100) == "official"
+    assert web.known_order(100, web.read_config()["settings"]) == "official"
     assert web.sonarr_series()[0]["title"] == "Fresh Library"
 
 

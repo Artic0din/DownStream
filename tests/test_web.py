@@ -4018,6 +4018,19 @@ def test_tvdbs_own_titles_in_your_language_match_a_service_that_numbers_nothing(
     assert web.usable_title("Été à Tokyo") == "ete a tokyo" and web.usable_title("Ranma ½") != ""
 
 
+def test_tens_season_and_episode_ahead_of_each_title_is_dropped():
+    from unshacklarr.web import usable_title
+    # House Hunters Australia on 10: "S1 Ep. 1 - " ahead of each title, and "and" where Sonarr writes "&" (#530)
+    assert usable_title("S1 Ep. 1 - Bronte and Billy") == usable_title("Bronte & Billy") == "bronte and billy"
+    assert usable_title("S12 Ep. 104 - Toyah and Brett") == "toyah and brett"
+    assert usable_title("S1 Ep. 10 - Mark and Jo") == usable_title("Mark & Jo") == usable_title("Mark&Jo") == "mark and jo"
+    assert usable_title("S1 Ep. 1") == "s1 ep 1" and usable_title("S01E01") == "s01e01"  # nothing after it: kept
+    assert usable_title("S01E01 - Bronte & Billy") == "bronte and billy"
+    assert usable_title("S1 Ep. 1 - TBA") == usable_title("S1E1 - TBA") == usable_title("Ep 3 Episode 3") == ""  # a placeholder still
+    assert usable_title("Ep 1 Bronte and Billy") == usable_title("Episode 1 Bronte and Billy") == "bronte and billy"
+    assert usable_title("Sea Change") == "sea change" and usable_title("S Club 7") == "s club 7"
+
+
 def test_a_series_network_says_its_country(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
     import unshacklarr.sync
@@ -4330,6 +4343,76 @@ def test_a_save_refuses_a_start_date_that_is_not_a_date(tmp_path, monkeypatch):
     assert "start date of 7" in refused.value.text
     save("2026-10-01T00:00:00+00:00")
     assert web.read_config()["series"][7]["since"] == "2026-10-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("main, other, sent, stamped", [
+    ([], [{"seasonType": "dvd"}], None, "dvd"),  # #478: only in another Sonarr, numbered there in DVD order
+    ([{}], [{"seasonType": "dvd"}], None, "official"),  # in the main Sonarr, which gives no order: the main one's, as before
+    ([{"seasonType": "dvd"}], None, None, "dvd"),  # in the main Sonarr, the other one down
+    ([], None, None, "official"),  # the other Sonarr down: no order known
+    ([], [], None, "official"),  # in no Sonarr
+    ([], [{"seasonType": "dvd"}], "netflix", "netflix"),  # an order sent: kept as given
+], ids=["other-dvd", "main-no-order", "main-dvd", "other-down", "in-none", "sent"])
+@responses.activate
+def test_numbering_saved_without_its_order_takes_the_order_of_the_sonarr_the_series_is_in(tmp_path, monkeypatch, main, other, sent, stamped):
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    four_k = {"name": "sonarr-4k", "url": "http://sonarr4k:8989", "api_key": "k4", "quality_ladder": "1080p"}
+    web.write_config({**web.read_config(), "settings": {"sonarr_url": "http://sonarr:8989", "sonarr_api_key": "k", "sonarrs": [four_k]}})
+    orders = [{"type": "official", "name": "Aired Order"}, {"type": "dvd", "name": "DVD Order"}]
+    serie = lambda id, extra: {"id": id, "tvdbId": 5, "title": "Show", "seasonTypes": orders, **extra}
+    responses.get("http://sonarr:8989/api/v5/series", json=[serie(10, s) for s in main])
+    if other is None:
+        web.health["sonarrs"] = {"sonarr-4k": {"ok": False}}
+    else:
+        responses.get("http://sonarr4k:8989/api/v5/series", json=[serie(77, s) for s in other])
+    web.sonarr_series()  # the page loaded: both libraries read, as the Series page reads them
+    web.sonarrs_of_series()
+    show = {"service": "NF", "title": "https://example.com/show", "episode_map": {"S01E05": "S01E04"},
+            **({"sonarr_order": sent} if sent else {})}
+
+    async def body():
+        return as_page_sends(web, {"series": {"5": show}})
+    asyncio.run(web.save_config(SimpleNamespace(json=body)))
+    saved = web.read_config()["series"][5]
+    assert saved["episode_map"] == {"S01E05": "S01E04"}
+    assert saved["sonarr_order"] == stamped
+    if not sent and (main or other):  # the sync of the Sonarr it is in does not hold it: nothing changed there
+        assert web.sonarr_sync.order_changed(saved, serie(10 if main else 77, (main or other)[0])) == ""
+
+
+@pytest.mark.parametrize("main_order, a_order, b_order, change, stamped", [
+    (None, "dvd", "absolute", "remove-a", "absolute"),  # sonarr-a taken out in the same save: the one kept gives it
+    (None, "dvd", None, "repoint-a", "official"),  # sonarr-a given another address under its name: the old library is not its
+    ("dvd", None, None, "repoint-main", "official"),  # the main Sonarr given another address: likewise
+], ids=["removed", "repointed", "main-repointed"])
+@responses.activate
+def test_a_save_stamps_numbering_only_from_the_sonarrs_it_keeps(tmp_path, monkeypatch, main_order, a_order, b_order, change, stamped):
+    # Devin on #544: the order is read before the save's connections apply, so one removed or repointed in it gave it
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    a = {"name": "sonarr-a", "url": "http://a:8989", "api_key": "ka", "quality_ladder": "series"}
+    b = {"name": "sonarr-b", "url": "http://b:8989", "api_key": "kb", "quality_ladder": "series"}
+    web.write_config({**web.read_config(), "settings": {"sonarr_url": "http://sonarr:8989", "sonarr_api_key": "k", "sonarrs": [a, b]}})
+    library = lambda id, order: [{"id": id, "tvdbId": 5, "title": "Show", "seasonType": order}] if order else []
+    responses.get("http://sonarr:8989/api/v5/series", json=library(10, main_order))
+    responses.get("http://a:8989/api/v5/series", json=library(77, a_order))
+    responses.get("http://b:8989/api/v5/series", json=library(88, b_order))
+    web.sonarr_series()  # the page loaded: every library read, as the Series page reads them
+    web.sonarrs_of_series()
+    settings = web.public_config(web.read_config())["settings"]
+    if change == "remove-a":
+        settings["sonarrs"] = settings["sonarrs"][1:]
+    elif change == "repoint-a":
+        settings["sonarrs"][0].update(url="http://a2:8989", api_key="ka2")
+    else:
+        settings.update(sonarr_url="http://sonarr2:8989", sonarr_api_key="k2")
+    show = {"service": "NF", "title": "https://example.com/show", "episode_map": {"S01E05": "S01E04"}}
+
+    async def body():
+        return as_page_sends(web, {"series": {"5": show}, "settings": settings})
+    asyncio.run(web.save_config(SimpleNamespace(json=body)))  # never asks a Sonarr: any request here is refused
+    assert web.read_config()["series"][5]["sonarr_order"] == stamped
 
 
 def test_a_save_keeps_what_the_server_changed_since_the_page_loaded(tmp_path, monkeypatch):

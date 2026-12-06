@@ -1026,9 +1026,21 @@ def sonarr_series() -> list[dict]:
     return list(entries)
 
 
-def known_order(tvdb: int) -> str:
-    """The episode order the main Sonarr numbers a series in, from the library already read (never asked here)."""
-    return str((sonarr_sync._series_by_tvdb.get("", (0.0, {}))[1].get(tvdb) or {}).get("seasonType") or "official")
+def known_order(tvdb: int, settings: dict) -> str:
+    """The episode order the Sonarr a series is in numbers it in, the main one first, from the libraries already read
+    (never asked here: a save does not wait on a Sonarr). Only the Sonarrs of `settings`, the ones being saved, and only
+    a library read from the address and key each has there: one removed or repointed in the same save gives none.
+    Official when none has it."""
+    main = sonarr_sync.load_settings({"settings": settings})
+    with sonarr_sync._sonarr_series_lock:  # each library read with the connection it came from, never another's
+        same_main = (str(main["sonarr_url"]).rstrip("/"), {"X-Api-Key": str(main["sonarr_api_key"])}) == (sonarr_sync.SONARR, sonarr_sync.HEADERS)
+        keys = [""] if same_main else []  # the main library is dropped when its connection changes: see _apply_config_settings
+        keys += [i["name"] for i in settings.get("sonarrs") or []
+                 if sonarr_sync._series_connection.get(i["name"]) == (i["url"], {"X-Api-Key": i["api_key"]})]  # as sonarr_series has it
+        for key in keys:
+            if serie := sonarr_sync._series_by_tvdb.get(key, (0.0, {}))[1].get(tvdb):
+                return str(serie.get("seasonType") or "official")
+    return "official"
 
 
 def series_entry(s: dict) -> dict:
@@ -1333,6 +1345,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     """The config a Save writes: the page's, merged and unmasked, each value checked (400 on the first bad one)."""
     dl_specs = options.dl_specs()
     ladders = check_ladders(body.get("quality_ladders"))
+    settings = check_settings(body.get("settings") or {}, previous["settings"])  # first: the orders below are its Sonarrs'
     series = {}
     for key, show in (body.get("series") or {}).items():
         service, title = show.get("service") or "", str(show.get("title") or "")
@@ -1348,7 +1361,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         series[int(key)].update(check_numbering(show, str(key)))
         if any(series[int(key)].get(k) for k in sonarr_sync.FALLBACK_NUMBERING):  # the order its numbering was set for
             given = str(show.get("sonarr_order") or "")
-            series[int(key)]["sonarr_order"] = given if re.fullmatch(r"[a-z]{1,24}", given) else known_order(int(key))
+            series[int(key)]["sonarr_order"] = given if re.fullmatch(r"[a-z]{1,24}", given) else known_order(int(key), settings)
         # The automatic sync only takes episodes aired from here on: see sonarr_sync.wanted_automatically.
         since = str(show.get("since") or datetime.now(timezone.utc).isoformat(timespec="seconds"))
         try:
@@ -1415,7 +1428,6 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     notifications = body.get("notifications") or {}
     targets = check_targets(notifications, [t["url"] for t in sonarr_sync.notification_targets(previous["notifications"])])
     countries = [c for c in body.get("tmdb_countries") or [] if re.fullmatch(r"[A-Z]{2}", c)]
-    settings = check_settings(body.get("settings") or {}, previous["settings"])
     service_defaults = {}
     for service, levels in (body.get("service_defaults") or {}).items():
         service_specs = check_service(service, known, "the service defaults")
@@ -5063,8 +5075,9 @@ PART_NUMBER = re.compile(
 
 def plain_title(text: str) -> str:
     """A title to compare: no accents, case, punctuation or "(1/2)"; TVDB's part "(2)" as the services write it, "part 2"
-    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X")."""
-    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X").
+    "&" is "and", as 10 writes Sonarr's "Bronte & Billy"."""
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower().replace("&", " and ")
     text = re.sub(r"\(\s*(\d{1,2})\s*\)\s*$", r" part \1", re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", "", text).rstrip())
     text = COMPOUND_PART.sub(lambda m: f"part {TENS_WORDS[m[1]] + NUMBER_WORDS.index(m[2]) + 1}", text)
     text = re.sub(r"[^a-z0-9]+", " ", text).strip()
@@ -5077,15 +5090,14 @@ GENERIC_TITLE = re.compile(r"(tba|tbd|tbc|episode|episodio|folge|aflevering|emis
 def usable_title(text: str | None) -> str:
     """A title worth comparing, plain; "" for none, a placeholder ("TBA", "Episode 3") or one written mostly
     in another alphabet (TMDB's Japanese title of an anime, before its translations). An episode number
-    ahead of the name goes (Molotov's "E6 Franck Dubosc", TVDB's "PAGE 14 Donjon" for Netflix's "Donjon")."""
+    ahead of the name goes (Molotov's "E6 Franck Dubosc", TVDB's "PAGE 14 Donjon" for Netflix's "Donjon", 10's
+    "S1 Ep. 1 - Bronte and Billy")."""
     letters = [c for c in text or "" if c.isalpha()]
     latin = sum(unicodedata.normalize("NFKD", c).encode("ascii", "ignore").isalpha() for c in letters)
     if letters and latin * 2 < len(letters):  # another alphabet: "修行DEディナー" is not a title "de"
         return ""
-    plain = plain_title(text or "")
-    if GENERIC_TITLE.fullmatch(plain):
-        return ""
-    return re.sub(r"^(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain)
+    plain = re.sub(r"^(s\d+ ?)?(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain_title(text or ""))
+    return "" if GENERIC_TITLE.fullmatch(plain) else plain  # after the number: "S1 Ep. 1 - TBA" is a placeholder too
 
 
 PART_MARKER = re.compile(r"\(\s*\d+\s*/\s*\d+\s*\)")  # "(1 / 2)": a part of an episode, its slash joins no stories
