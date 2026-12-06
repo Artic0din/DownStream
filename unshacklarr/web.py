@@ -3431,7 +3431,7 @@ async def cdm_action(request):
                     content = base64.b64decode(str(body.get("data") or ""), validate=True)
                 except ValueError:
                     raise cdm.CdmError("The file did not arrive whole: pick it again") from None
-                cdm.add(wvds, prds, str(body.get("filename") or ""), content)
+                cdm.add(conf, wvds, prds, str(body.get("filename") or ""), content)
             elif action == "delete":
                 cdm.delete(conf, wvds, prds, str(body.get("name") or ""), str(body.get("kind") or ""), folder=folder)
             elif action == "remote-save":
