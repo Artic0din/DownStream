@@ -6876,7 +6876,7 @@ def upgrade_item(serie: dict, ladder: dict, e: dict, track: dict, step: int, bes
     return {"episodeId": e["id"], "tvdbId": serie["tvdbId"], "series": serie["title"], "ladder": ladder["name"],
             "sxxeyy": f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}", "title": e.get("title"),
             "file": label, "group": track.get("group"), "fileStep": step + 1 if step < len(ladder["steps"]) else None,
-            "better": sonarr_sync.track_label(have), "betterStep": number}
+            "better": sonarr_sync.track_label(have), "betterStep": number, "episodeFileId": e.get("episodeFileId")}
 
 
 def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
@@ -6925,8 +6925,8 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             if keep_days and hit and hit.get("file") == e.get("episodeFileId") and hit.get("groups", "") == w[4].get("ours", "") \
                     and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days)):
                 upgrade_scan["done"] += 1  # answered lately, for this very file: not asked again
-                if hit.get("item"):
-                    found.append({**hit["item"], "file": file_label(w[4])})  # labelled as the file is labelled now
+                if hit.get("item"):  # labelled as the file is labelled now, and for this very file
+                    found.append({**hit["item"], "file": file_label(w[4]), "episodeFileId": e.get("episodeFileId")})
             else:
                 ask.setdefault((w[0]["id"], w[1]["service"], str(w[1].get("title"))), []).append(w)  # per series, service and page: one listing
         for chunks in ask.values():
@@ -7240,7 +7240,8 @@ async def library_test(request):
 
 async def upgrades(request):
     """Activity, Upgrades: the last check's finds, and the check going on; another Sonarr's with ?sonarr=."""
-    name = (sonarr_named(request.query.get("sonarr", "")) or {}).get("name", "")
+    inst = sonarr_named(request.query.get("sonarr", ""))
+    name = (inst or {}).get("name", "")
     last = await asyncio.to_thread(read_json, upgrades_file(name), {})
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
     # replaced since the check: gone from the list; being replaced now: said so
@@ -7248,9 +7249,22 @@ async def upgrades(request):
     done = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "downloaded" and (c.get("ended") or "") > (last.get("checked") or "")}
     busy = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "running"}
     items = [{**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy} for i in last.get("items") or [] if (i["tvdbId"], i["sxxeyy"]) not in done]
-    if (tvdb := request.query.get("tvdb", "")).isascii() and tvdb.isdigit():  # a series' Episodes: its finds only, and
-        tvdb = int(tvdb)                                                       # whether the check covered it at all
-        return web.json_response({"items": [i for i in items if i["tvdbId"] == tvdb],
+    tvdb = request.query.get("tvdb", "")
+    if one := tvdb.isascii() and tvdb.isdigit():  # a series' Episodes: its finds only
+        items = [i for i in items if i["tvdbId"] == int(tvdb)]
+    if ids := [i["episodeId"] for i in items if i.get("episodeFileId")]:  # a find made before the file id was kept: as before
+        per = sonarr_sync.SONARR_IDS_PER_REQUEST
+        ask = lambda: [e for k in range(0, len(ids), per) for e in sonarr_sync.sonarr_get("episode", episodeIds=ids[k:k + per])]  # noqa: E731
+        try:  # another file in Sonarr now (imported by itself, or none): the find was for the one before
+            files = {e["id"]: e.get("episodeFileId") for e in await asyncio.to_thread(on_sonarr, inst, ask)}
+            items = [i for i in items if not i.get("episodeFileId") or files.get(i["episodeId"]) == i["episodeFileId"]]
+        except requests.RequestException:  # Sonarr not reached: the finds as they are, not no list
+            # shortcut: Sonarr refuses the whole ask when one of its episodes is gone (a series deleted), so those finds
+            # show as before until the next check drops them; ask per series if that turns up
+            pass
+    if one:  # and whether the check covered it at all
+        tvdb = int(tvdb)
+        return web.json_response({"items": items,
                                   "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {})})
     return web.json_response({"scan": {**{k: v for k, v in upgrade_scan.items() if k != "stop"}, "stopping": upgrade_scan["running"] and upgrade_scan["stop"]},
                               "checked": last.get("checked"), "items": items, "stopped": bool(last.get("stopped")),

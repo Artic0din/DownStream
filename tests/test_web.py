@@ -8151,6 +8151,65 @@ def test_a_replaced_episode_leaves_upgrades_for_good_and_a_check_asked_while_one
     assert _raises(lambda: asyncio.run(web.upgrades_action(Req())), web.web.HTTPConflict)
 
 
+def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
+    # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
+    # Replace would download over that new file
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: X, title: t, ladder: L}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [{"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+                                                         {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "Show"}})
+    eps = [{"id": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": 70,
+            "episodeFile": {"id": 70, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}}}]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: eps)
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {"service": "X", "title_id": "t", "wanted": [wanted]})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    monkeypatch.setattr(sync, "list_tracks", lambda *a: [{"title": {"season": 1, "number": 1}, "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}]}])
+    web.scan_upgrades()
+    assert [i["episodeFileId"] for i in web.read_json(web.upgrades_file(""), {})["items"]] == [70]  # the file it was checked against
+    seen = web.read_json(web.upgrades_seen_file(""), {})
+    del seen["1"]["item"]["episodeFileId"]  # an answer kept from before: its find gets the file id back when reused
+    web.write_atomic(web.upgrades_seen_file(""), json.dumps(seen))
+    monkeypatch.setattr(sync, "list_tracks", lambda *a: pytest.fail("a kept answer is not asked again"))
+    web.scan_upgrades()
+    assert [i["episodeFileId"] for i in web.read_json(web.upgrades_file(""), {})["items"]] == [70]
+
+    found = {"episodeId": 1, "tvdbId": 1, "sxxeyy": "S01E01", "episodeFileId": 70}
+    changed = {"episodeId": 2, "tvdbId": 1, "sxxeyy": "S01E02", "episodeFileId": 71}
+    deleted = {"episodeId": 3, "tvdbId": 2, "sxxeyy": "S01E01", "episodeFileId": 72}
+    legacy = {"episodeId": 4, "tvdbId": 2, "sxxeyy": "S01E02"}  # found before the file id was kept: listed until the next check
+    items = [found, changed, deleted, legacy]
+    for name in ("", "sonarr-4k"):
+        web.write_atomic(web.upgrades_file(name), json.dumps({"checked": "2026-10-08T00:55:36+00:00", "items": items}))
+    monkeypatch.setattr(sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k", "quality_ladder": "4K"}})
+    files_now = {1: 70, 2: 81, 3: 0, 4: 90}  # S01E02 replaced by Sonarr itself, the other series' S01E01 deleted
+    asked = []
+
+    def sonarr_get(path, **p):
+        asked.append((path, (sync.instance() or {}).get("name", ""), list(p["episodeIds"])))
+        return [{"id": i, "hasFile": bool(files_now[i]), "episodeFileId": files_now[i]} for i in p["episodeIds"]]
+    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+    listed = lambda **q: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query=q))).text)  # noqa: E731
+    assert listed()["items"] == [{**found, "running": False}, {**legacy, "running": False}]
+    assert listed(sonarr="sonarr-4k")["items"] == [{**found, "running": False}, {**legacy, "running": False}]
+    assert listed(tvdb="1") == {"items": [{**found, "running": False}], "scanned": False}
+    assert listed(tvdb="2", sonarr="sonarr-4k") == {"items": [{**legacy, "running": False}], "scanned": False}
+    assert asked == [("episode", "", [1, 2, 3]), ("episode", "sonarr-4k", [1, 2, 3]), ("episode", "", [1, 2]), ("episode", "sonarr-4k", [3])]
+
+    def down(path, **p):
+        raise web.requests.ConnectionError("Connection refused")
+    monkeypatch.setattr(sync, "sonarr_get", down)
+    assert listed()["items"] == [{**i, "running": False} for i in items]  # Sonarr not reached: the finds as they were
+    assert listed(tvdb="2", sonarr="sonarr-4k") == {"items": [{**deleted, "running": False}, {**legacy, "running": False}], "scanned": False}
+
+
 def test_an_upgrades_check_with_serve_down_keeps_its_finds_and_is_tried_again(tmp_path, monkeypatch):
     # a check while unshackle serve is down: the episode's last find stays listed, the check isn't dated (the
     # scheduled one tries again at the next hourly look), and a series set up since stays waiting for its own
