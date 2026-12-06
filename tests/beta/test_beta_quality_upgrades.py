@@ -175,6 +175,14 @@ def test_quality_lists_services_series_and_release_groups(downstream, tmp_path, 
     expect(page.get_by_role("link", name=re.compile(r"^Archival "))).to_contain_text("1 Series")
 
 
+def test_a_group_set_in_downstream_names_no_screen_the_beta_lacks(downstream, tmp_path, page):
+    config = upgradable(tmp_path)
+    config["defaults"] = {"--tag": "NTb"}  # an install from before the beta: its group tag, for every series
+    opened(downstream, tmp_path, page, "settings/quality", config)
+    expect(on_screen(page, "NTb")).to_be_visible()
+    expect(on_screen(page, "Download options")).to_have_count(0)
+
+
 def test_upgrades_says_what_it_did_not_check_and_why(downstream, tmp_path, page):
     config = upgradable(tmp_path)
     config["settings"]["quality_ladder"] = ""

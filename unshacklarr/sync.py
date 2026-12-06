@@ -3681,10 +3681,10 @@ def release_group_of(show: dict, config: dict) -> tuple[str, str]:
     """The release group the series' downloads carry, and where it is set: the Group Tag of its download options
     (series, then service, then every series), else the tag under dl: in its Unshackle's unshackle.yaml. ("", "") when
     none is set or its Unshackle can't be asked. serve's /api/config does not report unshackle.yaml's own tag: (nor its
-    tag_rules), so a group set only there is not seen: set it in Download options."""
+    tag_rules), so a group set only there is not seen. Set in DownStream, its place is "": the beta has no screen for it."""
     dl = stacked(show, config)[0]
     if tag := str(dl.get("--tag") or dl.get("tag") or "").strip():  # saved by its flag, as the page adds it
-        return tag, "Download options"
+        return tag, ""
     try:
         backend = backend_for(show["service"], config)
         tag = str(options.from_dl_config(backend.dl_config(), show["service"]).get("tag") or "").strip()
