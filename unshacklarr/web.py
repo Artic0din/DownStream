@@ -3435,7 +3435,7 @@ async def cdm_action(request):
     except web.HTTPRequestEntityTooLarge:
         if action != "add":
             raise
-        raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, text=cdm.TOO_LARGE) from None
+        raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, request.content_length or 0, text=cdm.TOO_LARGE) from None
     folder = body["folder"] if "folder" in body else None
 
     def mutate() -> tuple[cdm.CdmRoute, dict] | None:
