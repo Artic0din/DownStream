@@ -5963,8 +5963,10 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
-    # the page holds a proxy's credentials masked: the saved series' are put back, as on save
-    real_series(show, read_config()["series"].get(int(body["tvdbId"])) if body.get("tvdbId") else None, {})
+    # the page holds a proxy's credentials masked: the saved series' are put back, as on save. Test this series names it
+    # by savedTvdbId alone: a tvdbId also keeps the listing and searches the other services
+    saved = body.get("tvdbId") or body.get("savedTvdbId")
+    real_series(show, read_config()["series"].get(int(saved)) if saved else None, {})
     show = {**show, "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()}}
     inst = None
     try:

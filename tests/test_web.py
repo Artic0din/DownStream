@@ -4246,6 +4246,58 @@ def test_checking_a_series_asks_through_its_proxy_with_the_saved_credentials(tmp
         assert status == 400 and "Type the proxy's credentials of --proxy again" in text
 
 
+# The series dialog's real "Test this series" click, its request caught: argv is the script, the series and its settings.
+TEST_THIS_SERIES = r"""
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8"), s = JSON.parse(process.argv[2]), conf = JSON.parse(process.argv[3]);
+const sent = [], node = () => ({ setAttribute() {}, removeAttribute() {}, replaceChildren() {} });
+const ctx = { probeSeq: 0, current: s, S: { config: { series: { [s.tvdbId]: conf } } }, $: node, loading: (t) => t, slowHint: () => 0,
+  clearTimeout() {}, svcName: (t) => t, api: (path, opts) => { sent.push({ path, body: JSON.parse(opts.body) }); return new Promise(() => {}); } };
+vm.createContext(ctx);
+vm.runInContext(src.match(/\$\("#d-probe"\)\.onclick = (async \(\) => \{[\s\S]*?\n\});/)[1], ctx)();
+console.log(JSON.stringify(sent));
+"""
+
+
+def test_testing_a_series_asks_through_its_proxy_with_the_saved_credentials_and_saves_nothing(tmp_path, monkeypatch):
+    # #552: Test this series sends the series' settings as the page holds them, its proxy's credentials masked; the
+    # saved ones are put back without keeping the listing or searching other services, as Check does
+    import shutil
+    import subprocess
+    from aiohttp.test_utils import TestClient, TestServer
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    web = reloaded_web(tmp_path, monkeypatch)
+    proxy = "http://user:pw456@proxy.example.com:8080"
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+                      "series": {7: {"service": "X", "title": "show-1", "options": {"--proxy": proxy}}}})
+    saved = web.read_config()
+    asked, searched = [], []
+    monkeypatch.setattr(web.UNSHACKLE, "call", lambda method, path, **k: asked.append((path, k.get("json"))) or
+                        {"titles": [], "services": [{"tag": "X", "cli_params": []}], "config": {}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: [] if path == "episode" else {})
+    monkeypatch.setattr(web, "seasons_elsewhere", lambda *a: searched.append(a) or {})
+    shown = web.public_config(saved)["series"][7]  # as the page holds it
+    click = subprocess.run(["node", "-e", TEST_THIS_SERIES, "--", str(STATIC / "js" / "settings-services.js"),
+                            json.dumps({"tvdbId": 7, "id": 70, "title": "Show"}), json.dumps(shown)], capture_output=True, text=True)
+    assert click.returncode == 0, click.stderr
+    [sent] = json.loads(click.stdout)
+    assert sent["path"] == "/api/probe"
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            r = await client.post("/api/probe", json=sent["body"], headers=page)
+            return r.status, await r.text()
+
+    status, text = asyncio.run(go())
+    assert status == 200, text
+    assert [body["proxy"] for path, body in asked if path == "/api/list-titles"] == [proxy]
+    assert "pw456" not in text and "pw456" not in click.stdout
+    assert searched == [] and not web.SERVICE_LISTS.exists() and web.read_config() == saved
+
+
 def test_a_new_password_or_logging_out_others_forgets_every_push_device(tmp_path, monkeypatch):
     import asyncio
     from aiohttp.test_utils import TestClient, TestServer
