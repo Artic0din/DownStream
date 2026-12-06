@@ -4561,7 +4561,10 @@ def test_check_and_test_this_series_find_a_renamed_sonarrs_saved_proxy_credentia
 @pytest.mark.parametrize("change,got", [
     (None, [{"sonarr-a": "http://u:pwA@p:2", "sonarr-b": "http://u:pwB@p:2"}]),  # both kept their names: as before
     ({"name": "sonarr-a"}, []),  # sonarr-a removed as sonarr-b took its name, or its address: asked again, as on Save
-    ({"url": "http://a:8989"}, [])])
+    ({"url": "http://a:8989"}, []),
+    # an address no Sonarr has picks none: the name alone counts, as with no list sent
+    ({"url": "http://elsewhere:8989"}, [{"sonarr-b": "http://u:pwB@p:2"}]),
+    ({"name": "sonarr-c", "url": "http://elsewhere:8989"}, [])])
 def test_checking_a_series_never_puts_back_another_sonarrs_proxy_credentials(tmp_path, monkeypatch, change, got):
     web = reloaded_web(tmp_path, monkeypatch)
     config = web.read_config()
