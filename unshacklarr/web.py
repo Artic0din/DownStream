@@ -6985,6 +6985,8 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             before = last if only else {}
             if only:  # the checked series replace their own finds; the rest, and when it was checked, stay
                 found = [i for i in before.get("items") or [] if i.get("tvdbId") not in only] + found
+            elif failed:  # a full check a service failed keeps the last date below: what it found is dated by this check
+                found = [{**i, "checked": now.isoformat()} for i in found]
             got = {i.get("episodeId") for i in found}
             # a find kept as its service failed keeps the date of the check that made it: Upgrades judges it by that
             dated = last.get("series_checked") or {}
