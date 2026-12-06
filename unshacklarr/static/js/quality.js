@@ -76,7 +76,7 @@ function quality(C, groups) {
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
       <div class="ser-ctl">${inline(`Ladder for ${s.title}`, choices(`Same as ${svc(u.service)}`), u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
       type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
-  const groupRows = groups.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div><div class="s">${esc(g.where)}</div>
+  const groupRows = groups.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div>${g.where ? `<div class="s">${esc(g.where)}</div>` : ''}
     <div class="s clamp2">${esc(g.series.map(title).join(', '))}</div></div><span class="trail num">${g.series.length}</span></div>`).join('')
     + (groups.none.length ? `<div class="cell"><div><div class="t">No Group</div><div class="s clamp2">${esc(groups.none.map(title).join(', '))}</div></div>
     <span class="trail num">${groups.none.length}</span></div>` : '');

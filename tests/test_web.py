@@ -4671,7 +4671,7 @@ def test_upgrades_find_the_files_a_service_has_on_an_earlier_step(tmp_path, monk
     web.scan_upgrades()
     assert len(asked) == asked_before  # no group set anywhere (nor in an Unshackle): the switch changes nothing
     config["defaults"] = {"--tag": "Unshackle"}  # Download options, Group Tag, for every series
-    assert sync.release_group_of(config["series"][1], config) == ("Unshackle", "Download options")
+    assert sync.release_group_of(config["series"][1], config) == ("Unshackle", "")
     web.scan_upgrades()
     assert asked[-1] == ["S01E01", "S01E03"]  # S01E02 is ours on step 1; the rule changed, so nothing kept is reused
     found = web.read_json(web.UPGRADES_FILE, {})["items"]
@@ -4683,7 +4683,7 @@ def test_upgrades_find_the_files_a_service_has_on_an_earlier_step(tmp_path, monk
     assert [i["sxxeyy"] for i in web.read_json(web.UPGRADES_FILE, {})["items"]] == ["S01E01", "S01E03", "S01E02"]
     monkeypatch.setattr(web, "read_config", lambda: config)
     groups = asyncio.run(web.upgrade_groups(None))
-    assert json.loads(groups.text) == {"groups": [{"group": "Unshackle", "where": "Download options", "series": [1, 2]}], "none": []}
+    assert json.loads(groups.text) == {"groups": [{"group": "Unshackle", "where": "", "series": [1, 2]}], "none": []}
 
 
 def test_automatic_backups_are_kept_listed_and_restore_a_new_install(tmp_path, monkeypatch):
