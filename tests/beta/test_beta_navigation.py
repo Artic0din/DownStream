@@ -139,6 +139,23 @@ def test_a_count_asked_for_while_one_is_out_is_asked_again(downstream, tmp_path,
     expect(place(screen, "Downloads")).to_have_accessible_name("Downloads, 2 need you")
 
 
+def test_an_episode_queued_elsewhere_is_counted_at_once(downstream, tmp_path, page: Page):
+    """The live stream's mark of the queue changed alone, within 5 s of the last count: counted again all the same."""
+    page.set_viewport_size({"width": 1280, "height": 800})  # the sidebar: where a plain count shows
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    live, counts = [], {"running": 0, "queued": 0, "approvals": [], "audio_questions": 0}
+    page.route(re.compile(r"/api/runs/live$"), lambda route: live.append(route))
+    page.route(re.compile(r"/api/counts$"), lambda route: route.fulfill(json=counts))
+    page.goto(f"{server.url}/#/settings")
+    until(page, lambda: live)
+    live[0].fulfill(status=200, content_type="text/event-stream", body="retry: 100\n\ndata: []\n\n")  # back 0.1 s on
+    until(page, lambda: len(live) > 1)
+    counts["queued"] = 1  # queued in another tab
+    live[1].fulfill(status=200, content_type="text/event-stream", body="retry: 600000\n\nid: 1\ndata: []\n\n")
+    expect(place(page, "Downloads")).to_have_accessible_name("Downloads, 1")
+
+
 def test_a_count_answered_after_signing_out_leaves_the_counts_to_the_next_sign_in(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)

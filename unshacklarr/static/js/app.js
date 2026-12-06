@@ -331,25 +331,25 @@ export const banner = (cls, icon, title, text = '', action = '') => `<div class=
 export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
 
 /* ---------- Live downloads: one stream, from entering the app to signing in again ---------- */
-let stream = null, runs = null;  // the downloads going on, as the stream last sent them
+let stream = null, runs = null, queue = '';  // the downloads going on, as the stream last sent them, and its mark of the queue
 const watchers = new Set();
 
-// fn(cards) as soon as the downloads going on are known, then on each change: the running ones (the queue is not
-// among them), a question waiting in a card's prompt. Returns the call that stops it; signing out stops them all.
+// fn(cards, queue) as soon as the downloads going on are known, then on each change: the running ones (the queue is not
+// among them: queue changes with it), a question waiting in a card's prompt. Returns the call that stops it; signing out stops them all.
 export function live(fn) {
   watchers.add(fn);
-  if (runs) fn(runs);
+  if (runs) fn(runs, queue);
   return () => watchers.delete(fn);
 }
 
 function watch() {
   const mine = stream = new EventSource('/api/runs/live');
   mine.onmessage = e => {
-    const before = runs?.map(card => card.id).join();
-    runs = JSON.parse(e.data);
-    if (runs.map(card => card.id).join() !== before || Date.now() - askedAt > 5000) ask();
+    const before = runs?.map(card => card.id).join(), was = queue;
+    runs = JSON.parse(e.data), queue = e.lastEventId;  // the message's id: web.py runs_live
+    if (runs.map(card => card.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
     counts();
-    watchers.forEach(fn => fn(runs));
+    watchers.forEach(fn => fn(runs, queue));
   };
   // The browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended):
   // a call finds which. An ended session goes to sign-in there; anything else, the stream is tried again.

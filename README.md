@@ -668,9 +668,10 @@ It imports what it shares from `app`:
   A section that is a list (`tmdb_countries`) takes the whole new list.
   It resolves to the config as saved, its `versions` included, for the next save.
   A refusal throws the server's words; `status` 409 means the unit changed elsewhere and the page needs a reload.
-- `live(fn)` calls `fn(cards)` with the downloads running now, at once when known and on every change, and returns the function that stops it.
+- `live(fn)` calls `fn(cards, queue)` with the downloads running now, at once when known and on every change, and returns the function that stops it.
   A card that waits for an answer has a `prompt`: `{ id, text, service, run }`.
   The queue and approvals are not among them: `/api/busy` has those.
+  `queue` is a mark that changes whenever an episode joins or leaves the queue, the stream's message id, so a screen knows when to read it again.
   One stream (`/api/runs/live`) serves every listener and the navigation's badges; signing out closes it.
   The Downloads badge counts the questions and approvals waiting and the audio questions `/api/counts` reports;
   the Services badge counts the services in use whose sign-in needs the user.

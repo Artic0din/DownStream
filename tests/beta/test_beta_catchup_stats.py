@@ -117,10 +117,12 @@ def stream(page: Page) -> list[Route]:
     return routes
 
 
-def sse(*sends: list, retry: int = 600000) -> dict:
-    """The stream's answer, a message for each send, then quiet until it is asked again after retry ms."""
+def sse(*sends: list, retry: int = 600000, mark: str | None = None) -> dict:
+    """The stream's answer, a message for each send (with the queue's mark, its id, when given), then quiet until it is
+    asked again after retry ms."""
+    head = "" if mark is None else f"id: {mark}\n"
     return {"status": 200, "content_type": "text/event-stream",
-            "body": f"retry: {retry}\n\n" + "".join(f"data: {json.dumps(send)}\n\n" for send in sends)}
+            "body": f"retry: {retry}\n\n" + "".join(f"{head}data: {json.dumps(send)}\n\n" for send in sends)}
 
 
 def until(page: Page, check) -> None:
@@ -265,6 +267,32 @@ def test_catch_up_offers_again_an_episode_it_saw_queued_once_taken_out_of_the_qu
     expect(tick(page, "Episode 4")).to_have_count(0)
     queue.clear()  # taken out of the queue; the live downloads still list only the other one
     expect(tick(page, "Episode 4")).to_be_visible(timeout=8000)  # two reads of the queue without it, 3 s apart
+
+
+def test_catch_up_hides_an_episode_queued_in_another_tab_behind_a_download_going_on(downstream, tmp_path, page):
+    elsewhere: list = []
+    reads: list = []
+    page.route(re.compile(r"/api/runs\?live=1$"), lambda route: (reads.append(1), route.fulfill(json=elsewhere)))
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    expect(tick(page, "Episode 4")).to_be_visible()
+    live[0].fulfill(**sse([run(1001)], retry=100))  # another download going on; the stream back 0.1 s after it ends
+    until(page, lambda: len(reads) >= 2 and len(live) > 1)  # the queue read with it, still empty, and the stream again
+    elsewhere.append(card(1004, "waiting"))  # queued in another tab, behind it
+    live[1].fulfill(**sse([run(1001)], mark="1"))  # the same download; only the queue's mark changed (web.py runs_live)
+    expect(tick(page, "Episode 4")).to_have_count(0)
+
+
+def test_catch_up_reads_the_queue_again_when_the_read_its_mark_asked_for_fails(downstream, tmp_path, page):
+    answers = [{"json": []}]
+    queue(page, answers)
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    until(page, lambda: not answers)
+    expect(tick(page, "Episode 4")).to_be_visible()
+    answers += [{"status": 500}, {"json": [card(1004, "waiting")]}]  # queued in another tab; the first read of it fails
+    live[0].fulfill(**sse([], mark="1"))  # nothing else going on: no card known to wait
+    expect(tick(page, "Episode 4")).to_have_count(0, timeout=8000)  # read again 3 s on
 
 
 def queue(page: Page, answers: list) -> list[Route]:
