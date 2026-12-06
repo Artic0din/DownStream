@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Generator
@@ -125,9 +126,11 @@ class HMAX(Service):
             # Bare free text is kept for search(); get_titles fails closed on it.
             self.content_type, self.content_id = "query", title
         self.device_id = str(uuid.uuid4())
+        self._cdm_owner = ctx.obj
         cdm = getattr(ctx.obj, "cdm", None)
         self.drm_system = "playready" if is_playready_cdm(cdm) else "widevine"
         self.playready_security_level = playready_max_security_level(cdm)
+        self._license_url_lock = threading.Lock()
         self._api_headers: dict[str, str] = {}
         self._paired = False
         self._paired_token: str | None = None
@@ -938,6 +941,10 @@ class HMAX(Service):
         schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
         scheme = require_object(schemes.get(self.drm_system), f"{self.drm_system} DRM scheme")
         license_url = self.https_url(scheme.get("licenseUrl"), "licence")
+        license_urls: dict[str, str] = {self.drm_system: license_url}
+        if self.drm_system == "playready":
+            license_urls[f"playready:{self.playready_security_level}"] = license_url
+        title_data["hmax_license_urls"] = license_urls
         # The primary manifest, because HBO Max's fallback manifest caps streams at 720p AVC.
         manifest = require_object(playback.get("manifest"), "playback manifest")
         manifest_url = self.https_url(manifest.get("url"), "manifest")
@@ -956,17 +963,40 @@ class HMAX(Service):
             raise ValueError(f"HBO Max returned an invalid DASH manifest ({invalid_manifest.__name__})")
         for track in tracks:
             track.data["hmax_license_url"] = license_url
+            track.data["hmax_license_urls"] = license_urls
+            track.data["hmax_edit_id"] = edit_id
         return tracks
 
-    def _playback_body(self, edit_id: str) -> JsonObject:
+    def _playback_license_url(
+        self, edit_id: str, drm_system: str, *, playready_security_level: str | None = None
+    ) -> str:
+        # Live verification showed HBO Max returns only one DRM scheme per playback
+        # response even when both are listed, so --all-drm fetches the second system separately.
+        response = self._authenticated_request(
+            "POST",
+            self.endpoint("playback"),
+            json_factory=lambda: self._playback_body(
+                edit_id, drm_system=drm_system, playready_security_level=playready_security_level
+            ),
+        )
+        raise_for_status(response, "playback request")
+        playback = require_object(response.json(), "playback response")
+        schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
+        scheme = require_object(schemes.get(drm_system), f"{drm_system} DRM scheme")
+        return self.https_url(scheme.get("licenseUrl"), "licence")
+
+    def _playback_body(
+        self, edit_id: str, *, drm_system: str | None = None, playready_security_level: str | None = None
+    ) -> JsonObject:
         device = require_object(
             require_object(self.config.get("device"), "device configuration").get("playback"), "playback device"
         )
         width = require_integer(device.get("width"), "device width")
         height = require_integer(device.get("height"), "device height")
-        drm_module: JsonObject = {"drmKeySystem": self.drm_system}
-        if self.drm_system == "playready":
-            drm_module["maxSecurityLevel"] = self.playready_security_level
+        target_drm = drm_system or self.drm_system
+        drm_module: JsonObject = {"drmKeySystem": target_drm}
+        if target_drm == "playready":
+            drm_module["maxSecurityLevel"] = playready_security_level or self.playready_security_level
 
         return {
             "appBundle": require_string(device.get("app_bundle"), "application bundle"),
@@ -1057,14 +1087,77 @@ class HMAX(Service):
         }
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        return self._license(challenge, track, "application/octet-stream")
+        return self._license(challenge, track, "application/octet-stream", title=title, drm_system="widevine")
 
     def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        return self._license(challenge, track, "text/xml; charset=utf-8")
+        return self._license(challenge, track, "text/xml; charset=utf-8", title=title, drm_system="playready")
 
-    def _license(self, challenge: bytes, track: AnyTrack, content_type: str) -> bytes:
+    def _playready_security_level_for(self, track: AnyTrack) -> str:
+        cdm_owner = getattr(self, "_cdm_owner", None)
+        cdm_for = getattr(cdm_owner, "cdm_for", None)
+        selected_cdm: object | None = None
+        if callable(cdm_for):
+            track_height = getattr(track, "height", None)
+            quality = track_height if isinstance(track_height, int) and not isinstance(track_height, bool) else None
+            selected_cdm = cdm_for("playready", quality)
+        if selected_cdm is None:
+            current_cdm = getattr(cdm_owner, "cdm", None)
+            if is_playready_cdm(current_cdm):
+                selected_cdm = current_cdm
+        if selected_cdm is not None:
+            return playready_max_security_level(selected_cdm)
+        return self.playready_security_level
+
+    def _resolve_license_url(
+        self, title: Title_T | None, track: AnyTrack, track_data: JsonObject, drm_system: str | None
+    ) -> str:
+        raw_urls = track_data.get("hmax_license_urls")
+        if drm_system is not None and isinstance(raw_urls, dict):
+            playready_level = self._playready_security_level_for(track) if drm_system == "playready" else None
+            cache_key = f"playready:{playready_level}" if playready_level is not None else drm_system
+            lookup_keys = (cache_key, drm_system) if cache_key != drm_system and self.drm_system == "playready" and playready_level == self.playready_security_level else (cache_key,)
+            lock = self.__dict__.setdefault("_license_url_lock", threading.Lock())
+            with lock:
+                for key in lookup_keys:
+                    cached = raw_urls.get(key)
+                    if cached is not None:
+                        return self.https_url(cached, "licence")
+                title_data = getattr(title, "data", None)
+                if isinstance(title_data, dict):
+                    title_urls = title_data.get("hmax_license_urls")
+                    if isinstance(title_urls, dict):
+                        for key in lookup_keys:
+                            if title_urls.get(key) is not None:
+                                url = self.https_url(title_urls[key], "licence")
+                                raw_urls[cache_key] = url
+                                return url
+                edit_id = track_data.get("hmax_edit_id")
+                if edit_id is None and isinstance(title_data, dict):
+                    edit_id = title_data.get("edit_id")
+                url = self._playback_license_url(
+                    require_string(edit_id, "edit ID"),
+                    drm_system,
+                    playready_security_level=playready_level,
+                )
+                raw_urls[cache_key] = url
+                if isinstance(title_data, dict):
+                    title_urls = title_data.setdefault("hmax_license_urls", {})
+                    if isinstance(title_urls, dict):
+                        title_urls[cache_key] = url
+                return url
+        return self.https_url(track_data.get("hmax_license_url"), "licence")
+
+    def _license(
+        self,
+        challenge: bytes,
+        track: AnyTrack,
+        content_type: str,
+        *,
+        title: Title_T | None = None,
+        drm_system: str | None = None,
+    ) -> bytes:
         track_data = require_object(track.data, "track data")
-        license_url = self.https_url(track_data.get("hmax_license_url"), "licence")
+        license_url = self._resolve_license_url(title, track, track_data, drm_system)
         response = self._authenticated_request(
             "POST",
             license_url,

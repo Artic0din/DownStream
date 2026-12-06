@@ -1080,6 +1080,144 @@ def test_drm_hooks_forward_challenges_unchanged() -> None:
     ]
 
 
+def test_all_drm_fetches_second_scheme_license_url_once_and_caches() -> None:
+    playready_url = "https://license.example.test/playready"
+    widevine_url = "https://license.example.test/widevine"
+    playback_url = "https://api.example.test/playback"
+    playback_calls: list[dict[str, object]] = []
+
+    class RecordingSession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
+            self.calls.append((method, url))
+            if url == playback_url:
+                body = kwargs["json"]
+                assert isinstance(body, dict)
+                playback_calls.append(body)
+                return FakeResponse(
+                    payload={"drm": {"schemes": {"widevine": {"licenseUrl": widevine_url}}}}
+                )
+            if url == playready_url:
+                return FakeResponse(content=b"pr-license")
+            if url == widevine_url:
+                return FakeResponse(content=b"wv-license")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+    session = RecordingSession()
+    service = service_with("show/show-id", session)
+    service.drm_system = "playready"
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    license_urls = {"playready": playready_url}
+    title = SimpleNamespace(data={"edit_id": "edit-1", "hmax_license_urls": license_urls})
+    video_track = SimpleNamespace(
+        data={"hmax_license_url": playready_url, "hmax_license_urls": license_urls, "hmax_edit_id": "edit-1"}
+    )
+    audio_track = SimpleNamespace(
+        data={"hmax_license_url": playready_url, "hmax_license_urls": license_urls, "hmax_edit_id": "edit-1"}
+    )
+
+    assert service.get_playready_license(challenge=b"pr", title=title, track=video_track) == b"pr-license"
+    assert playback_calls == []
+
+    # Widevine licence during --all-drm fetches the Widevine playback URL once, not the PlayReady URL.
+    assert service.get_widevine_license(challenge=b"wv1", title=title, track=video_track) == b"wv-license"
+    assert service.get_widevine_license(challenge=b"wv2", title=title, track=audio_track) == b"wv-license"
+    assert len(playback_calls) == 1
+    cdms = playback_calls[0]["capabilities"]["contentProtection"]["contentDecryptionModules"]
+    assert cdms == [{"drmKeySystem": "widevine"}]
+    assert session.calls == [
+        ("POST", playready_url),
+        ("POST", playback_url),
+        ("POST", widevine_url),
+        ("POST", widevine_url),
+    ]
+
+
+def test_all_drm_raises_when_secondary_scheme_is_missing() -> None:
+    playback_url = "https://api.example.test/playback"
+    session = FakeSession({("POST", playback_url): FakeResponse(payload={"drm": {"schemes": {}}})})
+    service = service_with("show/show-id", session)
+    service.drm_system = "playready"
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    track = SimpleNamespace(
+        data={
+            "hmax_license_url": "https://license.example.test/playready",
+            "hmax_license_urls": {"playready": "https://license.example.test/playready"},
+            "hmax_edit_id": "edit-1",
+        }
+    )
+
+    with pytest.raises(ValueError, match="widevine DRM scheme"):
+        service.get_widevine_license(challenge=b"wv", title=SimpleNamespace(data={}), track=track)
+
+
+def test_all_drm_widevine_first_uses_selected_playready_cdm_security_level() -> None:
+    import threading
+
+    widevine_url = "https://license.example.test/widevine"
+    playready_url = "https://license.example.test/playready-sl150"
+    playback_url = "https://api.example.test/playback"
+    playback_calls: list[dict[str, object]] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingSession:
+        def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
+            if url == playback_url:
+                body = kwargs["json"]
+                assert isinstance(body, dict)
+                playback_calls.append(body)
+                entered.set()
+                assert release.wait(timeout=5)
+                return FakeResponse(
+                    payload={"drm": {"schemes": {"playready": {"licenseUrl": playready_url}}}}
+                )
+            if url == playready_url:
+                return FakeResponse(content=b"pr-sl150")
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+    sl150_cdm = SimpleNamespace(security_level=150)
+    service = service_with("show/show-id", BlockingSession())
+    service.drm_system = "widevine"
+    service.playready_security_level = "sl2000"
+    service._cdm_owner = SimpleNamespace(
+        cdm=SimpleNamespace(security_level=3),
+        cdm_for=lambda system, quality=None: sl150_cdm if system == "playready" else None,
+    )
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    license_urls = {"widevine": widevine_url}
+    title = SimpleNamespace(data={"edit_id": "edit-1", "hmax_license_urls": license_urls})
+    track_a = SimpleNamespace(
+        height=1080,
+        data={"hmax_license_url": widevine_url, "hmax_license_urls": license_urls, "hmax_edit_id": "edit-1"},
+    )
+    track_b = SimpleNamespace(
+        height=1080,
+        data={"hmax_license_url": widevine_url, "hmax_license_urls": license_urls, "hmax_edit_id": "edit-1"},
+    )
+
+    results: list[bytes] = []
+    t1 = threading.Thread(
+        target=lambda: results.append(service.get_playready_license(challenge=b"p1", title=title, track=track_a))
+    )
+    t2 = threading.Thread(
+        target=lambda: results.append(service.get_playready_license(challenge=b"p2", title=title, track=track_b))
+    )
+    t1.start()
+    assert entered.wait(timeout=5)
+    t2.start()
+    release.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert results == [b"pr-sl150", b"pr-sl150"]
+    assert len(playback_calls) == 1
+    cdms = playback_calls[0]["capabilities"]["contentProtection"]["contentDecryptionModules"]
+    assert cdms == [{"drmKeySystem": "playready", "maxSecurityLevel": "sl150"}]
+
+
 def test_get_chapters_maps_intro_and_credits_ranges() -> None:
     service = service_with("show/show-id", FakeSession({}))
     title = SimpleNamespace(

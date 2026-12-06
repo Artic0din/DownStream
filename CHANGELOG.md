@@ -79,6 +79,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed HBO Max `--all-drm` sending the secondary DRM system's licence challenge to the primary DRM system's licence URL by tracking per-DRM licence URLs and fetching the secondary scheme's playback URL on demand (#441).
 - Made HBO Max list every episode of a season with more than 100 episodes when it is the season the show page opens on, instead of stopping after the first page (#426).
 - Decoupled Amazon Prime Video sign-in redirect host detection from its Australia-only cookie domain list (recognising `amazon.com.au`, `amazon.com`, and `primevideo.com` `/ap/signin` redirects while title links outside `primevideo.com` and `amazon.com.au` remain refused), reconciled contradictory Paramount+ region notes in `[Unreleased]`, and fixed the drifted Netflix PlayReady cell in the README table with an automated convention check (#460).
 - Made an SBS On Demand series link for a title SBS does not carry fail with a message saying the series was not found, instead of an HTTP error showing the internal catalogue address (#452).
