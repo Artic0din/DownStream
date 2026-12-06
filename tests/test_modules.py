@@ -340,8 +340,8 @@ def test_cdm_devices_and_unshackle_yaml_are_edited_safely(tmp_path):
     os.chmod(conf, 0o664)
     wvds, prds = folders(conf)
     assert (wvds, prds) == (base / "WVDs", base / "PRDs")
-    add(wvds, prds, "old_l1.wvd", b"WVD\x02\x02\x01\x00" + b"k" * 40)
-    add(wvds, prds, "tv_sl3000.prd", b"PRD\x03" + b"k" * 40)
+    add(conf, wvds, prds, "old_l1.wvd", b"WVD\x02\x02\x01\x00" + b"k" * 40)
+    add(conf, wvds, prds, "tv_sl3000.prd", b"PRD\x03" + b"k" * 40)
     (prds / "folder_sl2000").mkdir()
     s = state(conf, wvds, prds)
     assert [(x["name"], x["kind"], x["level"], x["type"]) for x in s["devices"]] == [
@@ -367,7 +367,7 @@ def test_cdm_devices_and_unshackle_yaml_are_edited_safely(tmp_path):
             pass
     for bad in (("x.txt", b"WVD"), ("x.wvd", b"PRD"), ("../x.wvd", b"WVD"), ("old_l1.wvd", b"WVD")):
         try:
-            add(wvds, prds, *bad)
+            add(conf, wvds, prds, *bad)
             raise AssertionError(bad)
         except CdmError:
             pass
@@ -423,7 +423,7 @@ def test_cdm_devices_and_unshackle_yaml_are_edited_safely(tmp_path):
 def test_a_one_line_cdm_mapping_is_never_cut_down_to_one_service(tmp_path):
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = folders(conf)
-    add(wvds, prds, "l3.wvd", b"WVD\x02\x02\x03\x00" + b"k" * 40)
+    add(conf, wvds, prds, "l3.wvd", b"WVD\x02\x02\x03\x00" + b"k" * 40)
     for line in ("cdm: {default: l3, AMZN: l3}\n", "cdm: {default: l3, AMZN: l3, NF: l3}\n"):
         conf.write_text("# mine\n" + line + "dl:\n  sub_format: srt\n")
         before = conf.read_text()
@@ -550,7 +550,7 @@ def test_a_local_serve_gets_its_socket_and_key_without_the_command_line(tmp_path
     (pkg / "__main__.py").write_text(
         "import os, sys, json\nfrom aiohttp import web\nfrom unshackle.core.config import config\n"
         "def main(argv):\n"
-        "    seen = {'argv': sys.argv, 'key': config.serve['api_secret'], 'env': [k for k in os.environ if k.startswith('UNSHACKLARR')],\n"
+        "    seen = {'argv': sys.argv, 'key': config.serve['api_secret'], 'env': [k for k in os.environ if k.startswith('UNSHACKLARR_SERVE')],\n"
         "            'users': config.serve.get('users')}\n"
         "    app = web.Application()\n"
         "    app.router.add_get('/api/health', lambda r: web.json_response(seen) if r.headers.get('X-Secret-Key') == seen['key'] else web.json_response({'status': 401}, status=401))\n"
@@ -1916,9 +1916,9 @@ def test_cookie_fractional_json_expiry_with_unicode_escape(tmp_path):
 def cdm_routes(tmp_path):
     conf = tmp_path / "unshackle.yaml"
     wvds, prds = folders(conf)
-    add(wvds, prds, "old.wvd", b"WVD")
-    add(wvds, prds, "new.wvd", b"WVD")
-    add(wvds, prds, "tv.prd", b"PRD")
+    add(conf, wvds, prds, "old.wvd", b"WVD")
+    add(conf, wvds, prds, "new.wvd", b"WVD")
+    add(conf, wvds, prds, "tv.prd", b"PRD")
     (prds / "tv_folder").mkdir()
     conf.write_text(
         "# my settings\n"
@@ -2242,7 +2242,7 @@ def test_new_cdm_route_keeps_crlf_and_quotes_yaml_like_names(cdm_routes):
     from unshacklarr import cdm
 
     conf, wvds, prds = cdm_routes
-    add(wvds, prds, "yes.wvd", b"WVD")
+    add(conf, wvds, prds, "yes.wvd", b"WVD")
     original = b"# config\r\ncdm:\r\n  default: old  # default\r\n\r\n# downloads\r\ndl: {}\r\n"
     conf.write_bytes(original)
     assert cdm.set_route(*cdm_routes, "ON", widevine="yes") == cdm.get_route(*cdm_routes, "ON")
@@ -2255,9 +2255,10 @@ def test_cdm_route_remote_classification_and_name_resolution(cdm_routes):
     from unshacklarr import cdm
 
     conf, wvds, prds = cdm_routes
-    add(wvds, prds, "tv.wvd", b"WVD")
-    add(wvds, prds, "tv_folder.wvd", b"WVD")
-    add(prds, prds, "tv_sl3000.prd", b"PRD")
+    # names the other kind already has: written as they would be by hand, since add refuses them
+    (wvds / "tv.wvd").write_bytes(b"WVD")
+    (wvds / "tv_folder.wvd").write_bytes(b"WVD")
+    add(conf, prds, prds, "tv_sl3000.prd", b"PRD")
     (prds / "tv_sl3000").mkdir()
     with conf.open("a") as file:
         file.write(
@@ -2594,7 +2595,7 @@ def test_cdm_device_mutations_hold_the_route_lock(cdm_routes, monkeypatch, actio
             return write(*args)
 
         monkeypatch.setattr(cdm, "write_atomic", observe)
-        cdm.add(wvds, prds, "extra.wvd", b"WVD")
+        cdm.add(conf, wvds, prds, "extra.wvd", b"WVD")
     else:
         state, unlink = cdm._state_from, type(conf).unlink
 
@@ -2610,6 +2611,53 @@ def test_cdm_device_mutations_hold_the_route_lock(cdm_routes, monkeypatch, actio
         monkeypatch.setattr(type(conf), "unlink", observe_unlink)
         cdm.delete(conf, wvds, prds, "new", "Widevine")
     assert seen == ([True] if action == "add" else [True, True])
+
+
+def _local_device_named_foo(conf: Path, wvds: Path, prds: Path, taken: str) -> None:
+    if taken == "PlayReady folder":
+        (prds / "foo").mkdir(parents=True)
+    elif taken == "PlayReady in WVDs":
+        wvds.mkdir(parents=True)
+        (wvds / "foo.prd").write_bytes(b"PRD")
+    else:
+        add(conf, wvds, prds, "foo.wvd" if taken == "Widevine" else "foo.prd", b"WVD" if taken == "Widevine" else b"PRD")
+
+
+@pytest.mark.parametrize("taken", ["Widevine", "PlayReady", "PlayReady folder", "PlayReady in WVDs"])
+@pytest.mark.parametrize("suffix", [".wvd", ".prd"])
+def test_a_new_device_file_cannot_take_a_name_any_local_device_has(tmp_path, taken, suffix):
+    """unshackle.yaml's cdm: section routes by name alone: foo.wvd and foo.prd side by side make foo mean two devices."""
+    conf = tmp_path / "unshackle.yaml"
+    wvds, prds = folders(conf)
+    _local_device_named_foo(conf, wvds, prds, taken)
+    before = sorted(tmp_path.rglob("foo*"))
+    same_kind = (suffix, taken) in {(".wvd", "Widevine"), (".prd", "PlayReady"), (".prd", "PlayReady folder")}
+    with pytest.raises(CdmError) as error:
+        add(conf, wvds, prds, f"foo{suffix}", b"WVD" if suffix == ".wvd" else b"PRD")
+    assert str(error.value) == ("foo is already there: delete it first to replace it" if same_kind
+                                else "foo is already a device's or a remote CDM's name")
+    assert sorted(tmp_path.rglob("foo*")) == before
+
+
+@pytest.mark.parametrize("taken", ["Widevine", "PlayReady", "PlayReady folder", "PlayReady in WVDs"])
+def test_a_remote_cdm_cannot_take_a_name_any_local_device_has(tmp_path, taken):
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("cdm: {}\n")
+    _local_device_named_foo(conf, *folders(conf), taken)
+    with pytest.raises(CdmError, match="^foo is already a device's or a remote CDM's name$"):
+        remote_save(conf, {"name": "foo", "type": "widevine", "host": "https://cdm.example/", "secret": "k"}, None)
+    assert conf.read_text() == "cdm: {}\n"
+
+
+@pytest.mark.parametrize("suffix", [".wvd", ".prd"])
+def test_a_new_device_file_cannot_take_a_name_a_remote_cdm_has(tmp_path, suffix):
+    """The other direction of remote_save's check: cdm: routes by name alone, so foo would reach only one of the two."""
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("remote_cdm:\n  - {name: foo, device_type: ANDROID, host: 'https://cdm.example/', secret: k}\n")
+    wvds, prds = folders(conf)
+    with pytest.raises(CdmError, match="^foo is already a device's or a remote CDM's name$"):
+        add(conf, wvds, prds, f"foo{suffix}", b"WVD" if suffix == ".wvd" else b"PRD")
+    assert sorted(p.name for p in tmp_path.rglob("*")) == ["unshackle.yaml"]
 
 
 @pytest.mark.parametrize("empty", ["{}", "null", "~"])
@@ -2761,7 +2809,7 @@ def test_cdm_route_reorders_a_standalone_second_slot_comment_in_both_directions(
 
     conf = cdm_routes[0]
     header = "cdm:\n  NF:\n"
-    cdm.add(*cdm_routes[1:], "browser.wvd", b"WVD")
+    cdm.add(*cdm_routes, "browser.wvd", b"WVD")
     conf.write_text(header + browser + television)
     assert cdm.set_route(*cdm_routes, "NF", preferred="playready").preferred == "playready"
     assert conf.read_text() == header + television + browser
@@ -2781,7 +2829,7 @@ def test_cdm_mounted_multi_document_yaml_keeps_a_redacted_read_only_inventory(tm
     wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
     assert cdm.folders(conf) == (wvds, prds)
     for name in ("q4", "z82", "local"):
-        cdm.add(wvds, prds, f"{name}.wvd", b"WVD")
+        cdm.add(conf, wvds, prds, f"{name}.wvd", b"WVD")
     inventory, secrets = cdm.state_with_secrets(conf, wvds, prds)
     assert secrets == {"q4", "z82"}
     assert [(device["name"], device["used_by"]) for device in inventory["devices"]] == [("local", [])]
@@ -2799,7 +2847,7 @@ def test_cdm_multi_document_inventory_redacts_using_the_same_yaml_snapshot(tmp_p
     conf.write_bytes(b"dl: {}\n---\nauth: {headers: [q4]}\n")
     wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
     for name in ("q4", "local"):
-        cdm.add(wvds, prds, f"{name}.wvd", b"WVD")
+        cdm.add(conf, wvds, prds, f"{name}.wvd", b"WVD")
     read_bytes = Path.read_bytes
 
     def replace_after_read(path: Path) -> bytes:

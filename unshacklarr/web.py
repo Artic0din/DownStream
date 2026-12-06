@@ -306,32 +306,6 @@ last_sync: datetime | None = None
 
 
 # A site's streaming brand, for services whose help names only their site (or an old brand). Extend per country.
-SERVICE_BRANDS = {
-    "netflix.com": "Netflix", "tv.apple.com": "Apple TV+", "primevideo.com": "Prime Video", "disneyplus.com": "Disney+",
-    "paramountplus.com": "Paramount+", "hbomax.com": "HBO Max", "max.com": "HBO Max", "hayu.com": "hayu",
-    "binge.com.au": "Binge", "stan.com.au": "Stan", "sbs.com.au": "SBS On Demand", "7plus.com.au": "7plus",
-    "iview.abc.net.au": "ABC iview", "9now.com.au": "9Now", "10.com.au": "10", "10play.com.au": "10",
-    "amazon.com": "Prime Video", "amazon.fr": "Prime Video", "amazon.de": "Prime Video",
-}
-
-
-def service_name(service: dict) -> str:
-    """What people call a service: its site's brand ("Apple TV+" for tv.apple.com), else the name in its help
-    ("Service code for RMC+ (https://…)"), else its site ("rmcplus.fr"), else its tag."""
-    first = (service.get("help") or "").strip().split("\n")[0]
-    url = str(service.get("url") or "").split(",")[0].strip() or next(iter(re.findall(r"https?://[^\s,]+", first)), "")
-    try:
-        site = (urlparse(url.rstrip(").;:")).hostname or "").removeprefix("www.")
-    except ValueError:  # a malformed URL ("https://[…]"): named from its help or tag
-        site = ""
-    m = re.match(r"Service (?:code )?(?:for|pour) (.+?)(?:\s*[(\[—]|\.?$)", first)
-    name = re.sub(r"(?:'s)? streaming service$|,? streaming service$", "", m.group(1), flags=re.IGNORECASE).strip() if m else ""
-    if not name or name.startswith("http"):
-        name = site
-    brand = next((b for domain, b in SERVICE_BRANDS.items() if site == domain or site.endswith("." + domain)), "")
-    return brand or name or service["tag"]
-
-
 def service_domains(services: list[dict] | None = None) -> dict[str, str]:
     """Map each site to the installed service for it: what the services name in their help (e.g. "https://crave.ca")
     first, then the SITES the help leaves out, under the code this Unshackle has for them. A site with no installed
@@ -826,19 +800,27 @@ def real_options(opts: dict, saved: dict) -> dict:
     return out
 
 
-def real_config(body: dict, saved: dict) -> None:
-    """What the browser sends back, its masked secrets replaced by the saved ones."""
-    body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
-    for service, levels in (body.get("service_defaults") or {}).items():
-        for level in OPTION_LEVELS:
-            levels[level] = real_options(levels.get(level), (saved["service_defaults"].get(service) or {}).get(level))
-    # each Sonarr's saved name: renamed, it is found by its address; given a new address, by its name. Its name and
-    # its address naming two saved Sonarrs (one removed, the other moved onto its name or address in the same edit):
-    # no guess, its masked proxy passwords are asked for again rather than another Sonarr's put back
-    before_sonarrs = {o.get("name"): o for o in saved["settings"].get("sonarrs") or []}
+def real_series(show: dict, before: dict | None, was: dict) -> None:
+    """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
+    Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
+    for level in OPTION_LEVELS:
+        show[level] = real_options(show.get(level), (before or {}).get(level))
+    if isinstance(show.get("fallback"), dict):
+        show["fallback"]["service_options"] = real_options(show["fallback"].get("service_options"), ((before or {}).get("fallback") or {}).get("service_options"))
+    for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
+        for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
+            if isinstance(per, dict) and level in per:
+                per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
+
+
+def sonarr_was(given, saved: list | None) -> dict:
+    """Each Sonarr's saved name by the name the browser gives it, for real_series. Renamed, it is found by its address;
+    given a new address, by its name. Its name and its address naming two saved Sonarrs (one removed, the other moved
+    onto its name or address in the same edit): None, no guess, its masked proxy passwords are asked for again rather
+    than another Sonarr's put back."""
+    before_sonarrs = {o.get("name"): o for o in saved or []}
     was = {}
-    given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
-    for i in given if isinstance(given, list) else []:  # its shape is checked later, by check_sonarrs
+    for i in given if isinstance(given, list) else []:  # unchecked: only each entry's name and address are read
         if not isinstance(i, dict):
             continue
         name, url = str(i.get("name") or "").strip(), str(i.get("url") or "").strip().rstrip("/")
@@ -848,16 +830,19 @@ def real_config(body: dict, saved: dict) -> None:
             was[name] = None
         elif old := by_url or by_name:
             was[name] = old.get("name")
-    for key, show in (body.get("series") or {}).items():
-        before = saved["series"].get(int(key)) if str(key).isdigit() else None
+    return was
+
+
+def real_config(body: dict, saved: dict) -> None:
+    """What the browser sends back, its masked secrets replaced by the saved ones."""
+    body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
+    for service, levels in (body.get("service_defaults") or {}).items():
         for level in OPTION_LEVELS:
-            show[level] = real_options(show.get(level), (before or {}).get(level))
-        if isinstance(show.get("fallback"), dict):
-            show["fallback"]["service_options"] = real_options(show["fallback"].get("service_options"), ((before or {}).get("fallback") or {}).get("service_options"))
-        for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
-            for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
-                if isinstance(per, dict) and level in per:
-                    per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
+            levels[level] = real_options(levels.get(level), (saved["service_defaults"].get(service) or {}).get(level))
+    given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
+    was = sonarr_was(given, saved["settings"].get("sonarrs"))  # the list's shape is checked later, by check_sonarrs
+    for key, show in (body.get("series") or {}).items():
+        real_series(show, saved["series"].get(int(key)) if str(key).isdigit() else None, was)
     notifications = body.get("notifications") or {}
     urls = [t["url"] for t in sonarr_sync.notification_targets(saved["notifications"])]
     for target in notifications.get("targets") or []:
@@ -1047,9 +1032,21 @@ def sonarr_series() -> list[dict]:
     return list(entries)
 
 
-def known_order(tvdb: int) -> str:
-    """The episode order the main Sonarr numbers a series in, from the library already read (never asked here)."""
-    return str((sonarr_sync._series_by_tvdb.get("", (0.0, {}))[1].get(tvdb) or {}).get("seasonType") or "official")
+def known_order(tvdb: int, settings: dict) -> str:
+    """The episode order the Sonarr a series is in numbers it in, the main one first, from the libraries already read
+    (never asked here: a save does not wait on a Sonarr). Only the Sonarrs of `settings`, the ones being saved, and only
+    a library read from the address and key each has there: one removed or repointed in the same save gives none.
+    Official when none has it."""
+    main = sonarr_sync.load_settings({"settings": settings})
+    with sonarr_sync._sonarr_series_lock:  # each library read with the connection it came from, never another's
+        same_main = (str(main["sonarr_url"]).rstrip("/"), {"X-Api-Key": str(main["sonarr_api_key"])}) == (sonarr_sync.SONARR, sonarr_sync.HEADERS)
+        keys = [""] if same_main else []  # the main library is dropped when its connection changes: see _apply_config_settings
+        keys += [i["name"] for i in settings.get("sonarrs") or []
+                 if sonarr_sync._series_connection.get(i["name"]) == (i["url"], {"X-Api-Key": i["api_key"]})]  # as sonarr_series has it
+        for key in keys:
+            if serie := sonarr_sync._series_by_tvdb.get(key, (0.0, {}))[1].get(tvdb):
+                return str(serie.get("seasonType") or "official")
+    return "official"
 
 
 def series_entry(s: dict) -> dict:
@@ -1146,7 +1143,7 @@ async def state(_):
     def unshackle_side():
         try:  # the page still opens without Unshackle, to fix its settings
             entries = sonarr_sync.all_services()
-            names = {s["tag"]: service_name(s) for s in entries}
+            names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
             # a service with none of its own uses the default CDM; a link pasted on a series picks its service
             return sorted(s["tag"] for s in entries), None, names, UNSHACKLE.cdm_config(), service_domains(entries), entries
         except UnshackleError as e:
@@ -1354,6 +1351,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     """The config a Save writes: the page's, merged and unmasked, each value checked (400 on the first bad one)."""
     dl_specs = options.dl_specs()
     ladders = check_ladders(body.get("quality_ladders"))
+    settings = check_settings(body.get("settings") or {}, previous["settings"])  # first: the orders below are its Sonarrs'
     series = {}
     for key, show in (body.get("series") or {}).items():
         service, title = show.get("service") or "", str(show.get("title") or "")
@@ -1369,7 +1367,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         series[int(key)].update(check_numbering(show, str(key)))
         if any(series[int(key)].get(k) for k in sonarr_sync.FALLBACK_NUMBERING):  # the order its numbering was set for
             given = str(show.get("sonarr_order") or "")
-            series[int(key)]["sonarr_order"] = given if re.fullmatch(r"[a-z]{1,24}", given) else known_order(int(key))
+            series[int(key)]["sonarr_order"] = given if re.fullmatch(r"[a-z]{1,24}", given) else known_order(int(key), settings)
         # The automatic sync only takes episodes aired from here on: see sonarr_sync.wanted_automatically.
         since = str(show.get("since") or datetime.now(timezone.utc).isoformat(timespec="seconds"))
         try:
@@ -1436,7 +1434,6 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     notifications = body.get("notifications") or {}
     targets = check_targets(notifications, [t["url"] for t in sonarr_sync.notification_targets(previous["notifications"])])
     countries = [c for c in body.get("tmdb_countries") or [] if re.fullmatch(r"[A-Z]{2}", c)]
-    settings = check_settings(body.get("settings") or {}, previous["settings"])
     service_defaults = {}
     for service, levels in (body.get("service_defaults") or {}).items():
         service_specs = check_service(service, known, "the service defaults")
@@ -2036,15 +2033,17 @@ async def suggest(request):
         return any("kind" not in (link or {}) for link in entry.get("links") or [])
 
     if suggest_stale(hit) or request.query.get("refresh"):
+        # Only links checked for the saved countries may stand in for a failed lookup: another region's mislead.
+        kept = hit if hit and hit.get("countries") == countries else None
         try:
             domains = await asyncio.to_thread(service_domains)
             found = await asyncio.gather(*(asyncio.to_thread(tmdb_links, int(tmdb_id), c, domains) for c in countries))
         except UnshackleError as e:
-            if not hit:
+            if not kept:
                 raise web.HTTPBadGateway(text=no_credentials(e))
             found = None
         except requests.RequestException as e:
-            if not hit:
+            if not kept:
                 raise web.HTTPBadGateway(text=tmdb_error(e))
             found = None  # keep the old links rather than show nothing
         if found is not None:
@@ -3436,8 +3435,13 @@ async def list_cdm_routes(_):
 
 
 async def cdm_action(request):
-    body = await json_object(request)
     action = request.match_info["action"]
+    try:
+        body = await json_object(request)
+    except web.HTTPRequestEntityTooLarge:
+        if action != "add":
+            raise
+        raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, request.content_length or 0, text=cdm.TOO_LARGE) from None
     folder = body["folder"] if "folder" in body else None
 
     def mutate() -> tuple[cdm.CdmRoute, dict] | None:
@@ -3450,7 +3454,7 @@ async def cdm_action(request):
                     content = base64.b64decode(str(body.get("data") or ""), validate=True)
                 except ValueError:
                     raise cdm.CdmError("The file did not arrive whole: pick it again") from None
-                cdm.add(wvds, prds, str(body.get("filename") or ""), content)
+                cdm.add(conf, wvds, prds, str(body.get("filename") or ""), content)
             elif action == "delete":
                 cdm.delete(conf, wvds, prds, str(body.get("name") or ""), str(body.get("kind") or ""), folder=folder)
             elif action == "remote-save":
@@ -5077,8 +5081,9 @@ PART_NUMBER = re.compile(
 
 def plain_title(text: str) -> str:
     """A title to compare: no accents, case, punctuation or "(1/2)"; TVDB's part "(2)" as the services write it, "part 2"
-    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X")."""
-    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    (one or two digits: "Special (2023)" is a year, left as it is), and so "Pt II", "Part II", or "Part Two" too (not "Malcolm X").
+    "&" is "and", as 10 writes Sonarr's "Bronte & Billy"."""
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower().replace("&", " and ")
     text = re.sub(r"\(\s*(\d{1,2})\s*\)\s*$", r" part \1", re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", "", text).rstrip())
     text = COMPOUND_PART.sub(lambda m: f"part {TENS_WORDS[m[1]] + NUMBER_WORDS.index(m[2]) + 1}", text)
     text = re.sub(r"[^a-z0-9]+", " ", text).strip()
@@ -5091,15 +5096,14 @@ GENERIC_TITLE = re.compile(r"(tba|tbd|tbc|episode|episodio|folge|aflevering|emis
 def usable_title(text: str | None) -> str:
     """A title worth comparing, plain; "" for none, a placeholder ("TBA", "Episode 3") or one written mostly
     in another alphabet (TMDB's Japanese title of an anime, before its translations). An episode number
-    ahead of the name goes (Molotov's "E6 Franck Dubosc", TVDB's "PAGE 14 Donjon" for Netflix's "Donjon")."""
+    ahead of the name goes (Molotov's "E6 Franck Dubosc", TVDB's "PAGE 14 Donjon" for Netflix's "Donjon", 10's
+    "S1 Ep. 1 - Bronte and Billy")."""
     letters = [c for c in text or "" if c.isalpha()]
     latin = sum(unicodedata.normalize("NFKD", c).encode("ascii", "ignore").isalpha() for c in letters)
     if letters and latin * 2 < len(letters):  # another alphabet: "修行DEディナー" is not a title "de"
         return ""
-    plain = plain_title(text or "")
-    if GENERIC_TITLE.fullmatch(plain):
-        return ""
-    return re.sub(r"^(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain)
+    plain = re.sub(r"^(s\d+ ?)?(e|ep|episode|page|chapter|chapitre|capitulo|kapitel) ?\d+ (?=\w)", "", plain_title(text or ""))
+    return "" if GENERIC_TITLE.fullmatch(plain) else plain  # after the number: "S1 Ep. 1 - TBA" is a placeholder too
 
 
 PART_MARKER = re.compile(r"\(\s*\d+\s*/\s*\d+\s*\)")  # "(1 / 2)": a part of an episode, its slash joins no stories
@@ -5951,6 +5955,11 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
+    # the page holds a proxy's credentials masked: the saved series' are put back, as on save, a Sonarr renamed in the
+    # page found by the Sonarr list it sends. Test this series names it by savedTvdbId alone: a tvdbId also keeps the
+    # listing and searches the other services
+    saved, config = body.get("tvdbId") or body.get("savedTvdbId"), read_config()
+    real_series(show, config["series"].get(int(saved)) if saved else None, sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")))
     show = {**show, "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()}}
     inst = None
     try:
@@ -6566,6 +6575,18 @@ async def direct_download(body: dict) -> web.Response:
     return web.json_response({"running": True, "outcome": result.outcome, "job_id": result.job_id})
 
 
+def file_changed(found_for: dict[int, int]) -> str:
+    """Why Replace from upgrade finds is refused: an episode's file in Sonarr (on_sonarr's) is no longer the one its find
+    was checked against, imported or removed while the list was open (#535). "" when each still is."""
+    now = {e["id"]: e for e in sonarr_sync.chosen_episodes(list(found_for))} if found_for else {}
+    moved = [now.get(i) or {} for i, file in found_for.items() if (now.get(i) or {}).get("episodeFileId") != file]
+    if not moved:
+        return ""
+    names = ", ".join(f"{e['series']['title']} S{e['seasonNumber']:02}E{e['episodeNumber']:02}" for e in moved if e) or "these episodes"
+    return (f"Nothing was replaced: Sonarr's {'file' if len(moved) == 1 else 'files'} for {names} "
+            f"{'has' if len(moved) == 1 else 'have'} changed since this list loaded. Load the list again to see what is still worth replacing.")
+
+
 async def _download(request):
     body = await json_object(request)
     if DIRECT_ONLY_KEYS.intersection(body) and SONARR_KEYS.intersection(body):
@@ -6618,6 +6639,12 @@ async def _download(request):
     if previous and previous.request.direct:
         raise web.HTTPBadRequest(text="Use itemIds to retry a direct download")
     inst = sonarr_named(sonarr_name)
+    found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)
+    if not isinstance(found_for, dict) or not all(
+        k.isascii() and k.isdigit() and len(k) < 16 and type(v) is int and v > 0 for k, v in found_for.items()
+    ):
+        raise web.HTTPBadRequest(text='"episodeFileIds" maps episode ids to the file id each was checked against')
+    found_for = {int(k): v for k, v in found_for.items() if int(k) in ids}
 
     def check_new_job() -> None:
         if why := on_sonarr(inst, cdm_refusal, ids):
@@ -6636,7 +6663,21 @@ async def _download(request):
         ids, sonarr_name, kind, replace, numbering,
         **({"audio": audio} if audio else {}),
         **({"extra": extra} if extra is not None else {}),
+        **({"episode_file_ids": {str(i): file for i, file in found_for.items()}} if found_for else {}),  # checked again on import (#570)
     )
+    # before admission and its deadline (Sonarr may take longer). A job it overlaps answers it as admission would, and
+    # at once: that job may end before admission looks again, which would then admit it unchecked
+    if found_for and (prior := await asyncio.to_thread(store.check_admission, normalized)) is not None:
+        if isinstance(prior, jobs.Refused):
+            raise admission_refusal(prior)
+        return web.json_response({"running": True, "outcome": prior.outcome, "job_id": prior.job_id})
+    if found_for:
+        try:
+            why = await asyncio.to_thread(on_sonarr, inst, file_changed, found_for)
+        except requests.RequestException as e:
+            raise web.HTTPBadGateway(text=sonarr_failure(e, sonarr_name)) from e
+        if why:
+            raise web.HTTPConflict(text=why, headers={"X-Admission-Code": "file_changed"})
     if retry and previous:
         if jobs.activity_retry_duplicate(previous, normalized):
             return web.json_response({"running": True, "outcome": "already_queued", "job_id": batch})
@@ -6794,6 +6835,7 @@ def upgrades_file(name: str = "") -> Path:
     return UPGRADES_FILE.with_name(f"upgrades_found-{name}.json") if name else UPGRADES_FILE
 UPGRADE_PAUSE = 2.0  # seconds between two episodes asked of a service
 upgrade_scan = {"running": False, "done": 0, "total": 0, "series": "", "errors": 0, "stop": False, "sonarr": ""}
+upgrade_claim = threading.Lock()  # a check's running test and its claim as one step: the scheduled check runs in a worker thread
 upgrade_pending: set[int] = set()  # series set up since, to check once (upgrade_check_new), by mj23au
 
 
@@ -6858,7 +6900,7 @@ UPGRADE_BATCH = 10  # episodes of one series asked in one list-tracks: one login
 
 
 def upgrades_seen_file(name: str = "") -> Path:
-    """Each episode's last answer, kept upgrade_recheck_days: {episode id: {"checked", "file", "item"}}. Another Sonarr's apart."""
+    """Each episode's last answer, kept upgrade_recheck_days: {episode id: {"checked", "file", "item", "ladder"}}. Another Sonarr's apart."""
     return sonarr_sync.DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
 
 
@@ -6876,7 +6918,7 @@ def upgrade_item(serie: dict, ladder: dict, e: dict, track: dict, step: int, bes
     return {"episodeId": e["id"], "tvdbId": serie["tvdbId"], "series": serie["title"], "ladder": ladder["name"],
             "sxxeyy": f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}", "title": e.get("title"),
             "file": label, "group": track.get("group"), "fileStep": step + 1 if step < len(ladder["steps"]) else None,
-            "better": sonarr_sync.track_label(have), "betterStep": number}
+            "better": sonarr_sync.track_label(have), "betterStep": number, "episodeFileId": e.get("episodeFileId")}
 
 
 def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
@@ -6885,9 +6927,8 @@ def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
     another episode's title (Channel 4's S04E01 is another episode); else the series' numbering, as before."""
     own = sonarr_sync.service_episode(show, e["seasonNumber"], e["episodeNumber"])
     hit = lists.get(str(serie["tvdbId"]))
-    if not hit or hit.get("service") != show.get("service") or hit.get("title") != str(show.get("title")) \
-            or hit.get("v") != SERVICE_LIST_FORMAT:  # a 1.4.0 listing can't tell a very title from a close one
-        return own  # no listing, or one of another service or URL: nothing to go by
+    if not same_listing(hit, show) or hit.get("v") != SERVICE_LIST_FORMAT:  # a 1.4.0 listing can't tell a very title from a close one
+        return own  # no listing, or one of another service, URL or numbering: nothing to go by
     available = hit.get("available") or {}
     found = available.get(str(e["id"]))
     if found and (found.get("match") != "title" or found.get("same")):  # a title only when the very title (#12)
@@ -6900,16 +6941,26 @@ def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
     return own
 
 
+def full_check_date(last: dict) -> str | None:
+    """When the last full check of this upgrades file started, None before one. Until #525 a series checked on its own
+    before any full check dated it with that series' own date: not a full check."""
+    # shortcut: that series checked again on its own before #525 hides the old date until the first full check runs;
+    # mark a full check in the file if that turns up
+    checked = last.get("checked")
+    return None if checked in (last.get("series_checked") or {}).values() else checked
+
+
 def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> bool:
     """an answer younger than upgrade_recheck_days is reused for the same file; the rest is asked
     per series, UPGRADE_BATCH episodes in one list-tracks (each answer names its season and number). False when
     Sonarr or a service could not be asked: the check is then tried again at the next hourly look."""
-    config, found, failed = sonarr_sync.read_file(), [], set()
+    config, found, failed, reused = sonarr_sync.read_file(), [], set(), {}
     config = sonarr_sync.instance_config(inst, config) if inst else config
     upgrade_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False, sonarr=name)
     now = datetime.now(timezone.utc)
     keep_days = float(sonarr_sync.SETTINGS.get("upgrade_recheck_days", 30) or 0)
     seen = read_json(upgrades_seen_file(name), {})
+    judged, elsewhere = {k: v.get("ladder") for k, v in seen.items()}, set()  # elsewhere: failed, their last find of another service, page or ladder
     lists = {} if inst else read_json(SERVICE_LISTS, {})  # kept with the main Sonarr's episode ids only
     try:
         work = upgrade_candidates(config, only)
@@ -6923,10 +6974,12 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):  # by mj23au
                 hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {"file": e.get("episodeFileId")}
             if keep_days and hit and hit.get("file") == e.get("episodeFileId") and hit.get("groups", "") == w[4].get("ours", "") \
+                    and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2], w[1], config) \
                     and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days)):
-                upgrade_scan["done"] += 1  # answered lately, for this very file: not asked again
-                if hit.get("item"):
-                    found.append({**hit["item"], "file": file_label(w[4])})  # labelled as the file is labelled now
+                upgrade_scan["done"] += 1  # answered lately, for this very file and ladder: not asked again
+                if hit.get("item"):  # labelled as the file is labelled now, and for this very file
+                    found.append({**hit["item"], "file": file_label(w[4]), "episodeFileId": e.get("episodeFileId")})
+                    reused[e["id"]] = hit["checked"]
             else:
                 ask.setdefault((w[0]["id"], w[1]["service"], str(w[1].get("title"))), []).append(w)  # per series, service and page: one listing
         for chunks in ask.values():
@@ -6954,7 +7007,10 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     listed = sonarr_sync.list_tracks(show, config, request, ladder) or []
                 except (UnshackleError, ValueError) as err:
                     upgrade_scan["errors"] += 1
-                    failed.update(w[3]["id"] for w in wanted.values())  # their last finds stay until they are asked
+                    failed.update(w[3]["id"] for w in wanted.values())  # their last finds stay until they are asked,
+                    # unless judged elsewhere (#572); --generate-dv either way, as an outage can't tell it
+                    here = {sonarr_sync.ladder_stamp(ladder, show, config, dv) for dv in (False, True)} | {None}
+                    elsewhere.update(w[3]["id"] for w in wanted.values() if judged.get(str(w[3]["id"])) not in here)
                     print(f"Upgrades: {serie['title']} {', '.join(wanted)}: {err}", flush=True)
                     continue
                 finally:
@@ -6968,14 +7024,16 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         by_key.setdefault(f"S{int(t['season']):02}E{int(t['number']):02}", []).append(ep)
                 if len(wanted) == 1 and listed and not by_key:  # one episode asked, its answer without a title
                     by_key[next(iter(wanted))] = listed
+                stamp = sonarr_sync.ladder_stamp(ladder, show, config, bool(request.get("generate_dv")))  # as climb judges it
                 for key, (serie_, show_, ladder_, e, track, step) in wanted.items():
                     parts = by_key.get(key.split(".")[0])
                     if parts is None:  # left out of the answer, not on the service now: kept as such, asked
                         seen[str(e["id"])] = {"checked": now.isoformat(), "file": e.get("episodeFileId"), "item": None,
-                                              "groups": track.get("ours", ""), "absent": True}  # again once due (by mj23au)
+                                              "groups": track.get("ours", ""), "ladder": stamp, "absent": True}  # again once due (by mj23au)
                         continue
                     item = upgrade_item(serie, ladder, e, track, step, sonarr_sync.climb(ladder, parts, bool(request.get("generate_dv"))))
-                    seen[str(e["id"])] = {"checked": now.isoformat(), "file": e.get("episodeFileId"), "item": item, "groups": track.get("ours", "")}
+                    seen[str(e["id"])] = {"checked": now.isoformat(), "file": e.get("episodeFileId"), "item": item,
+                                          "groups": track.get("ours", ""), "ladder": stamp}
                     if item:
                         found.append(item)
         with sonarr_sync.upgrades_lock:  # a download's own answer noted while this check ran stays (by mj23au)
@@ -6988,16 +7046,23 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             before = last if only else {}
             if only:  # the checked series replace their own finds; the rest, and when it was checked, stay
                 found = [i for i in before.get("items") or [] if i.get("tvdbId") not in only] + found
+            elif failed:  # a full check a service failed keeps the last date below: what it asked is dated by this
+                # check, an answer it reused by the check that made it
+                found = [{**i, "checked": reused.get(i["episodeId"], now.isoformat())} for i in found]
             got = {i.get("episodeId") for i in found}
-            found += [i for i in last.get("items") or [] if i.get("episodeId") in failed and i.get("episodeId") not in got]
+            # a find kept as its service failed keeps the date of the check that made it: Upgrades judges it by that
+            dated = last.get("series_checked") or {}
+            found += [{**i, "checked": i.get("checked") or dated.get(str(i.get("tvdbId"))) or last.get("checked")}
+                      for i in last.get("items") or [] if i.get("episodeId") in failed - elsewhere and i.get("episodeId") not in got]
             # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh
             alone = {**(before.get("series_checked") or {}), **{str(t): now.isoformat() for t in only}} if only else {}
             # the series checked (those with a file the ladder could better): Episodes then goes by what was found for them
             scanned = sorted({w[0]["tvdbId"] for w in work} | (set(before.get("scanned") or []) if only else set()))
             # a full check is dated from its start: a replace that ended during it is hidden as done. One a service
-            # failed keeps the last date, so the scheduled check tries again at the next hourly look
-            checked = before.get("checked") if only else last.get("checked") if failed else now.isoformat()
-            write_atomic(upgrades_file(name), json.dumps({"checked": checked or (now.isoformat() if only else None),
+            # failed keeps the last date, so the scheduled check tries again at the next hourly look. A series checked
+            # on its own never dates it (None until a full check), else the scheduler would think the rest were checked
+            checked = full_check_date(last) if only or failed else now.isoformat()
+            write_atomic(upgrades_file(name), json.dumps({"checked": checked,
                                                     "items": found, "stopped": upgrade_scan["stop"] or bool(before.get("stopped")),
                                                     "series_checked": alone, "scanned": scanned}))
         return not failed
@@ -7050,7 +7115,7 @@ def scan_languages() -> None:
     """Each set-up series' files, as Sonarr 5 reads their tracks: those with none of the accepted audio languages, or
     without the preferred one. One episode list and one file list per series; nothing downloaded."""
     config, found = read_config(), []
-    language_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False)
+    language_scan.update(running=True, done=0, total=0, series="", errors=0)  # stop: cleared by languages_action
     try:
         shows = {int(k): v for k, v in (config.get("series") or {}).items() if v.get("service") and v.get("title")}
         series = [(tvdb, s) for tvdb, s in sonarr_sync.sonarr_series(set(shows)).items() if tvdb in shows]
@@ -7111,6 +7176,7 @@ async def languages_action(request):
         language_scan["stop"] = True
     elif not language_scan["running"]:
         language_scan["running"] = True  # before the wait below: a second click meanwhile (another tab) is not a second check
+        language_scan["stop"] = False  # here, not in the scan: a Stop sent during the wait ends the check
         try:  # its answer at once, not a scan that fails out of sight
             await asyncio.to_thread(sonarr_sync.sonarr_get, "system/status")
         except requests.RequestException as e:
@@ -7238,19 +7304,63 @@ async def library_test(request):
     return web.json_response(await asyncio.to_thread(on_sonarr, inst, library_check, q.get("sonarr_root", "").strip()[:1024], q.get("local_root", "").strip()[:1024]))
 
 
+def files_now(finds: list[dict]) -> dict[int, int | None]:
+    """Each find's episode -> its file in Sonarr now (on_sonarr's). Sonarr refuses a whole ask with a 500 when one of its
+    episodes is gone (a series deleted): asked again per series then, and a series it still refuses is left out once
+    Sonarr no longer has it, else its finds kept as they are (a 500 of Sonarr's own)."""
+    per = sonarr_sync.SONARR_IDS_PER_REQUEST
+
+    def ask(group: list[dict]) -> dict[int, int | None] | None:
+        ids = [i["episodeId"] for i in group]
+        try:
+            return {e["id"]: e.get("episodeFileId") for k in range(0, len(ids), per)
+                    for e in sonarr_sync.sonarr_get("episode", episodeIds=ids[k:k + per])}
+        except requests.HTTPError as e:
+            if getattr(e.response, "status_code", None) != 500:  # refused whatever it is asked (its API key changed): not gone
+                raise
+            return None
+
+    if (files := ask(finds)) is not None:
+        return files
+    files = {}
+    # shortcut: one episode gone from a series Sonarr still has keeps all its finds listed, that one too, until the next check; ask per episode if that turns up
+    for tvdb in dict.fromkeys(i["tvdbId"] for i in finds):
+        group = [i for i in finds if i["tvdbId"] == tvdb]
+        if (got := ask(group)) is None and sonarr_sync.sonarr_get("series", tvdbId=tvdb):
+            got = {i["episodeId"]: i.get("episodeFileId") for i in group}
+        files.update(got or {})
+    return files
+
+
 async def upgrades(request):
     """Activity, Upgrades: the last check's finds, and the check going on; another Sonarr's with ?sonarr=."""
-    name = (sonarr_named(request.query.get("sonarr", "")) or {}).get("name", "")
+    inst = sonarr_named(request.query.get("sonarr", ""))
+    name = (inst or {}).get("name", "")
     last = await asyncio.to_thread(read_json, upgrades_file(name), {})
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
-    # replaced since the check: gone from the list; being replaced now: said so
+    # replaced since the check that found it (its own date when a service failed, else its series' on its own, else the
+    # full check's): gone from the list; being replaced now: said so
     mine = [c for c in cards if c.get("instance", "") == name]  # that Sonarr's copies only
-    done = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "downloaded" and (c.get("ended") or "") > (last.get("checked") or "")}
+    alone = last.get("series_checked") or {}
+    since = lambda i: i.get("checked") or alone.get(str(i["tvdbId"])) or last.get("checked") or ""  # noqa: E731
+    ended = {(c.get("tvdbId"), c.get("sxxeyy")): c.get("ended") or "" for c in sorted(mine, key=lambda c: c.get("ended") or "")
+             if c.get("outcome") == "downloaded"}  # each episode's last download
     busy = {(c.get("tvdbId"), c.get("sxxeyy")) for c in mine if c.get("outcome") == "running"}
-    items = [{**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy} for i in last.get("items") or [] if (i["tvdbId"], i["sxxeyy"]) not in done]
-    if (tvdb := request.query.get("tvdb", "")).isascii() and tvdb.isdigit():  # a series' Episodes: its finds only, and
-        tvdb = int(tvdb)                                                       # whether the check covered it at all
-        return web.json_response({"items": [i for i in items if i["tvdbId"] == tvdb],
+    items = [{**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy} for i in last.get("items") or []
+             if ended.get((i["tvdbId"], i["sxxeyy"]), "") <= since(i)]
+    tvdb = request.query.get("tvdb", "")
+    if one := tvdb.isascii() and tvdb.isdigit():  # a series' Episodes: its finds only
+        items = [i for i in items if i["tvdbId"] == int(tvdb)]
+    if items:
+        try:  # another file in Sonarr now (imported by itself, or none), or no episode (its series deleted): the find was for the one before
+            files = await asyncio.to_thread(on_sonarr, inst, files_now, items)
+            # a find made before the file id was kept: listed while its episode is
+            items = [i for i in items if i["episodeId"] in files and (not i.get("episodeFileId") or files[i["episodeId"]] == i["episodeFileId"])]
+        except requests.RequestException:  # Sonarr not reached: the finds as they are, not no list
+            pass
+    if one:  # and whether the check covered it at all
+        tvdb = int(tvdb)
+        return web.json_response({"items": items,
                                   "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {})})
     return web.json_response({"scan": {**{k: v for k, v in upgrade_scan.items() if k != "stop"}, "stopping": upgrade_scan["running"] and upgrade_scan["stop"]},
                               "checked": last.get("checked"), "items": items, "stopped": bool(last.get("stopped")),
@@ -7259,20 +7369,22 @@ async def upgrades(request):
 
 async def upgrades_action(request):
     """Start a check (in the background: it takes a pause per episode), or stop the one going on."""
-    if request.match_info["action"] == "stop":
-        upgrade_scan["stop"] = True
-    elif upgrade_scan["running"]:  # by mj23au: said, not dropped without a word (a scheduled check may have started)
-        raise web.HTTPConflict(text=f"A check of {upgrade_scan.get('sonarr') or 'Sonarr'} is running"
-                                    f"{': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''}. Try again once it ends.")
-    else:
-        body = await json_object(request) if request.can_read_body else {}
-        inst = sonarr_named(str(body.get("sonarr") or "")) if request.can_read_body else None
-        listed = body.get("series") if isinstance(body.get("series"), list) else []
-        only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
-        if sonarr_sync.unset_ladder(inst):
-            raise web.HTTPBadRequest(text=f"Choose a quality ladder for Sonarr {inst['name']} in Settings › Connections › Sonarr first")
-        upgrade_scan["running"] = True  # at once: a second click before the thread starts is not a second check
-        threading.Thread(target=scan_upgrades, args=((inst or {}).get("name", ""), only), daemon=True).start()
+    # the body first: no wait between the running test and its claim, else two checks sent together both run (#506)
+    body = await json_object(request) if request.match_info["action"] == "check" and request.can_read_body else {}
+    with upgrade_claim:  # no await in here: a second request would wait on the loop's own thread
+        if request.match_info["action"] == "stop":
+            upgrade_scan["stop"] = True
+        elif upgrade_scan["running"]:  # by mj23au: said, not dropped without a word (a scheduled check may have started)
+            raise web.HTTPConflict(text=f"A check of {upgrade_scan.get('sonarr') or 'Sonarr'} is running"
+                                        f"{': ' + upgrade_scan['series'] if upgrade_scan.get('series') else ''}. Try again once it ends.")
+        else:
+            inst = sonarr_named(str(body.get("sonarr") or ""))  # the body is read: can_read_body is False by now (#565)
+            listed = body.get("series") if isinstance(body.get("series"), list) else []
+            only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
+            if sonarr_sync.unset_ladder(inst):
+                raise web.HTTPBadRequest(text=f"Choose a quality ladder for Sonarr {inst['name']} in Settings › Connections › Sonarr first")
+            upgrade_scan["running"] = True  # at once: a second click before the thread starts is not a second check
+            threading.Thread(target=scan_upgrades, args=((inst or {}).get("name", ""), only), daemon=True).start()
     return web.json_response({"running": upgrade_scan["running"]})
 
 
@@ -7295,7 +7407,7 @@ def upgrade_check_due(now: datetime) -> list[tuple[str, set]]:
         if sonarr_sync.unset_ladder(inst):
             continue
         name = (inst or {}).get("name", "")
-        last = read_json(upgrades_file(name), {}).get("checked")
+        last = full_check_date(read_json(upgrades_file(name), {}))
         if every and (not last or now - datetime.fromisoformat(last) >= timedelta(days=every)):
             due.append((name, set()))
         elif upgrade_pending:
@@ -7306,9 +7418,10 @@ def upgrade_check_due(now: datetime) -> list[tuple[str, set]]:
 def run_scheduled_upgrades(now: datetime) -> None:
     pending, ok = set(upgrade_pending), True
     for name, only in upgrade_check_due(now):
-        if upgrade_scan["running"]:  # one clicked meanwhile: the rest next hour
-            return
-        upgrade_scan["running"] = True
+        with upgrade_claim:
+            if upgrade_scan["running"]:  # one clicked meanwhile: the rest next hour
+                return
+            upgrade_scan["running"] = True
         print(f"Upgrades: a scheduled check of {name or 'Sonarr'}" + (f", {len(only)} series just set up" if only else ""), flush=True)
         ok = scan_upgrades(name, only or None) is not False and ok
         if upgrade_scan["stop"]:  # Stop clicked: no other Sonarr after it, the series set up still waiting
@@ -7784,9 +7897,14 @@ async def runs_live(request):
     response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
                                            "X-Accel-Buffering": "no"})  # a reverse proxy must not hold it back
     await response.prepare(request)
-    last, quiet = None, 0.0
+    last, quiet, unchecked = None, 0.0, 0.0
+    by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
     try:
         while True:
+            if unchecked >= 5:  # signed out, expired or a new password since it opened: the stream ends with the sign-in
+                if not await asyncio.to_thread(lambda: signed_in(request, read_auth(), by_proxy)):  # config and revoked list off the loop
+                    break
+                unchecked = 0.0
             live = await asyncio.to_thread(live_cards) if sonarr_sync.EpisodeRun.active else []  # idle: no thread
             data = json.dumps(live)
             if data != last:
@@ -7797,6 +7915,7 @@ async def runs_live(request):
                 quiet = 0.0
             await asyncio.sleep(0.5)
             quiet += 0.5
+            unchecked += 0.5
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     return response
@@ -8275,7 +8394,7 @@ async def v1_start_download(request):
 
 async def v1_stop(request):
     """Stop a download: one running is cancelled, one still queued leaves the queue."""
-    if m := re.fullmatch(r"waiting-(?:([0-9a-f]+)-)?(\d+)", run_id := request.match_info["run_id"]):  # a queued card (queued_id)
+    if m := re.fullmatch(r"waiting-(?:([0-9a-f]+)-)?(\d+)", request.match_info["run_id"]):  # a queued card (queued_id)
         card_id = f"waiting-{m.group(1)}-{int(m.group(2))}" if m.group(1) else f"waiting-{int(m.group(2))}"
         card = await asyncio.to_thread(sonarr_sync.take_out, card_id)
         if card is None:
@@ -8300,9 +8419,19 @@ async def password_required(request, handler):
         return await handler(request)
     if not auth.get("password"):
         raise web.HTTPForbidden(text="Set Unshackle up first")
-    if not (logged_in(request, auth) or proxy_user(request) or api_key_ok(request, auth)):
+    if not signed_in(request, auth):
         raise web.HTTPUnauthorized(text="Sign in first")
     return await handler(request)
+
+
+def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
+    """What password_required lets in: a session, the reverse proxy's user, or the API key, once a password is set.
+    runs_live asks again as it streams, so a sign-in that ends ends the stream too; it passes whom the proxy vouched
+    for when it opened (by_proxy), as a header the proxy passed through before proxy sign-in was on was never its word."""
+    proxied = proxy_user(request)
+    if by_proxy is not None and proxied != by_proxy:
+        proxied = ""
+    return bool(auth.get("password")) and (logged_in(request, auth) or bool(proxied) or api_key_ok(request, auth))
 
 
 async def session(request):

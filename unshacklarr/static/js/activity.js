@@ -818,7 +818,9 @@ async function showUpgrades(fresh = true) {
     textContent: picked.length === 1 ? "Replace it" : `Replace the ${picked.length} selected`, onclick: async (e) => {
       e.target.disabled = true;
       try {
-        await api("/api/download", { method: "POST", body: JSON.stringify({ episodeIds: picked.map((i) => i.episodeId), replace: true, ...(sonarr ? { sonarr: savedSonarr(sonarr) } : {}) }) });
+        // the file each find was checked against: one Sonarr imported since is not replaced (#535)
+        const episodeFileIds = Object.fromEntries(picked.filter((i) => i.episodeFileId).map((i) => [i.episodeId, i.episodeFileId]));
+        await api("/api/download", { method: "POST", body: JSON.stringify({ episodeIds: picked.map((i) => i.episodeId), replace: true, episodeFileIds, ...(sonarr ? { sonarr: savedSonarr(sonarr) } : {}) }) });
         toast(picked.length === 1 ? "1 episode queued, replacing its file" : `${picked.length} episodes queued, replacing their files`);
         picked.forEach((i) => upgradePick.delete(i.episodeId));
         showUpgrades();

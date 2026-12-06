@@ -346,6 +346,32 @@ def backend_for(tag: str, config: dict | None = None) -> Unshackle:
     return UNSHACKLE
 
 
+SERVICE_BRANDS = {
+    "netflix.com": "Netflix", "tv.apple.com": "Apple TV+", "primevideo.com": "Prime Video", "disneyplus.com": "Disney+",
+    "paramountplus.com": "Paramount+", "hbomax.com": "HBO Max", "max.com": "HBO Max", "hayu.com": "hayu",
+    "binge.com.au": "Binge", "stan.com.au": "Stan", "sbs.com.au": "SBS On Demand", "7plus.com.au": "7plus",
+    "iview.abc.net.au": "ABC iview", "9now.com.au": "9Now", "10.com.au": "10", "10play.com.au": "10",
+    "amazon.com": "Prime Video", "amazon.fr": "Prime Video", "amazon.de": "Prime Video",
+}
+
+
+def service_name(service: dict) -> str:
+    """What people call a service: its site's brand ("Apple TV+" for tv.apple.com), else the name in its help
+    ("Service code for RMC+ (https://…)"), else its site ("rmcplus.fr"), else its tag."""
+    first = (service.get("help") or "").strip().split("\n")[0]
+    url = str(service.get("url") or "").split(",")[0].strip() or next(iter(re.findall(r"https?://[^\s,]+", first)), "")
+    try:
+        site = (urlparse(url.rstrip(").;:")).hostname or "").removeprefix("www.")
+    except ValueError:  # a malformed URL ("https://[…]"): named from its help or tag
+        site = ""
+    m = re.match(r"Service (?:code )?(?:for|pour) (.+?)(?:\s*[(\[—]|\.?$)", first)
+    name = re.sub(r"(?:'s)? streaming service$|,? streaming service$", "", m.group(1), flags=re.IGNORECASE).strip() if m else ""
+    if not name or name.startswith("http"):
+        name = site
+    brand = next((b for domain, b in SERVICE_BRANDS.items() if site == domain or site.endswith("." + domain)), "")
+    return brand or name or service["tag"]
+
+
 def all_services() -> list[dict]:
     """Every service a series can pick: the main unshackle serve's, then those only another one has (with its name)."""
     services = list(UNSHACKLE.services())
@@ -985,11 +1011,19 @@ def queued_card(ep: dict, show: dict, kind: str, batch: str | None, replace: boo
             **({"audio_override": audio} if audio else {})}  # and its audio language
 
 
+def checked_file_id(record: jobs.DownstreamJob, sonarr: str | None, episode_id: int) -> int | None:
+    """Replace from upgrade finds: the file this attempt (a retry's own) was checked against, again on import (#570)."""
+    options = record.request.options_for_item(jobs.episode_item(sonarr or None, episode_id).id)
+    return (options.get("episode_file_ids") or {}).get(str(episode_id))
+
+
 def add_to_job(batch: str, ep: dict, show: dict, replace: bool = False, first: bool = False) -> bool:
     """An episode into a running job's queue (queued again, retried): in its place if it was cancelled
     before its turn, else at the end, one download at a time; first: next, before the episodes still to come (a retry). False when the job took its last episode, or
     replaces files and this one doesn't (or the other way round): then it starts on its own."""
     sonarr = (instance() or {}).get("name", "")
+    if record := job_store().get_job(batch):  # read from Sonarr afresh: the file it was checked against, as main() sets it
+        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
     with jobs_lock:
         candidates = [
             j for j in batch_jobs.get(batch, [])
@@ -2833,7 +2867,7 @@ def follow_job(backend, payload: dict, run: EpisodeRun | None, poll: float, job_
     timed: dict[str, list] = {}  # each track's [first seen, done]: how long it took
     labels: dict[str, str] = {}  # a track's key (its part and its place, or its label from an older serve): its label
     titles: list[str] = []
-    misses, since, hinted, quiet_count, stop_asked, busy_since = 0, time.monotonic(), False, 0, False, None
+    misses, since, hinted, stop_asked, busy_since = 0, time.monotonic(), False, False, None
     secret_approval_fragments: set[str] = set()
 
     def give_up() -> None:
@@ -4364,7 +4398,13 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
     source), or not (another team's release of the same stream). The person says, in the bell; asked once, not hourly."""
     label = f"{ep['series']['title']} S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     name = Path(str(file.get("sceneName") or file.get("path") or "")).name
-    text = (f"The {want} audio is on {show['service']}, but the file you have ({name}) doesn't say it comes from {show['service']}. "
+    code = LANGS.get(want.lower(), want.lower())  # French, not fr, from Sonarr's names; a code with none as written
+    language = next((n.title() for c in (code, code.split("-")[0]) for n, k in SONARR_LANGUAGES.items() if k == c), want)
+    try:  # Apple TV+, not ATVP, from the serve it downloads with; the tag when that has no service by it or doesn't answer
+        service = next((service_name(s) for s in backend_for(show["service"]).services() if s["tag"] == show["service"]), show["service"])
+    except UnshackleError:
+        service = show["service"]
+    text = (f"The {language} audio is on {service}, but the file you have ({name}) doesn't say it comes from {service}. "
             "If its source is another one, the added audio may be a few seconds out of step; another team's release of the same "
             "stream is fine. Add the audio to it, or download the whole episode again?")
     with upgrades_lock:
@@ -4706,6 +4746,32 @@ def ladder_of(show: dict, config: dict) -> dict | None:
     return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
 
 
+def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: bool | None = None) -> str:
+    """What an Upgrades answer was judged by: the episode's ladder, its name and steps, and --generate-dv when a step is
+    Hybrid (HDR10+ alone then fills it), and where it was asked: the service, the Unshackle Per service picks for it, the
+    title page and the series' numbering there. A kept answer is reused only while these are the same (#505, #572).
+    generate_dv: the one its request was judged with; None reads the series' own now, to compare a kept answer with."""
+    if not ladder:
+        return ""
+    hybrid = any(step.get("range") == "HYBRID" for step in ladder["steps"])
+    dv = hybrid and (generate_dv_of(show, config) if generate_dv is None else generate_dv)
+    backend = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("backend") or ""
+    judged = [ladder["name"], ladder["steps"], show["service"], backend, str(show.get("title")),
+              str([show.get(k) for k in FALLBACK_NUMBERING])] + (["generate_dv"] if dv else [])  # str: sort_keys refuses {1: 2, "3": 4}
+    return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def generate_dv_of(show: dict, config: dict) -> bool:
+    """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
+    service, then every series), else the dl: in its Unshackle's unshackle.yaml. False when that can't be asked."""
+    try:
+        if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
+            return True
+        return bool(options.from_dl_config(backend_for(show["service"], config).dl_config(), show["service"]).get("generate_dv"))
+    except (UnshackleError, requests.RequestException, ValueError):
+        return False
+
+
 HEIGHTS = (4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240)  # the classes a picture is called by
 
 
@@ -4844,17 +4910,29 @@ def drop_upgrade_find(name: str, tvdb, sxxeyy) -> None:
             write_atomic(path, json.dumps({**found, "items": kept}))
 
 
-def note_download_answer(episode_id: int, show: dict, config: dict) -> None:
+def note_download_answer(episode_id: int, show: dict, config: dict, generate_dv: bool) -> None:
     """The service's best, just read for this download, kept as the episode's Upgrades answer: the file it brings is
-    not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au)."""
+    not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au).
+    generate_dv: its request's, the one apply_ladder judged it with."""
     name = (instance() or {}).get("name", "")
     path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
     ours = release_group_of(show, config)[0] if SETTINGS.get("upgrade_other_groups") else ""
     with upgrades_lock:
         seen = read_json(path, {})
         seen[str(episode_id)] = {"checked": datetime.now(timezone.utc).isoformat(), "file": None, "item": None,
-                                 "groups": ours, "download": True}
+                                 "groups": ours, "ladder": ladder_stamp(ladder_of(show, config), show, config, generate_dv), "download": True}
         write_atomic(path, json.dumps(seen))
+
+
+def forget_download_answer(episode_id: int) -> None:
+    """A download's answer still waiting for its file, dropped: Sonarr's next file is not the one it brings (#570)."""
+    name = (instance() or {}).get("name", "")
+    path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
+    with upgrades_lock:
+        seen = read_json(path, {})
+        if (seen.get(str(episode_id)) or {}).get("download"):
+            del seen[str(episode_id)]
+            write_atomic(path, json.dumps(seen))
 
 
 def common_language(order: list[str], parts: list[list[dict]]) -> str | None:
@@ -4940,6 +5018,10 @@ class Kept(Exception):
     """Sonarr keeps the file it has: the download is no better."""
 
 
+class FileChanged(Kept):
+    """Sonarr keeps the file it has: it is not the one the Replace was checked against (#570)."""
+
+
 # A Sonarr busy importing or moving big files answers its reads late: 43 s for the series list during a batch import.
 SONARR_READ_TIMEOUT = 120
 
@@ -5016,6 +5098,11 @@ def import_episode(ep: dict, out: Path, replace: bool = False) -> None:
     # One import at a time per Sonarr: several big files moved at once make it answer too late (by mj23au, #10);
     # the downloads still run side by side
     with IMPORT_LOCKS.setdefault(sonarr_url(), threading.Lock()):
+        # Replace from an upgrade find: Sonarr's file looked at again after any wait for this lock, just before the import
+        if replace and (checked := ep.get("checkedFileId")):
+            now = sonarr_get(f"episode/{ep['id']}")
+            if now.get("hasFile") and now.get("episodeFileId") != checked:
+                raise FileChanged("Sonarr imported another file for this episode while the replacement downloaded")
         old_file = ep.get("episodeFileId") if ep.get("hasFile") else None
         for round_ in (1, 2):  # once more when Sonarr said it imported but moved nothing (by mj23au, #10)
             for attempt in range(1, IMPORT_ASKS + 1):
@@ -5384,7 +5471,9 @@ def main(episode_ids: list[int] | None = None, replace: bool = False, kind: str 
                 raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} in Settings › Connections › Sonarr first")
             with on_instance(inst):
                 episodes = chosen_episodes(episode_ids)
-                if batch and job_store().get_job(batch):
+                if batch and (record := job_store().get_job(batch)):
+                    for ep in episodes:
+                        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
                     by_id = {ep["id"]: ep for ep in episodes}
                     episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
                     for episode_id in dict.fromkeys(episode_ids):
@@ -5821,9 +5910,13 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
         except Kept as e:
             # Deliberate: the library keeps its better (or equal) file; ours waits in the downloads folder.
             run.say(f"{label}: not imported, the library keeps its file: {e}")
-            run.finish("kept", f"Not better: {e}", f"The download waits in {seen_by('sonarr_downloads', out)}")
+            changed = isinstance(e, FileChanged)  # each reason a whole text, for tools/i18n/extract.py to find
+            if changed:  # Upgrades would take this download's answer for the file Sonarr imported meanwhile
+                forget_download_answer(ep["id"])
+            run.finish("kept", f"Not replaced: {e}" if changed else f"Not better: {e}", f"The download waits in {seen_by('sonarr_downloads', out)}")
             notify_series(show, settings, "warning", f"Kept the existing file: {label}",
-                   f"Not better: {e}.\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.", batch=batch)
+                   (f"Not replaced: {e}." if changed else f"Not better: {e}.")
+                   + f"\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.", batch=batch)
             return
         except (RuntimeError, subprocess.CalledProcessError, requests.RequestException) as e:
             # The files stay in the downloads folder: nothing is imported, nothing is downloaded again.
@@ -6065,7 +6158,7 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
                             and ep.get("id")
                             and not use.get("asked_video")
                         ):
-                            note_download_answer(ep["id"], show, config)  # its best now: Upgrades needn't ask again soon
+                            note_download_answer(ep["id"], show, config, bool(request.get("generate_dv")))  # its best now: Upgrades needn't ask again soon
                         asked = {k: v for k, v in request.items() if k not in ("service", "title_id", "wanted", "output_dir", "debug")}
                         trace(f"asking for {request['service']} {request['title_id']} {wanted}, into {request['output_dir']}")
                         trace("options: " + (", ".join(f"{k}={options.HIDDEN.sub('//***@', str(v))}" for k, v in asked.items()) or "none"))  # no proxy password in the log

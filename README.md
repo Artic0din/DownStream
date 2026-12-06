@@ -476,7 +476,7 @@ Every route and its answer: **[docs/API.md](docs/API.md)**.
 | For | Where |
 |---|---|
 | 💬 Questions, help with DownStream, ideas | **[DownStream's Discord](https://discord.gg/5HmNgaGASy)** |
-| 🐛 A bug in DownStream | an [issue](https://github.com/OwnzZzZ/Unshacklarr/issues), with what Activity shows |
+| 🐛 A bug in DownStream | an [issue](https://github.com/Artic0din/Unshacklarr/issues), with what Activity shows |
 | 🧩 Unshackle itself: a service, a login, a CDM, a download it fails | **[Unshackle's GitHub](https://github.com/unshackle-dl/unshackle/issues)** or **[Unshackle's Discord](https://discord.gg/mHYyPaCbFK)** |
 | 🔒 A security flaw | a [private security advisory](https://github.com/OwnzZzZ/Unshacklarr/security/advisories/new), never a public issue |
 

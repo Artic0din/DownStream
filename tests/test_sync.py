@@ -1,9 +1,11 @@
 import asyncio
 import importlib
 import json
+import os
 import shutil
 import re
 import subprocess
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -48,6 +50,52 @@ def load(tmp_path, monkeypatch):
     monkeypatch.setattr(module.UNSHACKLE, "dl_config", lambda: {})
     monkeypatch.setattr(module.UNSHACKLE, "cdm_config", lambda: {})
     return module
+
+
+def test_the_app_reads_no_setting_from_the_shell(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    sync = importlib.reload(unshacklarr.sync)
+    settings = sync.load_settings({})
+    assert {k: settings[k] for k in sync.SETTINGS_FROM_ENV if k != "timezone"} == \
+        {k: sync.SETTINGS_DEFAULTS[k] for k in sync.SETTINGS_FROM_ENV if k != "timezone"}
+
+
+def test_a_sonarr_set_in_the_shell_stays_out_of_the_tests(tmp_path, monkeypatch):
+    """A shell with SONARR_URL (or any other setting) exported must not send the suite to that service (#581)."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    names = importlib.reload(unshacklarr.sync).SETTINGS_FROM_ENV.values()
+    shell = {**os.environ, **{name: "http://127.0.0.1:9" for name in names if name != "TZ"}}
+    test = f"{__file__}::test_the_app_reads_no_setting_from_the_shell"
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test],
+                         env=shell, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout[-2000:]
+
+
+INSTALL_SONARR = "http://sonarr-of-this-machine.invalid"
+
+
+def test_importing_the_app_loads_no_install_of_this_machine():
+    from unshacklarr import sync  # as most tests do, with no data folder of their own
+    assert sync.DATA != sync.default_data_dir()
+    assert sync.SONARR != INSTALL_SONARR, f"the tests loaded {sync.CONFIG_FILE}"
+
+
+def test_an_install_on_this_machine_stays_out_of_the_tests(tmp_path, monkeypatch):
+    """Importing the app loads config.yaml from its data folder: under the tests, never this machine's install (#585)."""
+    for name in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    import unshacklarr.sync
+    install = unshacklarr.sync.default_data_dir()  # in the home just set, as this platform places it
+    install.mkdir(parents=True)
+    (install / "config.yaml").write_text(f"settings: {{sonarr_url: '{INSTALL_SONARR}'}}\n")
+    monkeypatch.delenv("UNSHACKLARR_DATA", raising=False)
+    monkeypatch.delenv("DOWNSTREAM_DATA", raising=False)
+    test = f"{__file__}::test_importing_the_app_loads_no_install_of_this_machine"
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test],
+                         env=dict(os.environ), capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout[-2000:]
 
 
 def episode(tvdb, season, number, title="Show", aired=None):
@@ -388,6 +436,80 @@ def test_a_library_file_is_only_replaced_by_a_better_one(tmp_path, monkeypatch):
     quality[0] = 18  # 2160p beats the library's 1080p
     assert sync.main([205]) == 0
     assert [c["name"] for c in commands()] == ["ManualImport"]
+
+
+@responses.activate
+def test_replace_keeps_a_file_sonarr_imported_while_the_replacement_downloaded(tmp_path, monkeypatch):
+    # #570: Replace was checked against file 10 (#535); Sonarr imported file 11 during the download
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(111, 2, 5), "hasFile": True, "episodeFileId": 10}])
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+
+    def dl(out, wanted):
+        out.mkdir()
+        (out / "Show.S02E05.mkv").touch()
+
+    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
+
+    def replace_checked_against(file_id, batch):
+        options = {"kind": "manual", "replace": True, "episode_file_ids": {"205": file_id}}
+        sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 205),), options), job_id=batch)
+        return sync.main([205], replace=True, batch=batch)
+
+    sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
+    seen = sync.DATA / "upgrades_seen.json"  # this download's Upgrades answer, waiting for the file it brings
+    seen.write_text(json.dumps({"205": {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True},
+                                "206": {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True}}))
+    assert replace_checked_against(10, "20261206-100000-aaaaaa") == 0  # not a failure: Sonarr keeps its file
+    assert not commands()  # file 11 is not overwritten
+    assert list(json.loads(seen.read_text())) == ["206"]  # file 11 is not the one it brought: no answer for it
+    assert (tmp_path / "unshackle-111-S02E05" / "Show.S02E05.mkv").exists()  # waits in the downloads folder
+    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert card["outcome"] == "kept" and card["cause"] == (
+        "Not replaced: Sonarr imported another file for this episode while the replacement downloaded")
+    [warning] = discord_messages()
+    assert "Kept the existing file: Show S02E05" in warning and "Not replaced" in warning
+
+    shutil.rmtree(tmp_path / "unshackle-111-S02E05")
+    responses.calls.reset()
+    assert replace_checked_against(11, "20261206-100001-bbbbbb") == 0  # still the file it was checked against: replaced
+    assert [c["name"] for c in commands()] == ["ManualImport"]
+
+
+@responses.activate
+def test_a_retried_replace_is_checked_against_its_own_files_not_the_jobs_first(tmp_path, monkeypatch):
+    # #570: a retry's own options replace the job's; the file the first attempt was checked against no longer counts
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(111, 2, 5), "hasFile": True, "episodeFileId": 11}])
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+
+    def dl(out, wanted):
+        out.mkdir()
+        (out / "Show.S02E05.mkv").touch()
+
+    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
+    sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
+
+    def retried(first: int, retry: dict, batch: str) -> int:
+        item = jobs.episode_item(None, 205)
+        options = {"kind": "manual", "replace": True, "episode_file_ids": {"205": first},
+                   "item_options": {item.id: {"kind": "retry", "replace": True, **retry}}}
+        sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (item,), options), job_id=batch)
+        return sync.main([205], replace=True, batch=batch)
+
+    assert retried(10, {}, "20261206-100000-aaaaaa") == 0  # the retry checked nothing: Sonarr's file 11 is replaced
+    assert [c["name"] for c in commands()] == ["ManualImport"]
+
+    shutil.rmtree(tmp_path / "unshackle-111-S02E05", ignore_errors=True)
+    responses.calls.reset()
+    assert retried(11, {"episode_file_ids": {"205": 10}}, "20261206-100001-bbbbbb") == 0  # checked against 10: file 11 stays
+    assert not commands()
 
 
 def test_options_stack_defaults_then_service_then_series(tmp_path, monkeypatch):
@@ -766,7 +888,6 @@ def test_a_download_with_its_own_proxy_uses_it_queued_episodes_too_and_leaves_th
 
 def test_the_next_download_starts_while_the_one_before_is_imported(tmp_path, monkeypatch):
     import threading, time
-    import time
     from pathlib import Path
     sync = load(tmp_path, monkeypatch)
     events, importing, go_on = [], threading.Event(), threading.Event()
@@ -891,7 +1012,6 @@ def test_in_a_job_an_episode_has_one_card_whatever_its_tries(tmp_path, monkeypat
 
 def test_a_paused_job_ends_its_download_then_waits(tmp_path, monkeypatch):
     import threading, time
-    import time
     sync = load(tmp_path, monkeypatch)
     started = []
 
@@ -4785,7 +4905,7 @@ def test_episodes_picked_in_another_sonarr_download_for_it_with_its_ladder(tmp_p
 
 
 def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    load(tmp_path, monkeypatch)
     import unshacklarr.web
     web = importlib.reload(unshacklarr.web)
     with_4k(web.sonarr_sync)
@@ -4814,7 +4934,7 @@ def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatc
 
 
 def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    load(tmp_path, monkeypatch)
     import unshacklarr.web
     web = importlib.reload(unshacklarr.web)
     web.write_config({**web.read_config(), "series": {1: {"service": "X", "title": "t"}, 2: {"service": "X", "title": "u"}}})
@@ -5151,6 +5271,41 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
     assert json.loads(newest.read_text())["outcome"] == "failed"
 
 
+def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync.UNSHACKLE, "services", lambda: [{"tag": "ATVP", "url": "https://tv.apple.com"}])
+    ep = {"id": 205, "seasonNumber": 2, "episodeNumber": 5, "series": {"title": "Show"}}
+    rest = ("If its source is another one, the added audio may be a few seconds out of step; another team's release of the "
+            "same stream is fine. Add the audio to it, or download the whole episode again?")
+
+    def asked(want, service):
+        sync.INBOX_FILE.unlink(missing_ok=True)
+        sync.ask_audio(ep, {"service": service}, want, {"path": "/tv/Show - S02E05.mkv", "sceneName": "Show.S02E05.WEB-DL-OTHER"})
+        [item] = json.loads(sync.INBOX_FILE.read_text())["items"]
+        assert item["action"] == {"kind": "confirm-audio", "id": "audio:205", "episode": 205, "service": service,
+                                  "label": "Show S02E05", "text": item["message"]}
+        return item["message"]
+
+    assert asked("fr", "ATVP") == ("The French audio is on Apple TV+, but the file you have (Show.S02E05.WEB-DL-OTHER) "
+                                   f"doesn't say it comes from Apple TV+. {rest}")
+    assert asked("pt-BR", "ATVP").startswith("The Portuguese (Brazil) audio is on Apple TV+,")
+    assert asked("en-US", "ATVP").startswith("The English audio is on Apple TV+,")  # a region Sonarr has no name for: its language
+    assert asked("xx", "ZZZ") == ("The xx audio is on ZZZ, but the file you have (Show.S02E05.WEB-DL-OTHER) "
+                                  f"doesn't say it comes from ZZZ. {rest}")  # no name known: as written
+
+    class Stalled:  # another serve, slow or down: never waited on for a name the main one has
+        def services(self):
+            raise AssertionError("another serve was asked")
+    monkeypatch.setattr(sync, "BACKENDS", {"other": Stalled()})
+    assert asked("fr", "ATVP").startswith("The French audio is on Apple TV+,")
+    monkeypatch.setattr(sync, "BACKENDS", {})
+
+    def down():
+        raise sync.UnshackleError("unshackle serve is unreachable")
+    monkeypatch.setattr(sync.UNSHACKLE, "services", down)
+    assert asked("fr", "ATVP").startswith("The French audio is on ATVP, but")  # Unshackle down: the tag, no error
+
+
 def test_audio_only_authentication_failure_is_kept_as_evidence(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()
@@ -5347,7 +5502,7 @@ def test_a_failed_audio_join_leaves_no_partial_file_for_import(tmp_path, monkeyp
 
 
 def test_a_failed_audio_add_never_deletes_through_a_folder_swapped_for_a_link(tmp_path, monkeypatch):
-    code, audio = 2, "audio.mkv"
+    code = 2
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "film.mkv").write_bytes(b"keep me")
@@ -6091,6 +6246,23 @@ def test_a_job_takes_in_only_episodes_with_its_own_replace_choice(tmp_path, monk
     sync.waiting.pop("waiting-9", None)
     with sync.on_instance({"name": "sonarr-4k"}):
         assert sync.queued_card(ep, show, "manual", "J")["instance"] == "sonarr-4k"
+
+
+def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked_against(tmp_path, monkeypatch):
+    # #570: a cancelled Replace queued again after its turn is appended to the running job, freshly read from Sonarr;
+    # it still carries the file it was checked against, for the import to look at again
+    from unshacklarr import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    batch = "20261206-100000-aaaaaa"
+    options = {"kind": "manual", "replace": True, "episode_file_ids": {"9": 10}}
+    sync.job_store().admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 9),), options), job_id=batch)
+    job = {"episodes": [], "stubs": {}, "closed": False, "replace": True}
+    monkeypatch.setitem(sync.running_jobs, batch, job)
+    ep = {"id": 9, "seasonNumber": 2, "episodeNumber": 2, "series": {"title": "Cat's Eyes", "tvdbId": 433161}}
+    assert sync.add_to_job(batch, ep, {"service": "DSNP"}, replace=True)
+    assert [e["checkedFileId"] for e in job["episodes"]] == [10]
+    sync.waiting.pop("waiting-9", None)
 
 
 def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_another_sonarr_queued(tmp_path, monkeypatch):

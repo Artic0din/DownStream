@@ -308,7 +308,8 @@ $("#d-probe").onclick = async () => {
   const slow = slowHint(svcName(conf.service));
   try {
     const r = await api("/api/probe", { method: "POST", wait: 120,
-      body: JSON.stringify({ show: conf, seriesId: s.id, title: s.title }) });
+      body: JSON.stringify({ show: conf, seriesId: s.id, savedTvdbId: s.tvdbId, title: s.title,
+        sonarrs: (S.config.settings?.sonarrs || []).map(({ name, url }) => ({ name, url })) }) });  // its saved proxy credentials, a renamed Sonarr's too; nothing kept
     if (!mine()) return;  // another series, or this one tested again, meanwhile: the answer is not the open test's
     state.textContent = "";
     const seasons = r.seasons.map((x) => `S${x.season} (${x.episodes})`).join(", ");

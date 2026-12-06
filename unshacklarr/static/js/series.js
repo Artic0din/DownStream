@@ -840,6 +840,7 @@ async function askService(s) {
   try {
     // Each season page can list for 65 s; each other service can search and list, plus its 2 s pause.
     r = await api("/api/probe", { method: "POST", wait: 120 + 65 * Object.keys(conf.season_pages || {}).length + 132 * S.services.length, body: JSON.stringify({ show: conf, seriesId: s.id ?? inst?.id, tvdbId: s.tvdbId, title: s.title,
+      sonarrs: (S.config.settings?.sonarrs || []).map(({ name, url }) => ({ name, url })),  // its proxies' saved credentials, a renamed Sonarr's too
       ...(s.id ? {} : { sonarr: savedSonarr(inst?.name) }) }) });  // in no main Sonarr: its own Sonarr's episodes
     if (current === s) { epElsewhere = r.elsewhere || {}; epElsewhereFresh = true; epPages = r.page_suggest || {}; epAvail = viewAvail(r.available); epTitles = r.titles || []; epPagesListed = r.pages || {}; epChecked = r.checked; localTitles(r.local_titles); $("#ep-avail").hidden = false; renderSeason(); renderPreview();
       epTitlesAgree = r.titlesAgree ?? null; renderSeriesLanguage(); }
@@ -1111,7 +1112,7 @@ function renderPreview() {
   $("#oneoff-preview").replaceChildren(...(rows.length ? [el("li", { className: "head" }, el("span", { textContent: "In Sonarr" }), el("span", { textContent: trWith("On {0}", svc) }))] : []), ...rows);
 }
 /* Whether the service's episode picked is Sonarr's: the same title, another one, or none there. */
-const plainTitle = (t) => (t || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\(\s*\d+\s*\/\s*\d+\s*\)/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+const plainTitle = (t) => (t || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/&/g, " and ").replace(/\(\s*\d+\s*\/\s*\d+\s*\)/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 /* Found on the service under another number than the series' numbering gives: by its title, or by Sonarr's
    absolute number (a service numbering an anime from its first episode). A Download asks for it as found. */
 const elsewhere = (e) => ["title", "absolute"].includes(epAvail?.[e.id]?.match);
