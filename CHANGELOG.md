@@ -167,6 +167,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Check and Test this series no longer ask for a proxy's credentials again after you rename a Sonarr.** If a
+  series set a proxy with a username and password for another Sonarr's copies, renaming that Sonarr in Settings made
+  Check and Test this series refuse until you typed the credentials again. They now use the saved ones, as Save does.
+  (#563)
 - **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
   episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
   file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
