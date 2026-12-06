@@ -8,7 +8,7 @@ import re
 
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, SONARR_KEY, SONARR_URL, assert_accessible, checked, configured, jobs_for, upgradable, wait_until
+from beta_harness import NOW, SONARR_KEY, SONARR_URL, assert_accessible, checked, configured, jobs_for, on_screen, upgradable, wait_until
 
 SLOW = 5_000  # a running check is read again every 1.5 s
 BETTER = "720p AVC SDR → 1080p AVC SDR"
@@ -42,7 +42,7 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
     assert_accessible(screen)
     found.click()
     expect(screen.get_by_role("heading", name="Episodes", exact=True)).to_be_visible()
-    expect(screen.get_by_text(BETTER)).to_have_count(2)  # an episode whose file can be bettered says so
+    expect(on_screen(screen, BETTER)).to_have_count(2)  # an episode whose file can be bettered says so
     expect(screen.get_by_role("button", name="Select Upgrades, Season 1")).to_be_visible()
     expect(screen.get_by_role("button", name="Select Missing, Season 1")).to_be_visible()
     assert_accessible(screen)
@@ -72,12 +72,12 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
 def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen,
                     before=lambda server: server.web.upgrade_scan.update(running=True, done=1, total=2, series="Harbor Lights"))
-    expect(screen.get_by_text("Checking for Upgrades")).to_be_visible()
+    expect(on_screen(screen, "Checking for Upgrades")).to_be_visible()
     assert_accessible(screen)
     screen.emulate_media(color_scheme="dark")
     assert_accessible(screen)
     screen.get_by_role("button", name="Stop", exact=True).click()
-    expect(screen.get_by_text("Stopping")).to_be_visible(timeout=SLOW)
+    expect(on_screen(screen, "Stopping")).to_be_visible(timeout=SLOW)
     assert server.web.upgrade_scan["stop"] is True  # asked of the server; the check's own loop is not run here
     server.web.upgrade_scan.update(running=False, series="")
     expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible(timeout=SLOW)  # stopped before it reached it
@@ -132,7 +132,7 @@ def test_a_check_refused_says_why_under_missing(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen)
     screen.route(re.compile(r"/api/upgrades/check$"), lambda route: route.fulfill(status=409, body=BUSY, content_type="text/plain"))
     screen.get_by_role("button", name="Check for Upgrades").click()
-    expect(screen.locator("main").get_by_text(BUSY)).to_be_visible()
+    expect(on_screen(screen, BUSY)).to_be_visible()
     expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # to try again
 
 
@@ -140,7 +140,7 @@ def test_another_sonarrs_check_of_the_same_title_is_not_shown(downstream, tmp_pa
     server = opened(downstream, tmp_path, page, before=lambda server: server.web.upgrade_scan.update(
         running=True, series="Harbor Lights", sonarr="4K"))
     expect(page.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # its own Stop would stop the other Sonarr's
-    expect(page.get_by_text("Checking for Upgrades")).to_have_count(0)
+    expect(on_screen(page, "Checking for Upgrades")).to_have_count(0)
     server.web.upgrade_scan.update(running=False, series="", sonarr="")
 
 

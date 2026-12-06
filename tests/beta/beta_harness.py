@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from axe_playwright_python.sync_playwright import Axe
-from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 
 from unshacklarr.backend import UnshackleError
 
@@ -542,6 +542,13 @@ def save_config(page: Page, url: str, units: dict):
 def assert_accessible(page: Page) -> None:
     results = Axe().run(page)
     assert results.violations_count == 0, results.generate_report()
+
+
+def on_screen(where: Page | Locator, text: str | re.Pattern, *, exact: bool = False) -> Locator:
+    """Text a person sees: in the open sheet, else in main (or in where, a part of the page), never #live, the screen reader's
+    copy, which page.get_by_text also finds and an open sheet holds. Assert an announcement on page.locator("#live")."""
+    page, scope = (where, where.locator("body:not(:has(dialog[open])) main, dialog[open]")) if isinstance(where, Page) else (where.page, where)
+    return scope.get_by_text(text, exact=exact).and_(page.locator(":not(#live)"))
 
 
 def wait_until(check: Callable[[], object], timeout: float = 5.0) -> None:

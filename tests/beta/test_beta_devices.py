@@ -7,7 +7,7 @@ import yaml
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import (HEADERS, PLAYREADY, REVOKED, WIDEVINE, assert_accessible, configured, device_file, devised, wait_until)
+from beta_harness import (HEADERS, PLAYREADY, REVOKED, WIDEVINE, assert_accessible, configured, device_file, devised, on_screen, wait_until)
 
 YAML = "unshackle/unshackle.yaml"
 
@@ -62,7 +62,7 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
     page.locator("input[data-add]").set_input_files(files=[{"name": f"{REVOKED}.wvd", "mimeType": "application/octet-stream",
                                                           "buffer": device_file("Widevine")}])
     expect(card(page, REVOKED)).to_be_visible()
-    expect(page.get_by_text("Not Added")).to_have_count(0)
+    expect(on_screen(page, "Not Added")).to_have_count(0)
     assert (tmp_path / "unshackle" / "WVDs" / f"{REVOKED}.wvd").read_bytes() == device_file("Widevine")
     card(page, REVOKED).get_by_role("button", name=f"Test {REVOKED}").click()
     expect(card(page, REVOKED).get_by_text("The device is revoked: the licence server refused it")).to_be_visible()
@@ -147,7 +147,7 @@ def test_no_devices_and_a_refused_file(downstream, tmp_path, screen: Page):
                                 data={"filename": "broken.wvd", "data": base64.b64encode(b"nope").decode()}).text()
     page.locator("input[data-add]").set_input_files(files=[{"name": "broken.wvd", "mimeType": "application/octet-stream", "buffer": b"nope"}])
     expect(page.get_by_role("alert")).to_contain_text(refusal)
-    expect(page.get_by_text("Not Added")).to_be_visible()
+    expect(on_screen(page, "Not Added")).to_be_visible()
     assert_accessible(page)
 
 
@@ -157,7 +157,7 @@ def test_the_devices_cannot_be_read(downstream, tmp_path, screen: Page):
                    before=lambda s: s.web.sonarr_sync.SETTINGS.update(unshackle_config_dir=""))
     said = page.request.get(f"{server.url}/api/cdm").json()["error"]
     expect(page.get_by_role("heading", name="Can’t Read the Devices")).to_be_visible()
-    expect(page.get_by_text(said)).to_be_visible()
+    expect(on_screen(page, said)).to_be_visible()
     assert_accessible(page)
 
 
@@ -169,8 +169,8 @@ def test_read_only_and_not_described(downstream, tmp_path, screen: Page):
         server.unshackle.described = None  # serve without the /api/cdm routes
 
     server = visit(downstream, tmp_path, page, before=broken)
-    expect(page.get_by_text("Read Only")).to_be_visible()
-    expect(page.get_by_text(page.request.get(f"{server.url}/api/cdm").json()["details_error"])).to_be_visible()
+    expect(on_screen(page, "Read Only")).to_be_visible()
+    expect(on_screen(page, page.request.get(f"{server.url}/api/cdm").json()["details_error"])).to_be_visible()
     expect(page.get_by_role("button", name="Add Remote")).to_be_disabled()
     expect(card(page, WIDEVINE).get_by_role("button", name=f"Delete {WIDEVINE}")).to_be_disabled()
     show(page, "In Use")

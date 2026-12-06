@@ -9,7 +9,7 @@ from datetime import timedelta
 
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, SERIES, assert_accessible, checked, jobs_for, save_config, upgradable, upgrades, wait_until
+from beta_harness import NOW, SERIES, assert_accessible, checked, jobs_for, on_screen, save_config, upgradable, upgrades, wait_until
 
 SPREAD = "Spread Rechecks must be between 0 and 90"
 FULL = "Too many downloads requested at once: wait for some to finish"
@@ -45,12 +45,12 @@ def test_upgrades_check_then_download_replacing_the_file(downstream, tmp_path, s
     assert_accessible(screen)
     screen.get_by_role("button", name="Check for Upgrades").click()
     expect(pick(screen, "Episode 1")).to_be_visible(timeout=SLOW)
-    expect(screen.get_by_text("720p AVC SDR → 1080p AVC SDR")).to_have_count(2)
-    expect(screen.get_by_text(re.compile(r"^Checked "))).to_be_visible()
-    expect(screen.get_by_text("2 Episodes · 1080p")).to_be_visible()
+    expect(on_screen(screen, "720p AVC SDR → 1080p AVC SDR")).to_have_count(2)
+    expect(on_screen(screen, re.compile(r"^Checked "))).to_be_visible()
+    expect(on_screen(screen, "2 Episodes · 1080p")).to_be_visible()
     expect(screen.get_by_role("button", name="Download")).to_be_disabled()
     pick(screen, "Episode 1").check()
-    expect(screen.get_by_text("1 Selected")).to_be_visible()
+    expect(on_screen(screen, "1 Selected")).to_be_visible()
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     with screen.expect_request(re.compile(r"/api/download$")) as sent:
@@ -70,10 +70,10 @@ def test_quality_saves_its_settings_and_a_ladder_renamed_with_whoever_uses_it(do
     assert_accessible(screen)
     screen.get_by_label("Spread Rechecks").fill("91")
     save.click()
-    expect(screen.get_by_text(SPREAD)).to_be_visible()  # the server's words, the field as this page names it
+    expect(on_screen(screen, SPREAD)).to_be_visible()  # the server's words, the field as this page names it
     expect(screen.get_by_label("Spread Rechecks")).to_have_value("91")  # the form stays as typed
     screen.get_by_label("Spread Rechecks").fill("50")
-    expect(screen.get_by_text(SPREAD)).to_have_count(0)
+    expect(on_screen(screen, SPREAD)).to_have_count(0)
     save.click()
     wait_until(lambda: server.config()["settings"].get("upgrade_recheck_spread") == 50)
     expect(save).to_be_disabled()
@@ -100,7 +100,7 @@ def test_a_new_ladder_is_created_and_an_unused_one_deleted(downstream, tmp_path,
     assert_accessible(page)
     page.get_by_label("Name").fill("Small")
     page.get_by_label("Highest Height, Step 1").fill("480")
-    expect(page.get_by_text("Up to 480p · Any Range · Any Codec")).to_be_visible()
+    expect(on_screen(page, "Up to 480p · Any Range · Any Codec")).to_be_visible()
     page.get_by_role("button", name="Add Step").click()
     expect(page.get_by_label("Codec, Step 2")).to_be_focused()
     page.get_by_label("Codec, Step 2").select_option("HEVC")
@@ -111,7 +111,7 @@ def test_a_new_ladder_is_created_and_an_unused_one_deleted(downstream, tmp_path,
 
     page.get_by_role("link", name=re.compile(r"^Archival ")).click()
     expect(page.get_by_role("heading", name="Archival", level=1)).to_be_visible()
-    expect(page.get_by_text("Not Used")).to_be_visible()
+    expect(on_screen(page, "Not Used")).to_be_visible()
     page.get_by_role("button", name="Delete Ladder").click()
     dialog = page.get_by_role("alertdialog", name="Delete Archival?")
     expect(dialog).to_be_visible()
@@ -135,11 +135,11 @@ def test_a_ladder_refused_keeps_its_edits_under_the_servers_words(downstream, tm
     opened(downstream, tmp_path, page, "settings/quality/0")
     page.get_by_label("Name").fill("Archival")
     page.get_by_role("button", name="Save").click()
-    expect(page.get_by_text("Two quality ladders are named Archival")).to_be_visible()
+    expect(on_screen(page, "Two quality ladders are named Archival")).to_be_visible()
     page.get_by_label("Name").fill("1080p")
     page.get_by_label("Lowest Height, Step 1").fill("2160")
     page.get_by_role("button", name="Save").click()
-    expect(page.get_by_text("The quality ladder 1080p: a step's lowest height is above its highest")).to_be_visible()
+    expect(on_screen(page, "The quality ladder 1080p: a step's lowest height is above its highest")).to_be_visible()
     expect(page.get_by_label("Lowest Height, Step 1")).to_have_value("2160")
     assert_accessible(page)
 
@@ -151,7 +151,7 @@ def test_a_save_after_a_change_elsewhere_offers_reload(downstream, tmp_path, pag
     assert save_config(page, server.url, {"settings": {**settings, "upgrade_max_age_years": 3}}).ok  # another tab
     page.get_by_label("Aired Within").fill("5")
     page.get_by_role("button", name="Save").click()
-    expect(page.get_by_text("Not Saved")).to_be_visible()
+    expect(on_screen(page, "Not Saved")).to_be_visible()
     page.get_by_role("button", name="Reload").click()
     expect(page.get_by_label("Aired Within")).to_have_value("3")  # the other tab's save, read again
 
@@ -168,7 +168,7 @@ def test_quality_lists_services_series_and_release_groups(downstream, tmp_path, 
     assert saved["series"][900001].get("skip_upgrades") is True
     assert saved["service_defaults"]["ATVP"]["ladder"] == "off"
     assert saved["settings"]["upgrade_other_groups"] is True
-    expect(page.get_by_text("No Group")).to_be_visible()
+    expect(on_screen(page, "No Group")).to_be_visible()
     expect(page.get_by_role("link", name=re.compile(r"^Archival "))).to_contain_text("1 Series")
 
 
@@ -215,7 +215,7 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     page.reload()
     expect(heading(page, "Check Incomplete")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
-    expect(page.get_by_text("Some episodes couldn’t be checked.")).to_be_visible()
+    expect(on_screen(page, "Some episodes couldn’t be checked.")).to_be_visible()
     expect(heading(page, "No Upgrades")).to_have_count(0)
     assert_accessible(page)
     server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
@@ -231,7 +231,7 @@ def test_a_series_card_names_each_ladder_its_finds_came_from(downstream, tmp_pat
     found["items"][1]["ladder"] = "Archival"  # a season on its own page, on another ladder
     page.route(re.compile(r"/api/upgrades$"), lambda route: route.fulfill(json=found))
     page.reload()
-    expect(page.get_by_text("2 Episodes · 1080p, Archival")).to_be_visible()
+    expect(on_screen(page, "2 Episodes · 1080p, Archival")).to_be_visible()
 
 
 def test_downloading_every_tick_keeps_focus_on_the_screen(downstream, tmp_path, page):
@@ -292,11 +292,11 @@ def test_a_running_check_shows_progress_and_stops(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "downloads/upgrades")
     server.web.upgrade_scan.update(running=True, done=1, total=4, series="Harbor Lights")
     page.reload()
-    expect(page.get_by_text("Checking Harbor Lights")).to_be_visible()
+    expect(on_screen(page, "Checking Harbor Lights")).to_be_visible()
     expect(page.get_by_role("progressbar", name="Upgrades check")).to_have_attribute("aria-valuenow", "1")
     assert_accessible(page)
     page.get_by_role("button", name="Stop").click()
-    expect(page.get_by_text("Stopping")).to_be_visible(timeout=SLOW)
+    expect(on_screen(page, "Stopping")).to_be_visible(timeout=SLOW)
     assert server.web.upgrade_scan["stop"] is True  # asked of the server; the check's own loop is not run here
     server.web.upgrade_scan.update(running=False, series="")
     expect(heading(page, "Not Checked Yet")).to_be_visible(timeout=SLOW)  # stopped before it found anything
@@ -311,7 +311,7 @@ def test_a_check_refused_while_one_runs_says_why(downstream, tmp_path, page):
     page.route(re.compile(r"/api/upgrades$"), lambda route: route.fulfill(json={**upgrades(server, page), "scan": {
         "running": False, "done": 0, "total": 0, "series": "", "errors": 0, "sonarr": "", "stopping": False}}))
     page.get_by_role("button", name="Check", exact=True).click()
-    expect(page.locator("main").get_by_text("A check of Sonarr is running: Harbor Lights. Try again once it ends.")).to_be_visible()
+    expect(on_screen(page, "A check of Sonarr is running: Harbor Lights. Try again once it ends.")).to_be_visible()
     server.web.upgrade_scan.update(running=False, series="")
 
 
@@ -329,8 +329,8 @@ def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, 
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
     page.get_by_role("button", name="Download").click()
-    expect(page.get_by_text("Not Queued")).to_be_visible()
-    expect(page.locator("main").get_by_text(FULL)).to_be_visible()
+    expect(on_screen(page, "Not Queued")).to_be_visible()
+    expect(on_screen(page, FULL)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {FULL}")
     assert [a["episodeIds"] for a in asked] == [[1001], [2001]] and all(a["replace"] is True for a in asked)
     expect(page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b"))).to_be_checked()  # still to send
@@ -343,7 +343,7 @@ def test_upgrades_and_quality_that_fail_to_load_try_again(downstream, tmp_path, 
     page.route(re.compile(r"/api/upgrades(/groups)?$"), lambda route: route.fulfill(status=502, body="Sonarr didn't answer", content_type="text/plain"))
     page.goto(f"{server.url}/#/downloads/upgrades")
     expect(heading(page, "Can’t Load Upgrades")).to_be_visible()
-    expect(page.get_by_text("Sonarr didn't answer")).to_be_visible()
+    expect(on_screen(page, "Sonarr didn't answer")).to_be_visible()
     page.set_viewport_size({"width": 1280, "height": 800})  # under the hidden Back, as a loaded screen's title sits
     assert page.evaluate("getComputedStyle(document.querySelector('main .titlebar')).paddingTop") == \
         page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--s8').trim()")

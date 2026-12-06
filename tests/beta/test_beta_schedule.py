@@ -4,7 +4,7 @@ import re
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import airing, airing_this_week, assert_accessible, configured, wait_until
+from beta_harness import airing, airing_this_week, assert_accessible, configured, on_screen, wait_until
 
 DOWN = "Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. (Connection refused)"
 
@@ -84,7 +84,7 @@ def test_loading_then_a_sonarr_that_cant_be_reached_then_try_again(downstream, t
     wait_until(lambda: held)
     held[0].fulfill(status=502, body=DOWN, content_type="text/plain")
     expect(screen.get_by_role("heading", name="Can’t Load the Schedule")).to_be_visible()
-    expect(screen.get_by_text(DOWN)).to_be_visible()  # the server's words, as written
+    expect(on_screen(screen, DOWN)).to_be_visible()  # the server's words, as written
     expect(screen.locator("#live")).to_have_text(DOWN)  # and said: the heading that takes the focus is the screen's own
     expect(screen.get_by_role("button", name="Later Week")).to_be_disabled()
     assert_accessible(screen)
@@ -139,7 +139,7 @@ def test_an_episode_out_days_before_it_airs_is_in_the_week_it_comes_out(downstre
     # airs ten days from now, after the week shown; its service has it four days before, within it
     schedule(downstream, tmp_path, screen, {"release_day": -4, "release_time": "06:00"}, [(1, 8, 10)])
     expect(screen.get_by_role("heading", name="Next Sync")).to_be_visible()
-    expect(screen.get_by_text("S01E08 · Episode 8")).to_be_visible()
+    expect(on_screen(screen, "S01E08 · Episode 8")).to_be_visible()
 
 
 def test_an_episode_waiting_to_import_is_not_up_next(downstream, tmp_path, screen):
