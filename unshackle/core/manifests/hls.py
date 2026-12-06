@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 from collections.abc import Callable
@@ -45,7 +46,7 @@ from unshackle.core.drm.cenc import (
     key_system,
 )
 from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decrypter
-from unshackle.core.drm.verify import decrypt_track, read_top_level_box, walk
+from unshackle.core.drm.verify import children, decrypt_track, read_top_level_box, walk
 from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
 from unshackle.core.manifests.hls_keys import ReadInit, key_spans, keyformat, uri_key
@@ -1183,6 +1184,119 @@ class HLS:
             return PeriodRebase(periods, timescale).append
         return plain
 
+    _VISUAL_SAMPLE_ENTRIES = frozenset(
+        {
+            b"avc1",
+            b"avc2",
+            b"avc3",
+            b"avc4",
+            b"hvc1",
+            b"hev1",
+            b"dvh1",
+            b"dvhe",
+            b"dva1",
+            b"dvav",
+            b"vp08",
+            b"vp09",
+            b"av01",
+            b"mp4v",
+            b"vvc1",
+            b"vvi1",
+            b"encv",
+        }
+    )
+    _AUDIO_SAMPLE_ENTRIES = frozenset(
+        {
+            b"mp4a",
+            b"ac-3",
+            b"ec-3",
+            b"ac-4",
+            b"mlpa",
+            b"Opus",
+            b"fLaC",
+            b"dtsc",
+            b"dtse",
+            b"dtsh",
+            b"dtsl",
+            b"dtsx",
+            b"enca",
+        }
+    )
+
+    @classmethod
+    def _normalize_stsd(cls, stsd: bytes) -> bytes:
+        """Strip informational bitrate metadata (``btrt``) from MP4 sample entries so bitrate-only changes match."""
+        if len(stsd) < 8:
+            return stsd
+        out = bytearray(stsd[:8])
+        entry_start = 8
+        for entry_kind, entry_body, entry_end in children(stsd, 8):
+            header_len: int | None = None
+            if entry_kind in cls._VISUAL_SAMPLE_ENTRIES:
+                header_len = 78
+            elif entry_kind in cls._AUDIO_SAMPLE_ENTRIES and entry_body + 10 <= entry_end:
+                version = struct.unpack_from(">H", stsd, entry_body + 8)[0]
+                header_len = {0: 28, 1: 44, 2: 64}.get(version)
+            if header_len is not None and entry_body + header_len <= entry_end:
+                kept = bytearray(stsd[entry_body : entry_body + header_len])
+                pos = entry_body + header_len
+                parsed_any = False
+                for child_kind, _, child_end in children(stsd, pos, entry_end):
+                    if child_kind != b"btrt":
+                        kept.extend(stsd[pos:child_end])
+                    pos = child_end
+                    parsed_any = True
+                if parsed_any and pos == entry_end:
+                    out.extend(struct.pack(">I", 8 + len(kept)) + entry_kind + kept)
+                    entry_start = entry_end
+                    continue
+            out.extend(stsd[entry_start:entry_end])
+            entry_start = entry_end
+        if entry_start < len(stsd):
+            out.extend(stsd[entry_start:])
+        return bytes(out)
+
+    @staticmethod
+    def _tkhd_track_id(payload: bytes) -> int | None:
+        if not payload:
+            return None
+        offset = 20 if payload[0] == 1 else 12
+        if len(payload) < offset + 4:
+            return None
+        return struct.unpack_from(">I", payload, offset)[0]
+
+    @staticmethod
+    def _mdhd_timescale(payload: bytes) -> int | None:
+        if not payload:
+            return None
+        offset = 20 if payload[0] == 1 else 12
+        if len(payload) < offset + 4:
+            return None
+        return struct.unpack_from(">I", payload, offset)[0]
+
+    @staticmethod
+    def _merge_fallback_config(
+        path: Path,
+    ) -> tuple[list[int | None], list[bytes], list[int | None], list[bytes]] | None:
+        """Byte-copy compatibility fingerprint for ``merge_segments``: timescales, normalized stsd, track IDs, trex."""
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return None
+        timescales: list[int | None] = []
+        stsds: list[bytes] = []
+        track_ids: list[int | None] = []
+        trexs: list[bytes] = []
+        for kind, body, end in walk(moov):
+            if kind == b"mdhd":
+                timescales.append(HLS._mdhd_timescale(moov[body:end]))
+            elif kind == b"stsd":
+                stsds.append(HLS._normalize_stsd(moov[body:end]))
+            elif kind == b"tkhd":
+                track_ids.append(HLS._tkhd_track_id(moov[body:end]))
+            elif kind == b"trex":
+                trexs.append(moov[body + 4 : end] if end - body >= 4 else moov[body:end])
+        return timescales, stsds, track_ids, trexs
+
     @staticmethod
     def codec_config(path: Path) -> tuple[int | None, list[bytes]] | None:
         """The media timescale and sample descriptions of the moov in `path`, or None when it has no moov."""
@@ -1205,6 +1319,8 @@ class HLS:
         FFmpeg concat reports nothing per segment, so progress only advances on the binary
         fallback, which copies one segment at a time. A duration of a segment places the next
         segment that far after its start, in place of where FFmpeg reads its end.
+
+        Inputs with different codec configurations raise when FFmpeg is missing or fails, as no byte copy plays them.
 
         Returns the file size of the merged file.
         """
@@ -1229,6 +1345,8 @@ class HLS:
                     except OSError:
                         pass  # Directory cleanup failed, but merge succeeded
 
+        ffmpeg_error: Exception | None = None
+        failure = ""
         if binaries.FFMPEG:
             demuxer_file = save_path.parent / f"ffmpeg_concat_demuxer_{save_path.stem}.txt"
             try:
@@ -1273,10 +1391,8 @@ class HLS:
                 stderr = getattr(e, "stderr", None) or ""
                 if isinstance(stderr, bytes):
                     stderr = stderr.decode("utf-8", "replace")
-                logging.getLogger("HLS").debug(
-                    f"FFmpeg concat failed ({e}), falling back to binary concatenation"
-                    + (f": {stderr.strip()}" if stderr.strip() else "")
-                )
+                ffmpeg_error, failure = e, f"{e}" + (f": {stderr.strip()}" if stderr.strip() else "")
+                logging.getLogger("HLS").debug(f"FFmpeg concat failed, falling back to binary concatenation: {failure}")
                 with suppress(OSError):
                     save_path.unlink(missing_ok=True)
             else:
@@ -1295,6 +1411,21 @@ class HLS:
             finally:
                 with suppress(OSError):
                     demuxer_file.unlink(missing_ok=True)
+
+        # a byte copy keeps one moov per input and players read the first, so inputs that change codec
+        # (or mix fMP4 with non-fMP4 / unparsed inputs) need FFmpeg
+        configs = [HLS._merge_fallback_config(segment) for segment in segments]
+        if any(codec is not None for codec in configs) and any(codec != configs[0] for codec in configs):
+            with suppress(OSError):
+                save_path.unlink(missing_ok=True)
+            if ffmpeg_error is None:
+                raise OSError(
+                    'FFmpeg executable "ffmpeg" was not found but is required to merge segments '
+                    "with different codec configurations."
+                )
+            raise RuntimeError(
+                f"FFmpeg failed to merge segments with different codec configurations: {failure}"
+            ) from ffmpeg_error
 
         logging.getLogger("HLS").debug(f"Using binary concatenation for {len(segments)} segments")
         with open(save_path, "wb") as output_file:
