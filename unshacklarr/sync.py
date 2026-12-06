@@ -4738,6 +4738,12 @@ def ladder_of(show: dict, config: dict) -> dict | None:
     return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
 
 
+def ladder_stamp(ladder: dict | None) -> str:
+    """The ladder an Upgrades answer was judged against, its name and steps: a kept answer is reused only while the
+    episode's ladder is the same (#505)."""
+    return hashlib.sha1(json.dumps([ladder["name"], ladder["steps"]], sort_keys=True).encode()).hexdigest()[:12] if ladder else ""
+
+
 HEIGHTS = (4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240)  # the classes a picture is called by
 
 
@@ -4885,7 +4891,7 @@ def note_download_answer(episode_id: int, show: dict, config: dict) -> None:
     with upgrades_lock:
         seen = read_json(path, {})
         seen[str(episode_id)] = {"checked": datetime.now(timezone.utc).isoformat(), "file": None, "item": None,
-                                 "groups": ours, "download": True}
+                                 "groups": ours, "ladder": ladder_stamp(ladder_of(show, config)), "download": True}
         write_atomic(path, json.dumps(seen))
 
 

@@ -8538,6 +8538,80 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
     assert listed(tvdb="2", sonarr="sonarr-4k") == {"items": [{**deleted, "running": False}, {**legacy, "running": False}], "scanned": False}
 
 
+def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_against_changes(tmp_path, monkeypatch):
+    # #505: an answer kept upgrade_recheck_days was reused after a ladder edit, so Upgrades listed (and Replace downloaded)
+    # an episode found under the old ladder. Kept only while the episode's ladder, steps and all, is the same
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    hevc, avc = {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080}, {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: X, title: t, ladder: L}\n  2: {service: Y, title: u}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [hevc, avc]}, {"name": "M", "steps": [hevc, avc]}]
+    config["settings"] = {"quality_ladder": "M"}  # series 2: no ladder of its own nor of its service's
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}, 2: {"id": 8, "tvdbId": 2, "title": "Two"}})
+    files = {1: 70, 2: 80}
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [  # each series' S01E01, an AVC 1080p file: step 2
+        {"id": p["seriesId"] - 6, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": files[p["seriesId"] - 6],
+         "episodeFile": {"id": files[p["seriesId"] - 6], "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"},
+                         "dateAdded": added}}])
+    added = "2020-01-01T00:00:00Z"
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {"service": show["service"], "title_id": "t", "wanted": [wanted]})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    asked = []
+    monkeypatch.setattr(sync, "list_tracks", lambda show, config, request, ladder=None: asked.append(show["service"]) or
+                        [{"title": {"season": 1, "number": 1}, "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}]}])
+
+    def check() -> list[str]:
+        asked.clear()
+        web.scan_upgrades()
+        return sorted(asked)
+    listed = lambda: sorted((i["tvdbId"], i["ladder"]) for i in web.read_json(web.upgrades_file(""), {})["items"])  # noqa: E731
+    assert check() == ["X", "Y"] and listed() == [(1, "L"), (2, "M")]  # HEVC on the service: step 1, better than the file
+    assert check() == []  # answered lately: not asked again
+    config["quality_ladders"].append({"name": "N", "steps": [avc]})
+    config["settings"]["download_only"] = True
+    assert check() == [] and listed() == [(1, "L"), (2, "M")]  # a Save that changes neither episode's ladder keeps both answers
+
+    # a step of L changed: HEVC now below the file's AVC. Its find is gone at once, not kept from the old ladder
+    config["quality_ladders"][0] = {"name": "L", "steps": [{**hevc, "codec": "AV1"}, avc, hevc]}
+    assert check() == ["X"] and listed() == [(2, "M")]
+    config["quality_ladders"][0] = {"name": "L", "steps": [hevc, avc]}
+    assert check() == ["X"] and listed() == [(1, "L"), (2, "M")]
+
+    config["service_defaults"] = {"Y": {"ladder": "L"}}  # series 2's service now has a ladder: only series 2 asked again
+    assert check() == ["Y"] and listed() == [(1, "L"), (2, "L")]
+    config["settings"]["quality_ladder"] = "N"  # the service's ladder still wins for series 2: nothing asked
+    assert check() == []
+    del config["service_defaults"]  # the settings' own ladder now: N, where the file is already on its first step
+    assert check() == [] and listed() == [(1, "L")]
+    config["series"][1]["ladder"] = "M"  # same steps, another ladder: asked again
+    assert check() == ["X"] and listed() == [(1, "M")]
+    config["series"][1]["ladder"] = "off"
+    assert check() == [] and listed() == []
+
+    # an answer kept before #505 carries no ladder: asked again once, then kept with it
+    config["series"][1]["ladder"], config["settings"]["quality_ladder"] = "L", "M"
+    assert check() == ["X", "Y"]
+    seen = web.read_json(web.upgrades_seen_file(""), {})
+    del seen["1"]["ladder"]
+    web.write_atomic(web.upgrades_seen_file(""), json.dumps(seen))
+    assert check() == ["X"] and check() == []
+
+    # a download's own answer: kept for the file it brings while the ladder is the same, asked again once it changes
+    from datetime import datetime, timedelta
+    for file, steps, again in ((71, [hevc, avc], []), (72, [hevc, avc, {**hevc, "codec": "AV1"}], ["X"])):
+        sync.note_download_answer(1, config["series"][1], config)
+        then = datetime.fromisoformat(web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"])
+        files[1], added = file, (then + timedelta(minutes=40)).isoformat()
+        config["quality_ladders"][0]["steps"] = steps
+        assert check() == again
+
+
 def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates_the_full_check(tmp_path, monkeypatch):
     # #525: a download between the full check and a check of one series hid what that series' check found; and a
     # series checked before any full check dated the full check, so the scheduled one waited upgrade_check_days

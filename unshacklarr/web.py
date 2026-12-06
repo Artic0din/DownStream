@@ -6858,7 +6858,7 @@ UPGRADE_BATCH = 10  # episodes of one series asked in one list-tracks: one login
 
 
 def upgrades_seen_file(name: str = "") -> Path:
-    """Each episode's last answer, kept upgrade_recheck_days: {episode id: {"checked", "file", "item"}}. Another Sonarr's apart."""
+    """Each episode's last answer, kept upgrade_recheck_days: {episode id: {"checked", "file", "item", "ladder"}}. Another Sonarr's apart."""
     return sonarr_sync.DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
 
 
@@ -6932,8 +6932,9 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):  # by mj23au
                 hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {"file": e.get("episodeFileId")}
             if keep_days and hit and hit.get("file") == e.get("episodeFileId") and hit.get("groups", "") == w[4].get("ours", "") \
+                    and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2]) \
                     and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days)):
-                upgrade_scan["done"] += 1  # answered lately, for this very file: not asked again
+                upgrade_scan["done"] += 1  # answered lately, for this very file and ladder: not asked again
                 if hit.get("item"):  # labelled as the file is labelled now, and for this very file
                     found.append({**hit["item"], "file": file_label(w[4]), "episodeFileId": e.get("episodeFileId")})
             else:
@@ -6977,14 +6978,16 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         by_key.setdefault(f"S{int(t['season']):02}E{int(t['number']):02}", []).append(ep)
                 if len(wanted) == 1 and listed and not by_key:  # one episode asked, its answer without a title
                     by_key[next(iter(wanted))] = listed
+                stamp = sonarr_sync.ladder_stamp(ladder)
                 for key, (serie_, show_, ladder_, e, track, step) in wanted.items():
                     parts = by_key.get(key.split(".")[0])
                     if parts is None:  # left out of the answer, not on the service now: kept as such, asked
                         seen[str(e["id"])] = {"checked": now.isoformat(), "file": e.get("episodeFileId"), "item": None,
-                                              "groups": track.get("ours", ""), "absent": True}  # again once due (by mj23au)
+                                              "groups": track.get("ours", ""), "ladder": stamp, "absent": True}  # again once due (by mj23au)
                         continue
                     item = upgrade_item(serie, ladder, e, track, step, sonarr_sync.climb(ladder, parts, bool(request.get("generate_dv"))))
-                    seen[str(e["id"])] = {"checked": now.isoformat(), "file": e.get("episodeFileId"), "item": item, "groups": track.get("ours", "")}
+                    seen[str(e["id"])] = {"checked": now.isoformat(), "file": e.get("episodeFileId"), "item": item,
+                                          "groups": track.get("ours", ""), "ladder": stamp}
                     if item:
                         found.append(item)
         with sonarr_sync.upgrades_lock:  # a download's own answer noted while this check ran stays (by mj23au)
