@@ -375,6 +375,68 @@ def test_a_check_answered_after_its_series_was_left_says_nothing(downstream, tmp
     expect(page.locator("#live")).not_to_contain_text("Check Failed")
 
 
+def press_episodes_download(page: Page) -> None:
+    page.get_by_role("checkbox").first.check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download").click()
+
+
+@pytest.mark.parametrize("status, body", [(429, "Too many downloads requested at once: wait for some to finish"),
+                                          (200, json.dumps({"running": True, "outcome": "queued", "job_id": "late"}))], ids=["refused", "queued"])
+@pytest.mark.parametrize("view, failing, press", [  # each way Detail and Episodes download, all through download() (#500)
+    pytest.param("", False, lambda page: page.get_by_role("button", name="Download 2 Episodes").click(), id="detail"),
+    pytest.param("", False, lambda page: page.get_by_role("button", name="Download Harbor Lights S01E04").click(), id="detail-row"),
+    pytest.param("", True, lambda page: page.get_by_role("button", name="Retry", exact=True).click(), id="retry"),
+    pytest.param("/episodes", False, press_episodes_download, id="episodes")])
+def test_a_download_answered_after_its_series_was_left_says_nothing(downstream, tmp_path, page, view, failing, press, status, body):
+    if failing:
+        ran(tmp_path, "failed", 3)
+    opened(downstream, tmp_path, page, f"/900001{view}")
+    answer = {"status": status, "body": body, "content_type": "text/plain" if status >= 400 else "application/json"}
+    asked: list[Route] = []  # the first held until the screen is left; a retry's next ones answered alike
+    page.route(re.compile(r"/api/download$"), lambda route: route.fulfill(**answer) if asked else asked.append(route))
+    press(page)
+    until(page, lambda: asked)
+    page.evaluate("location.hash = '#/downloads'")  # left before the server answers
+    expect(heading(page, "Downloads")).to_be_visible()
+    expect(page.locator("main .sk")).to_have_count(0)
+    page.wait_for_timeout(200)  # anything the new screen says of itself, said
+    shown, said = page.locator("main").inner_html(), page.locator("#live").text_content()
+    with page.expect_response(re.compile(r"/api/download$")):
+        asked[0].fulfill(**answer)
+    page.wait_for_timeout(300)
+    assert page.locator("#live").text_content() == said
+    assert page.locator("main").inner_html() == shown
+
+
+# say()'s 50 ms timers held until release() runs them, so the screen can change between a say and its words being read
+HOLD_SAY = """() => {
+  const held = window.held = new Map(), set = window.setTimeout, clear = window.clearTimeout;
+  let n = 0;
+  window.setTimeout = (fn, ms, ...args) => ms === 50 ? (held.set(--n, () => fn(...args)), n) : set(fn, ms, ...args);
+  window.clearTimeout = id => held.delete(id) || clear(id);
+  window.release = () => { held.forEach(fn => fn()); held.clear(); };
+}"""
+
+
+@pytest.mark.parametrize("status, body, words", [(429, "Too many downloads requested at once: wait for some to finish", "Too many"),
+                                                 (200, json.dumps({"running": True, "outcome": "queued", "job_id": "late"}), "queued")],
+                         ids=["refused", "queued"])
+def test_a_download_answered_as_its_series_is_left_says_nothing_on_the_next(downstream, tmp_path, page, status, body, words):
+    opened(downstream, tmp_path, page, "/900001")
+    asked: list[Route] = []
+    page.route(re.compile(r"/api/download$"), lambda route: asked.append(route))
+    page.get_by_role("button", name="Download 2 Episodes").click()
+    until(page, lambda: asked)
+    page.evaluate(HOLD_SAY)
+    asked[0].fulfill(status=status, body=body, content_type="text/plain" if status >= 400 else "application/json")
+    page.wait_for_function("() => window.held.size")  # answered on its own screen: its words wait their 50 ms
+    page.evaluate("location.hash = '#/downloads'")  # left within them
+    expect(heading(page, "Downloads")).to_be_visible()
+    expect(page.locator("main .sk")).to_have_count(0)
+    page.evaluate("release()")
+    assert words not in page.locator("#live").text_content()
+
+
 def test_search_and_check_take_turns(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     checks, searches = held(page, "probe"), held(page, r"series/search")
