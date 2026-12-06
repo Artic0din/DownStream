@@ -1,0 +1,43 @@
+"""Static hygiene check: forbid dead top-level helpers under unshacklarr/static/js/."""
+
+from collections import Counter
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parent.parent
+JS_DIR = ROOT / "unshacklarr" / "static" / "js"
+INDEX_HTML = ROOT / "unshacklarr" / "static" / "index.html"
+DEMO_JS = ROOT / "demo" / "demo.js"
+
+TOP_LEVEL_FUNC = re.compile(r"^(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_$]*)\s*\(")
+TOP_LEVEL_ARROW = re.compile(
+    r"^(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"
+)
+# shortcut: the name anywhere else (comment, string, property, local, own recursive call) counts as a use; parse the JS if that lets one through.
+IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_$]*\b")
+
+
+def test_no_unused_top_level_js_helpers():
+    js_files = sorted(JS_DIR.rglob("*.js"))
+    sources = {p: p.read_text(encoding="utf8") for p in js_files}
+    runtime_text = "\n".join([
+        *sources.values(),
+        INDEX_HTML.read_text(encoding="utf8"),
+        DEMO_JS.read_text(encoding="utf8") if DEMO_JS.exists() else "",
+    ])
+    counts = Counter(IDENT.findall(runtime_text))
+
+    unused: list[str] = []
+    for path, text in sources.items():
+        rel = path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            match = TOP_LEVEL_FUNC.match(line) or TOP_LEVEL_ARROW.match(line)
+            if match:
+                name = match.group(1)
+                if counts[name] <= 1:
+                    unused.append(f"{rel}:{lineno} `{name}`")
+
+    assert not unused, (
+        "Remove dead top-level JS helpers (unreferenced in static/js, index.html, or demo.js): "
+        + ", ".join(unused)
+    )

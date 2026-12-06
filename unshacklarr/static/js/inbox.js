@@ -17,10 +17,6 @@ async function refreshInbox() {
   return true;
 }
 /* Text with its https links clickable; nothing of it ever read as HTML. */
-function linkified(text) {
-  return String(text || "").split(/(https:\/\/[^\s<>"]+[^\s<>".,;:!?)])/).map((part, i) =>
-    i % 2 ? el("a", { href: part, target: "_blank", rel: "noopener", textContent: part }) : part);
-}
 function linkifiedTranslated(text) {
   const raw = String(text || ""), urls = [];
   let mark = "\uE000";
@@ -32,7 +28,6 @@ function linkifiedTranslated(text) {
   return out.split(split).map((part, i) =>
     i % 2 ? el("a", { href: urls[+part], target: "_blank", rel: "noopener", textContent: urls[+part] }) : part).filter(Boolean);
 }
-const copyCode = async (code) => { try { await navigator.clipboard.writeText(code); toast("Code copied"); } catch { /* on screen anyway */ } };
 /* One line per series and kind of news on a given day: "Downloaded · Faites entrer l'accusé" with its episodes. */
 const INBOX_LEVELS = { success: "Downloaded", warning: "Warnings", error: "Failed" };
 const INBOX_EP_LIMIT = 6;
