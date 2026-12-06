@@ -813,19 +813,14 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
                 per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
 
 
-def real_config(body: dict, saved: dict) -> None:
-    """What the browser sends back, its masked secrets replaced by the saved ones."""
-    body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
-    for service, levels in (body.get("service_defaults") or {}).items():
-        for level in OPTION_LEVELS:
-            levels[level] = real_options(levels.get(level), (saved["service_defaults"].get(service) or {}).get(level))
-    # each Sonarr's saved name: renamed, it is found by its address; given a new address, by its name. Its name and
-    # its address naming two saved Sonarrs (one removed, the other moved onto its name or address in the same edit):
-    # no guess, its masked proxy passwords are asked for again rather than another Sonarr's put back
-    before_sonarrs = {o.get("name"): o for o in saved["settings"].get("sonarrs") or []}
+def sonarr_was(given, saved: list | None) -> dict:
+    """Each Sonarr's saved name by the name the browser gives it, for real_series. Renamed, it is found by its address;
+    given a new address, by its name. Its name and its address naming two saved Sonarrs (one removed, the other moved
+    onto its name or address in the same edit): None, no guess, its masked proxy passwords are asked for again rather
+    than another Sonarr's put back."""
+    before_sonarrs = {o.get("name"): o for o in saved or []}
     was = {}
-    given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
-    for i in given if isinstance(given, list) else []:  # its shape is checked later, by check_sonarrs
+    for i in given if isinstance(given, list) else []:  # unchecked: only each entry's name and address are read
         if not isinstance(i, dict):
             continue
         name, url = str(i.get("name") or "").strip(), str(i.get("url") or "").strip().rstrip("/")
@@ -835,6 +830,17 @@ def real_config(body: dict, saved: dict) -> None:
             was[name] = None
         elif old := by_url or by_name:
             was[name] = old.get("name")
+    return was
+
+
+def real_config(body: dict, saved: dict) -> None:
+    """What the browser sends back, its masked secrets replaced by the saved ones."""
+    body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
+    for service, levels in (body.get("service_defaults") or {}).items():
+        for level in OPTION_LEVELS:
+            levels[level] = real_options(levels.get(level), (saved["service_defaults"].get(service) or {}).get(level))
+    given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
+    was = sonarr_was(given, saved["settings"].get("sonarrs"))  # the list's shape is checked later, by check_sonarrs
     for key, show in (body.get("series") or {}).items():
         real_series(show, saved["series"].get(int(key)) if str(key).isdigit() else None, was)
     notifications = body.get("notifications") or {}
@@ -5949,10 +5955,11 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
-    # the page holds a proxy's credentials masked: the saved series' are put back, as on save. Test this series names it
-    # by savedTvdbId alone: a tvdbId also keeps the listing and searches the other services
-    saved = body.get("tvdbId") or body.get("savedTvdbId")
-    real_series(show, read_config()["series"].get(int(saved)) if saved else None, {})
+    # the page holds a proxy's credentials masked: the saved series' are put back, as on save, a Sonarr renamed in the
+    # page found by the Sonarr list it sends. Test this series names it by savedTvdbId alone: a tvdbId also keeps the
+    # listing and searches the other services
+    saved, config = body.get("tvdbId") or body.get("savedTvdbId"), read_config()
+    real_series(show, config["series"].get(int(saved)) if saved else None, sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")))
     show = {**show, "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()}}
     inst = None
     try:
