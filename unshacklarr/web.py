@@ -306,32 +306,6 @@ last_sync: datetime | None = None
 
 
 # A site's streaming brand, for services whose help names only their site (or an old brand). Extend per country.
-SERVICE_BRANDS = {
-    "netflix.com": "Netflix", "tv.apple.com": "Apple TV+", "primevideo.com": "Prime Video", "disneyplus.com": "Disney+",
-    "paramountplus.com": "Paramount+", "hbomax.com": "HBO Max", "max.com": "HBO Max", "hayu.com": "hayu",
-    "binge.com.au": "Binge", "stan.com.au": "Stan", "sbs.com.au": "SBS On Demand", "7plus.com.au": "7plus",
-    "iview.abc.net.au": "ABC iview", "9now.com.au": "9Now", "10.com.au": "10", "10play.com.au": "10",
-    "amazon.com": "Prime Video", "amazon.fr": "Prime Video", "amazon.de": "Prime Video",
-}
-
-
-def service_name(service: dict) -> str:
-    """What people call a service: its site's brand ("Apple TV+" for tv.apple.com), else the name in its help
-    ("Service code for RMC+ (https://…)"), else its site ("rmcplus.fr"), else its tag."""
-    first = (service.get("help") or "").strip().split("\n")[0]
-    url = str(service.get("url") or "").split(",")[0].strip() or next(iter(re.findall(r"https?://[^\s,]+", first)), "")
-    try:
-        site = (urlparse(url.rstrip(").;:")).hostname or "").removeprefix("www.")
-    except ValueError:  # a malformed URL ("https://[…]"): named from its help or tag
-        site = ""
-    m = re.match(r"Service (?:code )?(?:for|pour) (.+?)(?:\s*[(\[—]|\.?$)", first)
-    name = re.sub(r"(?:'s)? streaming service$|,? streaming service$", "", m.group(1), flags=re.IGNORECASE).strip() if m else ""
-    if not name or name.startswith("http"):
-        name = site
-    brand = next((b for domain, b in SERVICE_BRANDS.items() if site == domain or site.endswith("." + domain)), "")
-    return brand or name or service["tag"]
-
-
 def service_domains(services: list[dict] | None = None) -> dict[str, str]:
     """Map each site to the installed service for it: what the services name in their help (e.g. "https://crave.ca")
     first, then the SITES the help leaves out, under the code this Unshackle has for them. A site with no installed
@@ -826,6 +800,19 @@ def real_options(opts: dict, saved: dict) -> dict:
     return out
 
 
+def real_series(show: dict, before: dict | None, was: dict) -> None:
+    """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
+    Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
+    for level in OPTION_LEVELS:
+        show[level] = real_options(show.get(level), (before or {}).get(level))
+    if isinstance(show.get("fallback"), dict):
+        show["fallback"]["service_options"] = real_options(show["fallback"].get("service_options"), ((before or {}).get("fallback") or {}).get("service_options"))
+    for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
+        for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
+            if isinstance(per, dict) and level in per:
+                per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
+
+
 def real_config(body: dict, saved: dict) -> None:
     """What the browser sends back, its masked secrets replaced by the saved ones."""
     body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
@@ -849,15 +836,7 @@ def real_config(body: dict, saved: dict) -> None:
         elif old := by_url or by_name:
             was[name] = old.get("name")
     for key, show in (body.get("series") or {}).items():
-        before = saved["series"].get(int(key)) if str(key).isdigit() else None
-        for level in OPTION_LEVELS:
-            show[level] = real_options(show.get(level), (before or {}).get(level))
-        if isinstance(show.get("fallback"), dict):
-            show["fallback"]["service_options"] = real_options(show["fallback"].get("service_options"), ((before or {}).get("fallback") or {}).get("service_options"))
-        for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
-            for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
-                if isinstance(per, dict) and level in per:
-                    per[level] = real_options(per.get(level), (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level))
+        real_series(show, saved["series"].get(int(key)) if str(key).isdigit() else None, was)
     notifications = body.get("notifications") or {}
     urls = [t["url"] for t in sonarr_sync.notification_targets(saved["notifications"])]
     for target in notifications.get("targets") or []:
@@ -1146,7 +1125,7 @@ async def state(_):
     def unshackle_side():
         try:  # the page still opens without Unshackle, to fix its settings
             entries = sonarr_sync.all_services()
-            names = {s["tag"]: service_name(s) for s in entries}
+            names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
             # a service with none of its own uses the default CDM; a link pasted on a series picks its service
             return sorted(s["tag"] for s in entries), None, names, UNSHACKLE.cdm_config(), service_domains(entries), entries
         except UnshackleError as e:
@@ -3457,7 +3436,7 @@ async def cdm_action(request):
                     content = base64.b64decode(str(body.get("data") or ""), validate=True)
                 except ValueError:
                     raise cdm.CdmError("The file did not arrive whole: pick it again") from None
-                cdm.add(wvds, prds, str(body.get("filename") or ""), content)
+                cdm.add(conf, wvds, prds, str(body.get("filename") or ""), content)
             elif action == "delete":
                 cdm.delete(conf, wvds, prds, str(body.get("name") or ""), str(body.get("kind") or ""), folder=folder)
             elif action == "remote-save":
@@ -5958,6 +5937,8 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
+    # the page holds a proxy's credentials masked: the saved series' are put back, as on save
+    real_series(show, read_config()["series"].get(int(body["tvdbId"])) if body.get("tvdbId") else None, {})
     show = {**show, "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()}}
     inst = None
     try:
