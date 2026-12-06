@@ -1260,7 +1260,7 @@ def write_remote(yaml_file: Path, text: str, config: dict, entries: list[dict]) 
     return text
 
 
-def add(wvds: Path, prds: Path, filename: str, content: bytes) -> dict:
+def add(yaml_file: Path, wvds: Path, prds: Path, filename: str, content: bytes) -> dict:
     """A new device file, checked to be one: never over an existing one."""
     path = Path(filename or "")
     suffix = path.suffix.lower()
@@ -1275,12 +1275,18 @@ def add(wvds: Path, prds: Path, filename: str, content: bytes) -> dict:
         raise CdmError(f"Not a {kind} device: a {suffix} file starts with {magic.decode()}")
     with ROUTE_LOCK:
         folder = wvds if kind == "Widevine" else prds
-        folder.mkdir(parents=True, exist_ok=True)
         target = folder / f"{path.stem}{suffix}"
         if target.exists() or (folder / path.stem).exists():
             raise CdmError(f"{path.stem} is already there: delete it first to replace it")
-        if any(d["name"] == path.stem for d in devices(wvds, prds)):  # cdm: routes by name alone, whatever the kind
+        text = regular(yaml_file).read_bytes().decode("utf8") if yaml_file.exists() else ""
+        try:
+            remote = _route_document(text)[0].get("remote_cdm")
+        except _MultipleDocuments:  # read-only, and no remote CDMs, as state_with_secrets shows it
+            remote = None
+        taken = {str(e.get("name")) for e in remote if isinstance(e, dict)} if isinstance(remote, list) else set()
+        if path.stem in taken | {d["name"] for d in devices(wvds, prds)}:  # cdm: routes by name alone, whatever the kind
             raise CdmError(f"{path.stem} is already a device's or a remote CDM's name")
+        folder.mkdir(parents=True, exist_ok=True)
         write_atomic(target, content, shared_or_private(folder))  # a private key
         return describe(target, kind)
 

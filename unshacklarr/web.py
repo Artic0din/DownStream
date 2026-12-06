@@ -306,32 +306,6 @@ last_sync: datetime | None = None
 
 
 # A site's streaming brand, for services whose help names only their site (or an old brand). Extend per country.
-SERVICE_BRANDS = {
-    "netflix.com": "Netflix", "tv.apple.com": "Apple TV+", "primevideo.com": "Prime Video", "disneyplus.com": "Disney+",
-    "paramountplus.com": "Paramount+", "hbomax.com": "HBO Max", "max.com": "HBO Max", "hayu.com": "hayu",
-    "binge.com.au": "Binge", "stan.com.au": "Stan", "sbs.com.au": "SBS On Demand", "7plus.com.au": "7plus",
-    "iview.abc.net.au": "ABC iview", "9now.com.au": "9Now", "10.com.au": "10", "10play.com.au": "10",
-    "amazon.com": "Prime Video", "amazon.fr": "Prime Video", "amazon.de": "Prime Video",
-}
-
-
-def service_name(service: dict) -> str:
-    """What people call a service: its site's brand ("Apple TV+" for tv.apple.com), else the name in its help
-    ("Service code for RMC+ (https://…)"), else its site ("rmcplus.fr"), else its tag."""
-    first = (service.get("help") or "").strip().split("\n")[0]
-    url = str(service.get("url") or "").split(",")[0].strip() or next(iter(re.findall(r"https?://[^\s,]+", first)), "")
-    try:
-        site = (urlparse(url.rstrip(").;:")).hostname or "").removeprefix("www.")
-    except ValueError:  # a malformed URL ("https://[…]"): named from its help or tag
-        site = ""
-    m = re.match(r"Service (?:code )?(?:for|pour) (.+?)(?:\s*[(\[—]|\.?$)", first)
-    name = re.sub(r"(?:'s)? streaming service$|,? streaming service$", "", m.group(1), flags=re.IGNORECASE).strip() if m else ""
-    if not name or name.startswith("http"):
-        name = site
-    brand = next((b for domain, b in SERVICE_BRANDS.items() if site == domain or site.endswith("." + domain)), "")
-    return brand or name or service["tag"]
-
-
 def service_domains(services: list[dict] | None = None) -> dict[str, str]:
     """Map each site to the installed service for it: what the services name in their help (e.g. "https://crave.ca")
     first, then the SITES the help leaves out, under the code this Unshackle has for them. A site with no installed
@@ -1151,7 +1125,7 @@ async def state(_):
     def unshackle_side():
         try:  # the page still opens without Unshackle, to fix its settings
             entries = sonarr_sync.all_services()
-            names = {s["tag"]: service_name(s) for s in entries}
+            names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
             # a service with none of its own uses the default CDM; a link pasted on a series picks its service
             return sorted(s["tag"] for s in entries), None, names, UNSHACKLE.cdm_config(), service_domains(entries), entries
         except UnshackleError as e:
@@ -3462,7 +3436,7 @@ async def cdm_action(request):
                     content = base64.b64decode(str(body.get("data") or ""), validate=True)
                 except ValueError:
                     raise cdm.CdmError("The file did not arrive whole: pick it again") from None
-                cdm.add(wvds, prds, str(body.get("filename") or ""), content)
+                cdm.add(conf, wvds, prds, str(body.get("filename") or ""), content)
             elif action == "delete":
                 cdm.delete(conf, wvds, prds, str(body.get("name") or ""), str(body.get("kind") or ""), folder=folder)
             elif action == "remote-save":
@@ -7064,7 +7038,7 @@ def scan_languages() -> None:
     """Each set-up series' files, as Sonarr 5 reads their tracks: those with none of the accepted audio languages, or
     without the preferred one. One episode list and one file list per series; nothing downloaded."""
     config, found = read_config(), []
-    language_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False)
+    language_scan.update(running=True, done=0, total=0, series="", errors=0)  # stop: cleared by languages_action
     try:
         shows = {int(k): v for k, v in (config.get("series") or {}).items() if v.get("service") and v.get("title")}
         series = [(tvdb, s) for tvdb, s in sonarr_sync.sonarr_series(set(shows)).items() if tvdb in shows]
@@ -7125,6 +7099,7 @@ async def languages_action(request):
         language_scan["stop"] = True
     elif not language_scan["running"]:
         language_scan["running"] = True  # before the wait below: a second click meanwhile (another tab) is not a second check
+        language_scan["stop"] = False  # here, not in the scan: a Stop sent during the wait ends the check
         try:  # its answer at once, not a scan that fails out of sight
             await asyncio.to_thread(sonarr_sync.sonarr_get, "system/status")
         except requests.RequestException as e:
