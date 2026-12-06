@@ -4740,13 +4740,14 @@ def ladder_of(show: dict, config: dict) -> dict | None:
 
 def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: bool | None = None) -> str:
     """What an Upgrades answer was judged by: the episode's ladder, its name and steps, and --generate-dv when a step is
-    Hybrid (HDR10+ alone then fills it). A kept answer is reused only while these are the same (#505).
+    Hybrid (HDR10+ alone then fills it), and where it was asked: the service and title page. A kept answer is reused
+    only while these are the same (#505, #572).
     generate_dv: the one its request was judged with; None reads the series' own now, to compare a kept answer with."""
     if not ladder:
         return ""
     hybrid = any(step.get("range") == "HYBRID" for step in ladder["steps"])
     dv = hybrid and (generate_dv_of(show, config) if generate_dv is None else generate_dv)
-    judged = [ladder["name"], ladder["steps"]] + (["generate_dv"] if dv else [])
+    judged = [ladder["name"], ladder["steps"], show["service"], str(show.get("title"))] + (["generate_dv"] if dv else [])
     return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
 
 

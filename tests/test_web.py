@@ -8848,6 +8848,53 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
     assert check() == ["X"] and listed() == [(1, 1)]
 
 
+def test_a_kept_upgrade_answer_is_asked_again_once_its_series_moves_to_another_service_or_title_page(tmp_path, monkeypatch):
+    # #572: an answer kept upgrade_recheck_days was reused after its series moved to another service or title page, so
+    # Upgrades listed the old service's find. Kept only for the service and page it was asked on
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    hevc, avc = {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080}, {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: A, title: t, ladder: L}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [hevc, avc]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}})
+    file, added = 70, "2020-01-01T00:00:00Z"
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [  # S01E01, an AVC 1080p file: step 2
+        {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": file,
+         "episodeFile": {"id": file, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}, "dateAdded": added}}])
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {"service": show["service"], "title_id": show["title"], "wanted": [wanted]})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    asked = []
+    monkeypatch.setattr(sync, "list_tracks", lambda show, config, request, ladder=None: asked.append((show["service"], show["title"])) or
+                        [{"title": {"season": 1, "number": 1}, "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}]}])
+
+    def check() -> list[tuple]:
+        asked.clear()
+        web.scan_upgrades()
+        return asked
+    assert check() == [("A", "t")]
+    assert check() == []  # answered lately on A: not asked again
+    config["series"][1]["service"] = "B"
+    assert check() == [("B", "t")]  # moved to B: B asked, not A's answer reused
+    assert check() == []
+    config["series"][1]["title"] = "u"  # another title page on B
+    assert check() == [("B", "u")]
+    assert check() == []
+
+    # a download's own answer: kept for the file it brings while the series stays where it was downloaded from
+    from datetime import datetime, timedelta
+    sync.note_download_answer(1, config["series"][1], config, False)
+    file, added = 71, (datetime.fromisoformat(web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"]) + timedelta(minutes=40)).isoformat()
+    assert check() == []
+    config["series"][1]["service"] = "A"
+    assert check() == [("A", "u")]
+
+
 def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates_the_full_check(tmp_path, monkeypatch):
     # #525: a download between the full check and a check of one series hid what that series' check found; and a
     # series checked before any full check dated the full check, so the scheduled one waited upgrade_check_days
