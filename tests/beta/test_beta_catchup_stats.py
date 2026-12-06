@@ -132,6 +132,13 @@ def until(page: Page, check) -> None:
     raise AssertionError("still not true after 5 s")
 
 
+def polled(page: Page) -> list:
+    """The page's reads of the queue from now on: liveRuns reads it each time the stream's set of runs changes."""
+    seen: list = []
+    page.on("request", lambda request: seen.append(1) if request.url.endswith("/api/runs?live=1") else None)
+    return seen
+
+
 def run(episode: int) -> dict:
     """A download of Harbor Lights going on, as the live stream carries it."""
     code = f"S01E{episode % 1000:02}"
@@ -176,10 +183,28 @@ def test_catch_up_reads_again_when_a_download_ends_while_its_list_is_read(downst
     page.route(re.compile(r"/api/missing(\?.*)?$"), lambda route: held.append(route))
     page.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
     until(page, lambda: held and len(live) > 1)
+    first, polls = held[0].fetch(), polled(page)
     live[1].fulfill(**sse([]))  # it ends while the list is being read, which Sonarr read before the import
+    until(page, lambda: polls)  # the page has had it
     answer(page, "missing", {"items": []})  # read again: Sonarr has it
-    held[0].fulfill(response=held[0].fetch())
+    held[0].fulfill(response=first)
     expect(page.get_by_role("heading", name="Nothing Missing")).to_be_visible()
+    expect(page.locator("#live")).to_have_text("0 missing episodes")  # what is shown, not what the older list said
+
+
+def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer(downstream, tmp_path, page):
+    held: list[Route] = []
+    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    live = stream(page)
+    opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
+    tick(page, "^Harbor Lights Episode 3").check()
+    page.get_by_role("button", name="Download").click()
+    until(page, lambda: held and live)
+    polls = polled(page)
+    live[0].fulfill(**sse([run(1003)], []))  # it started and failed before the server's answer came
+    until(page, lambda: len(polls) > 1)
+    held[0].fulfill(json={})
+    expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
 
 
 def test_catch_up_reads_the_missing_list_again_when_a_download_ends(downstream, tmp_path, page):
