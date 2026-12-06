@@ -6,9 +6,9 @@ E03 and E04 missing. A check of one series asks only it (POST /api/upgrades/chec
 import json
 import re
 
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, assert_accessible, checked, configured, jobs_for, upgradable, wait_until
+from beta_harness import NOW, SONARR_KEY, SONARR_URL, assert_accessible, checked, configured, jobs_for, upgradable, wait_until
 
 SLOW = 5_000  # a running check is read again every 1.5 s
 BETTER = "720p AVC SDR → 1080p AVC SDR"
@@ -67,40 +67,68 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
 
 
-def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, page):
-    server = opened(downstream, tmp_path, page,
+def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, screen):
+    server = opened(downstream, tmp_path, screen,
                     before=lambda server: server.web.upgrade_scan.update(running=True, done=1, total=2, series="Harbor Lights"))
-    expect(page.get_by_text("Checking for Upgrades")).to_be_visible()
-    assert_accessible(page)
-    page.get_by_role("button", name="Stop", exact=True).click()
-    expect(page.get_by_text("Stopping")).to_be_visible(timeout=SLOW)
+    expect(screen.get_by_text("Checking for Upgrades")).to_be_visible()
+    assert_accessible(screen)
+    screen.emulate_media(color_scheme="dark")
+    assert_accessible(screen)
+    screen.get_by_role("button", name="Stop", exact=True).click()
+    expect(screen.get_by_text("Stopping")).to_be_visible(timeout=SLOW)
     assert server.web.upgrade_scan["stop"] is True  # asked of the server; the check's own loop is not run here
     server.web.upgrade_scan.update(running=False, series="")
-    expect(page.get_by_role("button", name="Check for Upgrades")).to_be_visible(timeout=SLOW)  # stopped before it reached it
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible(timeout=SLOW)  # stopped before it reached it
 
 
-def test_checked_with_none_found_shows_nothing(downstream, tmp_path, page):
+def test_checked_with_none_found_shows_nothing(downstream, tmp_path, screen):
     def none_found(server):
         server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": [],
                                                           "series_checked": {"900001": NOW.isoformat()}}))
-    opened(downstream, tmp_path, page, before=none_found)
-    expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
-    expect(page.locator("main").get_by_role("link", name=re.compile("Upgrade"))).to_have_count(0)
-    assert_accessible(page)
+    opened(downstream, tmp_path, screen, before=none_found)
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    expect(screen.locator("main").get_by_role("link", name=re.compile("Upgrade"))).to_have_count(0)
+    assert_accessible(screen)
 
 
-def test_a_series_with_no_ladder_or_upgrades_off_offers_no_check(downstream, tmp_path, page):
-    opened(downstream, tmp_path, page, config=configured(tmp_path))  # no ladder anywhere
-    expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+def test_a_series_with_no_ladder_or_upgrades_off_offers_no_check(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, config=configured(tmp_path))  # no ladder anywhere
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    assert_accessible(screen)
     config = upgradable(tmp_path)
     config["series"][900001]["skip_upgrades"] = True
-    opened(downstream, tmp_path, page, config=config)
+    opened(downstream, tmp_path, screen, config=config)
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    config = upgradable(tmp_path)
+    config["series"][900001]["ladder"] = "off"  # off for the series, over Settings' 1080p
+    opened(downstream, tmp_path, screen, config=config)
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+
+
+def test_a_series_in_another_sonarr_follows_its_ladder(downstream, tmp_path, page):
+    def only_there(ladder: str):
+        def answer(route: Route):  # as /api/state lists a series only another Sonarr has
+            state = route.fetch().json()
+            next(s for s in state["series"] if s["tvdbId"] == 900001)["id"] = None
+            state["sonarrs_of"]["900001"] = [{"name": "sonarr-4k", "url": SONARR_URL, "slug": "harbor-lights", "missing": 2, "id": 1, "monitored": True}]
+            route.fulfill(json=state)
+        config = upgradable(tmp_path)
+        config["settings"]["sonarrs"] = [{"name": "sonarr-4k", "url": SONARR_URL, "api_key": SONARR_KEY, "quality_ladder": ladder}]
+        return config, lambda server: page.route(re.compile(r"/api/state$"), answer)
+    config, before = only_there("")  # no ladder chosen for it: a check would be refused
+    opened(downstream, tmp_path, page, config=config, before=before)
     expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    config, before = only_there("1080p")
+    page.unroute(re.compile(r"/api/state$"))
+    opened(downstream, tmp_path, page, config=config, before=before)
+    with page.expect_request(re.compile(r"/api/upgrades/check$")) as asked:
+        page.get_by_role("button", name="Check for Upgrades").click()
+    assert asked.value.post_data_json == {"series": [900001], "sonarr": "sonarr-4k"}
 
 
-def test_a_check_refused_says_why_under_missing(downstream, tmp_path, page):
-    opened(downstream, tmp_path, page)
-    page.route(re.compile(r"/api/upgrades/check$"), lambda route: route.fulfill(status=409, body=BUSY, content_type="text/plain"))
-    page.get_by_role("button", name="Check for Upgrades").click()
-    expect(page.locator("main").get_by_text(BUSY)).to_be_visible()
-    expect(page.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # to try again
+def test_a_check_refused_says_why_under_missing(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen)
+    screen.route(re.compile(r"/api/upgrades/check$"), lambda route: route.fulfill(status=409, body=BUSY, content_type="text/plain"))
+    screen.get_by_role("button", name="Check for Upgrades").click()
+    expect(screen.locator("main").get_by_text(BUSY)).to_be_visible()
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # to try again

@@ -378,6 +378,8 @@ def test_path_a_series_upgrades(downstream, tmp_path, page):
         r = page.request.post(f"{server.url}/api/download", data=body, headers=HEADERS)
         assert r.ok, r.text()
     wait_until(lambda: jobs_for(server, "S01E03") and (jobs_for(server, "S01E01") or jobs_for(server, "S01E02")), 15)
+    cards = {c["sxxeyy"]: c.get("replace") is True for c in server.web.run_cards() if c.get("tvdbId") == 900001}
+    assert cards["S01E03"] is False and True in (cards.get("S01E01"), cards.get("S01E02"))  # replace on the upgrades only
 
 
 def test_the_navigation_counts_the_audio_questions_waiting(downstream, tmp_path, page):

@@ -100,7 +100,7 @@ function upgradesOf(root, s, fn) {
 // No ladder, as the server finds it (web.py upgrade_candidates): upgrades off for the series, or no ladder for it nor a season
 // on a page of its own, by its own, its service's, then Settings'; in another Sonarr, its ladder first, and none chosen: no check
 function noLadder(s, u) {
-  const o = home(s).sonarr && S.config.settings.sonarrs?.find(o => o.name === home(s).sonarr);
+  const { sonarr } = home(s), o = sonarr && S.config.settings.sonarrs?.find(x => x.name === sonarr);
   if (o && !o.quality_ladder) return true;  // sync.py unset_ladder: a check is refused
   const own = o && o.quality_ladder !== 'series' ? { ladder: o.quality_ladder } : {};  // sync.py instance_config
   return !!u.skip_upgrades || !pages(u).some(p => ladderOf(S.config, { ...p, ...own }));
@@ -165,7 +165,8 @@ function detail(root, s, u, watch) {
     const ended = ours && !all.scan.running;  // a check asked from here: its end is said
     U = answer, scan = all.scan, ours = ours && !ended;
     fill(at('up'), up());
-    if (ended) say(all.stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found` : 'No upgrades found');
+    if (ended) say(all.stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
+      : all.errors ? 'Check incomplete' : 'No upgrades found');  // as Upgrades says it
   });
   const draw = () => {
     const rows = missing(), e = eps && nextEp(eps), r = e && release(s.tvdbId, e.airDateUtc);
@@ -415,11 +416,11 @@ function episodes(root, s, u, watch) {
   const size = f => (f && [f.height && `${f.height}p`, f.size && `${(f.size / 1e9).toFixed(1)} GB`].filter(Boolean).join(' · ')) || 'On disk';
   // An episode whose file the service has better (an upgrade found): ticked, it downloads again replacing its file
   function row(e) {
-    const t = trail(e, cards, sent), f = e.hasFile && size(e.file), u = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
-    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${u ? `<div class="up">${ic('up')}<span>${esc(u.file)} → ${
-      esc(u.better)}</span></div>` : f ? `<div class="s narrow-only">${f}</div>` : ''}</div>`;
+    const t = trail(e, cards, sent), f = e.hasFile && size(e.file), up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
+    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${up ? `<div class="up">${ic('up')}<span>${esc(up.file)} → ${
+      esc(up.better)}</span></div>` : f ? `<div class="s narrow-only">${f}</div>` : ''}</div>`;
     if (t) return `<div class="ep"><span></span>${body}<div class="trail">${t}</div></div>`;
-    if (u) return `<label class="ep pick upg"><input class="tick" type="checkbox" value="${e.id}" data-kind="up">${body}<span></span></label>`;
+    if (up) return `<label class="ep pick upg"><input class="tick" type="checkbox" value="${e.id}" data-kind="up">${body}<span></span></label>`;
     if (f) return `<div class="ep disk"><span></span>${body}<div class="trail wide-only">${f}</div></div>`;
     if (!aired(e)) return `<div class="ep dim"><span></span>${body}<div class="trail">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'Not announced'}</div></div>`;
     return `<label class="ep pick"><input class="tick" type="checkbox" value="${e.id}" data-kind="miss">${body}<span></span></label>`;
