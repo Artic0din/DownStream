@@ -261,6 +261,9 @@ Every change worth knowing, newest first. The format follows
   replace made after the check that found it, also when a service failed for another season of that series and its
   last finds were kept. Checking one series before any full check no longer counts as a full check, including one
   made before this version, so the scheduled check of every series still runs on time. (#525)
+- **A full upgrade check a service failed for no longer hides what it found.** A replace you made after the last
+  full check hid the upgrades a later full check found when a service failed during it. Those finds are now hidden
+  only by a replace made after that check. (#541)
 - Refused a new device file whose name a device of the other kind already has, so adding `foo.prd` next to a Widevine `foo` no longer gives `unshackle.yaml`'s `cdm:` section one name for two devices. (#527)
 - Refused a new device file whose name a remote CDM already has, so adding `foo.wvd` while `unshackle.yaml` lists a remote CDM called `foo` no longer leaves services set to `foo` reaching only one of the two. (#542)
 - Said "A device file is at most 750 KB" when an added device file is bigger. Before, a file from about 750 KB to 1 MB failed with a technical message about the request size. Real Widevine and PlayReady device files are a few KB, so the lower limit leaves room for any of them. (#527)

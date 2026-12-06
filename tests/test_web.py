@@ -6929,6 +6929,60 @@ def test_a_series_check_a_service_failed_in_part_still_lists_what_it_found(tmp_p
     assert listed() == ["S01E01"]
 
 
+def test_a_full_check_a_service_failed_in_part_still_lists_what_it_found(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    # #541: a failed full check keeps the last full check's date, so a download between the two hid what it found.
+    # Its fresh finds go by this check, the kept ones by the check that made them
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: X, title: a, ladder: L}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [{"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+                                                         {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "SONARRS", {})
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "a"}})
+    avc = {"resolution": "1920x1080", "videoCodec": "h264"}
+    eps = [{"id": 10 + n, "seriesId": 7, "seasonNumber": 1, "episodeNumber": n, "hasFile": True, "episodeFileId": 70 + n,
+            "episodeFile": {"id": 70 + n, "mediaInfo": avc}} for n in (1, 2)]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [e for e in eps if e["seriesId"] == p["seriesId"]] if "seriesId" in p
+                        else [e for e in eps if e["id"] in p["episodeIds"]])
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {"service": "X", "title_id": "t", "wanted": [wanted]})
+
+    def list_tracks(show, config, request, ladder):  # S01E02's service turns the login down
+        if request["wanted"] == ["S01E02"]:
+            raise sync.UnshackleError("login refused")
+        return [{"title": {"season": 1, "number": 1}, "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}]}]
+    monkeypatch.setattr(sync, "list_tracks", list_tracks)
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    monkeypatch.setattr(web, "UPGRADE_BATCH", 1)  # one ask per episode, as with a service per season
+    full, then = "2026-10-05T00:00:00+00:00", "2026-10-06T00:00:00+00:00"  # the last full check; a download a day later
+    kept = {"episodeId": 12, "tvdbId": 1, "sxxeyy": "S01E02"}  # from before finds kept their file: no look at Sonarr
+    cards = [{"instance": "", "tvdbId": 1, "sxxeyy": f"S01E0{n}", "outcome": "downloaded", "ended": then} for n in (1, 2)]
+    sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(web, "run_cards", lambda: cards)
+    listed = lambda: [i["sxxeyy"] for i in json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)["items"]]  # noqa: E731
+
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": full, "items": [kept], "series_checked": {}, "scanned": [1]}))
+    assert web.scan_upgrades("") is False
+    assert web.read_json(web.upgrades_file(""), {})["checked"] == full  # still due: tried again at the next hourly look
+    assert listed() == ["S01E01"]  # found after its download: listed. S01E02's kept find was made before its download: done
+    assert web.scan_upgrades("") is False  # and failed again, each find still goes by the check that made it
+    assert listed() == ["S01E01"]
+
+    # #568 review: an answer the failed check reused, not asked again, goes by the check that made it. S01E01 was
+    # asked two days ago and replaced a day ago, its file not in Sonarr yet: the reused find stays done
+    asked, since = (datetime.now(timezone.utc) - timedelta(days=n) for n in (2, 1))
+    seen = web.read_json(web.upgrades_seen_file(""), {})
+    seen["11"]["checked"] = asked.isoformat()
+    web.write_atomic(web.upgrades_seen_file(""), json.dumps(seen))
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": asked.isoformat(), "items": [seen["11"]["item"], kept],
+                                                       "series_checked": {}, "scanned": [1]}))
+    cards[0]["ended"] = since.isoformat()
+    assert web.scan_upgrades("") is False
+    assert listed() == ["S01E02"]  # S01E02's kept find, made after its download in October: listed
+
+
 def test_an_upgrades_check_with_serve_down_keeps_its_finds_and_is_tried_again(tmp_path, monkeypatch):
     # a check while unshackle serve is down: the episode's last find stays listed, the check isn't dated (the
     # scheduled one tries again at the next hourly look), and a series set up since stays waiting for its own
