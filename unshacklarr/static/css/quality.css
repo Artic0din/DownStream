@@ -12,7 +12,7 @@ select.field.inline { width: auto; field-sizing: content; min-width: 88px; max-w
 .switch:checked { background: var(--control); box-shadow: none; } .switch:checked::after { translate: 20px 0; }
 .chk { display: inline-flex; align-items: center; gap: var(--s2); min-height: 44px; font: 500 var(--t-foot)/1.2 var(--font); color: var(--label-2); cursor: pointer; }
 .tick.sm { width: 20px; height: 20px; } .tick.sm:checked::after { width: 8px; height: 4px; }
-.step-a .icon-btn:disabled { color: var(--label-3); cursor: default; }
+.step-a .icon-btn:disabled { color: var(--label-3); cursor: default; } .step-a .flip { transform: scaleY(-1); }
 .mt { font-family: var(--mono); font-size: 0.92em; }
 .subh { margin: var(--s5) 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
 .onecol { max-width: 640px; }

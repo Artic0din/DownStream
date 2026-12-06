@@ -152,7 +152,8 @@ def test_a_save_after_a_change_elsewhere_offers_reload(downstream, tmp_path, pag
     page.get_by_label("Aired Within").fill("5")
     page.get_by_role("button", name="Save").click()
     expect(page.get_by_text("Not Saved")).to_be_visible()
-    expect(page.get_by_role("button", name="Reload")).to_be_visible()
+    page.get_by_role("button", name="Reload").click()
+    expect(page.get_by_label("Aired Within")).to_have_value("3")  # the other tab's save, read again
 
 
 def test_quality_lists_services_series_and_release_groups(downstream, tmp_path, page):
@@ -233,6 +234,47 @@ def test_a_series_card_names_each_ladder_its_finds_came_from(downstream, tmp_pat
     expect(page.get_by_text("2 Episodes · 1080p, Archival")).to_be_visible()
 
 
+def test_downloading_every_tick_keeps_focus_on_the_screen(downstream, tmp_path, page):
+    server = opened(downstream, tmp_path, page, "downloads/upgrades")
+    checked(server, page)
+    page.reload()
+    page.get_by_role("button", name="Select All of Harbor Lights").click()
+    page.get_by_role("button", name="Download").click()
+    wait_until(lambda: jobs_for(server, "S01E01") or jobs_for(server, "S01E02"), 15)
+    expect(page.get_by_role("heading", name="Upgrades", level=1)).to_be_focused()
+
+
+def test_a_save_ended_after_leaving_quality_reaches_the_next_screen(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "settings/quality")
+    held = []
+    page.route(re.compile(r"/api/config$"), lambda route: held.append(route) if route.request.method == "PUT" else route.continue_())
+    page.get_by_label("Default").select_option("")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#f-quality")).to_have_js_property("inert", True)
+    page.evaluate("location.hash = '#/settings'")
+    expect(page.get_by_role("heading", name="Settings", level=1)).to_be_visible()
+    with page.expect_response(lambda r: r.request.method == "PUT"):
+        held[0].continue_()
+    page.evaluate("location.hash = '#/downloads/upgrades'")  # reads the config the page holds
+    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Ladder"))).to_be_visible()
+
+
+def test_a_series_only_in_another_sonarr_is_not_listed_as_not_checked(downstream, tmp_path, page):
+    config = upgradable(tmp_path)
+    config["settings"]["quality_ladder"] = ""
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3]}
+    server = opened(downstream, tmp_path, page, "settings", config)
+
+    def elsewhere(route: Route):  # The Long Field in another Sonarr only: no id in the main one
+        state = route.fetch().json()
+        state["series"] = [{**s, "id": None} if s["tvdbId"] == 900002 else s for s in state["series"]]
+        route.fulfill(json=state)
+    page.route(re.compile(r"/api/state$"), elsewhere)
+    page.goto(f"{server.url}/#/downloads/upgrades")
+    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 1"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile(r"^The Long Field "))).to_have_count(0)
+
+
 def test_quality_holds_its_form_while_saving_and_keeps_focus(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "settings/quality")
     held = []
@@ -269,7 +311,7 @@ def test_a_check_refused_while_one_runs_says_why(downstream, tmp_path, page):
     page.route(re.compile(r"/api/upgrades$"), lambda route: route.fulfill(json={**upgrades(server, page), "scan": {
         "running": False, "done": 0, "total": 0, "series": "", "errors": 0, "sonarr": "", "stopping": False}}))
     page.get_by_role("button", name="Check", exact=True).click()
-    expect(page.get_by_text("A check of Sonarr is running: Harbor Lights. Try again once it ends.")).to_be_visible()
+    expect(page.locator("main").get_by_text("A check of Sonarr is running: Harbor Lights. Try again once it ends.")).to_be_visible()
     server.web.upgrade_scan.update(running=False, series="")
 
 
@@ -302,6 +344,9 @@ def test_upgrades_and_quality_that_fail_to_load_try_again(downstream, tmp_path, 
     page.goto(f"{server.url}/#/downloads/upgrades")
     expect(heading(page, "Can’t Load Upgrades")).to_be_visible()
     expect(page.get_by_text("Sonarr didn't answer")).to_be_visible()
+    page.set_viewport_size({"width": 1280, "height": 800})  # under the hidden Back, as a loaded screen's title sits
+    assert page.evaluate("getComputedStyle(document.querySelector('main .titlebar')).paddingTop") == \
+        page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--s8').trim()")
     page.goto(f"{server.url}/#/settings/quality")
     expect(heading(page, "Can’t Load Quality")).to_be_visible()
     expect(page.get_by_role("button", name="Try Again")).to_be_visible()

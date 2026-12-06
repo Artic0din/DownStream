@@ -6,6 +6,12 @@ import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, s
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 export const code = e => `S${String(e.seasonNumber).padStart(2, '0')}E${String(e.episodeNumber).padStart(2, '0')}`;
 export const pct = p => `${Math.floor(p || 0)}%`;  // floor: 99.6% is not done
+export const mini = s => `<span class="thumb mini ${s?.poster ? '' : 'none'}" ${s?.poster ? '' : 'aria-hidden="true"'}>${s?.poster ? img(s.poster) : ic('series')}</span>`;
+// The ladder a series downloads with, as sync.py ladder_of finds it: its own, its service's, the default; off or unknown: none
+export function ladderOf(C, u = {}) {
+  const name = u.ladder || C.service_defaults[u.service]?.ladder || C.settings.quality_ladder || '';
+  return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
+}
 export const progress = c => Number(c.live?.progress) || 0;  // a number, whatever the stream carries
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });

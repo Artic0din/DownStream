@@ -1,6 +1,6 @@
 // Quality (#458): the quality ladders and who uses which, the upgrade settings, and the release groups; and a ladder's editor
-import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, img, paint, save, say, skeleton, state, svc } from 'app';
-import { plural } from './series.js';
+import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, paint, save, say, skeleton, state, svc } from 'app';
+import { ladderOf, mini, plural } from './series.js';
 
 const CODECS = [['', 'Any Codec'], ['AVC', 'H.264'], ['HEVC', 'H.265'], ['AV1', 'AV1'], ['VP9', 'VP9'], ['VP8', 'VP8'], ['VC1', 'VC-1']];
 const RANGES = [['', 'Any Range'], ['SDR', 'SDR'], ['HDR10', 'HDR10'], ['HDR10P', 'HDR10+'], ['DV', 'Dolby Vision'], ['HLG', 'HLG'], ['HYBRID', 'Dolby Vision + HDR10']];
@@ -22,11 +22,6 @@ const onLadder = (o, name) => name !== 'series' && o.quality_ladder === name;
 const hold = (form, button) => { if (form.contains(document.activeElement)) button.focus(); form.inert = true; };
 let uid = 0;
 
-// The ladder a series downloads with, as sync.py ladder_of finds it: its own, its service's, the default; off or unknown: none
-export function ladderOf(C, u = {}) {
-  const name = u.ladder || C.service_defaults[u.service]?.ladder || C.settings.quality_ladder || '';
-  return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
-}
 function usedBy(C, name) {
   const n = Object.values(C.series).filter(u => u.ladder === name).length;
   return [C.settings.quality_ladder === name && 'Default', ...Object.entries(C.service_defaults).filter(([, d]) => d.ladder === name).map(([t]) => svc(t)),
@@ -71,7 +66,6 @@ function ladderCard(C, l, i) {
   return `<a class="lad" href="#/settings/quality/${i}">
     <div class="lad-h"><h3>${esc(l.name)}</h3>${ic('chev', 'chev')}</div>${rungs(l.steps)}<div class="lad-u ${u.length ? '' : 'none'}">${u.length ? esc(u.join(' · ')) : 'Not Used'}</div></a>`;
 }
-export const mini = s => s?.poster ? `<span class="mini">${img(s.poster)}</span>` : `<span class="mini none" aria-hidden="true">${ic('series')}</span>`;
 
 function quality(C, groups) {
   const names = C.quality_ladders.map(l => [l.name, l.name]), choices = inherit => [['', inherit], ['off', 'Off'], ...names];
@@ -124,7 +118,7 @@ function stepEditor(st, k, n) {
   return `<li class="step" data-i="${k}" aria-labelledby="st-${no}"><div class="step-h"><span class="rn num" aria-hidden="true">${no}</span>
     <div class="step-t"><h3 id="st-${no}">Step ${no}</h3><div class="s">${stepLabel(st)}</div></div><div class="step-a">
     <button type="button" class="icon-btn" data-mv="-1" data-i="${k}" aria-label="Move Step ${no} Up" ${k ? '' : 'disabled'}>${ic('up', 'b')}</button>
-    <button type="button" class="icon-btn" data-mv="1" data-i="${k}" aria-label="Move Step ${no} Down" ${k < n - 1 ? '' : 'disabled'}>${ic('arrdown', 'b')}</button>
+    <button type="button" class="icon-btn" data-mv="1" data-i="${k}" aria-label="Move Step ${no} Down" ${k < n - 1 ? '' : 'disabled'}>${ic('up', 'b flip')}</button>
     <button type="button" class="icon-btn" data-rm="${k}" aria-label="Remove Step ${no}" ${n > 1 ? '' : 'disabled'}>${ic('trash')}</button></div></div>
     <div class="step-f">${sel('codec', 'Codec', CODECS)}${sel('range', 'Range', RANGES)}${STEP_NUMBERS.map(([key, text, unit, max]) =>
       num(key, `${text}${sr}`, st[key] || 0, unit, max, 'Any')).join('')}</div></li>`;
@@ -153,12 +147,13 @@ export function render(root, { ladder }) {
   // A save: refused, the form stays as typed under the server's words; saved, onward
   const saving = (button, units, words, then) => busy(button, words, async () => {
     const saved = await save(C, units).catch(e => e);
+    if (!(saved instanceof Error)) S.config = saved;  // saved, whether or not the screen is still open
     if (gone) return LATE;
     if (saved instanceof Error) {
       refuse(saved);
       return LATE;
     }
-    C = S.config = saved;
+    C = saved;
     return then();
   });
 

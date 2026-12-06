@@ -28,5 +28,4 @@
 @container main (min-width: 760px) {
   .sched { grid-template-columns: minmax(0, 1fr) 280px; } .airs { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .sync .late .thumb { width: 72px; }
 }
-.mini { width: 32px; aspect-ratio: 2 / 3; border-radius: var(--r-xs); } .mini .ic { width: 16px; height: 16px; }
 @container app (min-width: 800px) { .pager .icon-btn { width: 36px; height: 36px; } }

@@ -1,11 +1,10 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
 import { S, LATE, api, busy, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
-import { amb, fill, plural, queue } from './series.js';
-import { ladderOf, mini } from './quality.js';
+import { amb, fill, ladderOf, mini, plural, queue } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
-const head = (acts = '') => `<div class="titlebar pg sub"><h1 class="large" id="view-h">Upgrades</h1><div class="tb-acts" data-k="acts">${acts}</div></div>`;
+const head = (acts = '') => `<div class="titlebar pg sub"><h1 class="large" id="view-h" tabindex="-1">Upgrades</h1><div class="tb-acts" data-k="acts">${acts}</div></div>`;
 const spin = text => `<span class="status"><span class="spin" aria-hidden="true"></span>${text}</span>`;
 
 export function render(root) {
@@ -25,17 +24,17 @@ export function render(root) {
   function card(list) {
     const s = series(list[0].tvdbId), art = !!s?.fanart, id = `up-${list[0].tvdbId}`, can = list.filter(free).length;
     return `<section class="scard" aria-labelledby="${id}"><div class="${art ? 'stage' : 'noart'} sc-h">${art ? `${amb(s)}<div class="sc-art">${img(s.fanart)}</div>` : ''}
-      <div class="sc-in">${art ? '' : `<span class="mini none sc-ph" aria-hidden="true">${ic('series')}</span>`}<div class="sc-name"><h2 class="sc-t" id="${id}">${s?.clearlogo
+      <div class="sc-in">${art ? '' : `<span class="thumb mini none sc-ph" aria-hidden="true">${ic('series')}</span>`}<div class="sc-name"><h2 class="sc-t" id="${id}">${s?.clearlogo
         ? img(s.clearlogo, list[0].series) : `<span class="tt">${esc(list[0].series)}</span>`}</h2>
       <div class="sc-n">${plural(list.length, 'Episode', 'Episodes')} · ${esc([...new Set(list.map(i => i.ladder))].join(', '))}</div></div>
       ${can > 1 ? `<button class="btn sm" type="button" data-all="${list[0].tvdbId}"
         aria-label="Select All of ${esc(list[0].series)}">Select All</button>` : ''}</div></div><div class="sc-rows">${list.map(row).join('')}</div></section>`;
   }
   const bySeries = () => [...Map.groupBy(U.items, i => i.tvdbId).values()];
-  // The series a check passes over, worked out from the config as upgrade_candidates does (web.py): upgrades off, or no ladder
+  // The main Sonarr's series (another's only: no id) a check passes over, worked out from the config as upgrade_candidates does (web.py): upgrades off, or no ladder
   // for it nor for a season on a page of its own, which may be on another service (sync.py season_page)
   const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
-  const skipped = () => (S?.series || []).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
+  const skipped = () => (S?.series || []).filter(s => s.id != null).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
     .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
   const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !U.errors;
 
@@ -107,10 +106,11 @@ export function render(root) {
   // Check or Stop: asked, then read again; a check refused (one is running) says why under the title bar
   const ask = (button, what) => busy(button, what === 'check' ? 'Checking' : 'Stopping', async () => {
     const error = await api(`/api/upgrades/${what}`, {}).then(() => null, e => e);
-    if (gone) return LATE;
-    err = error?.message || '';
-    if (error) say(err);
-    await load();
+    if (!gone) await load();  // read first: a read clears the line below
+    if (gone || !error) return LATE;
+    err = error.message;
+    say(err);
+    draw();
     return LATE;
   });
   // One download per series, each replacing its files; a refusal stops the rest, and what was queued before it stays queued
@@ -122,6 +122,8 @@ export function render(root) {
     refused = refusal;
     say(words);
     draw();
+    const at = document.activeElement;
+    if (!root.contains(at) || at.disabled) root.querySelector('h1').focus();  // Download gone or off with the last tick
     load();
     return LATE;
   });
