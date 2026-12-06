@@ -28,6 +28,7 @@ jobs:
         run: |
           uv sync --locked --group test
           uv run --group test playwright install --with-deps chromium  # the beta UI's browser tests
+          uvx ruff@0.17.6 check --select F .
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:

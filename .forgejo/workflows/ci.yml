@@ -24,6 +24,7 @@ jobs:
           # the beta UI's browser tests: Chromium at the version uv.lock's Playwright pins, its system libraries
           # from the image's apt (the job's container runs as root, so no sudo is needed)
           uv run --group test playwright install --with-deps chromium
+          uvx ruff@0.17.6 check --select F .
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:

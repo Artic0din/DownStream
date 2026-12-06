@@ -346,6 +346,32 @@ def backend_for(tag: str, config: dict | None = None) -> Unshackle:
     return UNSHACKLE
 
 
+SERVICE_BRANDS = {
+    "netflix.com": "Netflix", "tv.apple.com": "Apple TV+", "primevideo.com": "Prime Video", "disneyplus.com": "Disney+",
+    "paramountplus.com": "Paramount+", "hbomax.com": "HBO Max", "max.com": "HBO Max", "hayu.com": "hayu",
+    "binge.com.au": "Binge", "stan.com.au": "Stan", "sbs.com.au": "SBS On Demand", "7plus.com.au": "7plus",
+    "iview.abc.net.au": "ABC iview", "9now.com.au": "9Now", "10.com.au": "10", "10play.com.au": "10",
+    "amazon.com": "Prime Video", "amazon.fr": "Prime Video", "amazon.de": "Prime Video",
+}
+
+
+def service_name(service: dict) -> str:
+    """What people call a service: its site's brand ("Apple TV+" for tv.apple.com), else the name in its help
+    ("Service code for RMC+ (https://…)"), else its site ("rmcplus.fr"), else its tag."""
+    first = (service.get("help") or "").strip().split("\n")[0]
+    url = str(service.get("url") or "").split(",")[0].strip() or next(iter(re.findall(r"https?://[^\s,]+", first)), "")
+    try:
+        site = (urlparse(url.rstrip(").;:")).hostname or "").removeprefix("www.")
+    except ValueError:  # a malformed URL ("https://[…]"): named from its help or tag
+        site = ""
+    m = re.match(r"Service (?:code )?(?:for|pour) (.+?)(?:\s*[(\[—]|\.?$)", first)
+    name = re.sub(r"(?:'s)? streaming service$|,? streaming service$", "", m.group(1), flags=re.IGNORECASE).strip() if m else ""
+    if not name or name.startswith("http"):
+        name = site
+    brand = next((b for domain, b in SERVICE_BRANDS.items() if site == domain or site.endswith("." + domain)), "")
+    return brand or name or service["tag"]
+
+
 def all_services() -> list[dict]:
     """Every service a series can pick: the main unshackle serve's, then those only another one has (with its name)."""
     services = list(UNSHACKLE.services())
@@ -2848,7 +2874,7 @@ def follow_job(backend, payload: dict, run: EpisodeRun | None, poll: float, job_
     timed: dict[str, list] = {}  # each track's [first seen, done]: how long it took
     labels: dict[str, str] = {}  # a track's key (its part and its place, or its label from an older serve): its label
     titles: list[str] = []
-    misses, since, hinted, quiet_count, stop_asked, busy_since = 0, time.monotonic(), False, 0, False, None
+    misses, since, hinted, stop_asked, busy_since = 0, time.monotonic(), False, False, None
     secret_approval_fragments: set[str] = set()
 
     def give_up() -> None:
@@ -4379,7 +4405,13 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
     source), or not (another team's release of the same stream). The person says, in the bell; asked once, not hourly."""
     label = f"{ep['series']['title']} S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     name = Path(str(file.get("sceneName") or file.get("path") or "")).name
-    text = (f"The {want} audio is on {show['service']}, but the file you have ({name}) doesn't say it comes from {show['service']}. "
+    code = LANGS.get(want.lower(), want.lower())  # French, not fr, from Sonarr's names; a code with none as written
+    language = next((n.title() for c in (code, code.split("-")[0]) for n, k in SONARR_LANGUAGES.items() if k == c), want)
+    try:  # Apple TV+, not ATVP, from the serve it downloads with; the tag when that has no service by it or doesn't answer
+        service = next((service_name(s) for s in backend_for(show["service"]).services() if s["tag"] == show["service"]), show["service"])
+    except UnshackleError:
+        service = show["service"]
+    text = (f"The {language} audio is on {service}, but the file you have ({name}) doesn't say it comes from {service}. "
             "If its source is another one, the added audio may be a few seconds out of step; another team's release of the same "
             "stream is fine. Add the audio to it, or download the whole episode again?")
     with upgrades_lock:
@@ -4721,6 +4753,29 @@ def ladder_of(show: dict, config: dict) -> dict | None:
     return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
 
 
+def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: bool | None = None) -> str:
+    """What an Upgrades answer was judged by: the episode's ladder, its name and steps, and --generate-dv when a step is
+    Hybrid (HDR10+ alone then fills it). A kept answer is reused only while these are the same (#505).
+    generate_dv: the one its request was judged with; None reads the series' own now, to compare a kept answer with."""
+    if not ladder:
+        return ""
+    hybrid = any(step.get("range") == "HYBRID" for step in ladder["steps"])
+    dv = hybrid and (generate_dv_of(show, config) if generate_dv is None else generate_dv)
+    judged = [ladder["name"], ladder["steps"]] + (["generate_dv"] if dv else [])
+    return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def generate_dv_of(show: dict, config: dict) -> bool:
+    """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
+    service, then every series), else the dl: in its Unshackle's unshackle.yaml. False when that can't be asked."""
+    try:
+        if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
+            return True
+        return bool(options.from_dl_config(backend_for(show["service"], config).dl_config(), show["service"]).get("generate_dv"))
+    except (UnshackleError, requests.RequestException, ValueError):
+        return False
+
+
 HEIGHTS = (4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240)  # the classes a picture is called by
 
 
@@ -4859,16 +4914,17 @@ def drop_upgrade_find(name: str, tvdb, sxxeyy) -> None:
             write_atomic(path, json.dumps({**found, "items": kept}))
 
 
-def note_download_answer(episode_id: int, show: dict, config: dict) -> None:
+def note_download_answer(episode_id: int, show: dict, config: dict, generate_dv: bool) -> None:
     """The service's best, just read for this download, kept as the episode's Upgrades answer: the file it brings is
-    not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au)."""
+    not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au).
+    generate_dv: its request's, the one apply_ladder judged it with."""
     name = (instance() or {}).get("name", "")
     path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
     ours = release_group_of(show, config)[0] if SETTINGS.get("upgrade_other_groups") else ""
     with upgrades_lock:
         seen = read_json(path, {})
         seen[str(episode_id)] = {"checked": datetime.now(timezone.utc).isoformat(), "file": None, "item": None,
-                                 "groups": ours, "download": True}
+                                 "groups": ours, "ladder": ladder_stamp(ladder_of(show, config), show, config, generate_dv), "download": True}
         write_atomic(path, json.dumps(seen))
 
 
@@ -6084,7 +6140,7 @@ def run_episodes(config: dict, settings: dict, episodes: list, manual: bool, rep
                             and ep.get("id")
                             and not use.get("asked_video")
                         ):
-                            note_download_answer(ep["id"], show, config)  # its best now: Upgrades needn't ask again soon
+                            note_download_answer(ep["id"], show, config, bool(request.get("generate_dv")))  # its best now: Upgrades needn't ask again soon
                         asked = {k: v for k, v in request.items() if k not in ("service", "title_id", "wanted", "output_dir", "debug")}
                         trace(f"asking for {request['service']} {request['title_id']} {wanted}, into {request['output_dir']}")
                         trace("options: " + (", ".join(f"{k}={options.HIDDEN.sub('//***@', str(v))}" for k, v in asked.items()) or "none"))  # no proxy password in the log

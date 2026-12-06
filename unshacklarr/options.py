@@ -5,7 +5,6 @@ line; unshackle serve takes it by name (a_lang) and typed (["fr"]). `dl` options
 from the table below: serve's /api/download accepts exactly these (DEFAULT_DOWNLOAD_PARAMS
 in unshackle/core/api/handlers.py). A service's own options come from /api/services.
 """
-import re
 import shlex
 
 from .files import CREDENTIALS, display_argument

@@ -11,7 +11,7 @@ STALE = "These settings were changed elsewhere since this page was loaded. Reloa
 BUSY = "Too many downloads requested at once: wait for some to finish"
 GONE = "That episode no longer waits for an answer"
 CHECKED = "2026-11-02T01:00:00+00:00"  # 2 Nov in Melbourne
-QUESTION = re.compile(r"^The fr audio is on ATVP")
+QUESTION = re.compile(r"^The French audio is on Apple TV\+")  # the server names the language and service (#503)
 
 
 def answer(page: Page, path: str, body, status: int = 200, method: str = "GET") -> None:
