@@ -28,6 +28,11 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **The beta's Series screens show what holds a series' downloads.** When Sonarr numbers a series in another episode
+  order than its numbering was set for, its page says new episodes are held, shows the numbering, and Keep Numbering
+  lifts the hold, offsets and episode tables included. A series Sonarr does not monitor is marked so, and its episodes
+  are no longer listed as missing. A remote server's login question is shown, and answered, where the search or check
+  waits on it. (#498)
 - Added the Devices screen to the new interface: add, test, reprovision and delete decryption devices, add and edit
   remote ones, and choose which device each service uses. (#462)
 - Added the Unshackle, unshackle.yaml and Backups screens to the new interface: jobs, upkeep, the log, tools and

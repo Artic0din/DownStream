@@ -12314,3 +12314,36 @@ def test_the_services_in_use_are_listed_without_a_cookies_folder(tmp_path, monke
     answer = json.loads(asyncio.run(web.list_cookies(None)).text)
     assert answer["used"] == ["ATVP", "STAN"]
     assert answer["folder"] is None and answer["error"].startswith("DownStream cannot see Unshackle's Cookies folder")
+
+
+def test_remote_login_question_names_its_server(tmp_path, monkeypatch):
+    """A remote server's login question reaches the inbox with the server's name: the series screens show it (#498)."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    told = []
+    monkeypatch.setattr(web, "told_logins", {})
+    monkeypatch.setattr(web, "read_config", lambda: {"notifications": {}})
+    monkeypatch.setattr(web.UNSHACKLE, "remote_services", lambda: {"vault": {}})
+    monkeypatch.setattr(web.UNSHACKLE, "remote_logins", lambda: [{"id": "7f3a", "prompt": "Enter the code", "service": "AMZN", "remote": "vault"}])
+    monkeypatch.setattr(web.sonarr_sync, "notify", lambda *a, **k: told.append(k["action"]))
+    web.check_remote_logins()
+    assert told == [{"kind": "input", "id": "rl-7f3a", "text": "Enter the code", "service": "AMZN", "login": "7f3a", "remote": "vault"}]
+
+
+def test_a_remote_question_told_before_a_restart_is_closed_once_not_asked(tmp_path, monkeypatch):
+    """told_logins lives in memory: a question left open in the inbox across a restart is closed by the first look (#498)."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    web.sonarr_sync.inbox_add("warning", "ATVP asks you something", "Old code",
+                              action={"kind": "input", "id": "rl-old", "text": "Old code", "service": "ATVP", "login": "old"})
+    monkeypatch.setattr(web, "told_logins", {})
+    monkeypatch.setattr(web.UNSHACKLE, "remote_services", lambda: [{"name": "vault"}])
+    monkeypatch.setattr(web.UNSHACKLE, "remote_logins", lambda: [])
+    web.check_remote_logins()
+    assert [i["action"].get("done") for i in web.sonarr_sync.read_inbox()["items"]] == [True]

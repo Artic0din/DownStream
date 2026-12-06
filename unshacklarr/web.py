@@ -4356,10 +4356,15 @@ def check_remote_logins() -> None:
             service = lg.get("service") or "The service"
             sonarr_sync.notify(read_config()["notifications"], "warning", f"{service} asks you something",
                                f"{lg['prompt']}\nAnswer in DownStream, for the remote server {lg.get('remote')}.",
-                               action={"kind": "input", "id": f"rl-{lid}", "text": lg["prompt"], "service": service, "login": lid})
+                               action={"kind": "input", "id": f"rl-{lid}", "text": lg["prompt"], "service": service, "login": lid,
+                                       "remote": str(lg.get("remote") or "")})  # the series screens name the server asking
     for lid in [k for k in told_logins if k not in asking]:
         told_logins.pop(lid)
-        sonarr_sync.inbox_resolve(f"rl-{lid}")
+    # each question asked no more is done, also one told before a restart (told_logins forgets it): the page would show it
+    for item in sonarr_sync.read_inbox()["items"]:
+        action = item.get("action") or {}
+        if str(action.get("id") or "").startswith("rl-") and not action.get("done") and str(action.get("login")) not in asking:
+            sonarr_sync.inbox_resolve(action["id"])
 
 
 async def watch_remote_logins():
