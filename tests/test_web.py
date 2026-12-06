@@ -8980,8 +8980,10 @@ def test_a_kept_upgrade_answer_is_asked_again_once_its_service_moves_to_another_
     config["service_defaults"] = {"A": {"backend": "other"}}  # A downloads with another Unshackle now
     assert check() == [["S01E01"]]
     assert check() == []
+    web.keep_service_list(1, config["series"][1], {"available": {1: {"service": "S01E01", "name": "Pilot"}},  # by its number
+                                                   "titles": [{"key": "S01E01"}]})
     config["series"][1]["episode_offset"] = 1  # Sonarr's S01E01 is the service's S01E02
-    assert check() == [["S01E02"]]
+    assert check() == [["S01E02"]]  # not the S01E01 of the listing kept before the edit
     assert check() == []
 
 

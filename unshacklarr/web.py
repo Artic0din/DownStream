@@ -6919,9 +6919,8 @@ def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
     another episode's title (Channel 4's S04E01 is another episode); else the series' numbering, as before."""
     own = sonarr_sync.service_episode(show, e["seasonNumber"], e["episodeNumber"])
     hit = lists.get(str(serie["tvdbId"]))
-    if not hit or hit.get("service") != show.get("service") or hit.get("title") != str(show.get("title")) \
-            or hit.get("v") != SERVICE_LIST_FORMAT:  # a 1.4.0 listing can't tell a very title from a close one
-        return own  # no listing, or one of another service or URL: nothing to go by
+    if not same_listing(hit, show) or hit.get("v") != SERVICE_LIST_FORMAT:  # a 1.4.0 listing can't tell a very title from a close one
+        return own  # no listing, or one of another service, URL or numbering: nothing to go by
     available = hit.get("available") or {}
     found = available.get(str(e["id"]))
     if found and (found.get("match") != "title" or found.get("same")):  # a title only when the very title (#12)
