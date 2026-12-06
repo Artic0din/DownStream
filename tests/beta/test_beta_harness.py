@@ -4,7 +4,9 @@ Each test drives the backend endpoints a pending path of test_beta_core_paths.py
 through, and asserts the same server effect: what a pending test waits on is shown possible with these fakes.
 """
 import base64
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import yaml
 
@@ -534,3 +536,12 @@ def test_path_9_decryption_devices(downstream, tmp_path, page):
     no_host = post("/api/cdm/remote-save", {"form": {"name": "pywv", "type": "widevine", "secret": "x"}})
     assert (no_host.status, no_host.text()) == (400, "Its address: http(s)://…")
     assert post("/api/cdm/remote-delete", {"name": "labs"}).json()["remote"] == []
+
+
+def test_a_message_is_looked_up_on_screen():
+    """#512: page.get_by_text also finds #live, the screen reader's copy, and an open sheet holds it: a test of a message
+    passed while it was only said. A message on the page or in a sheet is looked up with on_screen."""
+    unscoped = re.compile(r'expect\((page|screen|wide|sheet)(\.get_by_role\("dialog"\))?\.get_by_text\(')
+    found = [f"{f.name}:{n}" for f in Path(__file__).parent.glob("test_*.py")
+             for n, line in enumerate(f.read_text().splitlines(), 1) if unscoped.search(line)]
+    assert not found, found

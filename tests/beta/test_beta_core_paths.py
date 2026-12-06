@@ -14,7 +14,7 @@ from playwright.sync_api import Locator, Page, expect
 from beta_harness import (API_KEY, CONNECTIONS, HEADERS, JOB_PROMPT, MOVED_DOWNLOADS, NOT_BUILT_YET, OVERWRITING,
                           OVERWRITTEN, PASSWORD,
                           SETUP_CODE, SIGN_IN_PROMPT, SONARR_KEY, SONARR_URL, UNSHACKLE_KEY, UNSHACKLE_URL,
-                          WAITING_TO_DELETE, WAITING_TO_IMPORT, assert_accessible, configured, connections, jobs_for,
+                          WAITING_TO_DELETE, WAITING_TO_IMPORT, assert_accessible, configured, connections, jobs_for, on_screen,
                           save_config, seed_downloads, seed_history, wait_until)
 
 
@@ -66,7 +66,7 @@ def test_1_setup_from_a_new_install(downstream, screen):
     screen.get_by_label("API Key").fill(SONARR_KEY)
     screen.get_by_label("Downloads Folder").fill("/downloads")  # required (web.py setup)
     screen.get_by_role("button", name="Test").click()
-    expect(screen.get_by_text("Connected")).to_be_visible()
+    expect(on_screen(screen, "Connected")).to_be_visible()
     screen.get_by_role("button", name="Continue").click()
     expect(heading(screen, "Unshackle")).to_be_visible()
     expect(screen.get_by_role("radio", name="Remote")).to_be_checked()
@@ -100,7 +100,7 @@ def test_1_an_edit_while_a_test_runs_is_tested_again(downstream, screen):
     with screen.expect_response("**/api/sonarr/test"):
         held[0].fallback()
     expect(test).not_to_have_attribute("aria-disabled", "true")  # the answer came, about the key as it was
-    expect(screen.get_by_text("Connected")).to_have_count(0)
+    expect(on_screen(screen, "Connected")).to_have_count(0)
     screen.unroute("**/api/sonarr/test")
     with screen.expect_request("**/api/sonarr/test"):  # Continue tests the key as it is now
         screen.get_by_role("button", name="Continue").click()
@@ -138,7 +138,7 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     assert_accessible(screen)
     screen.get_by_label("Password").fill("wrong")
     sign_in.click()
-    expect(screen.get_by_text("Wrong password")).to_be_visible()
+    expect(on_screen(screen, "Wrong password")).to_be_visible()
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
     sidebar = screen.get_by_role("navigation", include_hidden=True).first  # there at both widths, shown at 1280px
@@ -169,7 +169,7 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Search").click()
     screen.get_by_role("radio", name=re.compile("The Long Field")).check()
     screen.get_by_role("button", name="Check").click()
-    expect(screen.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
+    expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
     screen.get_by_role("button", name="Accept").click()  # Suggested Numbering: Sonarr's season 1 is the service's 2
     screen.get_by_role("button", name="Manage Series").click()
     managed = lambda: server.config()["series"].get(900002) or {}
@@ -192,7 +192,7 @@ def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     screen.get_by_role("link", name="All Episodes").click()
     expect(heading(screen, "Episodes")).to_be_visible()
     screen.get_by_role("checkbox", name=re.compile("S01E03")).check()
-    expect(screen.get_by_text("1 Selected")).to_be_visible()
+    expect(on_screen(screen, "1 Selected")).to_be_visible()
     screen.get_by_role("button", name="Download").click()
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
     assert_accessible(screen)
@@ -344,7 +344,7 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     screen.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 3"))).to_have_count(0)  # aired 20 days ago
     screen.get_by_role("checkbox", name=re.compile("^Harbor Lights Episode 4 S01E04")).check()
-    expect(screen.get_by_text("1 Selected")).to_be_visible()
+    expect(on_screen(screen, "1 Selected")).to_be_visible()
     with screen.expect_request(re.compile(r"/api/download$")) as asked:
         screen.get_by_role("button", name="Download").click()
     assert asked.value.post_data_json == {"episodeIds": [1004]}

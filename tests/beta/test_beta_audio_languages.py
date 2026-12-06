@@ -5,7 +5,7 @@ import re
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import AUDIO, ask_audio, assert_accessible, configured, jobs_for, wait_until
+from beta_harness import AUDIO, ask_audio, assert_accessible, configured, jobs_for, on_screen, wait_until
 
 STALE = "These settings were changed elsewhere since this page was loaded. Reload the page, then make your change again."
 BUSY = "Too many downloads requested at once: wait for some to finish"
@@ -49,7 +49,7 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
     screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Audio\b")).click()
     expect(screen.get_by_role("heading", name="Audio", exact=True)).to_be_visible()
     box(screen, "Accepted").fill("en, fr")
-    expect(screen.get_by_text("English, French", exact=True)).to_be_visible()  # the names follow what is typed
+    expect(on_screen(screen, "English, French", exact=True)).to_be_visible()  # the names follow what is typed
     box(screen, "Preferred").fill("fr")
     expect(screen.get_by_role("heading", name="When French Is Missing")).to_be_visible()
     screen.get_by_text("Add the Track").click()
@@ -71,7 +71,7 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
 
     screen.get_by_role("button", name="Check Languages").click()
     expect(screen.get_by_role("heading", name="Without French 1")).to_be_visible()
-    expect(screen.get_by_role("main").get_by_text("Japanese", exact=True)).to_be_visible()
+    expect(on_screen(screen, "Japanese", exact=True)).to_be_visible()
     assert_accessible(screen)
     screen.get_by_role("checkbox", name=re.compile("S01E01")).check()
     screen.get_by_role("button", name="Download Again 1").click()
@@ -79,14 +79,14 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
     screen.get_by_role("checkbox", name=re.compile("S01E02")).check()
     screen.get_by_role("button", name="Watch for French 1").click()
-    expect(screen.get_by_role("main").get_by_text("Watching", exact=True)).to_be_visible()
+    expect(on_screen(screen, "Watching", exact=True)).to_be_visible()
 
 
 def test_audio_refusals_are_the_servers_words(downstream, tmp_path, screen):
     open_at(downstream, tmp_path, screen, "settings/audio", **AUDIO)
-    expect(screen.get_by_text("English, French", exact=True)).to_be_visible()
+    expect(on_screen(screen, "English, French", exact=True)).to_be_visible()
     box(screen, "Accepted").fill("en, english")
-    expect(screen.get_by_text("English, French", exact=True)).to_be_hidden()  # english is no language code: no names
+    expect(on_screen(screen, "English, French", exact=True)).to_be_hidden()  # english is no language code: no names
     screen.get_by_role("button", name="Save").click()
     alert = screen.get_by_role("alert")
     expect(alert).to_contain_text("Not Saved")
@@ -108,19 +108,19 @@ def test_audio_finds_the_library_and_picks_its_folders(downstream, tmp_path, scr
     open_at(downstream, tmp_path, screen, "settings/audio", upgrade_mode="add_track", library_sonarr_root="/tv", library_local_root=str(library))
     check = screen.get_by_role("main").get_by_role("button", name="Check", exact=True)
     check.click()
-    expect(screen.get_by_text("No File There", exact=True)).to_be_visible()
+    expect(on_screen(screen, "No File There", exact=True)).to_be_visible()
     (library / "Harbor Lights" / "Season 01" / "Harbor Lights - S01E01.mkv").write_bytes(b"")
     check.click()
-    expect(screen.get_by_text("Found an Episode File", exact=True)).to_be_visible()
+    expect(on_screen(screen, "Found an Episode File", exact=True)).to_be_visible()
 
     guess = {"roots": ["/tv"], "ok": False, "sonarr_path": "/tv/x.mkv", "local_path": "/library/x.mkv", "why": "",
              "guess": {"sonarr_root": "/tv", "local_root": str(library)}}
     answer(screen, "library/check", guess)
     local = box(screen, "As DownStream Sees It")
     local.fill("/library")
-    expect(screen.get_by_text("Not Checked")).to_be_visible()  # an edit takes the last answer back
+    expect(on_screen(screen, "Not Checked")).to_be_visible()  # an edit takes the last answer back
     check.click()
-    expect(screen.get_by_text(f"Found It Under {library}")).to_be_visible()
+    expect(on_screen(screen, f"Found It Under {library}")).to_be_visible()
     assert_accessible(screen)
     screen.get_by_role("button", name="Use These").click()
     expect(local).to_have_value(str(library))
@@ -137,7 +137,7 @@ def test_audio_finds_the_library_and_picks_its_folders(downstream, tmp_path, scr
 
     screen.get_by_role("button", name="Browse Sonarr’s folders").click()  # the fake Sonarr has no folder browser
     sheet = screen.get_by_role("dialog", name="As Sonarr Sees It")
-    expect(sheet.get_by_text(re.compile(r"^Sonarr did not list /tv: .+ Check that Sonarr is running, then try again\.$"))).to_be_visible()
+    expect(on_screen(sheet, re.compile(r"^Sonarr did not list /tv: .+ Check that Sonarr is running, then try again\.$"))).to_be_visible()
     expect(sheet.get_by_role("button", name="Choose")).to_have_attribute("aria-disabled", "true")
     expect(sheet.get_by_role("button", name="Try Again")).to_be_visible()
 
@@ -146,7 +146,7 @@ def test_audio_that_cannot_load_says_why(downstream, tmp_path, screen):
     answer(screen, "config", "Could not read config.yaml", 503)
     open_at(downstream, tmp_path, screen, "settings/audio")
     expect(screen.get_by_role("heading", name="Can’t Load Audio")).to_be_visible()
-    expect(screen.get_by_text("Could not read config.yaml")).to_be_visible()
+    expect(on_screen(screen, "Could not read config.yaml")).to_be_visible()
     assert_accessible(screen)
 
 
@@ -159,8 +159,8 @@ def test_languages_before_a_check_and_without_settings(downstream, tmp_path, scr
     answer(screen, "languages", scan())
     screen.reload()
     expect(screen.get_by_role("heading", name="Every File Has Its Audio")).to_be_visible()
-    expect(screen.get_by_text("Each file has an accepted language and French.")).to_be_visible()
-    expect(screen.get_by_text(re.compile(r"^Checked 2 Nov"))).to_be_visible()  # in Melbourne
+    expect(on_screen(screen, "Each file has an accepted language and French.")).to_be_visible()
+    expect(on_screen(screen, re.compile(r"^Checked 2 Nov"))).to_be_visible()  # in Melbourne
     assert_accessible(screen)
 
 
@@ -168,13 +168,13 @@ def test_a_check_runs_stops_and_can_be_refused(downstream, tmp_path, screen):
     running = scan(scan={"running": True, "done": 3, "total": 9, "series": "Harbor Lights", "errors": 0}, checked=None)
     answer(screen, "languages", running)
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
-    expect(screen.get_by_text("Checking Harbor Lights")).to_be_visible()
+    expect(on_screen(screen, "Checking Harbor Lights")).to_be_visible()
     expect(screen.get_by_role("progressbar", name="Languages check")).to_have_attribute("aria-valuenow", "3")
     assert_accessible(screen)
     answer(screen, "languages/stop", {"running": True}, method="POST")
     answer(screen, "languages", scan(stopped=True))
     screen.get_by_role("button", name="Stop").click()
-    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    expect(on_screen(screen, re.compile(r"^Stopped 2 Nov"))).to_be_visible()
     refused = "Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again."
     answer(screen, "languages/check", refused, 502, "POST")
     screen.get_by_role("button", name="Check", exact=True).click()
@@ -206,7 +206,7 @@ def test_languages_that_cannot_load_say_why(downstream, tmp_path, screen):
     answer(screen, "languages", "Could not read languages_found.json", 503)
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
     expect(screen.get_by_role("heading", name="Can’t Load Languages")).to_be_visible()
-    expect(screen.get_by_text("Could not read languages_found.json")).to_be_visible()
+    expect(on_screen(screen, "Could not read languages_found.json")).to_be_visible()
     expect(screen.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()
     assert_accessible(screen)
 
@@ -238,7 +238,7 @@ def test_languages_follow_a_series_own_rules(downstream, tmp_path, screen):
 def test_a_check_stopped_or_short_of_a_series_is_not_all_clear(downstream, tmp_path, screen):
     answer(screen, "languages", scan(stopped=True))
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
-    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    expect(on_screen(screen, re.compile(r"^Stopped 2 Nov"))).to_be_visible()
     expect(screen.get_by_role("heading", name="Every File Has Its Audio")).to_have_count(0)
     answer(screen, "languages", scan(scan={"running": False, "done": 2, "total": 2, "series": "", "errors": 1}))
     screen.reload()
@@ -250,11 +250,11 @@ def test_a_check_stopped_or_short_of_a_series_is_not_all_clear(downstream, tmp_p
 def test_a_poll_that_fails_mid_check_says_so_and_polls_on(downstream, tmp_path, screen):
     answer(screen, "languages", scan(scan={"running": True, "done": 3, "total": 9, "series": "Harbor Lights", "errors": 0}, checked=None))
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
-    expect(screen.get_by_text("Checking Harbor Lights")).to_be_visible()
+    expect(on_screen(screen, "Checking Harbor Lights")).to_be_visible()
     answer(screen, "languages", "DownStream stopped answering", 503)
     expect(screen.get_by_role("main").get_by_role("alert")).to_have_text("DownStream stopped answering")
     answer(screen, "languages", scan())
-    expect(screen.get_by_text(re.compile(r"^Checked 2 Nov"))).to_be_visible()  # the next poll still asks
+    expect(on_screen(screen, re.compile(r"^Checked 2 Nov"))).to_be_visible()  # the next poll still asks
     expect(screen.get_by_role("main").get_by_role("alert")).to_have_count(0)
 
 
@@ -263,7 +263,7 @@ def test_a_poll_answered_after_stop_does_not_bring_the_check_back(downstream, tm
     answer(screen, "languages", running)
     answer(screen, "languages/stop", {"running": True}, method="POST")
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
-    expect(screen.get_by_text("Checking Harbor Lights")).to_be_visible()
+    expect(on_screen(screen, "Checking Harbor Lights")).to_be_visible()
     held = []
     screen.route(re.compile(r"/api/languages$"), lambda route: held.append(route) if route.request.method == "GET" else route.fallback())
 
@@ -277,10 +277,10 @@ def test_a_poll_answered_after_stop_does_not_bring_the_check_back(downstream, tm
     screen.get_by_role("button", name="Stop").click()
     hold(2)
     held[1].fulfill(json=scan(stopped=True))
-    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    expect(on_screen(screen, re.compile(r"^Stopped 2 Nov"))).to_be_visible()
     held[0].fulfill(json=running)  # the older answer, last
     screen.wait_for_timeout(300)
-    expect(screen.get_by_text(re.compile(r"^Stopped 2 Nov"))).to_be_visible()
+    expect(on_screen(screen, re.compile(r"^Stopped 2 Nov"))).to_be_visible()
     expect(screen.get_by_role("progressbar")).to_have_count(0)
 
 
@@ -332,14 +332,14 @@ def test_a_check_done_at_once_says_what_it_found(downstream, tmp_path, screen):
     answer(screen, "languages", scan())  # a small library: done before it is first asked
     screen.get_by_role("button", name="Check Languages").focus()
     screen.keyboard.press("Enter")
-    expect(screen.get_by_text("0 episodes without their audio", exact=True)).to_be_attached()
+    expect(screen.locator("#live")).to_have_text("0 episodes without their audio")  # said: the screen shows the empty state
     expect(screen.get_by_role("button", name="Check", exact=True)).to_be_focused()
 
 
 def test_languages_say_they_are_loading(downstream, tmp_path, screen):
     screen.route(re.compile(r"/api/languages$"), lambda route: None)  # never answered
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
-    expect(screen.get_by_text("Loading languages", exact=True)).to_be_attached()
+    expect(on_screen(screen, "Loading languages", exact=True)).to_be_attached()
 
 
 def test_a_poll_redrawn_mid_check_keeps_focus_on_stop(downstream, tmp_path, screen):

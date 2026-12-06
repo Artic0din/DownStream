@@ -6,7 +6,7 @@ import re
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, SERIES, assert_accessible, configured, seed_history
+from beta_harness import NOW, SERIES, assert_accessible, configured, on_screen, seed_history
 
 REFUSED = "Too many downloads requested at once: wait for some to finish"  # jobs.py capacity refusal, 429
 SONARR_DOWN = "Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again."
@@ -45,9 +45,9 @@ def test_catch_up_lists_by_series_and_selects_a_whole_series(downstream, tmp_pat
     expect(long_field.get_by_role("checkbox")).to_have_count(2)
     for box in long_field.get_by_role("checkbox").all():
         expect(box).to_be_checked()
-    expect(screen.get_by_text("2 Selected")).to_be_visible()
+    expect(on_screen(screen, "2 Selected")).to_be_visible()
     long_field.get_by_role("button", name="Deselect All of The Long Field").click()
-    expect(screen.get_by_text("Select Episodes")).to_be_visible()
+    expect(on_screen(screen, "Select Episodes")).to_be_visible()
     expect(screen.get_by_role("button", name="Download")).to_be_disabled()
     assert_accessible(screen)
 
@@ -63,7 +63,7 @@ def test_catch_up_filters_by_days_and_says_when_nothing_is_missing(downstream, t
     answer(screen, "missing", {"items": []})
     screen.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
     expect(screen.get_by_role("heading", name="Nothing Missing")).to_be_visible()
-    expect(screen.get_by_text("Nothing aired in the last 30 days is missing.")).to_be_visible()
+    expect(on_screen(screen, "Nothing aired in the last 30 days is missing.")).to_be_visible()
     expect(screen.get_by_role("button", name="Download")).to_have_count(0)  # nothing to pick: no selection either
     assert_accessible(screen)
     screen.get_by_role("button", name="Show All Time").press("Enter")
@@ -77,8 +77,8 @@ def test_catch_up_shows_a_refusal_and_keeps_the_selection(downstream, tmp_path, 
     opened(downstream, tmp_path, screen, "#/downloads/catchup")
     tick(screen, "^Harbor Lights Episode 3").check()
     screen.get_by_role("button", name="Download").click()
-    expect(screen.get_by_text("Not Queued")).to_be_visible()
-    expect(screen.get_by_text(REFUSED)).to_be_visible()
+    expect(on_screen(screen, "Not Queued")).to_be_visible()
+    expect(on_screen(screen, REFUSED)).to_be_visible()
     expect(screen.locator("#live")).to_have_text(REFUSED)
     expect(tick(screen, "^Harbor Lights Episode 3")).to_be_checked()
     expect(screen.get_by_role("button", name="Download")).to_be_enabled()
@@ -89,7 +89,7 @@ def test_catch_up_that_cant_reach_sonarr_says_why(downstream, tmp_path, screen):
     answer(screen, "missing", SONARR_DOWN, 502)
     opened(downstream, tmp_path, screen, "#/downloads/catchup")
     expect(screen.get_by_role("heading", name="Can’t Load Missing Episodes")).to_be_visible()
-    expect(screen.get_by_text(SONARR_DOWN)).to_be_visible()
+    expect(on_screen(screen, SONARR_DOWN)).to_be_visible()
     expect(screen.get_by_role("button", name="Try Again")).to_be_visible()
     assert_accessible(screen)
 
@@ -107,7 +107,7 @@ def test_a_catch_up_download_answered_after_it_was_left_says_nothing(downstream,
     held[0].fulfill(status=429, content_type="text/plain", body=REFUSED)
     page.wait_for_timeout(300)
     expect(page.locator("#live")).not_to_have_text(REFUSED)
-    expect(page.get_by_text(REFUSED)).to_have_count(0)
+    expect(on_screen(page, REFUSED)).to_have_count(0)
 
 
 def stream(page: Page) -> list[Route]:
@@ -278,7 +278,7 @@ def test_stats_without_history_or_an_answer_say_so(downstream, tmp_path, screen)
     answer(screen, "stats", "DownStream stopped answering.", 500)
     screen.reload()
     expect(screen.get_by_role("heading", name="Can’t Load Stats")).to_be_visible()
-    expect(screen.get_by_text("DownStream stopped answering.")).to_be_visible()
+    expect(on_screen(screen, "DownStream stopped answering.")).to_be_visible()
     assert_accessible(screen)
 
 
