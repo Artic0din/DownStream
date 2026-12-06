@@ -349,7 +349,7 @@ def test_path_upgrades_and_quality(downstream, tmp_path, page):
     ladders = page.request.get(f"{server.url}/api/state").json()["config"]["quality_ladders"]
     full_hd = [{**ladder, "name": "Full HD"} if ladder["name"] == "1080p" else ladder for ladder in ladders]
     r = save_config(page, server.url, {"quality_ladders": full_hd})
-    assert (r.status, r.text()) == (400, "the settings uses the quality ladder 1080p, which is not in Settings › Quality & Upgrades › Quality")
+    assert (r.status, r.text()) == (400, "the settings uses the quality ladder 1080p, which is not in Settings › Quality")
     r = save_config(page, server.url, {"quality_ladders": full_hd, "settings": {**settings, "quality_ladder": "Full HD"}})
     assert r.ok, r.text()
     assert (server.config()["settings"]["quality_ladder"], server.config()["quality_ladders"][0]["name"]) == ("Full HD", "Full HD")

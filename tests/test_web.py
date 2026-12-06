@@ -4605,7 +4605,7 @@ def test_upgrades_find_the_files_a_service_has_on_an_earlier_step(tmp_path, monk
     monkeypatch.setitem(sync.SETTINGS, "upgrade_recheck_days", 0)
     web.scan_upgrades()
     assert asked[-1] == ["S01E01", "S01E03"]
-    config["series"][1]["skip_upgrades"] = True  # left out on its page, or in Settings › Quality & Upgrades › Upgrades
+    config["series"][1]["skip_upgrades"] = True  # left out on its page, or in Settings › Quality, Upgrades
     web.scan_upgrades()
     assert len(asked) == 3 and web.read_json(web.UPGRADES_FILE, {})["items"] == []
     del config["series"][1]["skip_upgrades"]
@@ -9553,7 +9553,7 @@ def test_a_stop_left_over_does_not_cancel_the_next_language_check(tmp_path, monk
 def test_interface_audit_error_messages_and_legacy_backup_names(tmp_path, monkeypatch):
     web = reloaded_web(tmp_path, monkeypatch)
     msg = web.sonarr_failure(RuntimeError("timed out"))
-    assert "Can't reach Sonarr" in msg and "timed out" in msg and "Settings › Connections › Sonarr" in msg
+    assert "Can't reach Sonarr" in msg and "timed out" in msg and "Settings › Sonarr" in msg and "Connections ›" not in msg
     assert web.BACKUP_NAME.match("downstream-2026-10-06-0900.yaml")
     assert web.BACKUP_NAME.match("unshacklarr-2026-10-06-0900.yaml")
     assert "Reload the page" in web.UNKNOWN_JOB and "Reload the page" in web.JOB_OVER and "Reload the page" in web.UNKNOWN_DOWNLOAD

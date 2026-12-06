@@ -69,6 +69,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Error messages name places as the new interface shows them.** A message about the Unshackle connection points to
+  Settings › Unshackle, one about cookies or a service's proxies to Services, and one about a decryption device to
+  Services › Devices. A message about a setting the new interface leaves out, such as another Sonarr or the download
+  window, no longer names a place, and a full downloads or library folder alert just asks to make room. (#465)
 - **Audio and Languages in the new interface.** Audio sets the accepted and preferred audio languages, named as you
   type them, what happens once the preferred audio comes, and the library's folder as Sonarr and DownStream see it,
   checked and browsed. Languages checks every file's audio, downloads again or watches the ones without it, and
