@@ -1,7 +1,7 @@
 # Review notes
 
-- Markup is built from strings.
-  Text that comes from a server, Sonarr, a service or the person using the page is passed through `esc()` before it goes into markup: flag text that is not.
+- Text that comes from a server, Sonarr, a service or the person using the page is set with `textContent`, or passed through `esc()` (on the beta branch) before it goes into a string of markup.
+  Flag such text that reaches `innerHTML` or another markup string any other way.
   These need no escaping, so don't report them:
   numbers (counts, lengths, sums, Sonarr and TVDB ids, settings the server keeps numeric),
   words written in the same file,
