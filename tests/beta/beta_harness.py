@@ -44,6 +44,13 @@ AIRED_DAYS_AGO = [40, 30, 20, 3, -7]  # E01 to E05; E03 and E04 aired but missin
 # a file's picture as Sonarr reads it: 720p H.264, below the 1080p ladder's first step, which the service has (Upgrades)
 FILE_MEDIA = {"resolution": "1280x720", "videoCodec": "x264", "videoDynamicRangeType": ""}
 SERVICE_VIDEO = [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080}]
+# unshackle.yaml with serve.dashboard.key: what the Unshackle screen's log and the drain before a restart need
+DASHBOARD_KEY = "dashboard-key-for-the-beta-tests"
+UNSHACKLE_YAML = f"serve:\n  api_secret: x\n  dashboard:\n    key: {DASHBOARD_KEY}\n"
+LOG_LINE = "unshackle.serve: GET /api/download/jobs 200"  # the fake log's one record, as the server words it
+FREED = 340_000_000  # what the fake serve's maintenance frees
+# the offsite target: a WebDAV folder, its user and password
+DAV_URL, DAV_USER, DAV_PASSWORD = "https://dav.example.com/backups", "beta", "dav-secret"
 SERVICES = [{"tag": "ATVP", "url": "https://tv.apple.com", "help": "Apple TV+", "auth_methods": ["cookies", "credentials"], "cli_params": []},
             {"tag": "DSNP", "url": "https://disneyplus.com", "help": "Disney+", "auth_methods": ["credentials"], "cli_params": []}]
 
@@ -103,11 +110,13 @@ class FakeSonarr:
         self.downloads = downloads  # the app's downloads folder, which Sonarr sees as SONARR_DOWNLOADS
         self.tmdb = tmdb
         self.imports: list[dict] = []
+        self.stored: dict[str, bytes] = {}  # what reached the offsite WebDAV folder, by file name
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
+        self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
 
     def episodes(self, sid: int) -> list[dict]:
         return [{**e, "hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else e
-                for e in episodes(sid)]
+                for e in episodes(sid) + [e for e in self.added if e["seriesId"] == sid]]
 
     def series(self, sid: int) -> dict:
         return series(sid, self.episodes(sid))  # its file count follows what was imported
@@ -115,10 +124,16 @@ class FakeSonarr:
     def seen(self, path: str) -> Path:
         return self.downloads / path.removeprefix(f"{SONARR_DOWNLOADS}/")
 
-    def request(self, method: str, url: str, params=None, json=None, headers=None, **_):
-        """requests.Session.request, as requests.get and requests.post call it (method and url by keyword)."""
+    def request(self, method: str, url: str, params=None, json=None, headers=None, data=None, auth=None, **_):
+        """requests.Session.request, as requests.get and requests.post call it (method and url by keyword); the
+        offsite WebDAV folder answers on the same network."""
         if url.startswith(TMDB_WATCH):
             return self.tmdb.page(url, params or {})
+        if url.startswith(f"{DAV_URL}/") and method.upper() == "PUT":
+            if auth != (DAV_USER, DAV_PASSWORD):
+                return response(url, {}, 401)
+            self.stored[url.rsplit("/", 1)[1]] = data
+            return response(url, {}, 201)
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")
         if (headers or {}).get("X-Api-Key") != SONARR_KEY:  # a masked key sent back by the page is refused, as Sonarr does
@@ -174,6 +189,25 @@ class FakeSonarr:
         return {"message": "NotFound"}, 404
 
 
+# (series, episode, days from now, TVDB's finaleType): the Schedule's week, across several days
+THIS_WEEK = [(1, 6, 1, None), (2, 6, 2, None), (1, 7, 3, "season")]
+
+
+def airing_this_week(sonarr: FakeSonarr) -> None:
+    """Episodes to come in the next days: Harbor Lights' next two (its second a season finale) and one of The Long Field,
+    which is not managed. Harbor Lights' S01E04 aired three days ago and is missing: the late episode the sync tries again."""
+    for row in THIS_WEEK:
+        airing(sonarr, *row)
+
+
+def airing(sonarr: FakeSonarr, sid: int, n: int, days: int, finale: str | None = None) -> None:
+    """One more episode of a series' first season, airing that many days from now."""
+    aired = NOW + timedelta(days=days)
+    sonarr.added.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
+                         "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
+                         "hasFile": False, "monitored": True, "episodeFileId": 0, **({"finaleType": finale} if finale else {})})
+
+
 class FakeUnshackle:
     """unshackle serve: downloads wait on JOB_PROMPT until answered and run until stopped; sign-ins wait on SIGN_IN_PROMPT."""
 
@@ -181,6 +215,8 @@ class FakeUnshackle:
         self.jobs: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
         self.answers: list[str] = []
+        self.maintenance: list[str] = []  # the maintenance actions asked for, in order
+        self.draining: dict[str, int] = {}  # what a drain before a restart finds running: {"downloading": 1}
         self.unsearchable: set[str] = set()  # services whose search finds nothing
 
     def call(self, method: str, path: str, secret: str | None = None, **kwargs):
@@ -194,7 +230,14 @@ class FakeUnshackle:
         if (method, path) == ("GET", "/api/config"):
             return {"config": {"dl": {}, "cdm": {}}}
         if (method, path) == ("GET", "/api/env/check"):
-            return {"checks": []}
+            return {"checks": [{"name": "ffmpeg", "installed": True, "required": True}, {"name": "dovi_tool", "installed": False, "required": False}]}
+        if key == "dashboard" and secret == DASHBOARD_KEY:
+            return {"status": {"errors": {"DSNP": {"401": 3}}}, "sessions": {"sessions": []}, "drain": {"jobs": self.draining},
+                    "logs": {"records": [{"ts": NOW.timestamp(), "level": "INFO", "logger": "unshackle.serve", "msg": "GET /api/download/jobs 200"}]},
+                    }[rest] if method != "DELETE" else {}
+        if method == "POST" and key == "maintenance" or path == "/api/download/jobs/clear-finished":
+            self.maintenance.append(rest.removeprefix("jobs/"))
+            return {"freed_bytes": FREED} if rest == "clear-temp" else {}
         if (method, path) == ("GET", "/api/remote/logins"):
             return {"logins": []}
         if (method, path) == ("GET", "/api/cdm/devices"):
@@ -304,6 +347,23 @@ def checked(server, page: Page) -> dict:
     assert r.ok, r.text()
     wait_until(lambda: upgrades(server, page)["checked"] and not upgrades(server, page)["scan"]["running"], 15)
     return upgrades(server, page)
+
+
+def tooled(server) -> None:
+    """The Unshackle screen's install: serve.dashboard.key in unshackle.yaml (its log, its errors), its Cache folder seen,
+    and a job downloading on Apple TV+."""
+    (server.data / "unshackle" / "unshackle.yaml").write_text(UNSHACKLE_YAML)
+    (server.data / "cache" / "ATVP").mkdir(parents=True, exist_ok=True)
+    server.web.sonarr_sync.SETTINGS["cache_dir"] = str(server.data / "cache")
+    server.unshackle.jobs["0f1e2d3c4b5a"] = {"job_id": "0f1e2d3c4b5a", "status": "downloading", "progress": 64.0, "service": "ATVP",
+                                            "current_title": "Harbor Lights S01E03", "wanted": ["S01E03"]}
+
+
+def offsite(page, server, **settings):
+    """POST /api/backup/offsite as the Backups screen sends it: the fake WebDAV folder, with the password."""
+    where = {"backup_remote": "webdav", "backup_remote_url": DAV_URL, "backup_remote_user": DAV_USER,
+             "backup_remote_secret": DAV_PASSWORD, "backup_passphrase": "a long beta passphrase", **settings}
+    return page.request.post(f"{server.url}/api/backup/offsite", data={"password": PASSWORD, "settings": where}, headers=HEADERS)
 
 
 DROPPED_BY_THE_SERVER = {("settings", "unshackle_temp_dir")}  # check_settings drops it on every save (web.py)

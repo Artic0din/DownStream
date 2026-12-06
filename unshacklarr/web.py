@@ -1339,8 +1339,13 @@ async def service_profiles(request):
 
 
 async def saved_config(_):
-    """The config as /api/state gives it, without asking Sonarr: Settings opens to put a wrong Sonarr address right."""
-    return web.json_response({"config": public_config(await asyncio.to_thread(read_config))})
+    """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
+    address right, and Backups to restore what broke. A backups folder it cannot list is Backups' to say, not Settings'."""
+    try:
+        backups = await asyncio.to_thread(backups_info)
+    except OSError as e:
+        backups = {"error": f"Can’t read the backups folder {BACKUPS_DIR}: {e.strerror or e}"}
+    return web.json_response({"config": public_config(await asyncio.to_thread(read_config)), "backups": backups})
 
 
 async def save_config(request):
@@ -3880,12 +3885,13 @@ def cache_folder() -> Path:
 
 def clear_service_cache(tag: str) -> int:
     """Empty one service's folder of Unshackle's cache (its logins, tokens and sessions): the bytes freed."""
-    if tag not in {s["tag"] for s in UNSHACKLE.services()}:
+    services = {s["tag"]: s for s in UNSHACKLE.services()}
+    if tag not in services:
         raise web.HTTPNotFound(text="Unknown service. Reload the page or check Settings › Services & Devices › Services.")
     if ((read_config().get("service_defaults") or {}).get(tag) or {}).get("backend"):
         raise web.HTTPBadRequest(text=f"{tag} downloads on another Unshackle server: clear its cache there")
     if any(j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in UNSHACKLE.jobs()):
-        raise web.HTTPConflict(text=f"A {tag} download is running: clear its cache once it is done")
+        raise web.HTTPConflict(text=f"{service_name(services[tag])} is downloading: clear its cache once it is done")
     folder = cache_folder() / tag
     freed, deleting, done = 0, False, False
     try:

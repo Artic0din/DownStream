@@ -586,7 +586,7 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 | --- | --- | --- |
 | `#/series` | `series.js` | `app.css` |
 | `#/series/<tvdb>`, with `/setup` or `/episodes` | `detail.js` | `app.css` and `detail.css` |
-| `#/schedule` | `schedule.js` | `app.css` |
+| `#/schedule` | `schedule.js` | `schedule.css` |
 | `#/downloads`, `#/downloads/waiting`, `#/downloads/log/<run>` | `downloads.js` | `app.css` |
 | `#/downloads/catchup` | `catchup.js` | `catchup.css` |
 | `#/downloads/upgrades` | `upgrades.js` | `upgrades.css` |
@@ -602,6 +602,7 @@ each screen is a module in `static/js/`, loaded the first time it is opened.
 
 `detail.js` takes what only a series' screens share from `./series.js`: an episode's code, release times, a series' logo and backdrop, its live runs,
 and `queue(groups, extra)`, which asks for downloads group by group, each a job of its own, and stops at the first refusal: what was queued stays queued.
+`schedule.js` takes a series' logo, backdrop and a day's words from `./series.js` too.
 A screen exports `render(root, params)`, draws its heading first and returns its cleanup.
 Its params are the address's named groups (`tvdb`, `view`, `run`, `ladder`).
 A module or stylesheet that doesn't load, such as a screen not built yet, shows that screen's Can't Load.
@@ -650,6 +651,12 @@ It imports what it shares from `app`:
   Every sheet on a screen is the same `<dialog>`, so listen for `close` with `{ once: true }`.
   A change of view leaves the screen, then closes it: the screen still hears, and knows it has gone.
 - `confirmed(title, action, text)` asks before what can't be undone, and resolves `true` for the action, `false` for Cancel, Esc or a change of view.
+- `withPassword(title, action, work, before)` asks for the password in a sheet, then runs `await work(password)`; `before` is markup above the field.
+  A 403 marks the field with the server's words and keeps what was typed, selected; anything else `work` throws shows under the form.
+  The password is never kept: `work` sends it with the one request that needs it.
+- `banner(cls, icon, title, text, action)` draws a message over a screen's content (`.callout`): `cls` `ok`, `warn`, `bad` (an alert) or `''`.
+  It can take focus, for a refusal drawn after a sheet closes.
+- `size(bytes)` words a file's size: `19 KB`, `340.0 MB`.
 - `save(config, unit, edits)` saves one unit of the config: `'settings'` (or another section) or `'series:<tvdb>'`.
   `save(config, { unit: edits, … })` saves several in one go, as a ladder renamed with every unit that names it: the server refuses them one at a time.
   `config` is the `config` of `/api/state` or of `GET /api/config` (which answers without asking Sonarr), or what the last save resolved to; it holds no secret.
@@ -673,7 +680,8 @@ status (`.status` and `.glyph` with `.ok`, `.warn` or `.bad`; `.glyph.lg`),
 layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`),
 a pushed screen's title bar (`.titlebar.pg.sub` with its actions in `.tb-acts`), a refusal over a form (`.group.callout` holding a `.banner`), a poster in a row (`.mini`),
 the stage, dark in both themes and lit by a series' art (`.stage` with `.card`, `.amb` and `.band` holding an image, `.copy` and `.acts`),
-a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, and an approval's `.act-code` with its `.link` and `.code`.
+a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, an approval's `.act-code` with its `.link` and `.code`,
+and `.mt`, monospaced text such as a file's name or path.
 
 #### Make a release
 

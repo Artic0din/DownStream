@@ -28,6 +28,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- Added the Unshackle, unshackle.yaml and Backups screens to the new interface: jobs, upkeep, the log, tools and
+  features; the file's editor with its earlier versions; automatic, offsite and saved backups; and Settings' Sign Out
+  Other Devices. (#463)
 - Added direct film and episode downloads without Sonarr. Selected files stay in the requested downloads folder. (#417)
 - Added separate Widevine and PlayReady devices and a preferred DRM setting for default and per-service CDM routes. (#414)
 - Added the shared DevKit pull request check, which rejects non-conventional titles and commit messages, agent attribution and forbidden paths such as `node_modules`.
@@ -86,6 +89,9 @@ Every change worth knowing, newest first. The format follows
   each service and each series uses, with the upgrade settings and the release groups. A ladder renamed or deleted
   is renamed or dropped everywhere it is used, in the same save. A refused upgrade setting is named as Quality names
   it, such as Spread Rechecks. (#458)
+- **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
+  and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
+  and the series hidden from the Schedule, shown again with one switch. (#460)
 - **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
   German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
   Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)

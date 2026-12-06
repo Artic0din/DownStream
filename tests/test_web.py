@@ -6672,7 +6672,7 @@ def test_clear_cache_empties_one_service_only(tmp_path, monkeypatch):
         (cache / f).write_text("x" * 10)
     web.sonarr_sync.SETTINGS["cache_dir"] = str(cache)
     jobs = []
-    monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [{"tag": "NF"}, {"tag": "DSNP"}])
+    monkeypatch.setattr(web.UNSHACKLE, "services", lambda: [{"tag": "NF", "url": "https://www.netflix.com"}, {"tag": "DSNP"}])
     monkeypatch.setattr(web.UNSHACKLE, "jobs", lambda: jobs)
     web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
 
@@ -6680,16 +6680,16 @@ def test_clear_cache_empties_one_service_only(tmp_path, monkeypatch):
         async with TestClient(TestServer(web.app)) as client:
             async def post(tag):
                 r = await client.post(f"/api/unshackle/cache/{tag}/clear", headers={"X-Unshackle": "1"})
-                return r.status, (await r.json() if r.status == 200 else None)
+                return r.status, (await r.json() if r.status == 200 else await r.text())
             out = [(await post("XX"))[0]]
             jobs.append({"service": "NF", "status": "downloading"})
-            out.append((await post("NF"))[0])
+            out.append(await post("NF"))  # the service as people call it, as the Unshackle screen lists it
             out.append((cache / "NF" / "ESN.json").exists())
             jobs.clear()
             out.append(await post("NF"))
             return out
 
-    assert asyncio.run(go()) == [404, 409, True, (200, {"freed_bytes": 20})]
+    assert asyncio.run(go()) == [404, (409, "Netflix is downloading: clear its cache once it is done"), True, (200, {"freed_bytes": 20})]
     assert list((cache / "NF").iterdir()) == [] and (cache / "DSNP" / "tokens.json").exists()
 
 
@@ -12243,7 +12243,8 @@ def test_direct_remote_schema_validation(tmp_path, monkeypatch):
 
 
 def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
-    """Settings is where a wrong Sonarr address is put right, so it loads without Sonarr (#453)."""
+    """Settings is where a wrong Sonarr address is put right, so it loads without Sonarr (#453); Backups too, as a backup
+    restores what broke (#463)."""
     from aiohttp.test_utils import TestClient, TestServer
     web = reloaded_web(tmp_path, monkeypatch)
     web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"},
@@ -12267,6 +12268,29 @@ def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
     assert answer["settings"]["sonarr_url"] == "http://sonarr.test:8989" and answer["settings"]["sonarr_api_key_set"] is True
     assert answer["versions"]["settings"]  # what a save sends back as its base
     assert "a-sonarr-secret" not in text and "auth" not in answer
+    assert json.loads(text)["backups"] == {"count": 0, "folder": str(web.BACKUPS_DIR), "latest": None, "saved": [], "offsite": {}}  # Backups too (#463)
+
+
+def test_an_unreadable_backups_folder_leaves_the_saved_config_readable(tmp_path, monkeypatch):
+    """Settings opens on /api/config: a backups folder it cannot list is Backups' to report, not Settings' (#463)."""
+    from aiohttp.test_utils import TestClient, TestServer
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+
+    def unreadable():
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(web, "saved_backups", unreadable)
+    page = {"X-Unshackle": "1"}
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            config = await client.get("/api/config")
+            return config.status, await config.json()
+
+    status, answer = asyncio.run(go())
+    assert status == 200 and answer["config"]["versions"]["settings"]
+    assert answer["backups"] == {"error": f"Can’t read the backups folder {web.BACKUPS_DIR}: Permission denied"}
 
 
 def test_a_service_used_only_as_a_fallback_is_in_use(tmp_path, monkeypatch):

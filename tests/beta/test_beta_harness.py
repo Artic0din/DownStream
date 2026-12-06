@@ -7,11 +7,11 @@ from datetime import datetime, timedelta, timezone
 
 import yaml
 
-from beta_harness import (API_KEY, CONNECTIONS, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
-                          MOVED_DOWNLOADS, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
+from beta_harness import (API_KEY, CONNECTIONS, DAV_URL, FREED, LOG_LINE, offsite, tooled, DROPPED_BY_THE_SERVER, FAILED_LOG, FAILED_RUN, HEADERS, JOB_PROMPT,
+                          MOVED_DOWNLOADS, NOW, PASTED_TITLE, PASSWORD, SETUP_CODE, SIGN_IN_PROMPT, SONARR_DOWNLOADS, SONARR_KEY,
                           SONARR_URL,
-                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, ask_audio, checked, configured,
-                          connections, jobs_for, leaves, rich, save_config, seed_downloads, upgradable, upgrades, wait_until)
+                          UNSHACKLE_KEY, UNSHACKLE_URL, WAITING_TO_DELETE, WAITING_TO_IMPORT, airing_this_week, ask_audio, checked,
+                          configured, connections, jobs_for, leaves, rich, save_config, seed_downloads, upgradable, upgrades, wait_until)
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
@@ -254,6 +254,26 @@ def test_path_7_settings(downstream, tmp_path, page):
     assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
 
 
+def test_path_schedule(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    airing_this_week(server.sonarr)
+    server.log_in(page)
+    start = (NOW - timedelta(days=2)).date().isoformat()  # the page asks from two days before its week, for 24 days
+    week = page.request.get(f"{server.url}/api/calendar?start={start}&days=24").json()
+    found = {(e["series"], e["sxxeyy"]): e for e in week}
+    assert found["Harbor Lights", "S01E06"]["managed"] and not found["Harbor Lights", "S01E06"]["hasFile"]  # Up Next
+    assert not found["The Long Field", "S01E06"]["managed"]  # Not Managed
+    assert found["Harbor Lights", "S01E07"]["finale"] == "season"
+    late = page.request.get(f"{server.url}/api/schedule").json()
+    assert late["nextSync"] and [(e["series"], e["sxxeyy"], e["run"]) for e in late["missing"]] == [("Harbor Lights", "S01E04", None)]
+
+    r = page.request.post(f"{server.url}/api/hidden", data={"tvdbId": 900002, "hidden": True}, headers=HEADERS)
+    assert (r.ok, r.json(), server.config()["hidden_series"]) == (True, [900002], [900002])  # saved at once
+    assert page.request.get(f"{server.url}/api/state").json()["config"]["hidden_series"] == [900002]  # what the page reads
+    r = page.request.post(f"{server.url}/api/hidden", data={"tvdbId": 900002, "hidden": False}, headers=HEADERS)
+    assert (r.ok, server.config()["hidden_series"]) == (True, [])
+
+
 def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):
     server = downstream(rich(tmp_path))
     expected = {p: v for p, v in leaves(server.config()).items() if p[:2] not in DROPPED_BY_THE_SERVER and p[0] != "auth"}
@@ -323,3 +343,56 @@ def test_the_navigation_counts_the_audio_questions_waiting(downstream, tmp_path,
     assert questions() == 2
     unshacklarr.sync.close_question(first)  # answered: what web.py does with an answer to it
     assert questions() == 1
+
+
+def test_path_8_unshackle_tools_unshackle_yaml_and_backups(downstream, tmp_path, page):
+    """The Unshackle screen, its unshackle.yaml editor and Backups (#463), each step through the API."""
+    server = downstream(configured(tmp_path), backup=configured(tmp_path))
+    server.log_in(page)
+    tooled(server)
+    post = lambda path, body=None: page.request.post(f"{server.url}{path}", data=body or {}, headers=HEADERS)  # noqa: E731
+    unshackle = page.request.get(f"{server.url}/api/status?full=1").json()["unshackle"]
+    assert (unshackle["mode"], unshackle["errors"], unshackle["jobs"][0]["title"]) == ("remote", {"DSNP": 3}, "Harbor Lights S01E03")
+    assert {t["name"] for t in unshackle["tools"]} >= {"ffmpeg", "dovi_tool"} and any(c["name"] == "Dashboard" and c["ok"] for c in unshackle["caps"])
+    assert LOG_LINE in page.request.get(f"{server.url}/api/unshackle/log").json()["log"]
+    assert post("/api/unshackle/maintenance/clear-temp").json() == {"freed_bytes": FREED}
+    assert post("/api/unshackle/maintenance/clear-finished").ok and server.unshackle.maintenance == ["clear-temp", "clear-finished"]
+    busy = post("/api/unshackle/cache/ATVP/clear")
+    assert (busy.status, busy.text()) == (409, "Apple TV+ is downloading: clear its cache once it is done")
+    assert post("/api/unshackle/jobs/0f1e2d3c4b5a/cancel").ok and server.unshackle.jobs["0f1e2d3c4b5a"]["status"] == "cancelled"
+    assert post("/api/unshackle/cache/ATVP/clear").json() == {"freed_bytes": 0}
+    # Restart: refused for the harness's remote Unshackle; for a local one, refused while the drain finds a download
+    r = post("/api/unshackle/restart")
+    assert (r.status, r.text()) == (502, "A remote unshackle serve is restarted where it runs")
+    server.web.sonarr_sync.SETTINGS["unshackle_mode"] = "local"
+    server.unshackle.draining = {"downloading": 1}
+    r = post("/api/unshackle/restart")
+    assert (r.status, r.text()) == (502, "Unshackle is still downloading: restart it once it is done")
+    server.web.sonarr_sync.SETTINGS["unshackle_mode"] = "remote"
+
+    # unshackle.yaml: the password with every open, version and save; a save carries the base it was opened with
+    assert post("/api/unshackle/config-file/open", {"password": "wrong"}).status == 403
+    opened = post("/api/unshackle/config-file/open", {"password": PASSWORD}).json()
+    assert opened["text"] == (tmp_path / "unshackle" / "unshackle.yaml").read_text() and opened["path"].endswith("unshackle.yaml")
+    bad = post("/api/unshackle/config-file/save", {"password": PASSWORD, "base": opened["base"], "text": "serve: [\n"})
+    assert bad.status == 400 and bad.text().startswith("Not valid YAML, line ")
+    edited = opened["text"].replace("api_secret: x", "api_secret: y")
+    saved = post("/api/unshackle/config-file/save", {"password": PASSWORD, "base": opened["base"], "text": edited}).json()
+    assert saved["saved"] and saved["restart"] and len(saved["versions"]) == 1  # serve: changed; the file before kept
+    stale = post("/api/unshackle/config-file/save", {"password": PASSWORD, "base": opened["base"], "text": edited + "# again\n"})
+    assert stale.status == 409 and stale.text().startswith("unshackle.yaml changed since you opened it")
+    version = post("/api/unshackle/config-file/version", {"password": PASSWORD, "id": saved["versions"][0]["id"]}).json()
+    assert version["text"] == opened["text"]
+
+    # Backups: every and keep with PUT /api/config, no password; the offsite target with it, a backup sent there at once
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    assert save_config(page, server.url, {"settings": {**settings, "backup_every_days": 7, "backup_keep": 3}}).ok
+    assert {k: server.config()["settings"][k] for k in ("backup_every_days", "backup_keep")} == {"backup_every_days": 7, "backup_keep": 3}
+    r = offsite(page, server)
+    assert r.ok and r.json()["sent"]["ok"], r.text()
+    assert list(server.sonarr.stored) == [r.json()["sent"]["name"]] and server.config()["settings"]["backup_remote_url"] == DAV_URL
+    refused = offsite(page, server, backup_passphrase="too short")
+    assert (refused.status, refused.text()) == (400, "The passphrase must be at least 12 characters: a few words are easy to remember")
+    name = page.request.get(f"{server.url}/api/state").json()["backups"]["saved"][0]["name"]
+    assert post("/api/backups/download", {"password": "wrong", "name": name}).status == 403
+    assert "900001" in post("/api/backups/download", {"password": PASSWORD, "name": name}).json()["text"]
