@@ -1,8 +1,8 @@
 """An answer that arrives after its screen was left draws nothing and says nothing (LATE in app.js, #513).
 
-One case for each route in app.js's ROUTES, read from the file: a route added there is a case here. Every request
-the screen makes on opening is held, the page leaves for another screen, then they are answered: each as the server
-answers it, and again each as a failure (a 500).
+One case for each view of each route in app.js's ROUTES, read from the file: a route added there, or a view added to
+its optional part, is a case here. Every request the screen makes on opening is held, the page leaves for another
+screen, then they are answered: each as the server answers it, and again each as a failure (a 500).
 """
 import re
 from pathlib import Path
@@ -11,10 +11,12 @@ import pytest
 from playwright.sync_api import Page, expect
 
 import unshacklarr
-from beta_harness import configured
+from beta_harness import FAILED_RUN, PASSWORD, configured, seed_downloads
 
 APP = Path(unshacklarr.__file__).parent / "static" / "js" / "app.js"
-PARAMS = {"tvdb": "900001"}  # a required param's value: Harbor Lights, managed in configured()
+# a param's value where the route takes more than a plain word: Harbor Lights, managed in configured(); the failed run
+# seed_downloads() leaves; the first built-in ladder
+PARAMS = {"tvdb": "900001", "run": FAILED_RUN, "ladder": "0"}
 ELSEWHERE = ["#/downloads/stats", "#/settings"]  # where the page goes: the first of another module, drawn once
 BLOCK = APP.read_text().split("const ROUTES = [", 1)[1].split("\n];", 1)[0]
 ROUTES = re.findall(r"^\s*\[/(.+)/, '[^']+', '([^']+)'", BLOCK, re.M)  # (its JS pattern, its module)
@@ -24,17 +26,55 @@ def matches(pattern: str, hash: str) -> bool:
     return bool(re.fullmatch(pattern.replace("(?<", "(?P<"), hash))  # a JS named group, as Python names it
 
 
-def sample(pattern: str) -> str:
-    """The route's plainest hash: its optional parts left out, a required param given its PARAMS value."""
-    hash = re.sub(r"\(\?:(?:[^()\\]|\\.|\((?:[^()\\]|\\.)*\))*\)\?", "", pattern.strip("^$"))
-    hash = re.sub(r"\(\?<(\w+)>(?:[^()\\]|\\.)*\)", lambda m: PARAMS[m[1]], hash)
-    hash = re.sub(r"\\(.)", r"\1", hash)
-    assert matches(pattern, hash), f"{hash} does not match its route {pattern}"
-    return hash
+def closing(rx: str, i: int) -> int:
+    """Where the group opened at rx[i] closes."""
+    depth = 0
+    while True:
+        depth += {"(": 1, ")": -1}.get(rx[i], 0)
+        if depth == 0:
+            return i
+        i += 2 if rx[i] == "\\" else 1
 
 
-CASES = [pytest.param(sample(pattern), file, answer, id=f"{sample(pattern)}-{answer}")
-         for pattern, file in ROUTES for answer in ("answered", "failed")]
+def views(rx: str, name: str | None = None) -> list[str]:
+    """Each hash a route's pattern reads as: each alternative of a group, an optional group left out and put in, and in
+    the param `name`, an alternative that is not a plain word given its PARAMS value."""
+    alts, depth, last, i = [], 0, 0, 0
+    while i < len(rx):
+        if rx[i] == "|" and not depth:
+            alts.append(rx[last:i])
+            last = i + 1
+        depth += {"(": 1, ")": -1}.get(rx[i], 0)
+        i += 2 if rx[i] == "\\" else 1
+    hashes = []
+    for alt in [*alts, rx[last:]]:
+        if name and not re.fullmatch(r"\w+", alt):
+            hashes.append(PARAMS[name])
+            continue
+        heads, i = [""], 0
+        while i < len(alt):
+            if alt[i] == "(":
+                end = closing(alt, i)
+                group = re.match(r"\(\?(?:<(\w+)>|:)", alt[i:])
+                parts, i = views(alt[i + group.end():end], group[1]), end + 1
+                if alt[i:i + 1] == "?":
+                    parts, i = ["", *parts], i + 1
+            else:
+                parts, i = [alt[i + 1] if alt[i] == "\\" else alt[i]], i + (2 if alt[i] == "\\" else 1)
+            heads = [h + p for h in heads for p in parts]
+        hashes += heads
+    return hashes
+
+
+def every(pattern: str) -> list[str]:
+    hashes = views(pattern.strip("^$"))
+    for hash in hashes:
+        assert matches(pattern, hash), f"{hash} does not match its route {pattern}"
+    return hashes
+
+
+CASES = [pytest.param(hash, file, answer, id=f"{hash.replace(FAILED_RUN, '<run>')}-{answer}")  # an id that stays
+         for pattern, file in ROUTES for hash in every(pattern) for answer in ("answered", "failed")]
 
 # What the page has asked and been answered (its body read, or no answer at all), and its timers of 100 ms or less still
 # to run (say waits 50 ms): the test waits on these, not on a guess at how long a screen takes
@@ -61,6 +101,12 @@ IDLE = "() => net.done === net.asked && !net.soon.size"  # polled each frame: wh
 
 def test_every_route_is_read():
     assert len(ROUTES) == len(re.findall(r"^\s*\[", BLOCK, re.M))  # a route written another way would be left out without a case
+
+
+def test_every_view_of_a_route_is_a_case():
+    hashes = [hash for pattern, _ in ROUTES for hash in every(pattern)]
+    assert {"#/series/900001/episodes", "#/series/900001/setup", "#/downloads/waiting", f"#/downloads/log/{FAILED_RUN}",
+            "#/settings/quality/new", "#/settings/quality/0", "#/settings/unshackle/yaml"} < set(hashes)  # #547's views
 
 
 def go(page: Page, hash: str) -> None:
@@ -100,6 +146,8 @@ def settled(page: Page) -> str:
 @pytest.mark.parametrize(("hash", "module", "answer"), CASES)
 def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, tmp_path, page, hash, module, answer):
     elsewhere = next(h for h in ELSEWHERE if next(f for p, f in ROUTES if matches(p, h)) != module)
+    if FAILED_RUN in hash:  # a run's log: the run is kept
+        seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.set_viewport_size({"width": 1280, "height": 800})
@@ -119,6 +167,11 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
         asked = page.evaluate(FRAMES)
         return asked - base == len(held) and page.evaluate(FRAMES) == asked
     until(page, opened)
+    password = page.locator("dialog[open] [name=password]")
+    if password.count():  # a view that opens on the password (unshackle.yaml): given, what it then asks is held
+        password.fill(PASSWORD)
+        password.press("Enter")
+        until(page, opened)
     # /api/counts is the shell's, asked on every view: a screen that asks nothing of its own has no late answer to test
     assert any(not r.request.url.endswith("/api/counts") for r in held), f"{hash} asked nothing of its own on opening"
     page.evaluate(keep)  # the screen to be left: nothing may be drawn into its root once it is gone
