@@ -68,7 +68,7 @@ function follow(watch, s, sent, fn) {
 }
 // asks: [ids, options] in turn (Episodes: the missing, then the upgrades replacing their files); a refusal stops the rest
 const download = (asks, button, sent, done) => busy(button, 'Downloading', async () => {
-  const at = button.closest('.acts, .titlebar, .ep') || button, queued = [];
+  const at = button.closest('.acts, .titlebar, .ep') || button, root = button.closest('main'), queued = [];
   let refusal = '';
   unoops(at);
   for (const [ids, options] of asks.filter(([ids]) => ids.length)) {
@@ -76,6 +76,7 @@ const download = (asks, button, sent, done) => busy(button, 'Downloading', async
     queued.push(...a.queued), refusal = a.refusal;
     if (refusal) break;
   }
+  if (!root.isConnected) return LATE;  // left since: nothing to draw or say (its button may be redrawn while it is shown)
   if (refusal) oops(at, refusal);
   queued.forEach(id => sent.add(id));
   if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ')); done(); }
