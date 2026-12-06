@@ -1395,7 +1395,7 @@ def merge_page_changes(body: dict, current: dict) -> None:
             text="This page is out of date. Reload it, then make your change again."
         )
     changed, base = {str(u) for u in body.pop("changed")}, body.pop("base", None) or {}
-    norm = lambda v: json.loads(json.dumps(v, sort_keys=True, default=str))  # noqa: E731
+    norm = lambda v: json.loads(json.dumps(v, sort_keys=True, default=str))
     now = norm(config_units(current))
     versions = unit_versions(current)
     mine = norm(
@@ -11626,7 +11626,7 @@ async def upgrades(request):
     alone = last.get("series_checked") or {}
     since = lambda i: (
         i.get("checked") or alone.get(str(i["tvdbId"])) or last.get("checked") or ""
-    )  # noqa: E731
+    )
     ended = {
         (c.get("tvdbId"), c.get("sxxeyy")): c.get("ended") or ""
         for c in sorted(mine, key=lambda c: c.get("ended") or "")

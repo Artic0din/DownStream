@@ -7165,7 +7165,7 @@ def test_the_rename_keeps_the_resolution_and_a_title_starting_with_a_number(
 ):
     # From #9, by mj23au: S17E03.1080p was read as part 1080 of S17E03, and renamed S17E03p
     sync = load(tmp_path, monkeypatch)
-    found = lambda name: sync.SXXEYY.search(name).group()  # noqa: E731
+    found = lambda name: sync.SXXEYY.search(name).group()
     assert found("Show.S17E03.1080p.ALL4.WEB-DL.mkv") == "S17E03"
     assert found("Show.S01E01.576i.mkv") == "S01E01"
     assert found("Show.S02E01.1000.Days.1080p.mkv") == "S02E01"  # a title, not a part
@@ -7845,7 +7845,7 @@ def test_a_hybrid_dolby_vision_file_stands_where_its_best_layer_does(
             "videoCodec": "h265",
             "videoDynamicRangeType": dynamic,
         }
-    )  # noqa: E731
+    )
     assert track("DV HDR10Plus")["layers"] == ["DV", "HDR10P"] and track("DV HDR10")[
         "layers"
     ] == ["DV", "HDR10"]
@@ -7965,7 +7965,7 @@ def test_the_download_window_keeps_the_automatic_sync_to_its_hours(
     sync = load(tmp_path, monkeypatch)
     at = lambda hhmm: datetime(
         2026, 10, 7, *map(int, hhmm.split(":")), tzinfo=sync.LOCAL
-    )  # noqa: E731
+    )
     assert sync.in_download_window(at("15:00"))  # none set: always
     sync.SETTINGS.update(download_from="01:00", download_to="07:00")
     assert sync.in_download_window(at("03:00")) and not sync.in_download_window(

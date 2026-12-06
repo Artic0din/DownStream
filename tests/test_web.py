@@ -10826,7 +10826,7 @@ def test_ladder_languages_networks_and_the_catch_up_list(tmp_path, monkeypatch):
         "monitored": True,
         "hasFile": False,
         **k,
-    }  # noqa: E731
+    }
     episodes = [
         ep(1, 1, 1, "2026-01-01T20:00:00Z"),
         ep(2, 1, 2, "2026-10-01T20:00:00Z"),
@@ -15763,7 +15763,7 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
     monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
     listed = lambda **q: json.loads(
         asyncio.run(web.upgrades(SimpleNamespace(query=q))).text
-    )  # noqa: E731
+    )
     assert listed()["items"] == [
         {**found, "running": False},
         {**legacy, "running": False},
@@ -15867,7 +15867,7 @@ def test_an_upgrade_find_for_a_series_deleted_from_sonarr_is_left_out_and_replac
     monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
     listed = lambda **q: json.loads(
         asyncio.run(web.upgrades(SimpleNamespace(query=q))).text
-    )["items"]  # noqa: E731
+    )["items"]
     items = listed()
     assert items == [{**i, "running": False} for i in kept]
     assert asked == [
@@ -15993,7 +15993,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_agai
     listed = lambda: sorted(
         (i["tvdbId"], i["ladder"])
         for i in web.read_json(web.upgrades_file(""), {})["items"]
-    )  # noqa: E731
+    )
     assert check() == ["X", "Y"] and listed() == [
         (1, "L"),
         (2, "M"),
@@ -16151,7 +16151,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
     listed = lambda: [
         (i["tvdbId"], i["betterStep"])
         for i in web.read_json(web.upgrades_file(""), {})["items"]
-    ]  # noqa: E731
+    ]
     assert (
         check() == ["X", "Y"] and listed() == []
     )  # HDR10+ alone does not fill the Hybrid step: step 2, as the file
@@ -16421,7 +16421,7 @@ def test_a_failed_upgrade_check_keeps_a_find_only_from_where_its_series_is_asked
     )  # each check asks again
     listed = lambda: [
         i["episodeId"] for i in web.read_json(web.upgrades_file(""), {})["items"]
-    ]  # noqa: E731
+    ]
     assert web.scan_upgrades() is True and listed() == [1]
     down.add("A")
     assert web.scan_upgrades() is False and listed() == [1]  # A down: its find stays
@@ -16551,7 +16551,7 @@ def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates
     monkeypatch.setattr(web, "run_cards", lambda: cards)
     listed = lambda: json.loads(
         asyncio.run(web.upgrades(SimpleNamespace(query={}))).text
-    )["items"]  # noqa: E731
+    )["items"]
 
     web.scan_upgrades(
         "", {1}
@@ -16750,7 +16750,7 @@ def test_a_series_check_a_service_failed_in_part_still_lists_what_it_found(
         for i in json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)[
             "items"
         ]
-    ]  # noqa: E731
+    ]
 
     web.write_atomic(
         web.upgrades_file(""),
@@ -16820,7 +16820,7 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(
         async def json(self):
             return self.body
 
-    send = lambda body: asyncio.run(web.download(Request(body)))  # noqa: E731
+    send = lambda body: asyncio.run(web.download(Request(body)))
 
     with pytest.raises(web.web.HTTPConflict) as refused:
         send(
@@ -17078,7 +17078,7 @@ def test_a_full_check_a_service_failed_in_part_still_lists_what_it_found(
         for i in json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)[
             "items"
         ]
-    ]  # noqa: E731
+    ]
 
     web.write_atomic(
         web.upgrades_file(""),

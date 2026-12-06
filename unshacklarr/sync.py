@@ -6781,7 +6781,7 @@ def tracks_on_service(
     langs = lambda kind: {
         str(t.get("language"))
         for ep in episodes
-        for t in ep.get(kind) or []  # noqa: E731
+        for t in ep.get(kind) or []
         if t.get("language") and not t.get("forced")
     }
     return {"audio": langs("audio"), "subtitles": langs("subtitles")}
@@ -7221,7 +7221,7 @@ def forget_download_answer(episode_id: int) -> None:
 def common_language(order: list[str], parts: list[list[dict]]) -> str | None:
     """The first language of the order every part has a track in: exactly first, then by base language, as
     first_language goes (en-US, fr with en-GB and fr: fr)."""
-    base = lambda code: code.lower().split("-")[0]  # noqa: E731
+    base = lambda code: code.lower().split("-")[0]
     have = [
         {str(t["language"]) for t in p if t.get("language") and not t.get("forced")}
         for p in parts
@@ -7241,7 +7241,7 @@ def first_language(order: list[str], tracks: list[dict]) -> str | None:
     have = [
         str(t["language"]) for t in tracks if t.get("language") and not t.get("forced")
     ]
-    base = lambda code: code.lower().split("-")[0]  # noqa: E731
+    base = lambda code: code.lower().split("-")[0]
     for same in (lambda a, b: a.lower() == b.lower(), lambda a, b: base(a) == base(b)):
         for wanted in order:
             if hit := next((h for h in have if same(h, wanted)), None):
