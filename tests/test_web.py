@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import importlib
 import json
@@ -5287,6 +5288,34 @@ def test_a_failed_suggestion_lookup_keeps_the_cached_entry(tmp_path, monkeypatch
     reply = asyncio.run(ask_suggest(web, 1))
     assert json.loads(reply.text)["checked"] == old["checked"]
     assert json.loads(web.TMDB_CACHE.read_text()) == {"1": old}
+
+
+@pytest.mark.parametrize("failure", ["tmdb", "unshackle"])
+def test_a_failed_lookup_for_new_countries_does_not_show_the_old_regions_links(tmp_path, monkeypatch, failure):
+    web = suggest_module(tmp_path, monkeypatch)
+    old = {"countries": ["AU"], "checked": "2020-01-01T00:00:00+00:00", "map": web.SUGGEST_MAP,
+           "links": [{"service": "TEN", "url": "https://10.com.au/1", "country": "AU", "kind": "native"}]}
+    web.TMDB_CACHE.write_text(json.dumps({"1": old}))
+    monkeypatch.setattr(web, "read_config", lambda: {"tmdb_countries": ["GB"]})
+    error = web.requests.ConnectionError("down") if failure == "tmdb" else web.UnshackleError("no services")
+
+    def tmdb_links(tmdb_id, country, domains):
+        raise error
+
+    monkeypatch.setattr(web, "tmdb_links", tmdb_links)
+    with pytest.raises(web.web.HTTPBadGateway) as refused:
+        asyncio.run(ask_suggest(web, 1))
+    assert refused.value.text == (web.tmdb_error(error) if failure == "tmdb" else web.no_credentials(error))
+    assert json.loads(web.TMDB_CACHE.read_text()) == {"1": old}
+    with pytest.raises(web.web.HTTPBadGateway):  # nothing cached: refused as before
+        asyncio.run(ask_suggest(web, 2))
+
+    monkeypatch.setattr(web, "tmdb_links", lambda tmdb_id, country, domains: [
+        {"service": "iP", "url": "https://bbc.co.uk/iplayer/1", "country": country, "kind": "native"}])
+    reply = json.loads(asyncio.run(ask_suggest(web, 1)).text)
+    fresh = json.loads(web.TMDB_CACHE.read_text())["1"]
+    assert reply["checked"] == fresh["checked"] != old["checked"] and fresh["countries"] == ["GB"]
+    assert [l["url"] for l in fresh["links"]] == ["https://bbc.co.uk/iplayer/1"]
 
 
 def test_accepted_audio_languages_are_language_codes(tmp_path, monkeypatch):
@@ -10786,6 +10815,79 @@ def test_a_language_check_sonarr_refuses_can_be_asked_again(tmp_path, monkeypatc
     assert web.language_scan["running"] is False
 
 
+def language_check_web(tmp_path, monkeypatch, status):
+    """A web whose Sonarr has one set-up series to check and answers system/status with status(). Returns it, the
+    other Sonarr paths a check asked for, and a semaphore released as each check ends."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text("settings: {audio_accept: 'fr,en', audio_prefer: fr}\nseries:\n  1: {service: X, title: a}\n")
+    asked, ended = [], threading.Semaphore(0)
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "Show"}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **p: status() if path == "system/status" else asked.append(path) or [])
+    scan = web.scan_languages
+    monkeypatch.setattr(web, "scan_languages", lambda: (scan(), ended.release()))
+    return web, asked, ended
+
+
+@responses.activate
+def test_a_language_check_stopped_while_sonarr_is_asked_scans_nothing(tmp_path, monkeypatch):
+    # Stop clicked while Sonarr's status is on its way: the check that follows ends at once, said stopped (#507)
+    from aiohttp.test_utils import TestClient, TestServer
+    asking, answer = threading.Event(), threading.Event()
+    web, asked, ended = language_check_web(tmp_path, monkeypatch, lambda: (asking.set(), answer.wait(5)))
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            page = {"X-Unshackle": "1"}
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            check = asyncio.create_task(client.post("/api/languages/check", headers=page))
+            assert await asyncio.to_thread(asking.wait, 5)
+            stop = await client.post("/api/languages/stop", headers=page)
+            answer.set()
+            return [r.status for r in (stop, await check)]
+    assert asyncio.run(go()) == [200, 200]
+    assert ended.acquire(timeout=5)
+    assert "episode" not in asked and web.language_scan["done"] == 0 and web.language_scan["running"] is False
+    assert web.read_json(web.LANGUAGES_FILE, {})["stopped"] is True
+
+
+def test_a_stop_left_over_does_not_cancel_the_next_language_check(tmp_path, monkeypatch):
+    # A Stop sent with no check going on, or to a check whose Sonarr status then failed, does not end the next check
+    asking, answer, down = threading.Event(), threading.Event(), []
+
+    def status():
+        if down:
+            asking.set()
+            answer.wait(5)
+            raise down.pop()
+    web, asked, ended = language_check_web(tmp_path, monkeypatch, status)
+
+    class Request:
+        def __init__(self, action):
+            self.match_info = {"action": action}
+
+    def checked_to_the_end():
+        return ended.acquire(timeout=5) and web.language_scan["done"] == 1 and not web.read_json(web.LANGUAGES_FILE, {})["stopped"]
+
+    asyncio.run(web.languages_action(Request("stop")))
+    asyncio.run(web.languages_action(Request("check")))
+    assert checked_to_the_end()
+
+    down.append(web.requests.ConnectionError("down"))
+
+    async def stop_then_fail():
+        check = asyncio.create_task(web.languages_action(Request("check")))
+        assert await asyncio.to_thread(asking.wait, 5)
+        await web.languages_action(Request("stop"))
+        answer.set()
+        with pytest.raises(web.web.HTTPBadGateway):
+            await check
+    asyncio.run(stop_then_fail())
+    assert web.language_scan["running"] is False
+    asyncio.run(web.languages_action(Request("check")))
+    assert checked_to_the_end() and asked == ["episode", "episodefile"] * 2
+
+
 def test_interface_audit_error_messages_and_legacy_backup_names(tmp_path, monkeypatch):
     web = reloaded_web(tmp_path, monkeypatch)
     msg = web.sonarr_failure(RuntimeError("timed out"))
@@ -13858,6 +13960,40 @@ def test_cdm_delete_api_targets_the_selected_playready_device(tmp_path, monkeypa
         assert directory.is_dir() is (not folder)
         assert json.loads(body)["devices"][0]["folder"] is (not folder)
     assert json.loads(tests.read_text()) == ({} if folder is False else {"PlayReady:play": {"ok": True}})
+
+
+@pytest.mark.parametrize(("over", "status"), [(0, 200), (1, 400), (150_000, 413)])
+def test_cdm_add_api_takes_a_device_file_up_to_its_limit_and_states_the_limit_past_it(tmp_path, monkeypatch, over, status):
+    """The file arrives as base64 in JSON: a file at the limit gets through aiohttp's 1 MiB body limit, and one past
+    either limit is refused in DownStream's words, never aiohttp's."""
+    from aiohttp import web as aiohttp_web
+    from aiohttp.test_utils import TestClient, TestServer
+    from unshacklarr import cdm, web
+
+    conf = tmp_path / "unshackle.yaml"
+    conf.write_text("cdm: {}\n")
+    paths = (conf, *cdm.folders(conf))
+    monkeypatch.setattr(web, "cdm_paths", lambda: paths)
+    monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
+    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
+    monkeypatch.setattr(web, "UNSHACKLE", SimpleNamespace(configure=lambda _: None, settings={}, services=lambda: []))
+    app = aiohttp_web.Application()  # as web.app: no client_max_size of its own
+    app.router.add_post("/api/cdm/{action:add}", web.cdm_action)
+    data = base64.b64encode(b"WVD" + bytes(cdm.MAX_SIZE + over - 3)).decode()
+
+    async def go():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/cdm/add", json={"filename": "big.wvd", "data": data})
+            return response.status, await response.text()
+
+    code, body = asyncio.run(go())
+    assert code == status
+    if over:
+        assert body == f"A device file is at most {cdm.MAX_SIZE // 1000} KB"
+        assert not (paths[1] / "big.wvd").exists()
+    else:
+        assert (paths[1] / "big.wvd").stat().st_size == cdm.MAX_SIZE
+        assert [d["name"] for d in json.loads(body)["devices"]] == ["big"]
 
 
 def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypatch):

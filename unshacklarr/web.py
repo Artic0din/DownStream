@@ -2036,15 +2036,17 @@ async def suggest(request):
         return any("kind" not in (link or {}) for link in entry.get("links") or [])
 
     if suggest_stale(hit) or request.query.get("refresh"):
+        # Only links checked for the saved countries may stand in for a failed lookup: another region's mislead.
+        kept = hit if hit and hit.get("countries") == countries else None
         try:
             domains = await asyncio.to_thread(service_domains)
             found = await asyncio.gather(*(asyncio.to_thread(tmdb_links, int(tmdb_id), c, domains) for c in countries))
         except UnshackleError as e:
-            if not hit:
+            if not kept:
                 raise web.HTTPBadGateway(text=no_credentials(e))
             found = None
         except requests.RequestException as e:
-            if not hit:
+            if not kept:
                 raise web.HTTPBadGateway(text=tmdb_error(e))
             found = None  # keep the old links rather than show nothing
         if found is not None:
@@ -3436,8 +3438,13 @@ async def list_cdm_routes(_):
 
 
 async def cdm_action(request):
-    body = await json_object(request)
     action = request.match_info["action"]
+    try:
+        body = await json_object(request)
+    except web.HTTPRequestEntityTooLarge:
+        if action != "add":
+            raise
+        raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, text=cdm.TOO_LARGE) from None
     folder = body["folder"] if "folder" in body else None
 
     def mutate() -> tuple[cdm.CdmRoute, dict] | None:
@@ -7062,7 +7069,7 @@ def scan_languages() -> None:
     """Each set-up series' files, as Sonarr 5 reads their tracks: those with none of the accepted audio languages, or
     without the preferred one. One episode list and one file list per series; nothing downloaded."""
     config, found = read_config(), []
-    language_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False)
+    language_scan.update(running=True, done=0, total=0, series="", errors=0)  # stop: cleared by languages_action
     try:
         shows = {int(k): v for k, v in (config.get("series") or {}).items() if v.get("service") and v.get("title")}
         series = [(tvdb, s) for tvdb, s in sonarr_sync.sonarr_series(set(shows)).items() if tvdb in shows]
@@ -7123,6 +7130,7 @@ async def languages_action(request):
         language_scan["stop"] = True
     elif not language_scan["running"]:
         language_scan["running"] = True  # before the wait below: a second click meanwhile (another tab) is not a second check
+        language_scan["stop"] = False  # here, not in the scan: a Stop sent during the wait ends the check
         try:  # its answer at once, not a scan that fails out of sight
             await asyncio.to_thread(sonarr_sync.sonarr_get, "system/status")
         except requests.RequestException as e:

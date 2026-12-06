@@ -161,6 +161,12 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
+  Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
+  checking any series and is shown as stopped. (#507)
+- **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
+  just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
+  shows the error instead, as it does for a series never looked up. (#504)
 - **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
   by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
   download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
@@ -171,6 +177,8 @@ Every change worth knowing, newest first. The format follows
   replace made after its own series was checked, and a check of a series that a service failed keeps that series' last
   date with its last finds. Checking one series before any full check no longer counts as a full check, including one
   made before this version, so the scheduled check of every series still runs on time. (#525)
+- Refused a new device file whose name a device of the other kind already has, so adding `foo.prd` next to a Widevine `foo` no longer gives `unshackle.yaml`'s `cdm:` section one name for two devices. (#527)
+- Said "A device file is at most 750 KB" when an added device file is bigger. Before, a file from about 750 KB to 1 MB failed with a technical message about the request size. Real Widevine and PlayReady device files are a few KB, so the lower limit leaves room for any of them. (#527)
 - Kept a sign-in's newest state on the Services page when answers arrive out of order, so a slow refresh no longer brings back Sign in while one runs, and a slow answer to Sign in no longer shows a finished sign-in as running.
 - Searched and listed with the profile and proxy settings under `dl:` in `unshackle.yaml`, as downloads do, so the Episodes tab, programme searches and the daily service check no longer call a title or service unavailable that downloads reach. (#326)
 - Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)
