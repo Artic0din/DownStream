@@ -57,6 +57,6 @@ Never copy a file from it into this repository and never attach one to an issue 
 - Dates and times are local, never derived from UTC. The only time zone built for is Australia/Melbourne.
 - No new dependency and no vendored code.
 - A screen loads on demand, so the first load does not grow by it.
-  Raise `MAX_LINES` in `tests/beta/test_beta_config_and_budget.py` by exactly the lines added; no line over 200 characters.
+  Add a file named by the issue number to `tests/beta/line_budget/`, holding the exact number of lines added, then what they are; no line over 200 characters.
 - Each screen has a browser test at both widths and an API test against the fakes in `tests/beta`.
   Compare a screenshot of each state with the design before opening the pull request, and keep screenshots out of the repository.
