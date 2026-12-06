@@ -99,7 +99,6 @@
 .cdm-route-actions:empty { display: none; }
 @media (pointer: coarse) { .cdm-route .btn { min-height: 44px; } }
 .cdm-lbl { font-weight: 700; font-size: var(--fs-callout); }
-.cdm-chips { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
 .cdm-chip { padding: 3px 9px; border: 1px solid var(--line); border-radius: var(--radius-pill); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-footnote); font-weight: 600; line-height: 1.4; cursor: pointer; }
 .cdm-chip:focus-visible { border-color: var(--accent); }
 @media (hover: hover) { .cdm-chip:hover { border-color: var(--field-line-hover); } }

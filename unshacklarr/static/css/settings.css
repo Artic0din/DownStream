@@ -178,7 +178,6 @@ input[type=checkbox].switch:checked { background: var(--accent); border-color: v
 .sx-grid .field[hidden], .sx .only-local[style*="none"] { display: none; }
 .ux-run { display: contents; }
 /* Settings, Automation */
-.ax-lead, .dx-hero .sx-id p { font-family: inherit !important; font-size: var(--fs-callout) !important; white-space: normal !important; color: var(--muted); }
 /* an option row is a SegmentedControl: one track, one row, scrolling sideways when it is too long */
 .ax-seg { display: flex; flex-wrap: nowrap; gap: var(--sp-1); width: fit-content; max-width: 100%; padding: var(--sp-1); margin-bottom: var(--gap-field);
   overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--panel); }
@@ -218,8 +217,6 @@ input[type=checkbox].switch:checked { background: var(--accent); border-color: v
 @media (max-width: 600px) { .rt-row { grid-template-columns: 1fr; gap: var(--sp-2); } }
 @media (max-width: 600px) { .rt-track i:nth-child(2n):not(:last-child) { display: none; } }  /* half the dots: room between them */
 /* Settings, Download options */
-.dx-hero { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "logo id" "logo order"; }
-.dx-hero .sx-id p { font: var(--fs-callout)/1.5 inherit; font-family: inherit; white-space: normal; color: var(--muted); }
 .dx-order { list-style: none; display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: 0; padding: 0; }
 .dx-order li { display: flex; align-items: center; gap: var(--sp-2); padding: 5px var(--sp-3) 5px 5px; border: 1px solid var(--line); border-radius: var(--radius-pill); font-size: var(--fs-sub); background: var(--field-bg); }
 .dx-order b { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--well); color: var(--text); font-size: var(--fs-caption); }

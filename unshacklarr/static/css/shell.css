@@ -138,8 +138,6 @@ nav .short { display: none; }
 #inbox-list.enter .inbox-item { animation: inbox-in .35s cubic-bezier(.2, .7, .3, 1) both; animation-delay: calc(min(var(--i), 12) * 30ms); }
 @keyframes inbox-in { from { opacity: 0; transform: translateY(8px); } }
 #inbox-dialog[open]:not(.menu) { animation: inbox-pop .22s ease-out; } @keyframes inbox-pop { from { opacity: 0; transform: translateY(14px) scale(.98); } }
-.inbox-item .code-chip { justify-self: start; margin-top: var(--sp-1-5); font: 600 var(--fs-sub) ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px var(--sp-2);
-  border: 1px dashed var(--line); border-radius: var(--radius-inline); background: var(--bg); color: var(--muted); cursor: copy; }
 #sync.spin .ico { animation: spin 1.2s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .icon-btn { display: none; place-items: center; width: 44px; height: 44px; margin-left: -8px; background: none; border: 0; border-radius: 50%; color: var(--text); cursor: pointer; }
