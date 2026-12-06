@@ -8635,7 +8635,7 @@ def test_a_language_check_sonarr_refuses_can_be_asked_again(tmp_path, monkeypatc
 def test_interface_audit_error_messages_and_legacy_backup_names(tmp_path, monkeypatch):
     web = reloaded_web(tmp_path, monkeypatch)
     msg = web.sonarr_failure(RuntimeError("timed out"))
-    assert "Can't reach Sonarr" in msg and "timed out" in msg and "Settings › Sonarr" in msg
+    assert "Can't reach Sonarr" in msg and "timed out" in msg and "Settings › Sonarr" in msg and "Connections ›" not in msg
     assert web.BACKUP_NAME.match("downstream-2026-10-06-0900.yaml")
     assert web.BACKUP_NAME.match("unshacklarr-2026-10-06-0900.yaml")
     assert "Reload the page" in web.UNKNOWN_JOB and "Reload the page" in web.JOB_OVER and "Reload the page" in web.UNKNOWN_DOWNLOAD

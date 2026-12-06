@@ -2982,14 +2982,13 @@ def check_alerts(now: datetime | None = None) -> None:
     told, problems = read_json(ALERTS_FILE, {}), {}
     unknown = []  # what could not be checked now: what was told of it stands, never told twice
     if events.get("disk", True) and (full := sonarr_sync.free_space_problem()):
-        problems["disk"] = ("error", "The downloads folder is almost full", f"{full}. Make room, or lower the room kept free.")
+        problems["disk"] = ("error", "The downloads folder is almost full", f"{full}. Make room.")
     if events.get("disk", True) and sonarr_sync.SONARR:  # Sonarr's library folders too: where the files end up
         keep = float(sonarr_sync.SETTINGS.get("min_free_gb") or 0)
         full_roots = [str(r["path"]).rstrip("/") for r in sonarr_sync.root_folders() if keep and r.get("freeSpace") is not None and r["freeSpace"] / 1e9 < keep]
         if full_roots:
             problems["library"] = ("error", "A library folder is almost full",
-                                   f"Less than {keep:g} GB free in {', '.join(full_roots)}: nothing is downloaded for its series. Make room, "
-                                   "or lower the room kept free.")
+                                   f"Less than {keep:g} GB free in {', '.join(full_roots)}: nothing is downloaded for its series. Make room.")
     if events.get("precheck", True) and (services := remote_unsupported(read_config())):
         problems["remote"] = ("error", "--remote is not supported", f"Series of {', '.join(services)} use it: their downloads will fail. "
                                                                    "Update Unshackle to a version after 6.0.0.")
