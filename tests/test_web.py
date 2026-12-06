@@ -4334,6 +4334,40 @@ def test_numbering_saved_without_its_order_takes_the_order_of_the_sonarr_the_ser
         assert web.sonarr_sync.order_changed(saved, serie(10 if main else 77, (main or other)[0])) == ""
 
 
+@pytest.mark.parametrize("main_order, a_order, b_order, change, stamped", [
+    (None, "dvd", "absolute", "remove-a", "absolute"),  # sonarr-a taken out in the same save: the one kept gives it
+    (None, "dvd", None, "repoint-a", "official"),  # sonarr-a given another address under its name: the old library is not its
+    ("dvd", None, None, "repoint-main", "official"),  # the main Sonarr given another address: likewise
+], ids=["removed", "repointed", "main-repointed"])
+@responses.activate
+def test_a_save_stamps_numbering_only_from_the_sonarrs_it_keeps(tmp_path, monkeypatch, main_order, a_order, b_order, change, stamped):
+    # Devin on #544: the order is read before the save's connections apply, so one removed or repointed in it gave it
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    a = {"name": "sonarr-a", "url": "http://a:8989", "api_key": "ka", "quality_ladder": "series"}
+    b = {"name": "sonarr-b", "url": "http://b:8989", "api_key": "kb", "quality_ladder": "series"}
+    web.write_config({**web.read_config(), "settings": {"sonarr_url": "http://sonarr:8989", "sonarr_api_key": "k", "sonarrs": [a, b]}})
+    library = lambda id, order: [{"id": id, "tvdbId": 5, "title": "Show", "seasonType": order}] if order else []
+    responses.get("http://sonarr:8989/api/v5/series", json=library(10, main_order))
+    responses.get("http://a:8989/api/v5/series", json=library(77, a_order))
+    responses.get("http://b:8989/api/v5/series", json=library(88, b_order))
+    web.sonarr_series()  # the page loaded: every library read, as the Series page reads them
+    web.sonarrs_of_series()
+    settings = web.public_config(web.read_config())["settings"]
+    if change == "remove-a":
+        settings["sonarrs"] = settings["sonarrs"][1:]
+    elif change == "repoint-a":
+        settings["sonarrs"][0].update(url="http://a2:8989", api_key="ka2")
+    else:
+        settings.update(sonarr_url="http://sonarr2:8989", sonarr_api_key="k2")
+    show = {"service": "NF", "title": "https://example.com/show", "episode_map": {"S01E05": "S01E04"}}
+
+    async def body():
+        return as_page_sends(web, {"series": {"5": show}, "settings": settings})
+    asyncio.run(web.save_config(SimpleNamespace(json=body)))  # never asks a Sonarr: any request here is refused
+    assert web.read_config()["series"][5]["sonarr_order"] == stamped
+
+
 def test_a_save_keeps_what_the_server_changed_since_the_page_loaded(tmp_path, monkeypatch):
     # a password changed during the wait on Unshackle, and a release time learnt after the page loaded (#29)
     import asyncio

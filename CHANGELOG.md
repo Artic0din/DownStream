@@ -164,7 +164,8 @@ Every change worth knowing, newest first. The format follows
 - **Saving a series' numbering no longer holds its downloads when the series is only in another Sonarr.** The
   numbering was recorded as set for the aired order even when that Sonarr numbers the series in another order, such as
   DVD, so its new episodes waited for a numbering check although nothing had changed. It is now recorded with the
-  order of the Sonarr the series is in. (#478)
+  order of the Sonarr the series is in. A Sonarr removed or given another address in the same Settings save no longer
+  supplies that order. (#478)
 - **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
   Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
   checking any series and is shown as stopped. (#507)
