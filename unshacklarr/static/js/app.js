@@ -42,6 +42,8 @@ export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="tru
 export const img = (src, alt = '', attrs = '') => src ? `<img src="${esc(src)}" alt="${esc(alt)}"${attrs && ` ${attrs}`}>` : '';
 // An episode's code and its title, escaped; Sonarr's TBA is no title
 export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
+// A passed connection test, worded: its version, or else (Unshackle) how many services it has
+export const connected = a => `Connected · ${a.version ? a.version.split('.').slice(0, 3).join('.') : `${a.services} service${a.services === 1 ? '' : 's'}`}`;
 // An approval or a sign-in, the server's words whole. An older core's link and code, which sync.py approval_from_job
 // writes as Open: and Code: lines, come apart from them; a link is a web address or it stays in the words.
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
@@ -634,8 +636,7 @@ function setUp(start) {
       go(at, { [keyField()]: answer.message });
       return false;
     }
-    tested[at] = answer.version ? `Connected · ${answer.version.split('.').slice(0, 3).join('.')}`
-      : `Connected · ${answer.services} ${answer.services === 1 ? 'service' : 'services'}`;
+    tested[at] = connected(answer);
     row.innerHTML = okLine(tested[at]);
     hold.forEach(b => b.removeAttribute('aria-disabled'));
     say(tested[at]);

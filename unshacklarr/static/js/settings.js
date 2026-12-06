@@ -1,5 +1,5 @@
 // Settings: the connections to Sonarr and Unshackle and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values } from 'app';
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values } from 'app';
 
 const KEYS = ['sonarr_api_key', 'unshackle_api_key'];  // saved, never shown: sent only when typed
 const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], unshackle: ['unshackle_mode', 'unshackle_url', 'unshackle_api_key', 'unshackle_command'] };
@@ -11,9 +11,7 @@ const row = (act, label, trail = '') => `<button class="cell go" type="button" d
   <span class="trail">${trail}${ic('chev', 'chev')}</span></button>`;
 // The fields of one way to run Unshackle, shown and saved only while it is chosen
 const MODES = { remote: ['unshackle_url', 'unshackle_api_key', 'unshackle_downloads'], local: ['unshackle_command'] };
-const connected = text => `<span class="status ok">${glyph('ok', 'check')}Connected · ${esc(text)}</span>`;
-// What a connection answered: its version, or else (Unshackle) how many services it has
-const about = a => a.version ? a.version.split('.').slice(0, 3).join('.') : `${a.services} service${a.services === 1 ? '' : 's'}`;
+const passed = a => `<span class="status ok">${glyph('ok', 'check')}${esc(connected(a))}</span>`;
 
 function modes(form) {
   for (const [mode, names] of Object.entries(MODES)) names.forEach(name => { form[name].closest('.fcell').hidden = form.unshackle_mode.value !== mode; });
@@ -68,7 +66,7 @@ export function render(root) {
     const key = (name, of) => put(name, 'API Key', { of, type: 'password', attrs: C[`${name}_set`] ? `placeholder="${MASK}"` : '' });
     const test = (what, name) => `<div class="cell"><div data-tested>${health[what].ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
       : '<span class="quiet">Connection</span>'}</div><div class="trail"><button class="btn sm" type="button" data-test="${what}" aria-label="Test ${name}">Test</button></div></div>`;
-    const ok = what => health[what].ok ? connected(about(health[what])) : '';
+    const ok = what => health[what].ok ? passed(health[what]) : '';
     paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
       <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
         ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}${test('sonarr', 'Sonarr')}</div></section>
@@ -125,8 +123,8 @@ export function render(root) {
       return say(answer.message);
     }
     row.innerHTML = '<span class="quiet">Connection</span>';
-    form.querySelector(`#set-${what}`).insertAdjacentHTML('afterend', connected(about(answer)));
-    say(`Connected · ${about(answer)}`);
+    form.querySelector(`#set-${what}`).insertAdjacentHTML('afterend', passed(answer));
+    say(connected(answer));
   }
 
   // The form as the server answered it, but for what was edited while it answered: that is still to save
