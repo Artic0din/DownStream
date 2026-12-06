@@ -225,7 +225,7 @@
     if (p === "/api/inbox/read") { inbox().read_at = now(); keep(); return route("GET", "/api/inbox"); }
     if (p === "/api/inbox/clear") { inbox().items = []; keep(); return route("GET", "/api/inbox"); }
     if (p === "/api/probe") {
-      const hit = R[`POST /api/probe ${body.tvdbId}`];
+      const hit = R[`POST /api/probe ${body.tvdbId ?? body.savedTvdbId}`];  // Check sends tvdbId, Test this series savedTvdbId
       if (!hit) throw new Refused(502, "In the demo, only the series already set up can be looked up on their service.");
       return { ...copy(hit), checked: now() };
     }
