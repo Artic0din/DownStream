@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import re
 import time
 import uuid
@@ -22,7 +23,7 @@ from unshackle.core.manifests import DASH, HLS
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks import Chapter, Chapters, Tracks
 from payloads import JsonObject, PayloadValidator, optional_https_url, optional_string, make_search_result, with_artwork
 from provider_http import request as provider_request
 import retry_log_filter  # noqa: F401
@@ -572,16 +573,21 @@ class SEVEN(Service):
                     "Widevine key system",
                 )
                 self._widevine_license_url = require_string(widevine.get("license_url"), "Widevine licence URL")
-            return DASH.from_url(
+            tracks = DASH.from_url(
                 require_string(dash_source.get("src"), "DASH source URL"),
                 session=self.session,
             ).to_tracks(language=title.language or "en")
-        if hls_url:
-            return HLS.from_url(self.disable_ad_rule(hls_url), session=self.session).to_tracks(
+        elif hls_url:
+            tracks = HLS.from_url(self.disable_ad_rule(hls_url), session=self.session).to_tracks(
                 language=title.language or "en"
             )
+        else:
+            raise ValueError("7plus returned no DASH or HLS source")
 
-        raise ValueError("7plus returned no DASH or HLS source")
+        if isinstance(title.data, dict):
+            title.data["cue_points"] = media.get("cue_points")
+            title.data["duration_ms"] = media.get("duration")
+        return tracks
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
         if not self._widevine_license_url:
@@ -599,7 +605,53 @@ class SEVEN(Service):
         return response.content
 
     def get_chapters(self, title: Title_T) -> Chapters:
-        return Chapters()
+        title_data = getattr(title, "data", None)
+        raw_cues = title_data.get("cue_points") if isinstance(title_data, dict) else None
+        if not isinstance(raw_cues, list):
+            return Chapters()
+
+        # Same Brightcove CODE cue-point names and ordering as NINE; AD cue points are not chapters.
+        names = {
+            "intro": "Intro",
+            "introstart": "Intro",
+            "recap": "Recap",
+            "recapstart": "Recap",
+            "credits": "Credits",
+            "creditsstart": "Credits",
+            "endcredits": "Credits",
+        }
+        raw_duration = title_data.get("duration_ms") if isinstance(title_data, dict) else None
+        duration_ms = (
+            float(raw_duration)
+            if isinstance(raw_duration, (int, float))
+            and not isinstance(raw_duration, bool)
+            and math.isfinite(raw_duration)
+            and raw_duration > 0
+            else None
+        )
+        max_timestamp_ms = 100 * 60 * 60 * 1000
+        chapters: dict[int, Chapter] = {}
+        for raw_cue in raw_cues:
+            if not isinstance(raw_cue, dict) or str(raw_cue.get("type", "")).upper() != "CODE":
+                continue
+            raw_name = raw_cue.get("name")
+            raw_time = raw_cue.get("time")
+            if not isinstance(raw_name, str) or not isinstance(raw_time, (int, float)) or isinstance(raw_time, bool):
+                continue
+            name = names.get(re.sub(r"[^a-z]", "", raw_name.casefold()))
+            if name is None or not math.isfinite(raw_time) or raw_time < 0:
+                continue
+            try:
+                timestamp_ms = round(float(raw_time) * 1000)
+            except (OverflowError, ValueError):
+                continue
+            # Chapter only accepts timestamps with two-digit hours (< 100h) and within playback duration.
+            if not 0 <= timestamp_ms < max_timestamp_ms:
+                continue
+            if duration_ms is not None and timestamp_ms >= duration_ms:
+                continue
+            chapters.setdefault(timestamp_ms, Chapter(timestamp_ms, name))
+        return Chapters(sorted(chapters.values(), key=lambda chapter: chapter.timestamp))
 
     def playback_params(self, title: Title_T) -> dict[str, object]:
         playback = require_object(self.config.get("playback"), "playback configuration")

@@ -2194,3 +2194,96 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
     assert (
         serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == "https://images.example/movie-poster.jpg"
     )
+
+
+def chapters_for(cue_points: object) -> list[tuple[str, str | None]]:
+    title = type("Title", (), {"data": {"cue_points": cue_points}})()
+    chapters = make_service().get_chapters(title)
+    return [(chapter.timestamp, chapter.name) for chapter in chapters]
+
+
+def test_get_tracks_keeps_cue_points_on_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    cues = [{"name": "credits", "time": 1298, "type": "CODE"}]
+    payload = playback_payload()
+    payload["media"]["cue_points"] = cues  # type: ignore[index]
+    service = make_service(content_payload(), payload)
+
+    class FakeManifest:
+        def to_tracks(self, language: object) -> Tracks:
+            return Tracks()
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: FakeManifest())
+    title = service.get_titles()[0]
+    service.get_tracks(title)
+
+    assert title.data["cue_points"] == cues
+    assert [(c.timestamp, c.name) for c in service.get_chapters(title)] == [("00:00:00.000", None), ("00:21:38.000", "Credits")]
+
+
+def test_chapters_map_recap_and_credits_and_ignore_ads() -> None:
+    cues = [
+        {"name": "recapstart", "time": 0, "type": "CODE"},
+        {"name": "recapend", "time": 100, "type": "CODE"},
+        {"name": "ad_0", "time": 596, "type": "AD"},
+        {"name": "credits", "time": 1298, "type": "CODE"},
+    ]
+
+    assert chapters_for(cues) == [("00:00:00.000", "Recap"), ("00:21:38.000", "Credits")]
+
+
+@pytest.mark.parametrize("cue_points", [None, [], "nope", {"name": "credits"}, [None, 3, {"type": "CODE"}]])
+def test_chapters_are_empty_without_usable_cue_points(cue_points: object) -> None:
+    assert chapters_for(cue_points) == []
+
+
+def test_chapters_skip_malformed_times() -> None:
+    cues = [
+        {"name": "intro", "time": "10", "type": "CODE"},
+        {"name": "intro", "time": True, "type": "CODE"},
+        {"name": "intro", "time": -5, "type": "CODE"},
+        {"name": "intro", "time": float("inf"), "type": "CODE"},
+        {"name": "intro", "time": float("nan"), "type": "CODE"},
+        {"name": 7, "time": 5, "type": "CODE"},
+        {"name": "credits", "time": 2.5, "type": "CODE"},
+    ]
+
+    assert chapters_for(cues) == [("00:00:00.000", None), ("00:00:02.500", "Credits")]
+
+
+def test_chapters_sort_and_drop_duplicate_timestamps() -> None:
+    cues = [
+        {"name": "credits", "time": 900, "type": "CODE"},
+        {"name": "intro", "time": 30, "type": "CODE"},
+        {"name": "endcredits", "time": 900, "type": "CODE"},
+    ]
+
+    assert chapters_for(cues) == [("00:00:00.000", None), ("00:00:30.000", "Intro"), ("00:15:00.000", "Credits")]
+
+
+def test_chapters_skip_out_of_range_subms_negative_and_past_duration_cues() -> None:
+    cues = [
+        {"name": "recap", "time": -0.0001, "type": "CODE"},
+        {"name": "intro", "time": 10, "type": "CODE"},
+        {"name": "credits", "time": 1298000, "type": "CODE"},
+        {"name": "endcredits", "time": 360000, "type": "CODE"},
+    ]
+    assert chapters_for(cues) == [("00:00:00.000", None), ("00:00:10.000", "Intro")]
+
+    title = type("Title", (), {"data": {"cue_points": [{"name": "intro", "time": 10, "type": "CODE"}, {"name": "credits", "time": 60, "type": "CODE"}], "duration_ms": 60_000}})()
+    chapters = make_service().get_chapters(title)
+    assert [(c.timestamp, c.name) for c in chapters] == [("00:00:00.000", None), ("00:00:10.000", "Intro")]
+
+
+def test_failed_get_tracks_preserves_existing_cue_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = playback_payload()
+    payload["media"]["cue_points"] = [{"name": "credits", "time": 99, "type": "CODE"}]  # type: ignore[index]
+    service = make_service(content_payload(), payload)
+    title = service.get_titles()[0]
+    existing = [{"name": "intro", "time": 5, "type": "CODE"}]
+    title.data["cue_points"] = existing
+
+    monkeypatch.setattr("SEVEN.DASH.from_url", lambda url, session: (_ for _ in ()).throw(ValueError("bad manifest")))
+    with pytest.raises(ValueError, match="bad manifest"):
+        service.get_tracks(title)
+
+    assert title.data["cue_points"] == existing
