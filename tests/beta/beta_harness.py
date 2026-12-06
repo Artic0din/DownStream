@@ -55,6 +55,10 @@ LOG_LINE = "unshackle.serve: GET /api/download/jobs 200"  # the fake log's one r
 FREED = 340_000_000  # what the fake serve's maintenance frees
 # the offsite target: a WebDAV folder, its user and password
 DAV_URL, DAV_USER, DAV_PASSWORD = "https://dav.example.com/backups", "beta", "dav-secret"
+# Decryption devices (#462): a Widevine file and a PlayReady one in unshackle/WVDs and unshackle/PRDs, the Widevine one
+# the default; serve describes both, and tests a device by its name: REVOKED fails as revoked, any other passes with KEYS
+WIDEVINE, PLAYREADY, REVOKED, KEYS = "beta_l3", "beta_sl2000", "beta_revoked_l3", 4
+DEVICES_YAML = f"serve:\n  api_secret: x\ncdm:\n  default: {WIDEVINE}\n"
 SERVICES = [{"tag": "ATVP", "url": "https://tv.apple.com", "help": "Apple TV+", "auth_methods": ["cookies", "credentials"], "cli_params": []},
             {"tag": "DSNP", "url": "https://disneyplus.com", "help": "Disney+", "auth_methods": ["credentials"], "cli_params": []}]
 
@@ -233,6 +237,8 @@ class FakeUnshackle:
         self.maintenance: list[str] = []  # the maintenance actions asked for, in order
         self.draining: dict[str, int] = {}  # what a drain before a restart finds running: {"downloading": 1}
         self.unsearchable: set[str] = set()  # services whose search finds nothing
+        self.described: list[dict] | None = []  # the devices serve describes (GET /api/cdm/devices)
+        self.tested: list[str] = []  # the devices serve was asked to test, then to reprovision, in order
 
     def call(self, method: str, path: str, secret: str | None = None, **kwargs):
         """Unshackle.call, set on the class: its own self is not passed."""
@@ -255,8 +261,16 @@ class FakeUnshackle:
             return {"freed_bytes": FREED} if rest == "clear-temp" else {}
         if (method, path) == ("GET", "/api/remote/logins"):
             return {"logins": []}
-        if (method, path) == ("GET", "/api/cdm/devices"):
-            return {"devices": []}
+        if (method, path) == ("GET", "/api/cdm/devices") and self.described is not None:  # None: an Unshackle without the route
+            return {"devices": self.described}
+        if (method, path) == ("POST", "/api/cdm/devices/test"):
+            self.tested.append(body["name"])
+            if body["name"] == REVOKED:
+                return {"ok": False, "revoked": True, "error": "The device is revoked: the licence server refused it", "keys": 0}
+            return {"ok": True, "revoked": False, "error": None, "keys": KEYS}
+        if (method, path) == ("POST", "/api/cdm/devices/reprovision"):
+            self.tested.append(f"reprovision {body['name']}")
+            return {"backup": f"{body['name']}.prd.bak"}
         if (method, path) == ("POST", "/api/search") and body.get("service") in self.unsearchable:
             return {"results": []}
         if (method, path) == ("POST", "/api/search"):
@@ -372,6 +386,24 @@ def tooled(server) -> None:
     server.web.sonarr_sync.SETTINGS["cache_dir"] = str(server.data / "cache")
     server.unshackle.jobs["0f1e2d3c4b5a"] = {"job_id": "0f1e2d3c4b5a", "status": "downloading", "progress": 64.0, "service": "ATVP",
                                             "current_title": "Harbor Lights S01E03", "wanted": ["S01E03"]}
+
+
+def device_file(kind: str, level: int = 3) -> bytes:
+    """A device file as cdm.add checks it: its magic, then (a .wvd) its version, type (Android) and security level."""
+    return b"WVD\x02\x02" + bytes([level]) + b"\0" * 64 if kind == "Widevine" else b"PRD\x03" + b"\0" * 64
+
+
+def devised(server) -> None:
+    """The Devices screen's install: unshackle.yaml's cdm: section, a .wvd and a .prd, each described by serve."""
+    folder = server.data / "unshackle"
+    (folder / "unshackle.yaml").write_text(DEVICES_YAML)
+    for sub, name, kind, suffix in (("WVDs", WIDEVINE, "Widevine", ".wvd"), ("PRDs", PLAYREADY, "PlayReady", ".prd")):
+        (folder / sub).mkdir(parents=True, exist_ok=True)
+        (folder / sub / f"{name}{suffix}").write_bytes(device_file(kind))
+    server.unshackle.described = [
+        {"kind": "widevine", "name": WIDEVINE, "company": "Google", "model": "Pixel 6", "system_id": 22590, "level": "L3"},
+        {"kind": "playready", "name": PLAYREADY, "company": "Hisense", "model": "Smart TV", "level": "SL2000",
+         "expires": (NOW + timedelta(days=90)).isoformat(), "reprovisionable": True}]
 
 
 def offsite(page, server, **settings):

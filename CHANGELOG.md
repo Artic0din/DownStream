@@ -28,6 +28,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- Added the Devices screen to the new interface: add, test, reprovision and delete decryption devices, add and edit
+  remote ones, and choose which device each service uses. (#462)
 - Added the Unshackle, unshackle.yaml and Backups screens to the new interface: jobs, upkeep, the log, tools and
   features; the file's editor with its earlier versions; automatic, offsite and saved backups; and Settings' Sign Out
   Other Devices. (#463)

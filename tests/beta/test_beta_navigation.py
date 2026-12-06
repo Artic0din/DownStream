@@ -66,7 +66,7 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         expect(nav(screen).locator("[aria-current]")).to_have_count(1)
         expect(screen).to_have_title(f"{title} – DownStream")
     go(screen, "#/services/devices")
-    expect(screen.get_by_role("heading", name="Can’t Load Devices")).to_be_visible()  # until its build lands (#462)
+    expect(screen.get_by_role("heading", name="No Decryption Devices")).to_be_visible()  # built (#462): the harness has none
     assert_accessible(screen)
 
 

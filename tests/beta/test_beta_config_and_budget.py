@@ -15,18 +15,18 @@ from beta_harness import (DROPPED_BY_THE_SERVER, MOVED_DOWNLOADS, PASTED_TITLE, 
 
 STATIC = Path(unshacklarr.__file__).parent / "static"
 OWN_CODE = {".html", ".css", ".js", ".json"}  # as #447 counts; the catalogs it deletes count until then
-MAX_LINES = 4_852  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (108),
+MAX_LINES = 5_094  # the kit and the four core sets of screens, as #447 adds them up, the navigation #488 adds (108),
 # Where to Watch #489 (80), the Schedule (#460: 191, the kit's switch among them), and Catch-Up and Stats (#461, 237);
 # a later screen brings its own lines there: Unshackle, unshackle.yaml, Backups and Sign Out Other Devices, #463 (529),
-# Audio and Languages, #459 (467), Quality and Upgrades, #458 (510), and a series' upgrades, #497 (80)
+# Audio and Languages, #459 (467), Quality and Upgrades, #458 (510), a series' upgrades, #497 (80), and Devices, #462 (242)
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
 # 100 KB, and the 5,490 bytes the shell grew in #488 (the sidebar's places, a route and a stylesheet for each screen
 # to come, the rows and badges), rounded up to 6 KB, and the 2,101 bytes of the shell's password sheet, banner and sizes
 # that Unshackle and Backups share (#463), the 1,168 bytes of the download loop Detail, Episodes and Catch-Up share
 # in series.js and Catch-Up's place in app.css (#461), and the 1,674 bytes of Quality and Upgrades' share (#458: a pushed
-# screen's title bar, a refusal's callout, a poster in a row, saving several units, a series' ladder). Back to 100 KB
-# once the core screens' styles leave app.css.
-MAX_FIRST_LOAD = 106 * 1024 + 2_101 + 1_168 + 1_674
+# screen's title bar, a refusal's callout, a poster in a row, saving several units, a series' ladder), and the 250 bytes of
+# Devices' remote icon and its plain question (#462). Back to 100 KB once the core screens' styles leave app.css.
+MAX_FIRST_LOAD = 106 * 1024 + 2_101 + 1_168 + 1_674 + 250
 
 
 def rich_install(downstream, tmp_path, page: Page):
