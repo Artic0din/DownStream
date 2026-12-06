@@ -4738,10 +4738,25 @@ def ladder_of(show: dict, config: dict) -> dict | None:
     return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
 
 
-def ladder_stamp(ladder: dict | None) -> str:
-    """The ladder an Upgrades answer was judged against, its name and steps: a kept answer is reused only while the
-    episode's ladder is the same (#505)."""
-    return hashlib.sha1(json.dumps([ladder["name"], ladder["steps"]], sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12] if ladder else ""
+def ladder_stamp(ladder: dict | None, show: dict, config: dict) -> str:
+    """What an Upgrades answer was judged by: the episode's ladder, its name and steps, and --generate-dv when a step is
+    Hybrid (HDR10+ alone then fills it). A kept answer is reused only while these are the same (#505)."""
+    if not ladder:
+        return ""
+    dv = any(step.get("range") == "HYBRID" for step in ladder["steps"]) and generate_dv_of(show, config)
+    judged = [ladder["name"], ladder["steps"]] + (["generate_dv"] if dv else [])
+    return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def generate_dv_of(show: dict, config: dict) -> bool:
+    """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
+    service, then every series), else the dl: in its Unshackle's unshackle.yaml. False when that can't be asked."""
+    try:
+        if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
+            return True
+        return bool(options.from_dl_config(backend_for(show["service"], config).dl_config(), show["service"]).get("generate_dv"))
+    except (UnshackleError, requests.RequestException, ValueError):
+        return False
 
 
 HEIGHTS = (4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240)  # the classes a picture is called by
@@ -4891,7 +4906,7 @@ def note_download_answer(episode_id: int, show: dict, config: dict) -> None:
     with upgrades_lock:
         seen = read_json(path, {})
         seen[str(episode_id)] = {"checked": datetime.now(timezone.utc).isoformat(), "file": None, "item": None,
-                                 "groups": ours, "ladder": ladder_stamp(ladder_of(show, config)), "download": True}
+                                 "groups": ours, "ladder": ladder_stamp(ladder_of(show, config), show, config), "download": True}
         write_atomic(path, json.dumps(seen))
 
 

@@ -176,10 +176,10 @@ Every change worth knowing, newest first. The format follows
   and writes "and" where Sonarr writes "&". The series page then hid Other title warnings and left Sonarr's own titles
   out when matching episodes. The prefix is now dropped and "&" read as "and" before titles are compared. (#530)
 - **An Upgrades check asks again after a quality ladder change.** An episode's last answer was kept for Ask again
-  after, even when its ladder's steps, the ladder its series, service or the default settings use, or the ladder's name
-  had changed since, so Upgrades could list a better copy that the new ladder does not want. The next check now asks
-  the service again for each episode whose ladder changed. Episodes on an unchanged ladder are not asked again early.
-  The first check after updating asks every episode once. (#505)
+  after, even when its ladder's steps, the ladder its series, service or the default settings use, the ladder's name,
+  or `--generate-dv` for a ladder with a Hybrid step had changed since, so Upgrades could list a better copy that the
+  new ladder does not want. The next check now asks the service again for each episode whose ladder changed. Episodes
+  on an unchanged ladder are not asked again early. The first check after updating asks every episode once. (#505)
 - **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
   proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
   saved credentials, as downloads do. (#474)

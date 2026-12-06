@@ -8612,6 +8612,52 @@ def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_agai
         assert check() == again
 
 
+def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_ladder_with_a_hybrid_step(tmp_path, monkeypatch):
+    # #505: --generate-dv lets HDR10+ alone fill a Hybrid step, so it changes which upgrades qualify there. An answer
+    # kept from before the option changed is asked again; one for a ladder without a Hybrid step is kept
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync, options = web.sonarr_sync, web.sonarr_sync.options
+    sdr = {"codec": "", "range": "SDR", "min": 1080, "max": 1080}
+    (tmp_path / "config.yaml").write_text("series:\n  1: {service: X, title: t, ladder: H}\n  2: {service: Y, title: u, ladder: L}\n")
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "H", "steps": [{"codec": "", "range": "HYBRID", "min": 2160, "max": 0}, sdr]},
+                                 {"name": "L", "steps": [{**sdr, "codec": "HEVC"}, sdr]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}, 2: {"id": 8, "tvdbId": 2, "title": "Two"}})
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: [  # each series' S01E01, an AVC 1080p SDR file: step 2
+        {"id": p["seriesId"] - 6, "seasonNumber": 1, "episodeNumber": 1, "hasFile": True, "episodeFileId": p["seriesId"] * 10,
+         "episodeFile": {"id": p["seriesId"] * 10, "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"}}}])
+    dl = {}  # unshackle.yaml's dl:
+    monkeypatch.setattr(sync, "backend_for", lambda service, config=None: SimpleNamespace(dl_config=lambda: dl))
+    monkeypatch.setattr(sync, "download_request", lambda show, config, wanted, out: {  # its options as the real one reads them
+        **options.from_dl_config(dl, show["service"]), **options.to_params(sync.stacked(show, config)[0], options.dl_specs()),
+        "service": show["service"], "title_id": "t", "wanted": [wanted]})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    asked = []
+    monkeypatch.setattr(sync, "list_tracks", lambda show, config, request, ladder=None: asked.append(show["service"]) or
+                        [{"title": {"season": 1, "number": 1}, "video": [{"height": 2160, "codec": "HEVC", "range": "HDR10P"},
+                                                                         {"height": 1080, "codec": "AVC", "range": "SDR"}]}])
+
+    def check() -> list[str]:
+        asked.clear()
+        web.scan_upgrades()
+        return sorted(asked)
+    listed = lambda: [(i["tvdbId"], i["betterStep"]) for i in web.read_json(web.upgrades_file(""), {})["items"]]  # noqa: E731
+    assert check() == ["X", "Y"] and listed() == []  # HDR10+ alone does not fill the Hybrid step: step 2, as the file
+    config["defaults"] = {"--generate-dv": True}  # Download options, for every series
+    assert check() == ["X"] and listed() == [(1, 1)]  # now it does; L has no Hybrid step: series 2's answer kept
+    assert check() == []
+    del config["defaults"]
+    dl["generate_dv"] = True  # unshackle.yaml's dl: sets it now: the same downloads, nothing asked
+    assert check() == [] and listed() == [(1, 1)]
+    dl.clear()
+    assert check() == ["X"] and listed() == []
+
+
 def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates_the_full_check(tmp_path, monkeypatch):
     # #525: a download between the full check and a check of one series hid what that series' check found; and a
     # series checked before any full check dated the full check, so the scheduled one waited upgrade_check_days

@@ -6932,7 +6932,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):  # by mj23au
                 hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {"file": e.get("episodeFileId")}
             if keep_days and hit and hit.get("file") == e.get("episodeFileId") and hit.get("groups", "") == w[4].get("ours", "") \
-                    and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2]) \
+                    and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2], w[1], config) \
                     and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days)):
                 upgrade_scan["done"] += 1  # answered lately, for this very file and ladder: not asked again
                 if hit.get("item"):  # labelled as the file is labelled now, and for this very file
@@ -6978,7 +6978,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         by_key.setdefault(f"S{int(t['season']):02}E{int(t['number']):02}", []).append(ep)
                 if len(wanted) == 1 and listed and not by_key:  # one episode asked, its answer without a title
                     by_key[next(iter(wanted))] = listed
-                stamp = sonarr_sync.ladder_stamp(ladder)
+                stamp = sonarr_sync.ladder_stamp(ladder, show, config)
                 for key, (serie_, show_, ladder_, e, track, step) in wanted.items():
                     parts = by_key.get(key.split(".")[0])
                     if parts is None:  # left out of the answer, not on the service now: kept as such, asked
