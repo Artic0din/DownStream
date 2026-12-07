@@ -550,7 +550,7 @@ def test_a_local_serve_gets_its_socket_and_key_without_the_command_line(tmp_path
     (pkg / "__main__.py").write_text(
         "import os, sys, json\nfrom aiohttp import web\nfrom unshackle.core.config import config\n"
         "def main(argv):\n"
-        "    seen = {'argv': sys.argv, 'key': config.serve['api_secret'], 'env': [k for k in os.environ if k.startswith('UNSHACKLARR')],\n"
+        "    seen = {'argv': sys.argv, 'key': config.serve['api_secret'], 'env': [k for k in os.environ if k.startswith('UNSHACKLARR_SERVE')],\n"
         "            'users': config.serve.get('users')}\n"
         "    app = web.Application()\n"
         "    app.router.add_get('/api/health', lambda r: web.json_response(seen) if r.headers.get('X-Secret-Key') == seen['key'] else web.json_response({'status': 401}, status=401))\n"

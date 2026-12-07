@@ -231,6 +231,22 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Settings saved twice in quick succession no longer leave the old ones in use.** On a filesystem with coarse
+  timestamps, two saves of the same size within one tick looked unchanged, so sync and the web app kept reading
+  the first version until something else changed the file. They now notice every save. (#519)
+- **Replace no longer overwrites a file Sonarr imported while the replacement downloaded.** Replace checked the
+  episode's file only when you clicked it, so a file Sonarr imported during the download was overwritten. It now looks
+  again just before importing: if Sonarr has another file, that file stays and Activity shows the run as Kept, with
+  the download waiting in the downloads folder. (#570)
+- **Check and Test this series no longer ask for a proxy's credentials again after you rename a Sonarr.** If a
+  series set a proxy with a username and password for another Sonarr's copies, renaming that Sonarr in Settings made
+  Check and Test this series refuse until you typed the credentials again. They now use the saved ones, as Save does.
+  (#563)
+- **Upgrades drops the finds of a series deleted from Sonarr.** They stayed listed until the next upgrades check, and
+  Select all, Replace failed for every find with a Sonarr error. Load the list again and they're gone, and Replace of
+  the rest goes ahead. (#571)
+- **Test this series works in the demo.** It was refused for every series, even one already set up. It now shows the
+  recorded result, as Check does. (#564)
 - **Replace no longer overwrites a file Sonarr imported while Upgrades was open.** If Sonarr imported or removed an
   episode's file after the Upgrades list loaded, Replace downloaded over it anyway. Replace now checks each episode's
   file first, replaces nothing when one has changed, and asks you to load the list again. (#535)
@@ -252,6 +268,12 @@ Every change worth knowing, newest first. The format follows
   or `--generate-dv` for a ladder with a Hybrid step had changed since, so Upgrades could list a better copy that the
   new ladder does not want. The next check now asks the service again for each episode whose ladder changed. Episodes
   on an unchanged ladder are not asked again early. The first check after updating asks every episode once. (#505)
+- **An Upgrades check asks again after a series moves to another service or title page.** An episode's last answer
+  was kept for Ask again after even when its series had moved since, so Upgrades could list a better copy found on the
+  old service, and Replace then asked the new one for it. The next check now asks the new service or page. It also asks
+  again after Per service moves the service to another Unshackle, or after the series' numbering changes, for the
+  episode the new numbering gives rather than the one the service's last listing gave. While the new
+  service cannot be asked, the old service's find is no longer listed. (#572)
 - **Check works for a series behind a proxy that needs a username and password.** The series page only holds the
   proxy's credentials hidden, and Check asked the proxy with the hidden ones, so it failed there. Check now uses the
   saved credentials, as downloads do. (#474)

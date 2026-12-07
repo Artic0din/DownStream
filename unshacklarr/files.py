@@ -14,6 +14,12 @@ from urllib.parse import unquote
 PRIVATE = 0o600  # its owner only: what anything holding a secret gets
 
 
+def file_stamp(path: Path) -> tuple[int, int, int, int]:
+    """Cache key for a file on disk: includes inode and device so same-tick atomic replaces invalidate."""
+    st = path.stat()
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+
+
 def check_full_path(folder: str) -> None:
     """An empty path leaves the folder unset."""
     if folder and (not (posixpath.isabs(folder) or ntpath.isabs(folder)) or ".." in re.split(r"[\\/]", folder)):
