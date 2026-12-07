@@ -85,6 +85,6 @@ jobs:
           uv run --group test playwright install --with-deps chromium
           TZ=Australia/Melbourne DOWNSTREAM_BASELINE_OUT=baseline/beta-melbourne.json \
             uv run pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -p tools.ci.baseline_plugin \
-            -n auto --dist loadfile \
+            -n 2 --dist loadfile \
             -o "pythonpath=unshackle molt unshacklarr/tests/beta ." \
             unshacklarr/tests/beta -q

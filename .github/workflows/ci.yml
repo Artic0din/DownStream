@@ -124,7 +124,7 @@ jobs:
           DOWNSTREAM_BASELINE_OUT: baseline/beta-melbourne.json
         run: |
           uv run pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -p tools.ci.baseline_plugin \
-            -n auto --dist loadfile \
+            -n 2 --dist loadfile \
             -o "pythonpath=unshackle molt unshacklarr/tests/beta ." \
             unshacklarr/tests/beta -q
       - name: Upload Playwright baseline artifact

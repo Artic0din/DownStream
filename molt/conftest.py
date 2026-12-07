@@ -27,7 +27,7 @@ from unshackle.core.service import Service
 # Isolate user-local service repos before any test module imports unshackle.core.services
 # when running standalone from molt/ (workspace runs already isolate in root conftest.py).
 if config.directories.services != [config.directories.namespace_dir / "services"]:
-    config.directories.services = [str(Path(__file__).parent)]
+    config.directories.services = [Path(__file__).parent]
 
 __all__ = [
     "SCHEDULER_SIGN_IN_WORDS",
@@ -43,7 +43,7 @@ def _molt_service_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     from unshackle.core import services
 
     molt_dir = Path(__file__).parent
-    monkeypatch.setattr(config.directories, "services", [str(molt_dir)])
+    monkeypatch.setattr(config.directories, "services", [molt_dir])
     discovered, shadowed = services.discover_services()
     monkeypatch.setattr(services, "SERVICES", discovered)
     monkeypatch.setattr(services, "SHADOWED", shadowed)
