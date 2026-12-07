@@ -113,7 +113,7 @@ def sonarr_failure(error: Exception, name: str = "") -> str:
             f"Sonarr {name} is unreachable: {detail}"
             if name
             else (
-                f"Can't reach Sonarr. Check its address in Settings › Connections › Sonarr and that Sonarr is running, then try again. ({detail})"
+                f"Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. ({detail})"
             )
         )
     if (
@@ -1464,7 +1464,7 @@ def tmdb_error(e: requests.RequestException) -> str:
     if status == 404:
         return "TMDB has no series with this id: Sonarr's TMDB id may be wrong"
     if status == 401:
-        return "TMDB refused the API key: check it in Settings › Connections › Sonarr"
+        return "TMDB refused the API key"
     if status:
         return f"TMDB answered {status}"
     return f"TMDB is unreachable ({type(e).__name__})"
@@ -1572,14 +1572,7 @@ def known_order(tvdb: int, settings: dict) -> str:
 def series_entry(s: dict) -> dict:
     """A Sonarr series as the page lists it."""
     stats = s.get("statistics") or {}
-    poster = next(
-        (
-            i.get("remoteUrl")
-            for i in s.get("images", [])
-            if i.get("coverType") == "poster"
-        ),
-        None,
-    )
+    art = {i.get("coverType"): i.get("remoteUrl") for i in s.get("images") or []}
     return {
         "id": s["id"],
         "tvdbId": s["tvdbId"],
@@ -1600,7 +1593,16 @@ def series_entry(s: dict) -> dict:
         "missing": max(
             0, stats.get("episodeCount", 0) - stats.get("episodeFileCount", 0)
         ),
-        "poster": poster,
+        "poster": art.get("poster"),
+        "fanart": art.get("fanart"),
+        "clearlogo": art.get("clearlogo"),
+        "overview": s.get("overview"),
+        "genres": s.get("genres"),
+        "certification": s.get("certification"),
+        "seasonCount": stats.get("seasonCount"),
+        "nextAiring": s.get(
+            "nextAiring"
+        ),  # UTC; the page shows a managed series' own release time instead
         # Sonarr 5: the episode order it numbers the series in (aired, DVD, Netflix…), and the ones it has
         "order": str(s.get("seasonType") or "official"),
         "orders": {
@@ -1647,12 +1649,15 @@ def series_entry(s: dict) -> dict:
     }
 
 
-page_cache: tuple[tuple, str] = ((), "")
+page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
 
 
-def page_html() -> str:
-    """index.html with each stylesheet and script at an address of its own content (base.css?v=…): an app on a
-    phone that kept the old ones (iOS does, whatever no-cache says) gets the new ones with the new page."""
+def page_build() -> tuple[dict[str, str], str]:
+    """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
+    its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
+    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
+    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
+    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
     global page_cache
     files = [
         HERE / "static" / "index.html",
@@ -1660,14 +1665,31 @@ def page_html() -> str:
     ]
     stamp = tuple(file_stamp(f) for f in files)
     if stamp != page_cache[0]:
-        html = files[0].read_text(encoding="utf8")
-        for path in PAGE_FILES:
-            version = hashlib.sha256(
+        versions = {
+            path: hashlib.sha256(
                 (HERE / "static" / path.lstrip("/")).read_bytes()
             ).hexdigest()[:10]
+            for path in PAGE_FILES
+        }
+        html = files[0].read_text(encoding="utf8")
+        for path, version in versions.items():
             html = html.replace(f'"{path}"', f'"{path}?v={version}"')
-        page_cache = (stamp, html)
-    return page_cache[1]
+        addresses = {
+            path: f"{path}?v={version}" for path, version in sorted(versions.items())
+        }
+        imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}})
+        html = re.sub(
+            r'<script type="importmap">.*?</script>',
+            lambda _: f'<script type="importmap">{imports}</script>',
+            html,
+            count=1,
+        )
+        page_cache = (stamp, versions, html)
+    return page_cache[1], page_cache[2]
+
+
+def page_html() -> str:
+    return page_build()[1]
 
 
 async def index(_):
@@ -1680,7 +1702,7 @@ async def index(_):
 
 
 async def static_file(request):
-    # Public files: the home-screen icons and the manifest (fetched before anyone logs in), the editor's code.
+    # Public files: the icons and the logo (fetched before anyone logs in) and the retired service worker.
     return web.FileResponse(
         HERE / "static" / request.path.lstrip("/"),
         headers={
@@ -1692,8 +1714,15 @@ async def static_file(request):
 
 async def page_file(request):
     # The page's own style and scripts: public as the page is. Asked for with their content's ?v=, they never change
-    # under that address: kept for good, no revalidation per load. Without it, revalidated like the page.
-    cache = "max-age=31536000, immutable" if request.query.get("v") else "no-cache"
+    # under that address: kept for good, no revalidation per load. Without it, revalidated like the page. A ?v= that
+    # is not the file's version now (a tab left open across an update) is not found: kept for a year under the old
+    # address, the new content would mix with the old page's.
+    version = request.query.get("v")
+    if version and version != (await asyncio.to_thread(page_build))[0][request.path]:
+        raise web.HTTPNotFound(
+            text="This file has changed since the page loaded. Reload the page."
+        )
+    cache = "max-age=31536000, immutable" if version else "no-cache"
     return web.FileResponse(
         HERE / "static" / request.path.lstrip("/"),
         headers={"Cache-Control": cache, "Content-Type": PAGE_FILES[request.path]},
@@ -1839,7 +1868,7 @@ def specs_of(tag: str) -> list[dict]:
     specs = with_remote(tag, options.service_specs(entry) if entry else [])
     if entry is None and not specs:
         raise web.HTTPNotFound(
-            text="Unknown service. Reload the page or check Settings › Services & Devices › Services."
+            text="Unknown service. Reload the page or check Services."
         )
     return specs
 
@@ -2017,6 +2046,23 @@ async def service_profiles(request):
     return web.json_response({"profiles": sorted(found)})
 
 
+async def saved_config(_):
+    """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
+    address right, and Backups to restore what broke. A backups folder it cannot list is Backups' to say, not Settings'."""
+    try:
+        backups = await asyncio.to_thread(backups_info)
+    except OSError as e:
+        backups = {
+            "error": f"Can’t read the backups folder {BACKUPS_DIR}: {e.strerror or e}"
+        }
+    return web.json_response(
+        {
+            "config": public_config(await asyncio.to_thread(read_config)),
+            "backups": backups,
+        }
+    )
+
+
 async def save_config(request):
     body = await json_object(request)
     if (
@@ -2089,7 +2135,9 @@ async def save_config(request):
 def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     """The config a Save writes: the page's, merged and unmasked, each value checked (400 on the first bad one)."""
     dl_specs = options.dl_specs()
-    ladders = check_ladders(body.get("quality_ladders"))
+    ladders = check_ladders(
+        body.get("quality_ladders"), previous.get("quality_ladders") or ()
+    )
     settings = check_settings(
         body.get("settings") or {}, previous["settings"]
     )  # first: the orders below are its Sonarrs'
@@ -2237,7 +2285,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         if backend := str(levels.get("backend") or ""):
             if backend not in {b["name"] for b in settings.get("backends") or []}:
                 raise web.HTTPBadRequest(
-                    text=f"{service} downloads with the Unshackle server {backend}, which is not in Settings › Connections › Unshackle"
+                    text=f"{service} downloads with the Unshackle server {backend}, which is not set up"
                 )
             picks["backend"] = backend
         if ladder := check_ladder_name(levels.get("ladder"), ladders, service):
@@ -2383,7 +2431,7 @@ def check_fallback(
     }
 
 
-def check_ladders(given) -> list[dict]:
+def check_ladders(given, saved=()) -> list[dict]:
     """Quality ladders: each a name and its steps, in order: a codec and a range (empty: any), a height from min to max (0: no limit),
     a highest bitrate in kbps (0: none)."""
     out = []
@@ -2391,6 +2439,13 @@ def check_ladders(given) -> list[dict]:
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
+        if name == sonarr_sync.SAME_AS_SERIES and name not in {
+            lad.get("name") for lad in saved
+        }:  # another Sonarr's
+            # "Same as each series", not a ladder; one saved before it was refused (or restored) stays until renamed
+            raise web.HTTPBadRequest(
+                text=f"A quality ladder can’t be named {name}: give it another name"
+            )
         if name in {o["name"] for o in out}:
             raise web.HTTPBadRequest(text=f"Two quality ladders are named {name}")
         steps = []
@@ -2473,7 +2528,7 @@ def check_ladder_name(name, ladders: list[dict], where: str) -> str:
     name = str(name or "")
     if name and name != "off" and name not in {lad["name"] for lad in ladders}:
         raise web.HTTPBadRequest(
-            text=f"{where} uses the quality ladder {name}, which is not in Settings › Quality & Upgrades › Quality"
+            text=f"{where} uses the quality ladder {name}, which is not in Settings › Quality"
         )
     return name
 
@@ -2620,6 +2675,12 @@ NUMBER_SETTINGS = {  # name: (smallest, largest)
     "upgrade_check_days": (0, 365),
     "upgrade_recheck_spread": (0, 90),
 }
+NUMBER_NAMES = {
+    "upgrade_check_days": "Check Every",
+    "upgrade_recheck_days": "Ask Again After",  # as Settings › Quality, Upgrades names
+    "upgrade_recheck_spread": "Spread Rechecks",
+    "upgrade_max_age_years": "Aired Within",
+}  # them, which shows a refusal as is
 
 
 URL = re.compile(r"https?://[^\s/]+(/[^\s]*)?")
@@ -3007,7 +3068,9 @@ def check_settings(body: dict, previous: dict) -> dict:
         except (TypeError, ValueError):
             raise web.HTTPBadRequest(text=f"{key} must be a number")
         if not low <= value <= high:
-            raise web.HTTPBadRequest(text=f"{key} must be between {low} and {high}")
+            raise web.HTTPBadRequest(
+                text=f"{NUMBER_NAMES.get(key, key)} must be between {low} and {high}"
+            )
         settings[key] = int(value) if value.is_integer() else value
     settings["audio_accept"] = check_audio_accept(
         body.get("audio_accept"), "the settings"
@@ -4605,7 +4668,7 @@ def check_alerts(now: datetime | None = None) -> None:
         problems["disk"] = (
             "error",
             "The downloads folder is almost full",
-            f"{full}. Make room, or lower the room kept free in Settings › Connections › Unshackle, Folders.",
+            f"{full}. Make room.",
         )
     if (
         events.get("disk", True) and sonarr_sync.SONARR
@@ -4620,8 +4683,7 @@ def check_alerts(now: datetime | None = None) -> None:
             problems["library"] = (
                 "error",
                 "A library folder is almost full",
-                f"Less than {keep:g} GB free in {', '.join(full_roots)}: nothing is downloaded for its series. Make room, "
-                "or lower the room kept free in Settings › Connections › Unshackle, Folders.",
+                f"Less than {keep:g} GB free in {', '.join(full_roots)}: nothing is downloaded for its series. Make room.",
             )
     if events.get("precheck", True) and (services := remote_unsupported(read_config())):
         problems["remote"] = (
@@ -4652,7 +4714,7 @@ def check_alerts(now: datetime | None = None) -> None:
                     problems[f"cookies:{name}"] = (
                         "error",
                         f"{name} cookies have expired",
-                        "Its downloads will fail: replace them in Settings › Services & Devices › Services.",
+                        "Its downloads will fail: replace them in Services.",
                         service,
                     )
                 elif left is not None and 0 <= left < 7:
@@ -4664,7 +4726,7 @@ def check_alerts(now: datetime | None = None) -> None:
                         f"{name} cookies expire in {days} days"
                         if days > 1
                         else f"{name} cookies expire in 1 day",
-                        "Replace them before they expire, in Settings › Services & Devices › Services.",
+                        "Replace them before they expire, in Services.",
                         service,
                     )
     if events.get("cdm", True):
@@ -4704,7 +4766,7 @@ def check_alerts(now: datetime | None = None) -> None:
                 problems[f"cdm:{d['kind']}:{d['name']}"] = (
                     "error",
                     f"CDM {d['name']} {word}",
-                    f"{test.get('error') or 'No license'}. Used by {', '.join(d['used_by'])}: see Settings › Services & Devices › Devices (CDM).",
+                    f"{test.get('error') or 'No license'}. Used by {', '.join(d['used_by'])}: see Services › Devices.",
                 )
     for key, (
         level,
@@ -4923,15 +4985,14 @@ def cookies_folder() -> Path:
         )
     raise UnshackleError(
         "DownStream cannot see Unshackle's Cookies folder: mount it and set its path "
-        "in Settings › Connections › Unshackle (COOKIES_DIR with Docker)"
+        "in Settings › Unshackle (COOKIES_DIR with Docker)"
     )
 
 
-def cookie_state() -> dict:
-    folder = cookies_folder()
-    files = cookies.list_all(folder)
+def services_in_use() -> list[str]:
+    """Each service a managed series downloads from: its own, its season pages' and its fallback's."""
     series = read_config()["series"].values()
-    used = sorted(
+    return sorted(
         {c["service"] for c in series if c.get("service")}
         | {
             p["service"]
@@ -4939,7 +5000,14 @@ def cookie_state() -> dict:
             for p in (c.get("season_pages") or {}).values()
             if p.get("service")
         }
+        | {f["service"] for c in series if (f := sonarr_sync.fallback_show(c))}
     )
+
+
+def cookie_state() -> dict:
+    folder = cookies_folder()
+    files = cookies.list_all(folder)
+    used = services_in_use()
     try:
         wants = {
             s["tag"]
@@ -5027,7 +5095,7 @@ async def list_cookies(_):
                 "folder": None,
                 "error": no_credentials(e),
                 "files": {},
-                "used": [],
+                "used": await asyncio.to_thread(services_in_use),
                 "wants": [],
             }
         )
@@ -5114,7 +5182,7 @@ def cdm_paths() -> tuple[Path, Path, Path]:
         raise UnshackleError("This Unshackle has no unshackle.yaml yet")
     raise UnshackleError(
         "DownStream cannot see Unshackle's config: mount its folder (unshackle.yaml, WVDs, PRDs) "
-        "and set its path in Settings › Connections › Unshackle (UNSHACKLE_CONFIG_DIR with Docker)"
+        "and set its path in Settings › Unshackle (UNSHACKLE_CONFIG_DIR with Docker)"
     )
 
 
@@ -5881,7 +5949,7 @@ async def unshackle_yaml(request):
 
     def save():
         with cdm.ROUTE_LOCK:
-            conflict = "unshackle.yaml changed since you opened it (Settings › Services & Devices › Devices (CDM) writes to it too): open it again"
+            conflict = "unshackle.yaml changed since you opened it (Services › Devices writes to it too): open it again"
             try:
                 text = cdm.regular(path).read_text(encoding="utf8")
             except cdm.CdmError as e:
@@ -5907,7 +5975,7 @@ async def unshackle_yaml(request):
 
 
 async def allow_proxies(_):
-    """Settings › Connections › Unshackle: DownStream's key allowed Unshackle 6's own proxies (serve.users.<key>.server_proxy), in
+    """Services: DownStream's key allowed Unshackle 6's own proxies (serve.users.<key>.server_proxy), in
     unshackle.yaml, the file before kept in the editor's history. serve reads it at its next start."""
     key = str(sonarr_sync.SETTINGS.get("unshackle_api_key") or "")
     if UNSHACKLE.mode == "local" or not key:
@@ -5981,15 +6049,16 @@ def cache_folder() -> Path:
         )["cache"]
     raise UnshackleError(
         "DownStream cannot see Unshackle's Cache folder: mount it and set its path "
-        "in Settings › Connections › Unshackle (CACHE_DIR with Docker)"
+        "in Settings › Unshackle (CACHE_DIR with Docker)"
     )
 
 
 def clear_service_cache(tag: str) -> int:
     """Empty one service's folder of Unshackle's cache (its logins, tokens and sessions): the bytes freed."""
-    if tag not in {s["tag"] for s in UNSHACKLE.services()}:
+    services = {s["tag"]: s for s in UNSHACKLE.services()}
+    if tag not in services:
         raise web.HTTPNotFound(
-            text="Unknown service. Reload the page or check Settings › Services & Devices › Services."
+            text="Unknown service. Reload the page or check Services."
         )
     if ((read_config().get("service_defaults") or {}).get(tag) or {}).get("backend"):
         raise web.HTTPBadRequest(
@@ -6000,7 +6069,7 @@ def clear_service_cache(tag: str) -> int:
         for j in UNSHACKLE.jobs()
     ):
         raise web.HTTPConflict(
-            text=f"A {tag} download is running: clear its cache once it is done"
+            text=f"{sonarr_sync.service_name(services[tag])} is downloading: clear its cache once it is done"
         )
     folder = cache_folder() / tag
     freed, deleting, done = 0, False, False
@@ -6669,11 +6738,20 @@ def check_remote_logins() -> None:
                     "text": lg["prompt"],
                     "service": service,
                     "login": lid,
+                    "remote": str(lg.get("remote") or ""),
                 },
-            )
+            )  # the series screens name the server asking
     for lid in [k for k in told_logins if k not in asking]:
         told_logins.pop(lid)
-        sonarr_sync.inbox_resolve(f"rl-{lid}")
+    # each question asked no more is done, also one told before a restart (told_logins forgets it): the page would show it
+    for item in sonarr_sync.read_inbox()["items"]:
+        action = item.get("action") or {}
+        if (
+            str(action.get("id") or "").startswith("rl-")
+            and not action.get("done")
+            and str(action.get("login")) not in asking
+        ):
+            sonarr_sync.inbox_resolve(action["id"])
 
 
 async def watch_remote_logins():
@@ -7538,9 +7616,7 @@ def sonarr_named(name: str) -> dict | None:
     if not name:
         return None
     if name not in sonarr_sync.SONARRS:
-        raise web.HTTPBadRequest(
-            text=f"No Sonarr named {name} in Settings › Connections › Sonarr"
-        )
+        raise web.HTTPBadRequest(text=f"No Sonarr named {name}")
     return sonarr_sync.SONARRS[name]
 
 
@@ -7562,7 +7638,7 @@ async def episodes(request):
             sonarr_sync.sonarr_get,
             "episode",
             seriesId=series_id,
-            includeSubresources="episodeFile",
+            includeSubresources=["episodeFile", "images"],
         )
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
@@ -7579,8 +7655,17 @@ async def episodes(request):
                         "airDateUtc",
                         "hasFile",
                         "monitored",
+                        "runtime",
                     )
                 },
+                "still": next(
+                    (
+                        i.get("remoteUrl")
+                        for i in e.get("images") or []
+                        if i.get("coverType") == "screenshot"
+                    ),
+                    None,
+                ),
                 "file": file_summary(e["episodeFile"])
                 if e.get("hasFile") and e.get("episodeFile")
                 else None,
@@ -7711,7 +7796,7 @@ async def series_language(request):
     tvdb, name = int(request.match_info["tvdb"]), metadata_language()
     if not name:
         raise web.HTTPBadRequest(
-            text="Set your country in Settings › General › Region first: the language comes from it"
+            text="Set your country first: the language comes from it"
         )
     try:
         await asyncio.to_thread(set_series_language, tvdb, name)
@@ -9460,7 +9545,7 @@ async def probe(request):
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
     # the page holds a proxy's credentials masked: the saved series' are put back, as on save, a Sonarr renamed in the
-    # page found by the Sonarr list it sends. Test this series names it by savedTvdbId alone: a tvdbId also keeps the
+    # page found by the Sonarr list it sends. Set Up's Check names it by savedTvdbId alone: a tvdbId also keeps the
     # listing and searches the other services
     saved, config = body.get("tvdbId") or body.get("savedTvdbId"), read_config()
     real_series(
@@ -10903,6 +10988,9 @@ upgrade_scan = {
     "stop": False,
     "sonarr": "",
 }
+upgrade_errors: dict[
+    str, int
+] = {}  # each Sonarr's last check that ended: its failures (upgrade_scan is the one running)
 upgrade_claim = threading.Lock()  # a check's running test and its claim as one step: the scheduled check runs in a worker thread
 upgrade_pending: set[int] = (
     set()
@@ -11324,11 +11412,12 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         print(f"Upgrades: {sonarr_failure(err, name)}", flush=True)
         return False
     finally:
+        upgrade_errors[name] = upgrade_scan["errors"]
         upgrade_scan.update(running=False, series="")
 
 
 async def upgrade_groups(_):
-    """Settings › Quality & Upgrades › Upgrades: the release group each set-up series' downloads carry, grouped, and where it is set."""
+    """Settings › Quality, Release Groups: the release group each set-up series' downloads carry, grouped, and where it is set."""
     config = read_config()
 
     def found():
@@ -11614,7 +11703,7 @@ def sonarr_dirs(path: str) -> dict:
 
 
 async def library_browse(request):
-    """Settings › Downloading › Download options › Audio upgrade: the folders to pick the library from, as Sonarr (side=sonarr) or DownStream sees them."""
+    """Settings › Audio, Library Folders: the folders to pick the library from, as Sonarr (side=sonarr) or DownStream sees them."""
     side, path = request.query.get("side"), request.query.get("path", "").strip()[:1024]
     inst = sonarr_named(
         request.query.get("sonarr", "")
@@ -11854,6 +11943,7 @@ async def upgrades(request):
             "checked": last.get("checked"),
             "items": items,
             "stopped": bool(last.get("stopped")),
+            "errors": upgrade_errors.get(name, 0),
             "seriesChecked": last.get("series_checked") or {},
         }
     )
@@ -11889,7 +11979,7 @@ async def upgrades_action(request):
             }  # "²" is a digit int() refuses
             if sonarr_sync.unset_ladder(inst):
                 raise web.HTTPBadRequest(
-                    text=f"Choose a quality ladder for Sonarr {inst['name']} in Settings › Connections › Sonarr first"
+                    text=f"Choose a quality ladder for Sonarr {inst['name']} first"
                 )
             upgrade_scan["running"] = (
                 True  # at once: a second click before the thread starts is not a second check
@@ -12322,9 +12412,7 @@ def run_cards() -> list[dict]:
         }
         for card in cards_on_disk()
     ]
-    return (
-        list(sonarr_sync.waiting.values()) + cards
-    )  # picked with others, waiting their turn
+    return sonarr_sync.queued_cards() + cards  # picked with others, waiting their turn
 
 
 _RUN_CARDS_IMPL = run_cards
@@ -12562,11 +12650,35 @@ async def stats(_):
     return web.json_response(stats_of(cards, datetime.now(timezone.utc)))
 
 
+def audio_questions() -> int:
+    """The audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them."""
+    return sum(
+        1
+        for i in sonarr_sync.read_inbox()["items"]
+        if (i.get("action") or {}).get("kind") == "confirm-audio"
+        and not i["action"].get("done")
+    )
+
+
+async def counts(_):
+    """What the page's navigation counts, asked on every view and as downloads go on. Unlike /api/busy it asks Unshackle
+    nothing and reads no sign-in's result: that is given once, to the screen that follows the sign-in."""
+    return web.json_response(
+        {
+            "running": len(sonarr_sync.EpisodeRun.active),
+            "queued": len(sonarr_sync.waiting),
+            "approvals": sonarr_sync.EpisodeRun.approvals(),
+            "audio_questions": await asyncio.to_thread(audio_questions),
+        }
+    )
+
+
 async def busy(_):
     """How many downloads run and wait now: the menu's Activity says so, whatever page is open."""
-    remote_logins, setups = await asyncio.gather(
+    remote_logins, setups, questions = await asyncio.gather(
         asyncio.to_thread(UNSHACKLE.logins),
         asyncio.to_thread(sonarr_sync.authentication_setups),
+        asyncio.to_thread(audio_questions),
     )
     remote_approvals = [
         {"service": login["service"], "message": login["approval"]["message"]}
@@ -12591,6 +12703,7 @@ async def busy(_):
             "approvals": approvals,
             "authentication": authentication,
             "authentication_setups": setups,
+            "audio_questions": questions,
         }
     )
 
@@ -12650,6 +12763,9 @@ async def runs_live(request):
     )  # a reverse proxy must not hold it back
     await response.prepare(request)
     last, quiet, unchecked = None, 0.0, 0.0
+    queue = request.headers.get(
+        "Last-Event-ID", ""
+    )  # the queue's mark the browser has, which it sends back on reconnecting
     by_proxy = proxy_user(
         request
     )  # whom the proxy vouched for as it let the stream in: "" for none
@@ -12669,9 +12785,14 @@ async def runs_live(request):
                 else []
             )  # idle: no thread
             data = json.dumps(live)
-            if data != last:
-                await response.write(f"data: {data}\n\n".encode())
-                last, quiet = data, 0.0
+            # The waiting queue, which the cards leave out, as the message's id: a page reads the queue again when it
+            # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
+            ids = ",".join(sorted(sonarr_sync.waiting))
+            mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
+            if data != last or mark != queue:
+                head = f"id: {mark}\n" if mark != queue else ""
+                await response.write(f"{head}data: {data}\n\n".encode())
+                last, queue, quiet = data, mark, 0.0
             elif quiet >= 15:
                 await response.write(
                     b": still here\n\n"
@@ -12796,24 +12917,11 @@ SESSION_COOKIE = "unshackle_session"
 SESSION_DAYS = 30
 STATIC = {
     "/apple-touch-icon.png": "image/png",
-    "/icon-192.png": "image/png",
-    "/icon-512.png": "image/png",
-    "/icon-maskable-192.png": "image/png",
-    "/icon-maskable-512.png": "image/png",
+    "/wordmark.svg": "image/svg+xml",  # the logo, drawn on the sign-in screen
     "/icon-32.png": "image/png",
     "/icon-16.png": "image/png",  # the browser tab's favicon, pixel-fitted cuts
-    "/manifest.webmanifest": "application/manifest+json",
-    "/sw.js": "text/javascript",  # what a phone fetches to install the app, logged in or not
-    "/codemirror.js": "text/javascript",
-    "/unshackle-keys.json": "application/json",  # the unshackle.yaml editor: public code and docs
-    "/xterm.js": "text/javascript",
-    "/xterm-fit.js": "text/javascript",
-    "/xterm.css": "text/css",
-}  # Activity's terminal, served here: no CDN
-STATIC |= {
-    f"/i18n/{f.name}": "application/json"
-    for f in (HERE / "static" / "i18n").glob("*.json")
-}  # the page's languages, the login's too
+    "/sw.js": "text/javascript",
+}  # the old app's push worker, now one that removes itself from browsers that kept it
 PAGE_FILES = {
     **{f"/css/{f.name}": "text/css" for f in (HERE / "static" / "css").glob("*.css")},
     **{
@@ -13490,7 +13598,7 @@ async def session(request):
         body["proxy_user"] = by_proxy
     if body[
         "logged_in"
-    ]:  # for Settings › General › Account & Backups: until when, and since when the password is the same
+    ]:  # for Settings › Account: until when, and since when the password is the same
         body["expires"] = (
             read_session(request.cookies[SESSION_COOKIE])[0]
             if logged_in(request, auth)
@@ -14326,6 +14434,7 @@ app.add_routes(
         web.get("/api/state", state),
         web.get("/api/services/{tag}", service_options),
         web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
+        web.get("/api/config", saved_config),
         web.put("/api/config", save_config),
         web.post("/api/hidden", hide_series),
         web.post("/api/notifications/test", test_notification),
@@ -14358,6 +14467,7 @@ app.add_routes(
         web.get("/api/runs", runs),
         web.get("/api/health", health_of_series),
         web.get("/api/busy", busy),
+        web.get("/api/counts", counts),
         web.get("/api/runs/live", runs_live),
         web.get("/api/stats", stats),
         web.get("/api/networks", networks),

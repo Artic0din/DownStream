@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="368" viewBox="0 0 1200 368"
+     role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">DownStream automation workflow between Sonarr v5 and Unshackle</title>
+  <desc id="wf-desc">Four-step loop: Sonarr v5 reports missing aired episodes, DownStream schedules release-time capture with quality ladders and season maps, unshackle serve downloads and muxes tracks from the streaming service, and DownStream joins parts, renames files, and verifies Sonarr import through the shared downloads folder.</desc>
+
+  <defs>
+    <marker id="arrow-mono" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d4d4d8"/>
+    </marker>
+    <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5cd694"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Shelf neutral obsidian-slate frame -->
+  <rect x="1" y="1" width="1198" height="366" rx="24" fill="#0a0a0c" stroke="#27272c" stroke-width="2"/>
+
+  <!-- Top header -->
+  <text x="48" y="42"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        font-size="16" font-weight="600" letter-spacing="1.4" fill="#f4f5f6">
+    END-TO-END AUTOMATION LOOP
+  </text>
+  <text x="1152" y="42" text-anchor="end"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+        font-size="18" fill="#a1a1a8">
+    Pick a streaming service once — new episodes land in Sonarr automatically
+  </text>
+
+  <!-- Stage 1: Sonarr v5 -->
+  <g id="stage-1" transform="translate(48 64)">
+    <rect width="246" height="172" rx="20" fill="#151619" stroke="#2c2c32" stroke-width="1.5"/>
+    <rect x="18" y="18" width="44" height="26" rx="13" fill="#26262c"/>
+    <text x="40" y="36" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" font-weight="700" fill="#d4d4d8">01</text>
+
+    <text x="18" y="76"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="23" font-weight="700" fill="#f4f5f6">Sonarr v5</text>
+    <text x="18" y="106"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#c8c8ce">Watches aired</text>
+    <text x="18" y="130"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#c8c8ce">missing episodes</text>
+    <text x="18" y="156"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" fill="#8e8e96">1+ libraries</text>
+  </g>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="296" y1="150" x2="328" y2="150" stroke="#d4d4d8" stroke-width="2.2" marker-end="url(#arrow-mono)"/>
+
+  <!-- Stage 2: DownStream (Shelf monochrome elevated highlight + Play-D mark) -->
+  <g id="stage-2" transform="translate(334 64)">
+    <rect width="246" height="172" rx="20" fill="#1c1c21" stroke="#f4f5f6" stroke-width="1.8"/>
+    <rect x="18" y="18" width="44" height="26" rx="13" fill="#f4f5f6"/>
+    <text x="40" y="36" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" font-weight="700" fill="#111114">02</text>
+
+    <!-- Mini Play-D mark (from docs/logo.svg) -->
+    <g transform="translate(196 15) scale(0.0625)">
+      <path fill="#f4f5f6" d="M131 112H249.08C287.271 112 323.898 127.171 350.903 154.177C377.909 181.182 393.08 217.809 393.08 256C393.08 294.191 377.909 330.818 350.903 357.823C323.898 384.829 287.271 400 249.08 400H131V395.012L323.391 283.935C333.371 278.173 339.519 267.524 339.519 256C339.519 244.476 333.371 233.827 323.391 228.065L131 116.988V112ZM131 129.28L202.424 170.517V341.483L131 382.72V129.28Z"/>
+    </g>
+
+    <text x="18" y="76"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="23" font-weight="700" fill="#f4f5f6">DownStream</text>
+    <text x="18" y="106"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#e4e4e8">Triggers at release,</text>
+    <text x="18" y="130"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#e4e4e8">maps &amp; ladders</text>
+    <text x="18" y="156"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" fill="#f4f5f6">30s retry window</text>
+  </g>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="582" y1="150" x2="614" y2="150" stroke="#d4d4d8" stroke-width="2.2" marker-end="url(#arrow-mono)"/>
+
+  <!-- Stage 3: unshackle serve -->
+  <g id="stage-3" transform="translate(620 64)">
+    <rect width="246" height="172" rx="20" fill="#151619" stroke="#2c2c32" stroke-width="1.5"/>
+    <rect x="18" y="18" width="44" height="26" rx="13" fill="#26262c"/>
+    <text x="40" y="36" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" font-weight="700" fill="#d4d4d8">03</text>
+
+    <text x="18" y="76"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="23" font-weight="700" fill="#f4f5f6">unshackle serve</text>
+    <text x="18" y="106"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#c8c8ce">Fetches, decrypts</text>
+    <text x="18" y="130"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#c8c8ce">&amp; muxes tracks</text>
+    <text x="18" y="156"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" fill="#8e8e96">cookies · CDMs · proxy</text>
+  </g>
+
+  <!-- Connector 3 -> 4 -->
+  <line x1="868" y1="150" x2="900" y2="150" stroke="#d4d4d8" stroke-width="2.2" marker-end="url(#arrow-mono)"/>
+
+  <!-- Stage 4: Tidy & Import (semantic ok green completion accent) -->
+  <g id="stage-4" transform="translate(906 64)">
+    <rect width="246" height="172" rx="20" fill="#151619" stroke="#2c2c32" stroke-width="1.5"/>
+    <rect x="18" y="18" width="44" height="26" rx="13" fill="#193828"/>
+    <text x="40" y="36" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" font-weight="700" fill="#5cd694">04</text>
+
+    <text x="18" y="76"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="23" font-weight="700" fill="#f4f5f6">Tidy &amp; Import</text>
+    <text x="18" y="106"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#c8c8ce">Joins split parts,</text>
+    <text x="18" y="130"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="19" fill="#c8c8ce">renames &amp; verifies</text>
+    <text x="18" y="156"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" fill="#5cd694">no-downgrade guard</text>
+  </g>
+
+  <!-- Vertical handoff & verified-import return loop -->
+  <line x1="743" y1="236" x2="743" y2="270" stroke="#52525b" stroke-width="2" stroke-dasharray="4 4"/>
+  <line x1="1029" y1="236" x2="1029" y2="270" stroke="#5cd694" stroke-width="2"/>
+  <line x1="171" y1="270" x2="171" y2="242" stroke="#5cd694" stroke-width="2.4" marker-end="url(#arrow-ok)"/>
+
+  <!-- Shared downloads folder handoff bar -->
+  <g id="shared-folder" transform="translate(48 270)">
+    <rect width="1104" height="64" rx="16" fill="#151619" stroke="#2c2c32" stroke-width="1.5"/>
+
+    <rect x="18" y="15" width="218" height="34" rx="17" fill="#222226" stroke="#34343c" stroke-width="1"/>
+    <text x="127" y="38" text-anchor="middle"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="16" font-weight="700" fill="#f4f5f6">SHARED DOWNLOADS</text>
+
+    <text x="256" y="38"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="500" fill="#f4f5f6">unshackle-&lt;tvdb&gt;-S01E02</text>
+
+    <text x="1084" y="38" text-anchor="end"
+          font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif"
+          font-size="18" fill="#a1a1a8">Unshackle writes · DownStream cleans · Sonarr imports</text>
+  </g>
+</svg>

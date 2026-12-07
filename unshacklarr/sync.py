@@ -657,9 +657,7 @@ def inbox_add(
             key  # the same problem told again ("expire in 4 days", then 3): its new line replaces the old one
         )
     if service:
-        item["service"] = (
-            service  # the page opens that service's row in Settings › Services & Devices › Services
-        )
+        item["service"] = service  # the page opens that service's row in Services
 
     def add(inbox):
         inbox["items"] = [
@@ -1403,13 +1401,16 @@ def probe_attempt(
     return observe_attempt(record, child.attempt_job_id)
 
 
-def pause_job(batch: str, pause: bool) -> None:
-    """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity."""
+def pause_job(
+    batch: str, pause: bool, reason: jobs.FailureClassification | None = None
+) -> None:
+    """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity, with why when it
+    paused itself (reason, kept in jobs.json until it is resumed)."""
     with jobs_lock:
         store = job_store()
         job = store.get_job(batch)
         if job and job.state in jobs.ACTIVE_JOB_STATES:
-            store.set_job_paused(batch, pause)
+            store.set_job_paused(batch, pause, reason=reason)
         (paused_jobs.add if pause or pause_all_active else paused_jobs.discard)(batch)
         for card in list(waiting.values()):
             if card.get("batch") == batch:
@@ -1420,6 +1421,29 @@ def pause_job(batch: str, pause: bool) -> None:
         ):  # paused between episodes: its slot goes to the next in line now (else
             release_job(batch, keep_place=True)
         slots.notify_all()
+
+
+def queued_cards() -> list[dict]:
+    """The episodes waiting their turn; those of a job that paused itself say why (pause), as jobs.json has it."""
+    cards = list(waiting.values())
+    held = {card["batch"] for card in cards if card.get("paused") and card.get("batch")}
+    try:
+        reasons = {
+            job.id: {"scope": why.scope, "code": why.code}
+            for job in (job_store().load() if held else ())
+            if job.id in held and (why := job.pause_reason)
+        }  # Resume takes it away
+    except (
+        jobs.JobStoreError
+    ) as error:  # unreadable: the queue is shown without its reasons
+        print(no_credentials(error), flush=True)
+        reasons = {}
+    return [
+        {**card, "pause": reasons[card["batch"]]}
+        if card.get("paused") and card.get("batch") in reasons
+        else card
+        for card in cards
+    ]
 
 
 def job_episodes(episodes: list, batch: str | None):
@@ -1491,6 +1515,7 @@ def queued_card(
         "series": ep["series"]["title"],
         "tvdbId": ep["series"]["tvdbId"],
         "sxxeyy": f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}",
+        "title": ep.get("title"),
         "service": season_page(show, ep["seasonNumber"])["service"],
         "kind": kind,
         "started": datetime.now(timezone.utc).isoformat(),
@@ -2606,6 +2631,9 @@ class EpisodeRun:
             "series": series + (f" · {instance()['name']}" if instance() else ""),
             "tvdbId": tvdb,
             "sxxeyy": sxxeyy,
+            "title": ep.get(
+                "title"
+            ),  # Sonarr's episode title; none for a direct download
             **(
                 {"childId": direct_child.id, "selector": direct_child.request.selector}
                 if direct_child
@@ -2810,7 +2838,7 @@ class EpisodeRun:
                 if hold_siblings:
                     paused_jobs.add(batch)
             if hold_siblings:
-                pause_job(batch, True)
+                pause_job(batch, True, failure)
 
     def finish(
         self,
@@ -3523,7 +3551,7 @@ def waiting_for_slot(
 
 @contextlib.contextmanager
 def download_slot(server: str, run: EpisodeRun | None = None):
-    """Settings › Connections › Unshackle, Downloads at once: past that many on a server, a download waits for one to end
+    """downloads_at_once: past that many on a server, a download waits for one to end
     (a small NAS kept to one; by mj23au, #10). 0: as many as serve takes, which queues the rest itself.
     A slot is a job's, not an episode's: a job keeps it from one episode to its next until it ends (release_job), so
     picks run whole, in the order they were made: Season 1 picked before Season 2 is done first (#10, by mj23au)."""
@@ -5095,7 +5123,7 @@ def no_cdm(
         return ""
     return (
         f"No CDM for {tag}: unshackle.yaml sets no device for it and no default device. "
-        "Pick one in Settings › Services & Devices › Devices (CDM), or No CDM if it has no DRM"
+        "Pick one in Services › Devices, or No CDM if it has no DRM"
     )
 
 
@@ -5103,12 +5131,12 @@ def release_group_of(show: dict, config: dict) -> tuple[str, str]:
     """The release group the series' downloads carry, and where it is set: the Group Tag of its download options
     (series, then service, then every series), else the tag under dl: in its Unshackle's unshackle.yaml. ("", "") when
     none is set or its Unshackle can't be asked. serve's /api/config does not report unshackle.yaml's own tag: (nor its
-    tag_rules), so a group set only there is not seen: set it in Download options."""
+    tag_rules), so a group set only there is not seen. Set in DownStream, its place is "": the beta has no screen for it."""
     dl = stacked(show, config)[0]
     if tag := str(
         dl.get("--tag") or dl.get("tag") or ""
     ).strip():  # saved by its flag, as the page adds it
-        return tag, "Download options"
+        return tag, ""
     try:
         backend = backend_for(show["service"], config)
         tag = str(
@@ -7857,9 +7885,7 @@ def import_leftover(folder: str) -> None:
         )
     m = FOLDER.fullmatch(folder)
     if m.group(1) and m.group(1) not in SONARRS:
-        raise RuntimeError(
-            f"The Sonarr named {m.group(1)} is no longer in Settings › Connections › Sonarr"
-        )
+        raise RuntimeError(f"The Sonarr named {m.group(1)} is no longer set up")
     with on_instance(SONARRS.get(m.group(1) or "")):
         import_into_sonarr(
             out, m.group(1) or "", int(m.group(2)), int(m.group(3)), int(m.group(4))
@@ -7993,13 +8019,9 @@ def main(
                 SONARRS.get(sonarr) if sonarr else None
             )  # picked in another Sonarr's episodes: its ids, its ladder
             if sonarr and not inst:
-                raise RuntimeError(
-                    f"The Sonarr named {sonarr} is no longer in Settings › Connections › Sonarr"
-                )
+                raise RuntimeError(f"The Sonarr named {sonarr} is no longer set up")
             if unset_ladder(inst):
-                raise RuntimeError(
-                    f"Choose a quality ladder for Sonarr {sonarr} in Settings › Connections › Sonarr first"
-                )
+                raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} first")
             with on_instance(inst):
                 episodes = chosen_episodes(episode_ids)
                 if batch and (record := job_store().get_job(batch)):
@@ -8039,10 +8061,7 @@ def main(
             return 0
         try:
             if not in_download_window():
-                print(
-                    "Outside the download window (Settings › Downloading › Automation): the sync waits for it.",
-                    flush=True,
-                )
+                print("Outside the download window: the sync waits for it.", flush=True)
                 return 0
             try:  # the main Sonarr down: told once per cause, and the other Sonarrs still synced
                 failed = sync(config, settings, automatic_episodes(config), kind="auto")
@@ -8136,7 +8155,7 @@ def sync_instance(inst: dict, config: dict, settings: dict) -> int:
                 settings,
                 "warning",
                 f"Sonarr {inst['name']} has no quality ladder chosen",
-                "Nothing is downloaded for it until you choose one in Settings › Connections › Sonarr: a ladder, Off, or Same as each series.",
+                "Nothing is downloaded for it until you choose one: a ladder, Off, or Same as each series.",
             )
         return 0
     with on_instance(inst):
@@ -8932,6 +8951,14 @@ def run_episodes(
                     job_store().fail_child(
                         batch, durable.id, jobs.FailureClassification("child", "title")
                     )
+                if (
+                    manual and kind not in AUTOMATIC
+                ):  # picked by hand: a card says why, where Catch-Up learns it is over (#509), not a silent skip
+                    EpisodeRun(ep, show, kind, sxxeyy, batch).finish(
+                        "failed",
+                        f"The series' episode offset puts {sxxeyy} before the first episode on {show['service']}",
+                        "Check the series' numbering",
+                    )
                 continue  # the episode offset puts it before the service's first episode
             out = episode_folder(ep)
             if out.is_symlink():  # a link named like ours (another writer of the shared folder): never downloaded through,
@@ -9012,22 +9039,14 @@ def run_episodes(
                     if manual:
                         run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
                         run.failure_stage = "storage"
-                        run.finish(
-                            "failed",
-                            full,
-                            "Make room in the downloads folder, or lower the room kept free in Settings",
-                        )
+                        run.finish("failed", full, "Make room in the downloads folder")
                     continue
                 if not observing and (full := library_space_problem(ep["series"])):
                     print(f"{label}: {full}", flush=True)
                     if manual:
                         run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
                         run.failure_stage = "storage"
-                        run.finish(
-                            "failed",
-                            full,
-                            "Make room in the library, or lower the room kept free in Settings",
-                        )
+                        run.finish("failed", full, "Make room in the library")
                     continue
                 run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
                 if (
@@ -9407,7 +9426,9 @@ def run_episodes(
                     and batch not in paused_jobs
                 ):
                     # the proxy failed on every try: its job waits for it to be fixed instead of failing all the rest
-                    pause_job(batch, True)
+                    pause_job(
+                        batch, True, jobs.FailureClassification("shared", "proxy")
+                    )
                     run.say(
                         f"\r\n\x1b[33m{label}: the proxy failed {PROXY_RETRIES + 1} times: the job is paused. Resume it once the proxy works\x1b[0m"
                     )
@@ -9550,7 +9571,7 @@ def run_episodes(
                             )
                             run.finish("failed", cause, hint)
                         elif login_failure(cause):
-                            hint = f"{asked_from['service']} refused Unshackle: its cookies may have expired. Update them in Settings › Services & Devices › Services."
+                            hint = f"{asked_from['service']} refused Unshackle: its cookies may have expired. Update them in Services."
                             tell_failure(
                                 run,
                                 cause,

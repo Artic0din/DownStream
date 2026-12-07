@@ -1,112 +1,31 @@
-.badges, .prov { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); min-width: 0; }
-.badges:empty { display: none; }
-.sched-logo { position: relative; display: inline-flex; min-width: 0; max-width: 100%; align-items: center;
-  padding: 2px 5px; border-radius: var(--radius-inline); background: var(--well); color: var(--muted); font-size: var(--fs-footnote); overflow-wrap: break-word; }
-/* Keep a layout box for lazy loading without painting the image before it succeeds. */
-.sched-logo:not(.loaded) img { position: absolute; inset: 0; width: 1px; height: 1px; opacity: 0; }
-.sched-logo.loaded { background: var(--net-chip); }
-.sched-logo.loaded img { display: block; width: auto; max-width: 64px; height: 20px; object-fit: contain; }
-.prov .sched-logo.loaded { padding: 0; overflow: hidden; }
-.prov .sched-logo.loaded img { width: 24px; height: 24px; }
-.chip.nofr { color: var(--warn); font-size: var(--fs-footnote); }
-.icon-hide { display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 50%; background: none;
-  color: var(--muted); cursor: pointer; opacity: .8; }
-.icon-hide .ico { width: 17px; height: 17px; }
-@media (hover: hover) { .icon-hide:hover { color: var(--text); background: var(--bg); } }
-#d-hide { display: inline-flex; align-items: center; gap: 7px; }
-#d-hide .ico { width: 17px; height: 17px; }
-#d-hide[aria-pressed="false"] { color: var(--muted); } #d-hide[aria-pressed="false"] .long { text-decoration: line-through; }  /* hidden: struck through, with the closed eye */
-.cal-nav h3 { margin: 0; font-size: var(--fs-headline); font-variant-numeric: tabular-nums; }
-.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--sp-1); }
-@media (max-width: 363px) {
-  /* At 320px, seven 44px dates leave 12px for six gaps and two margins. */
-  .cal-grid { margin-inline: calc(3px - var(--sp-4)); column-gap: 1px; }
+/* The Schedule (#/schedule): its week pager, the airings by day, Next Sync beside them from 680px, the hidden sheet's rows */
+.weekbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); margin: calc(-1 * var(--s3)) 0 var(--s3); }
+.pager { display: flex; align-items: center; gap: var(--s1); }
+.pager .pg { min-width: 7.5em; text-align: center; font: 600 var(--t-sub)/1 var(--font); }
+.pager .icon-btn { width: 44px; height: 44px; } .pager .fwd { scale: -1 1; }
+.upnext { margin-bottom: var(--s2); }
+.upnext:has(.band) .status { color: color-mix(in oklch, var(--label) 86%, transparent); } .upnext:has(.band) .status .glyph { background: oklch(1 0 0 / 0.42); }
+.sched { display: grid; gap: 0 var(--s7); }
+.airs { display: grid; gap: var(--s4); }
+.air { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: var(--s3); align-items: center; min-width: 0; border-radius: var(--r-thumb); }
+.air:focus-visible { outline-offset: 4px; }
+.air .shot { position: relative; }
+.air .time { position: absolute; left: 6px; top: 6px; padding: 3px 7px; border-radius: 7px; background: oklch(0.16 0 0 / 0.78); color: oklch(1 0 0);
+  font: 700 var(--t-cap)/1.1 var(--font); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+.atext { min-width: 0; } .atext .t { font: 600 var(--t-sub)/1.3 var(--font); }
+.atext .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); } .ast { margin-top: var(--s1); }
+.air.dim img { opacity: 0.55; } .air.dim .t { color: var(--label-2); }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) { .air img { transition: scale var(--d2) var(--ease); } .air:hover img { scale: 1.04; } }
+.late .thumb { width: 72px; } .late .when { white-space: nowrap; }
+.late .s.warn { color: var(--warn); font-weight: 600; }
+@container main (min-width: 680px) {
+  .sched { grid-template-columns: minmax(0, 1fr) 264px; align-items: start; }
+  .sched > .sync { grid-area: 1 / 2; position: sticky; top: var(--s5); }
+  .airs { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--s5) var(--s4); }
+  .sync .late .thumb { width: 56px; }  /* keeps 136 px for the late row's text in the narrower column, as 72 px does at 280 */
+  .air { grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--s2); }  /* a taller neighbour moves no words */
 }
-.cal-head { font-size: var(--fs-footnote); color: var(--muted); font-weight: 600; padding: var(--sp-1) var(--sp-1-5); }
-.cal-cell { min-height: 108px; display: flex; flex-direction: column; gap: 3px; align-items: stretch; text-align: left;
-  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-tile); padding: var(--sp-1-5); cursor: pointer; overflow: hidden; }
-@media (hover: hover) { .cal-cell:hover { border-color: var(--field-line); } }
-.cal-cell.out { background: none; } .cal-cell.out .cal-date { color: var(--muted); }
-.cal-cell.today { border-color: var(--accent); }  /* today: the accent outline and date */
-.cal-cell.today .cal-date { color: var(--accent); font-weight: 700; }
-.cal-cell.picked { border-color: var(--accent); }  /* the day whose episodes are listed: selected */
-.cal-date { font-weight: 700; font-size: var(--fs-sub); }
-.cal-count { display: none; }
-.cal-eps { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.cal-ep { font-size: var(--fs-footnote); line-height: 1.3; padding: 1px 5px; border-radius: var(--radius-field); background: var(--bg); color: var(--muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cal-ep b { font-weight: 600; font-variant-numeric: tabular-nums; }
-.cal-ep.mine { background: var(--well); color: var(--text); }
-.cal-ep.more { background: none; }
-#cal-day { margin-top: var(--sp-3-5); }
-button.pill { font: inherit; } .toolbar .pill span { font-variant-numeric: tabular-nums; margin-left: -2px; }
-button.pill[aria-pressed="true"] { background: var(--accent-tint); border-color: var(--accent); color: var(--text); }  /* a filter that is on */
-.btn.add { color: var(--muted); background: transparent; border: 1px dashed var(--field-line); font-weight: 600; border-radius: var(--radius-pill); }
-.btn.add:focus-visible { color: var(--text); border-color: var(--text); border-style: solid; }
-@media (hover: hover) { .btn.add:hover { color: var(--text); border-color: var(--field-line-hover); border-style: solid; } }
-.sched-day { font-size: var(--fs-callout); color: var(--muted); margin: var(--sp-4) 0 var(--sp-1-5); font-weight: 600; }
-/* Schedule, refined: late episodes in one banner, a status on each episode of yours */
-.late-banner { margin-bottom: var(--sp-3); border: 1px solid var(--warn);
-  background: var(--warn-tint); border-radius: var(--radius-card); font-size: var(--fs-callout); }
-.late-banner summary { padding: var(--sp-3) var(--sp-4); color: var(--warn); font-weight: 600; cursor: pointer; }
-.late-banner summary b { font-weight: inherit; }  /* the count at the summary's weight, not a step bolder */
-.late-banner > p, #sched-missing { margin: 0 var(--sp-4) var(--sp-3); }
-.sched-st { display: inline-flex; align-items: center; gap: var(--sp-1-5); font-size: var(--fs-footnote); font-weight: 600; white-space: nowrap; padding: 3px 9px; border-radius: var(--radius-pill); }
-.sched-st i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-/* Week board: seven day columns from 1100px, as many as fit under that, one on a phone. Cards are episodes. */
-.board { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: var(--sp-2); align-items: start; }
-.board > :is(.loading, .failed) { grid-column: 1 / -1; justify-self: start; }
-@media (min-width: 1100px) { .board { grid-template-columns: var(--week-columns, repeat(7, minmax(0, 1fr))); } }
-.day { display: flex; flex-direction: column; gap: var(--sp-1-5); min-width: 0; }
-.day .sched-st { white-space: normal; }  /* a status wraps inside a narrow day column */
-.day-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-1-5); margin: 0; padding: 0 2px; font-size: var(--fs-body); }
-.day-h .num { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
-.day-h .rel { margin-left: auto; padding: 0 var(--sp-2); border-radius: var(--radius-pill); font-size: var(--fs-footnote); font-weight: 600; color: var(--text);
-  background: var(--well); }
-.day-h b { font-size: var(--fs-sub); text-transform: uppercase; letter-spacing: var(--ls-caps); color: var(--muted); }  /* the weekday: small capitals, today's in the accent */
-.day.today .day-h b { color: var(--accent); }
-.day .n { margin-top: -4px; padding: 0 2px; color: var(--muted); font-size: var(--fs-footnote); }
-.day-empty { margin: 0; padding: 0 2px var(--sp-1-5); color: var(--muted); font-size: var(--fs-footnote); }
-.sched-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--sp-2-5); }
-.sched-cards[hidden] { display: none; }
-.sched-card { display: flex; flex-direction: column; gap: var(--sp-1-5); min-width: 0; padding: var(--sp-2-5); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-tile); }
-.sched-card.mine { border-color: var(--line-strong); }
-.sched-card.other { background: none; }
-.sc-when .tm { font: 700 var(--fs-footnote) system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); font-variant-numeric: tabular-nums; }
-.sc-when .tm small { margin-inline-start: var(--sp-1); font-size: inherit; font-weight: 600; color: var(--text); }
-.sc-when .tm small.m { color: var(--muted); font-weight: 500; }
-.sc-main { display: flex; align-items: flex-start; gap: var(--sp-2); min-width: 0; }
-.board .sched-card { padding: 7px; gap: var(--sp-1); }
-.sched-card .thumb { flex: none; width: 30px; aspect-ratio: 2 / 3; border-radius: var(--radius-inline); object-fit: cover; background: var(--bg); }
-.sched-card .what { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
-.sched-card .what small { color: var(--muted); overflow-wrap: break-word; }
-.sched-card .finale-tag { margin: 3px 0 0; }
-.sc-open { padding: 0; border: 0; background: none; color: var(--text); font: inherit; font-weight: 600; text-align: start; overflow-wrap: break-word; cursor: pointer; }
-.board .sc-open { max-width: 100%; font-size: var(--fs-callout); line-height: 1.25; }
-@media (hover: hover) { .sc-open:hover { text-decoration: underline; } }
-.sc-open[aria-expanded="true"] { background: var(--accent-tint); color: var(--text); }
-.sc-foot { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--sp-1); }  /* a 44px Hide on touch: the badges centred on it, no gap above them */
-.sc-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 5px; min-width: 0; }
-.sc-foot .icon-hide { width: 28px; height: 28px; }
-.board .sc-foot :is(.sched-st, .svc) { padding-inline: 5px; }
-.board .sc-foot .icon-hide { width: 24px; height: 24px; }
-/* The service badge indicates management, not download status. */
-.sched-card .svc { padding: 3px 9px; border-radius: var(--radius-pill); background: var(--well); color: var(--text); font-size: var(--fs-footnote); font-weight: 700; letter-spacing: .02em; overflow-wrap: anywhere; }
-.icon-hide:focus-visible { opacity: 1; }
-@media (hover: hover) { .sched-card:hover .icon-hide { opacity: 1; } }
-/* Details: a popover by its card; the dialog on a phone shares the content */
-.sched-pop { position: fixed; z-index: 60; box-sizing: border-box; width: min(380px, calc(100vw - 16px)); overflow-y: auto; padding: var(--sp-3-5);
-  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius-card); box-shadow: var(--sh-lg); }
-.sched-pop[hidden] { display: none; }
-.sched-pop:focus-visible { outline: none; }  /* the container takes focus for its reader, it is not a control */
-.sd { display: grid; gap: var(--sp-2-5); }
-.sd-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); }
-.sd-head h2 { margin: 0; font-size: var(--fs-headline); overflow-wrap: anywhere; }
-.sd p { margin: 0; }
-.sd .facts { display: grid; gap: var(--sp-1); font-size: var(--fs-sub); color: var(--muted); }
-.sd .facts b { color: var(--text); font-weight: 600; }
-.sd .cmd summary { color: var(--muted); cursor: pointer; }
-.sd code { display: block; margin-top: var(--sp-1); font: var(--fs-footnote)/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--field-bg); border: 1px solid var(--line);
-  border-radius: var(--radius-field); padding: 9px 11px; color: var(--text); overflow-wrap: anywhere; }
-.sd .btns { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
-.last-sync { color: var(--muted); font-size: var(--fs-sub); }
+@container main (min-width: 760px) {
+  .sched { grid-template-columns: minmax(0, 1fr) 280px; } .airs { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .sync .late .thumb { width: 72px; }
+}
+@container app (min-width: 800px) { .pager .icon-btn { width: 36px; height: 36px; } }

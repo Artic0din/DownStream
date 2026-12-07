@@ -1,0 +1,280 @@
+"""A series' upgrades on its Detail and Episodes (#497): each state the design draws, at 390px and 1280px.
+
+Against the real server and its fakes: Harbor Lights on the 1080p ladder, its two files 720p (beta_harness.upgradable),
+E03 and E04 missing. A check of one series asks only it (POST /api/upgrades/check with series).
+"""
+
+import json
+import re
+
+from playwright.sync_api import Page, Route, expect
+
+from beta_harness import (
+    NOW,
+    SONARR_KEY,
+    SONARR_URL,
+    assert_accessible,
+    checked,
+    configured,
+    jobs_for,
+    on_screen,
+    upgradable,
+    wait_until,
+    with_files,
+)
+
+SLOW = 5_000  # a running check is read again every 1.5 s
+BETTER = "720p AVC SDR → 1080p AVC SDR"
+SETTLED = (
+    "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+)
+BUSY = "A check of Sonarr is running: The Long Field. Try again once it ends."
+
+
+def opened(
+    downstream,
+    tmp_path,
+    page: Page,
+    where: str = "",
+    config: dict | None = None,
+    before=None,
+):
+    server = downstream(config or upgradable(tmp_path))
+    server.web.UPGRADE_PAUSE = 0
+    server.log_in(page)
+    if before:
+        before(server)
+    with page.expect_response(
+        re.compile(r"/api/upgrades\?tvdb=900001")
+    ):  # its upgrades read: what is drawn is final
+        page.goto(f"{server.url}/#/series/900001{where}")
+    expect(
+        page.get_by_role("heading", name=re.compile("^(Missing|Season 1)"))
+    ).to_be_visible()
+    return server
+
+
+def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen)
+    check = screen.get_by_role("button", name="Check for Upgrades")
+    expect(check).to_be_visible()  # never checked
+    assert_accessible(screen)
+    with screen.expect_request(re.compile(r"/api/upgrades/check$")) as asked:
+        check.click()
+    assert asked.value.post_data_json == {"series": [900001]}  # this series only
+    found = screen.get_by_role("link", name="2 Upgrades")
+    expect(found).to_be_visible(timeout=SLOW)
+    expect(screen.locator("#live")).to_have_text("2 upgrades found")
+    assert_accessible(screen)
+    found.click()
+    expect(screen.get_by_role("heading", name="Episodes", exact=True)).to_be_visible()
+    expect(on_screen(screen, BETTER)).to_have_count(
+        2
+    )  # an episode whose file can be bettered says so
+    expect(
+        screen.get_by_role("button", name="Select Upgrades, Season 1")
+    ).to_be_visible()
+    expect(
+        screen.get_by_role("button", name="Select Missing, Season 1")
+    ).to_be_visible()
+    assert_accessible(screen)
+    screen.emulate_media(color_scheme="dark")
+    assert_accessible(screen)
+
+
+def test_episodes_download_a_mixed_selection_each_the_right_way(
+    downstream, tmp_path, screen
+):
+    server = opened(
+        downstream,
+        tmp_path,
+        screen,
+        "/episodes",
+        before=lambda server: (
+            checked(server, screen),
+            screen.route(re.compile(r"/api/upgrades\?tvdb="), with_files),
+        ),
+    )
+    asked = []
+    screen.on(
+        "request",
+        lambda r: (
+            asked.append(r.post_data_json) if r.url.endswith("/api/download") else None
+        ),
+    )
+    screen.get_by_role("button", name="Select Upgrades, Season 1").click()
+    expect(
+        screen.get_by_role("button", name="Deselect Upgrades, Season 1")
+    ).to_be_visible()
+    screen.get_by_role("checkbox", name=re.compile("S01E03")).check()
+    bar = screen.get_by_role("toolbar", name="Selection")
+    expect(bar.get_by_role("status")).to_have_text("3 Selected")
+    screen.wait_for_function(
+        SETTLED
+    )  # Download's fill eased in: scanned mid-way, its contrast is the animation's
+    assert_accessible(screen)
+    bar.get_by_role("button", name="Download").click()
+    expect(screen.locator("#live")).to_have_text("3 episodes queued")
+    # the missing one beside nothing; the upgrades replacing their files, each the file its find was for (#535)
+    assert asked == [
+        {"episodeIds": [1003]},
+        {
+            "episodeIds": [1001, 1002],
+            "replace": True,
+            "episodeFileIds": {"1001": 1501, "1002": 1502},
+        },
+    ]
+    expect(screen.get_by_role("checkbox", name=re.compile("S01E0[123]"))).to_have_count(
+        0
+    )  # queued: no longer to pick
+    wait_until(lambda: jobs_for(server, "S01E03"), 15)
+
+
+def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, screen):
+    server = opened(
+        downstream,
+        tmp_path,
+        screen,
+        before=lambda server: server.web.upgrade_scan.update(
+            running=True, done=1, total=2, series="Harbor Lights"
+        ),
+    )
+    expect(on_screen(screen, "Checking for Upgrades")).to_be_visible()
+    assert_accessible(screen)
+    screen.emulate_media(color_scheme="dark")
+    assert_accessible(screen)
+    screen.get_by_role("button", name="Stop", exact=True).click()
+    expect(on_screen(screen, "Stopping")).to_be_visible(timeout=SLOW)
+    assert (
+        server.web.upgrade_scan["stop"] is True
+    )  # asked of the server; the check's own loop is not run here
+    server.web.upgrade_scan.update(running=False, series="")
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible(
+        timeout=SLOW
+    )  # stopped before it reached it
+
+
+def test_checked_with_none_found_shows_nothing(downstream, tmp_path, screen):
+    def none_found(server):
+        server.web.upgrades_file().write_text(
+            json.dumps(
+                {
+                    "checked": NOW.isoformat(),
+                    "items": [],
+                    "series_checked": {"900001": NOW.isoformat()},
+                }
+            )
+        )
+
+    opened(downstream, tmp_path, screen, before=none_found)
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    expect(
+        screen.locator("main").get_by_role("link", name=re.compile("Upgrade"))
+    ).to_have_count(0)
+    assert_accessible(screen)
+
+
+def test_a_series_with_no_ladder_or_upgrades_off_offers_no_check(
+    downstream, tmp_path, screen
+):
+    opened(
+        downstream, tmp_path, screen, config=configured(tmp_path)
+    )  # no ladder anywhere
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    assert_accessible(screen)
+    config = upgradable(tmp_path)
+    config["series"][900001]["skip_upgrades"] = True
+    opened(downstream, tmp_path, screen, config=config)
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    config = upgradable(tmp_path)
+    config["series"][900001]["ladder"] = (
+        "off"  # off for the series, over Settings' 1080p
+    )
+    opened(downstream, tmp_path, screen, config=config)
+    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+
+
+def test_a_series_in_another_sonarr_follows_its_ladder(downstream, tmp_path, page):
+    def only_there(ladder: str):
+        def answer(
+            route: Route,
+        ):  # as /api/state lists a series only another Sonarr has
+            state = route.fetch().json()
+            next(s for s in state["series"] if s["tvdbId"] == 900001)["id"] = None
+            state["sonarrs_of"]["900001"] = [
+                {
+                    "name": "sonarr-4k",
+                    "url": SONARR_URL,
+                    "slug": "harbor-lights",
+                    "missing": 2,
+                    "id": 1,
+                    "monitored": True,
+                }
+            ]
+            route.fulfill(json=state)
+
+        config = upgradable(tmp_path)
+        config["settings"]["sonarrs"] = [
+            {
+                "name": "sonarr-4k",
+                "url": SONARR_URL,
+                "api_key": SONARR_KEY,
+                "quality_ladder": ladder,
+            }
+        ]
+        return config, lambda server: page.route(re.compile(r"/api/state$"), answer)
+
+    config, before = only_there("")  # no ladder chosen for it: a check would be refused
+    opened(downstream, tmp_path, page, config=config, before=before)
+    expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+    config, before = only_there("1080p")
+    page.unroute(re.compile(r"/api/state$"))
+    opened(downstream, tmp_path, page, config=config, before=before)
+    with page.expect_request(re.compile(r"/api/upgrades/check$")) as asked:
+        page.get_by_role("button", name="Check for Upgrades").click()
+    assert asked.value.post_data_json == {"series": [900001], "sonarr": "sonarr-4k"}
+
+
+def test_a_check_refused_says_why_under_missing(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen)
+    screen.route(
+        re.compile(r"/api/upgrades/check$"),
+        lambda route: route.fulfill(status=409, body=BUSY, content_type="text/plain"),
+    )
+    screen.get_by_role("button", name="Check for Upgrades").click()
+    expect(on_screen(screen, BUSY)).to_be_visible()
+    expect(
+        screen.get_by_role("button", name="Check for Upgrades")
+    ).to_be_visible()  # to try again
+
+
+def test_another_sonarrs_check_of_the_same_title_is_not_shown(
+    downstream, tmp_path, page
+):
+    server = opened(
+        downstream,
+        tmp_path,
+        page,
+        before=lambda server: server.web.upgrade_scan.update(
+            running=True, series="Harbor Lights", sonarr="4K"
+        ),
+    )
+    expect(
+        page.get_by_role("button", name="Check for Upgrades")
+    ).to_be_visible()  # its own Stop would stop the other Sonarr's
+    expect(on_screen(page, "Checking for Upgrades")).to_have_count(0)
+    server.web.upgrade_scan.update(running=False, series="", sonarr="")
+
+
+def test_a_full_check_with_nothing_to_better_counts_as_checked(
+    downstream, tmp_path, page
+):
+    def full(
+        server,
+    ):  # a full check that listed no file of it: every file on its ladder's best step
+        server.web.upgrades_file().write_text(
+            json.dumps({"checked": NOW.isoformat(), "items": [], "scanned": []})
+        )
+
+    opened(downstream, tmp_path, page, before=full)
+    expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)

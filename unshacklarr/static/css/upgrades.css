@@ -1,0 +1,32 @@
+/* ---------- Upgrades ---------- */
+.stamp { margin: calc(-1 * var(--s3)) 0 var(--s5); } .stamp + .stamp { margin-top: 0; }
+/* A check going on, under the title bar */
+.scan { max-width: 520px; margin-bottom: var(--s5); }
+.scan-t { display: flex; justify-content: space-between; align-items: center; gap: var(--s3); }
+/* A series' finds under its art; without art, a quiet header in the page's own colours */
+.scards { display: grid; gap: var(--s5); align-items: start; }
+.scard { border-radius: var(--r-group); overflow: hidden; background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); }
+.sc-h { min-height: 104px; display: flex; align-items: flex-end; }
+.sc-art { position: absolute; inset: 0; z-index: -1; } .sc-art img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 30%; }
+.sc-art::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(to right, oklch(0 0 0 / 0.84), oklch(0 0 0 / 0.35) 62%, oklch(0 0 0 / 0.1)), linear-gradient(to top, oklch(0 0 0 / 0.5), transparent 70%); }
+.sc-h .amb::after { display: none; }
+.sc-in { position: relative; flex: 1; display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s3); padding: var(--s5) var(--s4) var(--s3); min-width: 0; }
+.sc-name { min-width: 0; text-shadow: 0 1px 12px oklch(0 0 0 / 0.6); }
+.sc-t { display: flex; } .sc-t .tt { font-size: var(--t-title3); }
+.sc-t img { max-width: min(220px, 100%); max-height: 46px; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px oklch(0 0 0 / 0.5)); }
+.sc-n { margin-top: var(--s1); font: 600 var(--t-foot)/1.3 var(--font); color: color-mix(in oklch, var(--label) 80%, transparent); }
+.sc-in .btn { flex: none; }
+.stage .sc-in .btn { background: oklch(0.18 0 0 / 0.5); color: oklch(1 0 0); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
+@media (hover: hover) { .stage .sc-in .btn:not(:disabled):hover { background: oklch(0.16 0 0 / 0.78); } }
+.sc-h.noart { min-height: 0; background: var(--surface-2); border-bottom: 0.5px solid var(--sep); }
+.sc-h.noart .sc-in { align-items: center; padding: var(--s3) var(--s4); } .sc-h.noart .sc-name { flex: 1; text-shadow: none; }
+.sc-h.noart .sc-t .tt { font-size: var(--t-body); color: var(--label); } .sc-h.noart .sc-n { margin-top: 2px; color: var(--label-2); } .sc-ph { width: 36px; }
+.sc-rows > .cell + .cell::before { content: ""; position: absolute; top: 0; left: 56px; right: 0; height: 0.5px; background: var(--sep); }
+.pickrow { align-items: start; } .pickrow > :is(.tick, .tick-ph) { margin-top: 1px; } .tick-ph { width: 24px; }
+.pickrow .t { font: 600 var(--t-sub)/1.3 var(--font); } .pickrow .trail { align-self: center; }
+.pickrow .up { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; font: 600 var(--t-foot)/1.35 var(--font); }
+.pickrow .up .ic { flex: none; width: 14px; height: 14px; margin-top: 1px; stroke-width: 2.4; } .pickrow .up span { min-width: 0; overflow-wrap: anywhere; }
+@container main (min-width: 760px) {
+  .scards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .sc-h { min-height: 128px; } .sc-t img { max-height: 56px; }
+}

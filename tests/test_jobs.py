@@ -1697,6 +1697,107 @@ def test_review_explicit_pause_survives_running_child(store: jobs.JobStore) -> N
     assert "paused_job_ids" not in json.loads(store.path.read_bytes())
 
 
+def test_a_job_that_paused_itself_keeps_why_until_resumed(store: jobs.JobStore) -> None:
+    store.admit(
+        replace(REQUEST, items=(ITEM, jobs.episode_item(None, 4))), job_id=BATCH
+    )
+    store.start_child_attempt(BATCH, ITEM.id, "attempt")
+    paused = store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
+    assert (paused.state, paused.pause_reason) == ("paused", SHARED_FAILURE)
+    assert json.loads(store.path.read_bytes())["jobs"][0]["pause_reason"] == {
+        "scope": "shared",
+        "code": "storage",
+    }
+    retried = store.retry_items(
+        BATCH, [ITEM.id]
+    )  # Retry before Resume: the failure that paused it is cleared
+    assert (retried.state, retried.children[0].failure, retried.pause_reason) == (
+        "paused",
+        None,
+        SHARED_FAILURE,
+    )
+    assert (
+        store.set_job_paused(BATCH, True).pause_reason == SHARED_FAILURE
+    )  # paused already: still why
+    assert jobs.JobStore(store.path).get_job(BATCH).pause_reason == SHARED_FAILURE
+    resumed = store.set_job_paused(BATCH, False)
+    assert (resumed.state, resumed.pause_reason) == ("waiting", None)
+    assert "pause_reason" not in json.loads(store.path.read_bytes())["jobs"][0]
+    assert store.set_job_paused(BATCH, True).pause_reason is None  # by hand
+    assert store.set_job_paused(
+        BATCH, True, reason=jobs.FailureClassification("shared", "proxy")
+    ).pause_reason == jobs.FailureClassification(
+        "shared", "proxy"
+    )  # the proxy failed on every try
+
+
+def test_a_job_that_paused_itself_says_why_after_a_later_episode_ran_first(
+    store: jobs.JobStore,
+) -> None:
+    second = jobs.episode_item(None, 4)
+    store.admit(
+        replace(REQUEST, items=(ITEM, second, jobs.episode_item(None, 5))), job_id=BATCH
+    )
+    store.start_child_attempt(BATCH, ITEM.id, "attempt-1")
+    store.fail_child(BATCH, ITEM.id, jobs.FailureClassification("child", "manifest"))
+    store.start_child_attempt(BATCH, second.id, "attempt-2")
+    store.complete_child(BATCH, second.id)
+    store.retry_items(BATCH, [ITEM.id])
+    store.start_child_attempt(BATCH, ITEM.id, "attempt-3")
+    paused = store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
+    assert (paused.state, paused.pause_reason) == ("paused", SHARED_FAILURE)
+
+
+def test_resume_all_takes_why_away(store: jobs.JobStore) -> None:
+    store.admit(
+        replace(REQUEST, items=(ITEM, jobs.episode_item(None, 4))), job_id=BATCH
+    )
+    store.start_child_attempt(BATCH, ITEM.id, "attempt")
+    store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
+    store.pause_all()
+    assert store.get_job(BATCH).pause_reason == SHARED_FAILURE
+    store.resume_all()
+    assert (store.get_job(BATCH).state, store.get_job(BATCH).pause_reason) == (
+        "waiting",
+        None,
+    )
+
+
+def test_a_job_that_ended_keeps_no_why(store: jobs.JobStore) -> None:
+    second = jobs.episode_item(None, 4)
+    store.admit(replace(REQUEST, items=(ITEM, second)), job_id=BATCH)
+    store.start_child_attempt(BATCH, ITEM.id, "attempt")
+    store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
+    ended = store.cancel_child(
+        BATCH, second.id
+    )  # its last waiting episode: the job fails
+    assert (ended.state, ended.pause_reason) == ("failed", None)
+    assert "pause_reason" not in json.loads(store.path.read_bytes())["jobs"][0]
+    assert store.retry_items(BATCH, [ITEM.id]).state == "waiting"
+    assert [(job.state, job.pause_reason) for job in store.pause_all()] == [
+        ("paused", None)
+    ]  # by hand, not the old failure
+
+
+def test_a_paused_job_written_before_pause_reasons_loads_without_one(
+    store: jobs.JobStore,
+) -> None:
+    store.admit(REQUEST, job_id=BATCH)
+    document = json.loads(store.path.read_bytes())
+    assert "pause_reason" not in document["jobs"][0]
+    document["jobs"][0]["state"] = "paused"
+    document["paused_job_ids"] = [BATCH]
+    store.path.write_text(json.dumps(document))
+    job = jobs.JobStore(store.path).get_job(BATCH)
+    assert (job.state, job.pause_reason) == ("paused", None)
+    assert (
+        jobs.DownstreamJob.from_dict(
+            replace(job, pause_reason=SHARED_FAILURE).to_dict()
+        ).pause_reason
+        == SHARED_FAILURE
+    )
+
+
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory sync")
 @pytest.mark.parametrize(
     ("operation", "fallback"),

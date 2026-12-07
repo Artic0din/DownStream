@@ -1,0 +1,32 @@
+/* Stats (#461), loaded with its screen: stats.js */
+.kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--sep); }
+.kpis > .kpi { padding: var(--s4); border-radius: 0; background: var(--surface); }  /* a grid, not a list: no first and last row corners */
+.kpis .kpi:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.kpi .v { font: 700 var(--t-title1)/1.1 var(--font); letter-spacing: -0.02em; }
+.kpi .l { margin-top: var(--s1); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
+.tblw { position: relative; overflow-x: auto; }  /* holds the visually hidden column labels, or they widen the page */
+.tbl { width: 100%; border-collapse: collapse; font-size: var(--t-sub); }
+.tbl :is(th, td) { padding: 11px var(--s4); text-align: end; white-space: nowrap; }
+.tbl :is(th, td):first-child { text-align: start; }
+.tbl thead th { font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); vertical-align: bottom; }
+.tbl tbody tr { border-top: 0.5px solid var(--sep); }
+.tbl tbody th { font-weight: 600; }
+[aria-labelledby="st-s"] tbody th { white-space: normal; overflow-wrap: anywhere; }  /* a long service name wraps, not the numbers */
+.kpi .v.bad, .tbl .bad { color: var(--bad); } .tbl .bad { font-weight: 600; }
+.tbl .z { color: var(--label-2); }
+.tbl .barc { width: 46%; padding-inline: var(--s2); }
+.tbl th .sbar { display: none; }
+.sbar { display: flex; gap: 2px; width: max(var(--w), 3px); height: 10px; }
+.sbar i { min-width: 3px; border-radius: 3px; }
+.sbar .ok, .sw.ok { background: var(--label); } .sbar .bad, .sw.bad { background: var(--bad); } .sbar .warn, .sw.warn { background: var(--label-3); }
+.sw { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; vertical-align: 1px; }
+.hk { white-space: nowrap; }
+/* A phone: the week's bar under its date, where the width is, and the service's last three columns left out */
+@container main (width < 560px) {
+  .wide-col, .tbl .barc { display: none; }
+  .tbl thead th { font-size: var(--t-cap); }
+  .tbl :is(th, td) { padding-inline: var(--s3); } .tbl :is(th, td):not(:first-child) { padding-inline: var(--s2); }
+  .tbl th .sbar { display: flex; margin-top: 6px; }
+  .tbl tbody th { width: 100%; }
+}
+@container main (min-width: 820px) { .kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); } .kpis .kpi:last-child:nth-child(odd) { grid-column: auto; } }

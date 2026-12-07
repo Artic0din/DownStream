@@ -164,7 +164,7 @@ PROXY_REFUSED = re.compile(
 )
 PROXY_HINT = (
     "Unshackle 6 doesn't let DownStream use its proxies (a country code such as au, or a provider): "
-    "allow it in Settings › Connections › Unshackle"
+    "allow it in Services"
 )
 
 
@@ -207,7 +207,7 @@ def unshackle_python(command: str) -> tuple[str, Path]:
     if not found:
         raise UnshackleError(
             f"The {command or 'unshackle'!r} command was not found. Install Unshackle, "
-            "or give the full path to its command in Settings › Connections › Unshackle."
+            "or give the full path to its command in Settings › Unshackle."
         )
     script = Path(found).resolve()
     venv = script.parent.parent
@@ -232,7 +232,7 @@ def unshackle_python(command: str) -> tuple[str, Path]:
         if (script.parent / name).exists():
             return str(script.parent / name), folder
     raise UnshackleError(
-        f"Could not tell which Python runs {script}. Check the Unshackle command in Settings › Connections › Unshackle, then try again."
+        f"Could not tell which Python runs {script}. Check the Unshackle command in Settings › Unshackle, then try again."
     )
 
 
@@ -416,7 +416,7 @@ class Local:
                 ) from e
             except OSError as e:
                 raise UnshackleError(
-                    f"Could not ask Unshackle where its files are with {python} ({no_credentials(e)}). Check the Unshackle command in Settings › Connections › Unshackle, then try again."
+                    f"Could not ask Unshackle where its files are with {python} ({no_credentials(e)}). Check the Unshackle command in Settings › Unshackle, then try again."
                 ) from e
             lines = out.stdout.rstrip("\n").split("\n")[
                 -6:
@@ -564,7 +564,7 @@ class Unshackle:
             url = str(self.settings.get("unshackle_url") or "").rstrip("/")
             if not url:
                 raise UnshackleError(
-                    "Set the address of unshackle serve in Settings › Connections › Unshackle"
+                    "Set the address of unshackle serve in Settings › Unshackle"
                 )
             key = str(self.settings.get("unshackle_api_key") or "")
             if (
@@ -610,14 +610,14 @@ class Unshackle:
                 raise UnshackleError(
                     no_credentials(
                         f"{url} redirects to {host}{to.path[: -len(path)]}: use that address "
-                        "for unshackle serve in Settings › Connections › Unshackle"
+                        "for unshackle serve in Settings › Unshackle"
                     )
                 )
             # another route: no address can be told from it, so none is offered as the one to type
             raise UnshackleError(
                 no_credentials(
                     f"{url} redirects to {host + to.path if host else 'another address'}, "
-                    "which is not unshackle serve's: check its address in Settings › Connections › Unshackle"
+                    "which is not unshackle serve's: check its address in Settings › Unshackle"
                 )
             )
         if (
@@ -644,7 +644,7 @@ class Unshackle:
                         f"{message}. Check this service's sign-in/session in Unshackle."
                     )
                 else:
-                    message = "Unshackle rejected the internal API key. Check the server API key in Settings › Connections › Unshackle."
+                    message = "Unshackle rejected the internal API key. Check the server API key in Settings › Unshackle."
             if (
                 not provider_auth_failed and "requested CDM is not permitted" in message
             ):  # --cdm, Unshackle 6: the operator's opt-in

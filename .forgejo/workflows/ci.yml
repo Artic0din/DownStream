@@ -1,7 +1,8 @@
 # Tests on every push; on main, the image too, pushed to this Forgejo's container registry as
 # <server>/<owner>/downstream:latest and :<commit> (and the same under <owner>/unshacklarr, the name
 # before the rename). A version tag (v0.2.0) puts :0.2.0 on the image
-# main built for that commit (tools/ci/retag.sh), built only if there is none.
+# main built for that commit (tools/ci/retag.sh), built only if there is none. The beta UI's branch
+# (feat/beta-ui-rebuild) is pushed as :beta and :<commit>, never :latest.
 # The push needs a REGISTRY_TOKEN secret: a Forgejo token with the write:package scope.
 name: CI
 on:
@@ -20,6 +21,9 @@ jobs:
           echo "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee  /tmp/uv.tgz" | sha256sum -c -
           tar xzf /tmp/uv.tgz -C /tmp && export PATH="/tmp/uv-x86_64-unknown-linux-gnu:$PATH"
           uv sync --locked --group test
+          # the beta UI's browser tests: Chromium at the version uv.lock's Playwright pins, its system libraries
+          # from the image's apt (the job's container runs as root, so no sudo is needed)
+          uv run --group test playwright install --with-deps chromium
           uvx ruff@0.17.6 check --select F,RUF100 .
           uvx ruff@0.17.6 format --check .
           TZ=Europe/Paris uv run --group test pytest -q
@@ -27,7 +31,7 @@ jobs:
   image:
     needs: test
     # Frozen during Artic0din/DownStream consolidation (DownStream#54)
-    if: false && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: false && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/beta-ui-rebuild' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: docker
     env:
       REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -35,6 +39,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Build and push
         run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) tags="${GITHUB_REF#refs/tags/v}" ;;  # a release: its version only
+            refs/heads/feat/beta-ui-rebuild) tags="beta ${GITHUB_SHA::12}" ;;  # the beta UI: never :latest
+            refs/heads/main) tags="latest ${GITHUB_SHA::12}" ;;
+            *) echo "No image tags for $GITHUB_REF" >&2; exit 1 ;;  # the job's `if` ignores case
+          esac
           if [ -z "$REGISTRY_TOKEN" ]; then echo "No REGISTRY_TOKEN secret: the image is not built"; exit 0; fi
           host="${GITHUB_SERVER_URL#https://}"; host="${host%/}"
           owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
@@ -51,9 +61,5 @@ jobs:
           docker=/tmp/docker/docker
           images="$host/$owner/downstream $host/$owner/unshacklarr"  # one image under both names: the old one for installs from before the rename
           echo "$REGISTRY_TOKEN" | $docker login "$host" -u "$GITHUB_ACTOR" --password-stdin
-          case "$GITHUB_REF" in
-            refs/tags/v*) tags="${GITHUB_REF#refs/tags/v}" ;;  # a release: its version only
-            *) tags="latest ${GITHUB_SHA::12}" ;;
-          esac
           $docker build --pull --build-arg SOURCE_REVISION="$GITHUB_SHA" $(for i in $images; do for t in $tags; do printf -- '-t %s:%s ' "$i" "$t"; done; done) .  # --pull: the base image's fixes too
           for i in $images; do for t in $tags; do $docker push "$i:$t"; done; done

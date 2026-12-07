@@ -1296,7 +1296,7 @@ def test_http_context_does_not_turn_a_server_permission_failure_into_a_login_fai
         "Unshackle: HTTP 403: Unshackle refuses to pick the requested CDM"
     )
     assert not login_failure(
-        "Unshackle: HTTP 401: Unshackle rejected the internal API key. Check Settings › Connections › Unshackle."
+        "Unshackle: HTTP 401: Unshackle rejected the internal API key. Check Settings › Unshackle."
     )
     assert login_failure("HAYU through Unshackle: HTTP 403: Forbidden")
     assert login_failure(
@@ -2197,8 +2197,9 @@ def test_a_login_failure_points_to_the_cookies(tmp_path, monkeypatch):
     [message] = discord_messages()
     assert (
         "Sign-in failed on RTLP: Show S02E05" in message
-        and "Settings › Services & Devices › Services" in message
+        and "Update them in Services." in message
     )
+    assert "Services & Devices" not in message
     [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
     assert (
         "auth_failures" not in card
@@ -5773,6 +5774,51 @@ def test_an_offset_before_the_first_episode_asks_for_none_and_a_schedule_dates_o
     assert len(set(sync.broadcast_dates(plan, eps).values())) == 1
 
 
+@responses.activate
+def test_an_episode_picked_by_hand_that_an_offset_puts_before_the_first_ends_in_a_card(
+    tmp_path, monkeypatch
+):
+    sync = load(tmp_path, monkeypatch)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        config.read_text().replace("since:", "episode_offset: -1, since:")
+    )
+    responses.get(f"{SONARR}/api/v5/episode", json=[episode(111, 1, 1)])
+    calls = []
+    use_tools(monkeypatch, sync, fake_tools(calls, lambda out, wanted: out.mkdir(), {}))
+    sync.main([101])
+    assert not calls  # nothing asked of the service
+    card = json.loads(
+        next((tmp_path / "runs").glob("*.json")).read_text()
+    )  # what Activity and Catch-Up (#509) learn it by
+    assert (card["episodeId"], card["outcome"], bool(card["ended"])) == (
+        101,
+        "failed",
+        True,
+    )
+
+
+@responses.activate
+def test_a_release_check_that_an_offset_puts_before_the_first_episode_leaves_no_card(
+    tmp_path, monkeypatch
+):
+    sync = load(tmp_path, monkeypatch)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        config.read_text().replace("since:", "episode_offset: -1, since:")
+    )
+    responses.get(f"{SONARR}/api/v5/episode", json=[episode(111, 1, 1)])
+    calls = []
+    use_tools(monkeypatch, sync, fake_tools(calls, lambda out, wanted: out.mkdir(), {}))
+    sync.main(
+        [101], kind="burst"
+    )  # the release watch's own pick (web.py): nobody asked, so no failure to show
+    assert not calls
+    assert not list(
+        (tmp_path / "runs").glob("*.json")
+    )  # a failed burst card would stop the window's checks (web.burst_failed)
+
+
 def test_a_link_planted_in_the_downloads_folder_is_never_written_through(
     tmp_path, monkeypatch
 ):
@@ -7202,43 +7248,14 @@ def test_a_track_at_a_standard_height_keeps_that_class_however_wide_it_is(
     assert sync.eq_height({"width": 2160, "height": 1080}) == 1080  # 2:1 at full height
 
 
-def test_the_page_classes_tracks_as_the_server_does(tmp_path, monkeypatch):
-    if not shutil.which("node"):
-        pytest.skip("node is not installed")
-    sync = load(tmp_path, monkeypatch)
-    src = (
-        Path(__file__).parents[1] / "unshacklarr" / "static" / "js" / "quality.js"
-    ).read_text()
-    code = re.search(
-        r"^const HEIGHTS = .*?^const eqHeight = (?:[^\n]*;$|.*?^\};$)", src, re.M | re.S
-    ).group(0)  # the page's copy
-    sizes = [
-        (1998, 1080),
-        (4096, 2160),
-        (4096, 1440),
-        (2160, 1080),
-        (1920, 800),
-        (1920, 960),
-        (1918, 802),
-        (3840, 1920),
-        (1280, 534),
-        (1280, 720),
-        (1920, 1080),
-        (1000, 1000),
-    ]
-    run = subprocess.run(
-        [
-            "node",
-            "-e",
-            code
-            + f"\nconsole.log(JSON.stringify({json.dumps(sizes)}.map(([width, height]) => eqHeight({{width, height}}))))",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert run.returncode == 0, run.stderr
-    assert json.loads(run.stdout) == [
-        sync.eq_height({"width": w, "height": h}) for w, h in sizes
+def test_the_server_names_the_unit_of_each_part_of_a_duration():
+    from unshacklarr import sync
+
+    assert [sync.human_time(s) for s in (25, 144, 3900, 7199)] == [
+        "25 s",
+        "2 min 24 s",
+        "1 h 05 min",
+        "1 h 59 min",
     ]
 
 
@@ -11743,7 +11760,9 @@ def test_a_job_pauses_when_its_proxy_keeps_failing(tmp_path, monkeypatch):
         sync, "notify", lambda settings, level, title, message, **k: said.append(title)
     )
     monkeypatch.setattr(
-        sync, "pause_job", lambda batch, pause: paused.append((batch, pause))
+        sync,
+        "pause_job",
+        lambda batch, pause, reason=None: paused.append((batch, pause, reason)),
     )  # not a real pause: the test would wait
     sync.sync(
         sync.read_file(),
@@ -11752,11 +11771,11 @@ def test_a_job_pauses_when_its_proxy_keeps_failing(tmp_path, monkeypatch):
         manual=True,
         kind="manual",
     )
-    assert (
-        paused
-        and paused[0][1] is True
-        and any("Job paused: the proxy failed" in t for t in said)
+    assert paused and paused[0][1:] == (
+        True,
+        sync.jobs.FailureClassification("shared", "proxy"),
     )
+    assert any("Job paused: the proxy failed" in t for t in said)
 
 
 def test_a_video_track_says_its_codec(tmp_path, monkeypatch):
@@ -15094,3 +15113,404 @@ def test_direct_remaining_child_waits_for_slot(tmp_path, monkeypatch, restart):
         ("second",),
     ]
     assert store.get_job(batch).state == "completed"
+
+
+def test_notifications_are_in_english_whatever_language_was_chosen_before():
+    from unshacklarr import i18n
+
+    i18n.catalog.cache_clear()
+    assert i18n.languages() == ["en"]
+    message = "Downloaded: Silo S02E03\nImported by Sonarr."
+    assert (
+        i18n.tr_lines(message, "fr") == message
+        and i18n.tr_lines(message, "en") == message
+    )
+
+
+# English is the only language shipped, but i18n.py still reads a catalog put in its folder: the tests below give it one
+def test_the_server_translates_a_notification(tmp_path, monkeypatch):
+    from unshacklarr import i18n
+
+    (tmp_path / "fr.json").write_text(
+        json.dumps(
+            {
+                "Downloaded: {0}": "Téléchargé: {0}",
+                "Imported by Sonarr.": "Importé par Sonarr.",
+                "{0} failed": "{0} en échec",
+                "3 parts": "3 parties",
+            }
+        )
+    )
+    monkeypatch.setattr(i18n, "FOLDER", tmp_path)
+    i18n.catalog.cache_clear()
+    assert (
+        i18n.tr_lines("Downloaded: Silo S02E03\nImported by Sonarr.", "fr")
+        == "Téléchargé: Silo S02E03\nImporté par Sonarr."
+    )
+    assert (
+        i18n.tr("3 parts failed", "fr") == "3 parties en échec"
+    )  # what fills {0} is translated too
+    assert (
+        i18n.tr("Something else", "fr") == "Something else"
+        and i18n.tr("Downloaded: x", "en") == "Downloaded: x"
+    )
+    i18n.catalog.cache_clear()
+
+
+def test_a_short_template_does_not_swallow_a_sentence(tmp_path, monkeypatch):
+    from unshacklarr import i18n
+
+    (tmp_path / "fr.json").write_text(
+        json.dumps({"{0} ago": "il y a {0}", "{0} of {1}": "{0} sur {1}"})
+    )
+    monkeypatch.setattr(i18n, "FOLDER", tmp_path)
+    i18n.catalog.cache_clear()
+    assert (
+        i18n.tr("5 min ago", "fr") == "il y a 5 min"
+        and i18n.tr("3 of 6", "fr") == "3 sur 6"
+    )
+    long = "A download of this episode already waits in the downloads folder"
+    assert i18n.tr(long, "fr") == long and i18n.tr(
+        "Device certificate revoked (0x8004C065), tested 59 min ago", "fr"
+    ).endswith("ago")
+    i18n.catalog.cache_clear()
+
+
+def test_a_hostile_line_cannot_make_translation_slow(tmp_path, monkeypatch):
+    import time
+    from unshacklarr import i18n
+
+    (tmp_path / "fr.json").write_text(
+        json.dumps(
+            {
+                "Seen {0} on {1} at {2} for {3} in {4} by {5}.": "Vu {0} sur {1} à {2} pour {3} dans {4} par {5}."
+            }
+        )
+    )
+    monkeypatch.setattr(i18n, "FOLDER", tmp_path)
+    i18n.catalog.cache_clear()
+    line = (
+        "Seen " + " on at for in by" * 10_000 + " x" * 50_000
+    )  # every piece there, many times, but not the final "."
+    start = time.monotonic()
+    assert i18n.tr(line, "fr") == line
+    assert time.monotonic() - start < 1  # a regular expression took minutes on this
+    assert (
+        i18n.tr("Seen it on M6 at 9 for me in Paris by bus.", "fr")
+        == "Vu it sur M6 à 9 pour me dans Paris par bus."
+    )
+    i18n.catalog.cache_clear()
+
+
+def test_translations_load_where_the_system_encoding_is_not_utf8(tmp_path, monkeypatch):
+    # Windows before Python 3.15 reads a file as cp1252 unless told otherwise; a catalog is UTF-8
+    import pathlib
+    from unshacklarr import i18n
+
+    (tmp_path / "ja.json").write_text(
+        json.dumps({"Downloaded: {0}": "東京でダウンロード: {0}"}, ensure_ascii=False),
+        encoding="utf8",
+    )
+    read_text = pathlib.Path.read_text
+    monkeypatch.setattr(
+        pathlib.Path,
+        "read_text",
+        lambda self, encoding=None, *args, **kwargs: (  # newline: Python 3.13+
+            read_text(self, encoding or "cp1252", *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(i18n, "FOLDER", tmp_path)
+    i18n.catalog.cache_clear()
+    assert i18n.tr("Downloaded: Silo", "ja") == "東京でダウンロード: Silo"
+    i18n.catalog.cache_clear()
+
+
+def test_a_superscript_number_picks_the_other_form_instead_of_failing():
+    from unshacklarr import i18n
+
+    assert i18n.pick({"one": "un", "other": "plusieurs"}, "fr", ["²"]) == "plusieurs"
+
+
+def test_a_run_and_a_queued_episode_carry_the_episode_title(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    sync = load(tmp_path, monkeypatch)
+    titled, untitled = (
+        {**episode(111, 2, 5), "title": "Confession"},
+        episode(111, 2, 6),
+    )  # Sonarr has no title for E06 yet
+    assert (
+        sync.EpisodeRun(titled, {"service": "RTLP"}, "manual", "S02E05").card["title"]
+        == "Confession"
+    )
+    assert (
+        sync.queued_card(titled, {"service": "RTLP"}, "manual", None)["title"]
+        == "Confession"
+    )
+    assert (
+        sync.EpisodeRun(untitled, {"service": "RTLP"}, "manual", "S02E06").card["title"]
+        is None
+    )
+    assert (
+        sync.queued_card(untitled, {"service": "RTLP"}, "manual", None)["title"] is None
+    )
+    film = SimpleNamespace(
+        id="c1", request=SimpleNamespace(label="Film", selector="")
+    )  # a direct download: no Sonarr episode
+    assert (
+        sync.EpisodeRun({}, {"service": "RTLP"}, "direct", direct_child=film).card[
+            "title"
+        ]
+        is None
+    )
+
+
+PAUSED_JOB = "20261021-121217-33d6d0"
+PROXY = {"scope": "shared", "code": "proxy"}
+
+
+def job_of_three(sync, started: bool = True):
+    """A job of S02E05 to S02E07 in jobs.json, E05 downloading (started) and E07 queued: the card /api/runs serves for it."""
+    from unshacklarr import jobs
+
+    store = sync.job_store()
+    items = tuple(jobs.episode_item(None, number) for number in (205, 206, 207))
+    store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=PAUSED_JOB)
+    if started:
+        store.start_child_attempt(PAUSED_JOB, items[0].id, "attempt-1")
+    sync.waiting["waiting-207"] = sync.queued_card(
+        episode(111, 2, 7), {"service": "RTLP"}, "manual", PAUSED_JOB
+    )
+    return store, items
+
+
+def queued(web) -> dict:
+    """E07's card as /api/runs serves it."""
+    return next(card for card in web.run_cards() if card["id"] == "waiting-207")
+
+
+@pytest.mark.parametrize(
+    "failure, code",
+    [
+        ("Login failed", "provider_access"),
+        ("No CDM configured", "cdm_route"),
+        ("proxy check failed", "proxy"),
+        ("No space left on device", "storage"),
+        ("Permission denied writing downloads", "output_path"),
+    ],
+)
+def test_a_shared_failure_says_why_its_job_paused(tmp_path, monkeypatch, failure, code):
+    from unshacklarr import web
+
+    sync = load(tmp_path, monkeypatch)
+    job_of_three(sync, started=False)
+    run = sync.EpisodeRun(
+        next(sync.job_episodes([episode(111, 2, 5)], PAUSED_JOB)),
+        {"service": "RTLP"},
+        "manual",
+        batch=PAUSED_JOB,
+    )
+    run.finish("failed", failure)
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == {"scope": "shared", "code": code}
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_after_a_restart(tmp_path, monkeypatch):
+    from unshacklarr import jobs, web
+
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    store.fail_child(
+        PAUSED_JOB, items[0].id, jobs.FailureClassification("shared", "proxy")
+    )
+    assert store.get_job(PAUSED_JOB).state == "paused"
+    sync = load(tmp_path, monkeypatch)  # restarted: nothing of the pause is in memory
+    sync.paused_jobs.add(PAUSED_JOB)
+    sync.waiting["waiting-207"] = {
+        **sync.queued_card(
+            episode(111, 2, 7), {"service": "RTLP"}, "manual", PAUSED_JOB
+        ),
+        "paused": True,
+    }  # as run_sync picks a paused job up again
+    assert queued(web).get("pause") == PROXY
+
+
+def test_why_a_job_paused_itself_is_served_when_its_resumed_attempt_failed_on_the_proxy(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from unshacklarr import web
+
+    sync = load(tmp_path, monkeypatch)
+    store, _ = job_of_three(sync)
+    monkeypatch.setattr(
+        sync,
+        "backend_named",
+        lambda _: SimpleNamespace(
+            job=lambda _: {"status": "failed", "error_message": "proxy check failed"}
+        ),
+    )
+    run = sync.EpisodeRun(
+        episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB
+    )
+    assert (
+        sync.resume_durable_attempt(
+            run, PAUSED_JOB, store.get_job(PAUSED_JOB).children[0], ""
+        )
+        == "finished"
+    )
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_when_its_unconfirmed_attempt_failed_on_the_proxy(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from unshacklarr import web
+
+    sync = load(tmp_path, monkeypatch)
+    job_of_three(sync)
+    monkeypatch.setattr(
+        sync,
+        "backend_named",
+        lambda _: SimpleNamespace(
+            job=lambda _: {"status": "failed", "error_message": "proxy check failed"}
+        ),
+    )
+    run = sync.EpisodeRun(
+        episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB
+    )
+    run.card["unconfirmed_job"] = {"backend": "", "job_id": "attempt-1"}
+    ended = []
+    thread = threading.Thread(
+        target=lambda: ended.append(
+            pytest.raises(
+                sync.JobFailed, sync.reconcile_unconfirmed_pause, run, PAUSED_JOB
+            )
+        )
+    )
+    thread.start()
+    for _ in range(100):  # it pauses the job until Unshackle can be asked again
+        if PAUSED_JOB in sync.paused_jobs:
+            break
+        thread.join(0.05)
+    sync.pause_job(
+        PAUSED_JOB, False
+    )  # resumed: it asks, and hears the attempt failed on the proxy
+    thread.join(5)
+    assert ended and queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_an_episode_added_to_a_job_that_paused_itself_says_why(tmp_path, monkeypatch):
+    from unshacklarr import jobs, web
+
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    sync.waiting.pop("waiting-207")
+    store.fail_child(
+        PAUSED_JOB, items[0].id, jobs.FailureClassification("shared", "proxy")
+    )
+    sync.pause_job(PAUSED_JOB, True)
+    monkeypatch.setitem(
+        sync.running_jobs,
+        PAUSED_JOB,
+        {"episodes": [], "stubs": {}, "closed": False, "replace": False},
+    )
+    assert sync.add_to_job(PAUSED_JOB, episode(111, 2, 7), {"service": "RTLP"})
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_after_its_failed_episode_is_retried(
+    tmp_path, monkeypatch
+):
+    from unshacklarr import web
+
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    run = sync.EpisodeRun(
+        episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB
+    )
+    run.finish("failed", "proxy check failed")  # it paused itself
+    store.retry_items(
+        PAUSED_JOB, [items[0].id]
+    )  # Retry on E05 before Resume: E05 waits again, its failure gone
+    assert store.get_job(PAUSED_JOB).state == "paused"
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_when_a_retried_episode_fails_after_a_later_one(
+    tmp_path, monkeypatch
+):
+    from unshacklarr import jobs, web
+
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    store.fail_child(
+        PAUSED_JOB, items[0].id, jobs.FailureClassification("child", "manifest")
+    )  # E05 fails on its own
+    store.start_child_attempt(PAUSED_JOB, items[1].id, "attempt-2")
+    store.complete_child(PAUSED_JOB, items[1].id)  # E06 is imported
+    store.retry_items(PAUSED_JOB, [items[0].id])
+    store.start_child_attempt(
+        PAUSED_JOB, items[0].id, "attempt-3"
+    )  # E05 again, run after E06 though listed before it
+    run = sync.EpisodeRun(
+        episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB
+    )
+    run.finish("failed", "proxy check failed")  # it paused itself
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_why_a_job_paused_itself_is_served_while_its_next_episode_downloads(
+    tmp_path, monkeypatch
+):
+    from unshacklarr import web
+
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    store.start_child_attempt(
+        PAUSED_JOB, items[1].id, "attempt-2"
+    )  # E06 starts while E05 is imported
+    run = sync.EpisodeRun(
+        episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB
+    )
+    run.finish(
+        "failed", "No space left on device"
+    )  # E05's import: the folder is full, E07 would meet it too
+    assert queued(web)["paused"] is True
+    assert queued(web).get("pause") == {"scope": "shared", "code": "storage"}
+    store.mark_child_downloading(PAUSED_JOB, items[1].id)  # E06 goes on meanwhile
+    assert queued(web).get("pause") == {"scope": "shared", "code": "storage"}
+    sync.pause_job(PAUSED_JOB, False)
+
+
+def test_a_job_paused_by_hand_or_resumed_says_no_why(tmp_path, monkeypatch):
+    from unshacklarr import web
+
+    sync = load(tmp_path, monkeypatch)
+    store, items = job_of_three(sync)
+    sync.pause_job(PAUSED_JOB, True)  # by hand, while E05 downloads
+    assert queued(web)["paused"] is True and "pause" not in queued(web)
+    sync.pause_job(PAUSED_JOB, False)
+    run = sync.EpisodeRun(
+        episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB
+    )
+    run.finish("failed", "proxy check failed")  # it paused itself
+    assert queued(web).get("pause") == PROXY
+    sync.pause_job(PAUSED_JOB, False)  # Resume
+    assert queued(web)["paused"] is False and "pause" not in queued(web)
+    store.start_child_attempt(PAUSED_JOB, items[1].id, "attempt-2")  # E06 starts
+    sync.pause_job(PAUSED_JOB, True)  # then paused by hand
+    assert queued(web)["paused"] is True and "pause" not in queued(web)
+    sync.pause_job(PAUSED_JOB, False)

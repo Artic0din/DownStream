@@ -151,7 +151,12 @@ def test_legacy_and_downstream_commands_and_images_both_stay():
 AGENTS = ROOT / "AGENTS.md"
 CHECK_COMMAND = re.compile(r"^-\s+`([^`]+)`\s*$")
 # uv sync prepares the env; AGENTS.md ## Checks lists only the checks that follow it
-SETUP_COMMANDS = frozenset({"uv sync --locked --group test"})
+SETUP_COMMANDS = frozenset(
+    {
+        "uv sync --locked --group test",
+        "uv run --group test playwright install --with-deps chromium",
+    }
+)
 
 
 def _agents_checks_section() -> str:

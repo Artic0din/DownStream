@@ -31,6 +31,16 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **The beta's Series screens show what holds a series' downloads.** When Sonarr numbers a series in another episode
+  order than its numbering was set for, its page says new episodes are held, shows the numbering, and Keep Numbering
+  lifts the hold, offsets and episode tables included. A series Sonarr does not monitor is marked so, and its episodes
+  are no longer listed as missing. A remote server's login question is shown, and answered, where the search or check
+  waits on it. (#498)
+- Added the Devices screen to the new interface: add, test, reprovision and delete decryption devices, add and edit
+  remote ones, and choose which device each service uses. (#462)
+- Added the Unshackle, unshackle.yaml and Backups screens to the new interface: jobs, upkeep, the log, tools and
+  features; the file's editor with its earlier versions; automatic, offsite and saved backups; and Settings' Sign Out
+  Other Devices. (#463)
 - Added direct film and episode downloads without Sonarr. Selected files stay in the requested downloads folder. (#417)
 - Added separate Widevine and PlayReady devices and a preferred DRM setting for default and per-service CDM routes. (#414)
 - Added the shared DevKit pull request check, which rejects non-conventional titles and commit messages, agent attribution and forbidden paths such as `node_modules`.
@@ -41,6 +51,8 @@ Every change worth knowing, newest first. The format follows
   its series listed, and the tracks of its latest episode asked for, through Unshackle only (no download, no licence).
   A stage that fails is told once in the bell, and again when it recovers; a stale sign-in shows as a sign-in failure.
   The last result of each service is in Settings › Services, which also has Check now. (#319)
+- Added Where to Watch to a series' Set-Up in the new interface: the services TMDB lists it on in your countries, each
+  with Use, which fills in the service and its address, and a Region sheet to choose the countries. (#489)
 
 **💾 Saving**
 - **Discard unsaved changes.** The bar at the bottom has a Discard changes button next to Save changes: it puts the
@@ -57,6 +69,58 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Error messages name places as the new interface shows them.** A message about the Unshackle connection points to
+  Settings › Unshackle, one about cookies or a service's proxies to Services, and one about a decryption device to
+  Services › Devices. A message about a setting the new interface leaves out, such as another Sonarr or the download
+  window, no longer names a place, and a full downloads or library folder alert just asks to make room. (#465)
+- **Audio and Languages in the new interface.** Audio sets the accepted and preferred audio languages, named as you
+  type them, what happens once the preferred audio comes, and the library's folder as Sonarr and DownStream see it,
+  checked and browsed. Languages checks every file's audio, downloads again or watches the ones without it, and
+  answers the audio questions waiting; the Downloads badge counts one fewer with each answer. (#459)
+
+- **The new interface's navigation reaches every screen.** The tab bar adds Schedule; the sidebar lists Catch-Up,
+  Upgrades and Stats under Downloads and Devices under Services; on a phone, Downloads, Services and Settings end with
+  rows to the screens inside them. The Downloads badge also counts the audio questions waiting, which `/api/busy` now
+  reports as `audio_questions`. The navigation's numbers come from a new `/api/counts`, which asks Unshackle nothing.
+  (#488)
+
+- **Services and Settings in the new web interface.** Services shows each service a managed series uses, how its last
+  check went, its cookies and its sign-in, with a device approval's link and code. Settings holds the Sonarr and
+  Unshackle connections with their tests, every folder, the password, the API key, and backups. A service a series
+  only falls back to has its card too, and its expiring cookies are warned of. Settings opens while Sonarr is down, so
+  its address can be put right. (#453)
+- Replaced the DownStream logo with a new one, a D with a play triangle folded into it, in the sidebar, sign-in,
+  favicon, home-screen icon and README.
+- **A new web interface, starting with set-up and sign-in.** The page is rebuilt from the ground up: a sidebar on a
+  wide window, a tab bar on a phone, set-up in four steps or from a backup, and sign-in. Series, Downloads, Services
+  and Settings follow in their own changes. (#449)
+- **The new interface's Series and Episodes screens.** Every Sonarr series, managed and not, with a search; a
+  series' detail with what is missing, its next episode and its service; setting one up from its service's page or a
+  search, with the suggested numbering; stopping managing it; and its episodes, to pick the missing ones and download
+  them. A series only in another Sonarr opens, checks and downloads there, and a download shows when it is queued or
+  paused. (#451)
+- **Downloads in the new interface.** Questions and sign-in approvals a download waits on, each download's progress,
+  the queue, jobs that paused themselves and why (still said after a restart or a retry), what waits in the downloads
+  folder to import, and the history with each run's log, opened under its row on a wide window. (#452)
+- **Upgrades and Quality in the new interface.** Upgrades checks every series on a quality ladder for better copies
+  on its service, shows what each file would become, and downloads the ones picked in place of their files; it says
+  which series a check passes over and why. Quality edits the ladders, step by step, and which ladder the default,
+  each service and each series uses, with the upgrade settings and the release groups. A ladder renamed or deleted
+  is renamed or dropped everywhere it is used, in the same save. A refused upgrade setting is named as Quality names
+  it, such as Spread Rechecks. (#458)
+- **A series' upgrades in the new interface.** A series shows how many of its files can be bettered, opening its
+  episodes; Check for Upgrades checks that series alone, and a check going on shows with Stop. Episodes marks each
+  file that can be bettered, with Select Upgrades for a season beside Select Missing, and a download of both replaces
+  the upgraded files and adds the missing ones. (#497)
+- **The Schedule in the new interface.** Sonarr's calendar a week at a time, with the next managed episode up first
+  and each managed series at its own release time; when the next sync runs and the late episodes it will try again;
+  and the series hidden from the Schedule, shown again with one switch. (#460)
+- **Catch-Up and Stats in the new interface.** Catch-Up lists the missing episodes of the managed series by series,
+  aired in the last 7, 30 or 90 days or ever, to pick and download together; a refusal says why and keeps the
+  selection. Stats adds up the download history: the last 30 days, eight weeks, and each service. (#461)
+- **Breaking: notifications are in English only.** The page and its notifications no longer come in French, Spanish,
+  German, Brazilian Portuguese, Italian, Russian, Simplified Chinese or Japanese; a language chosen before sends English.
+  Nothing to migrate: the other languages had no one to keep them in step with the new page. (#449)
 - **The audio question in the bell names the language and the service.** It now reads "The French audio is on
   Apple TV+" instead of "The fr audio is on ATVP". A language or service with no known name still shows its code.
   Questions already in the bell keep their old wording. (#503)
@@ -244,6 +308,13 @@ Every change worth knowing, newest first. The format follows
 - Refused a new device file whose name a device of the other kind already has, so adding `foo.prd` next to a Widevine `foo` no longer gives `unshackle.yaml`'s `cdm:` section one name for two devices. (#527)
 - Refused a new device file whose name a remote CDM already has, so adding `foo.wvd` while `unshackle.yaml` lists a remote CDM called `foo` no longer leaves services set to `foo` reaching only one of the two. (#542)
 - Said "A device file is at most 750 KB" when an added device file is bigger. Before, a file from about 750 KB to 1 MB failed with a technical message about the request size. Real Widevine and PlayReady device files are a few KB, so the lower limit leaves room for any of them. (#527)
+- **The beta's Catch-Up shows an episode again once its download is over, even one the live downloads never listed.**
+  A download that failed within half a second, never started, or was taken out of the queue in another tab kept its
+  episode hidden for the rest of the visit, and Catch-Up could say Caught Up while it was still missing. An episode
+  picked by hand that the series' episode offset puts before the service's first episode now has a failed card in
+  Activity saying so, instead of nothing. (#509)
+- The beta's Catch-Up and Series show an episode queued in another tab as queued within a few seconds, and the sidebar's Downloads count goes up with it, so the same episode is no longer offered twice. (#569)
+- The beta's Quality screen no longer says a release group is set in "Download options", a screen the beta doesn't have: a group set in DownStream shows its tag alone.
 - Kept a sign-in's newest state on the Services page when answers arrive out of order, so a slow refresh no longer brings back Sign in while one runs, and a slow answer to Sign in no longer shows a finished sign-in as running.
 - Searched and listed with the profile and proxy settings under `dl:` in `unshackle.yaml`, as downloads do, so the Episodes tab, programme searches and the daily service check no longer call a title or service unavailable that downloads reach. (#326)
 - Kept Settings › Services & Devices and Connections still while they load. The Services and Devices lists and Unshackle's status hold their place with grey rows under their loading line, the TMDB key's help and each subsection's address are there from the start, and on a phone a subsection's state has a row of its own, so nothing under them jumps when the answers come. (#390)
@@ -617,6 +688,14 @@ Every change worth knowing, newest first. The format follows
 - A sign-in question in the bell is now crossed off when the service asks a new one ("wrong code, try again"), and when the download fails or is stopped while it was asking, instead of staying open.
 - Quiet hours typed by hand without quotes (`from: 23:00`, which the settings file reads as a number) no longer break every notification and the check that sends the held summary; a time that cannot be read now means no quiet hours.
 - The summary of messages held during the quiet hours is no longer lost when every address fails as they end: it is kept and tried again the next minute, and messages that arrived while it was going out are kept too.
+
+### Removed
+
+- **Features the new interface leaves out.** The notification inbox and push notifications, the home-screen web app
+  (its manifest), the eight languages other than English, What's New, clearing or deleting the run history, a run's
+  diagnostic, options for a single job, series titles in your region's language, the suggested release time, the
+  login profile picker, and network suggestions. (#449)
+- **Notification targets can no longer be edited (existing ones are kept).** (#449)
 
 ## [1.6.0] - 2026-11-25
 
