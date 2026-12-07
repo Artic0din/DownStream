@@ -8851,6 +8851,9 @@ SERVICE_LIST_PAUSE = 2.0  # seconds between two series asked of their services
 SERVICE_LIST_FORMAT = (
     2  # 2: title matches say whether they are the episode's very title ("same", 1.5.0)
 )
+SERVICE_LIST_MATCHING = (
+    1  # bump when title-matching rules change: kept listings re-list over a week
+)
 service_lists_lock = (
     threading.Lock()
 )  # the sync's threads and the page's checks write it at once
@@ -8907,6 +8910,7 @@ def keep_service_list(
             "local_titles": found.get("local_titles") or {},
             "titlesAgree": found.get("titlesAgree", True),
             "v": SERVICE_LIST_FORMAT,
+            "matching": SERVICE_LIST_MATCHING,
             **kept,
         }
         write_atomic(SERVICE_LISTS, json.dumps(lists))
@@ -9082,29 +9086,36 @@ def season_qualities(
 
 def refresh_service_lists(now: datetime) -> int:
     """List again each series whose listing is a week old, missing, or of another service or URL: the main Sonarr's
-    series only, as the page's listings hold its episode ids. A failed one is asked again at the next hourly look.
-    How many were listed."""
+    series only, as the page's listings hold its episode ids. Listings saved under an older matching version get a
+    fresh episode list only (no qualities or other services), spread across the weekly cycle. A failed one is asked
+    again at the next hourly look. How many were listed."""
     ready = lambda show: bool(show and show.get("service") and show.get("title"))
     series, lists = read_config()["series"], read_json(SERVICE_LISTS, {})
     fresh = lambda hit, key: (
         bool(hit.get(key))
         and now - datetime.fromisoformat(hit[key]) < SERVICE_LIST_EVERY
     )
+    library = sonarr_sync.sonarr_series({k for k, v in series.items() if ready(v)})
+    watched = [tvdb for tvdb in sorted(library) if ready(series.get(tvdb))]
     # a sync's listing before each download keeps "checked" new: the qualities have their own
-    due = [
-        tvdb
-        for tvdb in sorted(
-            sonarr_sync.sonarr_series({k for k, v in series.items() if ready(v)})
-        )
-        if ready(show := series.get(tvdb))
-        and not (
-            same_listing(hit := lists.get(str(tvdb)), show)
+    due, rematch = [], []
+    for tvdb in watched:
+        show, hit = series[tvdb], lists.get(str(tvdb))
+        if not (
+            same_listing(hit, show)
             and fresh(hit, "checked")
             and fresh(hit, "qualities_checked")
             and fresh(hit, "elsewhere_checked")
-        )
-    ]
-    library, done = sonarr_sync.sonarr_series(set(due)), 0
+        ):
+            due.append(tvdb)
+        elif hit.get("matching") != SERVICE_LIST_MATCHING:
+            rematch.append(tvdb)
+    if rematch:
+        passes = max(1, int(SERVICE_LIST_EVERY // timedelta(hours=1)))
+        limit = (len(watched) + passes - 1) // passes
+        start = (int(now.timestamp() // 3600) * limit) % len(rematch)
+        due.extend((rematch[start:] + rematch[:start])[:limit])
+    done = 0
     for tvdb in (
         due
     ):  # the whole library was looked at: its series without a service were passed over
@@ -9132,15 +9143,16 @@ def refresh_service_lists(now: datetime) -> int:
                 hit = lists.get(
                     str(tvdb)
                 )  # its qualities only for the same service, URL and numbering
-                if (
-                    qualities := season_qualities(
-                        show,
-                        serie,
-                        found,
-                        hit.get("qualities") if same_listing(hit, show) else None,
-                    )
-                ) is not None:
-                    keep_service_list(tvdb, show, found, qualities)
+                if not (same_listing(hit, show) and fresh(hit, "qualities_checked")):
+                    if (
+                        qualities := season_qualities(
+                            show,
+                            serie,
+                            found,
+                            hit.get("qualities") if same_listing(hit, show) else None,
+                        )
+                    ) is not None:
+                        keep_service_list(tvdb, show, found, qualities)
                 if not (same_listing(hit, show) and fresh(hit, "elsewhere_checked")):
                     keep_service_list(
                         tvdb,

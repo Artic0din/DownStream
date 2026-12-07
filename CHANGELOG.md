@@ -167,6 +167,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Saved series listings refresh after title-matching changes.** After an update changes how episode titles are
+  matched, listings saved under the older rules now re-fetch their episode list over the weekly background cycle
+  instead of keeping stale title warnings or missed upgrade matches, without re-checking season qualities or other
+  services and without re-listing the whole library at once. (#559)
 - **Settings saved twice in quick succession no longer leave the old ones in use.** On a filesystem with coarse
   timestamps, two saves of the same size within one tick looked unchanged, so sync and the web app kept reading
   the first version until something else changed the file. They now notice every save. (#519)

@@ -4798,6 +4798,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
                     "checked": (now - timedelta(days=6)).isoformat(),
                     "service": "IV",
                     "title": "https://iview/fresh",
+                    "matching": web.SERVICE_LIST_MATCHING,
                     "qualities": {},
                     "qualities_checked": (now - timedelta(days=6)).isoformat(),
                     "elsewhere_checked": (now - timedelta(days=6)).isoformat(),
@@ -4886,6 +4887,288 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
     assert web.refresh_service_lists(now) == 0 and "3" not in json.loads(
         web.SERVICE_LISTS.read_text()
     )
+
+
+def test_older_matching_version_refreshes_episode_list_only_and_clears_stale_warning(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    recent = (now - timedelta(days=2)).isoformat()
+    series = {
+        1: {"service": "IV", "title": "https://iview/current"},
+        2: {"service": "IV", "title": "https://iview/older"},
+        3: {"service": "IV", "title": "https://iview/legacy"},
+    }
+    monkeypatch.setattr(web, "read_config", lambda: {"series": series})
+    monkeypatch.setattr(web, "_read_config_raw", lambda: {"series": series})
+    library = {t: {"id": t * 10, "title": f"S{t}", "tvdbId": t} for t in (1, 2, 3)}
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: library)
+    monkeypatch.setattr(web.time, "sleep", lambda s: None)
+
+    saved_qualities = {"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}}
+    saved_elsewhere = {"2": {"service": "SBS", "url": "https://sbs/s", "count": 6}}
+    web.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                "1": {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": "https://iview/current",
+                    "available": {"101": {"service": "S01E01"}},
+                    "titles": [],
+                    "titlesAgree": True,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING,
+                    "qualities": saved_qualities,
+                    "qualities_checked": recent,
+                    "elsewhere": saved_elsewhere,
+                    "elsewhere_checked": recent,
+                },
+                "2": {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": "https://iview/older",
+                    "available": {
+                        "201": {"service": "S02E10", "match": "title", "same": True}
+                    },
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING - 1,
+                    "qualities": saved_qualities,
+                    "qualities_checked": recent,
+                    "elsewhere": saved_elsewhere,
+                    "elsewhere_checked": recent,
+                },
+                "3": {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": "https://iview/legacy",
+                    "available": {},
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "qualities": saved_qualities,
+                    "qualities_checked": recent,
+                    "elsewhere": saved_elsewhere,
+                    "elsewhere_checked": recent,
+                },
+            }
+        )
+    )
+
+    # While waiting to be re-listed, Upgrades still uses available because v == SERVICE_LIST_FORMAT.
+    lists_before = json.loads(web.SERVICE_LISTS.read_text())
+    assert (
+        web.upgrade_number(
+            lists_before,
+            {"tvdbId": 2},
+            series[2],
+            {"id": 201, "seasonNumber": 5, "episodeNumber": 1},
+        )
+        == "S02E10"
+    )
+
+    asked, qualities_asked, elsewhere_asked = [], [], []
+
+    def probe(show, series_id, title):
+        asked.append(series_id)
+        return {
+            "available": {str(series_id * 10 + 1): {"service": "S01E01"}},
+            "titles": [],
+            "titlesAgree": True,
+        }
+
+    monkeypatch.setattr(web, "probe_series", probe)
+    monkeypatch.setattr(
+        web,
+        "season_qualities",
+        lambda show, serie, found, before: qualities_asked.append(serie["id"]) or {},
+    )
+    monkeypatch.setattr(
+        web,
+        "seasons_elsewhere",
+        lambda show, serie, found: elsewhere_asked.append(serie["id"]) or {},
+    )
+
+    # Two stale series out of 3: spread at 1 per hourly pass, never qualities or elsewhere.
+    assert web.refresh_service_lists(now) == 1
+    assert len(asked) == 1 and asked[0] in (20, 30)
+    assert qualities_asked == []
+    assert elsewhere_asked == []
+
+    assert web.refresh_service_lists(now + timedelta(hours=1)) == 1
+    assert sorted(asked) == [20, 30]
+    assert qualities_asked == []
+    assert elsewhere_asked == []
+
+    # Current listing (1) was never refreshed, and both updated listings are now current.
+    assert web.refresh_service_lists(now + timedelta(hours=2)) == 0
+    assert sorted(asked) == [20, 30]
+
+    lists_after = json.loads(web.SERVICE_LISTS.read_text())
+    for key in ("2", "3"):
+        entry = lists_after[key]
+        assert entry["v"] == web.SERVICE_LIST_FORMAT
+        assert entry["matching"] == web.SERVICE_LIST_MATCHING
+        assert entry["titlesAgree"] is True
+        assert entry["qualities"] == saved_qualities
+        assert entry["qualities_checked"] == recent
+        assert entry["elsewhere"] == saved_elsewhere
+        assert entry["elsewhere_checked"] == recent
+
+    class Request:
+        match_info = {"tvdb": "2"}
+
+    served = json.loads(asyncio.run(web.service_list(Request())).text)
+    assert served["titlesAgree"] is True
+    assert served["available"] == {"201": {"service": "S01E01"}}
+
+
+def test_older_matching_version_refreshes_spread_across_weekly_passes(
+    tmp_path, monkeypatch
+):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    recent = (now - timedelta(days=1)).isoformat()
+
+    # 5 stale series: at most 1 per hourly pass, and a failing series does not block the rest.
+    series = {t: {"service": "IV", "title": f"https://iview/s{t}"} for t in range(1, 6)}
+    library = {t: {"id": t * 10, "title": f"S{t}"} for t in range(1, 6)}
+    monkeypatch.setattr(web, "read_config", lambda: {"series": series})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: library)
+    monkeypatch.setattr(web.time, "sleep", lambda s: None)
+    web.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                str(t): {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": f"https://iview/s{t}",
+                    "available": {},
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING - 1,
+                    "qualities": {},
+                    "qualities_checked": recent,
+                    "elsewhere": {},
+                    "elsewhere_checked": recent,
+                }
+                for t in range(1, 6)
+            }
+        )
+    )
+
+    failing_first = set()
+    asked, qualities_asked, elsewhere_asked = [], [], []
+
+    def probe_small(show, series_id, title):
+        asked.append(series_id)
+        if not failing_first:
+            failing_first.add(series_id)
+            raise web.UnshackleError("temporary outage")
+        return {"available": {}, "titles": [], "titlesAgree": True}
+
+    monkeypatch.setattr(web, "probe_series", probe_small)
+    monkeypatch.setattr(
+        web,
+        "season_qualities",
+        lambda show, serie, found, before: qualities_asked.append(serie["id"]) or {},
+    )
+    monkeypatch.setattr(
+        web,
+        "seasons_elsewhere",
+        lambda show, serie, found: elsewhere_asked.append(serie["id"]) or {},
+    )
+
+    # Hour 0: first picked series fails -> 0 done, 1 tried.
+    assert web.refresh_service_lists(now) == 0
+    assert len(asked) == 1
+    first_failed = asked[0]
+
+    # Hour 1: rotates past the failed series and refreshes a different one.
+    assert web.refresh_service_lists(now + timedelta(hours=1)) == 1
+    assert len(asked) == 2 and asked[1] != first_failed
+
+    # Remaining 4 series finish in 4 more hourly passes, 1 per pass.
+    for step in range(2, 6):
+        assert web.refresh_service_lists(now + timedelta(hours=step)) == 1
+    assert web.refresh_service_lists(now + timedelta(hours=6)) == 0
+    assert qualities_asked == []
+    assert elsewhere_asked == []
+
+    # Larger library (200 series > 168 hourly passes in a week): ceil(200 / 168) == 2 per pass.
+    big_series = {
+        t: {"service": "IV", "title": f"https://iview/big{t}"} for t in range(1, 201)
+    }
+    big_library = {t: {"id": t, "title": f"Big {t}"} for t in range(1, 201)}
+    monkeypatch.setattr(web, "read_config", lambda: {"series": big_series})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: big_library)
+    web.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                str(t): {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": f"https://iview/big{t}",
+                    "available": {},
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING - 1,
+                    "qualities": {},
+                    "qualities_checked": recent,
+                    "elsewhere": {},
+                    "elsewhere_checked": recent,
+                }
+                for t in range(1, 201)
+            }
+        )
+    )
+    big_asked = []
+
+    def probe_big(show, series_id, title):
+        big_asked.append(series_id)
+        raise web.UnshackleError("service down")
+
+    monkeypatch.setattr(web, "probe_series", probe_big)
+    # Even when every probed series fails, consecutive hours advance by limit (2) so all 200 are visited within 100 passes.
+    assert web.refresh_service_lists(now) == 0
+    assert web.refresh_service_lists(now + timedelta(hours=1)) == 0
+    assert len(big_asked) == 4 and len(set(big_asked)) == 4
+
+    big_asked.clear()
+    monkeypatch.setattr(
+        web,
+        "probe_series",
+        lambda show, series_id, title: (
+            big_asked.append(series_id)
+            or {"available": {}, "titles": [], "titlesAgree": True}
+        ),
+    )
+    assert web.refresh_service_lists(now) == 2
+    assert len(big_asked) == 2
+    assert qualities_asked == []
+    assert elsewhere_asked == []
 
 
 def test_a_season_missing_from_its_service_is_found_on_another_and_kept(
