@@ -7394,6 +7394,75 @@ def test_an_episode_its_very_title_finds_under_another_number_is_asked_there(
     )  # asked as before: not on the service yet
 
 
+def test_an_untrusted_listing_refuses_downloads_by_number_but_honours_episode_map(
+    tmp_path, monkeypatch
+):
+    # #324: another programme on the service page must not be downloaded by number
+    sync = load(tmp_path, monkeypatch)
+    listing = {
+        "available": {22: {"service": "S11E02", "match": "title"}},
+        "listed": {"S02E05", "S11E02"},
+        "titled": {"S11E02"},
+        "untrusted": True,
+    }
+    monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    asked = []
+    monkeypatch.setattr(
+        sync,
+        "run_job_retrying",
+        lambda payload, run=None: asked.append(payload["wanted"][0]),
+    )
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert asked == []
+    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    assert card["outcome"] == "failed"
+    assert "does not match this series' titles" in card["cause"]
+
+    # a number set by hand in episode_map is still downloaded
+    sync.title_matches.clear()
+    cfg = sync.read_file()
+    cfg["series"][111]["episode_map"] = {"S02E05": "S02E05"}
+    sync.sync(cfg, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert asked == ["S02E05"]
+
+
+def test_untrusted_listing_refuses_non_exact_unlisted_hit_and_uses_fallback(
+    tmp_path, monkeypatch
+):
+    sync = load(tmp_path, monkeypatch)
+    ep = episode(111, 2, 6)
+    listing = {
+        "available": {ep["id"]: {"service": "S11E02", "match": "title", "same": False}},
+        "listed": {"S11E02"},
+        "titled": {"S11E02"},
+        "untrusted": True,
+    }
+    monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    asked = []
+    monkeypatch.setattr(
+        sync,
+        "run_job_retrying",
+        lambda payload, run=None: asked.append(
+            (payload["service"], payload["wanted"][0])
+        ),
+    )
+
+    # Unlisted number with only a non-exact title hit on an untrusted page is still refused
+    sync.sync(sync.read_file(), {}, [ep], manual=True, kind="manual")
+    assert asked == []
+
+    # When a fallback service is configured, an untrusted primary skips primary and tries fallback
+    sync.title_matches.clear()
+    cfg = sync.read_file()
+    cfg["series"][111]["fallback"] = {"service": "ALT", "title": "alt-show"}
+    sync.sync(cfg, {}, [ep], manual=True, kind="manual")
+    assert asked == [("ALT", "S02E06")]
+
+
 @responses.activate
 def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypatch):
     # From #10, by mj23au: sonarr for 1080p, sonarr-4k for 4K, the same series set up once

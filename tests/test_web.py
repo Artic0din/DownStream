@@ -5927,6 +5927,284 @@ def test_an_episode_at_its_own_number_is_kept_when_its_title_only_differs_a_litt
     assert 20 not in available
 
 
+def test_crossover_first_story_matches_part_numbered_sonarr_title_at_same_number(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    # FBI: Most Wanted (#328): Paramount+ names S01E09 after both halves; Sonarr calls it "Reveille (2)"
+    pairs = [
+        ("Dopesick", "Dopesick"),
+        ("Defender", "Defender"),
+        ("Hairtrigger", "Hairtrigger"),
+        ("Caesar", "Caesar"),
+        ("Invisible", "Invisible"),
+        ("Prophet", "Prophet"),
+        ("Ghosts", "Ghosts"),
+        ("Predators", "Predators"),
+        ("Reveille / American Dreams", "Reveille (2)"),
+        ("Crossfire /American Dreams", "Crossfire - Part 2"),
+        ("Pilot", "Pilot (2)"),
+        ("Ambush (1) / American Dreams", "Ambush (2)"),
+    ]
+    service = [
+        {"type": "episode", "season": 1, "number": n, "name": theirs}
+        for n, (theirs, _) in enumerate(pairs, 1)
+    ]
+    sonarr = [
+        {
+            "id": n,
+            "seasonNumber": 1,
+            "episodeNumber": n,
+            "title": ours,
+            "airDate": f"2020-01-{n:02}",
+            "airDateUtc": f"2020-01-{n:02}T09:00:00Z",
+        }
+        for n, (_, ours) in enumerate(pairs, 1)
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {},
+    )
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    available = web.probe_series({"service": "PMTP", "title": "x"}, 1)["available"]
+    assert available[9] == {"service": "S01E09", "name": "Reveille / American Dreams"}
+    assert available[10] == {"service": "S01E10", "name": "Crossfire /American Dreams"}
+    # plain single-story without part number and conflicting part numbers are still rejected
+    assert 11 not in available
+    assert 12 not in available
+    # conflicting part number after the slash is also rejected
+    assert (
+        web.crossover_part(
+            "Reveille / American Dreams (1)", web.usable_title("Reveille (2)")
+        )
+        is False
+    )
+    assert (
+        web.crossover_part(
+            "Reveille / American Dreams", web.usable_title("Reveille (2)")
+        )
+        is True
+    )
+
+
+def test_untrusted_listing_refuses_number_and_absolute_matches_but_keeps_title_and_map(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "country", "AU")
+    # Another programme in the same language (#324): 6 pairs disagree, 1 special matches by title
+    service = [
+        {"type": "episode", "season": 11, "number": 1, "name": "Back to the Hunt"},
+        {"type": "episode", "season": 11, "number": 2, "name": "The Lot 5 Enigma"},
+        {"type": "episode", "season": 11, "number": 3, "name": "Decoding the Swamp"},
+        {"type": "episode", "season": 11, "number": 4, "name": "Written In The Stars"},
+        {
+            "type": "episode",
+            "season": 11,
+            "number": 5,
+            "name": "The Evolution Of The Dig",
+        },
+        {"type": "episode", "season": 11, "number": 6, "name": "Zeroing In"},
+        {"type": "episode", "season": 12, "number": 1, "name": "Driven To Discover"},
+        {"type": "episode", "season": 1, "number": 99, "name": "The Secret Vault"},
+    ]
+    sonarr = [
+        {
+            "id": 22,
+            "seasonNumber": 0,
+            "episodeNumber": 22,
+            "title": "Drilling Down. The Lot 5 Enigma",
+            "airDateUtc": "2023-12-26T00:00:00Z",
+        },
+        {
+            "id": 1101,
+            "seasonNumber": 11,
+            "episodeNumber": 1,
+            "title": "On the Money",
+            "airDateUtc": "2023-11-07T00:00:00Z",
+        },
+        {
+            "id": 1102,
+            "seasonNumber": 11,
+            "episodeNumber": 2,
+            "title": "Heavy Lifting",
+            "airDateUtc": "2023-11-14T00:00:00Z",
+        },
+        {
+            "id": 1103,
+            "seasonNumber": 11,
+            "episodeNumber": 3,
+            "title": "Taking Their Shot",
+            "airDateUtc": "2023-11-21T00:00:00Z",
+        },
+        {
+            "id": 1104,
+            "seasonNumber": 11,
+            "episodeNumber": 4,
+            "title": "Shear Mystery",
+            "airDateUtc": "2023-11-28T00:00:00Z",
+        },
+        {
+            "id": 1105,
+            "seasonNumber": 11,
+            "episodeNumber": 5,
+            "title": "Muon The Horizon",
+            "airDateUtc": "2023-12-05T00:00:00Z",
+        },
+        {
+            "id": 1106,
+            "seasonNumber": 11,
+            "episodeNumber": 6,
+            "title": "The Grand Opening",
+            "airDateUtc": "2023-12-12T00:00:00Z",
+        },
+        {
+            "id": 1201,
+            "seasonNumber": 12,
+            "episodeNumber": 1,
+            "title": "The New Digs",
+            "airDateUtc": "2024-11-12T00:00:00Z",
+        },
+        {
+            "id": 1301,
+            "seasonNumber": 13,
+            "episodeNumber": 1,
+            "absoluteEpisodeNumber": 99,
+            "title": "The Comeback",
+            "airDateUtc": "2025-11-04T00:00:00Z",
+        },
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {},
+    )
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    probed = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert probed["untrusted"] is True
+    assert probed["available"] == {
+        22: {
+            "service": "S11E02",
+            "name": "The Lot 5 Enigma",
+            "match": "title",
+        }
+    }
+    assert all(not c["found"] for c in probed["checks"])
+    # episode_map set by hand still stands
+    mapped = web.probe_series(
+        {"service": "SBS", "title": "x", "episode_map": {"S11E01": "S11E01"}}, 1
+    )
+    assert mapped["available"][1101] == {
+        "service": "S11E01",
+        "name": "Back to the Hunt",
+    }
+    # title_matches passes the untrusted flag to sync
+    real_keep_service_list = web.keep_service_list
+    monkeypatch.setattr(web, "keep_service_list", lambda *a, **k: None)
+    tm = web.title_matches(
+        {"service": "SBS", "title": "x"},
+        {"seriesId": 1, "series": {"title": "Oak Island", "tvdbId": 276515}},
+    )
+    assert tm.get("untrusted") is True
+
+    # another language without translations still matches by number
+    spanish = [
+        {"type": "episode", "season": 11, "number": n, "name": name}
+        for n, name in enumerate(
+            [
+                "La casa del sol",
+                "El camino de la noche",
+                "Los ojos del mar",
+                "Por el bosque oscuro",
+                "Sin miedo al fuego",
+                "Bajo la lluvia",
+            ],
+            1,
+        )
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: spanish)
+    foreign = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert foreign["untrusted"] is False
+    assert len(foreign["available"]) == 6
+
+    # undetected languages (Indonesian, Turkish) and generic Chapter N titles stay trusted by number
+    for untranslated in (
+        [
+            "Awal Baru",
+            "Jejak Lama",
+            "Malam Sunyi",
+            "Langit Merah",
+            "Batas Waktu",
+            "Jalan Pulang",
+        ],
+        [
+            "Yeni Gun",
+            "Eski Izler",
+            "Sessiz Gece",
+            "Kizil Gok",
+            "Son Karar",
+            "Eve Donus",
+        ],
+        [f"Chapter {n}" for n in range(1, 7)],
+    ):
+        monkeypatch.setattr(
+            web,
+            "list_titles",
+            lambda show, names=untranslated: [
+                {"type": "episode", "season": 11, "number": n, "name": name}
+                for n, name in enumerate(names, 1)
+            ],
+        )
+        probed_other = web.probe_series({"service": "SBS", "title": "x"}, 1)
+        assert probed_other["untrusted"] is False
+        assert len(probed_other["available"]) == 6
+
+    # small listings (< 5 overlapping pairs) do not trip the untrusted rule
+    monkeypatch.setattr(web, "list_titles", lambda show: service[:4])
+    small = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert small["untrusted"] is False
+    assert 1101 in small["available"]
+
+    # untrusted pages produce no season_map suggestions and refuse number-based upgrade lookups
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    sonarr_plus = sonarr + [
+        {
+            "id": 1401,
+            "seasonNumber": 14,
+            "episodeNumber": 1,
+            "title": "Newer Season Episode",
+            "airDate": "2026-01-01",
+            "airDateUtc": "2026-01-01T09:00:00Z",
+        }
+    ]
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr_plus if path == "episode" else {},
+    )
+    probed_untrusted = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert probed_untrusted["untrusted"] is True
+    assert probed_untrusted["season_map"] == {}
+    show = {"service": "SBS", "title": "x"}
+    real_keep_service_list(999, show, probed_untrusted)
+    saved = web.read_json(web.SERVICE_LISTS, {})
+    assert saved["999"].get("untrusted") is True
+    assert web.upgrade_number(saved, {"tvdbId": 999}, show, sonarr[0]) is None
+
+
 def test_the_schedule_knows_each_episodes_latest_download(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
     import unshacklarr.sync
@@ -14033,8 +14311,87 @@ def test_the_most_exact_evidence_names_the_episode():
         dated,
     )
     assert {k: m["episodeId"] for k, m in both.items()} == {"S01E17": 1, "S01E18": 2}
-    # a title of one story is found as before: an exact title does not outrank another that holds it (a special's)
+    # a title of one story is found as before: two regular episodes, one holding the other, still match nothing
     assert found("Cap-Vert", [ep(1, "Cap-Vert"), ep(2, "Spéciale - Cap-Vert")]) == {}
+
+
+def test_an_exact_title_beats_a_special_whose_title_only_contains_it():
+    from unshacklarr.web import match_by_title
+
+    ep = lambda id_, title, season=1: {
+        "id": id_,
+        "seasonNumber": season,
+        "episodeNumber": id_,
+        "title": title,
+    }
+    found = lambda service, sonarr, tmdb=(): {
+        k: m["episodeId"]
+        for k, m in match_by_title(service, sonarr, list(tmdb)).items()
+    }
+    # J'irai dormir chez vous (#340): exact regular title beats season 0 special containing it
+    assert found(
+        [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+        [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+    ) == {"S06E04": 1}
+    assert found(
+        [{"season": 2, "number": 8, "name": "Éthiopie"}],
+        [
+            ep(1, "Éthiopie", season=1),
+            ep(
+                2,
+                "J'irai Rajeunir chez vous - épisode 10 - Les babouins d'Ethiopie et la Cinébulle",
+                season=0,
+            ),
+        ],
+    ) == {"S02E08": 1}
+    # two regular episodes stay unmatched
+    assert (
+        found(
+            [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=2)],
+        )
+        == {}
+    )
+    # a special with the exact same title stays unmatched
+    assert (
+        found(
+            [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Cap-Vert", season=0)],
+        )
+        == {}
+    )
+    # a special matching only by close spelling (not containment) stays unmatched
+    assert (
+        found(
+            [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Cap-Vret", season=0)],
+        )
+        == {}
+    )
+    # when the service lists both, each goes to its own episode
+    assert found(
+        [
+            {"season": 6, "number": 4, "name": "Cap-Vert"},
+            {"season": 6, "number": 5, "name": "Spéciale - Cap-Vert"},
+        ],
+        [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+    ) == {"S06E04": 1, "S06E05": 2}
+    # a special listed on its own exact title is not lost to the regular episode
+    assert (
+        found(
+            [{"season": 6, "number": 5, "name": "Spéciale - Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+        )
+        == {}
+    )
+    # an episode already taken by another service title is not claimed by a second one
+    assert found(
+        [
+            {"season": 6, "number": 3, "name": "Investigates: Cap-Vert"},
+            {"season": 6, "number": 4, "name": "Cap-Vert"},
+        ],
+        [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+    ) == {"S06E03": 1}
 
 
 def test_the_episode_titled_with_the_name_outranks_one_that_has_it_through_tmdb():
