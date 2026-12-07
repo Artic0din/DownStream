@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +50,10 @@ class HlsKeyPlan:
     drm: DRM_T | None
     first_init: m3u8.model.InitializationSection | None = None
     drms: dict[tuple[str, str | None, tuple[tuple[str, Any], ...], UUID | None], DRM_T] = field(default_factory=dict)
+    inherited_drm: tuple[Widevine | PlayReady, ...] = ()
+    licensed_all_drm: set[tuple[int, tuple[tuple[str, str | None, tuple[tuple[str, Any], ...]], ...]]] = field(
+        default_factory=set
+    )
 
     @classmethod
     def build(
@@ -68,6 +73,7 @@ class HlsKeyPlan:
         is not a plugin's. Raises NotImplementedError for a keyed span with no EXT-X-KEY tag that unshackle can use.
         """
         log = logging.getLogger("HLS")
+        inherited_drm = tuple(d for d in track.drm or () if isinstance(d, (Widevine, PlayReady)))
         drm = track.get_drm_for_cdm(cdm) if track.drm else None
         stub = None
         if drm is None and bridge and (system := drm_system(track.drm_preference) or cdm_system(cdm)):
@@ -97,7 +103,7 @@ class HlsKeyPlan:
             # every wanted segment comes before the first EXT-X-KEY, so it is clear, as in a download of all of them
             drm = track.drm = None
         first_init = next((segment.init_section for segment in manifest.segments if segment.init_section), None)
-        return cls(track, session, read_init, spans, keys, drm, first_init)
+        return cls(track, session, read_init, spans, keys, drm, first_init, inherited_drm=inherited_drm)
 
     @property
     def first(self) -> m3u8.model.Key | None:
@@ -165,10 +171,53 @@ class HlsKeyPlan:
             self.track.drm += HLS.alternate_drm(list(tags.values()), drm, self.session, kid)
         license_drm(self.track, drm, ctx, kid)
 
+    def _alternate_drm(self, span: KeySpan, drm: Widevine | PlayReady, kid: UUID | None) -> list[DRM_T]:
+        """The other DRM system for `span`: from its EXT-X-KEY tags, else inherited session DRM matching its KID."""
+        if alternates := HLS.alternate_drm(span.keys, drm, self.session, kid):
+            return alternates
+        span_kid = kid or drm._kid or (drm.kids[0] if len(drm.kids) == 1 else None)
+        if span_kid is None:
+            return []
+        other_type = PlayReady if isinstance(drm, Widevine) else Widevine
+        matched: list[DRM_T] = []
+        for candidate in self.inherited_drm:
+            if not isinstance(candidate, other_type) or span_kid not in candidate.kids:
+                continue
+            if len(candidate.kids) > 1:
+                scoped = copy.copy(candidate)
+                scoped._kid = span_kid
+                scoped.content_keys = dict(candidate.content_keys)
+                matched.append(scoped)
+            else:
+                matched.append(candidate)
+        return matched
+
+    @staticmethod
+    def _span_all_drm_sig(
+        drm: DRM_T, span: KeySpan
+    ) -> tuple[int, tuple[tuple[str, str | None, tuple[tuple[str, Any], ...]], ...]]:
+        return (
+            id(drm),
+            tuple((str(tag), tag.base_uri, tuple(sorted(tag._extra_params.items()))) for tag in span.keys if tag),
+        )
+
+    def _license_span(self, span: KeySpan | None, drm: DRM_T, ctx: DownloadContext, kid: UUID | None) -> None:
+        if DOWNLOAD_ALL_DRM.is_set() and isinstance(drm, (Widevine, PlayReady)) and span is not None:
+            effective_kid = kid or drm._kid
+            previous_drm = self.track.drm
+            self.track.drm = [drm, *self._alternate_drm(span, drm, effective_kid)]
+            try:
+                license_drm(self.track, drm, ctx, effective_kid)
+            finally:
+                self.track.drm = previous_drm
+        else:
+            license_drm(self.track, drm, ctx, kid)
+
     def license_later(self, ctx: DownloadContext) -> None:
         """License each later pair of EXT-X-KEY tag and init Key ID once.
 
-        It fetches no AES-128 or SAMPLE-AES key: a licence-only run needs none.
+        It fetches no AES-128 or SAMPLE-AES key: a licence-only run needs none. Under --all-drm, each later
+        Widevine or PlayReady span exposes its own matching alternate DRM on `track.drm` while licensing.
         """
         for span in self.spans:
             key = self.keys.get(span.start)
@@ -176,7 +225,13 @@ class HlsKeyPlan:
                 continue
             kid = self.kid(key, span.init_section)
             drm, new = self.key_drm(key, kid)
-            if new:
+            if DOWNLOAD_ALL_DRM.is_set() and isinstance(drm, (Widevine, PlayReady)):
+                sig = self._span_all_drm_sig(drm, span)
+                if not new and sig in self.licensed_all_drm:
+                    continue
+                self.licensed_all_drm.add(sig)
+                self._license_span(span, drm, ctx, kid)
+            elif new:
                 license_drm(self.track, drm, ctx, kid)
 
     def switch(
@@ -195,7 +250,20 @@ class HlsKeyPlan:
         with licensing(ctx):
             kid = self.kid(key, init_section, lambda _: init_data)
             drm, new = self.key_drm(key, kid)
-        if new:
+        span = next(
+            (
+                s
+                for s in self.spans
+                if self.keys.get(s.start) is key and (init_section is None or s.init_section == init_section)
+            ),
+            next((s for s in self.spans if self.keys.get(s.start) is key), None),
+        )
+        if DOWNLOAD_ALL_DRM.is_set() and isinstance(drm, (Widevine, PlayReady)) and span is not None:
+            sig = self._span_all_drm_sig(drm, span)
+            if new or sig not in self.licensed_all_drm:
+                self.licensed_all_drm.add(sig)
+                self._license_span(span, drm, ctx, kid)
+        elif new:
             license_drm(self.track, drm, ctx, kid)
         if (
             isinstance(drm, (Widevine, PlayReady))
