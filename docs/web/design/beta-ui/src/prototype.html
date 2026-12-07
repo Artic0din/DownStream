@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Series – DownStream</title>
+<style>
+<!--CSS-->
+</style>
+<style>
+/* ===== Prototype only: page frame and the motion the boards can't show ===== */
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); }
+#app { height: 100dvh; }
+
+/* Navigation. Tabs: a 150 ms cross-fade. Push: the new view rises 8 px over 220 ms while the old one fades.
+   Pop: a 220 ms cross-fade. No blur, no shared element. Reduced motion: a 120 ms fade, no travel, no delay. */
+.side { view-transition-name: side; }
+.tabbar { view-transition-name: bar; }
+::view-transition-group(side), ::view-transition-group(bar) { animation: none; }
+::view-transition-old(side), ::view-transition-old(bar) { display: none; }
+::view-transition-new(side), ::view-transition-new(bar) { animation: none; }
+::view-transition-old(root) { animation: 150ms var(--ease-out) both vt-out; }
+::view-transition-new(root) { animation: 150ms var(--ease-out) both vt-in; }
+html[data-nav="push"]::view-transition-new(root) { animation: 220ms var(--ease-out) both vt-rise; }
+html[data-nav="pop"]::view-transition-new(root) { animation-duration: 220ms; }
+html.rm::view-transition-old(root) { animation: 120ms linear both vt-out; }
+html.rm::view-transition-new(root) { animation: 120ms linear both vt-in; }
+@keyframes vt-out { to { opacity: 0; } }
+@keyframes vt-in { from { opacity: 0; } }
+@keyframes vt-rise { from { opacity: 0; translate: 0 8px; } }
+
+/* After a push: the hero copy arrives in order, 30 ms apart (90 ms for the last) */
+.hero.enter .copy > * { animation: rise 220ms var(--ease-out) both; animation-delay: calc(var(--i, 0) * 30ms); }
+.hero.enter .copy > :nth-child(2) { --i: 1; } .hero.enter .copy > :nth-child(3) { --i: 2; } .hero.enter .copy > :nth-child(n+4) { --i: 3; }
+html.rm .hero.enter .copy > * { animation: fade 120ms linear both; animation-delay: 0ms; }
+@keyframes rise { from { opacity: 0; translate: 0 8px; } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes fade-out { to { opacity: 0; } }
+
+/* Sheets rise from the bottom edge (narrow) or settle in place (wide); they leave faster than they come */
+.scrim.in { animation: fade 250ms var(--ease-out) both; }
+.sheet.in { animation: sheet-in 350ms var(--ease-out) both; }
+.scrim.out { animation: fade-out 150ms var(--ease-out) both; }
+.sheet.out { animation: sheet-out 150ms var(--ease-out) both; }
+@keyframes sheet-in { from { opacity: 0; transform: translateY(48px); } }
+@keyframes sheet-out { to { opacity: 0; transform: translateY(12px); } }
+html.rm .sheet.in, html.rm .scrim.in { animation: fade 120ms linear both; }
+html.rm .sheet.out, html.rm .scrim.out { animation: fade-out 120ms linear both; }
+
+/* Answer sent or question gone: the card leaves, its space closes, the resumed download arrives */
+.stage.ask.leaving { animation: leave 200ms var(--ease-out) both; }
+html.rm .stage.ask.leaving { animation: fade-out 120ms linear both; }
+@keyframes leave { to { opacity: 0; translate: 0 -8px; } }
+.collapse { overflow: hidden; transition: height 220ms var(--ease-out), margin 220ms var(--ease-out); }
+.job.enter { animation: rise 220ms var(--ease-out) both; }
+html.rm .job.enter { animation: fade 120ms linear both; }
+.eplist.loaded { animation: fade 220ms var(--ease-out) both; }
+html.rm .eplist.loaded { animation-duration: 120ms; }
+
+/* Confirmation */
+.confirm { width: min(340px, calc(100% - 32px)); padding: var(--s5) var(--s5) var(--s4); border: 0; border-radius: var(--r-card); background: var(--elevated);
+  color: var(--label); box-shadow: 0 30px 80px oklch(0 0 0 / 0.32), 0 0 0 0.5px var(--sep); text-align: center; overscroll-behavior: contain;
+  opacity: 0; scale: 0.99; transition: opacity 150ms var(--ease-out), scale 150ms var(--ease-out), overlay 150ms allow-discrete, display 150ms allow-discrete; }
+.confirm[open] { opacity: 1; scale: 1; transition-duration: 250ms; }
+@starting-style { .confirm[open] { opacity: 0; scale: 0.98; } }
+.confirm::backdrop { background: oklch(0 0 0 / 0); transition: background 250ms var(--ease-out), overlay 250ms allow-discrete, display 250ms allow-discrete; }
+.confirm[open]::backdrop { background: var(--scrim); }
+@starting-style { .confirm[open]::backdrop { background: oklch(0 0 0 / 0); } }
+html.rm .confirm, html.rm .confirm[open] { scale: 1; transition-duration: 120ms; }
+.confirm h2 { font: 700 var(--t-title3)/1.25 var(--font); text-wrap: balance; }
+.confirm p { margin-top: var(--s2); font-size: var(--t-sub); color: var(--label-2); text-wrap: pretty; }
+.confirm form { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); margin-top: var(--s5); }
+.confirm .btn { width: 100%; }
+</style>
+</head>
+<body>
+<div class="app" id="app"></div>
+<div class="sr" role="status" id="live"></div>
+<script>
+<!--DATA-->
+<!--JS-->
+<!--SCENES-->
+/* ---------- Prototype ---------- */
+document.body.insertAdjacentHTML('afterbegin', SPRITE);
+const Q = new URLSearchParams(location.search), root = document.documentElement;
+if (Q.get('theme')) root.style.colorScheme = Q.get('theme');
+const motionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+const syncMotion = () => root.classList.toggle('rm', Q.get('rm') === '1' || motionQuery.matches);
+syncMotion(); motionQuery.addEventListener('change', syncMotion);
+const RM = () => root.classList.contains('rm');
+const app = document.getElementById('app'), liveRegion = document.getElementById('live');
+const say = text => { liveRegion.textContent = ''; setTimeout(() => { liveRegion.textContent = text; }, 50); };
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const busyBtn = (b, label) => { b.disabled = true; b.dataset.label = b.innerHTML; b.setAttribute('aria-label', label); b.innerHTML = '<span class="spin"></span>'; };
+// The downloads list is two columns once the main column is 760 px wide: a run's log then opens beside the list
+const wideMain = () => { const m = app.querySelector('.main'); if (!m) return false;
+  const cs = getComputedStyle(m); return m.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) >= 760; };  // the container query's box
+
+// Series search: filtered here as it is typed; the narrow Search button opens the field
+let seriesQ = '', searchOpen = false;
+const shelf = () => series({ q: seriesQ, open: searchOpen });
+const searchInput = () => [...app.querySelectorAll('.search input')].find(i => i.getClientRects().length);
+
+/* Routes: depth decides the transition (same depth = tab, deeper = push, shallower = pop).
+   Every series goes somewhere real: a managed one to its detail, any other to setting it up. */
+const ROUTES = [
+  [/^#\/login$/, 0, () => [login(), 'Sign In']],
+  [/^#\/series\/(\d+)\/episodes$/, 2, m => [episodes(byTvdb(+m[1]), { loading: true }), 'Episodes']],
+  [/^#\/series\/(\d+)$/, 1, m => { const s = byTvdb(+m[1]); return s ? [managed(s) ? detail(s) : setupSeries(s), s.title] : [shelf(), 'Series']; }],
+  [/^#\/downloads$/, 0, () => [downloads(), 'Downloads']],
+  [/^#\/waiting$/, 1, () => [waiting(), 'Waiting to Import']],
+  [/^#\/log\/(.+)$/, 1, m => { const h = DATA.history.find(x => x.id === m[1]) || DATA.history[1];
+    return [wideMain() ? downloads({ sel: h.id }) : runLog(h), `${h.series} ${h.sxxeyy}`]; }],
+  [/^#\/services$/, 0, () => [services(), 'Services']],
+  [/^#\/settings$/, 0, () => [settings(), 'Settings']],
+  [/^.*$/, 0, () => [shelf(), 'Series']],
+];
+const match = hash => { for (const [re, depth, view] of ROUTES) { const m = hash.match(re); if (m) return { hash, depth, view, m }; } };
+
+let current = null;
+const scrollMemory = {};
+const scroller = () => app.querySelector('.scroll');
+function focusView() { const h = app.querySelector('#view-h') || app.querySelector('h1'); if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); } }
+function render(r, { enter = false, focus = true } = {}) {
+  uid = 0;
+  const [html, title] = r.view(r.m);
+  app.innerHTML = html;
+  document.title = `${title} – DownStream`;
+  settle(app);
+  if (enter) app.querySelector('.hero')?.classList.add('enter');
+  if (focus) focusView();
+  if (/\/episodes$/.test(r.hash)) loadEpisodes(r);
+}
+function rerender() { const keep = scroller()?.scrollTop || 0; render(current, { focus: false }); const sc = scroller(); if (sc) sc.scrollTop = keep; }
+async function loadEpisodes(r) {
+  await wait(700);
+  if (current !== r) return;
+  const hadFocus = document.activeElement?.id === 'view-h' || document.activeElement === document.body;
+  uid = 0;
+  app.innerHTML = episodes(byTvdb(+r.m[1]), { pick: [] });
+  app.querySelector('.eplist')?.classList.add('loaded');
+  countSelection();
+  if (hadFocus) focusView();
+}
+function navigate(hash, { replace = false } = {}) {
+  const to = match(hash || '#/series'), from = current;
+  const kind = !from ? 'none' : to.depth > from.depth ? 'push' : to.depth < from.depth ? 'pop' : 'tab';
+  if (from) scrollMemory[from.hash] = scroller()?.scrollTop || 0;
+  const inPlace = from && /^#\/(downloads|log\/)/.test(from.hash) && /^#\/(downloads|log\/)/.test(to.hash) && wideMain();
+  const update = () => {
+    current = to;
+    render(to, { enter: kind === 'push' && to.depth === 1, focus: !!from && !inPlace });
+    const sc = scroller();
+    if (sc) sc.scrollTop = inPlace ? scrollMemory[from.hash] || 0 : kind === 'pop' ? scrollMemory[to.hash] || 0 : 0;
+    if (inPlace) app.querySelector('.hrow.sel a, .hrow a[href="' + from.hash + '"]')?.focus({ preventScroll: true });
+  };
+  if (!from || inPlace || !document.startViewTransition) { update(); return; }
+  root.dataset.nav = kind;
+  document.startViewTransition(update).finished.finally(() => { delete root.dataset.nav; });
+}
+const go = (href, replace = false) => { history[replace ? 'replaceState' : 'pushState'](null, '', href); navigate(href); };
+window.addEventListener('popstate', () => navigate(location.hash));
+
+/* Sheets: the rest of the app goes inert, focus moves to the title, Escape or Cancel closes and focus returns */
+let sheetFrom = null;
+function openSheet(html, trigger) {
+  closeSheet(true);
+  sheetFrom = trigger;
+  app.insertAdjacentHTML('beforeend', html);
+  app.querySelectorAll(':scope > :not(.scrim, .sheet)').forEach(el => { el.inert = true; });
+  app.querySelector('.scrim').classList.add('in'); app.querySelector('.sheet').classList.add('in');
+  app.querySelector('#sheet-t').focus();
+  syncSheet();
+}
+async function closeSheet(now = false) {
+  const sh = app.querySelector('.sheet'), sc = app.querySelector('.scrim');
+  if (!sh) return;
+  app.querySelectorAll('[inert]').forEach(el => { el.inert = false; });
+  if (!now) { sh.classList.replace('in', 'out'); sc.classList.replace('in', 'out'); await wait(RM() ? 120 : 150); }
+  sh.remove(); sc.remove();
+  if (sheetFrom?.isConnected) sheetFrom.focus(); sheetFrom = null;
+}
+// A sheet's primary action is offered once every field it asks for is filled
+function syncSheet() {
+  const sh = app.querySelector('.sheet'), r = sh?.querySelector('.bar-h .r .btn');
+  if (!r) return;
+  const fields = [...sh.querySelectorAll('input.field:not([readonly]):not([placeholder]), textarea.field')];
+  const pw = sh.querySelector('#sheet-t').textContent === 'Change Password', min = f => pw && f === fields[1] ? 8 : 1;
+  if (pw && fields[1].value.length >= 8) { fields[1].removeAttribute('aria-invalid'); sh.querySelector('.fnote.bad')?.remove(); }
+  r.disabled = !fields.every(f => f.value.trim().length >= min(f));
+}
+function sheetFor(key) { const [k, arg] = key.split(':'); return SHEETS[k](arg); }
+
+/* Confirmation: a native modal dialog as an alert dialog */
+function confirmBox(title, body, action, onYes, trigger) {
+  app.querySelector('#confirm')?.remove();
+  app.insertAdjacentHTML('beforeend', `<dialog class="confirm" id="confirm" role="alertdialog" aria-labelledby="cf-t" ${body ? 'aria-describedby="cf-d"' : ''}>
+    <h2 id="cf-t">${title}</h2>${body ? `<p id="cf-d">${body}</p>` : ''}<form method="dialog"><button class="btn lg" value="cancel" autofocus>Cancel</button>
+    <button class="btn lg danger" value="yes">${action}</button></form></dialog>`);
+  const d = app.querySelector('#confirm');
+  d.addEventListener('close', () => { d.remove(); if (d.returnValue === 'yes') onYes(); else trigger?.focus(); }, { once: true });
+  d.showModal();
+}
+
+/* Actions */
+const queue = (s, e) => {
+  const id = e.id || `${s.tvdbId}-${e.sxxeyy}`, h = DATA.history.findIndex(x => x.tvdbId === s.tvdbId && x.sxxeyy === e.sxxeyy && x.outcome !== 'downloaded');
+  if (h >= 0) DATA.history.splice(h, 1);
+  DATA.live.push({ id: `waiting-${id}`, series: s.title, tvdbId: s.tvdbId, sxxeyy: e.sxxeyy, title: e.title, service: (S.config.series[s.tvdbId] || e).service,
+    episodeId: e.id || id, step: 'queued', waiting: true, live: {} });
+  DATA.busy.queued += 1;
+};
+const seriesNow = () => byTvdb(+current.hash.split('/')[2]);
+const ACTIONS = {
+  dl(b) { const s = seriesNow(), e = missingFor(s).find(x => x.sxxeyy === b.dataset.sx) || { sxxeyy: b.dataset.sx };
+    queue(s, e); rerender(); say(`${s.title} ${e.sxxeyy} queued`); },
+  dlall() { const s = seriesNow(), rows = missingFor(s).filter(e => !liveFor(e.id || `${s.tvdbId}-${e.sxxeyy}`));
+    rows.forEach(e => queue(s, e)); rerender(); say(`${plural(rows.length, 'episode', 'episodes')} of ${s.title} queued`); },
+  async retry(b) { const s = seriesNow(); busyBtn(b, 'Retrying'); await wait(700);
+    missingFor(s).filter(e => e.hist).forEach(e => queue(s, e)); delete S.health[s.tvdbId]; rerender(); say(`Retrying ${s.title}`); },
+  async probe(b) { busyBtn(b, 'Checking'); await wait(1100); DATA.probe.checked = new Date().toISOString(); rerender(); say('Checked'); },
+  async upcheck() { const s = seriesNow(); Object.assign(DATA.upgradeScan, { running: true, series: s.title, stopping: false }); rerender(); say('Checking for upgrades');
+    await wait(3200); if (!DATA.upgradeScan.running) return;
+    DATA.upgrades[s.tvdbId] = { scanned: true, items: [] }; DATA.upgradeScan.running = false; rerender(); say('No upgrades found'); },
+  async upstop() { DATA.upgradeScan.stopping = true; rerender(); await wait(800); Object.assign(DATA.upgradeScan, { running: false, stopping: false }); rerender(); say('Check stopped'); },
+  seldl() { const s = seriesNow(), on = [...app.querySelectorAll('.eplist .tick:checked')].map(t => t.closest('.ep'));
+    const eps = episodesOf(s), picked = on.map(r => eps.find(e => r.textContent.includes(e.sxxeyy || code(e)))).filter(Boolean);
+    picked.forEach(e => queue(s, { ...e, sxxeyy: e.sxxeyy || code(e) }));
+    uid = 0; app.innerHTML = episodes(s, { pick: [] }); countSelection(); say(`${plural(picked.length, 'episode', 'episodes')} queued`); },
+  stoprun(b) { const c = DATA.live.find(x => x.id === b.dataset.stoprun); if (!c) return;
+    DATA.live.splice(DATA.live.indexOf(c), 1); if (DATA.approval?.run === c.id) DATA.approval = null;
+    if (!c.waiting) DATA.history.unshift({ id: c.id, series: c.series, tvdbId: c.tvdbId, sxxeyy: c.sxxeyy, title: c.title, service: c.service,
+      episodeId: c.episodeId, outcome: 'stopped', cause: '', ended: new Date().toISOString() });
+    rerender(); say(`${c.series} ${c.sxxeyy} ${c.waiting ? 'removed from the queue' : 'stopped'}`); },
+  resume(b) { DATA.live.filter(c => c.batch === b.dataset.resume).forEach(c => { c.paused = false; c.pause = null; }); rerender(); say('Resumed'); },
+  import(b) { const L = DATA.leftovers.items, i = L.findIndex(x => x.folder === b.dataset.import); const it = L.splice(i, 1)[0]; rerender();
+    say(`${it.series} ${it.sxxeyy} sent to Sonarr to import`); },
+  async checkall(b) { busyBtn(b, 'Checking'); await wait(1600); rerender(); say('Every service checked'); },
+  allow() { DATA.status.downloader.proxy_refused = null; rerender(); say('Proxies allowed'); },
+  async signin(b) { const t = b.dataset.signin, input = app.querySelector('.sheet input.field');
+    if (!input.value.trim()) { input.setAttribute('aria-invalid', 'true'); input.focus(); return; }
+    busyBtn(b, 'Signing in'); await wait(1000);
+    S.authentication_setups = S.authentication_setups.filter(x => x.service !== t);
+    S.authentication[t] = { ...S.authentication[t], state: 'validated', validated_at: new Date().toISOString(), needs_user_action: false };
+    await closeSheet(); rerender(); app.querySelector(`#svc-${t}`)?.closest('.svc').querySelector('.btn')?.focus(); say(`Signed in to ${svcName(t)}`); },
+  signout() { go('#/login'); },
+  // Retry from History or a run's log: the run is queued again and leaves History
+  hretry(b) { const h = DATA.history.find(x => x.id === b.dataset.hretry); if (!h) return;
+    queue(byTvdb(h.tvdbId), { id: h.episodeId, sxxeyy: h.sxxeyy, title: h.title, service: h.service });
+    if (current.hash.startsWith('#/log/')) go('#/downloads', true); else rerender();
+    focusView(); say(`Retrying ${h.series} ${h.sxxeyy}`); },
+  async test(b) { const k = b.dataset.test, swap = st => { app.querySelector(`[data-test="${k}"]`).closest('.cell').outerHTML = testRow(st, '', k);
+      return app.querySelector(`[data-test="${k}"]`); };
+    swap('testing'); say(`Testing ${k}`); await wait(1200); swap('ok').focus(); say(`${k} connected`); },
+  search() { searchOpen = true; rerender(); searchInput()?.focus(); },
+  clearsearch() { seriesQ = ''; rerender(); searchInput()?.focus(); },
+  async copy(b) { try { await navigator.clipboard.writeText(b.dataset.copy); } catch { /* file:// may refuse; the label still says what happened */ }
+    const keep = b.innerHTML; b.innerHTML = `${ic('check')}Copied`; say('Code copied'); await wait(1600); b.innerHTML = keep; },
+};
+
+app.addEventListener('click', e => {
+  const a = e.target.closest('a[href^="#"]');
+  if (a && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+    const href = a.getAttribute('href');
+    e.preventDefault();
+    if (href === '#' || href.startsWith('#not-managed')) { if (href !== '#') app.querySelector('#not-managed')?.scrollIntoView({ behavior: RM() ? 'auto' : 'smooth' }); return; }
+    if (a.matches('.hrow a') && href === current.hash) { go('#/downloads'); return; }  // the open log closes
+    if (href !== location.hash) go(href);
+    return;
+  }
+  const t = e.target.closest('button, [data-close]');
+  if (!t || t.disabled) return;
+  const ds = t.dataset;
+  if (t.closest('.sheet') && t.matches('.bar-h .r .btn') && t.textContent.trim() === 'Create') {
+    const sh = app.querySelector('.sheet'); sh.outerHTML = keySheet(true).replace(/^<div class="scrim"[^>]*><\/div>/, ''); app.querySelector('.sheet').classList.add('in');
+    app.querySelector('#sheet-t').focus(); say('API key created'); return;
+  }
+  if (t.matches('[role="option"]')) { const pick = t.textContent.trim(); sheetFrom?.querySelector('.trail')?.firstChild?.replaceWith(pick); closeSheet(); say(`Service: ${pick}`); return; }
+  if ('close' in ds) { closeSheet(); return; }
+  if (t.closest('.sheet .stack') && !ds.signin) { closeSheet(); say(t.textContent.trim() === 'Download' ? 'Backup downloaded' : 'Done'); return; }
+  if (ds.sheet) { openSheet(sheetFor(ds.sheet), t); return; }
+  if (ds.pick) { openSheet(servicePicker(byTvdb(+ds.pick)), t); return; }
+  if (ds.stop) { const s = byTvdb(+ds.stop), show = S.config.series[s.tvdbId];
+    confirmBox(`Stop Managing ${esc(s.title)}?`, `DownStream forgets its ${svcName(show.service)} link and stops downloading new episodes. Episodes already in Sonarr stay.`,
+      'Stop Managing', () => { delete S.config.series[s.tvdbId]; go('#/series'); say(`Stopped managing ${s.title}`); }, t); return; }
+  if (ds.confirm) { confirmBox(esc(ds.confirm), '', 'Delete', () => {
+      if (ds.del) { const L = DATA.leftovers.items; L.splice(L.findIndex(x => x.folder === ds.del), 1); }
+      else if (/API key/.test(ds.confirm)) DATA.session.api_key.set = false;
+      else if (/cookies/.test(ds.confirm)) { const sv = t.closest('.svc').querySelector('h2').id.slice(4); DATA.cookies.files[sv] = []; }
+      rerender(); say('Deleted'); }, t); return; }
+  if (t.classList.contains('sync')) { runSync(t); return; }
+  if (t.classList.contains('more')) { const p = app.querySelector(`#${t.getAttribute('aria-controls')}`); p.classList.remove('clamp3'); p.tabIndex = -1; t.remove(); p.focus(); return; }
+  if (ds.selall) { const ticks = [...t.closest('section').querySelectorAll(`.tick[data-kind="${ds.selall}"]`)], all = ticks.every(x => x.checked);
+    ticks.forEach(x => { x.checked = !all; }); countSelection(); return; }
+  if (ds.retry !== undefined) { ACTIONS.retry(t); return; }
+  for (const k of Object.keys(ACTIONS)) if (k in ds) { ACTIONS[k](t); return; }
+});
+app.addEventListener('change', e => { if (e.target.matches('.eplist .tick')) countSelection(); });
+app.addEventListener('input', e => {
+  if (e.target.matches('.search input')) { const at = e.target.selectionStart; seriesQ = e.target.value; rerender();
+    const i = searchInput(); i?.focus(); i?.setSelectionRange(at, at); return; }
+  if (e.target.closest('.sheet')) syncSheet();
+  const f = e.target.closest('form[data-settings]'); if (f) f.querySelector('.savebar .btn').disabled = false;
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && app.querySelector('.sheet') && !app.querySelector('#confirm')) { e.preventDefault(); closeSheet(); }
+});
+
+/* Episodes selection: the count and Download follow the ticks, missing and upgrades alike */
+function countSelection() {
+  const n = app.querySelectorAll('.eplist .tick:checked').length;
+  app.querySelectorAll('[data-selcount]').forEach(el => { el.textContent = n ? `${n} Selected` : 'Select Episodes'; });
+  app.querySelectorAll('[data-seldl]').forEach(b => { b.disabled = !n; });
+  app.querySelectorAll('[data-selall]').forEach(b => { const sec = b.closest('section');
+    const L = selLabel(b.dataset.selall, [...sec.querySelectorAll(`.tick[data-kind="${b.dataset.selall}"]`)].every(x => x.checked));
+    b.textContent = L; b.setAttribute('aria-label', `${L}, ${sec.querySelector('h2').textContent}`); });
+}
+
+/* Sync: idle → busy → done → idle; the icon cross-fades, the label swaps in place */
+async function runSync(b) {
+  if (b.dataset.state !== 'idle') return;
+  b.dataset.state = 'busy'; b.setAttribute('aria-disabled', 'true'); say('Syncing');
+  await wait(2400); b.dataset.state = 'done'; say('Sync finished');
+  await wait(1600); b.dataset.state = 'idle'; b.removeAttribute('aria-disabled');
+}
+
+/* Forms: sign in, settings, answers. A sheet's or the search's Enter is the click on its default button, already handled. */
+app.addEventListener('submit', async e => {
+  if (e.target.closest('.sheet, .search')) { e.preventDefault(); return; }
+  if (e.target.closest('.auth')) { e.preventDefault(); go('#/series', true); return; }
+  if (e.target.matches('[data-settings]')) { e.preventDefault(); e.target.querySelector('.savebar .btn').disabled = true; say('Settings saved'); return; }
+  const f = e.target.closest('form[data-answer]');
+  if (!f) return;
+  e.preventDefault();
+  const input = f.elements.answer, btn = f.querySelector('button'), card = f.closest('.stage.ask');
+  if (btn.getAttribute('aria-disabled') === 'true') return;
+  if (!input.value.trim()) {
+    input.setAttribute('aria-invalid', 'true');
+    if (!card.querySelector('.fnote')) { f.insertAdjacentHTML('afterend', `<p class="fnote bad" id="${input.id}-e">${ic('alert')}Type the answer, then send it</p>`);
+      input.setAttribute('aria-describedby', `${input.id}-e`); }
+    input.focus(); return;
+  }
+  input.removeAttribute('aria-invalid'); card.querySelector('.fnote')?.remove();
+  input.readOnly = true; btn.setAttribute('aria-disabled', 'true'); btn.setAttribute('aria-label', 'Sending'); btn.innerHTML = '<span class="spin"></span>';
+  say('Sending your answer');
+  await wait(900);
+  const c = DATA.live.find(x => x.id === f.dataset.answer);
+  // ?stale=1: the run stopped asking while the answer was typed. The card says so in a line, then removes itself.
+  if (Q.get('stale') === '1') {
+    f.outerHTML = '<div class="wait" role="status"><span class="spin" aria-hidden="true"></span>No longer waiting for an answer</div>';
+    c.prompt = null; c.step = 'downloading'; c.live = { status: 'downloading', progress: 0.4, speed: '6.1 MB/s', completed_tracks: 0, total_tracks: 4, phase: '' };
+    await wait(1800); return leaveCard(card, c, `${c.series} ${c.sxxeyy} no longer needs an answer`);
+  }
+  c.prompt = null; c.step = 'downloading'; c.live = { status: 'downloading', progress: 0.4, speed: '6.1 MB/s', completed_tracks: 0, total_tracks: 4, phase: '' }; c.rate = 0.55;
+  leaveCard(card, c, `Answer sent. ${c.series} ${c.sxxeyy} is downloading`);
+});
+async function leaveCard(card, c, msg) {
+  card.classList.add('leaving');
+  await wait(RM() ? 120 : 200);
+  if (!RM()) { card.style.height = `${card.offsetHeight}px`; card.classList.add('collapse'); card.offsetHeight; card.style.height = '0px'; card.style.marginBlock = '0px'; await wait(220); }
+  rerender();
+  app.querySelector(`.job[data-run="${c.id}"]`)?.classList.add('enter');
+  const now = [...app.querySelectorAll('.sec h2')].find(h => h.textContent === 'Now');
+  if (now) { now.tabIndex = -1; now.focus({ preventScroll: true }); }
+  say(msg);
+}
+
+/* Pairing: approved on the other device after a while, so the sheet closes itself and the card shows signed in */
+setTimeout(function pairing() {
+  if (!app.querySelector('.sheet .act-code')) { setTimeout(pairing, 1000); return; }
+  setTimeout(async () => { const t = S.pairing.service; if (!app.querySelector('.sheet .act-code')) return pairing();
+    S.authentication[t] = { ...S.authentication[t], state: 'validated', validated_at: new Date().toISOString(), needs_user_action: false };
+    await closeSheet(); rerender(); say(`Signed in to ${svcName(t)}`); }, 6000);
+}, 1000);
+
+/* SSE stand-in: one progress event a second for every running download, patched in place */
+const RATE = { '20261205-033512-000002-372264-S06E04': (64.2 - 58.6) / 30 };
+function tick() {
+  for (const c of active()) {
+    if (c.prompt || c.step !== 'downloading' || !c.live) continue;
+    const L = c.live;
+    if (isMux(c)) { if (c.mux) { c.mux.done = Math.min(c.mux.total, c.mux.done + 18e6); if (c.mux.done >= c.mux.total) c.step = 'importing'; } }
+    else if (L.progress < 90) {
+      L.progress = Math.min(90, L.progress + (c.rate || RATE[c.id] || 0.2));
+      if (L.total_tracks) L.completed_tracks = Math.min(L.total_tracks - 1, Math.floor(L.progress / 100 * L.total_tracks));
+      L.speed = `${(Number.parseFloat(L.speed) + (Math.random() - 0.5) * 0.4).toFixed(1)} MB/s`;
+    } else { L.phase = 'muxing'; }  // no work folder known, so no byte count: Muxing with a busy bar
+    patch(c);
+  }
+}
+function patch(c) {
+  const row = app.querySelector(`.job[data-run="${c.id}"]`);
+  if (row) {
+    const bar = row.querySelector('.bar');
+    if (jobBusy(c) !== bar.classList.contains('busy')) { row.outerHTML = jobRow(c); }
+    else { const p = jobPct(c); bar.style.setProperty('--p', `${p}%`); bar.setAttribute('aria-valuenow', Math.floor(p));
+      row.querySelector('.stat').innerHTML = jobStat(c).map(x => `<span>${x}</span>`).join(''); }
+  }
+  app.querySelectorAll(`[data-pct="${c.id}"]`).forEach(el => { el.textContent = pct(c.live.progress); });
+  app.querySelectorAll(`[data-ring="${c.id}"]`).forEach(el => { el.style.setProperty('--p', c.live.progress); el.setAttribute('aria-label', `Downloading ${pct(c.live.progress)}`); });
+  const t = app.querySelector(`.tile[data-tvdb="${c.tvdbId}"]`);
+  if (t) { const st = tileState(byTvdb(c.tvdbId)); t.querySelector('.line i')?.style.setProperty('--p', `${st.line}%`); if (st.sub) t.querySelector('.sub').textContent = st.sub; }
+}
+setInterval(tick, 1000);
+
+<!--PROTO-->
+navigate(location.hash || '#/series');
+</script>
+</body>
+</html>

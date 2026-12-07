@@ -13,14 +13,14 @@ _OUT_ENV = "DOWNSTREAM_BASELINE_OUT"
 
 
 def _suite_for(nodeid: str) -> str:
-    if nodeid.startswith("unshacklarr/tests/beta/"):
-        return "unshacklarr_beta"
-    if nodeid.startswith("unshacklarr/"):
-        return "unshacklarr"
-    if nodeid.startswith("unshackle/"):
-        return "unshackle"
-    if nodeid.startswith("molt/"):
-        return "molt"
+    if nodeid.startswith("tests/web/beta/"):
+        return "web_beta"
+    if nodeid.startswith("tests/web/"):
+        return "web"
+    if nodeid.startswith("tests/downloader/"):
+        return "downloader"
+    if nodeid.startswith("tests/services/"):
+        return "services"
     return "other"
 
 

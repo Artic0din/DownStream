@@ -6,13 +6,6 @@ resolution-markers = [
     "python_full_version < '3.12'",
 ]
 
-[manifest]
-members = [
-    "downstream-workspace",
-    "unshacklarr",
-    "unshackle",
-]
-
 [[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
@@ -732,12 +725,53 @@ wheels = [
 ]
 
 [[package]]
-name = "downstream-workspace"
-version = "0.0.0"
-source = { virtual = "." }
+name = "downstream"
+version = "1.6.0"
+source = { editable = "." }
 dependencies = [
-    { name = "unshacklarr" },
-    { name = "unshackle" },
+    { name = "aiohttp" },
+    { name = "aiohttp-swagger3" },
+    { name = "apprise" },
+    { name = "brotli" },
+    { name = "click" },
+    { name = "construct" },
+    { name = "cryptography" },
+    { name = "filelock" },
+    { name = "fonttools" },
+    { name = "jsonpickle" },
+    { name = "langcodes" },
+    { name = "language-data" },
+    { name = "lxml" },
+    { name = "mediaexport" },
+    { name = "mutagen" },
+    { name = "platformdirs" },
+    { name = "protobuf" },
+    { name = "py-vapid" },
+    { name = "pycaption" },
+    { name = "pycountry" },
+    { name = "pycryptodomex" },
+    { name = "pyjwt" },
+    { name = "pymediainfo" },
+    { name = "pymp4" },
+    { name = "pymysql" },
+    { name = "pyplayready" },
+    { name = "pysubs2", version = "1.8.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "pysubs2", version = "1.9.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pywebpush" },
+    { name = "pywidevine", extra = ["serve"] },
+    { name = "pyyaml" },
+    { name = "requests", extra = ["socks"] },
+    { name = "rich" },
+    { name = "rich-click" },
+    { name = "rlaphoenix-m3u8" },
+    { name = "rnet" },
+    { name = "ruamel-yaml" },
+    { name = "segno" },
+    { name = "sortedcontainers" },
+    { name = "subby" },
+    { name = "subtitle-filter" },
+    { name = "unidecode" },
+    { name = "urllib3" },
 ]
 
 [package.dev-dependencies]
@@ -769,8 +803,48 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "unshacklarr", editable = "unshacklarr" },
-    { name = "unshackle", editable = "unshackle" },
+    { name = "aiohttp", specifier = ">=3.14.4,<4" },
+    { name = "aiohttp-swagger3", specifier = ">=0.9.0,<1" },
+    { name = "apprise", specifier = ">=1.8" },
+    { name = "brotli", specifier = ">=1.2.1,<2" },
+    { name = "click", specifier = ">=8.2,<9" },
+    { name = "construct", specifier = ">=2.8.8,<3" },
+    { name = "cryptography", specifier = ">=45.0.0,<47" },
+    { name = "filelock", specifier = ">=4.2.1,<5" },
+    { name = "fonttools", specifier = ">=4.60.2,<5" },
+    { name = "jsonpickle", specifier = ">=3.0.4,<5" },
+    { name = "langcodes", specifier = ">=3.4.0,<4" },
+    { name = "language-data", specifier = ">=1.4.0,<2" },
+    { name = "lxml", specifier = ">=6.1.0,<7" },
+    { name = "mediaexport", git = "https://github.com/unshackle-dl/mediaexport?rev=0ed846cb4d40d514c3b9f55e1814ea2f3090b884" },
+    { name = "mutagen", specifier = ">=1.47.0,<2" },
+    { name = "platformdirs", specifier = ">=4.4,<5" },
+    { name = "protobuf", specifier = ">=4.25.3,<7" },
+    { name = "py-vapid", specifier = ">=1.9" },
+    { name = "pycaption", specifier = ">=2.2.24,<2.2.27" },
+    { name = "pycountry", specifier = ">=24.6.1" },
+    { name = "pycryptodomex", specifier = ">=3.20.0,<4" },
+    { name = "pyjwt", specifier = ">=2.15.0,<3" },
+    { name = "pymediainfo", specifier = ">=6.1.0,<8" },
+    { name = "pymp4", specifier = ">=1.4.0,<2" },
+    { name = "pymysql", specifier = ">=1.1.0,<2" },
+    { name = "pyplayready", specifier = ">=0.8.3,<0.9" },
+    { name = "pysubs2", specifier = ">=1.7.0,<2" },
+    { name = "pywebpush", specifier = ">=2.0" },
+    { name = "pywidevine", extras = ["serve"], specifier = ">=1.8.0,<2" },
+    { name = "pyyaml", specifier = ">=6.0.1,<7" },
+    { name = "requests", extras = ["socks"], specifier = ">=2.33.0,<3" },
+    { name = "rich", specifier = ">=13.7.1,<15" },
+    { name = "rich-click", specifier = ">=1.9.8,<2" },
+    { name = "rlaphoenix-m3u8", specifier = ">=3.4.0,<4" },
+    { name = "rnet", specifier = ">=2.4.2,<3" },
+    { name = "ruamel-yaml", specifier = ">=0.18.6,<0.19" },
+    { name = "segno", specifier = ">=1.6.6,<2" },
+    { name = "sortedcontainers", specifier = ">=2.4.0,<3" },
+    { name = "subby", git = "https://github.com/vevv/subby.git?rev=a057280f31acd3a0ba5c6dc69eaefbb88aea974e" },
+    { name = "subtitle-filter", specifier = ">=1.4.9,<2" },
+    { name = "unidecode", specifier = ">=1.3.8,<2" },
+    { name = "urllib3", specifier = ">=2.8.0,<3" },
 ]
 
 [package.metadata.requires-dev]
@@ -2684,185 +2758,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/94/7d/a8a765761bbc0c836e397a2e48d498305a865b70a8600fd7a942e85dcf63/Unidecode-1.4.0.tar.gz", hash = "sha256:ce35985008338b676573023acc382d62c264f307c8f7963733405add37ea2b23", size = 200149, upload-time = "2025-04-24T08:45:03.798Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8f/b7/559f59d57d18b44c6d1250d2eeaa676e028b9c527431f5d0736478a73ba1/Unidecode-1.4.0-py3-none-any.whl", hash = "sha256:c3c7606c27503ad8d501270406e345ddb480a7b5f38827eafe4fa82a137f0021", size = 235837, upload-time = "2025-04-24T08:45:01.609Z" },
-]
-
-[[package]]
-name = "unshacklarr"
-version = "1.6.0"
-source = { editable = "unshacklarr" }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "apprise" },
-    { name = "cryptography" },
-    { name = "py-vapid" },
-    { name = "pywebpush" },
-    { name = "pyyaml" },
-    { name = "requests" },
-]
-
-[package.dev-dependencies]
-test = [
-    { name = "axe-playwright-python" },
-    { name = "pytest" },
-    { name = "pytest-playwright" },
-    { name = "responses" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9" },
-    { name = "apprise", specifier = ">=1.8" },
-    { name = "cryptography", specifier = ">=42" },
-    { name = "py-vapid", specifier = ">=1.9" },
-    { name = "pywebpush", specifier = ">=2.0" },
-    { name = "pyyaml", specifier = ">=6" },
-    { name = "requests", specifier = ">=2.31" },
-]
-
-[package.metadata.requires-dev]
-test = [
-    { name = "axe-playwright-python", specifier = ">=0.1.8,<0.1.10" },
-    { name = "pytest", specifier = ">=8" },
-    { name = "pytest-playwright", specifier = ">=0.7" },
-    { name = "responses", specifier = ">=0.25" },
-]
-
-[[package]]
-name = "unshackle"
-version = "7.1.0"
-source = { editable = "unshackle" }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "aiohttp-swagger3" },
-    { name = "brotli" },
-    { name = "click" },
-    { name = "construct" },
-    { name = "cryptography" },
-    { name = "filelock" },
-    { name = "fonttools" },
-    { name = "jsonpickle" },
-    { name = "langcodes" },
-    { name = "language-data" },
-    { name = "lxml" },
-    { name = "mediaexport" },
-    { name = "mutagen" },
-    { name = "platformdirs" },
-    { name = "protobuf" },
-    { name = "pycaption" },
-    { name = "pycountry" },
-    { name = "pycryptodomex" },
-    { name = "pyjwt" },
-    { name = "pymediainfo" },
-    { name = "pymp4" },
-    { name = "pymysql" },
-    { name = "pyplayready" },
-    { name = "pysubs2", version = "1.8.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "pysubs2", version = "1.9.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pywidevine", extra = ["serve"] },
-    { name = "pyyaml" },
-    { name = "requests", extra = ["socks"] },
-    { name = "rich" },
-    { name = "rich-click" },
-    { name = "rlaphoenix-m3u8" },
-    { name = "rnet" },
-    { name = "ruamel-yaml" },
-    { name = "segno" },
-    { name = "sortedcontainers" },
-    { name = "subby" },
-    { name = "subtitle-filter" },
-    { name = "unidecode" },
-    { name = "urllib3" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "bandit" },
-    { name = "isort" },
-    { name = "mypy" },
-    { name = "mypy-protobuf" },
-    { name = "pre-commit" },
-    { name = "ruff" },
-    { name = "types-protobuf" },
-    { name = "types-pymysql" },
-    { name = "types-pyyaml" },
-    { name = "types-requests" },
-    { name = "virtualenv" },
-]
-test = [
-    { name = "pytest" },
-    { name = "pytest-aiohttp" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-cov" },
-    { name = "pytest-xdist" },
-    { name = "pyyaml" },
-    { name = "responses" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.14.4,<4" },
-    { name = "aiohttp-swagger3", specifier = ">=0.9.0,<1" },
-    { name = "brotli", specifier = ">=1.2.1,<2" },
-    { name = "click", specifier = ">=8.2,<9" },
-    { name = "construct", specifier = ">=2.8.8,<3" },
-    { name = "cryptography", specifier = ">=45.0.0,<47" },
-    { name = "filelock", specifier = ">=4.2.1,<5" },
-    { name = "fonttools", specifier = ">=4.60.2,<5" },
-    { name = "jsonpickle", specifier = ">=3.0.4,<5" },
-    { name = "langcodes", specifier = ">=3.4.0,<4" },
-    { name = "language-data", specifier = ">=1.4.0,<2" },
-    { name = "lxml", specifier = ">=6.1.0,<7" },
-    { name = "mediaexport", git = "https://github.com/unshackle-dl/mediaexport?rev=0ed846cb4d40d514c3b9f55e1814ea2f3090b884" },
-    { name = "mutagen", specifier = ">=1.47.0,<2" },
-    { name = "platformdirs", specifier = ">=4.4,<5" },
-    { name = "protobuf", specifier = ">=4.25.3,<7" },
-    { name = "pycaption", specifier = ">=2.2.24,<2.2.27" },
-    { name = "pycountry", specifier = ">=24.6.1" },
-    { name = "pycryptodomex", specifier = ">=3.20.0,<4" },
-    { name = "pyjwt", specifier = ">=2.15.0,<3" },
-    { name = "pymediainfo", specifier = ">=6.1.0,<8" },
-    { name = "pymp4", specifier = ">=1.4.0,<2" },
-    { name = "pymysql", specifier = ">=1.1.0,<2" },
-    { name = "pyplayready", specifier = ">=0.8.3,<0.9" },
-    { name = "pysubs2", specifier = ">=1.7.0,<2" },
-    { name = "pywidevine", extras = ["serve"], specifier = ">=1.8.0,<2" },
-    { name = "pyyaml", specifier = ">=6.0.1,<7" },
-    { name = "requests", extras = ["socks"], specifier = ">=2.33.0,<3" },
-    { name = "rich", specifier = ">=13.7.1,<15" },
-    { name = "rich-click", specifier = ">=1.9.8,<2" },
-    { name = "rlaphoenix-m3u8", specifier = ">=3.4.0,<4" },
-    { name = "rnet", specifier = ">=2.4.2,<3" },
-    { name = "ruamel-yaml", specifier = ">=0.18.6,<0.19" },
-    { name = "segno", specifier = ">=1.6.6,<2" },
-    { name = "sortedcontainers", specifier = ">=2.4.0,<3" },
-    { name = "subby", git = "https://github.com/vevv/subby.git?rev=a057280f31acd3a0ba5c6dc69eaefbb88aea974e" },
-    { name = "subtitle-filter", specifier = ">=1.4.9,<2" },
-    { name = "unidecode", specifier = ">=1.3.8,<2" },
-    { name = "urllib3", specifier = ">=2.8.0,<3" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "bandit", specifier = ">=1.9.4,<2" },
-    { name = "isort", specifier = ">=5.13.2,<8" },
-    { name = "mypy", specifier = ">=1.9.0,<2" },
-    { name = "mypy-protobuf", specifier = ">=3.6.0,<4" },
-    { name = "pre-commit", specifier = ">=3.7.0,<5" },
-    { name = "ruff", specifier = ">=0.17.6,<0.18" },
-    { name = "types-protobuf", specifier = ">=4.24.0.20240408,<7" },
-    { name = "types-pymysql", specifier = ">=1.1.0.1,<2" },
-    { name = "types-pyyaml", specifier = ">=6.0,<7" },
-    { name = "types-requests", specifier = ">=2.31.0.20240406,<3" },
-    { name = "virtualenv", specifier = ">=21.14.10,<22" },
-]
-test = [
-    { name = "pytest", specifier = ">=9.0.3,<10" },
-    { name = "pytest-aiohttp", specifier = ">=1.0.5,<2" },
-    { name = "pytest-asyncio", specifier = ">=1.0.0,<2" },
-    { name = "pytest-cov", specifier = ">=7.0.0,<8" },
-    { name = "pytest-xdist", specifier = ">=3.6.0,<4" },
-    { name = "pyyaml", specifier = ">=6.0.1,<7" },
-    { name = "responses", specifier = ">=0.25.0,<1" },
 ]
 
 [[package]]
