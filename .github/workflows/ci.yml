@@ -27,14 +27,16 @@ jobs:
       - name: Tests
         run: |
           uv sync --locked --group test
-          uv run --group test playwright install --with-deps chromium  # the beta UI's browser tests
-          uvx ruff@0.17.6 check --select F .
+          # the beta UI's browser tests
+          uv run --group test playwright install --with-deps chromium
+          uvx ruff@0.17.6 check --select F,RUF100 .
           uvx ruff@0.17.6 format --check .
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:
     needs: test
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/beta-ui-rebuild' || startsWith(github.ref, 'refs/tags/v'))
+    # Frozen during Artic0din/DownStream consolidation (DownStream#54)
+    if: false && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/beta-ui-rebuild' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read

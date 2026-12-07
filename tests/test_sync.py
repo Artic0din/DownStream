@@ -7211,7 +7211,7 @@ def test_the_rename_keeps_the_resolution_and_a_title_starting_with_a_number(
 ):
     # From #9, by mj23au: S17E03.1080p was read as part 1080 of S17E03, and renamed S17E03p
     sync = load(tmp_path, monkeypatch)
-    found = lambda name: sync.SXXEYY.search(name).group()  # noqa: E731
+    found = lambda name: sync.SXXEYY.search(name).group()
     assert found("Show.S17E03.1080p.ALL4.WEB-DL.mkv") == "S17E03"
     assert found("Show.S01E01.576i.mkv") == "S01E01"
     assert found("Show.S02E01.1000.Days.1080p.mkv") == "S02E01"  # a title, not a part
@@ -7409,6 +7409,75 @@ def test_an_episode_its_very_title_finds_under_another_number_is_asked_there(
     assert (
         sync.wrong_number({}, episode(111, 19, 7), "S19E07", None) is None
     )  # asked as before: not on the service yet
+
+
+def test_an_untrusted_listing_refuses_downloads_by_number_but_honours_episode_map(
+    tmp_path, monkeypatch
+):
+    # #324: another programme on the service page must not be downloaded by number
+    sync = load(tmp_path, monkeypatch)
+    listing = {
+        "available": {22: {"service": "S11E02", "match": "title"}},
+        "listed": {"S02E05", "S11E02"},
+        "titled": {"S11E02"},
+        "untrusted": True,
+    }
+    monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    asked = []
+    monkeypatch.setattr(
+        sync,
+        "run_job_retrying",
+        lambda payload, run=None: asked.append(payload["wanted"][0]),
+    )
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert asked == []
+    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    assert card["outcome"] == "failed"
+    assert "does not match this series' titles" in card["cause"]
+
+    # a number set by hand in episode_map is still downloaded
+    sync.title_matches.clear()
+    cfg = sync.read_file()
+    cfg["series"][111]["episode_map"] = {"S02E05": "S02E05"}
+    sync.sync(cfg, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert asked == ["S02E05"]
+
+
+def test_untrusted_listing_refuses_non_exact_unlisted_hit_and_uses_fallback(
+    tmp_path, monkeypatch
+):
+    sync = load(tmp_path, monkeypatch)
+    ep = episode(111, 2, 6)
+    listing = {
+        "available": {ep["id"]: {"service": "S11E02", "match": "title", "same": False}},
+        "listed": {"S11E02"},
+        "titled": {"S11E02"},
+        "untrusted": True,
+    }
+    monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    asked = []
+    monkeypatch.setattr(
+        sync,
+        "run_job_retrying",
+        lambda payload, run=None: asked.append(
+            (payload["service"], payload["wanted"][0])
+        ),
+    )
+
+    # Unlisted number with only a non-exact title hit on an untrusted page is still refused
+    sync.sync(sync.read_file(), {}, [ep], manual=True, kind="manual")
+    assert asked == []
+
+    # When a fallback service is configured, an untrusted primary skips primary and tries fallback
+    sync.title_matches.clear()
+    cfg = sync.read_file()
+    cfg["series"][111]["fallback"] = {"service": "ALT", "title": "alt-show"}
+    sync.sync(cfg, {}, [ep], manual=True, kind="manual")
+    assert asked == [("ALT", "S02E06")]
 
 
 @responses.activate
@@ -7862,7 +7931,7 @@ def test_a_hybrid_dolby_vision_file_stands_where_its_best_layer_does(
             "videoCodec": "h265",
             "videoDynamicRangeType": dynamic,
         }
-    )  # noqa: E731
+    )
     assert track("DV HDR10Plus")["layers"] == ["DV", "HDR10P"] and track("DV HDR10")[
         "layers"
     ] == ["DV", "HDR10"]
@@ -7982,7 +8051,7 @@ def test_the_download_window_keeps_the_automatic_sync_to_its_hours(
     sync = load(tmp_path, monkeypatch)
     at = lambda hhmm: datetime(
         2026, 10, 7, *map(int, hhmm.split(":")), tzinfo=sync.LOCAL
-    )  # noqa: E731
+    )
     assert sync.in_download_window(at("15:00"))  # none set: always
     sync.SETTINGS.update(download_from="01:00", download_to="07:00")
     assert sync.in_download_window(at("03:00")) and not sync.in_download_window(

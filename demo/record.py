@@ -24,10 +24,10 @@ for name in [
 ]:
     del os.environ[name]
 
-import requests  # noqa: E402
+import requests
 
-import unshacklarr.sync  # noqa: E402
-import unshacklarr.web  # noqa: E402
+import unshacklarr.sync
+import unshacklarr.web
 
 sync = importlib.reload(unshacklarr.sync)
 web = importlib.reload(unshacklarr.web)

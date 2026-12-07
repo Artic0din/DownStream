@@ -3768,6 +3768,12 @@
     "match": "title",
     "same": true
    },
+   "15568": {
+    "service": "S02E08",
+    "name": "Éthiopie",
+    "match": "title",
+    "same": true
+   },
    "15569": {
     "service": "S02E05",
     "name": "Cambodge",
@@ -3849,6 +3855,12 @@
    "15593": {
     "service": "S05E04",
     "name": "Namibie",
+    "match": "title",
+    "same": true
+   },
+   "15597": {
+    "service": "S06E04",
+    "name": "Cap-Vert",
     "match": "title",
     "same": true
    },

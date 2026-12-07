@@ -1,0 +1,433 @@
+{
+ "title": "FBI: Most Wanted",
+ "tvdb": 364088,
+ "show": {
+  "service": "PMTP",
+  "title": "https://www.paramountplus.com/shows/fbi-most-wanted/"
+ },
+ "tmdb_key": false,
+ "country": "AU",
+ "inputs": {
+  "service": [
+   {
+    "type": "episode",
+    "name": "Dopesick",
+    "id": "pmtp-01e01",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 1
+   },
+   {
+    "type": "episode",
+    "name": "Defender",
+    "id": "pmtp-01e02",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 2
+   },
+   {
+    "type": "episode",
+    "name": "Hairtrigger",
+    "id": "pmtp-01e03",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 3
+   },
+   {
+    "type": "episode",
+    "name": "Caesar",
+    "id": "pmtp-01e04",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 4
+   },
+   {
+    "type": "episode",
+    "name": "Invisible",
+    "id": "pmtp-01e05",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 5
+   },
+   {
+    "type": "episode",
+    "name": "Prophet",
+    "id": "pmtp-01e06",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 6
+   },
+   {
+    "type": "episode",
+    "name": "Ghosts",
+    "id": "pmtp-01e07",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 7
+   },
+   {
+    "type": "episode",
+    "name": "Predators",
+    "id": "pmtp-01e08",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 8
+   },
+   {
+    "type": "episode",
+    "name": "Reveille / American Dreams",
+    "id": "pmtp-01e09",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 9
+   },
+   {
+    "type": "episode",
+    "name": "Silkworm",
+    "id": "pmtp-01e10",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 10
+   },
+   {
+    "type": "episode",
+    "name": "Ironbound",
+    "id": "pmtp-01e11",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 11
+   },
+   {
+    "type": "episode",
+    "name": "Ride or Die",
+    "id": "pmtp-01e12",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 12
+   },
+   {
+    "type": "episode",
+    "name": "Grudge",
+    "id": "pmtp-01e13",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 13
+   },
+   {
+    "type": "episode",
+    "name": "Getaway",
+    "id": "pmtp-01e14",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": 2020,
+    "series_title": "FBI: Most Wanted",
+    "season": 1,
+    "number": 14
+   }
+  ],
+  "episodes": [
+   {
+    "id": 20001,
+    "seasonNumber": 1,
+    "episodeNumber": 1,
+    "title": "Dopesick",
+    "airDate": "2020-01-07",
+    "airDateUtc": "2020-01-08T03:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 1
+   },
+   {
+    "id": 20002,
+    "seasonNumber": 1,
+    "episodeNumber": 2,
+    "title": "Defender",
+    "airDate": "2020-01-14",
+    "airDateUtc": "2020-01-15T03:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 2
+   },
+   {
+    "id": 20003,
+    "seasonNumber": 1,
+    "episodeNumber": 3,
+    "title": "Hairtrigger",
+    "airDate": "2020-01-21",
+    "airDateUtc": "2020-01-22T03:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 3
+   },
+   {
+    "id": 20004,
+    "seasonNumber": 1,
+    "episodeNumber": 4,
+    "title": "Caesar",
+    "airDate": "2020-01-28",
+    "airDateUtc": "2020-01-29T03:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 4
+   },
+   {
+    "id": 20005,
+    "seasonNumber": 1,
+    "episodeNumber": 5,
+    "title": "Invisible",
+    "airDate": "2020-02-11",
+    "airDateUtc": "2020-02-12T03:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 5
+   },
+   {
+    "id": 20006,
+    "seasonNumber": 1,
+    "episodeNumber": 6,
+    "title": "Prophet",
+    "airDate": "2020-02-18",
+    "airDateUtc": "2020-02-19T03:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 6
+   },
+   {
+    "id": 20007,
+    "seasonNumber": 1,
+    "episodeNumber": 7,
+    "title": "Ghosts",
+    "airDate": "2020-03-10",
+    "airDateUtc": "2020-03-11T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 7
+   },
+   {
+    "id": 20008,
+    "seasonNumber": 1,
+    "episodeNumber": 8,
+    "title": "Predators",
+    "airDate": "2020-03-17",
+    "airDateUtc": "2020-03-18T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 8
+   },
+   {
+    "id": 20009,
+    "seasonNumber": 1,
+    "episodeNumber": 9,
+    "title": "Reveille (2)",
+    "airDate": "2020-03-24",
+    "airDateUtc": "2020-03-25T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 9
+   },
+   {
+    "id": 20010,
+    "seasonNumber": 1,
+    "episodeNumber": 10,
+    "title": "Silkworm",
+    "airDate": "2020-03-31",
+    "airDateUtc": "2020-04-01T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 10
+   },
+   {
+    "id": 20011,
+    "seasonNumber": 1,
+    "episodeNumber": 11,
+    "title": "Ironbound",
+    "airDate": "2020-04-14",
+    "airDateUtc": "2020-04-15T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 11
+   },
+   {
+    "id": 20012,
+    "seasonNumber": 1,
+    "episodeNumber": 12,
+    "title": "Ride or Die",
+    "airDate": "2020-04-14",
+    "airDateUtc": "2020-04-15T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 12
+   },
+   {
+    "id": 20013,
+    "seasonNumber": 1,
+    "episodeNumber": 13,
+    "title": "Grudge",
+    "airDate": "2020-04-28",
+    "airDateUtc": "2020-04-29T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 13
+   },
+   {
+    "id": 20014,
+    "seasonNumber": 1,
+    "episodeNumber": 14,
+    "title": "Getaway",
+    "airDate": "2020-05-05",
+    "airDateUtc": "2020-05-06T02:00:00Z",
+    "hasFile": true,
+    "absoluteEpisodeNumber": 14
+   }
+  ],
+  "series": {
+   "tvdbId": 364088,
+   "tmdbId": 94372,
+   "title": "FBI: Most Wanted"
+  },
+  "tmdb": [],
+  "tvdb": {}
+ },
+ "expect": {
+  "available": {
+   "20001": {
+    "service": "S01E01",
+    "name": "Dopesick",
+    "match": "title",
+    "same": true
+   },
+   "20002": {
+    "service": "S01E02",
+    "name": "Defender",
+    "match": "title",
+    "same": true
+   },
+   "20003": {
+    "service": "S01E03",
+    "name": "Hairtrigger",
+    "match": "title",
+    "same": true
+   },
+   "20004": {
+    "service": "S01E04",
+    "name": "Caesar",
+    "match": "title",
+    "same": true
+   },
+   "20005": {
+    "service": "S01E05",
+    "name": "Invisible",
+    "match": "title",
+    "same": true
+   },
+   "20006": {
+    "service": "S01E06",
+    "name": "Prophet",
+    "match": "title",
+    "same": true
+   },
+   "20007": {
+    "service": "S01E07",
+    "name": "Ghosts",
+    "match": "title",
+    "same": true
+   },
+   "20008": {
+    "service": "S01E08",
+    "name": "Predators",
+    "match": "title",
+    "same": true
+   },
+   "20009": {
+    "service": "S01E09",
+    "name": "Reveille / American Dreams"
+   },
+   "20010": {
+    "service": "S01E10",
+    "name": "Silkworm",
+    "match": "title",
+    "same": true
+   },
+   "20011": {
+    "service": "S01E11",
+    "name": "Ironbound",
+    "match": "title",
+    "same": true
+   },
+   "20012": {
+    "service": "S01E12",
+    "name": "Ride or Die",
+    "match": "title",
+    "same": true
+   },
+   "20013": {
+    "service": "S01E13",
+    "name": "Grudge",
+    "match": "title",
+    "same": true
+   },
+   "20014": {
+    "service": "S01E14",
+    "name": "Getaway",
+    "match": "title",
+    "same": true
+   }
+  },
+  "titlesAgree": true,
+  "season_map": {}
+ }
+}

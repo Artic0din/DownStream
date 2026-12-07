@@ -2220,6 +2220,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
                     "checked": (now - timedelta(days=6)).isoformat(),
                     "service": "IV",
                     "title": "https://iview/fresh",
+                    "matching": web.SERVICE_LIST_MATCHING,
                     "qualities": {},
                     "qualities_checked": (now - timedelta(days=6)).isoformat(),
                     "elsewhere_checked": (now - timedelta(days=6)).isoformat(),
@@ -2308,6 +2309,288 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
     assert web.refresh_service_lists(now) == 0 and "3" not in json.loads(
         web.SERVICE_LISTS.read_text()
     )
+
+
+def test_older_matching_version_refreshes_episode_list_only_and_clears_stale_warning(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    recent = (now - timedelta(days=2)).isoformat()
+    series = {
+        1: {"service": "IV", "title": "https://iview/current"},
+        2: {"service": "IV", "title": "https://iview/older"},
+        3: {"service": "IV", "title": "https://iview/legacy"},
+    }
+    monkeypatch.setattr(web, "read_config", lambda: {"series": series})
+    monkeypatch.setattr(web, "_read_config_raw", lambda: {"series": series})
+    library = {t: {"id": t * 10, "title": f"S{t}", "tvdbId": t} for t in (1, 2, 3)}
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: library)
+    monkeypatch.setattr(web.time, "sleep", lambda s: None)
+
+    saved_qualities = {"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}}
+    saved_elsewhere = {"2": {"service": "SBS", "url": "https://sbs/s", "count": 6}}
+    web.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                "1": {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": "https://iview/current",
+                    "available": {"101": {"service": "S01E01"}},
+                    "titles": [],
+                    "titlesAgree": True,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING,
+                    "qualities": saved_qualities,
+                    "qualities_checked": recent,
+                    "elsewhere": saved_elsewhere,
+                    "elsewhere_checked": recent,
+                },
+                "2": {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": "https://iview/older",
+                    "available": {
+                        "201": {"service": "S02E10", "match": "title", "same": True}
+                    },
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING - 1,
+                    "qualities": saved_qualities,
+                    "qualities_checked": recent,
+                    "elsewhere": saved_elsewhere,
+                    "elsewhere_checked": recent,
+                },
+                "3": {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": "https://iview/legacy",
+                    "available": {},
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "qualities": saved_qualities,
+                    "qualities_checked": recent,
+                    "elsewhere": saved_elsewhere,
+                    "elsewhere_checked": recent,
+                },
+            }
+        )
+    )
+
+    # While waiting to be re-listed, Upgrades still uses available because v == SERVICE_LIST_FORMAT.
+    lists_before = json.loads(web.SERVICE_LISTS.read_text())
+    assert (
+        web.upgrade_number(
+            lists_before,
+            {"tvdbId": 2},
+            series[2],
+            {"id": 201, "seasonNumber": 5, "episodeNumber": 1},
+        )
+        == "S02E10"
+    )
+
+    asked, qualities_asked, elsewhere_asked = [], [], []
+
+    def probe(show, series_id, title):
+        asked.append(series_id)
+        return {
+            "available": {str(series_id * 10 + 1): {"service": "S01E01"}},
+            "titles": [],
+            "titlesAgree": True,
+        }
+
+    monkeypatch.setattr(web, "probe_series", probe)
+    monkeypatch.setattr(
+        web,
+        "season_qualities",
+        lambda show, serie, found, before: qualities_asked.append(serie["id"]) or {},
+    )
+    monkeypatch.setattr(
+        web,
+        "seasons_elsewhere",
+        lambda show, serie, found: elsewhere_asked.append(serie["id"]) or {},
+    )
+
+    # Two stale series out of 3: spread at 1 per hourly pass, never qualities or elsewhere.
+    assert web.refresh_service_lists(now) == 1
+    assert len(asked) == 1 and asked[0] in (20, 30)
+    assert qualities_asked == []
+    assert elsewhere_asked == []
+
+    assert web.refresh_service_lists(now + timedelta(hours=1)) == 1
+    assert sorted(asked) == [20, 30]
+    assert qualities_asked == []
+    assert elsewhere_asked == []
+
+    # Current listing (1) was never refreshed, and both updated listings are now current.
+    assert web.refresh_service_lists(now + timedelta(hours=2)) == 0
+    assert sorted(asked) == [20, 30]
+
+    lists_after = json.loads(web.SERVICE_LISTS.read_text())
+    for key in ("2", "3"):
+        entry = lists_after[key]
+        assert entry["v"] == web.SERVICE_LIST_FORMAT
+        assert entry["matching"] == web.SERVICE_LIST_MATCHING
+        assert entry["titlesAgree"] is True
+        assert entry["qualities"] == saved_qualities
+        assert entry["qualities_checked"] == recent
+        assert entry["elsewhere"] == saved_elsewhere
+        assert entry["elsewhere_checked"] == recent
+
+    class Request:
+        match_info = {"tvdb": "2"}
+
+    served = json.loads(asyncio.run(web.service_list(Request())).text)
+    assert served["titlesAgree"] is True
+    assert served["available"] == {"201": {"service": "S01E01"}}
+
+
+def test_older_matching_version_refreshes_spread_across_weekly_passes(
+    tmp_path, monkeypatch
+):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    recent = (now - timedelta(days=1)).isoformat()
+
+    # 5 stale series: at most 1 per hourly pass, and a failing series does not block the rest.
+    series = {t: {"service": "IV", "title": f"https://iview/s{t}"} for t in range(1, 6)}
+    library = {t: {"id": t * 10, "title": f"S{t}"} for t in range(1, 6)}
+    monkeypatch.setattr(web, "read_config", lambda: {"series": series})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: library)
+    monkeypatch.setattr(web.time, "sleep", lambda s: None)
+    web.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                str(t): {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": f"https://iview/s{t}",
+                    "available": {},
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING - 1,
+                    "qualities": {},
+                    "qualities_checked": recent,
+                    "elsewhere": {},
+                    "elsewhere_checked": recent,
+                }
+                for t in range(1, 6)
+            }
+        )
+    )
+
+    failing_first = set()
+    asked, qualities_asked, elsewhere_asked = [], [], []
+
+    def probe_small(show, series_id, title):
+        asked.append(series_id)
+        if not failing_first:
+            failing_first.add(series_id)
+            raise web.UnshackleError("temporary outage")
+        return {"available": {}, "titles": [], "titlesAgree": True}
+
+    monkeypatch.setattr(web, "probe_series", probe_small)
+    monkeypatch.setattr(
+        web,
+        "season_qualities",
+        lambda show, serie, found, before: qualities_asked.append(serie["id"]) or {},
+    )
+    monkeypatch.setattr(
+        web,
+        "seasons_elsewhere",
+        lambda show, serie, found: elsewhere_asked.append(serie["id"]) or {},
+    )
+
+    # Hour 0: first picked series fails -> 0 done, 1 tried.
+    assert web.refresh_service_lists(now) == 0
+    assert len(asked) == 1
+    first_failed = asked[0]
+
+    # Hour 1: rotates past the failed series and refreshes a different one.
+    assert web.refresh_service_lists(now + timedelta(hours=1)) == 1
+    assert len(asked) == 2 and asked[1] != first_failed
+
+    # Remaining 4 series finish in 4 more hourly passes, 1 per pass.
+    for step in range(2, 6):
+        assert web.refresh_service_lists(now + timedelta(hours=step)) == 1
+    assert web.refresh_service_lists(now + timedelta(hours=6)) == 0
+    assert qualities_asked == []
+    assert elsewhere_asked == []
+
+    # Larger library (200 series > 168 hourly passes in a week): ceil(200 / 168) == 2 per pass.
+    big_series = {
+        t: {"service": "IV", "title": f"https://iview/big{t}"} for t in range(1, 201)
+    }
+    big_library = {t: {"id": t, "title": f"Big {t}"} for t in range(1, 201)}
+    monkeypatch.setattr(web, "read_config", lambda: {"series": big_series})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: big_library)
+    web.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                str(t): {
+                    "checked": recent,
+                    "service": "IV",
+                    "title": f"https://iview/big{t}",
+                    "available": {},
+                    "titles": [],
+                    "titlesAgree": False,
+                    "v": web.SERVICE_LIST_FORMAT,
+                    "matching": web.SERVICE_LIST_MATCHING - 1,
+                    "qualities": {},
+                    "qualities_checked": recent,
+                    "elsewhere": {},
+                    "elsewhere_checked": recent,
+                }
+                for t in range(1, 201)
+            }
+        )
+    )
+    big_asked = []
+
+    def probe_big(show, series_id, title):
+        big_asked.append(series_id)
+        raise web.UnshackleError("service down")
+
+    monkeypatch.setattr(web, "probe_series", probe_big)
+    # Even when every probed series fails, consecutive hours advance by limit (2) so all 200 are visited within 100 passes.
+    assert web.refresh_service_lists(now) == 0
+    assert web.refresh_service_lists(now + timedelta(hours=1)) == 0
+    assert len(big_asked) == 4 and len(set(big_asked)) == 4
+
+    big_asked.clear()
+    monkeypatch.setattr(
+        web,
+        "probe_series",
+        lambda show, series_id, title: (
+            big_asked.append(series_id)
+            or {"available": {}, "titles": [], "titlesAgree": True}
+        ),
+    )
+    assert web.refresh_service_lists(now) == 2
+    assert len(big_asked) == 2
+    assert qualities_asked == []
+    assert elsewhere_asked == []
 
 
 def test_a_season_missing_from_its_service_is_found_on_another_and_kept(
@@ -3064,6 +3347,284 @@ def test_an_episode_at_its_own_number_is_kept_when_its_title_only_differs_a_litt
     )  # another title, another part, a longer word: still another episode
     # a number worked out from the series' first episode is a guess: there the title must be the episode's, as before
     assert 20 not in available
+
+
+def test_crossover_first_story_matches_part_numbered_sonarr_title_at_same_number(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    # FBI: Most Wanted (#328): Paramount+ names S01E09 after both halves; Sonarr calls it "Reveille (2)"
+    pairs = [
+        ("Dopesick", "Dopesick"),
+        ("Defender", "Defender"),
+        ("Hairtrigger", "Hairtrigger"),
+        ("Caesar", "Caesar"),
+        ("Invisible", "Invisible"),
+        ("Prophet", "Prophet"),
+        ("Ghosts", "Ghosts"),
+        ("Predators", "Predators"),
+        ("Reveille / American Dreams", "Reveille (2)"),
+        ("Crossfire /American Dreams", "Crossfire - Part 2"),
+        ("Pilot", "Pilot (2)"),
+        ("Ambush (1) / American Dreams", "Ambush (2)"),
+    ]
+    service = [
+        {"type": "episode", "season": 1, "number": n, "name": theirs}
+        for n, (theirs, _) in enumerate(pairs, 1)
+    ]
+    sonarr = [
+        {
+            "id": n,
+            "seasonNumber": 1,
+            "episodeNumber": n,
+            "title": ours,
+            "airDate": f"2020-01-{n:02}",
+            "airDateUtc": f"2020-01-{n:02}T09:00:00Z",
+        }
+        for n, (_, ours) in enumerate(pairs, 1)
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {},
+    )
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    available = web.probe_series({"service": "PMTP", "title": "x"}, 1)["available"]
+    assert available[9] == {"service": "S01E09", "name": "Reveille / American Dreams"}
+    assert available[10] == {"service": "S01E10", "name": "Crossfire /American Dreams"}
+    # plain single-story without part number and conflicting part numbers are still rejected
+    assert 11 not in available
+    assert 12 not in available
+    # conflicting part number after the slash is also rejected
+    assert (
+        web.crossover_part(
+            "Reveille / American Dreams (1)", web.usable_title("Reveille (2)")
+        )
+        is False
+    )
+    assert (
+        web.crossover_part(
+            "Reveille / American Dreams", web.usable_title("Reveille (2)")
+        )
+        is True
+    )
+
+
+def test_untrusted_listing_refuses_number_and_absolute_matches_but_keeps_title_and_map(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "country", "AU")
+    # Another programme in the same language (#324): 6 pairs disagree, 1 special matches by title
+    service = [
+        {"type": "episode", "season": 11, "number": 1, "name": "Back to the Hunt"},
+        {"type": "episode", "season": 11, "number": 2, "name": "The Lot 5 Enigma"},
+        {"type": "episode", "season": 11, "number": 3, "name": "Decoding the Swamp"},
+        {"type": "episode", "season": 11, "number": 4, "name": "Written In The Stars"},
+        {
+            "type": "episode",
+            "season": 11,
+            "number": 5,
+            "name": "The Evolution Of The Dig",
+        },
+        {"type": "episode", "season": 11, "number": 6, "name": "Zeroing In"},
+        {"type": "episode", "season": 12, "number": 1, "name": "Driven To Discover"},
+        {"type": "episode", "season": 1, "number": 99, "name": "The Secret Vault"},
+    ]
+    sonarr = [
+        {
+            "id": 22,
+            "seasonNumber": 0,
+            "episodeNumber": 22,
+            "title": "Drilling Down. The Lot 5 Enigma",
+            "airDateUtc": "2023-12-26T00:00:00Z",
+        },
+        {
+            "id": 1101,
+            "seasonNumber": 11,
+            "episodeNumber": 1,
+            "title": "On the Money",
+            "airDateUtc": "2023-11-07T00:00:00Z",
+        },
+        {
+            "id": 1102,
+            "seasonNumber": 11,
+            "episodeNumber": 2,
+            "title": "Heavy Lifting",
+            "airDateUtc": "2023-11-14T00:00:00Z",
+        },
+        {
+            "id": 1103,
+            "seasonNumber": 11,
+            "episodeNumber": 3,
+            "title": "Taking Their Shot",
+            "airDateUtc": "2023-11-21T00:00:00Z",
+        },
+        {
+            "id": 1104,
+            "seasonNumber": 11,
+            "episodeNumber": 4,
+            "title": "Shear Mystery",
+            "airDateUtc": "2023-11-28T00:00:00Z",
+        },
+        {
+            "id": 1105,
+            "seasonNumber": 11,
+            "episodeNumber": 5,
+            "title": "Muon The Horizon",
+            "airDateUtc": "2023-12-05T00:00:00Z",
+        },
+        {
+            "id": 1106,
+            "seasonNumber": 11,
+            "episodeNumber": 6,
+            "title": "The Grand Opening",
+            "airDateUtc": "2023-12-12T00:00:00Z",
+        },
+        {
+            "id": 1201,
+            "seasonNumber": 12,
+            "episodeNumber": 1,
+            "title": "The New Digs",
+            "airDateUtc": "2024-11-12T00:00:00Z",
+        },
+        {
+            "id": 1301,
+            "seasonNumber": 13,
+            "episodeNumber": 1,
+            "absoluteEpisodeNumber": 99,
+            "title": "The Comeback",
+            "airDateUtc": "2025-11-04T00:00:00Z",
+        },
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {},
+    )
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    probed = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert probed["untrusted"] is True
+    assert probed["available"] == {
+        22: {
+            "service": "S11E02",
+            "name": "The Lot 5 Enigma",
+            "match": "title",
+        }
+    }
+    assert all(not c["found"] for c in probed["checks"])
+    # episode_map set by hand still stands
+    mapped = web.probe_series(
+        {"service": "SBS", "title": "x", "episode_map": {"S11E01": "S11E01"}}, 1
+    )
+    assert mapped["available"][1101] == {
+        "service": "S11E01",
+        "name": "Back to the Hunt",
+    }
+    # title_matches passes the untrusted flag to sync
+    real_keep_service_list = web.keep_service_list
+    monkeypatch.setattr(web, "keep_service_list", lambda *a, **k: None)
+    tm = web.title_matches(
+        {"service": "SBS", "title": "x"},
+        {"seriesId": 1, "series": {"title": "Oak Island", "tvdbId": 276515}},
+    )
+    assert tm.get("untrusted") is True
+
+    # another language without translations still matches by number
+    spanish = [
+        {"type": "episode", "season": 11, "number": n, "name": name}
+        for n, name in enumerate(
+            [
+                "La casa del sol",
+                "El camino de la noche",
+                "Los ojos del mar",
+                "Por el bosque oscuro",
+                "Sin miedo al fuego",
+                "Bajo la lluvia",
+            ],
+            1,
+        )
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: spanish)
+    foreign = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert foreign["untrusted"] is False
+    assert len(foreign["available"]) == 6
+
+    # undetected languages (Indonesian, Turkish) and generic Chapter N titles stay trusted by number
+    for untranslated in (
+        [
+            "Awal Baru",
+            "Jejak Lama",
+            "Malam Sunyi",
+            "Langit Merah",
+            "Batas Waktu",
+            "Jalan Pulang",
+        ],
+        [
+            "Yeni Gun",
+            "Eski Izler",
+            "Sessiz Gece",
+            "Kizil Gok",
+            "Son Karar",
+            "Eve Donus",
+        ],
+        [f"Chapter {n}" for n in range(1, 7)],
+    ):
+        monkeypatch.setattr(
+            web,
+            "list_titles",
+            lambda show, names=untranslated: [
+                {"type": "episode", "season": 11, "number": n, "name": name}
+                for n, name in enumerate(names, 1)
+            ],
+        )
+        probed_other = web.probe_series({"service": "SBS", "title": "x"}, 1)
+        assert probed_other["untrusted"] is False
+        assert len(probed_other["available"]) == 6
+
+    # small listings (< 5 overlapping pairs) do not trip the untrusted rule
+    monkeypatch.setattr(web, "list_titles", lambda show: service[:4])
+    small = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert small["untrusted"] is False
+    assert 1101 in small["available"]
+
+    # untrusted pages produce no season_map suggestions and refuse number-based upgrade lookups
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    sonarr_plus = sonarr + [
+        {
+            "id": 1401,
+            "seasonNumber": 14,
+            "episodeNumber": 1,
+            "title": "Newer Season Episode",
+            "airDate": "2026-01-01",
+            "airDateUtc": "2026-01-01T09:00:00Z",
+        }
+    ]
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr_plus if path == "episode" else {},
+    )
+    probed_untrusted = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert probed_untrusted["untrusted"] is True
+    assert probed_untrusted["season_map"] == {}
+    show = {"service": "SBS", "title": "x"}
+    real_keep_service_list(999, show, probed_untrusted)
+    saved = web.read_json(web.SERVICE_LISTS, {})
+    assert saved["999"].get("untrusted") is True
+    assert web.upgrade_number(saved, {"tvdbId": 999}, show, sonarr[0]) is None
 
 
 def test_the_schedule_knows_each_episodes_latest_download(tmp_path, monkeypatch):
@@ -8223,7 +8784,7 @@ def test_ladder_languages_networks_and_the_catch_up_list(tmp_path, monkeypatch):
         "monitored": True,
         "hasFile": False,
         **k,
-    }  # noqa: E731
+    }
     episodes = [
         ep(1, 1, 1, "2026-01-01T20:00:00Z"),
         ep(2, 1, 2, "2026-10-01T20:00:00Z"),
@@ -11170,8 +11731,87 @@ def test_the_most_exact_evidence_names_the_episode():
         dated,
     )
     assert {k: m["episodeId"] for k, m in both.items()} == {"S01E17": 1, "S01E18": 2}
-    # a title of one story is found as before: an exact title does not outrank another that holds it (a special's)
+    # a title of one story is found as before: two regular episodes, one holding the other, still match nothing
     assert found("Cap-Vert", [ep(1, "Cap-Vert"), ep(2, "Spéciale - Cap-Vert")]) == {}
+
+
+def test_an_exact_title_beats_a_special_whose_title_only_contains_it():
+    from unshacklarr.web import match_by_title
+
+    ep = lambda id_, title, season=1: {
+        "id": id_,
+        "seasonNumber": season,
+        "episodeNumber": id_,
+        "title": title,
+    }
+    found = lambda service, sonarr, tmdb=(): {
+        k: m["episodeId"]
+        for k, m in match_by_title(service, sonarr, list(tmdb)).items()
+    }
+    # J'irai dormir chez vous (#340): exact regular title beats season 0 special containing it
+    assert found(
+        [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+        [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+    ) == {"S06E04": 1}
+    assert found(
+        [{"season": 2, "number": 8, "name": "Éthiopie"}],
+        [
+            ep(1, "Éthiopie", season=1),
+            ep(
+                2,
+                "J'irai Rajeunir chez vous - épisode 10 - Les babouins d'Ethiopie et la Cinébulle",
+                season=0,
+            ),
+        ],
+    ) == {"S02E08": 1}
+    # two regular episodes stay unmatched
+    assert (
+        found(
+            [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=2)],
+        )
+        == {}
+    )
+    # a special with the exact same title stays unmatched
+    assert (
+        found(
+            [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Cap-Vert", season=0)],
+        )
+        == {}
+    )
+    # a special matching only by close spelling (not containment) stays unmatched
+    assert (
+        found(
+            [{"season": 6, "number": 4, "name": "Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Cap-Vret", season=0)],
+        )
+        == {}
+    )
+    # when the service lists both, each goes to its own episode
+    assert found(
+        [
+            {"season": 6, "number": 4, "name": "Cap-Vert"},
+            {"season": 6, "number": 5, "name": "Spéciale - Cap-Vert"},
+        ],
+        [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+    ) == {"S06E04": 1, "S06E05": 2}
+    # a special listed on its own exact title is not lost to the regular episode
+    assert (
+        found(
+            [{"season": 6, "number": 5, "name": "Spéciale - Cap-Vert"}],
+            [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+        )
+        == {}
+    )
+    # an episode already taken by another service title is not claimed by a second one
+    assert found(
+        [
+            {"season": 6, "number": 3, "name": "Investigates: Cap-Vert"},
+            {"season": 6, "number": 4, "name": "Cap-Vert"},
+        ],
+        [ep(1, "Cap-Vert", season=5), ep(2, "Spéciale - Cap-Vert", season=0)],
+    ) == {"S06E03": 1}
 
 
 def test_the_episode_titled_with_the_name_outranks_one_that_has_it_through_tmdb():
@@ -13327,7 +13967,7 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
     monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
     listed = lambda **q: json.loads(
         asyncio.run(web.upgrades(SimpleNamespace(query=q))).text
-    )  # noqa: E731
+    )
     assert listed()["items"] == [
         {**found, "running": False},
         {**legacy, "running": False},
@@ -13362,6 +14002,110 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
         "items": [{**deleted, "running": False}, {**legacy, "running": False}],
         "scanned": False,
     }
+
+
+def test_an_upgrade_find_for_a_series_deleted_from_sonarr_is_left_out_and_replace_of_the_rest_goes_ahead(
+    tmp_path, monkeypatch
+):
+    # #571: Sonarr refuses a whole episodeIds ask when one of its episodes is gone, so a deleted series' finds stayed
+    # listed, and Select all, Replace failed for every find
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "still_on_serve", lambda ids, name: "")
+    started, asked = [], []
+    monkeypatch.setattr(
+        web,
+        "run_sync",
+        lambda ids, **k: started.append((list(ids), k.get("replace", False))),
+    )
+    kept = [
+        {"episodeId": i, "tvdbId": 1, "sxxeyy": f"S01E0{i}", "episodeFileId": 70 + i}
+        for i in (1, 2)
+    ]
+    deleted = {"episodeId": 3, "tvdbId": 2, "sxxeyy": "S01E01", "episodeFileId": 73}
+    legacy = {
+        "episodeId": 4,
+        "tvdbId": 2,
+        "sxxeyy": "S01E02",
+    }  # found before the file id was kept
+    web.write_atomic(
+        web.upgrades_file(""),
+        json.dumps(
+            {
+                "checked": "2026-10-08T00:55:36+00:00",
+                "items": [kept[0], deleted, legacy, kept[1]],
+            }
+        ),
+    )
+    sonarr, series, status = (
+        {1: 71, 2: 72},
+        {1},
+        500,
+    )  # the second series deleted from Sonarr, its episodes with it
+
+    def sonarr_get(path, **p):
+        if path == "series":
+            asked.append(p)
+            return [{"id": 7, "tvdbId": p["tvdbId"]}] if p["tvdbId"] in series else []
+        asked.append(list(p["episodeIds"]))
+        if set(p["episodeIds"]) - set(
+            sonarr
+        ):  # as Sonarr: "Expected query to return 2 rows but returned 1"
+            answer = web.requests.Response()
+            answer.status_code = status
+            raise web.requests.HTTPError(f"{status} Server Error", response=answer)
+        return [
+            {
+                "id": i,
+                "seriesId": 7,
+                "seasonNumber": 1,
+                "episodeNumber": i,
+                "series": {"title": "Show"},
+                "hasFile": True,
+                "episodeFileId": sonarr[i],
+            }
+            for i in p["episodeIds"]
+        ]
+
+    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+    listed = lambda **q: json.loads(
+        asyncio.run(web.upgrades(SimpleNamespace(query=q))).text
+    )["items"]
+    items = listed()
+    assert items == [{**i, "running": False} for i in kept]
+    assert asked == [
+        [1, 3, 4, 2],
+        [1, 2],
+        [3, 4],
+        {"tvdbId": 2},
+    ]  # refused as a whole: asked again per series, the deleted one gone
+    assert listed(tvdb="2") == []
+
+    class Request:
+        async def json(
+            self,
+        ):  # Select all, Replace: the list's finds and the file each was checked against
+            return {
+                "episodeIds": [i["episodeId"] for i in items],
+                "replace": True,
+                "episodeFileIds": {
+                    str(i["episodeId"]): i["episodeFileId"] for i in items
+                },
+            }
+
+    asyncio.run(web.download(Request()))
+    assert started == [([1, 2], True)]
+
+    sonarr.clear()  # a 500 for every ask while Sonarr still has both series (a fault of its own): the finds as they were
+    series.add(2)
+    assert listed() == [
+        {**i, "running": False} for i in (kept[0], deleted, legacy, kept[1])
+    ]
+    status = 401  # Sonarr refusing every ask (its API key changed): the finds as they were, not an empty list
+    assert listed() == [
+        {**i, "running": False} for i in (kept[0], deleted, legacy, kept[1])
+    ]
 
 
 def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_against_changes(
@@ -13453,7 +14197,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_agai
     listed = lambda: sorted(
         (i["tvdbId"], i["ladder"])
         for i in web.read_json(web.upgrades_file(""), {})["items"]
-    )  # noqa: E731
+    )
     assert check() == ["X", "Y"] and listed() == [
         (1, "L"),
         (2, "M"),
@@ -13611,7 +14355,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
     listed = lambda: [
         (i["tvdbId"], i["betterStep"])
         for i in web.read_json(web.upgrades_file(""), {})["items"]
-    ]  # noqa: E731
+    ]
     assert (
         check() == ["X", "Y"] and listed() == []
     )  # HDR10+ alone does not fill the Hybrid step: step 2, as the file
@@ -13656,6 +14400,240 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
         + timedelta(minutes=40)
     ).isoformat()
     assert check() == ["X"] and listed() == [(1, 1)]
+
+
+def test_a_kept_upgrade_answer_is_asked_again_once_its_series_moves_to_another_service_or_title_page(
+    tmp_path, monkeypatch
+):
+    # #572: an answer kept upgrade_recheck_days was reused after its series moved to another service or title page, so
+    # Upgrades listed the old service's find. Kept only for the service and page it was asked on
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    hevc, avc = (
+        {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+        {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
+    )
+    (tmp_path / "config.yaml").write_text(
+        "series:\n  1: {service: A, title: t, ladder: L}\n"
+    )
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [hevc, avc]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(
+        sync,
+        "sonarr_series",
+        lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}},
+    )
+    file, added = 70, "2020-01-01T00:00:00Z"
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda path, **p: [  # S01E01, an AVC 1080p file: step 2
+            {
+                "id": 1,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "hasFile": True,
+                "episodeFileId": file,
+                "episodeFile": {
+                    "id": file,
+                    "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"},
+                    "dateAdded": added,
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        sync,
+        "download_request",
+        lambda show, config, wanted, out: {
+            "service": show["service"],
+            "title_id": show["title"],
+            "wanted": [wanted],
+        },
+    )
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    asked = []
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda show, config, request, ladder=None: (
+            asked.append((show["service"], show["title"]))
+            or [
+                {
+                    "title": {"season": 1, "number": 1},
+                    "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}],
+                }
+            ]
+        ),
+    )
+
+    def check() -> list[tuple]:
+        asked.clear()
+        web.scan_upgrades()
+        return asked
+
+    assert check() == [("A", "t")]
+    assert check() == []  # answered lately on A: not asked again
+    config["series"][1]["service"] = "B"
+    assert check() == [("B", "t")]  # moved to B: B asked, not A's answer reused
+    assert check() == []
+    config["series"][1]["title"] = "u"  # another title page on B
+    assert check() == [("B", "u")]
+    assert check() == []
+
+    # a download's own answer: kept for the file it brings while the series stays where it was downloaded from
+    from datetime import datetime, timedelta
+
+    sync.note_download_answer(1, config["series"][1], config, False)
+    file, added = (
+        71,
+        (
+            datetime.fromisoformat(
+                web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"]
+            )
+            + timedelta(minutes=40)
+        ).isoformat(),
+    )
+    assert check() == []
+    config["series"][1]["service"] = "A"
+    assert check() == [("A", "u")]
+
+
+def upgrade_series_on(tmp_path, monkeypatch, tracks):
+    """One series on service A, its S01E01 an AVC 1080p file (step 2 of HEVC, then AVC), listed by tracks(show, request)."""
+    monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
+    import unshacklarr.sync
+    import unshacklarr.web
+
+    importlib.reload(unshacklarr.sync)
+    web = importlib.reload(unshacklarr.web)
+    sync = web.sonarr_sync
+    hevc, avc = (
+        {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+        {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
+    )
+    (tmp_path / "config.yaml").write_text(
+        "series:\n  1: {service: A, title: t, ladder: L}\n"
+    )
+    config = sync.read_file()
+    config["quality_ladders"] = [{"name": "L", "steps": [hevc, avc]}]
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    monkeypatch.setattr(
+        sync,
+        "sonarr_series",
+        lambda wanted: {1: {"id": 7, "tvdbId": 1, "title": "One"}},
+    )
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda path, **p: [
+            {
+                "id": 1,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "hasFile": True,
+                "episodeFileId": 70,
+                "episodeFile": {
+                    "id": 70,
+                    "mediaInfo": {"resolution": "1920x1080", "videoCodec": "h264"},
+                    "dateAdded": "2020-01-01T00:00:00Z",
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        sync,
+        "download_request",
+        lambda show, config, wanted, out: {
+            "service": show["service"],
+            "title_id": show["title"],
+            "wanted": [wanted],
+        },
+    )
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda show, config, request, ladder=None: tracks(show, request),
+    )
+    return web, config
+
+
+def test_a_kept_upgrade_answer_is_asked_again_once_its_service_moves_to_another_unshackle_or_its_numbering_changes(
+    tmp_path, monkeypatch
+):
+    # #572 review: an answer was reused after Per service moved its service to another Unshackle, or after the series'
+    # numbering changed which episode the service is asked for
+    asked = []
+    web, config = upgrade_series_on(
+        tmp_path,
+        monkeypatch,
+        lambda show, request: asked.append(request["wanted"]) or [],
+    )
+
+    def check() -> list:
+        asked.clear()
+        web.scan_upgrades()
+        return asked
+
+    assert check() == [["S01E01"]]
+    assert check() == []
+    config["service_defaults"] = {
+        "A": {"backend": "other"}
+    }  # A downloads with another Unshackle now
+    assert check() == [["S01E01"]]
+    assert check() == []
+    web.keep_service_list(
+        1,
+        config["series"][1],
+        {
+            "available": {1: {"service": "S01E01", "name": "Pilot"}},  # by its number
+            "titles": [{"key": "S01E01"}],
+        },
+    )
+    config["series"][1]["episode_offset"] = 1  # Sonarr's S01E01 is the service's S01E02
+    assert check() == [["S01E02"]]  # not the S01E01 of the listing kept before the edit
+    assert check() == []
+
+
+def test_a_failed_upgrade_check_keeps_a_find_only_from_where_its_series_is_asked_now(
+    tmp_path, monkeypatch
+):
+    # #572 review: a find stays while its own service can't be asked; one from the service the series moved from is not
+    # listed while the new service fails
+    down = set()
+
+    def tracks(show, request):
+        if show["service"] in down:
+            raise web.UnshackleError(f"{show['service']} is down")
+        return [
+            {
+                "title": {"season": 1, "number": 1},
+                "video": [{"height": 1080, "codec": "HEVC", "range": "SDR"}],
+            }
+        ]
+
+    web, config = upgrade_series_on(tmp_path, monkeypatch, tracks)
+    monkeypatch.setitem(
+        web.sonarr_sync.SETTINGS, "upgrade_recheck_days", 0
+    )  # each check asks again
+    listed = lambda: [
+        i["episodeId"] for i in web.read_json(web.upgrades_file(""), {})["items"]
+    ]
+    assert web.scan_upgrades() is True and listed() == [1]
+    down.add("A")
+    assert web.scan_upgrades() is False and listed() == [1]  # A down: its find stays
+    config["series"][1]["service"] = "B"
+    down.add("B")
+    assert (
+        web.scan_upgrades() is False and listed() == []
+    )  # moved to B, B down: A's find is not B's
 
 
 def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates_the_full_check(
@@ -13777,7 +14755,7 @@ def test_a_find_is_judged_by_its_own_series_check_and_a_series_check_never_dates
     monkeypatch.setattr(web, "run_cards", lambda: cards)
     listed = lambda: json.loads(
         asyncio.run(web.upgrades(SimpleNamespace(query={}))).text
-    )["items"]  # noqa: E731
+    )["items"]
 
     web.scan_upgrades(
         "", {1}
@@ -13976,7 +14954,7 @@ def test_a_series_check_a_service_failed_in_part_still_lists_what_it_found(
         for i in json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)[
             "items"
         ]
-    ]  # noqa: E731
+    ]
 
     web.write_atomic(
         web.upgrades_file(""),
@@ -14046,7 +15024,7 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(
         async def json(self):
             return self.body
 
-    send = lambda body: asyncio.run(web.download(Request(body)))  # noqa: E731
+    send = lambda body: asyncio.run(web.download(Request(body)))
 
     with pytest.raises(web.web.HTTPConflict) as refused:
         send(
@@ -14268,7 +15246,7 @@ def test_a_full_check_a_service_failed_in_part_still_lists_what_it_found(
         for i in json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)[
             "items"
         ]
-    ]  # noqa: E731
+    ]
 
     web.write_atomic(
         web.upgrades_file(""),
