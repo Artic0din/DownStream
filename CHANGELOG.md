@@ -81,6 +81,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed paired Amazon Prime Video living-room playback failing with a missing DASH fallback language on multi-audio titles by reading `audioTracks` and `defaultAudioTrackId` from the `Main` entry of `intraTitlePlaylist`.
 - Routed all DASH and HLS manifest fetches and track conversions through `provider_http` so signed manifest URLs cannot leak into transport or parser errors across any adapter, and enforced this with a convention check.
 - Made 10 search return no results for punctuation-only queries instead of calling the search endpoint with a blank query.
 - Made Hayu warn when a search result's generated show URL is not accepted by the title parser, instead of dropping it silently.

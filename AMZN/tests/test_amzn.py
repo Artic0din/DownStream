@@ -1542,6 +1542,84 @@ def test_unusable_playback_default_audio_sets_no_title_language(playback_urls: d
     assert len(tracks.audio) == 2
 
 
+def test_living_room_multi_audio_uses_main_playlist_default_audio_language() -> None:
+    access_response = FakeResponse({"access_token": "tv-access", "expires_in": 3600})
+    profile_response = FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}})
+    actor_response = FakeResponse(
+        {"device_tokens": [{"actor_access_token": {"token": "actor-token", "expires_in": 3600}}]}
+    )
+    envelope_response = FakeResponse(
+        {
+            "resource": {
+                "actions": [
+                    {
+                        "type": "Playback",
+                        "metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "living-room-envelope"}},
+                    }
+                ]
+            }
+        }
+    )
+    playback_response = FakeResponse(
+        {
+            "vodPlaylistedPlaybackUrls": {
+                "result": {
+                    "playbackUrls": {
+                        "failoverPolicy": {"cdnOrder": ["cloudfront", "akamai"]},
+                        "intraTitlePlaylist": [
+                            {
+                                "type": "Card",
+                                "audioTracks": [{"audioTrackId": "zxx_dialog_0", "languageCode": "zxx"}],
+                                "manifestMetadata": {"streamingProtocol": "DASH"},
+                                "urls": [{"cdn": "Akamai", "url": "https://media.example.test/card.mpd"}],
+                            },
+                            {
+                                "type": "Main",
+                                "defaultAudioTrackId": "ja-jp_dialog_0",
+                                "audioTracks": [
+                                    {"audioTrackId": "en-us_dialog_0", "languageCode": "en-us"},
+                                    {"audioTrackId": "ja-jp_dialog_0", "languageCode": "ja-jp"},
+                                ],
+                                "manifestMetadata": {"streamingProtocol": "DASH"},
+                                "urls": [{"cdn": "Akamai", "url": "https://media.example.test/main.mpd"}],
+                            },
+                        ],
+                    }
+                }
+            },
+            "timedTextUrls": {"result": {}},
+            "transitionTimecodes": {"result": {}},
+        }
+    )
+    service = make_service(
+        access_response,
+        profile_response,
+        actor_response,
+        envelope_response,
+        playback_response,
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "paired-access-token",
+            "cookies": [],
+            "deviceSerialNumber": "paired-tv-id",
+            "deviceType": "paired-tv-type",
+            "expiresAt": 0,
+            "refreshToken": "paired-refresh-token",
+        }
+    )
+    service._tv_http = service.session
+    title = SimpleNamespace(id="amzn1.dv.gti.episode-1234", language=None, data={})
+    manifest = DASH.from_text(_av_mpd("en-US", "ja-JP"), "https://media.example.test/main.mpd")
+
+    with patch("AMZN.DASH.from_url", return_value=manifest):
+        tracks = service.get_tracks(title)
+
+    assert title.language == Language.get("ja-JP")
+    _assert_orig_selects(title, tracks, Language.get("ja-JP"))
+    assert {str(track.language): track.is_original_lang for track in tracks.audio}["en-US"] is False
+
+
 @pytest.mark.parametrize(
     ("system", "response_key", "challenge"),
     (("widevine", "widevineLicense", b"challenge"), ("playready", "playReadyLicense", "challenge")),

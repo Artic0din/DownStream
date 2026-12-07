@@ -1388,6 +1388,9 @@ class AMZN(Service):
             normalized = dict(raw_urls)
             normalized["urlMetadata"] = require_object(main.get("manifestMetadata"), "playback URL metadata")
             normalized["urlSets"] = require_list(main.get("urls"), "manifest URLs")
+            for key in ("audioTracks", "defaultAudioTrackId"):
+                if main.get(key) is not None:
+                    normalized[key] = main[key]
             return normalized, None
 
         session_handoff_token = require_string(
