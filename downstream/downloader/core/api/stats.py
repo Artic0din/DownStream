@@ -300,8 +300,17 @@ def _cdm_route(request: web.Request) -> tuple[str, str] | None:
     Reads the matched route pattern, not the path, so a device name cannot pass for an operation
     or for the ``/playready`` prefix.
     """
-    resource = request.match_info.route.resource
-    return _cdm_op(resource.canonical) if resource is not None else None
+    route = getattr(request.match_info, "route", None)
+    resource = route.resource if route is not None else None
+    if resource is None:
+        return None
+    canonical = resource.canonical
+    try:
+        prefix = str(request.app.get("_subapp_prefix") or "")
+    except AssertionError:
+        prefix = ""
+    full_canonical = f"{prefix}{canonical}" if prefix and not canonical.startswith(prefix) else canonical
+    return _cdm_op(full_canonical)
 
 
 def _hex_id(value: Any) -> str | None:

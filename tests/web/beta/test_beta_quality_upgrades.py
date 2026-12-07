@@ -76,7 +76,7 @@ def test_upgrades_check_then_download_replacing_the_file(downstream, tmp_path, s
     expect(on_screen(screen, "1 Selected")).to_be_visible()
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
-    with screen.expect_request(re.compile(r"/api/download$")) as sent:
+    with screen.expect_request(re.compile(r"/api/ui/download$")) as sent:
         screen.get_by_role("button", name="Download").click()
     assert sent.value.post_data_json["replace"] is True  # a download that replaces the file, not one beside it
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
@@ -307,7 +307,7 @@ def test_a_save_ended_after_leaving_quality_reaches_the_next_screen(downstream, 
     opened(downstream, tmp_path, page, "settings/quality")
     held = []
     page.route(
-        re.compile(r"/api/config$"),
+        re.compile(r"/api/ui/config$"),
         lambda route: held.append(route) if route.request.method == "PUT" else route.continue_(),
     )
     page.get_by_label("Default").select_option("")
@@ -344,7 +344,7 @@ def test_quality_holds_its_form_while_saving_and_keeps_focus(downstream, tmp_pat
     opened(downstream, tmp_path, page, "settings/quality")
     held = []
     page.route(
-        re.compile(r"/api/config$"),
+        re.compile(r"/api/ui/config$"),
         lambda route: held.append(route) if route.request.method == "PUT" else route.continue_(),
     )
     spread = page.get_by_label("Spread Rechecks")
@@ -410,7 +410,7 @@ def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, 
         asked.append(route.request.post_data_json)
         route.fallback() if len(asked) == 1 else route.fulfill(status=429, body=FULL, content_type="text/plain")
 
-    page.route(re.compile(r"/api/download$"), answer)
+    page.route(re.compile(r"/api/ui/download$"), answer)
     page.goto(f"{server.url}/#/downloads/upgrades")
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
@@ -439,7 +439,7 @@ def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(down
         route.fallback() if len(asked) == 1 else route.fulfill(status=409, body=CHANGED, content_type="text/plain")
 
     page.route(re.compile(r"/api/upgrades$"), with_files)
-    page.route(re.compile(r"/api/download$"), answer)
+    page.route(re.compile(r"/api/ui/download$"), answer)
     page.goto(f"{server.url}/#/downloads/upgrades")
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()

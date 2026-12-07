@@ -60,7 +60,7 @@ export function render(root) {
   const take = answer => [config, saved] = [answer.config, answer.backups];
   async function load() {
     try {
-      const answer = await api('/api/config');
+      const answer = await api('/api/ui/config');
       if (answer.backups.error) throw new Error(answer.backups.error);  // the folder unreadable: said, not shown as none
       if (alive) take(answer), draw();
     } catch (e) {
@@ -93,7 +93,7 @@ export function render(root) {
         if (answer.status !== 400) throw answer;  // 403 marks the password; a check's refusal goes over the page
         return refuse(answer.message);
       }
-      const fresh = await api('/api/config').catch(() => null);
+      const fresh = await api('/api/ui/config').catch(() => null);
       if (fresh && !fresh.backups.error) take(fresh);
       else [config, saved] = [{ ...config, settings: answer.settings }, { ...saved, offsite: answer.sent }];
       if (!alive) return;

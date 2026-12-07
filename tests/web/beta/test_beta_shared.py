@@ -255,7 +255,7 @@ def test_one_live_stream_feeds_every_listener_and_the_badge_until_sign_out(downs
     expect(downloads).to_have_accessible_name("Downloads")
     screen.evaluate("""async () => { const { live } = await import('app');
       window.seen = [[], []]; window.stops = seen.map(list => live(cards => list.push(cards))); }""")
-    r = screen.request.post(f"{server.url}/api/download", data={"episodeIds": [1003]}, headers=HEADERS)
+    r = screen.request.post(f"{server.url}/api/ui/download", data={"episodeIds": [1003]}, headers=HEADERS)
     assert r.ok, r.text()
     expect(downloads).to_have_accessible_name("Downloads, 1 needs you", timeout=15_000)  # its question waits
     seen = screen.evaluate("seen.map(list => list.at(-1)?.map(card => [card.sxxeyy, !!card.prompt]))")

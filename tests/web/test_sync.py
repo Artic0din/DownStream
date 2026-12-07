@@ -4268,10 +4268,9 @@ def test_legacy_approval_history_cleanup_preserves_unrelated_history(tmp_path, m
             ]
         ),
     )
-    sync.DOWNLOADER.local.log_file.write_text(
-        f"Go to: https://example.invalid/link\nEnter code: {code}\nhealthy line\n"
-    )
-    sync.DOWNLOADER.local.log_file.with_suffix(".log.1").write_text(f"Use the code : {code}\nolder healthy line\n")
+    local_log = sync.DATA / "downloader-serve.log"
+    local_log.write_text(f"Go to: https://example.invalid/link\nEnter code: {code}\nhealthy line\n")
+    local_log.with_suffix(".log.1").write_text(f"Use the code : {code}\nolder healthy line\n")
 
     original_glob = sync.Path.glob
 
@@ -4306,10 +4305,8 @@ def test_legacy_approval_history_cleanup_preserves_unrelated_history(tmp_path, m
     assert code not in cleaned_inbox[0]["title"] and code not in cleaned_inbox[0]["message"]
     assert "example.invalid/link" not in cleaned_inbox[0]["message"]
     assert [item["title"] for item in sync.read_json(sync.SENT_FILE, [])] == ["Download complete"]
-    assert sync.DOWNLOADER.local.log_file.read_text() == "[approval removed]\nhealthy line\n"
-    assert (
-        sync.DOWNLOADER.local.log_file.with_suffix(".log.1").read_text() == "[approval removed]\nolder healthy line\n"
-    )
+    assert local_log.read_text() == "[approval removed]\nhealthy line\n"
+    assert local_log.with_suffix(".log.1").read_text() == "[approval removed]\nolder healthy line\n"
     assert sync.clean_approval_history() == {
         "cards": 0,
         "logs": 0,
@@ -4886,25 +4883,34 @@ def test_a_missed_job_status_waits_instead_of_downloading_twice(tmp_path, monkey
 SERVE = "http://serve:8786"
 
 
+_RECORDED_JOB_CALLS: list[tuple[str, str]] = []
+
+
 def serve_answering_jobs(monkeypatch, sync, answers):
-    """The real Downloader client over `responses`: each status poll gets the next of (HTTP status, JSON body)."""
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "settings",
-        {"downloader_url": SERVE, "downloader_api_key": "a-long-random-key"},
-    )
+    """The real Downloader client with mocked in-process dispatch: each status poll gets (status, JSON body)."""
+    from downstream.web.backend import _response_payload_error
+
+    _RECORDED_JOB_CALLS.clear()
+    remaining = iter(answers)
+
+    def fake_call(method, path, **kwargs):
+        _RECORDED_JOB_CALLS.append((method, path))
+        if method == "DELETE":
+            return {}
+        status, body = next(remaining)
+        if status >= 400:
+            raise _response_payload_error(status, json.dumps(body), {})
+        return body
+
     monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "j1")
+    monkeypatch.setattr(sync.DOWNLOADER, "call", fake_call)
     monkeypatch.setattr(sync.time, "sleep", lambda _: None)
-    for status, body in answers:
-        responses.add(responses.GET, f"{SERVE}/api/download/jobs/j1", status=status, json=body)
-    responses.add(responses.DELETE, f"{SERVE}/api/download/jobs/j1", json={})
 
 
 def cancels():
-    return [c for c in responses.calls if c.request.method == "DELETE"]
+    return [c for c in _RECORDED_JOB_CALLS if c[0] == "DELETE"]
 
 
-@responses.activate
 def test_one_http_500_from_a_status_poll_does_not_cancel_the_job(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     serve_answering_jobs(
@@ -4919,7 +4925,6 @@ def test_one_http_500_from_a_status_poll_does_not_cancel_the_job(tmp_path, monke
     assert not cancels()
 
 
-@responses.activate
 def test_a_job_whose_status_answers_500_every_time_is_cancelled_after_the_usual_misses(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     assert sync.POLL_MISSES == 12  # the usual misses, as before
@@ -4929,12 +4934,11 @@ def test_a_job_whose_status_answers_500_every_time_is_cancelled_after_the_usual_
         raise AssertionError("a job whose status never came went on")
     except sync.DownloaderError:
         pass
-    polls = [c for c in responses.calls if c.request.method == "GET"]
+    polls = [c for c in _RECORDED_JOB_CALLS if c[0] == "GET"]
     assert len(polls) == sync.POLL_MISSES and len(cancels()) == 1
 
 
 @pytest.mark.parametrize("message", ["Job not found", "HTTP 500: upstream failure"])  # a 404 is a 404, whatever it says
-@responses.activate
 def test_a_job_serve_does_not_know_still_ends_the_wait_at_once(tmp_path, monkeypatch, message):
     sync = load(tmp_path, monkeypatch)
     serve_answering_jobs(monkeypatch, sync, [(404, {"message": message})])
@@ -4943,7 +4947,7 @@ def test_a_job_serve_does_not_know_still_ends_the_wait_at_once(tmp_path, monkeyp
         raise AssertionError("a job that does not exist was waited for")
     except sync.DownloaderError:
         pass
-    assert len([c for c in responses.calls if c.request.method == "GET"]) == 1 and len(cancels()) == 1
+    assert len([c for c in _RECORDED_JOB_CALLS if c[0] == "GET"]) == 1 and len(cancels()) == 1
 
 
 def test_a_download_that_failed_on_a_500_is_not_started_again(tmp_path, monkeypatch):
@@ -6676,7 +6680,7 @@ def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatc
             caught = await (await client.get("/api/missing?sonarr=sonarr-4k", headers=h)).json()
             down = (
                 await client.post(
-                    "/api/download",
+                    "/api/ui/download",
                     json={"episodeIds": [5], "sonarr": "sonarr-4k"},
                     headers=h,
                 )
@@ -9788,62 +9792,30 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     )
     calls = []
 
-    def fake_request(method, url, **kwargs):
-        calls.append(url)
-        if url.endswith("/api/config"):
-            raise sync.requests.ReadTimeout("config slow")
+    def fake_call_timeout(method, path, **kwargs):
+        calls.append(path)
+        if path == "/api/config":
+            err = sync.DownloaderError("Downloader is unreachable: config slow")
+            raise err
+        return {"services": [{"tag": "MLT", "options": []}]}
 
-        class Resp:
-            is_redirect = False
-            status_code = 200
-            ok = True
-
-            def json(self):
-                return {"services": [{"tag": "MLT", "options": []}]}
-
-        return Resp()
-
-    monkeypatch.setattr("downstream.web.backend.requests.request", fake_request)
+    monkeypatch.setattr(backend, "call", fake_call_timeout)
     assert sync.serve_params({"service": "MLT"}, {}, backend) == {}
     assert any(u.endswith("/api/services") for u in calls)
 
-    backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://serve.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
+    backend.configure({})
     not_found_calls = 0
 
-    def fake_404(method, url, **kwargs):
+    def fake_404(method, path, **kwargs):
         nonlocal not_found_calls
-        if url.endswith("/api/config"):
+        if path == "/api/config":
             not_found_calls += 1
+            err = sync.DownloaderError("Downloader: HTTP 404: Not Found")
+            err.status = 404
+            raise err
+        return {"services": [{"tag": "MLT", "options": []}]}
 
-            class NotFound:
-                is_redirect = False
-                status_code = 404
-                ok = False
-                text = "Not Found"
-                headers = {}
-
-                def json(self):
-                    return {"error": "Not Found"}
-
-            return NotFound()
-
-        class ServicesResp:
-            is_redirect = False
-            status_code = 200
-            ok = True
-
-            def json(self):
-                return {"services": [{"tag": "MLT", "options": []}]}
-
-        return ServicesResp()
-
-    monkeypatch.setattr("downstream.web.backend.requests.request", fake_404)
+    monkeypatch.setattr(backend, "call", fake_404)
     now = [100.0]
     monkeypatch.setattr("downstream.web.backend.time.monotonic", lambda: now[0])
     assert sync.serve_params({"service": "MLT"}, {}, backend) == {}
@@ -9893,35 +9865,8 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     ) == {"no_proxy": True}
 
     fresh_backend = sync.Downloader(tmp_path)
-    fresh_backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://serve.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
-
-    class EmptyConfigResp:
-        is_redirect = False
-        status_code = 200
-        ok = True
-
-        def json(self):
-            return {}
-
-    class ValidConfigResp:
-        is_redirect = False
-        status_code = 200
-        ok = True
-
-        def json(self):
-            return {"config": {"dl": {"profile": "recovered"}}}
-
-    responses = iter([EmptyConfigResp(), ValidConfigResp()])
-    monkeypatch.setattr(
-        "downstream.web.backend.requests.request",
-        lambda method, url, **kw: next(responses),
-    )
+    config_replies = iter([{}, {"config": {"dl": {"profile": "recovered"}}}])
+    monkeypatch.setattr(fresh_backend, "call", lambda method, path, **kw: next(config_replies))
     # Malformed /api/config without a config dict falls back without poisoning the 10-minute cache
     assert fresh_backend.dl_config() == {}
     assert fresh_backend.dl_config() == {"profile": "recovered"}
@@ -11389,10 +11334,9 @@ def test_durable_pause_all_round_trip(tmp_path, monkeypatch):
         (503, {"error": "serve unavailable"}, False),
     ],
 )
-@responses.activate
 def test_download_wire_response_controls_attempt_persistence(tmp_path, monkeypatch, status_code, answer, confirmed):
     from downstream.web import jobs
-    from downstream.web.backend import Downloader
+    from downstream.web.backend import Downloader, _response_payload_error
 
     sync = load(tmp_path, monkeypatch)
     batch = "20261021-121217-33d6d0"
@@ -11401,19 +11345,24 @@ def test_download_wire_response_controls_attempt_persistence(tmp_path, monkeypat
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": SERVE})
-    responses.get(f"{SERVE}/api/services", json={})
-    responses.post(f"{SERVE}/api/download", json=answer, status=status_code)
-    run = sync.EpisodeRun(ep, {"service": "RTLP"}, "manual", batch=batch)
-    if confirmed:
 
-        def result(_request):
+    def fake_call(method, path, **kwargs):
+        if (method, path) == ("GET", "/api/services"):
+            return {}
+        if (method, path) == ("POST", "/api/download"):
+            if status_code >= 400:
+                raise _response_payload_error(status_code, json.dumps(answer), {})
+            return answer
+        if (method, path) == ("GET", "/api/download/jobs/attempt-1"):
             child = store.get_job(batch).children[0]
             assert child.attempt_job_id == "attempt-1"
             assert child.state == "queued"
-            return 200, {}, '{"status":"completed","output_files":["file.mkv"]}'
+            return {"status": "completed", "output_files": ["file.mkv"]}
+        raise AssertionError(f"Unexpected call: {method} {path}")
 
-        responses.add_callback(responses.GET, f"{SERVE}/api/download/jobs/attempt-1", callback=result)
+    monkeypatch.setattr(backend, "call", fake_call)
+    run = sync.EpisodeRun(ep, {"service": "RTLP"}, "manual", batch=batch)
+    if confirmed:
         assert sync.follow_job(backend, {"service": "RTLP"}, run, poll=0) == ["file.mkv"]
         run.finish("downloaded")
         assert store.get_job(batch).state == "completed"

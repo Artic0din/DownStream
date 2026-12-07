@@ -2564,7 +2564,7 @@ def check_settings(body: dict, previous: dict) -> dict:
     for key in OFFSITE_SETTINGS:  # where backups go is changed with the password only (backup_offsite)
         settings[key] = previous.get(key, sonarr_sync.SETTINGS_DEFAULTS[key])
     mode = str(body.get("downloader_mode") or "")
-    if mode not in ("", "local", "remote"):
+    if mode not in ("", "local", "remote", "in-process"):
         raise web.HTTPBadRequest(text="Downloader runs either here (local) or elsewhere (remote)")
     settings["downloader_mode"] = mode
     for name in (
@@ -2580,7 +2580,7 @@ def check_settings(body: dict, previous: dict) -> dict:
         folder = settings[name]
         if name != "downloader_command":
             check_full_path(folder)
-    country = str(body.get("country") or "US").upper()
+    country = str(body.get("country") or "AU").upper()
     if not re.fullmatch(r"[A-Z]{2}", country):
         raise web.HTTPBadRequest(text="The country must be a two-letter code, like US")
     settings["country"] = country
@@ -3694,13 +3694,11 @@ failures_in_a_row = {"downloader": 0, "sonarr": 0}
 def downloader_health(full: bool = False, jobs: bool = False) -> dict:
     """Whether Downloader answers, and what the page shows about it. `full` adds tools;
     `full` or `jobs` adds the queue without rerunning tool diagnostics."""
-    local = DOWNLOADER.mode == "local"
+    local = DOWNLOADER.mode != "remote"
     state = {
         "mode": DOWNLOADER.mode,
         "ok": False,
-        "address": sonarr_sync.SETTINGS.get("downloader_command") or "downloader"
-        if local
-        else sonarr_sync.SETTINGS.get("downloader_url"),
+        "address": "in-process" if local else sonarr_sync.SETTINGS.get("downloader_url"),
     }
     try:
         h = DOWNLOADER.health()
@@ -3711,8 +3709,8 @@ def downloader_health(full: bool = False, jobs: bool = False) -> dict:
             latest=update.get("latest_version") if update.get("update_available") else None,
             services=service_count(DOWNLOADER.services()),
         )
-        if local and DOWNLOADER.local.started:
-            state["since"] = DOWNLOADER.local.started.isoformat()
+        if local and DOWNLOADER.started:
+            state["since"] = DOWNLOADER.started.isoformat()
         if (
             DOWNLOADER.proxy_refused
         ):  # Downloader 6 refused its proxies to DownStream's key: Settings offers to allow it
@@ -4216,8 +4214,8 @@ def cookies_folder() -> Path:
             "cookies",
             "Cookies",
         )
-    if DOWNLOADER.mode == "local":
-        return DOWNLOADER.local.cookies_dir(str(sonarr_sync.SETTINGS.get("downloader_command") or ""))
+    if DOWNLOADER.mode != "remote":
+        return DOWNLOADER.cookies_dir()
     raise DownloaderError(
         "DownStream cannot see Downloader's Cookies folder: mount it and set its path "
         "in Settings › Downloader (COOKIES_DIR with Docker)"
@@ -4387,8 +4385,8 @@ def cdm_paths() -> tuple[Path, Path, Path]:
     if sonarr_sync.SETTINGS.get("downloader_config_dir"):
         conf = Path(sonarr_sync.SETTINGS["downloader_config_dir"]) / "downstream.yaml"
         return (conf, *cdm.folders(conf))
-    if DOWNLOADER.mode == "local":
-        found = DOWNLOADER.local.paths(str(sonarr_sync.SETTINGS.get("downloader_command") or ""))
+    if DOWNLOADER.mode != "remote":
+        found = DOWNLOADER.paths()
         if str(found["config"]) not in ("", "."):
             return found["config"], found["wvds"], found["prds"]
         raise DownloaderError("This Downloader has no downstream.yaml yet")
@@ -4764,17 +4762,178 @@ def backup_problem(data) -> str | None:
     return None
 
 
+BACKUP_SECRET_SETTINGS = frozenset(
+    {
+        "sonarr_api_key",
+        "tmdb_api_key",
+        "downloader_api_key",
+        "backup_remote_user",
+        "backup_remote_secret",
+        "backup_passphrase",
+        "after_download_url",
+    }
+)
+BACKUP_SECRET_NOTIFICATIONS = ("targets", "urls", "discord_webhook")
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:api[_-]?key|apikey|token|access_token|secret|password|pass|auth|sig|signature|session|cookie)=)[^&#\s]+",
+    re.IGNORECASE,
+)
+_URL_USERINFO_STRIP_RE = re.compile(r"(https?|socks5h?|socks4a?|socks|controld)://[^\s/]*@", re.IGNORECASE)
+
+
+def _strip_backup_secret_str(value: str) -> str:
+    cleaned = _URL_USERINFO_STRIP_RE.sub(r"\1://", value)
+    cleaned = _SENSITIVE_QUERY_RE.sub(r"\1", cleaned)
+    return cleaned
+
+
+def _sanitize_backup_tree(obj):
+    if isinstance(obj, str):
+        return _strip_backup_secret_str(obj)
+    if isinstance(obj, list):
+        return [_sanitize_backup_tree(item) for item in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if str(k).lower() in ("api_key", "password", "secret", "token", "credential", "credentials", "passphrase"):
+                continue
+            out[k] = _sanitize_backup_tree(v)
+        return out
+    return obj
+
+
+def redact_backup_config(config: dict) -> dict:
+    """Return a portable, secret-free copy of config containing only BACKUP_KEYS."""
+    from downstream.migration import strip_legacy_web_keys
+
+    portable = strip_legacy_web_keys({k: copy.deepcopy(config[k]) for k in BACKUP_KEYS if k in config})
+    settings = portable.get("settings")
+    if isinstance(settings, dict):
+        for key in BACKUP_SECRET_SETTINGS:
+            settings.pop(key, None)
+        if isinstance(settings.get("backup_remote_url"), str):
+            settings["backup_remote_url"] = _strip_backup_secret_str(settings["backup_remote_url"])
+        if isinstance(settings.get("sonarrs"), list):
+            settings["sonarrs"] = [
+                {k: v for k, v in entry.items() if k != "api_key"} if isinstance(entry, dict) else entry
+                for entry in settings["sonarrs"]
+            ]
+    notifications = portable.get("notifications")
+    if isinstance(notifications, dict):
+        for key in BACKUP_SECRET_NOTIFICATIONS:
+            notifications.pop(key, None)
+    for section in ("defaults", "service_defaults", "series"):
+        if section in portable:
+            portable[section] = _sanitize_backup_tree(portable[section])
+    return portable
+
+
+def _restore_option_secrets(new_opts, old_opts):
+    if not isinstance(new_opts, dict) or not isinstance(old_opts, dict):
+        return new_opts
+    merged = dict(new_opts)
+    for k, v in merged.items():
+        old_v = old_opts.get(k)
+        if isinstance(v, str) and isinstance(old_v, str) and "@" in old_v and "@" not in v:
+            if _strip_backup_secret_str(old_v) == v:
+                merged[k] = old_v
+    return merged
+
+
+def _restore_nested_option_secrets(target: dict, prev: dict) -> None:
+    if not isinstance(target, dict) or not isinstance(prev, dict):
+        return
+    for opt_key in ("options", "service_options"):
+        if opt_key in target and opt_key in prev:
+            target[opt_key] = _restore_option_secrets(target[opt_key], prev[opt_key])
+
+
+def _same_url(new_url: object, old_url: object) -> bool:
+    n = str(new_url or "").strip().rstrip("/")
+    o = str(old_url or "").strip().rstrip("/")
+    return (not n) or (n == o)
+
+
+def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
+    """Merge local non-exported credentials from existing config when omitted by a redacted backup.
+
+    URL-bound secrets (sonarr_api_key, backup_remote_*, extra sonarrs[*].api_key) are ONLY
+    preserved when the restored URL still matches the existing URL — never carried to a new host.
+    """
+    merged = copy.deepcopy(restored)
+    old_settings = existing.get("settings") or {}
+    new_settings = merged.setdefault("settings", {})
+    url_bound: dict[str, tuple[str, ...]] = {
+        "sonarr_url": ("sonarr_api_key",),
+        "backup_remote_url": ("backup_remote_user", "backup_remote_secret", "backup_passphrase"),
+    }
+    bound_keys = {k for keys in url_bound.values() for k in keys}
+    for key in BACKUP_SECRET_SETTINGS - bound_keys:
+        if not new_settings.get(key) and old_settings.get(key):
+            new_settings[key] = old_settings[key]
+    for url_key, secret_keys in url_bound.items():
+        old_u = old_settings.get(url_key)
+        compare_old = (
+            _strip_backup_secret_str(old_u) if url_key == "backup_remote_url" and isinstance(old_u, str) else old_u
+        )
+        if _same_url(new_settings.get(url_key), compare_old):
+            for key in secret_keys:
+                if not new_settings.get(key) and old_settings.get(key):
+                    new_settings[key] = old_settings[key]
+            if (
+                url_key == "backup_remote_url"
+                and isinstance(new_settings.get(url_key), str)
+                and isinstance(old_u, str)
+                and compare_old == new_settings[url_key]
+            ):
+                new_settings[url_key] = old_u
+
+    old_sonarrs = old_settings.get("sonarrs") or []
+    by_url = {
+        str(s.get("url") or "").strip().rstrip("/"): s for s in old_sonarrs if isinstance(s, dict) and s.get("url")
+    }
+    for entry in new_settings.get("sonarrs") or []:
+        if isinstance(entry, dict) and not entry.get("api_key"):
+            entry_url = str(entry.get("url") or "").strip().rstrip("/")
+            prev = by_url.get(entry_url)
+            if prev and prev.get("api_key"):
+                entry["api_key"] = prev["api_key"]
+
+    old_notif = existing.get("notifications") or {}
+    new_notif = merged.setdefault("notifications", {})
+    for key in BACKUP_SECRET_NOTIFICATIONS:
+        if key not in new_notif and old_notif.get(key):
+            new_notif[key] = copy.deepcopy(old_notif[key])
+    merged["defaults"] = _restore_option_secrets(merged.get("defaults"), existing.get("defaults"))
+    old_sd = existing.get("service_defaults") or {}
+    for tag, entry in (merged.get("service_defaults") or {}).items():
+        if isinstance(entry, dict) and isinstance(old_sd.get(tag), dict):
+            _restore_nested_option_secrets(entry, old_sd[tag])
+    old_series = existing.get("series") or {}
+    for tvdb, show in (merged.get("series") or {}).items():
+        prev_show = old_series.get(tvdb) or old_series.get(str(tvdb))
+        if isinstance(show, dict) and isinstance(prev_show, dict):
+            _restore_nested_option_secrets(show, prev_show)
+            if isinstance(show.get("fallback"), dict) and isinstance(prev_show.get("fallback"), dict):
+                _restore_nested_option_secrets(show["fallback"], prev_show["fallback"])
+            if isinstance(show.get("sonarrs"), dict) and isinstance(prev_show.get("sonarrs"), dict):
+                for sname, s_entry in show["sonarrs"].items():
+                    if isinstance(s_entry, dict) and isinstance(prev_show["sonarrs"].get(sname), dict):
+                        _restore_nested_option_secrets(s_entry, prev_show["sonarrs"][sname])
+    return merged
+
+
 def backup_text(config: dict) -> str:
-    """The settings as a backup holds them: every secret in them but the password and the session."""
+    """Portable settings YAML for manual, scheduled, and offsite backups: all secrets redacted."""
     return yaml.safe_dump(
-        {k: config[k] for k in BACKUP_KEYS if k in config},
+        redact_backup_config(config),
         allow_unicode=True,
         sort_keys=False,
     )
 
 
 async def backup(request):
-    """The settings as a file, every secret in them but the password and the session: asked for with the password."""
+    """Portable settings YAML with all credentials/secrets redacted: asked for with the password."""
     await reauth(request, str((await json_object(request)).get("password") or ""))
     return web.json_response(
         {
@@ -4786,6 +4945,8 @@ async def backup(request):
 
 def backup_data(text: str, passphrase: str = "") -> dict:
     """A backup's text, read and checked; an encrypted one opened with the passphrase given, else the saved one."""
+    from downstream.migration import strip_legacy_web_keys
+
     if offsite.is_encrypted(text):
         passphrase = passphrase or sonarr_sync.SETTINGS.get("backup_passphrase") or ""
         if not passphrase:
@@ -4800,11 +4961,13 @@ def backup_data(text: str, passphrase: str = "") -> dict:
         raise web.HTTPBadRequest(text="Not a DownStream backup: the file is not valid YAML") from None
     if problem := backup_problem(data):
         raise web.HTTPBadRequest(text=problem)
+    data = strip_legacy_web_keys({k: data[k] for k in BACKUP_KEYS if k in data})
     # series by number, as the sync looks them up: a hand-edited '71663' is the same series (backup_problem checked them)
-    data["series"] = {int(k): v for k, v in (data.get("series") or {}).items()}
-    # what a Save refuses (a server or a Sonarr without a name, a series' bad value) would stop the app starting:
-    # refused here, before anything is written. Services by their name only: it may come from another install's
-    restored = {
+    if "series" in data and data["series"] is not None:
+        data["series"] = {int(k): v for k, v in data["series"].items()}
+    # Validate a temporary copy; redacted backups omit secrets (extra Sonarr api_key, offsite passphrase),
+    # so seed validation-only placeholders where redacted without mutating the returned dict.
+    validation = {
         "settings": {},
         "auth": {},
         "defaults": {},
@@ -4812,27 +4975,35 @@ def backup_data(text: str, passphrase: str = "") -> dict:
         "series": {},
         "notifications": {},
         "hidden_series": [],
-        **{k: v for k, v in data.items() if v is not None},
+        **{k: copy.deepcopy(v) for k, v in data.items() if v is not None},
         "quality_ladders": sonarr_sync.ladders(data),
     }
-    restored["settings"] = {
-        k: v for k, v in restored["settings"].items() if not (k in NUMBER_SETTINGS and v in ("", None))
-    }  # the default, as above
-    checked_config(copy.deepcopy(restored), restored, None)
+    st = validation["settings"]
+    st = {k: v for k, v in st.items() if not (k in NUMBER_SETTINGS and v in ("", None))}
+    if st.get("backup_remote") and not st.get("backup_passphrase"):
+        st["backup_remote"] = ""
+    if isinstance(st.get("sonarrs"), list):
+        st["sonarrs"] = [
+            {**s, "api_key": s.get("api_key") or "__redacted__"} if isinstance(s, dict) else s for s in st["sonarrs"]
+        ]
+    validation["settings"] = st
+    checked_config(copy.deepcopy(validation), validation, None)
     return data
 
 
 async def restore(request):
-    """A backup in place of the settings, the password and the session kept; the settings before kept aside."""
+    """A backup in place of the settings, keeping password, session, and excluded local secrets intact."""
     body = await json_object(request)
     await reauth(request, str(body.get("password") or ""))
+    # Parse and validate backup YAML off the event loop BEFORE acquiring CONFIG_LOCK (never hold a threading.Lock across await).
     data = await asyncio.to_thread(backup_data, str(body.get("text") or ""), str(body.get("passphrase") or ""))
     with CONFIG_LOCK:  # a sync's write in between would put the old settings back
         current = read_config()
+        merged = _merge_preserved_secrets(data, current)
         write_atomic(BEFORE_RESTORE, backup_text(current), PRIVATE)
         write_config(
             {
-                **{k: data[k] for k in BACKUP_KEYS if data.get(k) is not None},
+                **{k: merged[k] for k in BACKUP_KEYS if merged.get(k) is not None},
                 "auth": current["auth"],
             }
         )
@@ -5160,8 +5331,8 @@ async def downloader_maintenance(request):
 def cache_folder() -> Path:
     if sonarr_sync.SETTINGS.get("cache_dir"):
         return Path(sonarr_sync.SETTINGS["cache_dir"])
-    if DOWNLOADER.mode == "local":
-        return DOWNLOADER.local.paths(str(sonarr_sync.SETTINGS.get("downloader_command") or ""))["cache"]
+    if DOWNLOADER.mode != "remote":
+        return DOWNLOADER.paths()["cache"]
     raise DownloaderError(
         "DownStream cannot see Downloader's Cache folder: mount it and set its path "
         "in Settings › Downloader (CACHE_DIR with Docker)"
@@ -5220,7 +5391,7 @@ async def cancel_job(request):
 
 async def downloader_log(_):
     if DOWNLOADER.mode != "remote":
-        return web.json_response({"log": DOWNLOADER.local.tail(400, "\n")})
+        return web.json_response({"log": DOWNLOADER.tail(400, "\n")})
     found = await asyncio.to_thread(DOWNLOADER.dashboard, await asyncio.to_thread(dashboard_key), "logs")
     if found is None:
         raise web.HTTPBadRequest(
@@ -11720,6 +11891,9 @@ async def setup_restore(request):
         saved_backup(str(body["name"])).read_text(encoding="utf8") if body.get("name") else str(body.get("text") or "")
     )
     data = await asyncio.to_thread(backup_data, text, str(body.get("passphrase") or ""))
+    if isinstance(data.get("settings"), dict):
+        if data["settings"].get("backup_remote") and not data["settings"].get("backup_passphrase"):
+            data["settings"]["backup_remote"] = ""
     auth = {
         "password": hash_password(password),
         "secret": secrets.token_hex(32),
@@ -12278,154 +12452,174 @@ async def configure_executor(_app):
         executor.shutdown(wait=False)
 
 
-app = web.Application(middlewares=[compress, same_origin_only, password_required])
-app.on_response_prepare.append(security_headers)
-app.cleanup_ctx.append(configure_executor)
-app.cleanup_ctx.append(flush_networks_on_cleanup)
-app.cleanup_ctx.append(background(watch_releases))
-app.cleanup_ctx.append(background(run_automatic_syncs))
-app.cleanup_ctx.append(stop_downloader)
-app.cleanup_ctx.append(background(watch_health))
-app.cleanup_ctx.append(background(watch_alerts))
-app.cleanup_ctx.append(background(watch_remote_logins))
-app.cleanup_ctx.append(background(watch_prechecks))
-app.cleanup_ctx.append(background(watch_upgrades))
-app.cleanup_ctx.append(background(watch_upgrade_checks))
-app.cleanup_ctx.append(background(watch_service_lists))
-app.cleanup_ctx.append(background(watch_service_checks))
-app.cleanup_ctx.append(background(watch_updates))
-app.cleanup_ctx.append(background(watch_backups))
-app.on_startup.append(restore_queue)
-app.cleanup_ctx.append(background(watch_queue))
-app.add_routes(
-    [
-        web.get("/", index),
-        *[web.get(path, static_file) for path in STATIC],
-        *[web.get(path, page_file) for path in PAGE_FILES],
-        web.get("/api/state", state),
-        web.get("/api/services/{tag}", service_options),
-        web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
-        web.get("/api/config", saved_config),
-        web.put("/api/config", save_config),
-        web.post("/api/hidden", hide_series),
-        web.post("/api/notifications/test", test_notification),
-        web.get("/api/notifications/sent", sent_notifications),
-        web.post("/api/sync", start_sync),
-        web.get(r"/api/series/{series_id:\d+}/episodes", episodes),
-        web.get(r"/api/series/{series_id:\d+}", series_fresh),
-        web.post("/api/download", download),
-        web.get("/api/missing", missing),
-        web.get("/api/upgrades", upgrades),
-        web.get("/api/languages", languages),
-        web.post(r"/api/series/{tvdb:\d{1,9}}/language", series_language),
-        web.post(r"/api/languages/{action:check|stop}", languages_action),
-        web.post("/api/languages/wait", languages_wait),
-        web.get("/api/library/browse", library_browse),
-        web.get("/api/library/check", library_test),
-        web.get("/api/upgrades/groups", upgrade_groups),
-        web.post(r"/api/upgrades/{action:check|stop}", upgrades_action),
-        web.post("/api/probe", probe),
-        web.get(r"/api/probe/{tvdb:\d+}", service_list),
-        web.get("/api/push/key", push_key),
-        web.post("/api/push/subscribe", push_subscribe),
-        web.post("/api/push/unsubscribe", push_unsubscribe),
-        web.post("/api/push/test", push_test),
-        web.get("/api/leftovers", list_leftovers),
-        web.post(r"/api/leftovers/{action:import|delete}", leftover_action),
-        web.get(r"/api/series/{tvdb:\d+}/release", release_seen),
-        web.get("/api/log", sync_log),
-        web.get("/api/terminal", terminal),
-        web.get("/api/runs", runs),
-        web.get("/api/health", health_of_series),
-        web.get("/api/busy", busy),
-        web.get("/api/counts", counts),
-        web.get("/api/runs/live", runs_live),
-        web.get("/api/stats", stats),
-        web.get("/api/networks", networks),
-        web.get("/api/schedule", schedule),
-        web.get("/api/calendar", calendar),
-        web.get("/health", health_check),
-        web.get("/api/session", session),
-        web.post("/api/login", login),
-        web.post("/api/logout", logout),
-        web.post("/api/setup", setup),
-        web.post("/api/setup/found", setup_found),
-        web.post("/api/sonarr/test", test_sonarr),
-        web.post("/api/downloader/test", test_downloader),
-        web.get("/api/status", status),
-        web.get("/api/service-checks", service_checks),
-        web.post("/api/service-checks", start_service_check),
-        web.post("/api/downloader/restart", restart_downloader),
-        web.get("/api/downloader/log", downloader_log),
-        web.post(r"/api/downloader/maintenance/{action}", downloader_maintenance),
-        web.post(r"/api/downloader/cache/{tag}/clear", clear_cache_of),
-        web.post("/api/downloader/allow-proxies", allow_proxies),
-        web.post(
-            r"/api/downloader/authentication/{service:[A-Za-z0-9_-]+}",
-            start_authentication_setup,
-        ),
-        web.post(
-            r"/api/downloader/authentication/{service:[A-Za-z0-9_-]+}/input",
-            answer_authentication_setup,
-        ),
-        web.delete(
-            r"/api/downloader/authentication/{service:[A-Za-z0-9_-]+}",
-            cancel_authentication_setup,
-        ),
-        web.post(r"/api/downloader/jobs/{job_id}/cancel", cancel_job),
-        web.get("/api/cookies", list_cookies),
-        web.get("/api/profiles/{service}", service_profiles),
-        web.post("/api/series/search", series_search),
-        web.post("/api/backup", backup),
-        web.post("/api/restore", restore),
-        web.post("/api/backups/download", backup_download),
-        web.post("/api/backup/offsite", backup_offsite),
-        web.post("/api/setup/backups", setup_backups),
-        web.post("/api/setup/restore", setup_restore),
-        web.post("/api/news/seen", news_seen),
-        web.get("/api/changelog", release_notes),
-        web.post("/api/cookies", save_cookies),
-        web.post("/api/cookies/delete", delete_cookies),
-        web.post(r"/api/downloader/config-file/{action:open|version|save}", downloader_yaml),
-        web.get("/api/cdm", list_cdm),
-        web.get("/api/cdm/routes", list_cdm_routes),
-        web.post(
-            r"/api/cdm/{action:add|delete|choose|route|remote-save|remote-delete}",
-            cdm_action,
-        ),
-        web.post("/api/cdm/test", cdm_test),
-        web.post("/api/cdm/reprovision", cdm_reprovision),
-        web.get("/api/inbox", inbox),
-        web.post(r"/api/inbox/{action:read|clear}", inbox_action),
-        web.post(r"/api/runs/{run_id}/stop", stop_run),
-        web.post("/api/jobs/pause-all", pause_all_jobs),
-        web.post("/api/jobs/resume-all", pause_all_jobs),
-        web.post(r"/api/jobs/{batch}/stop", stop_job),
-        web.delete(r"/api/jobs/{batch}", delete_job),
-        web.post(r"/api/jobs/{batch}/{action:pause|resume}", pause_job),
-        web.get(r"/api/jobs/{batch}/options", job_options),
-        web.post(r"/api/jobs/{batch}/options", job_options),
-        web.post(r"/api/queue/{episode_id:\d+}/remove", unqueue),
-        web.post(r"/api/queue/{episode_id:\d+}/add", requeue),
-        web.delete(r"/api/runs/{run_id}", delete_run),
-        web.get(r"/api/runs/{run_id}/diagnostic", run_diagnostic),
-        web.post(r"/api/runs/{run_id}/input", answer_run),
-        web.post(r"/api/remote-logins/{login:[\w-]+}/input", answer_remote_login),
-        web.post(r"/api/audio-upgrade/{episode_id:\d{1,9}}", confirm_audio),
-        web.post("/api/runs/clear", clear_runs),
-        web.post("/api/password", change_password),
-        web.post("/api/logout-others", logout_others),
-        web.post("/api/language", set_language),
-        web.post(r"/api/api-key/{action:new|delete}", api_key_action),
-        web.get("/api/v1/status", v1_status),
-        web.post("/api/v1/sync", start_sync),
-        web.get("/api/v1/downloads", v1_downloads),
-        web.post("/api/v1/downloads", v1_start_download),
-        web.post("/api/v1/downloads/{run_id}/stop", v1_stop),
-        web.post("/api/v1/downloads/{run_id}/answer", answer_run),
-        web.get("/api/v1/notifications", v1_notifications),
-    ]
-)
+from downstream.server import create_app as _create_unified_app
+
+UI_ROUTES = [
+    web.get("/", index),
+    *[web.get(path, static_file) for path in STATIC],
+    *[web.get(path, page_file) for path in PAGE_FILES],
+    web.get("/api/state", state),
+    web.get("/api/services/{tag}", service_options),
+    web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
+    web.get("/api/ui/config", saved_config),
+    web.put("/api/ui/config", save_config),
+    web.post("/api/hidden", hide_series),
+    web.post("/api/notifications/test", test_notification),
+    web.get("/api/notifications/sent", sent_notifications),
+    web.post("/api/sync", start_sync),
+    web.get(r"/api/series/{series_id:\d+}/episodes", episodes),
+    web.get(r"/api/series/{series_id:\d+}", series_fresh),
+    web.post("/api/ui/download", download),
+    web.get("/api/missing", missing),
+    web.get("/api/upgrades", upgrades),
+    web.get("/api/languages", languages),
+    web.post(r"/api/series/{tvdb:\d{1,9}}/language", series_language),
+    web.post(r"/api/languages/{action:check|stop}", languages_action),
+    web.post("/api/languages/wait", languages_wait),
+    web.get("/api/library/browse", library_browse),
+    web.get("/api/library/check", library_test),
+    web.get("/api/upgrades/groups", upgrade_groups),
+    web.post(r"/api/upgrades/{action:check|stop}", upgrades_action),
+    web.post("/api/probe", probe),
+    web.get(r"/api/probe/{tvdb:\d+}", service_list),
+    web.get("/api/push/key", push_key),
+    web.post("/api/push/subscribe", push_subscribe),
+    web.post("/api/push/unsubscribe", push_unsubscribe),
+    web.post("/api/push/test", push_test),
+    web.get("/api/leftovers", list_leftovers),
+    web.post(r"/api/leftovers/{action:import|delete}", leftover_action),
+    web.get(r"/api/series/{tvdb:\d+}/release", release_seen),
+    web.get("/api/log", sync_log),
+    web.get("/api/terminal", terminal),
+    web.get("/api/runs", runs),
+    web.get("/api/ui/health", health_of_series),
+    web.get("/api/busy", busy),
+    web.get("/api/counts", counts),
+    web.get("/api/runs/live", runs_live),
+    web.get("/api/stats", stats),
+    web.get("/api/networks", networks),
+    web.get("/api/schedule", schedule),
+    web.get("/api/calendar", calendar),
+    web.get("/health", health_check),
+    web.get("/api/session", session),
+    web.post("/api/login", login),
+    web.post("/api/logout", logout),
+    web.post("/api/setup", setup),
+    web.post("/api/setup/found", setup_found),
+    web.post("/api/sonarr/test", test_sonarr),
+    web.post("/api/downloader/test", test_downloader),
+    web.get("/api/status", status),
+    web.get("/api/service-checks", service_checks),
+    web.post("/api/service-checks", start_service_check),
+    web.post("/api/downloader/restart", restart_downloader),
+    web.get("/api/downloader/log", downloader_log),
+    web.post(r"/api/downloader/maintenance/{action}", downloader_maintenance),
+    web.post(r"/api/downloader/cache/{tag}/clear", clear_cache_of),
+    web.post("/api/downloader/allow-proxies", allow_proxies),
+    web.post(
+        r"/api/downloader/authentication/{service:[A-Za-z0-9_-]+}",
+        start_authentication_setup,
+    ),
+    web.post(
+        r"/api/downloader/authentication/{service:[A-Za-z0-9_-]+}/input",
+        answer_authentication_setup,
+    ),
+    web.delete(
+        r"/api/downloader/authentication/{service:[A-Za-z0-9_-]+}",
+        cancel_authentication_setup,
+    ),
+    web.post(r"/api/downloader/jobs/{job_id}/cancel", cancel_job),
+    web.get("/api/cookies", list_cookies),
+    web.get("/api/profiles/{service}", service_profiles),
+    web.post("/api/series/search", series_search),
+    web.post("/api/backup", backup),
+    web.post("/api/restore", restore),
+    web.post("/api/backups/download", backup_download),
+    web.post("/api/backup/offsite", backup_offsite),
+    web.post("/api/setup/backups", setup_backups),
+    web.post("/api/setup/restore", setup_restore),
+    web.post("/api/news/seen", news_seen),
+    web.get("/api/changelog", release_notes),
+    web.post("/api/cookies", save_cookies),
+    web.post("/api/cookies/delete", delete_cookies),
+    web.post(r"/api/downloader/config-file/{action:open|version|save}", downloader_yaml),
+    web.get("/api/cdm", list_cdm),
+    web.get("/api/cdm/routes", list_cdm_routes),
+    web.post(
+        r"/api/cdm/{action:add|delete|choose|route|remote-save|remote-delete}",
+        cdm_action,
+    ),
+    web.post("/api/cdm/test", cdm_test),
+    web.post("/api/cdm/reprovision", cdm_reprovision),
+    web.get("/api/inbox", inbox),
+    web.post(r"/api/inbox/{action:read|clear}", inbox_action),
+    web.post(r"/api/runs/{run_id}/stop", stop_run),
+    web.post("/api/jobs/pause-all", pause_all_jobs),
+    web.post("/api/jobs/resume-all", pause_all_jobs),
+    web.post(r"/api/jobs/{batch}/stop", stop_job),
+    web.delete(r"/api/jobs/{batch}", delete_job),
+    web.post(r"/api/jobs/{batch}/{action:pause|resume}", pause_job),
+    web.get(r"/api/jobs/{batch}/options", job_options),
+    web.post(r"/api/jobs/{batch}/options", job_options),
+    web.post(r"/api/queue/{episode_id:\d+}/remove", unqueue),
+    web.post(r"/api/queue/{episode_id:\d+}/add", requeue),
+    web.delete(r"/api/runs/{run_id}", delete_run),
+    web.get(r"/api/runs/{run_id}/diagnostic", run_diagnostic),
+    web.post(r"/api/runs/{run_id}/input", answer_run),
+    web.post(r"/api/remote-logins/{login:[\w-]+}/input", answer_remote_login),
+    web.post(r"/api/audio-upgrade/{episode_id:\d{1,9}}", confirm_audio),
+    web.post("/api/runs/clear", clear_runs),
+    web.post("/api/password", change_password),
+    web.post("/api/logout-others", logout_others),
+    web.post("/api/language", set_language),
+    web.post(r"/api/api-key/{action:new|delete}", api_key_action),
+]
+
+V1_ROUTES = [
+    web.get("/api/v1/status", v1_status),
+    web.post("/api/v1/sync", start_sync),
+    web.get("/api/v1/downloads", v1_downloads),
+    web.post("/api/v1/downloads", v1_start_download),
+    web.post("/api/v1/downloads/{run_id}/stop", v1_stop),
+    web.post("/api/v1/downloads/{run_id}/answer", answer_run),
+    web.get("/api/v1/notifications", v1_notifications),
+]
+
+UI_CLEANUP_CTX = [
+    configure_executor,
+    flush_networks_on_cleanup,
+    background(watch_releases),
+    background(run_automatic_syncs),
+    stop_downloader,
+    background(watch_health),
+    background(watch_alerts),
+    background(watch_remote_logins),
+    background(watch_prechecks),
+    background(watch_upgrades),
+    background(watch_upgrade_checks),
+    background(watch_service_lists),
+    background(watch_service_checks),
+    background(watch_updates),
+    background(watch_backups),
+    background(watch_queue),
+]
+
+
+def build_app(**options) -> web.Application:
+    """Create a fresh unified thin-root aiohttp Application (used by main() and tests)."""
+    return _create_unified_app(
+        ui_routes=UI_ROUTES,
+        v1_routes=V1_ROUTES,
+        ui_middlewares=[same_origin_only, password_required],
+        v1_middlewares=[same_origin_only, password_required],
+        ui_security_headers=security_headers,
+        ui_cleanup_ctx=UI_CLEANUP_CTX,
+        ui_on_startup=[restore_queue],
+        **options,
+    )
+
+
+app = build_app()
 
 
 def reset_password(password: str) -> None:

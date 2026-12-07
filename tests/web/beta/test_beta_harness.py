@@ -73,7 +73,7 @@ def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
     # path 4: the Episodes screen lists the series' episodes, and its download reaches the fake Downloader for the one asked
     r = page.request.get(f"{server.url}/api/series/1/episodes")
     assert r.ok and "1003" in r.text(), r.text()
-    r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003]}, headers=HEADERS)
+    r = page.request.post(f"{server.url}/api/ui/download", data={"episodeIds": [1003]}, headers=HEADERS)
     assert r.ok, r.text()
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
 
@@ -147,7 +147,10 @@ def test_path_1_setup_restores_a_backup(downstream, tmp_path, page):
     )
     assert r.ok, r.text()
     assert 900001 in server.config()["series"]
-    assert connections(server) == CONNECTIONS
+    restored = connections(server)
+    assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
+    assert restored["sonarr_downloads"] == CONNECTIONS["sonarr_downloads"]
+    assert restored["sonarr_api_key"] is None and restored["downloader_api_key"] is None
 
 
 def test_path_3_series(downstream, tmp_path, page):
@@ -273,7 +276,7 @@ def test_path_5_downloads(downstream, tmp_path, page):
 
     # Retry the failed S01E03: a job of its own, live alone; then stopped
     r = page.request.post(
-        f"{server.url}/api/download",
+        f"{server.url}/api/ui/download",
         data={"episodeIds": [1003], "retry": True},
         headers=HEADERS,
     )
@@ -289,7 +292,7 @@ def test_path_5_downloads(downstream, tmp_path, page):
 
     # a job of two episodes, paused as the backend pauses one itself: it shows on the episode it holds back (a
     # running one carries no pause), which does not start when the running one ends, and does once resumed
-    r = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS)
+    r = page.request.post(f"{server.url}/api/ui/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS)
     assert r.ok, r.text()
     batch = r.json()["job_id"]
     wait_until(lambda: len(jobs_for(server, "S01E03")) == 2, 15)
@@ -431,7 +434,11 @@ def test_path_7_settings(downstream, tmp_path, page):
     assert (r.ok, r.json()) == (True, {"series": 1})
     assert 900001 in server.config()["series"]  # back as the backup has it
     assert 900001 not in yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"]
-    assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
+    restored = connections(server)
+    assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
+    assert restored["sonarr_api_key"] == CONNECTIONS["sonarr_api_key"]
+    assert restored["sonarr_downloads"] == MOVED_DOWNLOADS
+    assert restored["downloader_api_key"] == CONNECTIONS["downloader_api_key"]
     assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
 
 
@@ -469,7 +476,7 @@ def test_path_8_catch_up_and_stats(downstream, tmp_path, page):
     ]
     assert len(stats["weeks"]) == 8 and stats["since"]
     r = page.request.post(
-        f"{server.url}/api/download", data={"episodeIds": [1004]}, headers=HEADERS
+        f"{server.url}/api/ui/download", data={"episodeIds": [1004]}, headers=HEADERS
     )  # the picked ones, together
     assert r.ok, r.text()
     wait_until(lambda: jobs_for(server, "S01E04"), 15)
@@ -565,7 +572,7 @@ def test_path_upgrades_and_quality(downstream, tmp_path, page):
 
     # Download: the ticked ones got again, replacing their files
     r = page.request.post(
-        f"{server.url}/api/download",
+        f"{server.url}/api/ui/download",
         data={"episodeIds": [1001], "replace": True},
         headers=HEADERS,
     )
@@ -624,7 +631,7 @@ def test_path_a_series_upgrades(downstream, tmp_path, page):
     server.web.upgrade_scan.update(running=False, series="", stop=False)
 
     for body in ({"episodeIds": [1003]}, {"episodeIds": [1001, 1002], "replace": True}):
-        r = page.request.post(f"{server.url}/api/download", data=body, headers=HEADERS)
+        r = page.request.post(f"{server.url}/api/ui/download", data=body, headers=HEADERS)
         assert r.ok, r.text()
     wait_until(
         lambda: jobs_for(server, "S01E03") and (jobs_for(server, "S01E01") or jobs_for(server, "S01E02")),
@@ -699,7 +706,7 @@ def test_path_8_audio_and_languages(downstream, tmp_path, page):
     ).json() == {"watched": 1}
     assert page.request.get(f"{server.url}/api/languages").json()["items"][1]["waiting"]
     assert page.request.post(
-        f"{server.url}/api/download",
+        f"{server.url}/api/ui/download",
         data={"episodeIds": [1001], "replace": True},
         headers=HEADERS,
     ).ok

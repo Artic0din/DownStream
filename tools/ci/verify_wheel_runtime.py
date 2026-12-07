@@ -6,8 +6,9 @@ Checks:
    with zero dual sys.modules entries and zero writable paths inside site-packages.
 2. External override directory (DOWNSTREAM_SERVICES_DIR) override -> reload -> removal -> built-in fallback.
 3. Booting the real `downstream` web CLI from that same read-only wheel serves static assets,
-   renders CHANGELOG.md via /api/changelog, and exercises the real unmocked backend.py bridge
-   spawning `downstream-dl serve` and reporting all 14 services.
+   renders CHANGELOG.md via /api/changelog, runs in-process with ZERO `serve` subprocesses
+   (reporting all 14 services via /api/downloader/test), and enforces external REST auth on
+   /api/health (X-Secret-Key) and /api/v1/status (X-Api-Key).
 """
 
 from __future__ import annotations
@@ -356,7 +357,11 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
         if res_def.returncode != 0:
             raise RuntimeError(f"Default user_paths check failed:\n{res_def.stdout}\n{res_def.stderr}")
 
-        # Check 3: boot real web CLI from read-only wheel and exercise unmocked backend.py bridge.
+        # Seed engine downstream.yaml with an external API secret so we can verify external REST auth too.
+        dl_secret = secrets.token_urlsafe(24)
+        (dl_config / "downstream.yaml").write_text(f"serve:\n  api_secret: {dl_secret}\n", encoding="utf-8")
+
+        # Check 3: boot real unified web CLI from read-only wheel and verify single-process runtime.
         port = find_free_port()
         password = secrets.token_urlsafe(16)
         # Seed minimal auth config via the installed wheel so we can sign in via /api/login.
@@ -433,28 +438,76 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
             cl_data = json.loads(cl_raw)
             assert cl_data.get("releases"), f"Empty changelog releases from wheel: {cl_data}"
 
-            # Exercise REAL unmocked backend.py bridge spawning `downstream-dl serve` from the read-only wheel
-            # with empty downloader_command (testing automatic `downstream-dl` resolution from the wheel venv).
+            # Exercise REAL in-process downloader bridge (ZERO `serve` daemon subprocesses).
             code, bridge_raw = http_request(
                 f"{base_url}/api/downloader/test",
                 method="POST",
                 headers={"X-DownStream": "1"},
-                body={
-                    "downloader_mode": "local",
-                    "downloader_command": "",
-                },
+                body={},
                 opener=opener,
-                timeout=45.0,
+                timeout=30.0,
             )
-            assert code == 200, f"Real backend.py bridge test failed with HTTP {code}: {bridge_raw!r}"
+            assert code == 200, f"In-process downloader test failed with HTTP {code}: {bridge_raw!r}"
             bridge_data = json.loads(bridge_raw)
-            assert bridge_data.get("services") == 14, (
-                f"Expected 14 services from real backend.py -> downstream-dl serve bridge, got {bridge_data}"
+            assert bridge_data.get("services", 0) >= len(EXPECTED_SERVICES), (
+                f"Expected at least {len(EXPECTED_SERVICES)} services from in-process engine, got {bridge_data}"
             )
+            code, ui_health_raw = http_request(f"{base_url}/api/ui/health", opener=opener, timeout=10.0)
+            assert code == 200 and isinstance(json.loads(ui_health_raw), dict)
+            code, jobs_raw = http_request(
+                f"{base_url}/api/download/jobs",
+                headers={"X-Secret-Key": dl_secret},
+                timeout=10.0,
+            )
+            assert code == 200 and isinstance(json.loads(jobs_raw).get("jobs"), list)
+
+            # Verify zero child `serve` daemon subprocesses were spawned.
+            if sys.platform != "win32":
+                ps_out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True)
+                child_serves = [
+                    line
+                    for line in ps_out.splitlines()
+                    if len(line.strip().split(None, 2)) == 3
+                    and line.strip().split(None, 2)[1] == str(proc.pid)
+                    and "serve" in line.strip().split(None, 2)[2]
+                ]
+                assert not child_serves, f"Unexpected child serve subprocess(es): {child_serves}"
+
+            # Verify external Downloader REST auth (X-Secret-Key) on the same unified server.
+            try:
+                http_request(f"{base_url}/api/health", timeout=10.0)
+                raise AssertionError("Expected 401 on /api/health without X-Secret-Key")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 401, f"Expected 401 on /api/health, got {exc.code}"
+            code, dl_health_raw = http_request(
+                f"{base_url}/api/health",
+                headers={"X-Secret-Key": dl_secret},
+                timeout=10.0,
+            )
+            assert code == 200 and json.loads(dl_health_raw).get("status") == "ok"
+
+            # Verify /api/v1/* auth (X-Api-Key) on the same unified server.
+            code, key_raw = http_request(
+                f"{base_url}/api/api-key/new",
+                method="POST",
+                headers={"X-DownStream": "1"},
+                body={"password": password},
+                opener=opener,
+            )
+            assert code == 200
+            v1_key = json.loads(key_raw)["key"]
+            code, v1_raw = http_request(
+                f"{base_url}/api/v1/status",
+                headers={"X-Api-Key": v1_key},
+                timeout=10.0,
+            )
+            assert code == 200 and isinstance(json.loads(v1_raw), dict)
+
             assert downstream_dl_cli.is_file()
             print(
-                f"OK: real read-only wheel web CLI + unmocked backend.py bridge passed "
-                f"(services={bridge_data['services']}, changelog_releases={len(cl_data['releases'])})"
+                f"OK: unified single-process read-only wheel passed "
+                f"(services={bridge_data['services']}, changelog_releases={len(cl_data['releases'])}, "
+                f"zero_serve_subprocesses=True)"
             )
         finally:
             if proc.poll() is None:

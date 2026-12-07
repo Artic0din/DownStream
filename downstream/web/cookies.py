@@ -8,6 +8,7 @@ import time
 from decimal import Decimal, DecimalException
 from pathlib import Path
 
+from downstream.downloader.core.login import cookie_file_lock
 from downstream.web.files import shared_or_private, write_atomic
 
 NAME = re.compile(r"[A-Za-z0-9][\w.-]{0,39}")  # a service tag or a profile: never a path
@@ -413,11 +414,17 @@ def save(folder: Path, service: str, profile: str, text: str, *, overwrite: bool
         ):
             raise CookieError("This profile already has a cookie file. Pick another name, or use Replace on that file.")
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(path, content, shared_or_private(path.parent))  # session secrets: never other users
+        with cookie_file_lock(path):
+            write_atomic(path, content, shared_or_private(path.parent))  # session secrets: never other users
         return {"profile": profile, **summary(path)}
 
 
 def delete(folder: Path, service: str, profile: str) -> None:
-    if not (path := path_for(folder, service, profile)).exists():
-        raise CookieError("No such cookie file")
-    path.unlink()
+    path = path_for(folder, service, profile)
+    with _SAVE_LOCK:
+        if not path.exists():
+            raise CookieError("No such cookie file")
+        with cookie_file_lock(path):
+            if not path.exists():
+                raise CookieError("No such cookie file")
+            path.unlink()

@@ -261,7 +261,7 @@ function detail(root, s, u, watch) {
       .then(() => mine === asked && root.isConnected && draw());
   };
   // A run that ended may have ended a failing streak: the failures are read again
-  const healthy = () => api('/api/health').then(all => {
+  const healthy = () => api('/api/ui/health').then(all => {
     S.health = all;
     h = all[s.tvdbId];
     fill(at('health'), banner());

@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
+from downstream.downloader.core.cdm.loader import entry_system as _core_entry_system
 from downstream.web.files import (
     mask_credentials,
     no_credentials,
@@ -1364,25 +1365,9 @@ def remote_kind(entry: dict) -> str:
 
 
 def remote_system(entry: dict) -> str:
-    cdm_type = entry.get("type")
-    if cdm_type == "decrypt_labs":
-        device_type = entry.get("device_type")
-        device_name = entry.get("device_name", "ChromeCDM")
-    elif cdm_type == "custom_api":
-        dev = entry.get("device")
-        dev = dev if isinstance(dev, dict) else {}
-        device_type, device_name = (
-            dev.get("type", "CHROME"),
-            dev.get("name", "ChromeCDM"),
-        )
-    else:
-        device_type = entry.get("Device Type", entry.get("device_type", ""))
-        device_name = None
-    if str(device_type).upper() == "PLAYREADY" or (
-        isinstance(device_name, str) and device_name.upper().startswith("SL")
-    ):
-        return "PlayReady"
-    return "Widevine"
+    if entry.get("type") == "custom_api" and not isinstance(entry.get("device"), dict):
+        return "Widevine"
+    return "PlayReady" if _core_entry_system(entry) == "playready" else "Widevine"
 
 
 def remote_view(entry: dict, secrets: set[str] | tuple[str, ...] = ()) -> dict:

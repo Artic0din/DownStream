@@ -380,7 +380,7 @@ def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_pat
 
 def test_a_retry_from_a_log_goes_back_to_downloads_on_a_phone_only(downstream, tmp_path, screen):
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}", seed=True)
-    with screen.expect_response(re.compile(r"/api/download$")) as asked:
+    with screen.expect_response(re.compile(r"/api/ui/download$")) as asked:
         screen.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     assert asked.value.ok  # asked and answered, so the wide log staying open below is after a retry, not instead of one
     expect(screen.get_by_role("button", name="Retrying")).to_have_count(0)  # and the screen read again
@@ -401,7 +401,7 @@ OTHER = {
 def test_a_retry_answered_after_a_log_was_opened_again_leaves_it_open(downstream, tmp_path, page, then):
     page.set_viewport_size({"width": 390, "height": 844})
     held = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     answer(page, "runs", [FAILED, OTHER])
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
@@ -420,7 +420,7 @@ def test_a_retry_answered_after_a_log_was_opened_again_leaves_it_open(downstream
 
 def test_a_retry_of_another_run_answered_once_narrow_leaves_the_open_log(downstream, tmp_path, page):
     held = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     answer(page, "runs", [FAILED, OTHER])
     page.set_viewport_size({"width": 1280, "height": 800})
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
@@ -437,7 +437,7 @@ def test_a_retry_of_another_run_answered_once_narrow_leaves_the_open_log(downstr
 def test_a_retry_answered_while_the_next_screen_loads_leaves_it_to_load(downstream, tmp_path, page):
     page.set_viewport_size({"width": 390, "height": 844})
     held, css = [], []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     page.route(re.compile(r"/css/stats\.css(\?.*)?$"), lambda route: css.append(route))
     answer(page, "runs", [FAILED])
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
@@ -457,7 +457,7 @@ def test_a_retry_answered_while_the_next_screen_loads_leaves_it_to_load(downstre
 def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_path, page):
     page.set_viewport_size({"width": 390, "height": 844})
     held = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     answer(page, "runs", [FAILED])
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
@@ -478,7 +478,7 @@ def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothin
 ):
     page.set_viewport_size({"width": 390, "height": 844})
     held = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     answer(page, "runs", [FAILED])
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
@@ -651,7 +651,7 @@ def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstrea
     wide.wait_for_timeout(1_000)
     server.web.run_sync(kind="auto")  # the schedule's sync: E04, aired 3 days ago, is missing
     wide.request.post(
-        f"{server.url}/api/download", data={"episodeIds": [1003]}, headers=HEADERS
+        f"{server.url}/api/ui/download", data={"episodeIds": [1003]}, headers=HEADERS
     )  # another client asks for E03
     expect(wide.get_by_role("button", name="Syncing")).to_be_visible(
         timeout=10_000

@@ -352,9 +352,9 @@ def test_a_leading_blank_line_and_a_save_as_the_design_has_it(downstream, tmp_pa
 def test_a_backups_folder_it_cannot_read_is_said(downstream, tmp_path, page: Page):
     server = visit(downstream, tmp_path, page, "settings", tools=False)
     expect(page.get_by_role("heading", name="Settings", level=1)).to_be_visible()
-    words = page.request.get(f"{server.url}/api/config").json()
+    words = page.request.get(f"{server.url}/api/ui/config").json()
     page.route(
-        re.compile(r"/api/config$"),
+        re.compile(r"/api/ui/config$"),
         lambda route: route.fulfill(
             json={
                 **words,

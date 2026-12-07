@@ -84,7 +84,7 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     asked = []
     screen.on(
         "request",
-        lambda r: asked.append(r.post_data_json) if r.url.endswith("/api/download") else None,
+        lambda r: asked.append(r.post_data_json) if r.url.endswith("/api/ui/download") else None,
     )
     screen.get_by_role("button", name="Select Upgrades, Season 1").click()
     expect(screen.get_by_role("button", name="Deselect Upgrades, Season 1")).to_be_visible()

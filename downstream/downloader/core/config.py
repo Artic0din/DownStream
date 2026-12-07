@@ -20,6 +20,7 @@ from downstream.downloader.core.utils.user_paths import (
     get_user_config_dir,
     get_user_data_dir,
 )
+from downstream.migration import legacy_engine_config_path, resolve_env
 
 # YAML reads a bare `no` (Norwegian) or `yes` (Nyankpa) as a boolean, so `lang: no` would
 # silently drop the language. These two are the only valid language tags that YAML coerces,
@@ -236,18 +237,38 @@ class Config:
         self.directories.user_configs = get_user_config_dir()
         self.directories.data = get_user_data_dir()
         self.directories.plugins = self.directories.data / "plugins"
-        self.directories.downloads = self.directories.data / "downloads"
-        self.directories.temp = self.directories.data / "temp"
+        self.directories.downloads = (
+            Path(dl_env).expanduser()
+            if (dl_env := resolve_env("DOWNSTREAM_DOWNLOADS"))
+            else self.directories.data / "downloads"
+        )
+        self.directories.temp = (
+            Path(tmp_env).expanduser()
+            if (tmp_env := resolve_env("DOWNSTREAM_TEMP_DIR"))
+            else self.directories.data / "temp"
+        )
         self.directories.cache = self.directories.data / "cache"
-        self.directories.cookies = self.directories.data / "cookies"
         self.directories.logs = self.directories.data / "logs"
         self.directories.exports = self.directories.data / "exports"
-        self.directories.wvds = self.directories.data / "WVDs"
-        self.directories.prds = self.directories.data / "PRDs"
         self.directories.dcsl = self.directories.data / "DCSL"
+        self.directories.cookies = (
+            self.directories.user_configs / "Cookies"
+            if (self.directories.user_configs / "Cookies").is_dir()
+            else self.directories.data / "cookies"
+        )
+        self.directories.wvds = (
+            self.directories.user_configs / "WVDs"
+            if (self.directories.user_configs / "WVDs").is_dir()
+            else self.directories.data / "WVDs"
+        )
+        self.directories.prds = (
+            self.directories.user_configs / "PRDs"
+            if (self.directories.user_configs / "PRDs").is_dir()
+            else self.directories.data / "PRDs"
+        )
 
         env_services: list[Path | str] = [
-            Path(p).expanduser() for p in os.environ.get("DOWNSTREAM_SERVICES_DIR", "").split(os.pathsep) if p.strip()
+            Path(p).expanduser() for p in resolve_env("DOWNSTREAM_SERVICES_DIR").split(os.pathsep) if p.strip()
         ]
         configured_services: list[Path | str] | None = None
         for name, path in (kwargs.get("directories") or {}).items():
@@ -625,13 +646,18 @@ def get_config_path() -> Path | None:
     """
     if worker_config := os.environ.get(WORKER_CONFIG_ENV):
         return Path(worker_config)
-    if explicit_dir := os.environ.get("DOWNSTREAM_CONFIG_DIR"):
-        explicit_path = Path(explicit_dir).expanduser() / Config._Filenames.root_config
-        return explicit_path if explicit_path.exists() else None
+    if explicit_dir := resolve_env("DOWNSTREAM_CONFIG_DIR"):
+        explicit_root = Path(explicit_dir).expanduser()
+        if explicit_root.is_file():
+            return explicit_root
+        explicit_path = explicit_root / Config._Filenames.root_config
+        if explicit_path.exists():
+            return explicit_path
+        return legacy_engine_config_path(explicit_root)
     for path in POSSIBLE_CONFIG_PATHS:
         if path.exists():
             return path
-    return None
+    return legacy_engine_config_path()
 
 
 config_path = get_config_path()

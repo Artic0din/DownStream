@@ -109,6 +109,6 @@ def test_the_failing_series_can_be_asked_again_without_the_whole_state(tmp_path,
 
     async def ask():
         async with TestClient(TestServer(web.app)) as client:
-            return await (await client.get("/api/health", headers={"X-DownStream": "1"})).json()
+            return await (await client.get("/api/ui/health", headers={"X-DownStream": "1"})).json()
 
     assert asyncio.run(ask()) == {"7": {"failing": 3, "cause": "expired", "since": "2026-11-11"}}

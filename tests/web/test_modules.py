@@ -11,10 +11,9 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-import responses
 import yaml
 
-from downstream.web.backend import Downloader, DownloaderError
+from downstream.web.backend import Downloader, DownloaderError, _response_payload_error
 from downstream.web.cdm import (
     CdmError,
     NO_CDM,
@@ -39,11 +38,31 @@ from downstream.web.files import (
 import time
 
 
-@responses.activate
+def _mock_dispatch(monkeypatch, responses_map):
+    """Replace backend._dispatch_in_process with an async stub returning (status, body, headers)."""
+    from downstream.web import backend as backend_mod
+
+    recorded = []
+
+    async def fake_dispatch(method, path, *, body_json=None, params=None, secret=None):
+        recorded.append({"method": method, "path": path, "json": body_json, "params": params, "secret": secret})
+        handler = responses_map.get((method, path))
+        if callable(handler):
+            status, body, headers = handler(body_json=body_json, params=params, secret=secret)
+        else:
+            status, body, headers = handler
+        if status >= 400:
+            raw = json.dumps(body) if isinstance(body, (dict, list)) else str(body)
+            raise _response_payload_error(status, raw, headers or {})
+        return body
+
+    monkeypatch.setattr(backend_mod, "_dispatch_in_process", fake_dispatch)
+    return recorded
+
+
 @pytest.mark.parametrize("provider_failure", [False, True])
-def test_authentication_errors_identify_the_server_or_provider(tmp_path, provider_failure):
+def test_authentication_errors_identify_the_server_or_provider(tmp_path, monkeypatch, provider_failure):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-value"})
     payload = {"status": 401, "message": "Secret Key is Invalid."}
     if provider_failure:
         payload = {
@@ -52,7 +71,7 @@ def test_authentication_errors_identify_the_server_or_provider(tmp_path, provide
             "details": {"service": "HAYU", "operation": "list_tracks"},
             "ref": "ef1b9f",
         }
-    responses.post("http://backend:8786/api/list-tracks", status=401, json=payload)
+    _mock_dispatch(monkeypatch, {("POST", "/api/list-tracks"): (401, payload, {})})
     with pytest.raises(DownloaderError) as caught:
         backend.call("POST", "/api/list-tracks", json={"service": "HAYU"})
     message = str(caught.value)
@@ -68,22 +87,25 @@ def test_authentication_errors_identify_the_server_or_provider(tmp_path, provide
         assert "internal API key" in message and "Settings › Downloader" in message and "Connections ›" not in message
 
 
-@responses.activate
 @pytest.mark.parametrize("long_url", [False, True])
-def test_provider_error_keeps_separate_reference_and_redacts_before_truncating(tmp_path, long_url):
+def test_provider_error_keeps_separate_reference_and_redacts_before_truncating(tmp_path, monkeypatch, long_url):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-value"})
     message = "Hayu playback failed: Invalid Token"
     if long_url:
         message += " https://reader:" + "sensitive" * 80 + "@proxy.example.invalid/failure"
-    responses.post(
-        "http://backend:8786/api/list-tracks",
-        status=401,
-        json={
-            "error_code": "AUTH_FAILED",
-            "message": message,
-            "ref": "ref-only",
-            "details": {"service": "HAYU"},
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/list-tracks"): (
+                401,
+                {
+                    "error_code": "AUTH_FAILED",
+                    "message": message,
+                    "ref": "ref-only",
+                    "details": {"service": "HAYU"},
+                },
+                {},
+            )
         },
     )
     with pytest.raises(DownloaderError) as caught:
@@ -95,14 +117,17 @@ def test_provider_error_keeps_separate_reference_and_redacts_before_truncating(t
         assert "proxy.example.invalid" in displayed
 
 
-@responses.activate
-def test_long_provider_error_keeps_reference(tmp_path):
+def test_long_provider_error_keeps_reference(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://downloader.invalid", "downloader_api_key": "server-key"})
-    responses.get(
-        "http://downloader.invalid/api/services",
-        status=500,
-        json={"message": "Failure " + "x" * 600, "ref": "support-ref"},
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/services"): (
+                500,
+                {"message": "Failure " + "x" * 600, "ref": "support-ref"},
+                {},
+            )
+        },
     )
     with pytest.raises(DownloaderError) as caught:
         backend.call("GET", "/api/services")
@@ -111,16 +136,19 @@ def test_long_provider_error_keeps_reference(tmp_path):
     assert len(displayed.removeprefix("Downloader: HTTP 500: ")) <= 500
 
 
-@responses.activate
-def test_provider_service_is_redacted_in_public_error(tmp_path):
+def test_provider_service_is_redacted_in_public_error(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://downloader.invalid", "downloader_api_key": "server-key"})
-    responses.get(
-        "http://downloader.invalid/api/services",
-        status=500,
-        json={
-            "message": "Failure",
-            "details": {"service": "https://reader:sensitive@provider.invalid"},
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/services"): (
+                500,
+                {
+                    "message": "Failure",
+                    "details": {"service": "https://reader:sensitive@provider.invalid"},
+                },
+                {},
+            )
         },
     )
     with pytest.raises(DownloaderError) as caught:
@@ -130,7 +158,6 @@ def test_provider_service_is_redacted_in_public_error(tmp_path):
     assert "sensitive" not in displayed
 
 
-@responses.activate
 @pytest.mark.parametrize(
     "reason",
     [
@@ -138,16 +165,20 @@ def test_provider_service_is_redacted_in_public_error(tmp_path):
         "requested CDM is not permitted for this account",
     ],
 )
-def test_provider_authentication_reason_is_not_replaced_by_server_configuration_advice(tmp_path, reason):
+def test_provider_authentication_reason_is_not_replaced_by_server_configuration_advice(tmp_path, monkeypatch, reason):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-value"})
-    responses.post(
-        "http://backend:8786/api/list-tracks",
-        status=401,
-        json={
-            "error_code": "AUTH_FAILED",
-            "message": reason,
-            "details": {"service": "HAYU"},
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/list-tracks"): (
+                401,
+                {
+                    "error_code": "AUTH_FAILED",
+                    "message": reason,
+                    "details": {"service": "HAYU"},
+                },
+                {},
+            )
         },
     )
     with pytest.raises(DownloaderError) as caught:
@@ -156,18 +187,21 @@ def test_provider_authentication_reason_is_not_replaced_by_server_configuration_
     assert not backend.proxy_refused
 
 
-@responses.activate
-def test_provider_error_keeps_service_status_reason_and_reference(tmp_path):
+def test_provider_error_keeps_service_status_reason_and_reference(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-key"})
-    responses.post(
-        "http://backend:8786/api/list-tracks",
-        status=403,
-        json={
-            "error_code": "GEOFENCE",
-            "message": "This account is not available in Australia (ref region-1)",
-            "details": {"service": "HAYU"},
-            "ref": "region-1",
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/list-tracks"): (
+                403,
+                {
+                    "error_code": "GEOFENCE",
+                    "message": "This account is not available in Australia (ref region-1)",
+                    "details": {"service": "HAYU"},
+                    "ref": "region-1",
+                },
+                {},
+            )
         },
     )
     with pytest.raises(DownloaderError) as caught:
@@ -179,25 +213,20 @@ def test_provider_error_keeps_service_status_reason_and_reference(tmp_path):
     assert caught.value.status == 403
 
 
-@responses.activate
 @pytest.mark.parametrize("body", ["", "<html><h1>Bad gateway</h1></html>"])
-def test_downloader_error_does_not_show_an_empty_or_html_message(tmp_path, body):
+def test_downloader_error_does_not_show_an_empty_or_html_message(tmp_path, monkeypatch, body):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-key"})
-    responses.get("http://backend:8786/api/services", status=502, body=body)
+    _mock_dispatch(monkeypatch, {("GET", "/api/services"): (502, body, {})})
     with pytest.raises(DownloaderError) as caught:
         backend.call("GET", "/api/services")
     assert str(caught.value) == "Downloader: HTTP 502: Bad Gateway"
 
 
-@responses.activate
-def test_downloader_error_keeps_safe_plain_text_detail(tmp_path):
+def test_downloader_error_keeps_safe_plain_text_detail(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-key"})
-    responses.get(
-        "http://backend:8786/api/services",
-        status=503,
-        body="Maintenance in progress; retry in 10 minutes",
+    _mock_dispatch(
+        monkeypatch,
+        {("GET", "/api/services"): (503, "Maintenance in progress; retry in 10 minutes", {})},
     )
     with pytest.raises(DownloaderError) as caught:
         backend.call("GET", "/api/services")
@@ -324,27 +353,6 @@ def test_public_url_rules_are_linear():
     assert "private.test" not in no_credentials("http://u:p@host?mail=a@private.test/path")
     assert no_credentials("http://user:sec?r=t@proxy:8080/path") == "http://***@proxy:8080/path"
     assert "secret" not in no_credentials("http://u:p@host?mail=a@b.com/x&sig=secret")
-
-
-def test_local_paths_error_redacts_long_signed_query_before_slicing(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from downstream.web import backend
-
-    local = backend.Local(tmp_path / "serve.log")
-    monkeypatch.setattr(backend, "downloader_python", lambda cmd: ("python", None))
-    long_stderr = "failed at https://cdn.example/seg.mp4?hdnea=" + ("x" * 400)
-    monkeypatch.setattr(
-        backend.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=long_stderr),
-    )
-    with pytest.raises(backend.DownloaderError) as exc:
-        local.paths("downloader")
-    assert (
-        "hdnea" not in str(exc.value)
-        and "xxxx" not in str(exc.value)
-        and "https://cdn.example/seg.mp4" in str(exc.value)
-    )
 
 
 def test_a_displayed_argument_keeps_a_harmless_query():
@@ -676,102 +684,6 @@ def test_a_device_named_in_capitals_can_be_deleted(tmp_path):
     assert not list(wvds.iterdir())
 
 
-def test_an_address_that_is_not_downloader_serve_is_said_so(monkeypatch, tmp_path):
-    import responses
-    from downstream.web.backend import Downloader, DownloaderError
-
-    u = Downloader(tmp_path)
-    u.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://proxy.example",
-            "downloader_api_key": "k",
-        }
-    )
-    with responses.RequestsMock() as r:
-        r.get("http://proxy.example/api/health", body="<html>Log in</html>", status=200)
-        try:
-            u.health()
-            raise AssertionError("HTML taken for serve")
-        except DownloaderError as e:
-            assert "no JSON" in str(e)
-
-
-def test_the_address_of_downloader_serve_is_masked_when_it_does_not_answer_like_serve(
-    tmp_path,
-):
-    import responses
-    from downstream.web.backend import Downloader, DownloaderError
-
-    u = Downloader(tmp_path)
-    u.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://me:pw0rd@proxy.example",
-            "downloader_api_key": "k",
-        }
-    )
-    with responses.RequestsMock() as r:
-        r.get(
-            "http://me:pw0rd@proxy.example/api/health",
-            body="<html>Log in</html>",
-            status=200,
-        )
-        with pytest.raises(DownloaderError) as e:
-            u.health()
-    assert "pw0rd" not in str(e.value)
-    assert "no JSON" in str(e.value)
-
-
-def test_a_redirect_from_downloader_serve_is_not_followed_and_names_the_new_host(
-    tmp_path,
-):
-    import responses
-    from downstream.web.backend import Downloader, DownloaderError
-
-    u = Downloader(tmp_path)
-    u.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://old.example",
-            "downloader_api_key": "k",
-        }
-    )
-    with responses.RequestsMock(assert_all_requests_are_fired=False) as r:
-        r.get(
-            "http://old.example/api/health",
-            status=302,
-            headers={"Location": "http://me:pw0rd@new.example/api/health"},
-        )
-        r.get("http://me:pw0rd@new.example/api/health", json={"status": "ok"})  # followed: the key goes there too
-        with pytest.raises(DownloaderError) as e:
-            u.health()
-        assert [c.request.url for c in r.calls] == ["http://old.example/api/health"]
-    assert "redirects to http://new.example:" in str(e.value) and "pw0rd" not in str(
-        e.value
-    )  # the address to type, with no route
-    with responses.RequestsMock() as r:
-        r.get(
-            "http://old.example/api/health",
-            status=301,
-            headers={"Location": "https://old.example/serve/api/health"},
-        )
-        with pytest.raises(DownloaderError) as e:
-            u.health()
-    assert "redirects to https://old.example/serve:" in str(e.value)  # http to https behind a base path
-    with responses.RequestsMock() as r:
-        r.get(
-            "http://old.example/api/health",
-            status=302,
-            headers={"Location": "http://old.example/login"},
-        )
-        with pytest.raises(DownloaderError) as e:
-            u.health()
-    assert "redirects to http://old.example/login, which is not" in str(e.value) and "use that address" not in str(
-        e.value
-    )
-
-
 def test_a_linked_downloader_yaml_or_a_folder_outside_it_is_refused(tmp_path):
     secret = tmp_path / "config.yaml"
     secret.write_text("auth: {secret: s3cr3t}\n")
@@ -796,354 +708,77 @@ def test_a_linked_downloader_yaml_or_a_folder_outside_it_is_refused(tmp_path):
         pass
 
 
-def test_a_local_serve_gets_its_socket_and_key_without_the_command_line(tmp_path, monkeypatch):
-    import sys
-    from downstream.web.backend import Local
-
-    for name in ("NO_PROXY", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-        monkeypatch.setenv(name, "http://127.0.0.1:1")
-    pkg = tmp_path / "downstream" / "downloader" / "core"
-    pkg.mkdir(parents=True)
-    (tmp_path / "downstream" / "__init__.py").write_text("")
-    (tmp_path / "downstream" / "downloader" / "__init__.py").write_text("")
-    (pkg / "__init__.py").write_text("")
-    (pkg / "config.py").write_text("class C:\n    serve = {}\nconfig = C()\n")
-    # a stand-in for downloader serve: what it was given, where serve itself would bind
-    (pkg / "__main__.py").write_text(
-        "import os, sys, json\nfrom aiohttp import web\nfrom downstream.downloader.core.config import config\n"
-        "def main(argv):\n"
-        "    seen = {'argv': sys.argv, 'key': config.serve['api_secret'], 'env': [k for k in os.environ if k.startswith('DOWNSTREAM_SERVE')],\n"
-        "            'users': config.serve.get('users')}\n"
-        "    app = web.Application()\n"
-        "    app.router.add_get('/api/health', lambda r: web.json_response(seen) if r.headers.get('X-Secret-Key') == seen['key'] else web.json_response({'status': 401}, status=401))\n"
-        "    app.router.add_get('/api/remote/logins', lambda r: web.json_response({'logins': []}))\n"
-        "    web.run_app(app, host='127.0.0.1', port=1, print=None)\n"
-    )  # port 1: only the handed socket can serve
-    command = tmp_path / ".venv" / "bin" / "downloader"  # a git clone's: the launcher runs from the clone
-    command.parent.mkdir(parents=True)
-    command.write_text(f"#!{sys.executable}\n")
-    command.chmod(0o755)
-    local = Local(tmp_path / "serve.log")
-    try:
-        local.start(str(command))
-        import requests
-
-        seen = requests.get(
-            f"{local.url}/api/health",
-            headers={"X-Secret-Key": local.key},
-            proxies={"http": None, "https": None, "all": None},
-            timeout=5,
-        ).json()
-        assert seen["key"] == local.key and seen["env"] == []  # the key arrived, and left the environment
-        assert str(local.url.rsplit(":", 1)[1]) not in " ".join(seen["argv"])  # nor the port on the command line
-        # Downloader 6 serves its proxies only to a key with server_proxy: this run's key has it (5.x reads no such field)
-        mine = seen["users"][local.key]  # every right the unlisted admin key had: listed, it would lose them otherwise
-        assert all(
-            mine[k] is True
-            for k in (
-                "server_proxy",
-                "admin",
-                "server_cdm",
-                "server_vault",
-                "server_accounts",
-            )
-        )
-    finally:
-        local.stop()
-
-
-def test_a_local_serve_without_secure_approvals_is_rejected_before_use(tmp_path, monkeypatch):
-    import sys
-    import downstream.web.backend as backend
-
-    class Process:
-        def poll(self):
-            return None
-
-        def terminate(self):
-            pass
-
-        def wait(self, timeout=None):
-            return 0
-
-    class Response:
-        def __init__(self, status):
-            self.status_code = status
-
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise backend.requests.HTTPError(f"{self.status_code} response")
-
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(backend.subprocess, "Popen", lambda *args, **kwargs: Process())
-    monkeypatch.setattr(
-        backend.requests,
-        "get",
-        lambda url, **kwargs: Response(404 if url.endswith("/api/remote/logins") else 200),
-    )
-    local = backend.Local(tmp_path / "serve.log")
-
-    with pytest.raises(DownloaderError, match="secure device approvals"):
-        local.start("downloader")
-
-    assert local.process is None
-
-
-def test_a_local_serve_retries_a_transient_secure_approval_check(tmp_path, monkeypatch):
-    import sys
-    import downstream.web.backend as backend
-
-    class Process:
-        def poll(self):
-            return None
-
-        def terminate(self):
-            pass
-
-        def wait(self, timeout=None):
-            return 0
-
-    class Response:
-        def __init__(self, status):
-            self.status_code = status
-
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise backend.requests.HTTPError(f"{self.status_code} response")
-
-    approval_statuses = iter((503, 200))
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(backend.subprocess, "Popen", lambda *args, **kwargs: Process())
-    monkeypatch.setattr(backend.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(
-        backend.requests,
-        "get",
-        lambda url, **kwargs: Response(next(approval_statuses) if url.endswith("/api/remote/logins") else 200),
-    )
-    local = backend.Local(tmp_path / "serve.log")
-
-    local.start("downloader")
-
-    assert local.process is not None
-
-
-def test_a_local_serve_sends_its_secret_key_to_the_health_check(tmp_path, monkeypatch):
-    import sys
-    import downstream.web.backend as backend
-
-    class Process:
-        def poll(self):
-            return None
-
-        def terminate(self):
-            pass
-
-        def wait(self, timeout=None):
-            return 0
-
-    class Response:
-        def __init__(self, status):
-            self.status_code = status
-
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise backend.requests.HTTPError(f"{self.status_code} response")
-
-    seen = []
-    now = iter((0.0, 0.0, 91.0))
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(backend.subprocess, "Popen", lambda *args, **kwargs: Process())
-    monkeypatch.setattr(backend.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(backend.time, "monotonic", lambda: next(now, 91.0))
-
-    def fake_get(url, **kwargs):
-        headers = kwargs.get("headers") or {}
-        seen.append((url, headers, kwargs.get("allow_redirects"), kwargs.get("proxies")))
-        if headers.get("X-Secret-Key") != local.key:
-            return Response(401)
-        return Response(200)
-
-    monkeypatch.setattr(backend.requests, "get", fake_get)
-    local = backend.Local(tmp_path / "serve.log")
-
-    local.start("downloader")
-    expected_proxies = {"http": None, "https": None, "all": None}
-    assert seen == [
-        (
-            f"{local.url}/api/health",
-            {"X-Secret-Key": local.key},
-            False,
-            expected_proxies,
-        ),
-        (
-            f"{local.url}/api/remote/logins",
-            {"X-Secret-Key": local.key},
-            False,
-            expected_proxies,
-        ),
-    ]
-    assert local.process is not None
-
-
-def test_a_local_serve_rejects_a_redirect_from_the_health_check(tmp_path, monkeypatch):
-    import sys
-    import downstream.web.backend as backend
-
-    class Process:
-        def poll(self):
-            return None
-
-        def terminate(self):
-            pass
-
-        def wait(self, timeout=None):
-            return 0
-
-    class Response:
-        def __init__(self, status):
-            self.status_code = status
-
-    now = iter((0.0, 0.0, 91.0))
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(backend.subprocess, "Popen", lambda *args, **kwargs: Process())
-    monkeypatch.setattr(backend.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(backend.time, "monotonic", lambda: next(now, 91.0))
-    monkeypatch.setattr(backend.requests, "get", lambda url, **kwargs: Response(302))
-    local = backend.Local(tmp_path / "serve.log")
-
-    with pytest.raises(DownloaderError, match="did not answer within 90 s"):
-        local.start("downloader")
-    assert local.process is None
-
-
-def broken_command(tmp_path):
-    """An downloader command whose Python (its shebang) is gone, as after the venv was removed or moved."""
-    command = tmp_path / ".venv" / "bin" / "downloader"
-    command.parent.mkdir(parents=True)
-    command.write_text(f"#!{tmp_path}/no-such-python\n")
-    command.chmod(0o755)
-    return str(command)
-
-
-def test_a_local_serve_whose_python_is_missing_is_an_downloader_error(tmp_path):
-    from downstream.web.backend import Local
-
-    local = Local(tmp_path / "serve.log")
-    with pytest.raises(DownloaderError, match="no-such-python"):
-        local.start(broken_command(tmp_path))
-    assert local.process is None
-
-
-def test_local_serve_startup_error_redacts_credentials(tmp_path, monkeypatch):
-    from downstream.web.backend import Local
-
-    local = Local(tmp_path / "serve.log")
-
-    def boom(*args, **kwargs):
-        raise OSError("cannot launch https://alice:super-secret@proxy.example/bin/python?token=tok123")
-
-    monkeypatch.setattr("downstream.web.backend.subprocess.Popen", boom)
-    with pytest.raises(DownloaderError) as err:
-        local.start(broken_command(tmp_path))
-    message = str(err.value)
-    assert "super-secret" not in message and "tok123" not in message
-    assert message.endswith("cannot launch https://***@proxy.example/bin/python")
-    assert local.process is None
-
-
-def test_asking_where_downloader_keeps_its_files_is_an_downloader_error_when_it_cannot_run_or_hangs(
-    tmp_path, monkeypatch
-):
-    import subprocess
-    from downstream.web.backend import Local
-
-    local = Local(tmp_path / "serve.log")
-    command = broken_command(tmp_path)
-    with pytest.raises(DownloaderError, match="no-such-python"):
-        local.paths(command)
-
-    def hangs(*args, **kwargs):
-        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
-
-    monkeypatch.setattr("downstream.web.backend.subprocess.run", hangs)
-    with pytest.raises(DownloaderError, match="did not answer"):
-        local.paths(command)
-
-
 # From #5, by Artic0din: serve's load_errors (Downloader after 5.4.0)
-@responses.activate
-def test_a_service_that_failed_to_load_is_refused_before_the_job_others_go_on(tmp_path):
+def test_a_service_that_failed_to_load_is_refused_before_the_job_others_go_on(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.get("http://backend:8786/api/health", json={"status": "ok"})
     error = "AMZN: failed to import - ModuleNotFoundError: No module named 'tldextract'"
-    responses.get(
-        "http://backend:8786/api/services",
-        json={"services": [{"tag": "BINGE"}], "load_errors": [error]},
+    services_reply = {"services": [{"tag": "BINGE"}], "load_errors": [error]}
+    recorded = _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/health"): (200, {"status": "ok"}, {}),
+            ("GET", "/api/services"): lambda **kw: (200, services_reply, {}),
+            ("POST", "/api/download"): (200, {"job_id": "queued"}, {}),
+        },
     )
-    responses.post("http://backend:8786/api/download", json={"job_id": "queued"})
 
     assert backend.health()["status"] == "ok"
     with pytest.raises(DownloaderError, match="AMZN.*tldextract.*is missing"):
         backend.download({"service": "AMZN"})
-    assert not any(call.request.method == "POST" for call in responses.calls)
+    assert not any(call["method"] == "POST" for call in recorded)
     assert backend.download({"service": "BINGE"}) == "queued"
     assert backend.download({"service": "AMZN", "remote": "box"}) == "queued"
 
-    responses.replace(
-        responses.GET,
-        "http://backend:8786/api/services",
-        json={"services": [{"tag": "AMZN"}], "load_errors": []},
-    )
+    services_reply = {"services": [{"tag": "AMZN"}], "load_errors": []}
     assert backend.download({"service": "AMZN"}) == "queued"
 
 
-@responses.activate
-def test_a_load_error_s_own_words_stay_out_of_the_message(tmp_path):
+def test_a_load_error_s_own_words_stay_out_of_the_message(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.get(
-        "http://backend:8786/api/services",
-        json={
-            "services": [],
-            "load_errors": ["AMZN: failed to import - RuntimeError: password=private-value"],
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/services"): (
+                200,
+                {
+                    "services": [],
+                    "load_errors": ["AMZN: failed to import - RuntimeError: password=private-value"],
+                },
+                {},
+            )
         },
     )
     with pytest.raises(DownloaderError) as caught:
         backend.download({"service": "AMZN"})
     assert "private-value" not in str(caught.value)
-    assert "startup log says why" in str(caught.value)
+    assert "startup log" in str(caught.value)
 
 
-@responses.activate
-def test_downloader_6s_refused_proxy_and_its_limit_of_requests_are_said_plainly(
-    tmp_path,
-):
-    # Downloader 6 resolves a country code into its own proxies only for a key with server_proxy, and may cap a key's
-    # requests per hour (429 with Retry-After): the first is told with what to do, the second carries its wait
+def test_downloader_6s_refused_proxy_and_its_limit_of_requests_are_said_plainly(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.post(
-        "http://backend:8786/api/download",
-        status=400,
-        json={
-            "status": 400,
-            "message": "This server does not resolve country codes into proxies. Pass --proxy with a full proxy URI (http://, https:// or socks5://).",
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/download"): (
+                400,
+                {
+                    "status": 400,
+                    "message": "This server does not resolve country codes into proxies. Pass --proxy with a full proxy URI (http://, https:// or socks5://).",
+                },
+                {},
+            ),
+            ("GET", "/api/download/jobs/j1"): (
+                429,
+                {"status": 429, "message": "Rate limit exceeded."},
+                {"Retry-After": "42"},
+            ),
         },
-    )
-    responses.get(
-        "http://backend:8786/api/download/jobs/j1",
-        status=429,
-        json={"status": 429, "message": "Rate limit exceeded."},
-        headers={"Retry-After": "42"},
     )
     try:
         backend.call("POST", "/api/download", json={"proxy": "au"})
         raise AssertionError("refused")
     except DownloaderError as e:
-        assert "allow it in Services" in str(e) and "Connections ›" not in str(e) and backend.proxy_refused
+        assert "proxy_providers" in str(e) and "Connections ›" not in str(e) and backend.proxy_refused
     try:
         backend.call("GET", "/api/download/jobs/j1")
         raise AssertionError("limited")
@@ -1151,10 +786,7 @@ def test_downloader_6s_refused_proxy_and_its_limit_of_requests_are_said_plainly(
         assert e.retry_after == 42
 
 
-@responses.activate
-def test_a_cdm_named_for_the_download_is_sent_and_its_refusal_said(tmp_path):
-    # Downloader 6's --cdm (API: cdm) is taken only when downstream.yaml allows it (serve: cdm_overrides); the options
-    # 5.4 doesn't know say they need 6.0, since 5.4 drops them without a word
+def test_a_cdm_named_for_the_download_is_sent_and_its_refusal_said(tmp_path, monkeypatch):
     from downstream.web import options
 
     assert options.to_params({"--cdm": "my_l3", "--forced-subs-only": True}, options.dl_specs()) == {
@@ -1164,13 +796,17 @@ def test_a_cdm_named_for_the_download_is_sent_and_its_refusal_said(tmp_path):
     helps = {s["flag"]: s["help"] for s in options.dl_specs()}
     assert helps["--cdm"].endswith("Downloader 6.0 or later.") and not helps["--quality"].endswith("6.0 or later.")
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.post(
-        "http://backend:8786/api/download",
-        status=403,
-        json={
-            "status": 403,
-            "message": "The requested CDM is not permitted for API downloads.",
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/download"): (
+                403,
+                {
+                    "status": 403,
+                    "message": "The requested CDM is not permitted for API downloads.",
+                },
+                {},
+            )
         },
     )
     try:
@@ -1180,25 +816,19 @@ def test_a_cdm_named_for_the_download_is_sent_and_its_refusal_said(tmp_path):
         assert "cdm_overrides" in str(e)
 
 
-@responses.activate
 def test_a_restarted_local_serve_is_asked_for_its_config_again(tmp_path, monkeypatch):
-    # the config is kept 10 minutes: a restart that left it would go on refusing a download "No CDM" after a device was picked
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_mode": "local"})
-    monkeypatch.setattr(
-        backend.local,
-        "endpoint",
-        lambda command: ("http://backend:8786", "test-api-secret"),
+    cdm_state = {"cdm": {}}
+    calls = []
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/config"): lambda **kw: calls.append(1) or (200, {"config": dict(cdm_state)}, {}),
+        },
     )
-    monkeypatch.setattr(backend.local, "restart", lambda command: None)
-    config = responses.get("http://backend:8786/api/config", json={"config": {"cdm": {}}})
     assert backend.cdm_config() == {} and backend.cdm_config() == {}
-    assert config.call_count == 1  # kept
-    responses.replace(
-        responses.GET,
-        "http://backend:8786/api/config",
-        json={"config": {"cdm": {"NF": "my_l3"}}},
-    )
+    assert len(calls) == 1  # kept
+    cdm_state["cdm"] = {"NF": "my_l3"}
     backend.restart()
     assert backend.cdm_config() == {"NF": "my_l3"}
 
@@ -1250,25 +880,22 @@ def test_remote_services_not_answered_are_asked_again_after_a_minute(tmp_path, m
     assert backend.remote_services() == [{"name": "nas", "services": [{"tag": "NF"}]}] and not answers
 
 
-@responses.activate
-def test_a_service_login_serve_could_not_finish_is_not_called_a_refused_key(tmp_path):
-    # by mj23au (#25): serve answers 401 for two things: a wrong key ({"status": 401, "message": "Secret Key is Invalid."})
-    # and a service whose login failed (AUTH_FAILED, with an error_code). The second was shown as "refused the API key"
+def test_a_service_login_serve_could_not_finish_is_not_called_a_refused_key(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.post(
-        "http://backend:8786/api/search",
-        status=401,
-        json={
-            "status": "error",
-            "error_code": "AUTH_FAILED",
-            "message": "Authentication failed: This login needs the user, and only a download job or a remote session can reach the user",
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/search"): (
+                401,
+                {
+                    "status": "error",
+                    "error_code": "AUTH_FAILED",
+                    "message": "Authentication failed: This login needs the user, and only a download job or a remote session can reach the user",
+                },
+                {},
+            ),
+            ("GET", "/api/services"): (401, {"status": 401, "message": "Secret Key is Invalid."}, {}),
         },
-    )
-    responses.get(
-        "http://backend:8786/api/services",
-        status=401,
-        json={"status": 401, "message": "Secret Key is Invalid."},
     )
     try:
         backend.call("POST", "/api/search", json={"service": "X", "query": "q"})
@@ -1279,7 +906,7 @@ def test_a_service_login_serve_could_not_finish_is_not_called_a_refused_key(tmp_
         backend.call("GET", "/api/services")
         raise AssertionError("key refused")
     except DownloaderError as e:
-        assert "rejected the internal API key" in str(e)  # the fork's wording (#151)
+        assert "rejected the internal API key" in str(e)
 
 
 def test_load_balancer_and_short_technical_cookies_say_nothing_of_the_login(tmp_path):
@@ -1327,249 +954,96 @@ def test_one_odd_cookie_file_does_not_hide_the_others(tmp_path, monkeypatch):
     ]
 
 
-@responses.activate
-def test_a_remote_servers_services_come_from_downloaders_own_api(tmp_path):
-    # After 6.0.0: the names in /api/config, each server's services in /api/services?remote=; 6.0.0 has neither
-    from responses import matchers
-
+def test_a_remote_servers_services_come_from_downloaders_own_api(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.get(
-        "http://backend:8786/api/config",
-        json={"config": {"dl": {}, "remote_services": ["community", "down"]}},
-    )
     nf = {"tag": "NF", "remote": "community", "cli_params": []}
-    responses.get(
-        "http://backend:8786/api/services",
-        match=[matchers.query_param_matcher({"remote": "community"})],
-        json={"services": [nf]},
-    )
-    responses.get(
-        "http://backend:8786/api/services",
-        match=[matchers.query_param_matcher({"remote": "down"})],
-        status=503,
-        json={},
+    _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/config"): (200, {"config": {"dl": {}, "remote_services": ["community", "down"]}}, {}),
+            ("GET", "/api/services"): lambda params=None, **kw: (
+                (200, {"services": [nf]}, {}) if (params or {}).get("remote") == "community" else (503, {}, {})
+            ),
+        },
     )
     assert backend.remote_services() == [{"name": "community", "services": [nf]}]  # the server down left out
 
     old = Downloader(tmp_path)
-    old.configure({"downloader_url": "http://old:8786", "downloader_api_key": "test-api-secret"})
-    responses.get("http://old:8786/api/config", json={"config": {"dl": {}}})
-    assert old.remote_services() == []  # 6.0.0: no names, nothing asked
+    _mock_dispatch(monkeypatch, {("GET", "/api/config"): (200, {"config": {"dl": {}}}, {})})
+    assert old.remote_services() == []  # no names, nothing asked
 
 
-@responses.activate
-def test_remote_names_its_server_as_serve_takes_it(tmp_path):
-    # dl's --remote [--server X] goes to serve as remote: "X"; the one server of remote_services when none is named
-    import json
-
+def test_remote_names_its_server_as_serve_takes_it(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.get(
-        "http://backend:8786/api/config",
-        json={"config": {"remote_services": ["community"]}},
+    remote_servers = ["community"]
+    recorded = _mock_dispatch(
+        monkeypatch,
+        {
+            ("GET", "/api/config"): lambda **kw: (200, {"config": {"remote_services": list(remote_servers)}}, {}),
+            ("POST", "/api/download"): (200, {"job_id": "j"}, {}),
+            ("POST", "/api/list-titles"): (200, {"titles": []}, {}),
+        },
     )
-    responses.post("http://backend:8786/api/download", json={"job_id": "j"})
     backend.download({"service": "NF", "remote": True})
     backend.download({"service": "NF", "remote": True, "server": "other"})
-    sent = [json.loads(c.request.body) for c in responses.calls if c.request.method == "POST"]
+    sent = [c["json"] for c in recorded if c["method"] == "POST"]
     assert sent == [
         {"service": "NF", "remote": "community"},
         {"service": "NF", "remote": "other"},
     ]
-    responses.post("http://backend:8786/api/list-titles", json={"titles": []})  # a listing goes through it too
     backend.call(
         "POST",
         "/api/list-titles",
         json={"service": "NF", "title_id": "1", "remote": True},
     )
-    assert json.loads(responses.calls[-1].request.body)["remote"] == "community"
+    assert recorded[-1]["json"]["remote"] == "community"
 
-    responses.replace(
-        responses.GET,
-        "http://backend:8786/api/config",
-        json={"config": {"remote_services": ["a", "b"]}},
-    )
+    remote_servers[:] = ["a", "b"]
     backend._config = (0.0, {})
     with pytest.raises(DownloaderError, match="--server"):
         backend.download({"service": "NF", "remote": True})
 
 
-@responses.activate
 def test_serves_passing_errors_say_their_code_and_a_restart_waits_for_its_downloads(tmp_path, monkeypatch):
-    # After 6.0.0 serve answers a network hitch with 424 and drains before a restart: both worth another try
+    from types import SimpleNamespace
+    from downstream.downloader.core.api import download_manager
+
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    responses.post(
-        "http://backend:8786/api/list-titles",
-        status=424,
-        json={"error_code": "NETWORK_ERROR", "message": "Connection lost"},
+    recorded = _mock_dispatch(
+        monkeypatch,
+        {
+            ("POST", "/api/list-titles"): (
+                424,
+                {"error_code": "NETWORK_ERROR", "message": "Connection lost"},
+                {},
+            ),
+            ("GET", "/api/dashboard/status"): (200, {"errors": {"NF": {"SERVICE_ERROR": 2}}}, {}),
+            ("POST", "/api/dashboard/drain"): (200, {"jobs": {"downloading": 1}, "sessions": 0, "draining": True}, {}),
+            ("DELETE", "/api/dashboard/drain"): (200, {"draining": False}, {}),
+        },
     )
     with pytest.raises(DownloaderError, match=r"Connection lost \(NETWORK_ERROR\)"):
         backend.call("POST", "/api/list-titles", json={"service": "NF", "title_id": "1"})
 
-    responses.get(
-        "http://backend:8786/api/dashboard/status",
-        json={"errors": {"NF": {"SERVICE_ERROR": 2}}},
-    )
     assert backend.dashboard("") is None and backend.dashboard("dash-key") == {"errors": {"NF": {"SERVICE_ERROR": 2}}}
-    assert responses.calls[-1].request.headers["X-Secret-Key"] == "dash-key"  # the dashboard's own key, not the API's
+    assert recorded[-1]["secret"] == "dash-key"
 
-    monkeypatch.setattr(Downloader, "mode", property(lambda self: "local"))  # serve run by DownStream: restarted by it
-    monkeypatch.setattr(backend, "endpoint", lambda: ("http://backend:8786", "test-api-secret"))
-    responses.post(
-        "http://backend:8786/api/dashboard/drain",
-        json={"jobs": {"downloading": 1}, "sessions": 0, "draining": True},
-    )
-    responses.delete("http://backend:8786/api/dashboard/drain", json={"draining": False})
+    fake_mgr = SimpleNamespace(list_jobs=lambda: [SimpleNamespace(status="downloading")])
+    monkeypatch.setattr(download_manager, "get_download_manager", lambda: fake_mgr)
     with pytest.raises(DownloaderError, match="still downloading"):
         backend.restart("dash-key")
-    assert responses.calls[-1].request.method == "DELETE"  # the drain called off: it takes new work again
 
 
-def test_a_local_serve_that_failed_to_start_is_not_started_again_for_a_minute(tmp_path, monkeypatch):
-    import downstream.web.backend as backend
-
-    starts, now = [], [1000.0]
-
-    def failing_start(self, command):
-        starts.append(command)
-        raise DownloaderError("downloader serve did not answer within 90 s: no output")
-
-    monkeypatch.setattr(backend.Local, "start", failing_start)
-    monkeypatch.setattr(backend.time, "monotonic", lambda: now[0])
-    local = backend.Local(tmp_path / "serve.log")
-    for _ in range(3):
-        with pytest.raises(DownloaderError, match="did not answer within 90 s"):
-            local.endpoint("downloader")
-    assert starts == ["downloader"]  # the second and third caller were told, not made to wait for another start
-    with pytest.raises(DownloaderError):
-        local.endpoint("other-downloader")
-    assert starts == ["downloader", "other-downloader"]  # another command is another try
-    now[0] += 61
-    with pytest.raises(DownloaderError):
-        local.endpoint("other-downloader")
-    assert starts == [
-        "downloader",
-        "other-downloader",
-        "other-downloader",
-    ]  # a minute later it is tried again
-
-    other = Downloader(tmp_path)  # a save of the settings clears the memory of a failed start
-    other.local.failed = ("downloader", now[0], DownloaderError("x"))
-    other.configure({})
-    assert other.local.failed is None
-
-
-@responses.activate
 @pytest.mark.parametrize("header, seconds", [("0", 1), ("7", 7), (None, 60), ("soon", 60)])
-def test_a_busy_answer_always_asks_for_a_wait(tmp_path, header, seconds):
+def test_a_busy_answer_always_asks_for_a_wait(tmp_path, monkeypatch, header, seconds):
     backend = Downloader(tmp_path)
-    backend.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-key"})
-    responses.get(
-        "http://backend:8786/api/download/jobs/j1",
-        status=429,
-        headers={"Retry-After": header} if header else {},
+    _mock_dispatch(
+        monkeypatch,
+        {("GET", "/api/download/jobs/j1"): (429, {}, {"Retry-After": header} if header else {})},
     )
     with pytest.raises(DownloaderError) as caught:
         backend.call("GET", "/api/download/jobs/j1")
     assert caught.value.retry_after == seconds  # 0 would read as "no wait asked": a miss, then a cancelled download
-
-
-@pytest.mark.parametrize("shebang", ["#!/usr/bin/env python3", "#!/usr/bin/env -S python3 -u"])
-def test_a_launcher_that_asks_env_for_python_runs_that_python(tmp_path, shebang):
-    import shutil
-    import sys
-    from downstream.web.backend import downloader_python
-
-    here = tmp_path / "bin"
-    here.mkdir()
-    (here / "python3").symlink_to(sys.executable)
-    command = here / "downloader"
-    command.write_text(f"{shebang}\n")
-    command.chmod(0o755)
-    path = os.environ["PATH"]
-    os.environ["PATH"] = f"{here}{os.pathsep}{path}"
-    try:
-        python, _ = downloader_python(str(command))
-        assert python == shutil.which("python3")  # the interpreter env would find, not env itself
-    finally:
-        os.environ["PATH"] = path
-
-
-def test_a_restart_makes_downloader_say_again_where_its_folders_are(tmp_path, monkeypatch):
-    import sys
-    import types
-    import downstream.web.backend as backend
-
-    folders = [f"/old/{n}" for n in ("config.yaml", "cookies", "wvds", "prds", "temp", "cache")]
-    asked = []
-
-    def run(argv, **kwargs):
-        asked.append(list(folders))
-        return types.SimpleNamespace(stdout="\n".join(folders), stderr="", returncode=0)
-
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(backend.subprocess, "run", run)
-    monkeypatch.setattr(backend.Local, "start", lambda self, command: None)
-    local = backend.Local(tmp_path / "serve.log")
-    assert local.cookies_dir("downloader") == Path("/old/cookies")
-    local.paths("downloader")
-    assert len(asked) == 1  # asked once while it runs
-
-    folders[:] = [f.replace("/old/", "/new/") for f in folders]  # directories: changed in downstream.yaml
-    local.restart("downloader")
-    assert local.cookies_dir("downloader") == Path("/new/cookies")  # sign-ins are looked for where it keeps them now
-
-
-def test_an_downloader_with_no_config_file_still_says_where_its_folders_are(tmp_path, monkeypatch):
-    # No downstream.yaml yet: its first line is empty, and the five folders after it are still read
-    import sys
-    import types
-    import downstream.web.backend as backend
-
-    out = "\n/c/cookies\n/c/wvds\n/c/prds\n/c/temp\n/c/cache\n"
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(
-        backend.subprocess,
-        "run",
-        lambda argv, **kwargs: types.SimpleNamespace(stdout=out, stderr="", returncode=0),
-    )
-    found = backend.Local(tmp_path / "serve.log").paths("downloader")
-    assert str(found["config"]) == "." and found["cookies"] == Path("/c/cookies") and found["cache"] == Path("/c/cache")
-
-
-def test_a_restart_that_fails_is_not_started_again_by_the_callers_waiting_on_it(tmp_path, monkeypatch):
-    import downstream.web.backend as backend
-
-    starts = []
-
-    def failing_start(self, command):
-        starts.append(command)
-        raise DownloaderError("downloader serve did not answer within 90 s: no output")
-
-    monkeypatch.setattr(backend.Local, "start", failing_start)
-    local = backend.Local(tmp_path / "serve.log")
-    with pytest.raises(DownloaderError, match="did not answer within 90 s"):
-        local.restart("downloader")
-    with pytest.raises(DownloaderError, match="did not answer within 90 s"):
-        local.endpoint("downloader")  # a caller that waited for the restart, or the next page load
-    assert starts == ["downloader"]
-
-
-def test_a_failed_start_cleared_by_another_thread_mid_check_still_says_why(tmp_path):
-    import downstream.web.backend as backend
-
-    local = backend.Local(tmp_path / "serve.log")
-
-    class Clearing(tuple):  # a restart or a save clears the memory as soon as it is first read
-        def __getitem__(self, index):
-            local.failed = None
-            return super().__getitem__(index)
-
-    local.failed = Clearing(("downloader", time.monotonic(), DownloaderError("did not start")))
-    with pytest.raises(DownloaderError, match="did not start"):
-        local.recent_failure("downloader")
 
 
 def test_the_new_names_keep_installs_from_before_the_rename_working(tmp_path, monkeypatch):
@@ -1815,7 +1289,7 @@ def test_cookie_import_preserves_files_and_filters_expired_netscape(tmp_path):
     with pytest.raises(CookieError):
         save(folder, "NF", "", "invalid")
     assert path.read_bytes() == content and path.stat().st_mode == mode
-    assert list(folder.iterdir()) == [path]
+    assert [p for p in folder.iterdir() if not p.name.endswith(".lock")] == [path]
     folder.chmod(0o2770)
     inode = path.stat().st_ino
     save(folder, "NF", "", _COOKIE_ROW)

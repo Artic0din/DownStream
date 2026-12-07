@@ -138,7 +138,7 @@ export function render(root) {
 
   function go(button) {
     const kind = button.dataset.go, picked = L.items.filter(i => i.lacks === kind && sel.has(i.episodeId)), episodeIds = picked.map(i => i.episodeId);
-    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/download', { episodeIds, replace: true });
+    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/ui/download', { episodeIds, replace: true });
     press(button, kind === 'preferred' ? 'Watching' : 'Queuing', call, error => {
       if (error) {
         err.go = { title: kind === 'preferred' ? 'Not Watched' : 'Not Queued', text: error.message };
@@ -199,7 +199,7 @@ export function render(root) {
   });
 
   draw();
-  Promise.all([api('/api/languages'), api('/api/inbox'), api('/api/config')]).then(([found, inbox, { config }]) => {
+  Promise.all([api('/api/languages'), api('/api/inbox'), api('/api/ui/config')]).then(([found, inbox, { config }]) => {
     questions = inbox.items.filter(i => i.action?.kind === 'confirm-audio' && !i.action.done);
     prefer = config.settings.audio_prefer;
     L = found;

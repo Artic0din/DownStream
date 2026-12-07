@@ -84,7 +84,7 @@ def test_catch_up_filters_by_days_and_says_when_nothing_is_missing(downstream, t
 
 
 def test_catch_up_shows_a_refusal_and_keeps_the_selection(downstream, tmp_path, screen):
-    answer(screen, "download", REFUSED, 429)
+    answer(screen, "ui/download", REFUSED, 429)
     opened(downstream, tmp_path, screen, "#/downloads/catchup")
     tick(screen, "^Harbor Lights Episode 3").check()
     screen.get_by_role("button", name="Download").click()
@@ -108,7 +108,7 @@ def test_catch_up_that_cant_reach_sonarr_says_why(downstream, tmp_path, screen):
 def test_a_catch_up_download_answered_after_it_was_left_says_nothing(downstream, tmp_path, page):
     page.set_viewport_size({"width": 1280, "height": 800})
     held = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     opened(downstream, tmp_path, page, "#/downloads/catchup")
     tick(page, "^Harbor Lights Episode 3").check()
     page.get_by_role("button", name="Download").click()
@@ -175,7 +175,7 @@ def run(episode: int) -> dict:
 
 
 def test_catch_up_offers_again_an_episode_whose_download_from_here_ended_unfiled(downstream, tmp_path, page):
-    answer(page, "download", {})
+    answer(page, "ui/download", {})
     live = stream(page)
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     tick(page, "^Harbor Lights Episode 3").check()
@@ -187,7 +187,7 @@ def test_catch_up_offers_again_an_episode_whose_download_from_here_ended_unfiled
 
 
 def test_catch_up_keeps_hiding_an_episode_queued_here_behind_another_download(downstream, tmp_path, page):
-    answer(page, "download", {})
+    answer(page, "ui/download", {})
     live = stream(page)
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     expect(tick(page, "Episode 4")).to_be_visible()
@@ -235,7 +235,7 @@ def card(episode: int, outcome: str) -> dict:
 def test_catch_up_offers_again_episodes_whose_downloads_failed_before_the_live_downloads_listed_them(
     downstream, tmp_path, page
 ):
-    answer(page, "download", QUEUED)
+    answer(page, "ui/download", QUEUED)
     cards: list = []
     reads = history(page, cards)
     stream(page)  # silent: each failed between two of its looks, 0.5 s apart
@@ -264,7 +264,7 @@ def test_catch_up_offers_again_an_episode_whose_download_never_started(downstrea
 
 
 def test_catch_up_offers_again_an_episode_taken_out_of_the_queue_elsewhere(downstream, tmp_path, page):
-    answer(page, "download", QUEUED)
+    answer(page, "ui/download", QUEUED)
     cards: list = []
     reads = history(page, cards)
     live = stream(page)
@@ -282,7 +282,7 @@ def test_catch_up_offers_again_an_episode_taken_out_of_the_queue_elsewhere(downs
 
 
 def test_catch_up_keeps_hiding_an_episode_queued_again_in_its_job_after_a_try_that_failed(downstream, tmp_path, page):
-    answer(page, "download", QUEUED)
+    answer(page, "ui/download", QUEUED)
     cards: list = []
     reads = history(page, cards)
     live = stream(page)
@@ -414,7 +414,7 @@ def test_catch_up_reads_again_when_a_download_ends_while_its_list_is_read(downst
 
 def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer(downstream, tmp_path, page):
     held: list[Route] = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     live = stream(page)
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     tick(page, "^Harbor Lights Episode 3").check()
@@ -431,7 +431,7 @@ def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer
 
 def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
     held: list[Route] = []
-    page.route(re.compile(r"/api/download$"), lambda route: held.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     live = stream(page)
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     page.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")  # Episode 4 alone

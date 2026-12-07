@@ -10,9 +10,13 @@ DATA = tempfile.TemporaryDirectory(prefix="downstream-tests-")
 atexit.register(DATA.cleanup)  # removed when the run ends, without the ResourceWarning of an implicit cleanup
 os.environ["DOWNSTREAM_DATA"] = DATA.name
 
+from downstream.migration import DEPRECATED_ENV_VARS, LEGACY_ENV_ALIASES
+
 # The settings the app reads from the environment (sync.SETTINGS_FROM_ENV, TZ aside): exported in the shell, they would
 # send the tests to a real Sonarr or downloader (#581). A test that needs one sets it itself.
+_LEGACY_NAMES = (*DEPRECATED_ENV_VARS, *(a for aliases in LEGACY_ENV_ALIASES.values() for a in aliases))
 for name in (
+    *_LEGACY_NAMES,
     "DOWNSTREAM_DL_URL",
     "DOWNSTREAM_DL_API_KEY",
     "DOWNLOADS",

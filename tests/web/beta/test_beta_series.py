@@ -327,7 +327,7 @@ def test_a_save_refused_is_shown_under_save(downstream, tmp_path, screen):
         server.url,
         {"series:900001": {**unit, "title": "https://tv.apple.com/show/elsewhere"}},
     )  # another tab
-    with screen.expect_response(re.compile(r"/api/config$")) as saved:
+    with screen.expect_response(re.compile(r"/api/ui/config$")) as saved:
         screen.get_by_role("button", name="Save").click()
     assert saved.value.status == 409  # the same key changed both ways
     expect(on_screen(screen, saved.value.text())).to_be_visible()
@@ -407,7 +407,7 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
     )
     page.goto(f"{server.url}/#/series/900001/episodes")
     page.get_by_role("checkbox").first.check()
-    with page.expect_request(re.compile(r"/api/download$")) as sent:
+    with page.expect_request(re.compile(r"/api/ui/download$")) as sent:
         page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download").click()
     assert sent.value.post_data_json["sonarr"] == "sonarr-4k"
     page.goto(f"{server.url}/#/series/900001/setup")
@@ -531,7 +531,7 @@ def test_a_download_answered_after_its_series_was_left_says_nothing(
     }
     asked: list[Route] = []  # the first held until the screen is left; a retry's next ones answered alike
     page.route(
-        re.compile(r"/api/download$"),
+        re.compile(r"/api/ui/download$"),
         lambda route: route.fulfill(**answer) if asked else asked.append(route),
     )
     press(page)
@@ -544,7 +544,7 @@ def test_a_download_answered_after_its_series_was_left_says_nothing(
         page.locator("main").inner_html(),
         page.locator("#live").text_content(),
     )
-    with page.expect_response(re.compile(r"/api/download$")):
+    with page.expect_response(re.compile(r"/api/ui/download$")):
         asked[0].fulfill(**answer)
     page.wait_for_timeout(300)
     assert page.locator("#live").text_content() == said
@@ -582,7 +582,7 @@ def test_a_download_answered_as_its_series_is_left_says_nothing_on_the_next(
 ):
     opened(downstream, tmp_path, page, "/900001")
     asked: list[Route] = []
-    page.route(re.compile(r"/api/download$"), lambda route: asked.append(route))
+    page.route(re.compile(r"/api/ui/download$"), lambda route: asked.append(route))
     page.get_by_role("button", name="Download 2 Episodes").click()
     until(page, lambda: asked)
     page.evaluate(HOLD_SAY)
@@ -653,7 +653,7 @@ def test_a_retry_refused_part_way_says_what_was_queued_and_why_it_stopped(downst
             content_type="text/plain",
         )
 
-    page.route(re.compile(r"/api/download$"), answer)
+    page.route(re.compile(r"/api/ui/download$"), answer)
     page.evaluate("""() => {  // every text the live region is given: each is read out
       window.said = [];
       const live = document.querySelector('#live');
@@ -896,14 +896,14 @@ def test_next_is_the_earliest_episode_to_come_of_season_1_and_up(downstream, tmp
 
 def test_a_save_that_ends_after_leaving_does_not_bring_its_screen_back(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
-    saves = held(page, "config")
+    saves = held(page, "ui/config")
     page.goto(f"{server.url}/#/series/900001/setup")
     page.get_by_role("button", name="Check").click()
     page.get_by_role("button", name="Save").click()
     page.goto(f"{server.url}/#/series")
     expect(heading(page, "Managed")).to_be_visible()
     until(page, lambda: saves)
-    with page.expect_response(re.compile(r"/api/config$")):
+    with page.expect_response(re.compile(r"/api/ui/config$")):
         saves[0].fulfill(response=saves[0].fetch())
     page.wait_for_timeout(300)
     assert page.evaluate("location.hash") == "#/series"
@@ -911,9 +911,9 @@ def test_a_save_that_ends_after_leaving_does_not_bring_its_screen_back(downstrea
 
 def test_a_paused_download_shows_paused_on_every_screen(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
-    batch = page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS).json()[
-        "job_id"
-    ]
+    batch = page.request.post(
+        f"{server.url}/api/ui/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS
+    ).json()["job_id"]
     wait_until(lambda: server.downloader.jobs, 10)
     assert page.request.post(f"{server.url}/api/jobs/{batch}/pause", headers=HEADERS).ok
     for job in server.downloader.jobs.values():  # S01E03 fails; S01E04 waits behind the pause
@@ -930,7 +930,7 @@ def test_a_paused_download_shows_paused_on_every_screen(downstream, tmp_path, pa
 
 def test_a_download_shows_its_question_its_queue_and_its_progress(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
-    assert page.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS).ok
+    assert page.request.post(f"{server.url}/api/ui/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS).ok
     page.goto(f"{server.url}/#/series")
     tile = page.get_by_role("link", name=re.compile("^Harbor Lights"))
     expect(tile).to_contain_text("Question")
@@ -1083,10 +1083,10 @@ def test_an_error_goes_once_the_form_changes_or_its_action_succeeds(downstream, 
     picked(page, "Disney+")
     expect(on_screen(page, refusal)).to_have_count(0)  # a refusal of the other service
     page.goto(f"{server.url}/#/series/900001")
-    replace(page, "download", 400, DOWN)
+    replace(page, "ui/download", 400, DOWN)
     page.get_by_role("button", name="Download 2 Episodes").click()
     expect(on_screen(page, DOWN)).to_be_visible()
-    page.unroute(re.compile(r"/api/download$"))
+    page.unroute(re.compile(r"/api/ui/download$"))
     page.get_by_role("button", name="Download 2 Episodes").click()
     expect(on_screen(page, DOWN)).to_have_count(0)
 
