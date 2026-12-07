@@ -13985,10 +13985,10 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
         "scanned": False,
     }
     assert asked == [
-        ("episode", "", [1, 2, 3]),
-        ("episode", "sonarr-4k", [1, 2, 3]),
+        ("episode", "", [1, 2, 3, 4]),
+        ("episode", "sonarr-4k", [1, 2, 3, 4]),
         ("episode", "", [1, 2]),
-        ("episode", "sonarr-4k", [3]),
+        ("episode", "sonarr-4k", [3, 4]),
     ]
 
     def down(path, **p):
