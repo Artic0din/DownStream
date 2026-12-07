@@ -44,15 +44,21 @@ AUDITED_HELPER_EXPRESSIONS = {
 
 ASSIGN = r"(?:[-+]|\?\?|\|\||&&)?=(?![=>])"
 # Property writes, compound and logical assignment, object-literal keys and computed `["innerHTML"]` forms.
-HTML_PROPERTY = re.compile(rf"""(?:\binnerHTML\b|(["'`])innerHTML\1\s*\]?)\s*(?:{ASSIGN}|:)""")
+HTML_PROPERTY = re.compile(
+    rf"""(?:\binnerHTML\b|(["'`])innerHTML\1\s*\]?)\s*(?:{ASSIGN}|:)"""
+)
 ICON_CALL = re.compile(r"(?<!function )\bicon\s*(?:(\.\s*(?:call|apply|bind)\b)|\()")
 OPEN_PAREN = re.compile(r"(?:\b(if|while|switch|with)\s*)?\(")
 # Destructuring patterns (declared or assigned) and single arrow parameters.
 BINDING_PATTERN = re.compile(r"[{\[]([^;]*?)[}\]]\s*\)?\s*=(?![=>])|([\w$]+)\s*=>")
 STATIC_NUMBER = re.compile(r"^[\d\s.*+/()-]+$")
-INSERT_HTML = re.compile(r"""(?:\binsertAdjacentHTML\b|(["'`])insertAdjacentHTML\1\s*\])\s*\(""")
+INSERT_HTML = re.compile(
+    r"""(?:\binsertAdjacentHTML\b|(["'`])insertAdjacentHTML\1\s*\])\s*\("""
+)
 TEMPLATE_HOLE = re.compile(r"\$\{([^}]+)\}")
-REGEX_AFTER_WORD = re.compile(r"(?:^|[^\w$])(?:return|typeof|case|void|in|of|delete|throw)\s*$")
+REGEX_AFTER_WORD = re.compile(
+    r"(?:^|[^\w$])(?:return|typeof|case|void|in|of|delete|throw)\s*$"
+)
 REGEX_AFTER_CHAR = set("(,=:[!&|?{};+-*%<>~^")
 
 
@@ -110,7 +116,9 @@ def _strip_js_comments(source: str) -> str:
             if i + 1 < n:
                 out.append("  ")
                 i += 2
-        elif ch == "/" and (prev in REGEX_AFTER_CHAR or REGEX_AFTER_WORD.search("".join(out[-16:]))):
+        elif ch == "/" and (
+            prev in REGEX_AFTER_CHAR or REGEX_AFTER_WORD.search("".join(out[-16:]))
+        ):
             end = _skip_regex(source, i)
             out.append(source[i:end])
             i, prev = end, "/"
@@ -174,7 +182,9 @@ def _html_writes(source: str):
             yield match.start(), "<unreadable insertAdjacentHTML arguments>"
 
 
-def _check_markup_expr(filename: str, expr: str, used: Counter, constants: set[str]) -> str | None:
+def _check_markup_expr(
+    filename: str, expr: str, used: Counter, constants: set[str]
+) -> str | None:
     """Return a problem description, or None when every part of expr is static icon markup."""
 
     def is_constant(code: str) -> bool:
@@ -213,7 +223,9 @@ def _is_static_value(rhs: str) -> bool:
         return False
     if rhs[:1] in ("'", '"', "`"):
         return _skip_literal(rhs, 0) == len(rhs)
-    if rhs[:1] == "{":  # arrays are mutable through push() and friends, so they never count
+    if (
+        rhs[:1] == "{"
+    ):  # arrays are mutable through push() and friends, so they never count
         without_strings, i = [], 0
         while i < len(rhs):
             if rhs[i] in ("'", '"', "`"):
@@ -221,7 +233,9 @@ def _is_static_value(rhs: str) -> bool:
             else:
                 without_strings.append(rhs[i])
                 i += 1
-        return set(re.sub(r"[\w$]+\s*:", "", "".join(without_strings))) <= set("{},: \n\t")
+        return set(re.sub(r"[\w$]+\s*:", "", "".join(without_strings))) <= set(
+            "{},: \n\t"
+        )
     return bool(STATIC_NUMBER.match(rhs.replace("Math.PI", "1")))
 
 
@@ -239,7 +253,9 @@ def _static_constants(sources: dict[str, str]) -> set[str]:
     for name in set(CONST_NAME.findall(everything)) - shadowed:
         writes = [
             _read_expr(everything, m.end())[0]
-            for m in re.finditer(rf"\b{name}\s*(?:\[[^\]]*\]|\.[\w$]+)?\s*{ASSIGN}", everything)
+            for m in re.finditer(
+                rf"\b{name}\s*(?:\[[^\]]*\]|\.[\w$]+)?\s*{ASSIGN}", everything
+            )
         ]
         if len(writes) == 1 and _is_static_value(writes[0]):
             names.add(name)
@@ -271,12 +287,16 @@ def test_no_forbidden_dom_or_eval_sinks():
             lineno = cleaned.count("\n", 0, match.start()) + 1
             violations.append(f"{path.name}:{lineno} `{match.group(0).strip()}`")
     assert not violations, (
-        "Avoid outerHTML, document.write, eval, and Function in browser scripts: " + ", ".join(violations)
+        "Avoid outerHTML, document.write, eval, and Function in browser scripts: "
+        + ", ".join(violations)
     )
 
 
 def test_innerhtml_and_insertadjacenthtml_are_static_icons_only():
-    sources = {p.name: _strip_js_comments(p.read_text(encoding="utf8")) for p in sorted(JS_DIR.glob("*.js"))}
+    sources = {
+        p.name: _strip_js_comments(p.read_text(encoding="utf8"))
+        for p in sorted(JS_DIR.glob("*.js"))
+    }
     constants = _static_constants(sources)
     violations: list[str] = []
     used: Counter = Counter()
@@ -288,21 +308,34 @@ def test_innerhtml_and_insertadjacenthtml_are_static_icons_only():
                 violations.append(f"{filename}:{lineno}: {problem}")
         for offset, class_name in _icon_class_violations(cleaned):
             lineno = cleaned.count("\n", 0, offset) + 1
-            violations.append(f"{filename}:{lineno}: icon() className must be a string literal, found `{class_name}`")
-    expected = Counter({("hole", f, h): c for (f, h), c in AUDITED_HELPER_INTERPOLATIONS.items()})
-    expected.update({("expr", f, e): c for (f, e), c in AUDITED_HELPER_EXPRESSIONS.items()})
+            violations.append(
+                f"{filename}:{lineno}: icon() className must be a string literal, found `{class_name}`"
+            )
+    expected = Counter(
+        {("hole", f, h): c for (f, h), c in AUDITED_HELPER_INTERPOLATIONS.items()}
+    )
+    expected.update(
+        {("expr", f, e): c for (f, e), c in AUDITED_HELPER_EXPRESSIONS.items()}
+    )
     if used != expected:
-        violations.append(f"audited helper uses changed: expected {dict(expected)}, found {dict(used)}")
+        violations.append(
+            f"audited helper uses changed: expected {dict(expected)}, found {dict(used)}"
+        )
     assert not violations, (
         "Build DOM nodes with el() and textContent instead of passing dynamic data into "
-        "innerHTML/insertAdjacentHTML (see README.md#security and SOURCERY.md):\n" + "\n".join(violations)
+        "innerHTML/insertAdjacentHTML (see README.md#security and SOURCERY.md):\n"
+        + "\n".join(violations)
     )
 
 
 def _violations_for(snippet: str) -> list[str]:
     cleaned = _strip_js_comments(snippet)
     constants, used = _static_constants({"x.js": cleaned}), Counter()
-    found = [p for _, e in _html_writes(cleaned) if (p := _check_markup_expr("x.js", e, used, constants))]
+    found = [
+        p
+        for _, e in _html_writes(cleaned)
+        if (p := _check_markup_expr("x.js", e, used, constants))
+    ]
     found += [c for _, c in _icon_class_violations(cleaned)]
     return found + [m.group(0) for m in FORBIDDEN_SINKS.finditer(cleaned)]
 
@@ -334,7 +367,7 @@ def test_guard_catches_known_bypasses():
         "const ICON = '<svg/>'; const { ICON: X = '' } = item; node.innerHTML = X;",
         "const { ICON = '' } = item; node.innerHTML = ICON;",
         'node.append(icon("check", item.title));',
-        'node.append(icon(...item.args));',
+        "node.append(icon(...item.args));",
         'node.append(icon.call(null, "check", item.title));',
         "const BITS = ['<svg>']; BITS.push(item.title); node.innerHTML = BITS[1];",
         "const ICON = '<i/>'; function show(node, ICON, size = Math.max(1, 2)) { node.innerHTML = ICON; }",
@@ -346,7 +379,7 @@ def test_guard_catches_known_bypasses():
         "node.innerHTML = '<svg></svg>';",
         "const ICONS = {x: '<path/>'}; node.innerHTML = `<svg>${ICONS.x}</svg>`;",
         "const half = total / 2; // node.innerHTML = title",
-        "const RING = 2 * Math.PI * 15; node.innerHTML = `<i r=\"${RING}\"></i>`;",
+        'const RING = 2 * Math.PI * 15; node.innerHTML = `<i r="${RING}"></i>`;',
         'node.append(icon("check", "inl"));',
         "const A = '<a/>', B = '<b/>'; node.innerHTML = on ? A : B;",
     ):

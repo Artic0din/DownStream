@@ -20,11 +20,13 @@ IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_$]*\b")
 def test_no_unused_top_level_js_helpers():
     js_files = sorted(JS_DIR.rglob("*.js"))
     sources = {p: p.read_text(encoding="utf8") for p in js_files}
-    runtime_text = "\n".join([
-        *sources.values(),
-        INDEX_HTML.read_text(encoding="utf8"),
-        DEMO_JS.read_text(encoding="utf8") if DEMO_JS.exists() else "",
-    ])
+    runtime_text = "\n".join(
+        [
+            *sources.values(),
+            INDEX_HTML.read_text(encoding="utf8"),
+            DEMO_JS.read_text(encoding="utf8") if DEMO_JS.exists() else "",
+        ]
+    )
     counts = Counter(IDENT.findall(runtime_text))
 
     unused: list[str] = []

@@ -1,4 +1,5 @@
 """The beta UI's browser tests (#447): the real aiohttp app, offline on a free port, a fresh data folder each test."""
+
 import asyncio
 import importlib
 import json
@@ -25,15 +26,30 @@ import unshacklarr.web
 expect.set_options(timeout=2_000)
 
 # what the environment fills in for a new install: a developer's own shell must not reach the tests
-SETTINGS_ENV = ("UNSHACKLE_URL", "UNSHACKLE_API_KEY", "DOWNLOADS", "UNSHACKLE_DOWNLOADS", "COOKIES_DIR", "CACHE_DIR",
-                "UNSHACKLE_CONFIG_DIR", "UNSHACKLE_TEMP_DIR", "SONARR_URL", "SONARR_API_KEY", "SONARR_DOWNLOADS")
+SETTINGS_ENV = (
+    "UNSHACKLE_URL",
+    "UNSHACKLE_API_KEY",
+    "DOWNLOADS",
+    "UNSHACKLE_DOWNLOADS",
+    "COOKIES_DIR",
+    "CACHE_DIR",
+    "UNSHACKLE_CONFIG_DIR",
+    "UNSHACKLE_TEMP_DIR",
+    "SONARR_URL",
+    "SONARR_API_KEY",
+    "SONARR_DOWNLOADS",
+)
 
 
 HERE = Path(__file__).parent
-ELSEWHERE = re.compile(r"^https?://(?!127\.0\.0\.1[:/])")  # any address but the app under test
+ELSEWHERE = re.compile(
+    r"^https?://(?!127\.0\.0\.1[:/])"
+)  # any address but the app under test
 
 
-@pytest.hookimpl(trylast=True)  # after pytest's own reordering by parametrized fixtures (browser_name)
+@pytest.hookimpl(
+    trylast=True
+)  # after pytest's own reordering by parametrized fixtures (browser_name)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """These go last: Playwright's sync API keeps an event loop running in this thread from its first test to the end
     of the session (its playwright fixture is session-wide), and the rest of the suite calls asyncio.run."""
@@ -55,8 +71,11 @@ class Server:
     def log_in(self, page: Page) -> None:
         """Signed in through the API: the browser context keeps the session cookie."""
         try:  # not an assert, nor Playwright's timeout: the xfail of a path not built yet must not hide a login that broke
-            r = page.request.post(f"{self.url}/api/login", data=json.dumps({"password": harness.PASSWORD}),
-                                  headers={"X-Unshackle": "1", "Content-Type": "application/json"})
+            r = page.request.post(
+                f"{self.url}/api/login",
+                data=json.dumps({"password": harness.PASSWORD}),
+                headers={"X-Unshackle": "1", "Content-Type": "application/json"},
+            )
         except PlaywrightTimeoutError as error:
             raise RuntimeError(str(error)) from error
         if not r.ok:
@@ -107,27 +126,45 @@ def downstream(tmp_path, monkeypatch, request):
     is set to harness.PASSWORD). backup puts that config in backups/, as an automatic backup."""
     servers, stops = [], []
 
-    def start(config: dict | None = None, *, backup: dict | None = None, env: dict[str, str] | None = None) -> Server:
-        monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))  # read at import: the reload below takes it
+    def start(
+        config: dict | None = None,
+        *,
+        backup: dict | None = None,
+        env: dict[str, str] | None = None,
+    ) -> Server:
+        monkeypatch.setenv(
+            "DOWNSTREAM_DATA", str(tmp_path)
+        )  # read at import: the reload below takes it
         monkeypatch.setenv("SETUP_TOKEN", harness.SETUP_CODE)
         for name in SETTINGS_ENV:
             monkeypatch.delenv(name, raising=False)
         for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
         tmdb = harness.FakeTMDB()
-        sonarr, unshackle = harness.FakeSonarr(tmp_path / "downloads", tmdb), harness.FakeUnshackle()
+        sonarr, unshackle = (
+            harness.FakeSonarr(tmp_path / "downloads", tmdb),
+            harness.FakeUnshackle(),
+        )
         monkeypatch.setattr(requests.Session, "request", sonarr.request)
         monkeypatch.setattr(unshacklarr.backend.Unshackle, "call", unshackle.call)
         importlib.reload(unshacklarr.sync)
         web = importlib.reload(unshacklarr.web)
         for folder in ("downloads", "cookies", "unshackle/WVDs", "unshackle/PRDs"):
             (tmp_path / folder).mkdir(parents=True, exist_ok=True)
-        (tmp_path / "unshackle" / "unshackle.yaml").write_text("serve:\n  api_secret: x\n")
+        (tmp_path / "unshackle" / "unshackle.yaml").write_text(
+            "serve:\n  api_secret: x\n"
+        )
         if backup is not None:
             web.BACKUPS_DIR.mkdir(parents=True)
-            (web.BACKUPS_DIR / f"downstream-{harness.NOW:%Y-%m-%d-%H%M}.yaml").write_text(web.backup_text(backup))
+            (
+                web.BACKUPS_DIR / f"downstream-{harness.NOW:%Y-%m-%d-%H%M}.yaml"
+            ).write_text(web.backup_text(backup))
         if config is not None:
-            auth = {"password": web.hash_password(harness.PASSWORD), "secret": "beta" * 16, "changed": harness.NOW.isoformat()}
+            auth = {
+                "password": web.hash_password(harness.PASSWORD),
+                "secret": "beta" * 16,
+                "changed": harness.NOW.isoformat(),
+            }
             web.write_config({**config, "auth": auth})
         url, stop = serve(web.app)
         stops.append(stop)
@@ -136,27 +173,43 @@ def downstream(tmp_path, monkeypatch, request):
 
     def idle(server: Server) -> bool:
         sync = unshacklarr.sync
-        for card_id in list(sync.waiting):  # what a test left queued is taken out, not started
+        for card_id in list(
+            sync.waiting
+        ):  # what a test left queued is taken out, not started
             sync.take_out(card_id)
-        sync.stop_waiting_runs(list(sync.EpisodeRun.active))  # a run already off the queue, held by a pause, ends there
+        sync.stop_waiting_runs(
+            list(sync.EpisodeRun.active)
+        )  # a run already off the queue, held by a pause, ends there
         if sync.pause_all_active:  # else the resume below would pause each job again
             sync.resume_all()
-        for batch in list(sync.paused_jobs):  # a job left paused would hold its thread for good: the app's own resume
-            sync.pause_job(batch, False)      # wakes what waits on the pause
+        for batch in list(
+            sync.paused_jobs
+        ):  # a job left paused would hold its thread for good: the app's own resume
+            sync.pause_job(batch, False)  # wakes what waits on the pause
         for job in server.unshackle.jobs.values():
             job["status"] = "cancelled"
-        return not (server.web.running() or any(thread.is_alive() for thread in server.web.sync_threads)
-                    or sync.running_jobs or sync.EpisodeRun.active
-                    or server.web.servicecheck.state()["running"])  # servicecheck is not loaded again each test
+        return not (
+            server.web.running()
+            or any(thread.is_alive() for thread in server.web.sync_threads)
+            or sync.running_jobs
+            or sync.EpisodeRun.active
+            or server.web.servicecheck.state()["running"]
+        )  # servicecheck is not loaded again each test
 
     yield start
-    if "page" in request.fixturenames:  # a route handler still fetching from the server stopped below fails the test
+    if (
+        "page" in request.fixturenames
+    ):  # a route handler still fetching from the server stopped below fails the test
         page = request.getfixturevalue("page")
         page.unroute_all(behavior="ignoreErrors")
-        page.route(ELSEWHERE, lambda route: route.abort())  # still offline until the page closes
+        page.route(
+            ELSEWHERE, lambda route: route.abort()
+        )  # still offline until the page closes
     for stop in stops:  # first: the page outlives its server, and what it asked last would start once idle was seen
         stop()
-    for server in servers:  # a download left running would write its end into the next test's data folder
+    for server in (
+        servers
+    ):  # a download left running would write its end into the next test's data folder
         harness.wait_until(lambda: idle(server), 15)
 
 
@@ -172,5 +225,7 @@ def offline_page(request) -> None:
 @pytest.fixture(params=[390, 1280], ids=["390px", "1280px"])
 def screen(request, page: Page) -> Page:
     """The page at a phone's width and a desktop's: each core path runs at both."""
-    page.set_viewport_size({"width": request.param, "height": 844 if request.param == 390 else 800})
+    page.set_viewport_size(
+        {"width": request.param, "height": 844 if request.param == 390 else 800}
+    )
     return page

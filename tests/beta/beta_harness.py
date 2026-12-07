@@ -4,6 +4,7 @@ Sonarr is faked at the HTTP layer (requests.Session.request), so sonarr_status's
 post reach it too, and TMDB's where-to-watch page with it; anything else asked of the network fails as offline.
 Unshackle is faked at Unshackle.call.
 """
+
 import json
 import re
 import time
@@ -15,7 +16,12 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from axe_playwright_python.sync_playwright import Axe
-from playwright.sync_api import Locator, Page, Route, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import (
+    Locator,
+    Page,
+    Route,
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 from unshacklarr.backend import UnshackleError
 
@@ -38,11 +44,23 @@ NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 # (Sonarr id, TVDB id, title, the service's page, the service's number for Sonarr's season 1): Harbor Lights is
 # managed, The Long Field is not, and the service numbers its first season 2 (the probe suggests a season map)
-SERIES = [(1, 900001, "Harbor Lights", "https://tv.apple.com/show/harbor-lights", 1),
-          (2, 900002, "The Long Field", "https://tv.apple.com/show/the-long-field", 2)]
-AIRED_DAYS_AGO = [40, 30, 20, 3, -7]  # E01 to E05; E03 and E04 aired but missing, E05 not out yet
+SERIES = [
+    (1, 900001, "Harbor Lights", "https://tv.apple.com/show/harbor-lights", 1),
+    (2, 900002, "The Long Field", "https://tv.apple.com/show/the-long-field", 2),
+]
+AIRED_DAYS_AGO = [
+    40,
+    30,
+    20,
+    3,
+    -7,
+]  # E01 to E05; E03 and E04 aired but missing, E05 not out yet
 # a file's picture as Sonarr reads it: 720p H.264, below the 1080p ladder's first step, which the service has (Upgrades)
-FILE_MEDIA = {"resolution": "1280x720", "videoCodec": "x264", "videoDynamicRangeType": ""}
+FILE_MEDIA = {
+    "resolution": "1280x720",
+    "videoCodec": "x264",
+    "videoDynamicRangeType": "",
+}
 SERVICE_VIDEO = [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080}]
 # Audio (#459): the languages a file must have one of and the one preferred; the tracks of the episodes' files by
 # episode id (Sonarr 5's mediaInfo): E01 has none accepted, E02 lacks the preferred one, the others have both
@@ -54,13 +72,31 @@ UNSHACKLE_YAML = f"serve:\n  api_secret: x\n  dashboard:\n    key: {DASHBOARD_KE
 LOG_LINE = "unshackle.serve: GET /api/download/jobs 200"  # the fake log's one record, as the server words it
 FREED = 340_000_000  # what the fake serve's maintenance frees
 # the offsite target: a WebDAV folder, its user and password
-DAV_URL, DAV_USER, DAV_PASSWORD = "https://dav.example.com/backups", "beta", "dav-secret"
+DAV_URL, DAV_USER, DAV_PASSWORD = (
+    "https://dav.example.com/backups",
+    "beta",
+    "dav-secret",
+)
 # Decryption devices (#462): a Widevine file and a PlayReady one in unshackle/WVDs and unshackle/PRDs, the Widevine one
 # the default; serve describes both, and tests a device by its name: REVOKED fails as revoked, any other passes with KEYS
 WIDEVINE, PLAYREADY, REVOKED, KEYS = "beta_l3", "beta_sl2000", "beta_revoked_l3", 4
 DEVICES_YAML = f"serve:\n  api_secret: x\ncdm:\n  default: {WIDEVINE}\n"
-SERVICES = [{"tag": "ATVP", "url": "https://tv.apple.com", "help": "Apple TV+", "auth_methods": ["cookies", "credentials"], "cli_params": []},
-            {"tag": "DSNP", "url": "https://disneyplus.com", "help": "Disney+", "auth_methods": ["credentials"], "cli_params": []}]
+SERVICES = [
+    {
+        "tag": "ATVP",
+        "url": "https://tv.apple.com",
+        "help": "Apple TV+",
+        "auth_methods": ["cookies", "credentials"],
+        "cli_params": [],
+    },
+    {
+        "tag": "DSNP",
+        "url": "https://disneyplus.com",
+        "help": "Disney+",
+        "auth_methods": ["credentials"],
+        "cli_params": [],
+    },
+]
 
 
 def episodes(sid: int) -> list[dict]:
@@ -68,9 +104,20 @@ def episodes(sid: int) -> list[dict]:
     for n, days in enumerate(AIRED_DAYS_AGO, 1):
         aired = NOW - timedelta(days=days)
         has_file = n < 3
-        out.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
-                    "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
-                    "hasFile": has_file, "monitored": True, "episodeFileId": sid * 1000 + n + 500 if has_file else 0})
+        out.append(
+            {
+                "id": sid * 1000 + n,
+                "seriesId": sid,
+                "seasonNumber": 1,
+                "episodeNumber": n,
+                "title": f"Episode {n}",
+                "airDateUtc": aired.isoformat().replace("+00:00", "Z"),
+                "airDate": aired.date().isoformat(),
+                "hasFile": has_file,
+                "monitored": True,
+                "episodeFileId": sid * 1000 + n + 500 if has_file else 0,
+            }
+        )
     return out
 
 
@@ -78,9 +125,23 @@ def series(sid: int, eps: list[dict] | None = None) -> dict:
     _, tvdb, title, *_ = SERIES[sid - 1]
     eps = eps or episodes(sid)
     aired = [e for e in eps if e["airDateUtc"] <= NOW.isoformat()]
-    return {"id": sid, "tvdbId": tvdb, "tmdbId": tvdb + 90000, "title": title, "titleSlug": title.lower().replace(" ", "-"),
-            "year": NOW.year, "monitored": True, "status": "continuing", "path": f"/tv/{title}", "images": [],
-            "qualityProfileId": 1, "statistics": {"episodeCount": len(aired), "episodeFileCount": sum(e["hasFile"] for e in eps)}}
+    return {
+        "id": sid,
+        "tvdbId": tvdb,
+        "tmdbId": tvdb + 90000,
+        "title": title,
+        "titleSlug": title.lower().replace(" ", "-"),
+        "year": NOW.year,
+        "monitored": True,
+        "status": "continuing",
+        "path": f"/tv/{title}",
+        "images": [],
+        "qualityProfileId": 1,
+        "statistics": {
+            "episodeCount": len(aired),
+            "episodeFileCount": sum(e["hasFile"] for e in eps),
+        },
+    }
 
 
 def response(url: str, body, status: int = 200) -> requests.Response:
@@ -106,9 +167,11 @@ class FakeTMDB:
         tmdb_id = int(url.removeprefix(TMDB_WATCH).split("/")[0])
         self.asked.append((tmdb_id, params["locale"]))
         r = response(url, None, self.refused.get(tmdb_id, 200))
-        r._content = "".join(f'<div class="ott_provider"><h3>{section}</h3><a href="https://click.justwatch.com/a?r='
-                             f'{quote(address, safe="")}" title="Watch it on {provider}">{provider}</a></div>'
-                             for section, address, provider in self.rows.get(tmdb_id, [])).encode()
+        r._content = "".join(
+            f'<div class="ott_provider"><h3>{section}</h3><a href="https://click.justwatch.com/a?r='
+            f'{quote(address, safe="")}" title="Watch it on {provider}">{provider}</a></div>'
+            for section, address, provider in self.rows.get(tmdb_id, [])
+        ).encode()
         r.headers["Content-Type"] = "text/html"
         return r
 
@@ -118,31 +181,61 @@ class FakeSonarr:
         self.downloads = downloads  # the app's downloads folder, which Sonarr sees as SONARR_DOWNLOADS
         self.tmdb = tmdb
         self.imports: list[dict] = []
-        self.stored: dict[str, bytes] = {}  # what reached the offsite WebDAV folder, by file name
+        self.stored: dict[
+            str, bytes
+        ] = {}  # what reached the offsite WebDAV folder, by file name
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
-        self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
-        self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
+        self.added: list[
+            dict
+        ] = []  # episodes a test adds to the series' own, as airing_this_week does
+        self.changed: dict[
+            int, dict
+        ] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
 
     def episodes(self, sid: int) -> list[dict]:
-        return [{**e, "hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else e
-                for e in episodes(sid) + [e for e in self.added if e["seriesId"] == sid]]
+        return [
+            {**e, "hasFile": True, "episodeFileId": self.files[e["id"]]}
+            if e["id"] in self.files
+            else e
+            for e in episodes(sid) + [e for e in self.added if e["seriesId"] == sid]
+        ]
 
     def series(self, sid: int) -> dict:
-        return {**series(sid, self.episodes(sid)), **self.changed.get(sid, {})}  # its file count follows what was imported
+        return {
+            **series(sid, self.episodes(sid)),
+            **self.changed.get(sid, {}),
+        }  # its file count follows what was imported
 
     @staticmethod
     def file(e: dict) -> dict:
         """An episode's file, its audio tracks and forced subtitles as TRACKS has them, else English and French."""
         audio, forced = TRACKS.get(e["id"], (["eng", "fre"], []))
         name = f"{SERIES[e['seriesId'] - 1][2]} - S01E{e['episodeNumber']:02}.mkv"
-        return {"id": e["episodeFileId"], "seriesId": e["seriesId"], "path": f"/tv/{SERIES[e['seriesId'] - 1][2]}/Season 01/{name}",
-                "relativePath": f"Season 01/{name}", "mediaInfo": {"audioStreams": [{"language": a} for a in audio],
-                                                                   "subtitleStreams": [{"language": f, "forced": True} for f in forced]}}
+        return {
+            "id": e["episodeFileId"],
+            "seriesId": e["seriesId"],
+            "path": f"/tv/{SERIES[e['seriesId'] - 1][2]}/Season 01/{name}",
+            "relativePath": f"Season 01/{name}",
+            "mediaInfo": {
+                "audioStreams": [{"language": a} for a in audio],
+                "subtitleStreams": [{"language": f, "forced": True} for f in forced],
+            },
+        }
 
     def seen(self, path: str) -> Path:
         return self.downloads / path.removeprefix(f"{SONARR_DOWNLOADS}/")
 
-    def request(self, method: str, url: str, params=None, json=None, headers=None, data=None, auth=None, **_):
+    def request(
+        self,
+        method: str,
+        url: str,
+        params=None,
+        json=None,
+        headers=None,
+        data=None,
+        auth=None,
+        **_,
+    ):
         """requests.Session.request, as requests.get and requests.post call it (method and url by keyword); the
         offsite WebDAV folder answers on the same network."""
         if url.startswith(TMDB_WATCH):
@@ -154,12 +247,19 @@ class FakeSonarr:
             return response(url, {}, 201)
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")
-        if (headers or {}).get("X-Api-Key") != SONARR_KEY:  # a masked key sent back by the page is refused, as Sonarr does
+        if (
+            (headers or {}).get("X-Api-Key") != SONARR_KEY
+        ):  # a masked key sent back by the page is refused, as Sonarr does
             return response(url, {"message": "Unauthorized"}, 401)
         parts = urlsplit(url)
         path = parts.path.removeprefix("/api/v5/")
-        params = {**{k: v[0] for k, v in parse_qs(parts.query).items()}, **(params or {})}
-        body = self.answer(method.upper(), path, params, json)  # requests.post asks for "post"
+        params = {
+            **{k: v[0] for k, v in parse_qs(parts.query).items()},
+            **(params or {}),
+        }
+        body = self.answer(
+            method.upper(), path, params, json
+        )  # requests.post asks for "post"
         return response(url, *body) if isinstance(body, tuple) else response(url, body)
 
     def answer(self, method: str, path: str, params: dict, body):
@@ -168,41 +268,82 @@ class FakeSonarr:
             return {"version": "5.0.0.2997"}
         if path == "series":
             found = [self.series(sid) for sid, *_ in SERIES]
-            return [s for s in found if s["tvdbId"] == int(params["tvdbId"])] if "tvdbId" in params else found
+            return (
+                [s for s in found if s["tvdbId"] == int(params["tvdbId"])]
+                if "tvdbId" in params
+                else found
+            )
         if path.startswith("series/"):
             return self.series(int(path.split("/")[1]))
         if path == "episode" and "seriesId" in params:
             found = self.episodes(int(params["seriesId"]))
-            if params.get("includeSubresources") == "episodeFile":  # each file with its picture: what Upgrades reads
-                return [{**e, "episodeFile": {"id": e["episodeFileId"], "mediaInfo": FILE_MEDIA, "dateAdded": NOW.isoformat(),
-                                              "releaseGroup": ""}} if e["hasFile"] else e for e in found]
+            if (
+                params.get("includeSubresources") == "episodeFile"
+            ):  # each file with its picture: what Upgrades reads
+                return [
+                    {
+                        **e,
+                        "episodeFile": {
+                            "id": e["episodeFileId"],
+                            "mediaInfo": FILE_MEDIA,
+                            "dateAdded": NOW.isoformat(),
+                            "releaseGroup": "",
+                        },
+                    }
+                    if e["hasFile"]
+                    else e
+                    for e in found
+                ]
             return found
         if path == "episode":
             ids = {int(i) for i in params.get("episodeIds") or []}
-            return [{**e, "series": self.series(e["seriesId"])} for e in everything if e["id"] in ids]
+            return [
+                {**e, "series": self.series(e["seriesId"])}
+                for e in everything
+                if e["id"] in ids
+            ]
         if path.startswith("episode/"):
             e = next(e for e in everything if e["id"] == int(path.split("/")[1]))
             return {**e, "series": self.series(e["seriesId"])}
-        if path == "calendar":  # what aired from start to end: the sync's list of new episodes
+        if (
+            path == "calendar"
+        ):  # what aired from start to end: the sync's list of new episodes
             start, end = (datetime.fromisoformat(params[k]) for k in ("start", "end"))
-            return [{**e, "series": self.series(e["seriesId"])} for e in everything
-                    if start <= datetime.fromisoformat(e["airDateUtc"]) <= end]
+            return [
+                {**e, "series": self.series(e["seriesId"])}
+                for e in everything
+                if start <= datetime.fromisoformat(e["airDateUtc"]) <= end
+            ]
         if path == "manualimport":  # the videos in the folder asked for
             folder = params.get("folder") or ""
-            return [{"path": f"{folder}/{f.name}", "quality": {"quality": {"name": "WEBDL-1080p"}},
-                     "languages": [{"id": 1, "name": "English"}], "rejections": []}
-                    for f in sorted(self.seen(folder).glob("*.mkv"))]
+            return [
+                {
+                    "path": f"{folder}/{f.name}",
+                    "quality": {"quality": {"name": "WEBDL-1080p"}},
+                    "languages": [{"id": 1, "name": "English"}],
+                    "rejections": [],
+                }
+                for f in sorted(self.seen(folder).glob("*.mkv"))
+            ]
         if path == "episodefile" and "seriesId" in params:
-            return [self.file(e) for e in self.episodes(int(params["seriesId"])) if e["hasFile"]]
+            return [
+                self.file(e)
+                for e in self.episodes(int(params["seriesId"]))
+                if e["hasFile"]
+            ]
         if path in ("episodefile", "language"):
             return []
         if path == "rootfolder":
             return [{"path": "/tv"}]
         if path == "command" and method == "POST":
             self.imports.append(body)
-            for file in body.get("files") or []:  # ManualImport, importMode move: the video leaves for the library
+            for file in (
+                body.get("files") or []
+            ):  # ManualImport, importMode move: the video leaves for the library
                 self.seen(file["path"]).unlink()
-                self.files.update(dict.fromkeys(file["episodeIds"], 9000 + len(self.imports)))
+                self.files.update(
+                    dict.fromkeys(file["episodeIds"], 9000 + len(self.imports))
+                )
             return {"id": len(self.imports), "status": "completed"}
         if path.startswith("command/"):
             return {"id": int(path.split("/")[1]), "status": "completed"}
@@ -220,12 +361,26 @@ def airing_this_week(sonarr: FakeSonarr) -> None:
         airing(sonarr, *row)
 
 
-def airing(sonarr: FakeSonarr, sid: int, n: int, days: int, finale: str | None = None) -> None:
+def airing(
+    sonarr: FakeSonarr, sid: int, n: int, days: int, finale: str | None = None
+) -> None:
     """One more episode of a series' first season, airing that many days from now."""
     aired = NOW + timedelta(days=days)
-    sonarr.added.append({"id": sid * 1000 + n, "seriesId": sid, "seasonNumber": 1, "episodeNumber": n, "title": f"Episode {n}",
-                         "airDateUtc": aired.isoformat().replace("+00:00", "Z"), "airDate": aired.date().isoformat(),
-                         "hasFile": False, "monitored": True, "episodeFileId": 0, **({"finaleType": finale} if finale else {})})
+    sonarr.added.append(
+        {
+            "id": sid * 1000 + n,
+            "seriesId": sid,
+            "seasonNumber": 1,
+            "episodeNumber": n,
+            "title": f"Episode {n}",
+            "airDateUtc": aired.isoformat().replace("+00:00", "Z"),
+            "airDate": aired.date().isoformat(),
+            "hasFile": False,
+            "monitored": True,
+            "episodeFileId": 0,
+            **({"finaleType": finale} if finale else {}),
+        }
+    )
 
 
 class FakeUnshackle:
@@ -236,12 +391,22 @@ class FakeUnshackle:
         self.sessions: dict[str, dict] = {}
         self.answers: list[str] = []
         self.maintenance: list[str] = []  # the maintenance actions asked for, in order
-        self.draining: dict[str, int] = {}  # what a drain before a restart finds running: {"downloading": 1}
+        self.draining: dict[
+            str, int
+        ] = {}  # what a drain before a restart finds running: {"downloading": 1}
         self.unsearchable: set[str] = set()  # services whose search finds nothing
-        self.described: list[dict] | None = []  # the devices serve describes (GET /api/cdm/devices)
-        self.tested: list[str] = []  # the devices serve was asked to test, then to reprovision, in order
-        self.remotes: list[str] = []  # its remote_services: a listing through one may wait on a login
-        self.logins: list[dict] = []  # remote logins waiting on the person: a listing waits until each prompt is answered
+        self.described: (
+            list[dict] | None
+        ) = []  # the devices serve describes (GET /api/cdm/devices)
+        self.tested: list[
+            str
+        ] = []  # the devices serve was asked to test, then to reprovision, in order
+        self.remotes: list[
+            str
+        ] = []  # its remote_services: a listing through one may wait on a login
+        self.logins: list[
+            dict
+        ] = []  # remote logins waiting on the person: a listing waits until each prompt is answered
 
     def call(self, method: str, path: str, secret: str | None = None, **kwargs):
         """Unshackle.call, set on the class: its own self is not passed."""
@@ -252,57 +417,153 @@ class FakeUnshackle:
         if (method, path) == ("GET", "/api/services"):
             return {"services": SERVICES}
         if (method, path) == ("GET", "/api/config"):
-            return {"config": {"dl": {}, "cdm": {}, **({"remote_services": self.remotes} if self.remotes else {})}}
+            return {
+                "config": {
+                    "dl": {},
+                    "cdm": {},
+                    **({"remote_services": self.remotes} if self.remotes else {}),
+                }
+            }
         if (method, path) == ("GET", "/api/env/check"):
-            return {"checks": [{"name": "ffmpeg", "installed": True, "required": True}, {"name": "dovi_tool", "installed": False, "required": False}]}
+            return {
+                "checks": [
+                    {"name": "ffmpeg", "installed": True, "required": True},
+                    {"name": "dovi_tool", "installed": False, "required": False},
+                ]
+            }
         if key == "dashboard" and secret == DASHBOARD_KEY:
-            return {"status": {"errors": {"DSNP": {"401": 3}}}, "sessions": {"sessions": []}, "drain": {"jobs": self.draining},
-                    "logs": {"records": [{"ts": NOW.timestamp(), "level": "INFO", "logger": "unshackle.serve", "msg": "GET /api/download/jobs 200"}]},
-                    }[rest] if method != "DELETE" else {}
-        if method == "POST" and key == "maintenance" or path == "/api/download/jobs/clear-finished":
+            return (
+                {
+                    "status": {"errors": {"DSNP": {"401": 3}}},
+                    "sessions": {"sessions": []},
+                    "drain": {"jobs": self.draining},
+                    "logs": {
+                        "records": [
+                            {
+                                "ts": NOW.timestamp(),
+                                "level": "INFO",
+                                "logger": "unshackle.serve",
+                                "msg": "GET /api/download/jobs 200",
+                            }
+                        ]
+                    },
+                }[rest]
+                if method != "DELETE"
+                else {}
+            )
+        if (
+            method == "POST"
+            and key == "maintenance"
+            or path == "/api/download/jobs/clear-finished"
+        ):
             self.maintenance.append(rest.removeprefix("jobs/"))
             return {"freed_bytes": FREED} if rest == "clear-temp" else {}
         if (method, path) == ("GET", "/api/remote/logins"):
             return {"logins": self.logins}
-        if method == "POST" and key == "remote" and rest.startswith("logins/") and rest.endswith("/input"):
-            login = next((lg for lg in self.logins if lg["id"] == rest.split("/")[1]), None)
+        if (
+            method == "POST"
+            and key == "remote"
+            and rest.startswith("logins/")
+            and rest.endswith("/input")
+        ):
+            login = next(
+                (lg for lg in self.logins if lg["id"] == rest.split("/")[1]), None
+            )
             if login is None:
                 raise self.error(404, "no such login")
             self.answers.append(body.get("response"))
             login["prompt"] = None
             return {}
-        if (method, path) == ("GET", "/api/cdm/devices") and self.described is not None:  # None: an Unshackle without the route
+        if (method, path) == (
+            "GET",
+            "/api/cdm/devices",
+        ) and self.described is not None:  # None: an Unshackle without the route
             return {"devices": self.described}
         if (method, path) == ("POST", "/api/cdm/devices/test"):
             self.tested.append(body["name"])
             if body["name"] == REVOKED:
-                return {"ok": False, "revoked": True, "error": "The device is revoked: the licence server refused it", "keys": 0}
+                return {
+                    "ok": False,
+                    "revoked": True,
+                    "error": "The device is revoked: the licence server refused it",
+                    "keys": 0,
+                }
             return {"ok": True, "revoked": False, "error": None, "keys": KEYS}
         if (method, path) == ("POST", "/api/cdm/devices/reprovision"):
             self.tested.append(f"reprovision {body['name']}")
             return {"backup": f"{body['name']}.prd.bak"}
-        if (method, path) == ("POST", "/api/search") and body.get("service") in self.unsearchable:
+        if (method, path) == ("POST", "/api/search") and body.get(
+            "service"
+        ) in self.unsearchable:
             return {"results": []}
         if (method, path) == ("POST", "/api/search"):
-            return {"results": [{"id": url.rsplit("/", 1)[1], "title": title, "url": url, "type": "series"}
-                                for _, _, title, url, _ in SERIES if body.get("query", "").lower() in title.lower()]}
+            return {
+                "results": [
+                    {
+                        "id": url.rsplit("/", 1)[1],
+                        "title": title,
+                        "url": url,
+                        "type": "series",
+                    }
+                    for _, _, title, url, _ in SERIES
+                    if body.get("query", "").lower() in title.lower()
+                ]
+            }
         if (method, path) == ("POST", "/api/list-titles"):
             end = time.monotonic() + 10
-            while any(lg.get("prompt") for lg in self.logins) and time.monotonic() < end:  # the remote's login, then the listing
+            while (
+                any(lg.get("prompt") for lg in self.logins) and time.monotonic() < end
+            ):  # the remote's login, then the listing
                 time.sleep(0.05)
-            title, season = next(((t, s) for _, _, t, url, s in SERIES if body.get("title_id") in (url, url.rsplit("/", 1)[1])),
-                                 (None, None))
+            title, season = next(
+                (
+                    (t, s)
+                    for _, _, t, url, s in SERIES
+                    if body.get("title_id") in (url, url.rsplit("/", 1)[1])
+                ),
+                (None, None),
+            )
             if title is None:
                 raise self.error(404, "no such title")
-            return {"titles": [{"type": "episode", "season": season, "number": n, "name": f"Episode {n}", "series_title": title}
-                               for n, days in enumerate(AIRED_DAYS_AGO, 1) if days > 0]}
-        if (method, path) == ("POST", "/api/list-tracks"):  # each episode asked, named by its number on the service
-            return {"episodes": [{"title": {"season": int(key[1:3]), "number": int(key[4:6])}, "video": SERVICE_VIDEO,
-                                  "audio": [{"language": "en"}], "subtitles": [{"language": "en"}]} for key in body.get("wanted") or []]}
+            return {
+                "titles": [
+                    {
+                        "type": "episode",
+                        "season": season,
+                        "number": n,
+                        "name": f"Episode {n}",
+                        "series_title": title,
+                    }
+                    for n, days in enumerate(AIRED_DAYS_AGO, 1)
+                    if days > 0
+                ]
+            }
+        if (method, path) == (
+            "POST",
+            "/api/list-tracks",
+        ):  # each episode asked, named by its number on the service
+            return {
+                "episodes": [
+                    {
+                        "title": {"season": int(key[1:3]), "number": int(key[4:6])},
+                        "video": SERVICE_VIDEO,
+                        "audio": [{"language": "en"}],
+                        "subtitles": [{"language": "en"}],
+                    }
+                    for key in body.get("wanted") or []
+                ]
+            }
         if (method, path) == ("POST", "/api/download"):
             job_id = uuid.uuid4().hex
-            self.jobs[job_id] = {"job_id": job_id, "status": "downloading", "progress": 10.0, "service": body.get("service"),
-                                 "current_title": "Harbor Lights", "input_prompt": JOB_PROMPT, "wanted": body.get("wanted")}
+            self.jobs[job_id] = {
+                "job_id": job_id,
+                "status": "downloading",
+                "progress": 10.0,
+                "service": body.get("service"),
+                "current_title": "Harbor Lights",
+                "input_prompt": JOB_PROMPT,
+                "wanted": body.get("wanted"),
+            }
             return {"job_id": job_id}
         if (method, path) == ("GET", "/api/download/jobs"):
             return {"jobs": list(self.jobs.values())}
@@ -310,7 +571,10 @@ class FakeUnshackle:
             return self.job(method, rest.removeprefix("jobs/"), body)
         if (method, path) == ("POST", "/api/session/create"):
             session_id = uuid.uuid4().hex
-            self.sessions[session_id] = {"prompt": SIGN_IN_PROMPT, "authentication": {"state": "waiting", "method": "credentials"}}
+            self.sessions[session_id] = {
+                "prompt": SIGN_IN_PROMPT,
+                "authentication": {"state": "waiting", "method": "credentials"},
+            }
             return {"session_id": session_id}
         if key == "session" and rest.split("/")[0] in self.sessions:
             return self.session(method, rest, body)
@@ -335,7 +599,9 @@ class FakeUnshackle:
             return {}
         if method == "POST":
             self.answers.append(body.get("response"))
-            self.sessions[session_id] = {"authentication": {"state": "authenticated", "method": "credentials"}}
+            self.sessions[session_id] = {
+                "authentication": {"state": "authenticated", "method": "credentials"}
+            }
         return self.sessions[session_id]
 
     @staticmethod
@@ -345,8 +611,14 @@ class FakeUnshackle:
         return e
 
 
-CONNECTIONS = {"sonarr_url": SONARR_URL, "sonarr_api_key": SONARR_KEY, "sonarr_downloads": SONARR_DOWNLOADS,
-               "unshackle_mode": "remote", "unshackle_url": UNSHACKLE_URL, "unshackle_api_key": UNSHACKLE_KEY}
+CONNECTIONS = {
+    "sonarr_url": SONARR_URL,
+    "sonarr_api_key": SONARR_KEY,
+    "sonarr_downloads": SONARR_DOWNLOADS,
+    "unshackle_mode": "remote",
+    "unshackle_url": UNSHACKLE_URL,
+    "unshackle_api_key": UNSHACKLE_KEY,
+}
 
 
 def connections(server) -> dict:
@@ -362,12 +634,27 @@ def jobs_for(server, episode: str) -> list[dict]:
 def configured(data: Path) -> dict:
     """An install set up with the fakes: Harbor Lights managed on ATVP since 60 days."""
     return {
-        "settings": {"sonarr_url": SONARR_URL, "sonarr_api_key": SONARR_KEY, "sonarr_downloads": SONARR_DOWNLOADS,
-                     "unshackle_mode": "remote", "unshackle_url": UNSHACKLE_URL, "unshackle_api_key": UNSHACKLE_KEY,
-                     "downloads": str(data / "downloads"), "cookies_dir": str(data / "cookies"),
-                     "unshackle_config_dir": str(data / "unshackle"), "timezone": "UTC", "country": "US"},
-        "series": {900001: {"service": "ATVP", "title": SERIES[0][3], "file_name": "Harbor Lights",
-                            "since": (NOW - timedelta(days=60)).isoformat()}},
+        "settings": {
+            "sonarr_url": SONARR_URL,
+            "sonarr_api_key": SONARR_KEY,
+            "sonarr_downloads": SONARR_DOWNLOADS,
+            "unshackle_mode": "remote",
+            "unshackle_url": UNSHACKLE_URL,
+            "unshackle_api_key": UNSHACKLE_KEY,
+            "downloads": str(data / "downloads"),
+            "cookies_dir": str(data / "cookies"),
+            "unshackle_config_dir": str(data / "unshackle"),
+            "timezone": "UTC",
+            "country": "US",
+        },
+        "series": {
+            900001: {
+                "service": "ATVP",
+                "title": SERIES[0][3],
+                "file_name": "Harbor Lights",
+                "since": (NOW - timedelta(days=60)).isoformat(),
+            }
+        },
     }
 
 
@@ -388,7 +675,15 @@ def with_files(route: Route) -> None:
     and never the episode's own id, so a page that sent episode ids for file ids fails."""
     answer = route.fetch()
     found = answer.json()
-    route.fulfill(response=answer, json={**found, "items": [{"episodeFileId": i["episodeId"] + 500, **i} for i in found["items"]]})
+    route.fulfill(
+        response=answer,
+        json={
+            **found,
+            "items": [
+                {"episodeFileId": i["episodeId"] + 500, **i} for i in found["items"]
+            ],
+        },
+    )
 
 
 def checked(server, page: Page) -> dict:
@@ -396,7 +691,13 @@ def checked(server, page: Page) -> dict:
     server.web.UPGRADE_PAUSE = 0
     r = page.request.post(f"{server.url}/api/upgrades/check", headers=HEADERS)
     assert r.ok, r.text()
-    wait_until(lambda: upgrades(server, page)["checked"] and not upgrades(server, page)["scan"]["running"], 15)
+    wait_until(
+        lambda: (
+            upgrades(server, page)["checked"]
+            and not upgrades(server, page)["scan"]["running"]
+        ),
+        15,
+    )
     return upgrades(server, page)
 
 
@@ -406,77 +707,179 @@ def tooled(server) -> None:
     (server.data / "unshackle" / "unshackle.yaml").write_text(UNSHACKLE_YAML)
     (server.data / "cache" / "ATVP").mkdir(parents=True, exist_ok=True)
     server.web.sonarr_sync.SETTINGS["cache_dir"] = str(server.data / "cache")
-    server.unshackle.jobs["0f1e2d3c4b5a"] = {"job_id": "0f1e2d3c4b5a", "status": "downloading", "progress": 64.0, "service": "ATVP",
-                                            "current_title": "Harbor Lights S01E03", "wanted": ["S01E03"]}
+    server.unshackle.jobs["0f1e2d3c4b5a"] = {
+        "job_id": "0f1e2d3c4b5a",
+        "status": "downloading",
+        "progress": 64.0,
+        "service": "ATVP",
+        "current_title": "Harbor Lights S01E03",
+        "wanted": ["S01E03"],
+    }
 
 
 def device_file(kind: str, level: int = 3) -> bytes:
     """A device file as cdm.add checks it: its magic, then (a .wvd) its version, type (Android) and security level."""
-    return b"WVD\x02\x02" + bytes([level]) + b"\0" * 64 if kind == "Widevine" else b"PRD\x03" + b"\0" * 64
+    return (
+        b"WVD\x02\x02" + bytes([level]) + b"\0" * 64
+        if kind == "Widevine"
+        else b"PRD\x03" + b"\0" * 64
+    )
 
 
 def devised(server) -> None:
     """The Devices screen's install: unshackle.yaml's cdm: section, a .wvd and a .prd, each described by serve."""
     folder = server.data / "unshackle"
     (folder / "unshackle.yaml").write_text(DEVICES_YAML)
-    for sub, name, kind, suffix in (("WVDs", WIDEVINE, "Widevine", ".wvd"), ("PRDs", PLAYREADY, "PlayReady", ".prd")):
+    for sub, name, kind, suffix in (
+        ("WVDs", WIDEVINE, "Widevine", ".wvd"),
+        ("PRDs", PLAYREADY, "PlayReady", ".prd"),
+    ):
         (folder / sub).mkdir(parents=True, exist_ok=True)
         (folder / sub / f"{name}{suffix}").write_bytes(device_file(kind))
     server.unshackle.described = [
-        {"kind": "widevine", "name": WIDEVINE, "company": "Google", "model": "Pixel 6", "system_id": 22590, "level": "L3"},
-        {"kind": "playready", "name": PLAYREADY, "company": "Hisense", "model": "Smart TV", "level": "SL2000",
-         "expires": (NOW + timedelta(days=90)).isoformat(), "reprovisionable": True}]
+        {
+            "kind": "widevine",
+            "name": WIDEVINE,
+            "company": "Google",
+            "model": "Pixel 6",
+            "system_id": 22590,
+            "level": "L3",
+        },
+        {
+            "kind": "playready",
+            "name": PLAYREADY,
+            "company": "Hisense",
+            "model": "Smart TV",
+            "level": "SL2000",
+            "expires": (NOW + timedelta(days=90)).isoformat(),
+            "reprovisionable": True,
+        },
+    ]
 
 
 def offsite(page, server, **settings):
     """POST /api/backup/offsite as the Backups screen sends it: the fake WebDAV folder, with the password."""
-    where = {"backup_remote": "webdav", "backup_remote_url": DAV_URL, "backup_remote_user": DAV_USER,
-             "backup_remote_secret": DAV_PASSWORD, "backup_passphrase": "a long beta passphrase", **settings}
-    return page.request.post(f"{server.url}/api/backup/offsite", data={"password": PASSWORD, "settings": where}, headers=HEADERS)
+    where = {
+        "backup_remote": "webdav",
+        "backup_remote_url": DAV_URL,
+        "backup_remote_user": DAV_USER,
+        "backup_remote_secret": DAV_PASSWORD,
+        "backup_passphrase": "a long beta passphrase",
+        **settings,
+    }
+    return page.request.post(
+        f"{server.url}/api/backup/offsite",
+        data={"password": PASSWORD, "settings": where},
+        headers=HEADERS,
+    )
 
 
-DROPPED_BY_THE_SERVER = {("settings", "unshackle_temp_dir")}  # check_settings drops it on every save (web.py)
+DROPPED_BY_THE_SERVER = {
+    ("settings", "unshackle_temp_dir")
+}  # check_settings drops it on every save (web.py)
 
 
 def rich(data: Path) -> dict:
     """A config.yaml with a key in every unit the UI saves, the secrets the browser never gets among them."""
     config = configured(data)
-    config["settings"].update({
-        "sonarr_public_url": "https://sonarr.example.com", "tmdb_api_key": "tmdb-secret", "sync_every_hours": 3,
-        "auto_days": 21, "leftovers_days": 7, "history_keep": 200, "backup_every_days": 1, "backup_keep": 9,
-        "backup_remote": "webdav", "backup_remote_url": "https://dav.example.com/backups", "backup_remote_user": "beta",
-        "backup_remote_secret": "dav-secret", "backup_passphrase": "backup-secret", "audio_accept": "en, fr",
-        "download_from": "01:00", "download_to": "07:00", "spoiler_free": True, "unshackle_temp_dir": "/tmp/unshackle",
-        "sonarrs": [{"name": "sonarr-4k", "url": "http://sonarr-4k.test:8989", "api_key": "sonarr-4k-key", "downloads": "/downloads-4k",
-                     "quality_ladder": "1080p", "download_only": None, "library_sonarr_root": "", "library_local_root": ""}],
-    })
+    config["settings"].update(
+        {
+            "sonarr_public_url": "https://sonarr.example.com",
+            "tmdb_api_key": "tmdb-secret",
+            "sync_every_hours": 3,
+            "auto_days": 21,
+            "leftovers_days": 7,
+            "history_keep": 200,
+            "backup_every_days": 1,
+            "backup_keep": 9,
+            "backup_remote": "webdav",
+            "backup_remote_url": "https://dav.example.com/backups",
+            "backup_remote_user": "beta",
+            "backup_remote_secret": "dav-secret",
+            "backup_passphrase": "backup-secret",
+            "audio_accept": "en, fr",
+            "download_from": "01:00",
+            "download_to": "07:00",
+            "spoiler_free": True,
+            "unshackle_temp_dir": "/tmp/unshackle",
+            "sonarrs": [
+                {
+                    "name": "sonarr-4k",
+                    "url": "http://sonarr-4k.test:8989",
+                    "api_key": "sonarr-4k-key",
+                    "downloads": "/downloads-4k",
+                    "quality_ladder": "1080p",
+                    "download_only": None,
+                    "library_sonarr_root": "",
+                    "library_local_root": "",
+                }
+            ],
+        }
+    )
     # release_day: -14 (two weeks before airing) to 1 (the day after), as PUT /api/config checks it; the proxy's password
     # reaches the browser masked
-    config["series"][900001].update({"season_offset": 1, "season_offset_from": 2, "release_day": -2, "release_time": "21:00",
-                                     "parts": 2, "options": {"--quality": "2160", "--proxy": "http://user:secret@proxy.example.com:8080"},
-                                     "spoiler_free": False, "fallback": {"service": "DSNP", "title": "https://disneyplus.com/series/harbor-lights"},
-                                     "season_pages": {2: {"url": "https://tv.apple.com/show/harbor-lights-season-2"}}, "audio_accept": "en, fr",
-                                     "ladder": "1080p", "sonarrs": {"sonarr-4k": {"options": {"--quality": "720"}}}})
-    config.update({"defaults": {"--quality": "1080", "--sub-format": "srt"},
-                   "service_defaults": {"ATVP": {"service_options": {"--region": "us"}}},
-                   "notifications": {"targets": [{"url": "ntfys://ntfy.sh/beta-topic", "levels": ["error"]}],
-                                     "quiet": {"from": "23:00", "to": "07:30"}},
-                   "tmdb_countries": ["US", "FR"], "hidden_series": [900002]})
+    config["series"][900001].update(
+        {
+            "season_offset": 1,
+            "season_offset_from": 2,
+            "release_day": -2,
+            "release_time": "21:00",
+            "parts": 2,
+            "options": {
+                "--quality": "2160",
+                "--proxy": "http://user:secret@proxy.example.com:8080",
+            },
+            "spoiler_free": False,
+            "fallback": {
+                "service": "DSNP",
+                "title": "https://disneyplus.com/series/harbor-lights",
+            },
+            "season_pages": {
+                2: {"url": "https://tv.apple.com/show/harbor-lights-season-2"}
+            },
+            "audio_accept": "en, fr",
+            "ladder": "1080p",
+            "sonarrs": {"sonarr-4k": {"options": {"--quality": "720"}}},
+        }
+    )
+    config.update(
+        {
+            "defaults": {"--quality": "1080", "--sub-format": "srt"},
+            "service_defaults": {"ATVP": {"service_options": {"--region": "us"}}},
+            "notifications": {
+                "targets": [{"url": "ntfys://ntfy.sh/beta-topic", "levels": ["error"]}],
+                "quiet": {"from": "23:00", "to": "07:30"},
+            },
+            "tmdb_countries": ["US", "FR"],
+            "hidden_series": [900002],
+        }
+    )
     return config
 
 
 def leaves(value, path=()) -> dict:
     """Every leaf of a config, by its path of keys."""
     if isinstance(value, dict):
-        return {p: v for k, child in value.items() for p, v in leaves(child, (*path, k)).items()}
+        return {
+            p: v
+            for k, child in value.items()
+            for p, v in leaves(child, (*path, k)).items()
+        }
     return {path: value}
 
 
-SEEDED = NOW - timedelta(hours=2)  # the seeded runs are of today: a run that ends clears away those over 60 days old
+SEEDED = NOW - timedelta(
+    hours=2
+)  # the seeded runs are of today: a run that ends clears away those over 60 days old
 FAILED_RUN = f"{SEEDED:%Y%m%d-%H%M%S}-000000-900001-S01E03"  # the sync leaves S01E03: it aired over auto_days (14) ago
-OVERWRITTEN, OVERWRITING = "Video  40%", "Video 100%"  # a progress line written over itself after a bare \r
-FAILED_LOG = (f"{OVERWRITTEN}\r{OVERWRITING}\r\n\x1b[31m  ERROR : session expired\x1b[0m\r\n"
-              "\x1b[31m\u2717 Download failed: session expired\x1b[0m\r\n")
+OVERWRITTEN, OVERWRITING = (
+    "Video  40%",
+    "Video 100%",
+)  # a progress line written over itself after a bare \r
+FAILED_LOG = (
+    f"{OVERWRITTEN}\r{OVERWRITING}\r\n\x1b[31m  ERROR : session expired\x1b[0m\r\n"
+    "\x1b[31m\u2717 Download failed: session expired\x1b[0m\r\n"
+)
 WAITING_TO_IMPORT = "unshackle-900001-S01E02"
 WAITING_TO_DELETE = "unshackle-900001-S01E01"
 
@@ -487,24 +890,64 @@ def seed_downloads(data: Path) -> None:
     runs = data / "runs"
     runs.mkdir(exist_ok=True)
     started = SEEDED
-    (runs / f"{FAILED_RUN}.json").write_text(json.dumps({
-        "id": FAILED_RUN, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": "S01E03", "service": "ATVP", "kind": "auto",
-        "started": started.isoformat(), "ended": (started + timedelta(minutes=1)).isoformat(), "outcome": "failed",
-        "episodeId": 1003, "step": "done", "tracks": [], "cause": "session expired", "detail": "", "attempts": 1}))
+    (runs / f"{FAILED_RUN}.json").write_text(
+        json.dumps(
+            {
+                "id": FAILED_RUN,
+                "series": "Harbor Lights",
+                "tvdbId": 900001,
+                "sxxeyy": "S01E03",
+                "service": "ATVP",
+                "kind": "auto",
+                "started": started.isoformat(),
+                "ended": (started + timedelta(minutes=1)).isoformat(),
+                "outcome": "failed",
+                "episodeId": 1003,
+                "step": "done",
+                "tracks": [],
+                "cause": "session expired",
+                "detail": "",
+                "attempts": 1,
+            }
+        )
+    )
     (runs / f"{FAILED_RUN}.log").write_text(FAILED_LOG)
     for n, folder in enumerate((WAITING_TO_IMPORT, WAITING_TO_DELETE), 1):
         kept = f"{started:%Y%m%d-%H%M%S}-00000{n}-900001-{folder[-6:]}"
-        (runs / f"{kept}.json").write_text(json.dumps({
-            "id": kept, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": folder[-6:], "service": "ATVP", "kind": "auto",
-            "started": started.isoformat(), "ended": (started + timedelta(minutes=n)).isoformat(), "outcome": "kept",
-            "step": "done", "tracks": [], "cause": "Download only: not imported", "detail": "", "attempts": 1}))
+        (runs / f"{kept}.json").write_text(
+            json.dumps(
+                {
+                    "id": kept,
+                    "series": "Harbor Lights",
+                    "tvdbId": 900001,
+                    "sxxeyy": folder[-6:],
+                    "service": "ATVP",
+                    "kind": "auto",
+                    "started": started.isoformat(),
+                    "ended": (started + timedelta(minutes=n)).isoformat(),
+                    "outcome": "kept",
+                    "step": "done",
+                    "tracks": [],
+                    "cause": "Download only: not imported",
+                    "detail": "",
+                    "attempts": 1,
+                }
+            )
+        )
         waiting = data / "downloads" / folder
         waiting.mkdir(parents=True)
-        (waiting / f"Harbor.Lights.{folder[-6:]}.1080p.WEB-DL.mkv").write_bytes(bytes(4096))
+        (waiting / f"Harbor.Lights.{folder[-6:]}.1080p.WEB-DL.mkv").write_bytes(
+            bytes(4096)
+        )
 
 
-HISTORY = [("S01E01", "ATVP", 0, 4, "downloaded"), ("S01E02", "ATVP", 1, 6, "downloaded"), ("S01E03", "DSNP", 1, 2, "failed"),
-           ("S01E04", "ATVP", 20, 10, "downloaded"), ("S01E05", "ATVP", 50, 3, "downloaded")]  # (episode, service, days ago, minutes, outcome)
+HISTORY = [
+    ("S01E01", "ATVP", 0, 4, "downloaded"),
+    ("S01E02", "ATVP", 1, 6, "downloaded"),
+    ("S01E03", "DSNP", 1, 2, "failed"),
+    ("S01E04", "ATVP", 20, 10, "downloaded"),
+    ("S01E05", "ATVP", 50, 3, "downloaded"),
+]  # (episode, service, days ago, minutes, outcome)
 
 
 def seed_history(data: Path) -> None:
@@ -514,20 +957,49 @@ def seed_history(data: Path) -> None:
     for n, (episode, service, days, minutes, outcome) in enumerate(HISTORY):
         started = SEEDED - timedelta(days=days)
         run = f"{started:%Y%m%d-%H%M%S}-00010{n}-900001-{episode}"
-        (runs / f"{run}.json").write_text(json.dumps({
-            "id": run, "series": "Harbor Lights", "tvdbId": 900001, "sxxeyy": episode, "service": service, "kind": "manual",
-            "started": started.isoformat(), "ended": (started + timedelta(minutes=minutes)).isoformat(), "outcome": outcome,
-            "step": "done", "tracks": [], "cause": "" if outcome == "downloaded" else "session expired", "detail": "", "attempts": 1}))
+        (runs / f"{run}.json").write_text(
+            json.dumps(
+                {
+                    "id": run,
+                    "series": "Harbor Lights",
+                    "tvdbId": 900001,
+                    "sxxeyy": episode,
+                    "service": service,
+                    "kind": "manual",
+                    "started": started.isoformat(),
+                    "ended": (started + timedelta(minutes=minutes)).isoformat(),
+                    "outcome": outcome,
+                    "step": "done",
+                    "tracks": [],
+                    "cause": "" if outcome == "downloaded" else "session expired",
+                    "detail": "",
+                    "attempts": 1,
+                }
+            )
+        )
 
 
 def ask_audio(episode: int = 1003, *, watched: bool = False) -> str:
     """An audio question waiting in the inbox, as sync.py asks it of a file from another source; the answer's key.
     watched: the episode is watched for French, as when the hourly check asks, so the server takes an answer to it."""
     import unshacklarr.sync  # as the test's server loaded it again
-    ep = {"id": episode, "series": {"title": "Harbor Lights", "tvdbId": 900001}, "seasonNumber": 1, "episodeNumber": episode % 1000}
+
+    ep = {
+        "id": episode,
+        "series": {"title": "Harbor Lights", "tvdbId": 900001},
+        "seasonNumber": 1,
+        "episodeNumber": episode % 1000,
+    }
     if watched:
-        unshacklarr.sync.note_upgrade(ep, {"service": "ATVP"}, f"S01E{episode % 1000:02}", "fr")
-    unshacklarr.sync.ask_audio(ep, {"service": "ATVP"}, "fr", {"path": f"/tv/Harbor Lights/S01E0{episode % 1000}.mkv"})
+        unshacklarr.sync.note_upgrade(
+            ep, {"service": "ATVP"}, f"S01E{episode % 1000:02}", "fr"
+        )
+    unshacklarr.sync.ask_audio(
+        ep,
+        {"service": "ATVP"},
+        "fr",
+        {"path": f"/tv/Harbor Lights/S01E0{episode % 1000}.mkv"},
+    )
     return f"audio:{episode}"
 
 
@@ -553,10 +1025,16 @@ def assert_accessible(page: Page) -> None:
     assert results.violations_count == 0, results.generate_report()
 
 
-def on_screen(where: Page | Locator, text: str | re.Pattern, *, exact: bool = False) -> Locator:
+def on_screen(
+    where: Page | Locator, text: str | re.Pattern, *, exact: bool = False
+) -> Locator:
     """Text a person sees: in the open sheet, else in main (or in where, a part of the page), never #live, the screen reader's
     copy, which page.get_by_text also finds and an open sheet holds. Assert an announcement on page.locator("#live")."""
-    page, scope = (where, where.locator("body:not(:has(dialog[open])) main, dialog[open]")) if isinstance(where, Page) else (where.page, where)
+    page, scope = (
+        (where, where.locator("body:not(:has(dialog[open])) main, dialog[open]"))
+        if isinstance(where, Page)
+        else (where.page, where)
+    )
     return scope.get_by_text(text, exact=exact).and_(page.locator(":not(#live)"))
 
 

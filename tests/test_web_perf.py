@@ -34,10 +34,14 @@ def test_executor_scales_worker_count_with_cpus(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_busy(tmp_path, monkeypatch):
+def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_busy(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
     web.write_config({"settings": {"country": "AU"}, "auth": {}, "series": {}})
-    web.PROVIDERS_CACHE.write_text(json.dumps({"AU": {"checked": "2099-01-01T00:00:00+00:00", "logos": {}}}))
+    web.PROVIDERS_CACHE.write_text(
+        json.dumps({"AU": {"checked": "2099-01-01T00:00:00+00:00", "logos": {}}})
+    )
     web.tmdb_key = lambda: "fake-key"
     web.service_domains = lambda: {}
     web.UNSHACKLE.logins = lambda: []
@@ -48,7 +52,12 @@ def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_bu
     def slow_tmdb(tid):
         calls.append(tid)
         time.sleep(0.25)
-        return {"name": f"Net{tid}", "logo": None, "network_country": "US", "providers": {"AU": []}}
+        return {
+            "name": f"Net{tid}",
+            "logo": None,
+            "network_country": "US",
+            "providers": {"AU": []},
+        }
 
     monkeypatch.setattr(web, "tmdb_network", slow_tmdb)
 
@@ -70,26 +79,45 @@ def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_bu
             port = site._server.sockets[0].getsockname()[1]
             base = f"http://127.0.0.1:{port}"
             try:
-                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=30)) as sess:
+                async with aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(limit=30)
+                ) as sess:
+
                     async def timed(path, delay=0.0):
                         if delay:
                             await asyncio.sleep(delay)
                         t0 = time.perf_counter()
                         async with sess.get(base + path) as resp:
                             body = await resp.json()
-                            return resp.status, round((time.perf_counter() - t0) * 1000, 1), body
+                            return (
+                                resp.status,
+                                round((time.perf_counter() - t0) * 1000, 1),
+                                body,
+                            )
 
                     # Overlapping IDs 10..14 test singleflight deduplication; disjoint IDs test lost-update race.
                     r1, r2, r_busy, r_log = await asyncio.gather(
-                        timed("/api/networks?tmdb=" + ",".join(str(i) for i in range(1, 15)), 0.0),
-                        timed("/api/networks?tmdb=" + ",".join(str(i) for i in range(10, 21)), 0.03),
+                        timed(
+                            "/api/networks?tmdb="
+                            + ",".join(str(i) for i in range(1, 15)),
+                            0.0,
+                        ),
+                        timed(
+                            "/api/networks?tmdb="
+                            + ",".join(str(i) for i in range(10, 21)),
+                            0.03,
+                        ),
                         timed("/api/busy", 0.08),
                         timed("/api/log", 0.10),
                     )
                     assert r1[0] == 200 and r2[0] == 200
                     assert r_busy[0] == 200 and r_log[0] == 200
-                    assert r_busy[1] < 200, f"/api/busy starved on threadpool: {r_busy[1]}ms"
-                    assert r_log[1] < 150, f"/api/log stalled on event loop: {r_log[1]}ms"
+                    assert r_busy[1] < 200, (
+                        f"/api/busy starved on threadpool: {r_busy[1]}ms"
+                    )
+                    assert r_log[1] < 150, (
+                        f"/api/log stalled on event loop: {r_log[1]}ms"
+                    )
             finally:
                 await runner.cleanup()
         finally:
@@ -99,7 +127,9 @@ def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_bu
 
     saved = json.loads(web.NETWORKS_CACHE.read_text())
     expected_ids = {str(i) for i in range(1, 21)}
-    assert set(saved) == expected_ids, f"lost cache entries: missing={expected_ids - set(saved)}"
+    assert set(saved) == expected_ids, (
+        f"lost cache entries: missing={expected_ids - set(saved)}"
+    )
     # Singleflight: each of the 20 IDs should have been queried only once despite overlap on 10..14.
     assert len(calls) == 20, f"expected 20 deduplicated TMDB calls, got {len(calls)}"
 
@@ -120,7 +150,9 @@ def test_networks_persists_lookup_when_request_is_cancelled(tmp_path, monkeypatc
 
         monkeypatch.setattr(web, "tmdb_network", fetch)
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
-            request = asyncio.create_task(web.networks(SimpleNamespace(query={"tmdb": "1"})))
+            request = asyncio.create_task(
+                web.networks(SimpleNamespace(query={"tmdb": "1"}))
+            )
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
                 request.cancel()
@@ -131,11 +163,15 @@ def test_networks_persists_lookup_when_request_is_cancelled(tmp_path, monkeypatc
             await web._network_lookups[loop].inflight[1]
 
     asyncio.run(run())
-    assert web.NETWORKS_CACHE.exists(), "cancelled request lost the completed TMDB lookup"
+    assert web.NETWORKS_CACHE.exists(), (
+        "cancelled request lost the completed TMDB lookup"
+    )
     assert json.loads(web.NETWORKS_CACHE.read_text())["1"]["name"] == "Network"
 
 
-def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, monkeypatch):
+def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
     release = threading.Event()
     lock = threading.Lock()
@@ -162,11 +198,15 @@ def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, m
             lookups = web._network_lookups[loop] = web._NetworkLookups()
             try:
                 await lookups.lookup(1)
-                lookups.inflight.update({i: asyncio.create_task(lookups.lookup(i)) for i in range(2, 201)})
+                lookups.inflight.update(
+                    {i: asyncio.create_task(lookups.lookup(i)) for i in range(2, 201)}
+                )
                 await asyncio.wait_for(saturated.wait(), timeout=5)
             finally:
                 try:
-                    await asyncio.wait_for(cleanup.__aexit__(None, None, None), timeout=1)
+                    await asyncio.wait_for(
+                        cleanup.__aexit__(None, None, None), timeout=1
+                    )
                 finally:
                     release.set()
 
@@ -202,7 +242,9 @@ def test_networks_older_batch_does_not_overwrite_newer_lookup(tmp_path, monkeypa
 
         monkeypatch.setattr(web, "tmdb_network", fetch)
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
-            older = asyncio.create_task(web.networks(SimpleNamespace(query={"tmdb": "1,2"})))
+            older = asyncio.create_task(
+                web.networks(SimpleNamespace(query={"tmdb": "1,2"}))
+            )
             try:
                 await asyncio.wait_for(slow_started.wait(), timeout=5)
                 lookups = web._network_lookups[loop]
@@ -227,9 +269,15 @@ def test_networks_older_batch_does_not_overwrite_newer_lookup(tmp_path, monkeypa
 def test_networks_newer_lookup_survives_in_progress_cache_write(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     names = iter(("Old", "New"))
-    monkeypatch.setattr(web, "tmdb_network", lambda tid: {
-        "name": next(names), "network_country": "US", "providers": {},
-    })
+    monkeypatch.setattr(
+        web,
+        "tmdb_network",
+        lambda tid: {
+            "name": next(names),
+            "network_country": "US",
+            "providers": {},
+        },
+    )
     release = threading.Event()
     write_atomic = web.write_atomic
 
@@ -260,7 +308,9 @@ def test_networks_newer_lookup_survives_in_progress_cache_write(tmp_path, monkey
 
 
 @pytest.mark.parametrize("failure", ["lookup", "cache-write"])
-def test_networks_error_does_not_drop_successful_lookups(tmp_path, monkeypatch, failure):
+def test_networks_error_does_not_drop_successful_lookups(
+    tmp_path, monkeypatch, failure
+):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
     monkeypatch.setattr(web, "brand_logos", lambda country: {})
@@ -273,17 +323,21 @@ def test_networks_error_does_not_drop_successful_lookups(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(web, "tmdb_network", fetch)
     if failure == "cache-write":
+
         def denied(*args):
             raise PermissionError("network cache not writable")
 
         monkeypatch.setattr(web, "write_atomic", denied)
+
     async def run():
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
             return await web.networks(SimpleNamespace(query={"tmdb": "1,2"}))
 
     response = asyncio.run(run())
     assert response.status == 200
-    assert set(json.loads(response.text)) == ({"2"} if failure == "lookup" else {"1", "2"})
+    assert set(json.loads(response.text)) == (
+        {"2"} if failure == "lookup" else {"1", "2"}
+    )
 
 
 def test_networks_cold_batch_starts_eight_lookups_at_once(tmp_path, monkeypatch):
@@ -310,9 +364,13 @@ def test_networks_cold_batch_starts_eight_lookups_at_once(tmp_path, monkeypatch)
         executor = web.configure_executor(None)
         await anext(executor)
         try:
-            pending = asyncio.create_task(web.networks(SimpleNamespace(query={"tmdb": "1,2,3,4,5,6,7,8"})))
+            pending = asyncio.create_task(
+                web.networks(SimpleNamespace(query={"tmdb": "1,2,3,4,5,6,7,8"}))
+            )
             try:
-                assert await asyncio.to_thread(started.wait, 2), "fewer than eight TMDB lookups started"
+                assert await asyncio.to_thread(started.wait, 2), (
+                    "fewer than eight TMDB lookups started"
+                )
             finally:
                 release.set()
                 response = await pending
@@ -328,7 +386,11 @@ def test_networks_coalesces_cold_cache_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
     monkeypatch.setattr(web, "brand_logos", lambda country: {})
     monkeypatch.setattr(web, "service_domains", lambda: {})
-    monkeypatch.setattr(web, "tmdb_network", lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}})
+    monkeypatch.setattr(
+        web,
+        "tmdb_network",
+        lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}},
+    )
     ids = {str(i) for i in range(1, 21)}
     writes = 0
     write_atomic = web.write_atomic
@@ -342,7 +404,9 @@ def test_networks_coalesces_cold_cache_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "write_atomic", count_write)
 
     async def run():
-        response = await web.networks(SimpleNamespace(query={"tmdb": ",".join(sorted(ids))}))
+        response = await web.networks(
+            SimpleNamespace(query={"tmdb": ",".join(sorted(ids))})
+        )
         assert set(json.loads(response.text)) == ids
 
         async def wait_for_cache():
@@ -361,7 +425,11 @@ def test_networks_retries_failed_write_without_another_request(tmp_path, monkeyp
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
     monkeypatch.setattr(web, "brand_logos", lambda country: {})
     monkeypatch.setattr(web, "service_domains", lambda: {})
-    monkeypatch.setattr(web, "tmdb_network", lambda tid: {"name": "Network", "network_country": "US", "providers": {}})
+    monkeypatch.setattr(
+        web,
+        "tmdb_network",
+        lambda tid: {"name": "Network", "network_country": "US", "providers": {}},
+    )
     write_atomic = web.write_atomic
     attempts = 0
 
@@ -394,7 +462,11 @@ def test_networks_retries_cache_merge_after_read_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
     monkeypatch.setattr(web, "brand_logos", lambda country: {})
     monkeypatch.setattr(web, "service_domains", lambda: {})
-    monkeypatch.setattr(web, "tmdb_network", lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}})
+    monkeypatch.setattr(
+        web,
+        "tmdb_network",
+        lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}},
+    )
     path = web.NETWORKS_CACHE
     existing = {"1": {"name": "Existing"}}
     path.write_text(json.dumps(existing))
@@ -415,8 +487,12 @@ def test_networks_retries_cache_merge_after_read_failure(tmp_path, monkeypatch):
         nonlocal readable
         response = await web.networks(SimpleNamespace(query={"tmdb": "2"}))
         assert json.loads(response.text)["2"]["name"] == "Net2"
-        assert await asyncio.to_thread(failed_read.wait, 5), "cache merge never tried to read the file"
-        assert json.loads(read_text(path)) == existing, "failed read wiped existing cache entries"
+        assert await asyncio.to_thread(failed_read.wait, 5), (
+            "cache merge never tried to read the file"
+        )
+        assert json.loads(read_text(path)) == existing, (
+            "failed read wiped existing cache entries"
+        )
         readable = True
 
         response = await web.networks(SimpleNamespace(query={"tmdb": "3"}))
@@ -435,18 +511,31 @@ def test_networks_retries_cache_merge_after_read_failure(tmp_path, monkeypatch):
 def test_suggest_prefers_pending_network_over_disk_cache(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "service_domains", lambda: {"bbc.co.uk": "iP"})
-    link = {"service": "iP", "url": "https://www.bbc.co.uk/iplayer/episodes/show",
-            "country": "GB", "kind": "native", "found_by": "homepage"}
-    web.TMDB_CACHE.write_text(json.dumps({"1": {
-        "countries": web.read_config()["tmdb_countries"],
-        "checked": web.datetime.now(web.timezone.utc).isoformat(),
-        "map": web.SUGGEST_MAP,
-        "links": [link],
-    }}))
+    link = {
+        "service": "iP",
+        "url": "https://www.bbc.co.uk/iplayer/episodes/show",
+        "country": "GB",
+        "kind": "native",
+        "found_by": "homepage",
+    }
+    web.TMDB_CACHE.write_text(
+        json.dumps(
+            {
+                "1": {
+                    "countries": web.read_config()["tmdb_countries"],
+                    "checked": web.datetime.now(web.timezone.utc).isoformat(),
+                    "map": web.SUGGEST_MAP,
+                    "links": [link],
+                }
+            }
+        )
+    )
     web.NETWORKS_CACHE.write_text(json.dumps({"1": {"name": "PBS"}}))
 
     async def run():
-        lookups = web._network_lookups[asyncio.get_running_loop()] = web._NetworkLookups()
+        lookups = web._network_lookups[asyncio.get_running_loop()] = (
+            web._NetworkLookups()
+        )
         lookups.pending["1"] = {"name": "BBC One"}
         return await web.suggest(SimpleNamespace(match_info={"tmdb_id": "1"}, query={}))
 
@@ -459,12 +548,29 @@ def test_runs_live_skips_scanning_completed_history_files(tmp_path, monkeypatch)
     web.sonarr_sync.RUNS_DIR.mkdir(parents=True)
     for i in range(10):
         (web.sonarr_sync.RUNS_DIR / f"20261120-{i:04d}.json").write_text(
-            json.dumps({"id": f"20261120-{i:04d}", "outcome": "downloaded", "ended": "2026-11-20T00:01:00Z"})
+            json.dumps(
+                {
+                    "id": f"20261120-{i:04d}",
+                    "outcome": "downloaded",
+                    "ended": "2026-11-20T00:01:00Z",
+                }
+            )
         )
     (web.sonarr_sync.RUNS_DIR / "20261120-9999.json").write_text(
-        json.dumps({"id": "20261120-9999", "series": "Live Show", "outcome": None, "ended": None})
+        json.dumps(
+            {
+                "id": "20261120-9999",
+                "series": "Live Show",
+                "outcome": None,
+                "ended": None,
+            }
+        )
     )
-    monkeypatch.setattr(web, "cards_on_disk", lambda: pytest.fail("?live=1 must not scan completed history"))
+    monkeypatch.setattr(
+        web,
+        "cards_on_disk",
+        lambda: pytest.fail("?live=1 must not scan completed history"),
+    )
 
     # Idle: returns empty without touching disk.
     web.sonarr_sync.EpisodeRun.active = {}
@@ -474,14 +580,18 @@ def test_runs_live_skips_scanning_completed_history_files(tmp_path, monkeypatch)
 
     # Active + queued: returns both with outcome == "running".
     web.sonarr_sync.EpisodeRun.active = {"20261120-9999": object()}
-    web.sonarr_sync.waiting = {42: {"id": "queued-42", "series": "Queued Show", "outcome": "running"}}
+    web.sonarr_sync.waiting = {
+        42: {"id": "queued-42", "series": "Queued Show", "outcome": "running"}
+    }
     res_live = asyncio.run(web.runs(SimpleNamespace(query={"live": "1"})))
     cards = json.loads(res_live.text)
     assert [c["id"] for c in cards] == ["queued-42", "20261120-9999"]
     assert [c["outcome"] for c in cards] == ["running", "running"]
 
 
-def test_cookie_state_caches_unwritable_files_and_invalidates_on_write(tmp_path, monkeypatch):
+def test_cookie_state_caches_unwritable_files_and_invalidates_on_write(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
     cookies_dir = tmp_path / "Cookies"
     cookies_dir.mkdir(parents=True)
@@ -509,7 +619,9 @@ def test_cookie_state_caches_unwritable_files_and_invalidates_on_write(tmp_path,
     assert walks == 2
 
 
-def test_unwritable_scan_started_before_clear_cannot_repopulate_cache(tmp_path, monkeypatch):
+def test_unwritable_scan_started_before_clear_cannot_repopulate_cache(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
     started, release = threading.Event(), threading.Event()
 
@@ -543,7 +655,15 @@ def test_sonarr_series_caches_briefly_and_invalidates(tmp_path, monkeypatch):
             return None
 
         def json(self):
-            return [{"id": 1, "tvdbId": 100, "title": f"Show v{calls}", "monitored": True, "statistics": {}}]
+            return [
+                {
+                    "id": 1,
+                    "tvdbId": 100,
+                    "title": f"Show v{calls}",
+                    "monitored": True,
+                    "statistics": {},
+                }
+            ]
 
     def fake_get(url, **kwargs):
         nonlocal calls
@@ -570,9 +690,13 @@ def test_sonarr_series_caches_briefly_and_invalidates(tmp_path, monkeypatch):
     assert fourth[0]["title"] == "Show v3"
 
 
-def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_path, monkeypatch):
+def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
-    web.write_config({"settings": {"sonarr_url": "http://sonarr.test", "sonarr_api_key": "old-key"}})
+    web.write_config(
+        {"settings": {"sonarr_url": "http://sonarr.test", "sonarr_api_key": "old-key"}}
+    )
     web.read_config()  # Load the initial stamp before editing the file by hand.
     started, release = threading.Event(), threading.Event()
     old_calls = 0
@@ -598,7 +722,9 @@ def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_pa
         old_fetch = pool.submit(web.sonarr_series)
         try:
             assert started.wait(5), "old fetch never started"
-            web.SERIES_FILE.write_text("settings: {sonarr_url: 'http://sonarr.test', sonarr_api_key: replacement-key}")
+            web.SERIES_FILE.write_text(
+                "settings: {sonarr_url: 'http://sonarr.test', sonarr_api_key: replacement-key}"
+            )
             assert web.read_config()["settings"]["sonarr_api_key"] == "replacement-key"
             assert web.known_order(100, web.read_config()["settings"]) == "official"
         finally:
@@ -610,7 +736,9 @@ def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_pa
 
 
 @pytest.mark.parametrize("save_settings", [False, True], ids=["clear", "settings-save"])
-def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(tmp_path, monkeypatch, save_settings):
+def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(
+    tmp_path, monkeypatch, save_settings
+):
     web = _reload_web(tmp_path, monkeypatch)
     old_url, new_url = "http://old-sonarr.test", "http://new-sonarr.test"
     old_settings = {"sonarr_url": old_url, "sonarr_api_key": "old-key"}
@@ -619,18 +747,30 @@ def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(tmp_path, monkeyp
 
     def fake_get(url, *, headers, **kwargs):
         if not started.is_set():
-            assert (url, headers["X-Api-Key"]) == (f"{old_url}/api/v5/series", "old-key")
+            assert (url, headers["X-Api-Key"]) == (
+                f"{old_url}/api/v5/series",
+                "old-key",
+            )
             started.set()
             assert release.wait(5), "old fetch was never released"
             title = "Old Library"
         else:
-            expected_url, expected_key = (new_url, "new-key") if save_settings else (old_url, "old-key")
-            assert (url, headers["X-Api-Key"]) == (f"{expected_url}/api/v5/series", expected_key)
+            expected_url, expected_key = (
+                (new_url, "new-key") if save_settings else (old_url, "old-key")
+            )
+            assert (url, headers["X-Api-Key"]) == (
+                f"{expected_url}/api/v5/series",
+                expected_key,
+            )
             title = "Fresh Library"
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [{"id": 1, "tvdbId": 100, "title": title}])
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: [{"id": 1, "tvdbId": 100, "title": title}],
+        )
 
     monkeypatch.setattr(web.requests, "get", fake_get)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+
         def start_old_fetch():
             fetch = pool.submit(web.sonarr_series)
             assert started.wait(5), "old fetch never started"
@@ -647,7 +787,9 @@ def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(tmp_path, monkeyp
 
                 old_fetch = None
                 monkeypatch.setattr(web, "write_atomic", write_during_fetch)
-                web.write_config({"settings": {"sonarr_url": new_url, "sonarr_api_key": "new-key"}})
+                web.write_config(
+                    {"settings": {"sonarr_url": new_url, "sonarr_api_key": "new-key"}}
+                )
                 assert old_fetch is not None
             else:
                 old_fetch = start_old_fetch()
@@ -661,7 +803,9 @@ def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(tmp_path, monkeyp
     assert web.sonarr_series()[0]["title"] == "Fresh Library"
 
 
-def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(tmp_path, monkeypatch):
+def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
     sync = web.sonarr_sync
     old_url, new_url = "http://old-sonarr.test", "http://new-sonarr.test"
@@ -678,7 +822,9 @@ def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(tmp_path, 
             assert connection == (f"{new_url}/api/v5/series", "new-key")
             series_id = 2
         return SimpleNamespace(
-            status_code=200, content=b"", raise_for_status=lambda: None,
+            status_code=200,
+            content=b"",
+            raise_for_status=lambda: None,
             json=lambda: [{"id": series_id, "tvdbId": 100}],
         )
 
@@ -687,7 +833,9 @@ def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(tmp_path, 
         old_fetch = pool.submit(sync.sonarr_series, {100})
         try:
             assert started.wait(5), "old fetch never started"
-            web.write_config({"settings": {"sonarr_url": new_url, "sonarr_api_key": "new-key"}})
+            web.write_config(
+                {"settings": {"sonarr_url": new_url, "sonarr_api_key": "new-key"}}
+            )
         finally:
             release.set()
         # the caller gets the new Sonarr's library, never the old one's ids to use against the new server
@@ -704,18 +852,26 @@ def test_an_edited_named_sonarr_does_not_reuse_its_old_library(tmp_path, monkeyp
     def fake_get(url, *, headers, **kwargs):
         asked.append(url)
         series_id = 1 if "old-4k" in url else 2
-        return SimpleNamespace(status_code=200, content=b"", raise_for_status=lambda: None,
-                               json=lambda: [{"id": series_id, "tvdbId": 100}])
+        return SimpleNamespace(
+            status_code=200,
+            content=b"",
+            raise_for_status=lambda: None,
+            json=lambda: [{"id": series_id, "tvdbId": 100}],
+        )
 
     monkeypatch.setattr(sync.requests, "get", fake_get)
     with sync.on_instance({"name": "4K", "url": "http://old-4k.test", "api_key": "k1"}):
         assert sync.sonarr_series({100})[100]["id"] == 1
-    with sync.on_instance({"name": "4K", "url": "http://new-4k.test", "api_key": "k2"}):  # its address edited in Settings
+    with sync.on_instance(
+        {"name": "4K", "url": "http://new-4k.test", "api_key": "k2"}
+    ):  # its address edited in Settings
         assert sync.sonarr_series({100})[100]["id"] == 2
     assert len(asked) == 2
 
 
-def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_complete(tmp_path, monkeypatch):
+def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_complete(
+    tmp_path, monkeypatch
+):
     web = _reload_web(tmp_path, monkeypatch)
     now = web.datetime(2026, 10, 7, tzinfo=web.timezone.utc)
     (tmp_path / "config.yaml").write_text(
@@ -732,29 +888,66 @@ def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_com
     def fresh_library():
         return [
             # Complete zero-missing stats -> safe to skip episode query.
-            {"id": 11, "tvdbId": 1, "title": "Complete", "monitored": True,
-             "statistics": {"episodeCount": 8, "episodeFileCount": 8},
-             "seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"episodeCount": 8, "episodeFileCount": 8}}]},
+            {
+                "id": 11,
+                "tvdbId": 1,
+                "title": "Complete",
+                "monitored": True,
+                "statistics": {"episodeCount": 8, "episodeFileCount": 8},
+                "seasons": [
+                    {
+                        "seasonNumber": 1,
+                        "monitored": True,
+                        "statistics": {"episodeCount": 8, "episodeFileCount": 8},
+                    }
+                ],
+            },
             # Has 1 missing episode -> must query episodes.
-            {"id": 12, "tvdbId": 2, "title": "MissingOne", "monitored": True,
-             "statistics": {"episodeCount": 8, "episodeFileCount": 7}},
+            {
+                "id": 12,
+                "tvdbId": 2,
+                "title": "MissingOne",
+                "monitored": True,
+                "statistics": {"episodeCount": 8, "episodeFileCount": 7},
+            },
             # Absent statistics -> must NOT skip.
             {"id": 13, "tvdbId": 3, "title": "NoStats", "monitored": True},
             # Mixed monitored/unmonitored: season stats contradict series stats -> must NOT skip.
-            {"id": 14, "tvdbId": 4, "title": "SeasonGap", "monitored": True,
-             "statistics": {"episodeCount": 4, "episodeFileCount": 4},
-             "seasons": [{"seasonNumber": 2, "monitored": False, "statistics": {"episodeCount": 2, "episodeFileCount": 1}}]},
+            {
+                "id": 14,
+                "tvdbId": 4,
+                "title": "SeasonGap",
+                "monitored": True,
+                "statistics": {"episodeCount": 4, "episodeFileCount": 4},
+                "seasons": [
+                    {
+                        "seasonNumber": 2,
+                        "monitored": False,
+                        "statistics": {"episodeCount": 2, "episodeFileCount": 1},
+                    }
+                ],
+            },
             # Unmonitored series -> already skipped by monitored check.
-            {"id": 15, "tvdbId": 5, "title": "Unmonitored", "monitored": False,
-             "statistics": {"episodeCount": 4, "episodeFileCount": 0}},
+            {
+                "id": 15,
+                "tvdbId": 5,
+                "title": "Unmonitored",
+                "monitored": False,
+                "statistics": {"episodeCount": 4, "episodeFileCount": 0},
+            },
         ]
 
     # Seed a STALE (120s old) cache containing all 5 managed TVDB IDs claiming show 2 has zero missing episodes.
     web.sonarr_sync._series_by_tvdb[""] = (
         time.monotonic() - 120.0,
         {
-            i: {"id": 10 + i, "tvdbId": i, "title": f"Stale{i}", "monitored": True,
-                "statistics": {"episodeCount": 8, "episodeFileCount": 8}}
+            i: {
+                "id": 10 + i,
+                "tvdbId": i,
+                "title": f"Stale{i}",
+                "monitored": True,
+                "statistics": {"episodeCount": 8, "episodeFileCount": 8},
+            }
             for i in range(1, 6)
         },
     )
@@ -767,14 +960,25 @@ def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_com
         if path == "episode":
             sid = params["seriesId"]
             episode_queries.append(sid)
-            return [{"id": sid * 100 + 1, "seasonNumber": 1, "episodeNumber": 1,
-                     "airDateUtc": "2026-10-05T10:00:00Z", "monitored": True, "hasFile": False, "title": "Ep 1"}]
+            return [
+                {
+                    "id": sid * 100 + 1,
+                    "seasonNumber": 1,
+                    "episodeNumber": 1,
+                    "airDateUtc": "2026-10-05T10:00:00Z",
+                    "monitored": True,
+                    "hasFile": False,
+                    "title": "Ep 1",
+                }
+            ]
         raise AssertionError(f"unexpected sonarr_get({path!r})")
 
     monkeypatch.setattr(web.sonarr_sync, "sonarr_get", fake_sonarr_get)
 
     items = web.missing_of_managed(30, now)
-    assert library_calls == 1, "stale 1h library cache must be refreshed before skipping zero-missing series"
+    assert library_calls == 1, (
+        "stale 1h library cache must be refreshed before skipping zero-missing series"
+    )
     assert sorted(episode_queries) == [12, 13, 14]
     assert [i["tvdbId"] for i in items] == [2, 3, 4]
 
@@ -803,11 +1007,21 @@ def test_a_malformed_revocation_file_keeps_revoked_sessions_out(tmp_path, monkey
     req = SimpleNamespace(cookies={web.SESSION_COOKIE: cookie})
     web.forget_session(cookie)
     assert not web.logged_in(req, auth)
-    web.LOGGED_OUT_FILE.write_text("{")  # torn or hand-edited: the list of revoked sessions can't be read
-    assert web.logged_in(req, auth) is False  # fails closed: the revoked cookie is not accepted again, and no 500
+    web.LOGGED_OUT_FILE.write_text(
+        "{"
+    )  # torn or hand-edited: the list of revoked sessions can't be read
+    assert (
+        web.logged_in(req, auth) is False
+    )  # fails closed: the revoked cookie is not accepted again, and no 500
     with pytest.raises(OSError, match="Invalid JSON"):
-        web.forget_session(cookie)  # and a logout does not replace the list it could not read
-    for content in ("[]", "null", "[" * 100000):  # valid JSON of the wrong shape, or nested past the parser's depth
+        web.forget_session(
+            cookie
+        )  # and a logout does not replace the list it could not read
+    for content in (
+        "[]",
+        "null",
+        "[" * 100000,
+    ):  # valid JSON of the wrong shape, or nested past the parser's depth
         web.LOGGED_OUT_FILE.write_text(content)
         assert web.logged_in(req, auth) is False
     # other state read for a write keeps healing itself: a malformed file is read as empty and written anew
@@ -843,11 +1057,13 @@ def test_unreadable_revocation_file_fails_closed(tmp_path, monkeypatch, operatio
 
 def test_password_required_avoids_deepcopy_and_caches_logged_out(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
-    web.write_config({
-        **web.read_config(),
-        "auth": {"password": web.hash_password("secret123"), "secret": "s1"},
-        "series": {i: {"service": "NF", "title": f"t{i}"} for i in range(1, 50)},
-    })
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("secret123"), "secret": "s1"},
+            "series": {i: {"service": "NF", "title": f"t{i}"} for i in range(1, 50)},
+        }
+    )
     cookie = web.session_value({"secret": "s1"})
     web.LOGGED_OUT_FILE.write_text("{}")
 
@@ -861,16 +1077,27 @@ def test_password_required_avoids_deepcopy_and_caches_logged_out(tmp_path, monke
         return real_read_json(path, default, strict=strict, **kwargs)
 
     monkeypatch.setattr(web, "read_json", counting_read_json)
-    monkeypatch.setattr(copy, "deepcopy", lambda obj: pytest.fail("password_required must not deepcopy config"))
+    monkeypatch.setattr(
+        copy,
+        "deepcopy",
+        lambda obj: pytest.fail("password_required must not deepcopy config"),
+    )
 
-    req = SimpleNamespace(path="/api/log", cookies={web.SESSION_COOKIE: cookie}, headers={}, remote="127.0.0.1")
+    req = SimpleNamespace(
+        path="/api/log",
+        cookies={web.SESSION_COOKIE: cookie},
+        headers={},
+        remote="127.0.0.1",
+    )
 
     async def ok(_req):
         return aiohttp.web.json_response({"ok": True})
 
     asyncio.run(web.password_required(req, ok))
     asyncio.run(web.password_required(req, ok))
-    assert read_json_calls == 1, f"expected LOGGED_OUT_FILE to be cached, read {read_json_calls} times"
+    assert read_json_calls == 1, (
+        f"expected LOGGED_OUT_FILE to be cached, read {read_json_calls} times"
+    )
 
     # Logging out that session must immediately invalidate the cache and reject the cookie.
     web.forget_session(cookie)
@@ -878,32 +1105,73 @@ def test_password_required_avoids_deepcopy_and_caches_logged_out(tmp_path, monke
         asyncio.run(web.password_required(req, ok))
 
 
-def test_the_owner_signs_in_again_when_the_revoked_sessions_list_is_corrupt(tmp_path, monkeypatch):
+def test_the_owner_signs_in_again_when_the_revoked_sessions_list_is_corrupt(
+    tmp_path, monkeypatch
+):
     """Fail closed without locking the owner out: every old session is refused, and the right password starts afresh."""
     from aiohttp.test_utils import TestClient, TestServer
+
     web = _reload_web(tmp_path, monkeypatch)
-    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("password1"), "secret": "s1"}})
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+        }
+    )
     page = {"X-Unshackle": "1"}
 
     async def go():
-        async with TestClient(TestServer(web.app)) as stolen, TestClient(TestServer(web.app)) as owner:
-            await stolen.post("/api/login", json={"password": "password1"}, headers=page)
-            copied = stolen.session.cookie_jar.filter_cookies(stolen.make_url("/"))[web.SESSION_COOKIE].value
+        async with (
+            TestClient(TestServer(web.app)) as stolen,
+            TestClient(TestServer(web.app)) as owner,
+        ):
+            await stolen.post(
+                "/api/login", json={"password": "password1"}, headers=page
+            )
+            copied = stolen.session.cookie_jar.filter_cookies(stolen.make_url("/"))[
+                web.SESSION_COOKIE
+            ].value
             await stolen.post("/api/logout", headers=page)
-            web.LOGGED_OUT_FILE.write_text("{")  # the list that revoked it is now corrupt
+            web.LOGGED_OUT_FILE.write_text(
+                "{"
+            )  # the list that revoked it is now corrupt
             stolen.session.cookie_jar.update_cookies({web.SESSION_COOKIE: copied})
             revoked = (await stolen.get("/api/state", headers=page)).status
-            out = await stolen.post("/api/logout", headers=page)  # no 500: the cookie is still dropped
+            out = await stolen.post(
+                "/api/logout", headers=page
+            )  # no 500: the cookie is still dropped
             dropped = out.cookies[web.SESSION_COOKIE]
-            logout = out.status, dropped.value == "" and (dropped["max-age"] == "0" or bool(dropped["expires"]))
+            logout = (
+                out.status,
+                dropped.value == ""
+                and (dropped["max-age"] == "0" or bool(dropped["expires"])),
+            )
             # a wrong password changes nothing: no "log everyone out" for whoever can spoil the list
-            wrong = (await owner.post("/api/login", json={"password": "nope"}, headers=page)).status
-            assert web.read_config()["auth"]["secret"] == "s1" and web.LOGGED_OUT_FILE.read_text() == "{"
-            login = (await owner.post("/api/login", json={"password": "password1"}, headers=page)).status
+            wrong = (
+                await owner.post("/api/login", json={"password": "nope"}, headers=page)
+            ).status
+            assert (
+                web.read_config()["auth"]["secret"] == "s1"
+                and web.LOGGED_OUT_FILE.read_text() == "{"
+            )
+            login = (
+                await owner.post(
+                    "/api/login", json={"password": "password1"}, headers=page
+                )
+            ).status
             back = (await owner.get("/api/session", headers=page)).json()
             stolen.session.cookie_jar.update_cookies({web.SESSION_COOKIE: copied})
             still_revoked = (await stolen.get("/api/state", headers=page)).status
-            return revoked, logout, wrong, login, (await back)["logged_in"], still_revoked
+            return (
+                revoked,
+                logout,
+                wrong,
+                login,
+                (await back)["logged_in"],
+                still_revoked,
+            )
 
     assert asyncio.run(go()) == (401, (200, True), 401, 200, True, 401)
-    assert web.read_config()["auth"]["secret"] != "s1"  # a new secret: every session from before is gone
+    assert (
+        web.read_config()["auth"]["secret"] != "s1"
+    )  # a new secret: every session from before is gone

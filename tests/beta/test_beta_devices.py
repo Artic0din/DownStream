@@ -1,5 +1,6 @@
 """Decryption devices (#462): the core path at a phone's width and a desktop's, then each state and refusal as a person
 sees it. A refusal shows in the server's own words, so each test asks the server for them."""
+
 import base64
 import re
 
@@ -7,7 +8,18 @@ import yaml
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import (HEADERS, PLAYREADY, REVOKED, WIDEVINE, assert_accessible, configured, device_file, devised, on_screen, wait_until)
+from beta_harness import (
+    HEADERS,
+    PLAYREADY,
+    REVOKED,
+    WIDEVINE,
+    assert_accessible,
+    configured,
+    device_file,
+    devised,
+    on_screen,
+    wait_until,
+)
 
 YAML = "unshackle/unshackle.yaml"
 
@@ -39,7 +51,9 @@ def show(page: Page, which: str) -> None:
 def closed(page: Page) -> None:
     """The sheet or question has gone, not just begun to fade: what is checked next is the page."""
     expect(page.locator("dialog[open]")).to_have_count(0)
-    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    page.wait_for_function(
+        "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+    )
 
 
 def confirm(page: Page, action: str) -> None:
@@ -50,22 +64,39 @@ def confirm(page: Page, action: str) -> None:
 def test_core_path_devices(downstream, tmp_path, screen: Page):
     page = screen
     server = visit(downstream, tmp_path, page)
-    expect(card(page, WIDEVINE)).to_contain_text("Widevine · Android · L3 · Google Pixel 6")
+    expect(card(page, WIDEVINE)).to_contain_text(
+        "Widevine · Android · L3 · Google Pixel 6"
+    )
     expect(card(page, WIDEVINE)).to_contain_text("Default")
     expect(card(page, PLAYREADY)).to_contain_text("Expires")
     assert_accessible(page)
 
     card(page, WIDEVINE).get_by_role("button", name=f"Test {WIDEVINE}").click()
-    expect(card(page, WIDEVINE).get_by_text(re.compile(r"^Passed · .* · 4 keys$"))).to_be_visible()
+    expect(
+        card(page, WIDEVINE).get_by_text(re.compile(r"^Passed · .* · 4 keys$"))
+    ).to_be_visible()
 
     # Add a device file: read by the browser, sent once, then tested
-    page.locator("input[data-add]").set_input_files(files=[{"name": f"{REVOKED}.wvd", "mimeType": "application/octet-stream",
-                                                          "buffer": device_file("Widevine")}])
+    page.locator("input[data-add]").set_input_files(
+        files=[
+            {
+                "name": f"{REVOKED}.wvd",
+                "mimeType": "application/octet-stream",
+                "buffer": device_file("Widevine"),
+            }
+        ]
+    )
     expect(card(page, REVOKED)).to_be_visible()
     expect(on_screen(page, "Not Added")).to_have_count(0)
-    assert (tmp_path / "unshackle" / "WVDs" / f"{REVOKED}.wvd").read_bytes() == device_file("Widevine")
+    assert (
+        tmp_path / "unshackle" / "WVDs" / f"{REVOKED}.wvd"
+    ).read_bytes() == device_file("Widevine")
     card(page, REVOKED).get_by_role("button", name=f"Test {REVOKED}").click()
-    expect(card(page, REVOKED).get_by_text("The device is revoked: the licence server refused it")).to_be_visible()
+    expect(
+        card(page, REVOKED).get_by_text(
+            "The device is revoked: the licence server refused it"
+        )
+    ).to_be_visible()
 
     # Which device a service uses; a device in use is not deleted
     show(page, "In Use")
@@ -75,7 +106,9 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
     show(page, "Devices")
     card(page, REVOKED).get_by_role("button", name=f"Delete {REVOKED}").click()
     confirm(page, "Delete")
-    expect(card(page, REVOKED).get_by_role("alert")).to_have_text(f"{REVOKED} is used by ATVP: pick another device for them first")
+    expect(card(page, REVOKED).get_by_role("alert")).to_have_text(
+        f"{REVOKED} is used by ATVP: pick another device for them first"
+    )
     show(page, "In Use")
     page.get_by_label("Device for Apple TV+").select_option("")
     expect(page.get_by_label("Device for Apple TV+")).to_have_value("")
@@ -88,9 +121,13 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
 
     # Reprovision keeps the old file: its question is not a red one
     card(page, PLAYREADY).get_by_role("button", name=f"Reprovision {PLAYREADY}").click()
-    expect(page.get_by_role("alertdialog").get_by_role("button", name="Reprovision")).not_to_have_class(re.compile("danger"))
+    expect(
+        page.get_by_role("alertdialog").get_by_role("button", name="Reprovision")
+    ).not_to_have_class(re.compile("danger"))
     confirm(page, "Reprovision")
-    expect(page.locator("#live")).to_have_text(f"{PLAYREADY} reprovisioned; the old file is kept")
+    expect(page.locator("#live")).to_have_text(
+        f"{PLAYREADY} reprovisioned; the old file is kept"
+    )
     assert server.unshackle.tested[-1] == f"reprovision {PLAYREADY}"
 
     # A remote device: its secret goes to the server and only shows as saved
@@ -105,17 +142,23 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
     assert_accessible(page)
 
 
-def test_a_remote_device_is_edited_without_its_secret(downstream, tmp_path, screen: Page):
+def test_a_remote_device_is_edited_without_its_secret(
+    downstream, tmp_path, screen: Page
+):
     page = screen
     visit(downstream, tmp_path, page)
     page.get_by_role("button", name="Add Remote").click()
     sheet = page.get_by_role("dialog", name="Remote Device")
     sheet.get_by_label("Name", exact=True).fill("pywv")
     sheet.get_by_label("Kind").select_option("widevine")
-    expect(sheet.get_by_role("button", name="Save")).to_have_attribute("aria-disabled", "true")  # Host first
+    expect(sheet.get_by_role("button", name="Save")).to_have_attribute(
+        "aria-disabled", "true"
+    )  # Host first
     sheet.get_by_label("Host").fill("https://cdm.example.com")
     sheet.get_by_role("button", name="Save").click()
-    expect(sheet.get_by_role("alert")).to_have_text("Its secret (API key)")  # the server's words, in the sheet
+    expect(sheet.get_by_role("alert")).to_have_text(
+        "Its secret (API key)"
+    )  # the server's words, in the sheet
     sheet.get_by_label("Secret").fill("pywv-secret")
     sheet.get_by_role("button", name="Save").click()
     expect(card(page, "pywv")).to_contain_text("cdm.example.com")
@@ -126,7 +169,9 @@ def test_a_remote_device_is_edited_without_its_secret(downstream, tmp_path, scre
     sheet.get_by_label("Device Name").fill("pixel")
     sheet.get_by_role("button", name="Save").click()
     expect(card(page, "pywv")).to_contain_text("pixel")
-    assert "pywv-secret" in (tmp_path / YAML).read_text()  # kept: an empty Secret leaves it as it was
+    assert (
+        "pywv-secret" in (tmp_path / YAML).read_text()
+    )  # kept: an empty Secret leaves it as it was
     # Another kind: none of the old kind's fields go back with it
     card(page, "pywv").get_by_role("button", name="Edit pywv").click()
     sheet = page.get_by_role("dialog", name="pywv")
@@ -136,16 +181,30 @@ def test_a_remote_device_is_edited_without_its_secret(downstream, tmp_path, scre
     sheet.get_by_role("button", name="Save").click()
     closed(page)
     saved = yaml.safe_load((tmp_path / YAML).read_text())["remote_cdm"][0]
-    assert (saved["device_type"], saved["security_level"]) == ("PLAYREADY", 3000) and "system_id" not in saved
+    assert (saved["device_type"], saved["security_level"]) == (
+        "PLAYREADY",
+        3000,
+    ) and "system_id" not in saved
 
 
 def test_no_devices_and_a_refused_file(downstream, tmp_path, screen: Page):
     page = screen
     server = visit(downstream, tmp_path, page, devices=False)
     expect(page.get_by_role("heading", name="No Decryption Devices")).to_be_visible()
-    refusal = page.request.post(f"{server.url}/api/cdm/add", headers=HEADERS,
-                                data={"filename": "broken.wvd", "data": base64.b64encode(b"nope").decode()}).text()
-    page.locator("input[data-add]").set_input_files(files=[{"name": "broken.wvd", "mimeType": "application/octet-stream", "buffer": b"nope"}])
+    refusal = page.request.post(
+        f"{server.url}/api/cdm/add",
+        headers=HEADERS,
+        data={"filename": "broken.wvd", "data": base64.b64encode(b"nope").decode()},
+    ).text()
+    page.locator("input[data-add]").set_input_files(
+        files=[
+            {
+                "name": "broken.wvd",
+                "mimeType": "application/octet-stream",
+                "buffer": b"nope",
+            }
+        ]
+    )
     expect(page.get_by_role("alert")).to_contain_text(refusal)
     expect(on_screen(page, "Not Added")).to_be_visible()
     assert_accessible(page)
@@ -153,8 +212,13 @@ def test_no_devices_and_a_refused_file(downstream, tmp_path, screen: Page):
 
 def test_the_devices_cannot_be_read(downstream, tmp_path, screen: Page):
     page = screen
-    server = visit(downstream, tmp_path, page, devices=False,
-                   before=lambda s: s.web.sonarr_sync.SETTINGS.update(unshackle_config_dir=""))
+    server = visit(
+        downstream,
+        tmp_path,
+        page,
+        devices=False,
+        before=lambda s: s.web.sonarr_sync.SETTINGS.update(unshackle_config_dir=""),
+    )
     said = page.request.get(f"{server.url}/api/cdm").json()["error"]
     expect(page.get_by_role("heading", name="Can’t Read the Devices")).to_be_visible()
     expect(on_screen(page, said)).to_be_visible()
@@ -165,14 +229,22 @@ def test_read_only_and_not_described(downstream, tmp_path, screen: Page):
     page = screen
 
     def broken(server):
-        (server.data / YAML).write_text(f"cdm: {{default: {WIDEVINE}}}\n")  # a flow mapping: not edited in place
+        (server.data / YAML).write_text(
+            f"cdm: {{default: {WIDEVINE}}}\n"
+        )  # a flow mapping: not edited in place
         server.unshackle.described = None  # serve without the /api/cdm routes
 
     server = visit(downstream, tmp_path, page, before=broken)
     expect(on_screen(page, "Read Only")).to_be_visible()
-    expect(on_screen(page, page.request.get(f"{server.url}/api/cdm").json()["details_error"])).to_be_visible()
+    expect(
+        on_screen(
+            page, page.request.get(f"{server.url}/api/cdm").json()["details_error"]
+        )
+    ).to_be_visible()
     expect(page.get_by_role("button", name="Add Remote")).to_be_disabled()
-    expect(card(page, WIDEVINE).get_by_role("button", name=f"Delete {WIDEVINE}")).to_be_disabled()
+    expect(
+        card(page, WIDEVINE).get_by_role("button", name=f"Delete {WIDEVINE}")
+    ).to_be_disabled()
     show(page, "In Use")
     expect(page.get_by_label("Device for Apple TV+")).to_be_disabled()
     assert_accessible(page)
@@ -183,19 +255,31 @@ def test_routes_as_unshackle_yaml_writes_them(downstream, tmp_path, screen: Page
     page = screen
 
     def routes(server):
-        (server.data / YAML).write_text(f"serve:\n  api_secret: x\ncdm:\n  atvp: {PLAYREADY}\n  DSNP:\n    widevine: {WIDEVINE}\n")
-        (server.data / "unshackle" / "WVDs" / "none.wvd").write_bytes(device_file("Widevine"))  # its name is No Device's value
-        (server.data / "unshackle" / "WVDs" / "Café.wvd").write_bytes(device_file("Widevine"))  # a name cdm.NAME takes
+        (server.data / YAML).write_text(
+            f"serve:\n  api_secret: x\ncdm:\n  atvp: {PLAYREADY}\n  DSNP:\n    widevine: {WIDEVINE}\n"
+        )
+        (server.data / "unshackle" / "WVDs" / "none.wvd").write_bytes(
+            device_file("Widevine")
+        )  # its name is No Device's value
+        (server.data / "unshackle" / "WVDs" / "Café.wvd").write_bytes(
+            device_file("Widevine")
+        )  # a name cdm.NAME takes
 
     visit(downstream, tmp_path, page, before=routes)
     show(page, "In Use")
     expect(page.get_by_label("Device for Apple TV+")).to_have_value(PLAYREADY)
-    expect(page.get_by_label("Device for Apple TV+").locator('option[value="none"]')).to_have_text("No Device")
-    expect(page.get_by_label("Device for Apple TV+").locator('option[value="Café"]')).to_have_count(1)
+    expect(
+        page.get_by_label("Device for Apple TV+").locator('option[value="none"]')
+    ).to_have_text("No Device")
+    expect(
+        page.get_by_label("Device for Apple TV+").locator('option[value="Café"]')
+    ).to_have_count(1)
     show(page, "Devices")
     expect(card(page, PLAYREADY)).to_contain_text("Apple TV+")  # used by, as its name
     show(page, "In Use")
-    expect(page.get_by_role("link", name=re.compile(r"^Disney\+.*In unshackle\.yaml"))).to_be_visible()
+    expect(
+        page.get_by_role("link", name=re.compile(r"^Disney\+.*In unshackle\.yaml"))
+    ).to_be_visible()
     default = page.get_by_label("Device for Default")
     expect(default).to_have_value("")
     default.select_option(WIDEVINE)

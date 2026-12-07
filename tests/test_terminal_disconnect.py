@@ -12,22 +12,40 @@ if hasattr(client_exceptions, "ClientConnectionResetError"):
 
 
 @pytest.mark.parametrize("mode", ["run", "batch"])
-@pytest.mark.parametrize("failure", [*RESET_ERRORS, RuntimeError, asyncio.CancelledError, None])
-def test_terminal_disconnect_preserves_job_and_other_errors(tmp_path, monkeypatch, mode, failure):
+@pytest.mark.parametrize(
+    "failure", [*RESET_ERRORS, RuntimeError, asyncio.CancelledError, None]
+)
+def test_terminal_disconnect_preserves_job_and_other_errors(
+    tmp_path, monkeypatch, mode, failure
+):
     monkeypatch.setenv("UNSHACKLARR_DATA", str(tmp_path))
     import unshacklarr.sync
     import unshacklarr.web
+
     importlib.reload(unshacklarr.sync)
     web = importlib.reload(unshacklarr.web)
     run_id = "20261005-000000-123456-1-S01E01"
     batch = "20261005-000000-abcdef"
     web.sonarr_sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
     (web.sonarr_sync.RUNS_DIR / f"{run_id}.log").write_bytes(b"fixture progress\n")
-    (web.sonarr_sync.RUNS_DIR / f"{run_id}.json").write_text(json.dumps({"ended": "fixture"}))
+    (web.sonarr_sync.RUNS_DIR / f"{run_id}.json").write_text(
+        json.dumps({"ended": "fixture"})
+    )
     active = {run_id: object()}
     monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", active)
-    monkeypatch.setattr(web, "run_cards", lambda: [{"id": run_id, "batch": batch,
-        "series": "Fixture", "sxxeyy": "S01E01", "outcome": "completed"}])
+    monkeypatch.setattr(
+        web,
+        "run_cards",
+        lambda: [
+            {
+                "id": run_id,
+                "batch": batch,
+                "series": "Fixture",
+                "sxxeyy": "S01E01",
+                "outcome": "completed",
+            }
+        ],
+    )
 
     class Socket:
         closed = False
@@ -48,8 +66,11 @@ def test_terminal_disconnect_preserves_job_and_other_errors(tmp_path, monkeypatc
 
     socket = Socket()
     monkeypatch.setattr(web.web, "WebSocketResponse", lambda **kwargs: socket)
-    request = SimpleNamespace(headers={"Origin": "http://localhost"}, host="localhost",
-                              query={"run": run_id} if mode == "run" else {"batch": batch})
+    request = SimpleNamespace(
+        headers={"Origin": "http://localhost"},
+        host="localhost",
+        query={"run": run_id} if mode == "run" else {"batch": batch},
+    )
     if failure in (RuntimeError, asyncio.CancelledError):
         with pytest.raises(failure):
             asyncio.run(web.terminal(request))

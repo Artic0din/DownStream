@@ -22,8 +22,13 @@ def file_stamp(path: Path) -> tuple[int, int, int, int]:
 
 def check_full_path(folder: str) -> None:
     """An empty path leaves the folder unset."""
-    if folder and (not (posixpath.isabs(folder) or ntpath.isabs(folder)) or ".." in re.split(r"[\\/]", folder)):
-        raise ValueError(f"{folder} must be a full path, from / (or a drive letter), without ..")
+    if folder and (
+        not (posixpath.isabs(folder) or ntpath.isabs(folder))
+        or ".." in re.split(r"[\\/]", folder)
+    ):
+        raise ValueError(
+            f"{folder} must be a full path, from / (or a drive letter), without .."
+        )
 
 
 def shared_or_private(folder: Path) -> int:
@@ -32,7 +37,9 @@ def shared_or_private(folder: Path) -> int:
     return 0o660 if folder.stat().st_mode & 0o2020 == 0o2020 else PRIVATE
 
 
-CREDENTIALS = re.compile(r"//[^/\s]+@")  # http://user:password@host, through the last @ before a path: a password may hold @, ? or #
+CREDENTIALS = re.compile(
+    r"//[^/\s]+@"
+)  # http://user:password@host, through the last @ before a path: a password may hold @, ? or #
 CREDENTIALS_WITH_REST = re.compile(r"//([^/\s]+)@((?:[^\s\"<>\\]|\\(?!\"))*)")
 
 
@@ -53,7 +60,11 @@ URL_FRAGMENT = re.compile(r"(?<![^\s\"<>#])([^\s\"<>#]+)(#(?:[^\s\"<>\\]|\\(?!\"
 def _mask_userinfo(match: re.Match[str]) -> str:
     seg = match.group(0)[2:-1]
     before_q, sep, _ = seg.partition("?")
-    if sep and "@" not in before_q and (":" not in before_q or before_q.startswith("[")):
+    if (
+        sep
+        and "@" not in before_q
+        and (":" not in before_q or before_q.startswith("["))
+    ):
         return match.group(0)
     return "//***@"
 
@@ -67,8 +78,13 @@ def _mask_userinfo_public(match: re.Match[str]) -> str:
         head = after.split("?", 1)[0]
         host, colon, port = before_q.rpartition(":")
         is_host_port = bool(colon and port.isdigit() and "." in host)
-        if is_host_port or ("@" in before_q and "=" in after_q) or "&" in head or "=" in head:
-            return "//***" + after[len(after.rstrip(".,;:!?)'\"]")):]
+        if (
+            is_host_port
+            or ("@" in before_q and "=" in after_q)
+            or "&" in head
+            or "=" in head
+        ):
+            return "//***" + after[len(after.rstrip(".,;:!?)'\"]")) :]
     return f"//***@{after}"
 
 
@@ -97,21 +113,23 @@ def _strip_query(match: re.Match[str], placeholder: str = "") -> str:
     core = token.rstrip(".,;:!?)'\"]")
     if not core:
         return token
-    return placeholder + token[len(core):]
+    return placeholder + token[len(core) :]
 
 
 def _strip_fragment(match: re.Match[str]) -> str:
     prefix, frag = match.group(1), match.group(2)
     if "/" not in prefix and "=" not in frag:
         return match.group(0)
-    return prefix + frag[len(frag.rstrip(".,;:!?)'\"]")):]
+    return prefix + frag[len(frag.rstrip(".,;:!?)'\"]")) :]
 
 
 def mask_credentials(text) -> str:
     """Credentials in URLs and HTTP metadata masked, the rest as written: what tells whether a value holds a secret."""
     masked = CREDENTIALS.sub(_mask_userinfo, str(text))
     masked = SENSITIVE_QUERY.sub(_mask_sensitive_query, masked)
-    return SENSITIVE_HEADER.sub(lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked)
+    return SENSITIVE_HEADER.sub(
+        lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked
+    )
 
 
 def strip_url_secrets(text: str, query_placeholder: str = "") -> str:
@@ -127,13 +145,16 @@ def no_credentials(text) -> str:
     """A public message: credentials masked, and no URL keeps its query or a fragment that may carry a token."""
     masked = CREDENTIALS_WITH_REST.sub(_mask_userinfo_public, str(text))
     masked = SENSITIVE_QUERY.sub(_mask_sensitive_query, masked)
-    masked = SENSITIVE_HEADER.sub(lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked)
+    masked = SENSITIVE_HEADER.sub(
+        lambda match: f"{(match.group(1) or match.group(2)).rstrip()} ***", masked
+    )
     return strip_url_secrets(masked)
 
 
 PRIVATE_QUERY_KEY = re.compile(
     r"[?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|key|auth|secret|password|passwd|"
-    r"sig|signature|session|jwt|credential)(?:=|[&#]|$)", re.I,
+    r"sig|signature|session|jwt|credential)(?:=|[&#]|$)",
+    re.I,
 )
 
 
@@ -155,11 +176,16 @@ def read_json(path: Path, empty, strict: bool = False, invalid_raises: bool = Fa
         if strict:
             raise
         return empty
-    except (ValueError, RecursionError) as error:  # RecursionError: nested past the parser's depth
+    except (
+        ValueError,
+        RecursionError,
+    ) as error:  # RecursionError: nested past the parser's depth
         if invalid_raises:  # a file whose content must not be guessed (the revoked sessions): malformed fails closed
             raise OSError(f"Invalid JSON in {path}") from error
         return empty
-    if invalid_raises and not isinstance(content, type(empty)):  # valid JSON, but not the shape it must have
+    if invalid_raises and not isinstance(
+        content, type(empty)
+    ):  # valid JSON, but not the shape it must have
         raise OSError(f"Invalid JSON in {path}: not a {type(empty).__name__}")
     return content
 
@@ -174,12 +200,16 @@ def write_atomic(path: Path, content: bytes | str, mode: int | None = None) -> N
             mode = PRIVATE
     data = content.encode("utf8") if isinstance(content, str) else content
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")  # its own name: no clash
+    fd, tmp = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )  # its own name: no clash
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
-            os.fsync(f.fileno())  # on disk before the rename: a power cut never leaves an empty file
+            os.fsync(
+                f.fileno()
+            )  # on disk before the rename: a power cut never leaves an empty file
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:

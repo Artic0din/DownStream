@@ -15,7 +15,9 @@ PYPROJECT = ROOT / "pyproject.toml"
 
 def _workflow_check_commands(workflow_path: Path) -> list[str]:
     data = yaml.safe_load(workflow_path.read_text(encoding="utf8"))
-    script = "\n".join(str(step.get("run") or "") for step in data["jobs"]["test"]["steps"])
+    script = "\n".join(
+        str(step.get("run") or "") for step in data["jobs"]["test"]["steps"]
+    )
     commands = []
     for raw in script.splitlines():
         line = raw.strip()
@@ -40,8 +42,14 @@ def _checkout_pins(workflow_path: Path) -> set[str]:
 def _image_job_lines(workflow_path: Path) -> list[str]:
     """The image job's shell lines, comments dropped: a name left only in a comment does not count."""
     data = yaml.safe_load(workflow_path.read_text(encoding="utf8"))
-    script = "\n".join(str(step.get("run") or "") for step in data["jobs"]["image"]["steps"])
-    return [re.sub(r"\s#\s.*$", "", line) for line in script.splitlines() if not line.strip().startswith("#")]
+    script = "\n".join(
+        str(step.get("run") or "") for step in data["jobs"]["image"]["steps"]
+    )
+    return [
+        re.sub(r"\s#\s.*$", "", line)
+        for line in script.splitlines()
+        if not line.strip().startswith("#")
+    ]
 
 
 def test_uv_version_matches_across_ci_and_dockerfiles():
@@ -52,21 +60,36 @@ def test_uv_version_matches_across_ci_and_dockerfiles():
         for step in job.get("steps") or []
         if str(step.get("uses") or "").startswith("astral-sh/setup-uv@")
     ]
-    fj_versions = re.findall(r"astral-sh/uv/releases/download/([^/]+)/uv-", FORGEJO_CI.read_text(encoding="utf8"))
+    fj_versions = re.findall(
+        r"astral-sh/uv/releases/download/([^/]+)/uv-",
+        FORGEJO_CI.read_text(encoding="utf8"),
+    )
     # comment lines dropped: a uv image named only in a comment is not used
-    app_pins = re.findall(docker_pin, re.sub(r"(?m)^\s*#.*$", "", APP_DOCKERFILE.read_text(encoding="utf8")))
-    core_pins = re.findall(docker_pin, re.sub(r"(?m)^\s*#.*$", "", UNSHACKLE_DOCKERFILE.read_text(encoding="utf8")))
+    app_pins = re.findall(
+        docker_pin,
+        re.sub(r"(?m)^\s*#.*$", "", APP_DOCKERFILE.read_text(encoding="utf8")),
+    )
+    core_pins = re.findall(
+        docker_pin,
+        re.sub(r"(?m)^\s*#.*$", "", UNSHACKLE_DOCKERFILE.read_text(encoding="utf8")),
+    )
 
-    assert gh_versions and fj_versions and app_pins and core_pins, "Could not parse pinned uv version from CI or Dockerfiles"
+    assert gh_versions and fj_versions and app_pins and core_pins, (
+        "Could not parse pinned uv version from CI or Dockerfiles"
+    )
     versions = {
         ".github/workflows/ci.yml": sorted(set(gh_versions)),
         ".forgejo/workflows/ci.yml": sorted(set(fj_versions)),
         "Dockerfile": sorted({v for v, _ in app_pins}),
         "docker/unshackle.Dockerfile": sorted({v for v, _ in core_pins}),
     }
-    assert len({v for vs in versions.values() for v in vs}) == 1, f"Update uv version in all four files together: {versions}"
+    assert len({v for vs in versions.values() for v in vs}) == 1, (
+        f"Update uv version in all four files together: {versions}"
+    )
     digests = {d for _, d in app_pins + core_pins}
-    assert "" not in digests, "Pin every ghcr.io/astral-sh/uv image in the Dockerfiles by @sha256 digest"
+    assert "" not in digests, (
+        "Pin every ghcr.io/astral-sh/uv image in the Dockerfiles by @sha256 digest"
+    )
     assert len(digests) == 1, (
         f"Dockerfile and docker/unshackle.Dockerfile must pin one uv image digest: {sorted(digests)}"
     )
@@ -93,9 +116,13 @@ def test_github_and_forgejo_test_jobs_stay_in_step():
 
 def test_legacy_and_downstream_commands_and_images_both_stay():
     pyproject_text = PYPROJECT.read_text(encoding="utf8")
-    scripts_section = re.search(r"(?ms)^\[project\.scripts\]\s*\n(.*?)(?:^\[|\Z)", pyproject_text)
+    scripts_section = re.search(
+        r"(?ms)^\[project\.scripts\]\s*\n(.*?)(?:^\[|\Z)", pyproject_text
+    )
     assert scripts_section, "Missing [project.scripts] in pyproject.toml"
-    scripts = dict(re.findall(r'^([a-z0-9_-]+)\s*=\s*"([^"]+)"', scripts_section.group(1), re.M))
+    scripts = dict(
+        re.findall(r'^([a-z0-9_-]+)\s*=\s*"([^"]+)"', scripts_section.group(1), re.M)
+    )
     assert scripts.get("downstream") == "unshacklarr.web:main", (
         "Keep the `downstream` console script in pyproject.toml [project.scripts]"
     )
@@ -110,6 +137,12 @@ def test_legacy_and_downstream_commands_and_images_both_stay():
         # the names the build pushes: the retag lines name both too, so they do not count here
         build = "\n".join(line for line in lines if "retag.sh" not in line)
         for image_suffix in ("/downstream", "/unshacklarr"):
-            assert image_suffix in build, f"{rel} must build and push both downstream and legacy unshacklarr images (missing {image_suffix})"
-        assert re.search(r'retag\.sh\s+\S+\s+"[^"]*/downstream"', text), f"{rel} must retag the downstream image on release"
-        assert re.search(r'retag\.sh\s+\S+\s+"[^"]*/unshacklarr"', text), f"{rel} must retag the legacy unshacklarr image on release"
+            assert image_suffix in build, (
+                f"{rel} must build and push both downstream and legacy unshacklarr images (missing {image_suffix})"
+            )
+        assert re.search(r'retag\.sh\s+\S+\s+"[^"]*/downstream"', text), (
+            f"{rel} must retag the downstream image on release"
+        )
+        assert re.search(r'retag\.sh\s+\S+\s+"[^"]*/unshacklarr"', text), (
+            f"{rel} must retag the legacy unshacklarr image on release"
+        )
