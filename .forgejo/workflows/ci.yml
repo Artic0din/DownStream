@@ -25,6 +25,7 @@ jobs:
           # from the image's apt (the job's container runs as root, so no sudo is needed)
           uv run --group test playwright install --with-deps chromium
           uvx ruff@0.17.6 check --select F .
+          uvx ruff@0.17.6 format --check .
           TZ=Europe/Paris uv run --group test pytest -q
 
   image:
