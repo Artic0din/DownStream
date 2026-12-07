@@ -34,6 +34,7 @@ test = [
     "pytest-xdist>=3.6.0,<4",
     "PyYAML>=6.0.1,<7",
     "responses>=0.25.0,<1",
+    "tzdata>=2025.2",
 ]
 
 [tool.uv]

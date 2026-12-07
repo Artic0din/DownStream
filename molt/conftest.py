@@ -20,10 +20,14 @@ from molt_helpers import SCHEDULER_SIGN_IN_WORDS, RecordedRequest, StubHTTPAdapt
 from requests import PreparedRequest
 from requests.adapters import HTTPAdapter
 
-from unshackle.core.api.errors import APIErrorCode, categorize_exception
 from unshackle.core.authentication import AuthenticationObservation
 from unshackle.core.config import config
 from unshackle.core.service import Service
+
+# Isolate user-local service repos before any test module imports unshackle.core.services
+# when running standalone from molt/ (workspace runs already isolate in root conftest.py).
+if config.directories.services != [config.directories.namespace_dir / "services"]:
+    config.directories.services = [str(Path(__file__).parent)]
 
 __all__ = [
     "SCHEDULER_SIGN_IN_WORDS",
@@ -97,6 +101,7 @@ def provider_requests(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 @pytest.fixture
 def assert_retryable_outage() -> Callable[[BaseException], None]:
     """Check that an outage error is retried: the API and the scheduler both sort errors by their words (#471)."""
+    from unshackle.core.api.errors import APIErrorCode, categorize_exception
 
     def check(error: BaseException) -> None:
         classified = categorize_exception(error)
@@ -109,6 +114,8 @@ def assert_retryable_outage() -> Callable[[BaseException], None]:
 
 @pytest.fixture
 def assert_not_login_failure() -> Callable[[BaseException], None]:
+    from unshackle.core.api.errors import APIErrorCode, categorize_exception
+
     def check(error: BaseException) -> None:
         assert categorize_exception(error).error_code != APIErrorCode.AUTH_FAILED
         assert not SCHEDULER_SIGN_IN_WORDS.search(str(error))
