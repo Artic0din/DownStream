@@ -169,6 +169,7 @@ textarea.field { min-height: 120px; padding: 10px var(--s3); resize: vertical; f
 .fnote { display: flex; gap: 6px; align-items: flex-start; font-size: var(--t-foot); color: var(--label-2); }
 .fnote.bad { color: var(--bad); }
 .fnote .ic { width: 16px; height: 16px; margin-top: 1px; }
+[data-err]:not(:empty) { margin-bottom: var(--s4); }  /* a screen's refusal under its heading */
 .seg { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border-radius: 12px; background: var(--control-2); clear: both; }
 .seg label { position: relative; display: grid; place-items: center; min-height: 36px; border-radius: 9px; font: 600 var(--t-sub)/1 var(--font);
   color: var(--label-2); cursor: pointer; }
@@ -241,7 +242,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .bar-h h2 { font: 600 var(--t-body)/1.2 var(--font); text-align: center; } .bar-h > :last-child { justify-self: end; }
 .sheet .group { background: light-dark(var(--surface), var(--surface-2)); }
 .sheet .field { background: light-dark(var(--surface-2), oklch(0.3 0.005 270)); }
-.sheet form > .fnote { margin-top: var(--s4); }
+.sheet form > .fnote { margin-top: var(--s4); } .sheet .stack { margin-top: var(--s5); }
 .confirm { width: min(340px, calc(100% - 32px)); padding: var(--s5) var(--s5) var(--s4); border-radius: var(--r-card); text-align: center; scale: 0.99; }
 .confirm p { margin-top: var(--s2); font-size: var(--t-sub); color: var(--label-2); } .confirm h2 { font: 700 var(--t-title3)/1.25 var(--font); }
 .confirm form { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); margin-top: var(--s5); }
@@ -334,13 +335,11 @@ dialog[open]::backdrop { background: var(--scrim); }
 .svc .ck { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s3); align-items: center; padding-top: var(--s3);
   border-top: 0.5px solid var(--sep); font-size: var(--t-sub); }
 .svc .acts { display: flex; flex-wrap: wrap; gap: var(--s2); padding-top: var(--s1); }
-[data-err]:not(:empty) { margin-bottom: var(--s4); }
 .proxies { margin-bottom: var(--s4); }
 .msg { padding: var(--s4); font-weight: 600; white-space: pre-line; }
 .signin .fcell { gap: var(--s4); padding-top: var(--s4); }
 .signin .fcell > label { font: 600 var(--t-body)/1.3 var(--font); color: var(--label); }
 .cell.act-code { grid-template-columns: minmax(0, 1fr); justify-items: start; gap: var(--s2); }
-.sheet .stack { margin-top: var(--s5); }
 @container main (min-width: 760px) { .svc-grid { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); } }
 
 /* ---------- Settings ---------- */
@@ -389,10 +388,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .job .t { font: 600 var(--t-sub)/1.3 var(--font); }
 .job .s { margin-top: 1px; font-size: var(--t-foot); color: var(--label-2); }
 .job .status { margin-top: 4px; }
-.thumb { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
-.thumb img { width: 100%; height: 100%; object-fit: cover; }
-.thumb::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
-.thumb.none { display: grid; place-items: center; color: var(--label-3); }
 .bar.busy i { inset: 0 auto 0 0; width: 30%; scale: 1; animation: sweep 1.4s var(--ease) infinite; }
 @keyframes sweep { from { translate: -100% 0; } to { translate: 340% 0; } }
 .stat { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px var(--s3); margin-top: 6px; font-size: var(--t-cap); color: var(--label-2);
@@ -452,8 +447,8 @@ dialog[open]::backdrop { background: var(--scrim); }
 .poster { position: relative; aspect-ratio: 2 / 3; border-radius: var(--r-poster); overflow: hidden; background: var(--surface-2);
   transition: scale var(--d1) var(--ease), box-shadow var(--d2) var(--ease); }
 .poster.sk { width: auto; height: auto; } .sec > .sk { width: 120px; height: 20px; } .grid .sk + .sk { width: 70%; margin-top: 10px; }
-.poster img, .still img { width: 100%; height: 100%; object-fit: cover; }
-.poster::after, .still::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
+.poster img { width: 100%; height: 100%; object-fit: cover; }
+.poster::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
 .tile:active .poster { scale: 0.96; }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) { .tile:hover .poster { scale: 1.03; box-shadow: 0 12px 28px oklch(0 0 0 / 0.22); } }
 .poster.type { color-scheme: dark; display: flex; flex-direction: column; justify-content: space-between; padding: 12px 12px 14px; color: var(--label); }
@@ -522,8 +517,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 /* Episodes: a still, its title and code, and what can be done with it */
 .eps { display: grid; gap: var(--s4); } .ep { position: relative; display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; gap: var(--s3); align-items: center; }
 .eplist .ep { grid-template-columns: 24px 104px minmax(0, 1fr) auto; } label.ep { cursor: pointer; }
-.still { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
-.still.none { display: grid; place-items: center; color: var(--label-3); } .still.none .ic { width: 28px; height: 28px; } .still.alt img { opacity: 0.5; } .still.sk { width: auto; height: auto; }
+.ep .thumb.none .ic { width: 28px; height: 28px; } .thumb.alt img { opacity: 0.5; }
 .ep .t { font: 600 var(--t-sub)/1.3 var(--font); } .ep .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); }
 .ep.dim .t, .ep.disk .t { color: var(--label-2); font-weight: 500; } .ep .trail { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-foot); color: var(--label-2); }
 .ring { width: 24px; height: 24px; border-radius: 50%; background: conic-gradient(var(--label) calc(var(--p) * 1%), var(--control-2) 0);
@@ -551,8 +545,12 @@ dialog[open]::backdrop { background: var(--scrim); }
 @container main (min-width: 920px) { .cols .ep { grid-template-columns: 160px minmax(0, 1fr) auto; } }
 @media (prefers-reduced-motion: reduce) { .line i, .poster { transition: none; } .tile:active .poster { scale: none; } }
 
-/* ---------- Kit: a screen pushed from its section, its title bar's actions, a callout, a poster in a row ---------- */
+/* ---------- Kit: a screen pushed from its section, its title bar's actions, a callout, a picture or a poster in a row ---------- */
 .titlebar.pg { flex-wrap: wrap; align-items: flex-end; } .titlebar.pg > h1 { flex: 1 1 auto; } .titlebar.pg > .tb-acts { margin-left: 0; flex-wrap: wrap; }
 @container app (min-width: 800px) { .navrow.narrow-only + .titlebar { padding-top: var(--s8); } }
 .callout { margin-bottom: var(--s5); } .callout:focus { outline: none; }
+.thumb { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
+.thumb img { width: 100%; height: 100%; object-fit: cover; }
+.thumb::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
+.thumb.none { display: grid; place-items: center; color: var(--label-3); } .thumb.sk { width: auto; height: auto; }
 .mini { flex: none; width: 32px; aspect-ratio: 2 / 3; border-radius: var(--r-xs); } .mini .ic { width: 16px; height: 16px; }  /* with .thumb */

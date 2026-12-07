@@ -417,6 +417,7 @@ It imports what it shares from `app`:
   `glyph(cls, icon)` draws an icon in a round badge: `ok`, `warn` or `bad`, with `lg` for the large one.
   `img(src, alt, attrs)` draws an image, or nothing without a `src`; `attrs` is markup added to the tag, such as `loading="lazy"`.
   `epLine(sxxeyy, title)` words an episode as `S01E02 · Pilot`, escaped, without Sonarr's `TBA`.
+  `connected(answer)` words a passed connection test: `Connected · 4.0.14` (Sonarr's version), `Connected · 3 services` (Unshackle's).
 - `activation(message)` reads an approval or a sign-in into `{ text, url, code }`: the server's words, every line, and the link and code an older Unshackle sends on lines of their own.
   `url` is a web address or absent.
 - `empty(icon, title, text, action, bad)` draws an empty or error state.
@@ -482,8 +483,10 @@ It imports what it shares from `app`:
 `app.css` holds the shared classes: rows (`.group` of `.cell`, `.fcell` or `.banner`; `.cell.lead`, `.go`, `.destructive`; a `button.cell` or `a.cell` acts),
 buttons (`.btn` with `.primary`, `.sm`, `.lg`, `.block` or `.danger`, and `.icon-btn` with an `aria-label`),
 status (`.status` and `.glyph` with `.ok`, `.warn` or `.bad`; `.glyph.lg`),
-layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`),
-a pushed screen's title bar (`.titlebar.pg.sub` with its actions in `.tb-acts`), a refusal over a form (`.group.callout` holding a `.banner`), a poster in a row (`.thumb.mini`),
+layout (`.titlebar`, `.navrow`, `.quiet`, `.cols` for two columns when wide, `.wide-only`, `.narrow-only`, `.field[readonly]`, `.stack` for a column of buttons, set apart from the form above it in a sheet),
+a pushed screen's title bar (`.titlebar.pg.sub` with its actions in `.tb-acts`), a refusal over a form (`.group.callout` holding a `.banner`),
+a refusal under a screen's heading (`.fnote.bad` with `data-err`, spaced once it has words),
+a picture in a row (`.thumb`, 16:9, with `.none` for no picture and `.sk` while loading), a poster in a row (`.thumb.mini`),
 the stage, dark in both themes and lit by a series' art (`.stage` with `.card`, `.amb` and `.band` holding an image, `.copy` and `.acts`),
 a progress `.bar` with an `<i>` set by `--p`, `.clamp2` and `.clamp3`, an approval's `.act-code` with its `.link` and `.code`,
 and `.mt`, monospaced text such as a file's name or path.

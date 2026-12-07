@@ -20,7 +20,7 @@ function oops(after, message, from) {
   after.insertAdjacentHTML('afterend', `<p class="fnote bad">${ic('alert')}${esc(message)}</p>`);
   say(message, from);
 }
-const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${Array.from({ length: n }, (_, i) => `<div class="ep">${pick}<div class="still sk"></div>
+const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${Array.from({ length: n }, (_, i) => `<div class="ep">${pick}<div class="thumb sk"></div>
   <div><i class="sk" style="width:${70 - i * 9}%"></i><i class="sk" style="width:42%"></i></div><span></span></div>`).join('')}</div>
   <span class="sr" role="status">Loading episodes</span>`;
 const skHead = '<div class="sec" aria-hidden="true"><i class="sk"></i></div>';  // a heading still loading
@@ -42,8 +42,8 @@ function more(root) {
   if (p?.scrollHeight <= p?.clientHeight) button.remove();
   button?.addEventListener('click', () => { p.classList.remove('clamp3'); p.tabIndex = -1; button.remove(); p.focus(); });
 }
-const still = (e, s) => e.still ? `<div class="still">${img(e.still)}</div>` : s.fanart ? `<div class="still alt">${img(s.fanart)}</div>`
-  : `<div class="still none" aria-hidden="true">${ic('series')}</div>`;
+const still = (e, s) => e.still ? `<div class="thumb">${img(e.still)}</div>` : s.fanart ? `<div class="thumb alt">${img(s.fanart)}</div>`
+  : `<div class="thumb none" aria-hidden="true">${ic('series')}</div>`;
 const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
 // A download going on for an episode, or sent from this screen: what its row says instead of offering it
 function trail(e, cards, sent) {
