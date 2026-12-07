@@ -1,0 +1,31 @@
+/* The Schedule (#/schedule): its week pager, the airings by day, Next Sync beside them from 680px, the hidden sheet's rows */
+.weekbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); margin: calc(-1 * var(--s3)) 0 var(--s3); }
+.pager { display: flex; align-items: center; gap: var(--s1); }
+.pager .pg { min-width: 7.5em; text-align: center; font: 600 var(--t-sub)/1 var(--font); }
+.pager .icon-btn { width: 44px; height: 44px; } .pager .fwd { scale: -1 1; }
+.upnext { margin-bottom: var(--s2); }
+.upnext:has(.band) .status { color: color-mix(in oklch, var(--label) 86%, transparent); } .upnext:has(.band) .status .glyph { background: oklch(1 0 0 / 0.42); }
+.sched { display: grid; gap: 0 var(--s7); }
+.airs { display: grid; gap: var(--s4); }
+.air { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: var(--s3); align-items: center; min-width: 0; border-radius: var(--r-thumb); }
+.air:focus-visible { outline-offset: 4px; }
+.air .shot { position: relative; }
+.air .time { position: absolute; left: 6px; top: 6px; padding: 3px 7px; border-radius: 7px; background: oklch(0.16 0 0 / 0.78); color: oklch(1 0 0);
+  font: 700 var(--t-cap)/1.1 var(--font); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+.atext { min-width: 0; } .atext .t { font: 600 var(--t-sub)/1.3 var(--font); }
+.atext .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); } .ast { margin-top: var(--s1); }
+.air.dim img { opacity: 0.55; } .air.dim .t { color: var(--label-2); }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) { .air img { transition: scale var(--d2) var(--ease); } .air:hover img { scale: 1.04; } }
+.late .thumb { width: 72px; } .late .when { white-space: nowrap; }
+.late .s.warn { color: var(--warn); font-weight: 600; }
+@container main (min-width: 680px) {
+  .sched { grid-template-columns: minmax(0, 1fr) 264px; align-items: start; }
+  .sched > .sync { grid-area: 1 / 2; position: sticky; top: var(--s5); }
+  .airs { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--s5) var(--s4); }
+  .sync .late .thumb { width: 56px; }  /* keeps 136 px for the late row's text in the narrower column, as 72 px does at 280 */
+  .air { grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--s2); }  /* a taller neighbour moves no words */
+}
+@container main (min-width: 760px) {
+  .sched { grid-template-columns: minmax(0, 1fr) 280px; } .airs { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .sync .late .thumb { width: 72px; }
+}
+@container app (min-width: 800px) { .pager .icon-btn { width: 36px; height: 36px; } }

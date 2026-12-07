@@ -1,0 +1,65 @@
+# Tests on every push; on main, the image too, pushed to this Forgejo's container registry as
+# <server>/<owner>/downstream:latest and :<commit> (and the same under <owner>/unshacklarr, the name
+# before the rename). A version tag (v0.2.0) puts :0.2.0 on the image
+# main built for that commit (tools/ci/retag.sh), built only if there is none. The beta UI's branch
+# (feat/beta-ui-rebuild) is pushed as :beta and :<commit>, never :latest.
+# The push needs a REGISTRY_TOKEN secret: a Forgejo token with the write:package scope.
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Tests
+        run: |
+          # uv at a pinned version, its archive checked against the sum its release publishes
+          curl -fsSLo /tmp/uv.tgz https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee  /tmp/uv.tgz" | sha256sum -c -
+          tar xzf /tmp/uv.tgz -C /tmp && export PATH="/tmp/uv-x86_64-unknown-linux-gnu:$PATH"
+          uv sync --locked --group test
+          # the beta UI's browser tests: Chromium at the version uv.lock's Playwright pins, its system libraries
+          # from the image's apt (the job's container runs as root, so no sudo is needed)
+          uv run --group test playwright install --with-deps chromium
+          uvx ruff@0.17.6 check --select F,RUF100 .
+          uvx ruff@0.17.6 format --check .
+          TZ=Europe/Paris uv run --group test pytest -q
+
+  image:
+    needs: test
+    # Frozen during Artic0din/DownStream consolidation (DownStream#54)
+    if: false && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/beta-ui-rebuild' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: docker
+    env:
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Build and push
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) tags="${GITHUB_REF#refs/tags/v}" ;;  # a release: its version only
+            refs/heads/feat/beta-ui-rebuild) tags="beta ${GITHUB_SHA::12}" ;;  # the beta UI: never :latest
+            refs/heads/main) tags="latest ${GITHUB_SHA::12}" ;;
+            *) echo "No image tags for $GITHUB_REF" >&2; exit 1 ;;  # the job's `if` ignores case
+          esac
+          if [ -z "$REGISTRY_TOKEN" ]; then echo "No REGISTRY_TOKEN secret: the image is not built"; exit 0; fi
+          host="${GITHUB_SERVER_URL#https://}"; host="${host%/}"
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          case "$GITHUB_REF" in  # a release: the image main built for its commit, if there is one
+            refs/tags/v*) REGISTRY_USER="$GITHUB_ACTOR" REGISTRY_PASSWORD="$REGISTRY_TOKEN" \
+                            sh tools/ci/retag.sh "$host" "$owner/downstream" "${GITHUB_SHA::12}" "${GITHUB_REF#refs/tags/v}" \
+                            && REGISTRY_USER="$GITHUB_ACTOR" REGISTRY_PASSWORD="$REGISTRY_TOKEN" \
+                            sh tools/ci/retag.sh "$host" "$owner/unshacklarr" "${GITHUB_SHA::12}" "${GITHUB_REF#refs/tags/v}" && exit 0 ;;
+          esac
+          # the docker client, checked against the sum it had when pinned: it runs with the registry token
+          curl -fsSLo /tmp/docker.tgz https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz
+          echo "4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640  /tmp/docker.tgz" | sha256sum -c -
+          tar xzf /tmp/docker.tgz -C /tmp
+          docker=/tmp/docker/docker
+          images="$host/$owner/downstream $host/$owner/unshacklarr"  # one image under both names: the old one for installs from before the rename
+          echo "$REGISTRY_TOKEN" | $docker login "$host" -u "$GITHUB_ACTOR" --password-stdin
+          $docker build --pull --build-arg SOURCE_REVISION="$GITHUB_SHA" $(for i in $images; do for t in $tags; do printf -- '-t %s:%s ' "$i" "$t"; done; done) .  # --pull: the base image's fixes too
+          for i in $images; do for t in $tags; do $docker push "$i:$t"; done; done

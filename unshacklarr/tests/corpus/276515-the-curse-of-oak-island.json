@@ -1,0 +1,1160 @@
+{
+ "title": "The Curse of Oak Island",
+ "tvdb": 276515,
+ "show": {
+  "service": "SBS",
+  "title": "https://www.sbs.com.au/ondemand/tv-series/the-curse-of-oak-island-drilling-down"
+ },
+ "tmdb_key": false,
+ "country": "AU",
+ "inputs": {
+  "service": [
+   {
+    "type": "episode",
+    "name": "Back to the Hunt",
+    "id": "sbs-11e01",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 11,
+    "number": 1
+   },
+   {
+    "type": "episode",
+    "name": "The Lot 5 Enigma",
+    "id": "sbs-11e02",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 11,
+    "number": 2
+   },
+   {
+    "type": "episode",
+    "name": "Decoding the Swamp",
+    "id": "sbs-11e03",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 11,
+    "number": 3
+   },
+   {
+    "type": "episode",
+    "name": "Written In The Stars",
+    "id": "sbs-11e04",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 11,
+    "number": 4
+   },
+   {
+    "type": "episode",
+    "name": "The Evolution Of The Dig",
+    "id": "sbs-11e05",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 11,
+    "number": 5
+   },
+   {
+    "type": "episode",
+    "name": "Zeroing In",
+    "id": "sbs-11e06",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 11,
+    "number": 6
+   },
+   {
+    "type": "episode",
+    "name": "Driven To Discover",
+    "id": "sbs-12e01",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 12,
+    "number": 1
+   },
+   {
+    "type": "episode",
+    "name": "The Chosen",
+    "id": "sbs-12e02",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 12,
+    "number": 2
+   },
+   {
+    "type": "episode",
+    "name": "The Mystery Deepens",
+    "id": "sbs-12e03",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 12,
+    "number": 3
+   },
+   {
+    "type": "episode",
+    "name": "Lucky 13",
+    "id": "sbs-13e01",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 13,
+    "number": 1
+   },
+   {
+    "type": "episode",
+    "name": "Ground Zero",
+    "id": "sbs-13e02",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 13,
+    "number": 2
+   },
+   {
+    "type": "episode",
+    "name": "A Treasured Fellowship",
+    "id": "sbs-13e03",
+    "language": "en",
+    "description": null,
+    "date": null,
+    "cover_url": null,
+    "year": null,
+    "series_title": "The Curse of Oak Island: Drilling Down",
+    "season": 13,
+    "number": 3
+   }
+  ],
+  "episodes": [
+   {
+    "id": 10001,
+    "seasonNumber": 0,
+    "episodeNumber": 1,
+    "title": "The Journey So Far",
+    "airDate": "2017-11-07",
+    "airDateUtc": "2017-11-08T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10002,
+    "seasonNumber": 0,
+    "episodeNumber": 2,
+    "title": "The Curse of Oak Island: The Top 25 Finds",
+    "airDate": "2019-10-08",
+    "airDateUtc": "2019-10-09T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10003,
+    "seasonNumber": 0,
+    "episodeNumber": 3,
+    "title": "The Curse of Oak Island: Top 25 Theories",
+    "airDate": "2019-10-15",
+    "airDateUtc": "2019-10-16T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10004,
+    "seasonNumber": 0,
+    "episodeNumber": 4,
+    "title": "The Curse of Oak Island: The Top 25 Moments",
+    "airDate": "2019-10-22",
+    "airDateUtc": "2019-10-23T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10005,
+    "seasonNumber": 0,
+    "episodeNumber": 5,
+    "title": "The Curse of Oak Island: The Top 25 Moments You Never Saw",
+    "airDate": "2019-10-29",
+    "airDateUtc": "2019-10-30T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10006,
+    "seasonNumber": 0,
+    "episodeNumber": 6,
+    "title": "The Curse of Oak Island: The Top 10 Finds",
+    "airDate": "2020-04-26",
+    "airDateUtc": "2020-04-27T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10007,
+    "seasonNumber": 0,
+    "episodeNumber": 7,
+    "title": "The Top 10 Moments You Never Saw",
+    "airDate": "2020-04-26",
+    "airDateUtc": "2020-04-27T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10008,
+    "seasonNumber": 0,
+    "episodeNumber": 8,
+    "title": "The Top 10 Theories",
+    "airDate": "2020-04-27",
+    "airDateUtc": "2020-04-28T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10009,
+    "seasonNumber": 0,
+    "episodeNumber": 9,
+    "title": "The Top 10 Moments",
+    "airDate": "2020-04-27",
+    "airDateUtc": "2020-04-28T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10010,
+    "seasonNumber": 0,
+    "episodeNumber": 10,
+    "title": "The Top Ten Finds You Never Saw",
+    "airDate": "2021-10-05",
+    "airDateUtc": "2021-10-06T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10011,
+    "seasonNumber": 0,
+    "episodeNumber": 11,
+    "title": "The Top Ten Templar Ties",
+    "airDate": "2021-10-12",
+    "airDateUtc": "2021-10-13T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10012,
+    "seasonNumber": 0,
+    "episodeNumber": 12,
+    "title": "The Top Ten Signs of Buried Treasure",
+    "airDate": "2021-10-19",
+    "airDateUtc": "2021-10-20T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10013,
+    "seasonNumber": 0,
+    "episodeNumber": 13,
+    "title": "The Fellowship's Top Ten Finds",
+    "airDate": "2021-10-26",
+    "airDateUtc": "2021-10-27T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10014,
+    "seasonNumber": 0,
+    "episodeNumber": 14,
+    "title": "Oak Island's Top Ten Suspects",
+    "airDate": "2022-10-11",
+    "airDateUtc": "2022-10-12T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10015,
+    "seasonNumber": 0,
+    "episodeNumber": 15,
+    "title": "The Fellowship's Top Ten Swamp Revelations",
+    "airDate": "2022-10-11",
+    "airDateUtc": "2022-10-12T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10016,
+    "seasonNumber": 0,
+    "episodeNumber": 16,
+    "title": "The Top Ten Portuguese Connections",
+    "airDate": "2022-10-25",
+    "airDateUtc": "2022-10-26T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10017,
+    "seasonNumber": 0,
+    "episodeNumber": 17,
+    "title": "The Fellowship's Top Ten Money Pit Discoveries",
+    "airDate": "2022-11-01",
+    "airDateUtc": "2022-11-02T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10018,
+    "seasonNumber": 0,
+    "episodeNumber": 18,
+    "title": "The Top Ten Ancient Structures",
+    "airDate": "2023-10-10",
+    "airDateUtc": "2023-10-11T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10019,
+    "seasonNumber": 0,
+    "episodeNumber": 19,
+    "title": "The Top Ten Treasure Theories",
+    "airDate": "2023-10-17",
+    "airDateUtc": "2023-10-18T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10020,
+    "seasonNumber": 0,
+    "episodeNumber": 20,
+    "title": "The Top Moments From Season Ten",
+    "airDate": "2023-10-24",
+    "airDateUtc": "2023-10-25T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10021,
+    "seasonNumber": 0,
+    "episodeNumber": 21,
+    "title": "The Top 10 Finds of Season 10",
+    "airDate": "2023-10-31",
+    "airDateUtc": "2023-11-01T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10022,
+    "seasonNumber": 0,
+    "episodeNumber": 22,
+    "title": "Drilling Down. The Lot 5 Enigma",
+    "airDate": "2023-12-26",
+    "airDateUtc": "2023-12-27T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10205,
+    "seasonNumber": 11,
+    "episodeNumber": 1,
+    "title": "On the Money",
+    "airDate": "2023-11-07",
+    "airDateUtc": "2023-11-08T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10206,
+    "seasonNumber": 11,
+    "episodeNumber": 2,
+    "title": "Heavy Lifting",
+    "airDate": "2023-11-14",
+    "airDateUtc": "2023-11-15T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10207,
+    "seasonNumber": 11,
+    "episodeNumber": 3,
+    "title": "Taking Their Shot",
+    "airDate": "2023-11-21",
+    "airDateUtc": "2023-11-22T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10208,
+    "seasonNumber": 11,
+    "episodeNumber": 4,
+    "title": "Shear Mystery",
+    "airDate": "2023-11-28",
+    "airDateUtc": "2023-11-29T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10209,
+    "seasonNumber": 11,
+    "episodeNumber": 5,
+    "title": "Muon The Horizon",
+    "airDate": "2023-12-05",
+    "airDateUtc": "2023-12-06T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10210,
+    "seasonNumber": 11,
+    "episodeNumber": 6,
+    "title": "The Grand Opening",
+    "airDate": "2023-12-12",
+    "airDateUtc": "2023-12-13T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10211,
+    "seasonNumber": 11,
+    "episodeNumber": 7,
+    "title": "The Great Flood",
+    "airDate": "2023-12-19",
+    "airDateUtc": "2023-12-20T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10212,
+    "seasonNumber": 11,
+    "episodeNumber": 8,
+    "title": "A Void at All Costs",
+    "airDate": "2024-01-02",
+    "airDateUtc": "2024-01-03T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10213,
+    "seasonNumber": 11,
+    "episodeNumber": 9,
+    "title": "Filling Cavities",
+    "airDate": "2024-01-09",
+    "airDateUtc": "2024-01-10T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10214,
+    "seasonNumber": 11,
+    "episodeNumber": 10,
+    "title": "Chain Reaction",
+    "airDate": "2024-01-16",
+    "airDateUtc": "2024-01-17T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10215,
+    "seasonNumber": 11,
+    "episodeNumber": 11,
+    "title": "Plugged Up",
+    "airDate": "2024-01-23",
+    "airDateUtc": "2024-01-24T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10216,
+    "seasonNumber": 11,
+    "episodeNumber": 12,
+    "title": "Digging Back In",
+    "airDate": "2024-01-30",
+    "airDateUtc": "2024-01-31T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10217,
+    "seasonNumber": 11,
+    "episodeNumber": 13,
+    "title": "Tea Time",
+    "airDate": "2024-02-06",
+    "airDateUtc": "2024-02-07T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10218,
+    "seasonNumber": 11,
+    "episodeNumber": 14,
+    "title": "Rick and Mortar",
+    "airDate": "2024-02-13",
+    "airDateUtc": "2024-02-14T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10219,
+    "seasonNumber": 11,
+    "episodeNumber": 15,
+    "title": "On Target",
+    "airDate": "2024-02-20",
+    "airDateUtc": "2024-02-21T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10220,
+    "seasonNumber": 11,
+    "episodeNumber": 16,
+    "title": "Dark and Stormy",
+    "airDate": "2024-02-27",
+    "airDateUtc": "2024-02-28T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10221,
+    "seasonNumber": 11,
+    "episodeNumber": 17,
+    "title": "Piling On",
+    "airDate": "2024-03-05",
+    "airDateUtc": "2024-03-06T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10222,
+    "seasonNumber": 11,
+    "episodeNumber": 18,
+    "title": "May The Norse Be With You",
+    "airDate": "2024-03-12",
+    "airDateUtc": "2024-03-13T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10223,
+    "seasonNumber": 11,
+    "episodeNumber": 19,
+    "title": "Hi Ho Silver",
+    "airDate": "2024-03-19",
+    "airDateUtc": "2024-03-20T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10224,
+    "seasonNumber": 11,
+    "episodeNumber": 20,
+    "title": "Wet and Wild",
+    "airDate": "2024-03-26",
+    "airDateUtc": "2024-03-27T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10225,
+    "seasonNumber": 11,
+    "episodeNumber": 21,
+    "title": "Straight as an Arrow",
+    "airDate": "2024-04-02",
+    "airDateUtc": "2024-04-03T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10226,
+    "seasonNumber": 11,
+    "episodeNumber": 22,
+    "title": "Abbey Road",
+    "airDate": "2024-04-09",
+    "airDateUtc": "2024-04-10T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10227,
+    "seasonNumber": 11,
+    "episodeNumber": 23,
+    "title": "Cone E Island",
+    "airDate": "2024-04-16",
+    "airDateUtc": "2024-04-17T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10228,
+    "seasonNumber": 11,
+    "episodeNumber": 24,
+    "title": "Hairy Situation",
+    "airDate": "2024-04-23",
+    "airDateUtc": "2024-04-24T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10229,
+    "seasonNumber": 11,
+    "episodeNumber": 25,
+    "title": "Worth the Weight",
+    "airDate": "2024-04-30",
+    "airDateUtc": "2024-05-01T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10230,
+    "seasonNumber": 12,
+    "episodeNumber": 1,
+    "title": "The New Digs",
+    "airDate": "2024-11-12",
+    "airDateUtc": "2024-11-13T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10231,
+    "seasonNumber": 12,
+    "episodeNumber": 2,
+    "title": "Whistle While You Work",
+    "airDate": "2024-11-19",
+    "airDateUtc": "2024-11-20T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10232,
+    "seasonNumber": 12,
+    "episodeNumber": 3,
+    "title": "The Saga Continues",
+    "airDate": "2024-11-26",
+    "airDateUtc": "2024-11-27T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10233,
+    "seasonNumber": 12,
+    "episodeNumber": 4,
+    "title": "Concrete Evidence",
+    "airDate": "2024-12-03",
+    "airDateUtc": "2024-12-04T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10234,
+    "seasonNumber": 12,
+    "episodeNumber": 5,
+    "title": "A Flood of Secrets",
+    "airDate": "2024-12-10",
+    "airDateUtc": "2024-12-11T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10235,
+    "seasonNumber": 12,
+    "episodeNumber": 6,
+    "title": "Hide and Seek",
+    "airDate": "2024-12-17",
+    "airDateUtc": "2024-12-18T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10236,
+    "seasonNumber": 12,
+    "episodeNumber": 7,
+    "title": "It's All Your Vault",
+    "airDate": "2025-01-07",
+    "airDateUtc": "2025-01-08T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10237,
+    "seasonNumber": 12,
+    "episodeNumber": 8,
+    "title": "A Bead On The Target",
+    "airDate": "2025-01-14",
+    "airDateUtc": "2025-01-15T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10238,
+    "seasonNumber": 12,
+    "episodeNumber": 9,
+    "title": "Brick By Brick",
+    "airDate": "2025-01-21",
+    "airDateUtc": "2025-01-22T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10239,
+    "seasonNumber": 12,
+    "episodeNumber": 10,
+    "title": "Graves Concerns",
+    "airDate": "2025-01-28",
+    "airDateUtc": "2025-01-29T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10240,
+    "seasonNumber": 12,
+    "episodeNumber": 11,
+    "title": "Best Caisson Scenario",
+    "airDate": "2025-02-04",
+    "airDateUtc": "2025-02-05T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10241,
+    "seasonNumber": 12,
+    "episodeNumber": 12,
+    "title": "Mapping It Out",
+    "airDate": "2025-02-11",
+    "airDateUtc": "2025-02-12T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10242,
+    "seasonNumber": 12,
+    "episodeNumber": 13,
+    "title": "Caissons Ho!",
+    "airDate": "2025-02-25",
+    "airDateUtc": "2025-02-26T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10243,
+    "seasonNumber": 12,
+    "episodeNumber": 14,
+    "title": "Sinking In",
+    "airDate": "2025-03-04",
+    "airDateUtc": "2025-03-05T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10244,
+    "seasonNumber": 12,
+    "episodeNumber": 15,
+    "title": "Channeling the Solution",
+    "airDate": "2025-03-11",
+    "airDateUtc": "2025-03-12T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10245,
+    "seasonNumber": 12,
+    "episodeNumber": 16,
+    "title": "Open Sesame",
+    "airDate": "2025-03-18",
+    "airDateUtc": "2025-03-19T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10246,
+    "seasonNumber": 12,
+    "episodeNumber": 17,
+    "title": "Boots on the Ground",
+    "airDate": "2025-03-25",
+    "airDateUtc": "2025-03-26T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10247,
+    "seasonNumber": 12,
+    "episodeNumber": 18,
+    "title": "If the Shoe Phips",
+    "airDate": "2025-04-01",
+    "airDateUtc": "2025-04-02T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10248,
+    "seasonNumber": 12,
+    "episodeNumber": 19,
+    "title": "Barreling Forward",
+    "airDate": "2025-04-08",
+    "airDateUtc": "2025-04-09T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10249,
+    "seasonNumber": 12,
+    "episodeNumber": 20,
+    "title": "Just Bead It",
+    "airDate": "2025-04-15",
+    "airDateUtc": "2025-04-16T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10250,
+    "seasonNumber": 12,
+    "episodeNumber": 21,
+    "title": "The Solution Solution",
+    "airDate": "2025-04-22",
+    "airDateUtc": "2025-04-23T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10251,
+    "seasonNumber": 12,
+    "episodeNumber": 22,
+    "title": "Knight After Knight",
+    "airDate": "2025-04-29",
+    "airDateUtc": "2025-04-30T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10252,
+    "seasonNumber": 12,
+    "episodeNumber": 23,
+    "title": "Family Ties",
+    "airDate": "2025-05-06",
+    "airDateUtc": "2025-05-07T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10253,
+    "seasonNumber": 12,
+    "episodeNumber": 24,
+    "title": "Into the Void",
+    "airDate": "2025-05-13",
+    "airDateUtc": "2025-05-14T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10254,
+    "seasonNumber": 12,
+    "episodeNumber": 25,
+    "title": "Uplifting Discoveries",
+    "airDate": "2025-05-20",
+    "airDateUtc": "2025-05-21T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10255,
+    "seasonNumber": 13,
+    "episodeNumber": 1,
+    "title": "The Comeback",
+    "airDate": "2025-11-04",
+    "airDateUtc": "2025-11-05T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10256,
+    "seasonNumber": 13,
+    "episodeNumber": 2,
+    "title": "Billion Dollar Baby",
+    "airDate": "2025-11-11",
+    "airDateUtc": "2025-11-12T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10257,
+    "seasonNumber": 13,
+    "episodeNumber": 3,
+    "title": "Medieval Intentions",
+    "airDate": "2025-11-18",
+    "airDateUtc": "2025-11-19T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10258,
+    "seasonNumber": 13,
+    "episodeNumber": 4,
+    "title": "The Smoking Gun",
+    "airDate": "2025-11-25",
+    "airDateUtc": "2025-11-26T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10259,
+    "seasonNumber": 13,
+    "episodeNumber": 5,
+    "title": "Keep On Rockin'",
+    "airDate": "2025-12-02",
+    "airDateUtc": "2025-12-03T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10260,
+    "seasonNumber": 13,
+    "episodeNumber": 6,
+    "title": "The Heat Is On",
+    "airDate": "2025-12-09",
+    "airDateUtc": "2025-12-10T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10261,
+    "seasonNumber": 13,
+    "episodeNumber": 7,
+    "title": "Walk the Line",
+    "airDate": "2025-12-16",
+    "airDateUtc": "2025-12-17T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10262,
+    "seasonNumber": 13,
+    "episodeNumber": 8,
+    "title": "Into the Fold",
+    "airDate": "2025-12-23",
+    "airDateUtc": "2025-12-24T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10263,
+    "seasonNumber": 13,
+    "episodeNumber": 9,
+    "title": "So Close, Yet Sonar",
+    "airDate": "2025-12-30",
+    "airDateUtc": "2025-12-31T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10264,
+    "seasonNumber": 13,
+    "episodeNumber": 10,
+    "title": "Boulder and Wiser",
+    "airDate": "2026-01-06",
+    "airDateUtc": "2026-01-07T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10265,
+    "seasonNumber": 13,
+    "episodeNumber": 11,
+    "title": "A Knight's Journey",
+    "airDate": "2026-01-13",
+    "airDateUtc": "2026-01-14T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10266,
+    "seasonNumber": 13,
+    "episodeNumber": 12,
+    "title": "A Fort Knight",
+    "airDate": "2026-01-20",
+    "airDateUtc": "2026-01-21T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10267,
+    "seasonNumber": 13,
+    "episodeNumber": 13,
+    "title": "Testing Their Metal",
+    "airDate": "2026-01-27",
+    "airDateUtc": "2026-01-28T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10268,
+    "seasonNumber": 13,
+    "episodeNumber": 14,
+    "title": "The Shining",
+    "airDate": "2026-02-03",
+    "airDateUtc": "2026-02-04T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10269,
+    "seasonNumber": 13,
+    "episodeNumber": 15,
+    "title": "Swamped",
+    "airDate": "2026-02-24",
+    "airDateUtc": "2026-02-25T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10270,
+    "seasonNumber": 13,
+    "episodeNumber": 16,
+    "title": "Raising the Stakes",
+    "airDate": "2026-03-03",
+    "airDateUtc": "2026-03-04T02:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10271,
+    "seasonNumber": 13,
+    "episodeNumber": 17,
+    "title": "The Missing Links",
+    "airDate": "2026-03-10",
+    "airDateUtc": "2026-03-11T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10272,
+    "seasonNumber": 13,
+    "episodeNumber": 18,
+    "title": "Breaking the Seal",
+    "airDate": "2026-03-17",
+    "airDateUtc": "2026-03-18T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10273,
+    "seasonNumber": 13,
+    "episodeNumber": 19,
+    "title": "Axis of Medieval",
+    "airDate": "2026-03-24",
+    "airDateUtc": "2026-03-25T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10274,
+    "seasonNumber": 13,
+    "episodeNumber": 20,
+    "title": "The Sands of Time",
+    "airDate": "2026-03-31",
+    "airDateUtc": "2026-04-01T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10275,
+    "seasonNumber": 13,
+    "episodeNumber": 21,
+    "title": "A Sacred Symbol",
+    "airDate": "2026-04-07",
+    "airDateUtc": "2026-04-08T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10276,
+    "seasonNumber": 13,
+    "episodeNumber": 22,
+    "title": "Road Trip",
+    "airDate": "2026-04-14",
+    "airDateUtc": "2026-04-15T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10277,
+    "seasonNumber": 13,
+    "episodeNumber": 23,
+    "title": "Island Hopping",
+    "airDate": "2026-04-21",
+    "airDateUtc": "2026-04-22T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10278,
+    "seasonNumber": 13,
+    "episodeNumber": 24,
+    "title": "Overseaing the Dig",
+    "airDate": "2026-04-28",
+    "airDateUtc": "2026-04-29T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   },
+   {
+    "id": 10279,
+    "seasonNumber": 13,
+    "episodeNumber": 25,
+    "title": "Pure Gold",
+    "airDate": "2026-05-05",
+    "airDateUtc": "2026-05-06T01:00:00Z",
+    "hasFile": false,
+    "absoluteEpisodeNumber": null
+   }
+  ],
+  "series": {
+   "tvdbId": 276515,
+   "tmdbId": 60603,
+   "title": "The Curse of Oak Island"
+  },
+  "tmdb": [],
+  "tvdb": {}
+ },
+ "expect": {
+  "available": {
+   "10022": {
+    "service": "S11E02",
+    "name": "The Lot 5 Enigma",
+    "match": "title"
+   }
+  },
+  "titlesAgree": true,
+  "season_map": {}
+ }
+}
