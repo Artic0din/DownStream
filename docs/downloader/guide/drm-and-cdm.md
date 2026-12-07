@@ -1,0 +1,684 @@
+# DRM & CDM Setup
+
+A Digital Rights Management (DRM) system protects most commercial streaming titles.
+To download a title and play it back, downstream needs to get the **content keys**
+for the encrypted tracks and then decrypt them. This page explains the DRM systems
+downstream supports, how to install a device so it can talk to a licence server, the
+difference between local and remote CDMs, and how to choose a decryption backend.
+
+!!! info "Who this page is for"
+    This is a practical configuration guide for end users of the downstream CLI.
+    A few sections have a **Developer** mark. They give internal behaviour that is
+    useful when you write a service, but you do not need them to download a protected
+    title.
+
+## Key concepts
+
+Before configuring anything, it helps to know the vocabulary. downstream draws a firm
+line between two things:
+
+- A **CDM** (Content Decryption Module) is the trusted "black box" that turns a
+  *licence challenge* into *content keys*. A **device** backs it: a file that carries
+  the cryptographic identity of a real client, such as a phone or a browser.
+- A **DRM system** is the wrapper around a CDM that parses the protection metadata,
+  drives the challenge → licence → keys handshake, and finally invokes an external
+  tool to physically decrypt the downloaded file.
+
+A handful of other terms show up throughout:
+
+| Term | Meaning |
+|------|---------|
+| **PSSH** | Protection System Specific Header. The per-system init data extracted from the file's init segment or the manifest. |
+| **KID** | Key ID: a 16-byte UUID identifying *which* key a track needs. |
+| **CEK** | Content Encryption Key: the AES content key, mapped from its KID. |
+| **Challenge** | The request the CDM produces, sent to the service's licence server. |
+| **Licence** | The server's response, which the CDM parses to recover the content keys. |
+
+For a Widevine or PlayReady title, the flow is: downstream reads the PSSH and KIDs
+from the track, asks the CDM for a licence challenge, sends that challenge to the
+service's licence server, hands the response back to the CDM to extract the keys, and
+then decrypts the file with those keys.
+
+## Supported DRM systems
+
+downstream has five DRM systems built in. Only the first two need a device file and a
+licence-server handshake. The rest are special cases. A DRM plugin adds another system (see
+[DRM plugins](#drm-plugins)).
+
+| System | Device file | Licence flow | Decryption |
+|--------|-------------|--------------|------------|
+| **Widevine** (Google) | `.wvd` | CDM challenge → licence server → CDM parses → keys | shaka-packager / mp4decrypt |
+| **PlayReady** (Microsoft) | `.prd` | CDM challenge (WRM header) → licence server → CDM parses → keys | shaka-packager / mp4decrypt |
+| **ClearKey (CENC)**, W3C EME `org.w3.clearkey` or the W3C common PSSH | none | JSON `{"kids":[...],"type":"temporary"}` → licence server returns a JWK Set. No CDM. | shaka-packager / mp4decrypt |
+| **ClearKey (HLS)**, AES-128 `EXT-X-KEY` | none | Key fetched directly from a URI or `data:` URL. No CDM, no challenge. | in-process AES-CBC |
+| **ClearKey (CTR)**, AES-128-CTR | none | The service gives the per-track key and IV. No CDM, no licence server. | in-process AES-CTR over the whole file |
+
+!!! warning "Three different ClearKeys"
+    "ClearKey (HLS)", "ClearKey (CENC)" and "ClearKey (CTR)" are entirely different systems that
+    happen to share a name. The HLS variant is the AES-128 content key that an `EXT-X-KEY`
+    tag references, and downstream decrypts it in-process. The CENC variant is the W3C
+    EME `org.w3.clearkey` scheme. It delivers keys as a JWK Set, and shaka-packager or
+    mp4decrypt decrypts it like Widevine. The CTR variant is one AES-CTR stream over a
+    whole file, with the content key and the IV that the service gives. None of them involves a device file.
+
+### Widevine vs PlayReady
+
+These are the two "real" DRMs, and in downstream they behave almost identically: the
+same PSSH/KID handling, the same decryption backends, and the same key-caching flow.
+The differences that matter to you are:
+
+- **Device file**: Widevine uses a `.wvd`. PlayReady uses a `.prd`.
+- **Availability**: some services offer only one system, some offer both. When a
+  manifest carries both, downstream picks the appropriate CDM for each track (see
+  [Widevine and PlayReady on the same title](#widevine-and-playready-on-the-same-title)).
+
+To download a Widevine-protected title you need a `.wvd` device. For PlayReady you
+need a `.prd` device. You can hold both, and downstream automatically selects the
+appropriate one for each track.
+
+!!! note "Tracks with only FairPlay protection"
+    downstream has no FairPlay CDM and never sends a FairPlay challenge.
+    For a FairPlay-only track it can send a PlayReady or Widevine challenge for the KIDs of the init
+    segments to the licence server of the platform, which works only when that server issues the same
+    content key to PlayReady or Widevine.
+    Only a service that defines this route does it. For another service, downstream leaves the FairPlay-only
+    tracks out of the selection and takes the next best track that licenses, with one line:
+    `Left out 1 FairPlay-only track: EXAMPLE has no FairPlay bridge hook`. When only FairPlay-only tracks
+    match your quality or range options, downstream skips the title, unless you use `--best-available`.
+    `--list` still shows every track.
+
+    The route works for HLS only, so a service that defines it still loses its FairPlay-only DASH tracks:
+    `Left out 1 FairPlay-only track: DASH has no FairPlay bridge`.
+    An encrypted DASH track with no DRM system that downstream can license stops with
+    `None of the key systems are supported`, and downstream keeps no output file.
+    A licence without the content key of a key ID, or with a content key that does not decrypt the
+    track, stops the download of that track with an error, and downstream keeps no output file.
+
+    When each `EXT-X-KEY` of an fMP4 playlist is sample encryption
+    for a DRM system that downstream cannot license, such as FairPlay, downstream reads the key ID from
+    the init segment and asks for the licence with your PlayReady or Widevine device. downstream reads one
+    key ID from each init segment. So it licenses a playlist that changes its content key correctly only
+    when each content key has its own init segment with a real key ID, after an `EXT-X-DISCONTINUITY`. This works
+    only when the licence server of the platform also issues that content key for that DRM system. MPEG-TS SAMPLE-AES stops with an error.
+    Each key ID must name one content key: a playlist that encrypts two blocks with two content keys under
+    one key ID gives wrong frames. A clear part under `METHOD=NONE` must have its own init segment, or the
+    track stops with an error.
+
+!!! info "Obtaining device files"
+    A `.wvd` or `.prd` encodes the private keys of a real client device. downstream
+    does **not** ship with one and cannot make the underlying secret material for
+    you. You must supply your own. The `wvd` and `prd` commands below manage and
+    provision device files once you have the raw cryptographic material.
+
+## Providing a device with the `wvd` and `prd` commands
+
+Device files live in two directories: `.wvd` files in `directories.wvds` and `.prd` files
+in `directories.prds`. Their defaults are in the
+[Directories reference](../reference/configuration/directories.md). To move them, set
+them under `directories` in your `downstream.yaml`:
+
+```yaml title="downstream.yaml"
+directories:
+  wvds: ~/downstream-data/WVDs
+  prds: ~/downstream-data/PRDs
+```
+
+### Widevine devices: the `wvd` command
+
+The `wvd` command group manages `.wvd` files.
+
+=== "Add an existing device"
+
+    ```console
+    $ downstream wvd add ./nexus_6p.wvd
+    ```
+
+    downstream validates the file and moves it into the WVDs directory. You can add
+    several at once by passing multiple paths.
+
+=== "Inspect a device"
+
+    ```console
+    $ downstream wvd parse nexus_6p
+    ```
+
+    Prints the System ID, Security Level, Type, Flags, and whether a Private Key,
+    Client ID, and VMP are present. downstream finds a bare name (no extension) inside
+    the WVDs directory. It uses a path with an extension as-is.
+
+=== "Create from raw material"
+
+    ```console
+    $ downstream wvd new "Nexus 6P" ./private_key.pem ./client_id.bin ./vmp.bin -t ANDROID -l 3
+    ```
+
+    Builds a `.wvd` from a PEM private key, a Client ID blob, and an optional
+    FileHashes (VMP) blob. `-t/--type` is the device type (default `Android`) and
+    `-l/--level` is the security level 1 to 3 (default `1`). The VMP argument is
+    optional.
+
+=== "Delete / dump"
+
+    ```console
+    $ downstream wvd delete nexus_6p
+    $ downstream wvd dump nexus_6p ./out
+    ```
+
+    `delete` removes a device (with a confirmation prompt). `dump` extracts a
+    device's contents (metadata, private key, Client ID, VMP) into a folder.
+    `dump` does not write into a device folder that is not empty.
+
+!!! warning "v1 WVD files must be migrated"
+    If loading a device fails with a message about a "v1 WVD file", it was made with
+    an older format. Migrate it with pywidevine before use:
+
+    ```console
+    $ pywidevine migrate --help
+    ```
+
+### PlayReady devices: the `prd` command
+
+The `prd` command group creates and maintains `.prd` files.
+
+=== "Create a new device"
+
+    ```console
+    $ downstream prd new ./zgpriv.dat ./bgroupcert.dat
+    ```
+
+    Provision a new device from a group key and group certificate. You can instead
+    point at a single folder that contains `zgpriv.dat` and `bgroupcert.dat`:
+
+    ```console
+    $ downstream prd new ./device_folder/
+    ```
+
+    downstream makes a fresh leaf certificate. The device goes into the folder that
+    you give, or into the PRDs directory when you give two files, or to `-o/--output`. Use `-e/--encryption_key` and `-s/--signing_key`
+    to supply your own ECC keys instead of generating them.
+
+=== "Reprovision"
+
+    ```console
+    $ downstream prd reprovision ./data/PRDs/mydevice.prd
+    ```
+
+    Regenerates the leaf certificate and encryption/signing keys of an existing
+    device in place. The device must be able to reprovision (a group key must be
+    present, that is, a version 3 or higher device).
+
+=== "Test against Microsoft's demo server"
+
+    ```console
+    $ downstream prd test ./data/PRDs/mydevice.prd -sl 2000 -c aesctr
+    ```
+
+    Runs a full challenge/licence/keys cycle against Microsoft's public PlayReady
+    test server and prints the returned keys, confirming the device works.
+    `-sl/--security-level` accepts `150`, `2000`, or `3000` (default `2000`).
+    `-c/--ckt` accepts `aesctr` or `aescbc`.
+
+=== "Export / inspect"
+
+    ```console
+    $ downstream prd export ./data/PRDs/mydevice.prd -o ./out
+    $ downstream prd inspect -d ./data/PRDs/mydevice.prd
+    ```
+
+    `export` writes the group key and group certificate of a device into a folder.
+    `inspect` shows each certificate in the chain of a device (`-d`) or of a chain
+    file (`-c`).
+
+## Selecting which device to use: the `cdm` config
+
+A device on disk is not enough. You must tell downstream which device to use
+for which service. That is the job of the `cdm` section, which maps a service tag to
+a device name (the file's name without extension). A `default` entry acts as the
+fallback:
+
+```yaml title="downstream.yaml"
+cdm:
+  default: nexus_6p_26830_l3
+  EXAMPLE1: chromecdm_l3
+  EXAMPLE2: sm_g935f_l1
+```
+
+Lookups are case-insensitive.
+
+!!! tip "The device name is the file name"
+    A device named `chromecdm_l3` in the config resolves to a remote CDM of that `name` in
+    `remote_cdm` (see [Remote CDMs](#remote-cdms) below), else to a device file such as
+    `chromecdm_l3.wvd` in the device directories. The
+    [`cdm` reference](../reference/configuration/drm.md#cdm) gives the lookup order.
+
+### Advanced selection: by quality, DRM, or profile
+
+Instead of a plain name, a `cdm` entry can be a nested mapping, letting downstream pick
+a different device based on the track quality, the DRM system, or the active service
+profile.
+
+=== "By quality"
+
+    downstream compares each config key against the video height. You can use exact
+    heights or comparisons (`>=1080`, `>720`, `<=576`, `<480`). The most specific one
+    wins.
+
+    ```yaml
+    cdm:
+      SOMESERVICE:
+        ">=1080": sm_g935f_l1
+        default: chromecdm_l3
+    ```
+
+=== "By DRM system"
+
+    Keys `widevine` and `playready` select a device per system. downstream applies
+    these automatically, using the `widevine` device for Widevine tracks and the
+    `playready` device for PlayReady tracks.
+
+    ```yaml
+    cdm:
+      SOMESERVICE:
+        widevine: sm_g935f_l1
+        playready: mydevice_sl3
+    ```
+
+=== "By profile"
+
+    downstream compares each config key against the active profile, with a `default`
+    fallback.
+
+    ```yaml
+    cdm:
+      SOMESERVICE:
+        premium: sm_g935f_l1
+        default: chromecdm_l3
+    ```
+
+## Local vs remote CDMs
+
+A CDM can operate in two places:
+
+- A **local CDM** loads a `.wvd` or `.prd` device from your machine and performs the
+  challenge/licence/keys handshake locally. This is what the `cdm` mapping above
+  resolves to by default.
+- A **remote CDM** delegates the CDM operations to an HTTP API. Your device (and its
+  secrets) live on the remote CDM host. downstream sends it PSSH/challenge data and
+  receives keys back. This is useful for sharing a high-security-level device, using
+  a hosted content key service, or keeping device secrets off your download machine.
+
+The device name in your `cdm` mapping resolves to a remote CDM whenever it matches the
+`name` of an entry in the `remote_cdm` list. Otherwise it falls back to a local
+`.prd`/`.wvd` file of that name.
+
+## Remote CDMs
+
+You declare remote CDMs as a list under `remote_cdm`. Each entry has a `name` (which
+you then reference from the `cdm` mapping) and a shape that depends on its `type`.
+There are four kinds.
+
+### Widevine remote CDM (pywidevine serve)
+
+With no `type` field and a non-PlayReady device type, downstream treats the entry as a
+standard pywidevine "serve" endpoint:
+
+```yaml title="downstream.yaml"
+remote_cdm:
+  - name: my_wv_remote
+    device_type: ANDROID
+    system_id: 26830
+    security_level: 3
+    host: https://cdm.example.com
+    secret: your-api-secret
+    device_name: sm_g935f_l1
+
+cdm:
+  default: my_wv_remote
+```
+
+The [`remote_cdm` reference](../reference/configuration/drm.md#remote_cdm) gives the default
+of each field and the two spellings of each field name.
+
+### PlayReady remote CDM
+
+If the device type is `PLAYREADY`, downstream routes the entry to the pyplayready
+remote CDM:
+
+```yaml title="downstream.yaml"
+remote_cdm:
+  - name: my_pr_remote
+    device_type: PLAYREADY
+    security_level: 3000
+    host: https://cdm.example.com
+    secret: your-api-secret
+    device_name: mydevice_sl3
+```
+
+!!! warning "The `host` must end in `/playready`"
+    For a PlayReady remote CDM the `host` URL has to include the trailing
+    `/playready` path segment (e.g. `https://cdm.example.com/playready`). pyplayready's
+    `RemoteCdm` treats `host` as a base and appends its own endpoint paths on top of it,
+    so a host without the suffix points the requests at the wrong location. The symptom
+    is `404` responses from the server rather than an obvious configuration error.
+
+A pywidevine or pyplayready serve API can operate behind a reverse proxy or a CDN. Refer to
+[Serve APIs behind a proxy](../reference/configuration/drm.md#remote_cdm).
+
+### Decrypt Labs (hosted KeyXtractor API)
+
+Set `type: decrypt_labs` to use Decrypt Labs' hosted KeyXtractor service, which
+includes an intelligent key-caching layer:
+
+```yaml title="downstream.yaml"
+remote_cdm:
+  - name: decryptlabs
+    type: decrypt_labs
+    device_name: L1        # ChromeCDM, L1, L2, L3 (Widevine) or SL2, SL3 (PlayReady)
+    # host: https://keyxtractor.decryptlabs.com   # optional, this is the default
+    # secret: ...          # optional if decrypt_labs_api_key is set globally
+
+decrypt_labs_api_key: your-decrypt-labs-key
+```
+
+downstream sends the API key as the `decrypt-labs-api-key` header. If you do not write
+`secret` on the entry, downstream falls back to the global `decrypt_labs_api_key` value.
+If neither is present it raises an error. The
+[`decrypt_labs` fields](../reference/configuration/drm.md#remote-cdm-decrypt-labs) give the host,
+system ID and security level that downstream uses when you leave them out.
+
+### Custom API (`custom_api`)
+
+For an arbitrary CDM HTTP API, `type: custom_api` provides a fully configurable client
+that adapts to almost any request/response shape through YAML alone. A minimal example:
+
+```yaml title="downstream.yaml"
+remote_cdm:
+  - name: my_custom
+    type: custom_api
+    device:
+      name: ChromeCDM
+      type: CHROME          # CHROME, ANDROID, or PLAYREADY
+      system_id: 26830
+      security_level: 3
+    auth:
+      type: bearer          # header, bearer, or basic
+      key: your-token
+    endpoints:
+      get_request:
+        path: /get-challenge
+        method: POST
+      decrypt_response:
+        path: /get-keys
+        method: POST
+    timeout: 30
+```
+
+The `custom_api` type supports much more: request/response field remapping,
+transforms (base64/hex/JSON encoding, `kid:key` parsing), conditional parameters,
+and success/error detection. Its full schema is for developers
+who integrate a bespoke CDM API. See the developer note below.
+
+!!! note "Developer: full `custom_api` schema"
+    A `custom_api` entry accepts these sub-objects:
+
+    - `device` (`name`, `type`, `system_id`, `security_level`)
+    - `auth` (`type` of `header`/`bearer`/`basic` with the matching credential fields,
+      plus `custom_headers`)
+    - `endpoints` (`get_request` and `decrypt_response`, each `{path, method, timeout}`)
+    - per-endpoint `request_mapping` (`param_names`, `static_params`,
+      `conditional_params`, `transforms`, `nested_params`, `exclude_params`) and
+      `response_mapping` (`fields`, `transforms`, `response_types`,
+      `success_conditions`, `error_fields`, `key_fields`)
+    - `legacy` and `timeout`
+
+    downstream infers PlayReady mode when `device.type == PLAYREADY` or the device name
+    is `SL2`/`SL3`.
+
+## Decryption backends
+
+Once downstream knows the content keys, one of two external tools decrypts the
+encrypted file (for Widevine, PlayReady, and ClearKey-CENC):
+
+- **shaka-packager** is the default.
+- **mp4decrypt** is part of the Bento4 tools.
+
+Both must be discoverable in downstream's bundled `binaries/` directory, the
+`binaries` folder of your user data directory, or on your `PATH`. If the selected tool's binary is missing at decrypt time, downstream raises an
+"executable not found but is required" error. See [dependencies](../getting-started/installation.md) for
+installation.
+
+You choose the backend with the `decryption` config key. It can be a single value applied
+globally, or a per-service mapping:
+
+=== "Global default"
+
+    ```yaml title="downstream.yaml"
+    decryption: shaka
+    ```
+
+=== "Per service"
+
+    ```yaml title="downstream.yaml"
+    decryption:
+      default: shaka
+      SOMESERVICE: mp4decrypt
+    ```
+
+!!! info "How the value is interpreted"
+    The default is `shaka`. `mp4decrypt` selects mp4decrypt, and **anything else**
+    (including `shaka`) selects shaka-packager. The
+    [`decryption` reference](../reference/configuration/drm.md#decryption) gives how downstream
+    reads the value, and the tracks that use mp4decrypt whatever this setting says.
+
+The two backends give equivalent output for a standard CENC title. In most
+conditions shaka-packager is the better backend. Switch a specific service to
+`mp4decrypt` if you find a track that shaka-packager cannot decrypt.
+
+!!! note "ClearKey (HLS) does not use these tools"
+    downstream decrypts an HLS AES-128 ClearKey title in-process with AES-CBC, and
+    ignores the `decryption` setting entirely. You do not need to configure anything.
+
+## ClearKey
+
+### ClearKey over HLS (AES-128)
+
+When an HLS playlist references a content key with an `EXT-X-KEY` tag, downstream
+fetches the content key directly (from the given URI or an inline `data:` URL) and
+decrypts each segment in-process with AES-CBC. There is no device, no CDM, and no
+licence challenge, so you do not set anything up. downstream decrypts such tracks
+automatically during download.
+
+The `EXT-X-KEY` URI must return a content key of exactly 16 bytes, or the download stops with an error.
+If a decrypted segment has no valid PKCS7 padding, downstream keeps the output and
+logs one warning for the track, because the content key is possibly wrong.
+
+### ClearKey over CENC (W3C EME `org.w3.clearkey`)
+
+The CENC ClearKey scheme is a proper licence flow, but the "licence server"
+returns the keys as a JWK Set and not a DRM-wrapped blob. downstream builds a W3C
+EME request of the form:
+
+```json
+{"kids": ["<base64url-kid>", ...], "type": "temporary"}
+```
+
+It sends this to the manifest's licence URL (or to whatever a service's ClearKey
+licence hook returns) and reads the JSON Web Key set back. You do not need a device
+file. The decrypted file still goes through shaka-packager or mp4decrypt like any
+other CENC track, so the `decryption` setting applies.
+
+A DASH manifest can also give the KID of a ClearKey track with only the W3C common PSSH
+(`urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`). The common PSSH can name KIDs for any DRM
+system, so downstream reads it as ClearKey (CENC) only when the manifest and the init segment
+give no other DRM system. This scheme has no licence URL in the manifest, so the content key
+must come from the service's ClearKey licence hook or from a key vault.
+
+### ClearKey over a whole file (AES-CTR)
+
+Some services encrypt one whole audio file with AES-128-CTR and give the content key and
+the IV with the track. downstream decrypts the file in-process after the download. There is
+no device, no CDM and no licence challenge. The licence step of a download or of a `--skip-dl` run licenses
+the content key, so `--list` asks for none. The IV, the length of the header in front of the media and the
+signature the file must start with travel with the track list.
+
+Over `--remote` the track list carries no content key. After the track selection the client asks the server
+for the content key of each chosen track, and then it decrypts the file itself. The server licenses only for an
+API key with the `server_cdm` grant for the service. Without it, or in a remote session on the server's device, the
+track stops with one error before its download. A decrypted file with another
+signature raises an error and stays encrypted. A decrypted file in a paged AAC container (`SpAC`) becomes an
+`.m4a` file that declares HE-AACv2 and whose edit list removes the coder delay, so the file has the length of the
+track. This needs [MP4Box](../getting-started/installation.md#recommended-and-optional-tools) on the machine that
+decrypts, the client over `--remote`. Without it the file becomes one ADTS stream, which the mux step packs into
+an `.m4a` file that keeps the coder delay.
+
+The client must know this cipher as well as the server: a client without it drops the DRM entry without a
+log and saves the encrypted file.
+
+## Widevine and PlayReady on the same title
+
+A single manifest can advertise both Widevine and PlayReady. downstream picks the CDM
+per track: if a track needs a system that your loaded CDM cannot supply, it
+transparently switches to the appropriate device for that track using your `cdm`
+mapping. If it cannot find a matching device, it fails with a clear message such as:
+
+```
+Title needs a Widevine CDM but SOMESERVICE is configured with PlayReady.
+```
+
+Use the `cdm` mapping's [DRM-based selection](#advanced-selection-by-quality-drm-or-profile)
+to configure a device for each system. downstream selects the right one per track
+automatically.
+
+### License both systems with `--all-drm`
+
+By default a track licenses with one DRM system. `--all-drm` gets the content keys for
+Widevine and for PlayReady on each track that offers both. Use it with `--skip-dl` and
+`--export` to keep the content keys and the DRM init data of both systems. The two
+systems can list different sets of KIDs, and downstream keeps the content keys of both.
+
+```shell
+downstream-dl dl --skip-dl --all-drm --export EXAMPLE 81234567
+```
+
+- The `cdm` mapping must name a device for each system. A single device name, or `--cdm`,
+  stops the run with an error that names the missing system.
+- The order of the `widevine` and `playready` config keys in the `cdm` entry sets the order
+  of the two systems, as in a run without the flag. Each track licenses first with the
+  system of the first config key.
+- A Key Vault is read first, as in a run without the flag. A DRM system sends a challenge
+  only for a KID that no Key Vault and no earlier track of the run gave a content key
+  for. When the first system returns all the KIDs of the second, the second sends no
+  challenge.
+- With `--cdm-only`, downstream does not read the Key Vaults, and each DRM system sends one
+  challenge for a set of KIDs in a run.
+- A service with a Widevine licence function only gets the PlayReady challenge through that
+  function. If its licence server refuses the challenge, that DRM system does not license.
+- If one DRM system does not license, the title fails. With `--best-available` downstream
+  shows a warning and continues, if the other system gave the content key of the track.
+  downstream does not send the challenge again for the same KIDs in that run.
+- A track gets its DRM systems from the manifest. For a DASH track or a direct URL,
+  downstream also reads the init segment for a system that the manifest does not carry.
+- With `--cdm-only`, the service gets a challenge from each DRM system for each set of
+  KIDs. A licence server that limits the request rate can answer `429`, and downstream then
+  tries again.
+
+!!! note "Where `--all-drm` licenses one system only"
+    - A service that gets a different manifest for each DRM system. downstream shows a
+      warning one time when a track offers one system only.
+    - A service that fetched its playback for one DRM system and refuses the other. That
+      system does not license, so the title fails unless you use `--best-available`.
+    - An HLS playlist that changes its `EXT-X-KEY` entries part-way: only the first set
+      licenses with the second system.
+    - An HLS playlist with only FairPlay key tags, for a service that defines the FairPlay
+      route: the DRM system of the track's `drm_preference`, else of the configured CDM, licenses it.
+    - A remote session that the server CDM licenses, and `downstream import`. downstream
+      shows a warning and ignores the flag.
+    - A remote CDM that stores content keys can answer without a challenge to the service.
+
+## DRM plugins
+
+A DRM system that is not built in comes from a plugin. A plugin is a zip file or a folder that holds
+one Python package. Put it in [`directories.plugins`](../reference/configuration/directories.md).
+downstream loads the plugins once per process, at the first DRM lookup, and never from a peer or a URL.
+Restart `downstream-dl serve` after you add or replace a plugin.
+A plugin that does not load gives one warning that names its file.
+When a folder and a zip file have the same name, the zip file gives a warning and is skipped, unless the folder failed to load.
+A track that needs a plugin that is not loaded stops with `No DRM plugin '<id>' is installed`.
+
+A plugin sets the facts of its system: its id, its label, how it gets the content key, and how it
+decrypts. The service gives the content key of a plugin that holds its key. A plugin device licenses
+a plugin that licenses locally, at the licence step of a download, after the vault lookup, as for a CDM
+track: `--list` sends no licence, and `--vaults-only` and `--cdm-only` apply. A plugin decrypts each segment and then the merged file, or the
+merged file once. The README of each plugin gives its device files, its tools and its limits.
+
+- **Devices:** a plugin device file is `<name><suffix>`, with the suffix that the plugin sets. A plugin
+  can carry its own device files and name a default device. downstream looks for a device in
+  `directories.wvds`, then in `directories.prds`, then in the device files of the plugin, so your own
+  file comes first. A service that needs a plugin device gets the default device of the plugin when
+  its [`cdm`](#selecting-which-device-to-use-the-cdm-config) entry names no device of that system.
+  To use another device, name it under the plugin id in the `cdm` mapping, as you name a device
+  under `widevine`.
+- **`--remote`:** the server and each client must load the same plugin. When a client opens a
+  remote session, it sends the id and the version of each plugin it loads. For a plugin device, it also sends
+  the values of the device attributes that the plugin names (for example the security level), never a
+  path or a device file. The server sends the plugin id, the KIDs, the label and the data that the
+  plugin lets a peer carry; never a content key or a path. The server refuses a title with a track of
+  a plugin that the client did not send with `This title needs the DRM plugin '<id>', which your
+  downstream does not have`, before it sends the track list. A client that sends no plugin list (an
+  older downstream) gets `This title needs the DRM plugin '<id>', and your downstream sends no plugin
+  list`. In a remote session that the client's device licenses, the service on the server reads the
+  values that the client sent, so it picks the data that the client's device can license.
+  In a remote session that uses the server CDM, the server licenses a plugin DRM that licenses locally
+  with its own plugin device, under the licence cap of the API key. With `--cdm-only`, in a session
+  that the client licenses, and for a track above the cap, the client licenses with its own plugin
+  device. The plugin data can be bound to the device that the service on the server read, so a
+  different client device can fail to read it.
+- **Export:** an export writes a plugin DRM under the plugin id, with the same fields as `--remote`.
+  An import without the plugin stops with `Unknown DRM system '<id>' in the export`.
+- **Decode check:** FFmpeg checks the content key of a plugin DRM that licenses locally after the
+  merge, as for a vault key. A content key that does not decode stops the track (see
+  [Vaults](vaults.md#wrong-keys-from-a-poisoned-vault)).
+
+## Keys, vaults, and caching
+
+Fetching a licence is comparatively slow and, for some services, rate-limited.
+downstream therefore resolves each key ID in this order before ever contacting a
+licence server:
+
+1. The content keys that a remote server gives over `--remote`, or that an export holds
+   for `downstream import`.
+2. The content keys that the run already holds: from the service, or from an earlier track.
+3. Your configured [key vaults](vaults.md).
+4. Only if still missing, a licence from the CDM.
+
+After a successful licence, downstream writes the recovered keys back to all
+configured vaults, so future downloads can skip the licence server.
+[`--vaults-only`, `--cdm-only` and `--cdm`](cli-reference.md#drm-keys-decryption) change
+this for one `dl` run.
+
+See [key vaults](vaults.md) for how to configure vault backends.
+
+## Debugging DRM issues
+
+A few configuration toggles help when a title will not decrypt: `debug`, `debug_keys` (logs
+the content keys) and `debug_requests` (logs each HTTP request, see
+[Debugging HTTP traffic](troubleshooting.md#debug-requests)). Their defaults and effects are in
+the [logging and debug reference](../reference/configuration/misc.md#logging-privacy-debug).
+
+```yaml title="downstream.yaml"
+debug_keys: true
+debug_requests: true
+```
+
+!!! warning "Keys and paths in logs"
+    When you enable key logging, downstream writes content keys (`KID:KEY`) to the logs.
+    Treat those logs as sensitive. The unrelated `redact_paths` option (default
+    `true`) masks local directory paths in log output.
+
+## See also
+
+- [CLI reference](cli-reference.md#drm-keys-decryption): the DRM-related flags of the `dl` command.
+- [Platform DRM Requirements](platform-drm-requirements.md): community-reported CDM levels per streaming service.
+- [Key vaults](vaults.md): caching content keys across downloads.
+- [Configuration](../reference/configuration/index.md): the full `downstream.yaml` reference.
+- [Dependencies](../getting-started/installation.md): installing shaka-packager and mp4decrypt.

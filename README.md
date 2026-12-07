@@ -1,14 +1,33 @@
 # DownStream
 
-Unified media downloader, service adapters, web UI, and Sonarr automation application consolidated with full Git history from `Artic0din/unshackle`, `Artic0din/Unshacklarr`, and `Artic0din/Molt`.
+![Version](https://img.shields.io/badge/version-1.6.0-blue)
 
-## Current Consolidation Layout (Phase 1 — #54)
+Unified streaming archival downloader, built-in service adapters, web UI, and Sonarr automation application.
 
-- `unshackle/` — core download engine and CLI (`Artic0din/unshackle@dev`)
-- `unshacklarr/` — Shelf web GUI and Sonarr automation (`Artic0din/Unshacklarr@main`, including `feat/beta-ui-rebuild`)
-- `molt/` — 14 streaming service adapters and shared helpers (`Artic0din/Molt@main`)
+## Package Layout
 
-Follow consolidation milestones `#55`–`#59` for unified `uv` packaging, hard-fork rename into `downstream`, single-process `aiohttp` collapse, GHCR container cutover, and legacy repository archival.
+- `downstream/downloader/` — core download engine and `downstream-dl` CLI
+- `downstream/services/` — 14 built-in streaming service adapters and shared `_common/` helpers (with optional override directory via `DOWNSTREAM_SERVICES_DIR` or `downstream/downloader/downstream-example.yaml`)
+- `downstream/web/` — web UI, Sonarr scheduler, and `downstream` CLI
+
+## Built-in Services (Authentication and CDM)
+
+| Tag | Name | .wvd | .prd | Pairing | Cookies | User/Pass |
+| --- | --- | --- | --- | --- | --- | --- |
+| `AMZN` | Amazon Prime Video | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `ATVP` | Apple TV+ | ✓ | ✓ | ✗ | ✓ | ✗ |
+| `AUBC` | ABC iview | ✓ | ✗ | ✓ | ✗ | ✗ |
+| `BINGE` | Binge | ✓ | ✗ | ✓ | ✗ | ✗ |
+| `DSNP` | Disney+ | ✓ | ✓ | ✓ | ✗ | ✓ |
+| `HAYU` | Hayu | ✓ | ✗ | ✓ | ✓ | ✗ |
+| `HMAX` | HBO Max | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `NF` | Netflix | ✓ | ✓ | ✗ | ✓ | ✓ |
+| `NINE` | 9Now | ✓ | ✓ | ✓ | ✗ | ✗ |
+| `PMTP` | Paramount+ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `SBS` | SBS On Demand | ✓ | ✓ | ✓ | ✗ | ✗ |
+| `SEVEN` | 7plus | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `STAN` | Stan | ✓ | ✓ | ✓ | ✓ | ✗ |
+| `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
 
 ## Licence
 

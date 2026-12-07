@@ -1,0 +1,557 @@
+# Subtitles
+
+Subtitles are first-class tracks in downstream. When you download a title, downstream
+parses the subtitle tracks from the manifest alongside video and audio. It downloads
+them, cleans them up, and optionally converts them to the format you want. It then muxes
+them into the final Matroska file, or writes them out as sidecar files next to it. The
+sections below cover the supported formats, how downstream normalises tracks after
+download, how to select and filter subtitles, and every subtitle-related configuration
+option.
+
+A handful of `dl` flags and a small `subtitle` block in your
+[configuration file](../getting-started/configuration-file.md) control most of this. See
+[Downloading](downloading.md) for how subtitle flags fit into a full download command.
+
+## Supported formats
+
+downstream understands the following subtitle codecs. The **Format** column is the value
+shown in track listings. The **Extension** column is the file extension used on disk.
+
+| Codec (internal name) | Format | Extension | Notes |
+| --- | --- | --- | --- |
+| `SubRip` | SRT | `srt` | SubRip, the most widely compatible plain-text format |
+| `SubStationAlpha` | SSA | `ssa` | SubStation Alpha (styled) |
+| `SubStationAlphav4` | ASS | `ass` | Advanced SubStation Alpha (styled) |
+| `TimedTextMarkupLang` | TTML | `ttml` | Timed Text Markup Language (IMSC/DFXP) |
+| `WebVTT` | VTT | `vtt` | WebVTT |
+| `SAMI` | SMI | `smi` | Synchronized Accessible Media Interchange |
+| `MicroDVD` | SUB | `sub` | MicroDVD |
+| `MPL2` | MPL2 | `mpl2` | MPL2 |
+| `TMP` | TMP | `tmp` | TMP |
+| `SCC` | SCC | `scc` | Scenarist Closed Captions (CEA-608), read only |
+| `fTTML` | STPP | `stpp` | MPEG-DASH box-encapsulated TTML (IMSC1) |
+| `fVTT` | WVTT | `wvtt` | MPEG-DASH box-encapsulated WebVTT |
+
+!!! note "The two boxed formats convert automatically"
+    `fTTML` (STPP) and `fVTT` (WVTT) are the fragmented, MP4-box-encapsulated forms that
+    DASH and HLS deliver. You never keep these as-is: right after download they are
+    unwrapped into their plain counterparts (`fTTML` becomes TTML and `fVTT` becomes
+    WebVTT), so you always end up with an editable text subtitle. For a DASH track, the
+    unwrap also subtracts the manifest's `presentationTimeOffset` from the cue times, so the
+    subtitles stay in sync with the video. For an ISM track whose cues count from the start of
+    each fragment, the unwrap moves every cue onto the timeline of the track. Note that this is a
+    one-way, source-only relationship: you can convert *from* these boxed formats, but no
+    backend can write them as an output target, so they can never be a conversion
+    destination.
+
+## What happens to a subtitle after download
+
+A subtitle download does more than save a file. Once the bytes are on disk, downstream runs
+format-appropriate clean-up to make a single, valid file:
+
+- **Encoding**: downstream forces non-boxed subtitles to UTF-8, and unescapes stray
+  `&lrm;` / `&rlm;` bidirectional entities.
+- **Segment merging**: when a WebVTT or boxed subtitle arrives as many DASH/HLS
+  segments, downstream merges the segments back into one continuous document with
+  correct timing. A cue that a segment boundary cuts in two comes out as one cue.
+- **WebVTT sanitisation**: merged WebVTT runs through a repair pipeline that clamps
+  negative timestamps to `00:00:00.000`, removes stray cue identifiers (like `Q0`, `Q1`)
+  that confuse downstream parsers, and merges multi-line cues that a service split into
+  separate overlapping cues. By default downstream keeps the original styling and layout
+  (see [`preserve_formatting`](../reference/configuration/download.md#subtitle)).
+- **Cue markup normalisation**: downstream removes the WebVTT-only parts of a cue
+  payload, so no player draws them as dialogue. See
+  [Cue markup](#cue-markup-and-html-entities).
+- **TTML for muxing**: Matroska cannot carry TTML. If you do not request a specific
+  output format, downstream automatically converts any plain TTML track to WebVTT before
+  muxing (the closest lossless equivalent). Boxed `fTTML` is likewise unwrapped to TTML
+  first.
+- **SCC for muxing**: Matroska cannot carry SCC, and no later step can read it. Before
+  muxing, downstream converts an SCC track straight to the `--sub-format` you request
+  when that is SRT, WebVTT or TTML, and to SRT in all other cases (no `--sub-format`,
+  `original`, or another format, which downstream then makes from the SRT). Choose
+  `--sub-format vtt` to keep the caption rows: WebVTT keeps a top-of-screen caption at
+  the top, SRT does not. downstream reads only the CC1 channel. An SCC file with no CC1
+  captions gives an empty track and a warning.
+
+You normally do not need to think about any of this. It gives a clean file.
+
+## Selecting and filtering subtitles
+
+Subtitle selection happens through `dl` flags. The most important is language selection.
+The [language and subtitle flags](cli-reference.md#language-subtitles) give the meaning and
+default of each one. `--subs-only`, `--no-subs` and `--skip-subtitle-errors` are with the
+[track-type flags](cli-reference.md#track-type-inclusion-exclusion).
+
+### Choosing languages
+
+By default (`--s-lang all`) downstream keeps every subtitle language the service offers.
+To narrow it down, pass a comma-separated list of language tags:
+
+```shell title="English and Spanish subtitles only"
+downstream-dl dl --s-lang en,es EXAMPLE 81234567
+```
+
+A tag without a region selects the variant it means, such as `en-US` for `en`, and every
+regional form only when the title has no such variant. A tag with a region matches only
+that variant:
+
+```shell title="Only Latin-American Spanish, no other Spanish variants"
+downstream-dl dl --s-lang es-419 EXAMPLE 'https://www.example.com/...'
+```
+
+If a requested language is missing, downstream continues with the languages it found and
+tells you which ones it dropped. To stop the title instead, use `--require-subs`. See
+[exact vs fuzzy matching](downloading.md#exact-vs-fuzzy-matching) for the full rules.
+
+### Requiring languages before downloading
+
+`--require-subs` is a gate rather than a filter. If any language you name is missing, the
+title fails, even under `--best-available`. It does not select tracks: `--s-lang` still
+decides what to keep. This is useful for batch jobs where you want a title without your
+must-have language to fail loudly, and not to silently give a partial result.
+
+```shell title="Fail unless both English and French subs exist, then grab everything"
+downstream-dl dl --require-subs en,fr EXAMPLE B0ABCDEFGH
+```
+
+### Forced subtitles
+
+Forced tracks carry only the important on-screen signs and foreign-dialogue lines meant
+to display even when you watch in your own language. They are **excluded by
+default**. Add `-fs` / `--forced-subs` to include them:
+
+```shell title="Include forced tracks alongside full subtitles"
+downstream-dl dl --s-lang en --forced-subs EXAMPLE 81234567
+```
+
+`-fs` keeps forced tracks in every selected language. If you only want forced tracks
+in certain languages, use `-fsl` / `--forced-s-lang` instead. It implies `-fs`, so
+you do not need both:
+
+```shell title="All full subtitles, but only the English forced track"
+downstream-dl dl --s-lang all --forced-s-lang en EXAMPLE 81234567
+```
+
+If you pass both flags, `-fsl` wins and keeps only forced tracks in its languages.
+It also understands `orig` (the title's original language) and `all` (every forced
+track, same as plain `-fs`).
+
+To download the forced tracks and no other subtitle, use `-fso` / `--forced-subs-only`.
+It implies `-fs`, and `--s-lang` and `-fsl` still select the languages:
+
+```shell title="Only the English forced track"
+downstream-dl dl --s-lang en --forced-subs-only EXAMPLE 81234567
+```
+
+`-fso` does not drop video or audio. Add `-S` for a subtitle-only download. A title with
+no forced track stops a run of one title. A run of more than one title skips that title
+with a warning, and fails when it skips every title.
+
+## Track types: forced, SDH, and CC
+
+Every subtitle track carries flags describing what kind of captions it holds. These
+flags drive selection, sort order, output filenames, and the Matroska track flags.
+
+- **Forced**: only signs and foreign dialogue, meant to play when the audio language
+  matches. Off by default. Enable it with `--forced-subs`. To choose which type gets the
+  default flag in the file, set
+  [`muxing.default_subtitle_type`](../reference/configuration/download.md#muxing).
+- **SDH** (Subtitles for the Deaf and Hard-of-Hearing, also called HOH): a full
+  transcript that includes both dialogue and non-speech sound cues.
+- **CC** (Closed Captions): captions originating from an EIA-608/708 broadcast stream,
+  often uppercase with `>>>` speaker markers and sound cues.
+
+!!! note "SDH and CC are treated together for sorting and stripping"
+    downstream orders subtitles from fewest to most captions: **Forced → Normal → SDH/CC**.
+    For hearing-impaired handling, downstream groups SDH and CC tracks as the "most
+    captions" variant.
+
+    By default this type order is the primary sort, so all forced tracks come first, then
+    all normal tracks, then all SDH/CC tracks, each block sorted by language. To keep each
+    language next to its own variants instead, set
+    [`subtitle.group_by`](../reference/configuration/download.md#subtitle) to `language`. Use
+    [`subtitle.type_priority`](../reference/configuration/download.md#subtitle) to change the
+    Forced → Normal → SDH/CC order itself.
+
+A single track cannot be both CC and SDH, and a forced track cannot also carry the CC or
+SDH flag. downstream rejects these combinations as invalid.
+
+### Closed captions embedded in video
+
+Some services do not ship subtitles as separate tracks but instead embed EIA-608/708
+captions inside the video track. After downstream downloads and decrypts a video track,
+it probes the track for these captions and, when it finds them, extracts them into a SubRip
+(`SRT`) subtitle flagged as CC. This runs automatically unless you disabled subtitles
+(`--no-subs`) or video (`--no-video` / `--video-only` semantics), and it requires the
+CCExtractor tool on your `PATH`.
+
+## Automatic SDH stripping
+
+When a language has an SDH track but **no** plain (non-SDH, non-forced) track, downstream
+can make a clean non-SDH version for you by stripping the hearing-impaired cues:
+sound effects, speaker labels, music notes, and similar. This is on by default and
+controlled by the [`strip_sdh`](../reference/configuration/download.md#subtitle) config key.
+
+The check uses the same [matching rules](downloading.md#exact-vs-fuzzy-matching) as
+`--s-lang`. A plain track covers an SDH track only when it is the same variant: `en` and
+`en-US` cover each other, but a plain `en-GB` track does not stop a stripped `en` or `en-US`
+copy. When downstream creates a stripped
+copy, it keeps the original SDH track as well, so you end up with both.
+
+The [`sdh_method`](../reference/configuration/download.md#sdh-engines) config key selects the stripping engine
+itself. Every engine removes sound effects, speaker labels and font tags. The engines differ
+on lyric lines and on the formats that they read.
+
+Pick `filter-subs` when you want lyrics gone as well. Pick `subby` or install
+SubtitleEdit when you want to read along with the songs.
+
+!!! note "Why `convert_before_strip` exists"
+    `subby` and `filter-subs` read only SRT. downstream gives `subby` only a track that is
+    already SRT, and sends any other track to `filter-subs`. This is the reason for
+    [`convert_before_strip`](../reference/configuration/download.md#subtitle): `filter-subs`
+    needs the subtitle converted to SRT first, or the hearing-impaired cues stay in the file.
+
+## Converting subtitle formats
+
+By default downstream keeps each subtitle in its downloaded format (only auto-converting
+TTML to WebVTT for muxing, as noted above). To force a specific output format, use
+`--sub-format`:
+
+```shell title="Convert every subtitle to SRT"
+downstream-dl dl --s-lang en,es --sub-format srt EXAMPLE 81234567
+```
+
+`--sub-format` accepts the common format names and aliases, including `srt`, `vtt`,
+`ssa`, `ass`, and `ttml`. Pass `original` to explicitly keep the source format and skip
+all conversion:
+
+```shell title="Keep whatever the service delivered"
+downstream-dl dl --sub-format original EXAMPLE 'https://www.example.com/...'
+```
+
+Conversion only runs when the source format differs from the target, so
+`--sub-format srt` on a track that is already SRT is a no-op.
+
+When downstream converts SSA/ASS to a format that is not SSA/ASS, it writes the cues in
+start-time order. SSA/ASS files often list layered sign events out of time order. The
+SSA/ASS source file keeps its order, because the order of events on one layer sets the
+order in which they are drawn.
+
+!!! warning "Down-converting styled subtitles is lossy"
+    Converting styled SSA/ASS subtitles to SRT throws away positioning, colours, and
+    italics. downstream never does this automatically. It only happens when you
+    explicitly ask for it with `--sub-format`. If you want to preserve styling, convert
+    to a format that supports it (or keep `original`).
+
+    Note that this automatic protection guards **only the default muxed track**: there
+    downstream skips the conversion and keeps the styled original. It does **not** cover sidecars.
+    A `sidecar_format: srt` will still lossily flatten styled subtitles, dropping
+    positioning, colours, and styling, and a per-download `--sub-format srt` forces the
+    muxed track to convert as well. To keep raw styled sidecars, set
+    [`sidecar_format: original`](../reference/configuration/download.md#subtitle).
+
+### How the conversion backend is chosen
+
+Under the hood downstream picks the highest-fidelity converter that supports the
+source→target pair. Which converter runs depends on the formats and on the
+[`conversion_method`](../reference/configuration/download.md#conversion-backends) config key.
+
+#### What each backend preserves
+
+The table below comes from round-tripping a subtitle that carries italics, bold,
+underline, positioning, and colour through every backend. Each cell shows the
+styling that survives. `—` means that the backend cannot convert that pair.
+
+| Conversion | `subtitleedit` | `pysubs2` | `subby` | `pycaption` |
+| --- | --- | --- | --- | --- |
+| WebVTT → SRT | italic, bold, underline, position | italic, underline | italic, position | *(strips all)* |
+| WebVTT → ASS | italic, bold, underline, position | italic, bold, underline | — | — |
+| WebVTT → TTML | italic, bold, underline, position | italic, bold, underline | position | *(strips all)* |
+| ASS/SSA → SRT | all (+ colour) | italic, underline | — | — |
+| ASS/SSA → TTML | position only | italic, bold, underline | — | — |
+| ASS/SSA → VTT | position only | italic, underline | — | — |
+
+Reading the table:
+
+- **Keep the original**: leaving `--sub-format` unset (or set to `original`) does not
+  round-trip the file, so every style survives. TTML and SCC are the exceptions, as noted
+  above. Only convert when your player cannot
+  read the source format.
+- **`subtitleedit`** (SubtitleEdit / `seconv`): the best choice for anything → SRT. It
+  is the only backend that carries colour, and it embeds `{\an8}` tags to preserve
+  positioning. When writing TTML or WebVTT from ASS it flattens inline styling to plain
+  text and keeps only positioning, so avoid it there.
+- **`pysubs2`**: keeps inline italic/underline on every pair, and bold except when
+  writing SRT or WebVTT. It never carries positioning or colour. SSA/ASS is its native
+  model, which makes it the best pick for SSA↔ASS.
+- **`subby`**: reads only WebVTT/fVTT/SAMI (never ASS), and it is best for → SRT, where
+  it uniquely converts WebVTT cue settings into `{\an8}` positioning. Its
+  `CommonIssuesFixer` may also drop near-duplicate cues.
+- **`pycaption`**: removes all styling. Last-resort fallback only.
+
+!!! tip "What `auto` picks"
+    `auto` prefers `subtitleedit` first when you install it, then falls back to `subby`
+    for → SRT and `pysubs2` otherwise. The one exception comes from the table above:
+    for ASS/SSA → TTML or WebVTT it picks `pysubs2` even when SubtitleEdit is
+    installed, since SubtitleEdit flattens inline styling on those pairs. Most installs
+    do not ship SubtitleEdit, so in practice `auto` means `subby` (→ SRT) or `pysubs2`.
+    Install [SubtitleEdit / `seconv`](#subtitle-configuration) if you need colour or the
+    highest → SRT fidelity.
+
+### Cue markup and HTML entities
+
+Styling is not the only thing a conversion has to handle. WebVTT carries markup that no
+other format understands, and a player that does not know a tag draws it as dialogue.
+downstream removes that markup before any backend runs, so the result is the same for
+every `conversion_method`:
+
+| WebVTT markup | Result |
+| --- | --- |
+| `<c.bg_transparent>text</c>` | Tags removed, text kept. A class only selects a CSS `::cue` rule that no player ever receives, so it carries no styling. |
+| `<i.loud>`, `<b.x>`, `<u.y>` | Class list removed, the styling tag kept. |
+| `<v Bob>`, `<lang ja>`, `<ruby>`, `<rt>` | Tags removed, text kept. |
+| `<00:00:02.000>` | Removed. These are karaoke timings that no subtitle player renders. |
+| `&amp;`, `&nbsp;`, `&#39;` | Decoded to real characters for SRT, SSA, and ASS output. Kept escaped for WebVTT and TTML, which need them. |
+
+!!! warning "A class list breaks more than you expect"
+    FFmpeg reads SubRip markup as a tag only while the tag name stays inside
+    `[0-9a-zA-Z_/]`. The dot in `<i.loud>` fails that test, so FFmpeg prints the opening
+    tag on screen and then closes an italic run that never opened. The FFmpeg WebVTT
+    reader matches `i`, `b`, and `u` exactly, so there the same class silently loses the
+    styling. mpv, VLC, Plex, and Jellyfin all use one of those two readers.
+
+!!! note "Config wins over a service's preference"
+    A service may set a `preferred_conversion_method` on its own tracks (for example when
+    it ships subtitles that a particular backend handles best). An explicit
+    `conversion_method` in `downstream.yaml` always overrides that per-track preference, so
+    your config takes precedence. This only matters when a service ships a non-default
+    preference. Leave `conversion_method` at `auto` to let the service's hint stand.
+
+## Muxed vs. sidecar output
+
+By default downstream muxes subtitles **into** the final `.mkv`. You can instead (or
+additionally) write them as separate sidecar files next to the video, controlled by the
+[`output_mode`](../reference/configuration/download.md#subtitle) config key:
+
+=== "mux (default)"
+
+    ```yaml title="downstream.yaml"
+    subtitle:
+      output_mode: mux
+    ```
+
+    downstream embeds the subtitles in the Matroska file. It writes nothing separately.
+
+=== "sidecar"
+
+    ```yaml title="downstream.yaml"
+    subtitle:
+      output_mode: sidecar
+      sidecar_format: srt
+    ```
+
+    downstream writes the subtitles as standalone files and does **not** mux them into
+    the video (when there is a video or audio track to sit beside).
+
+=== "both"
+
+    ```yaml title="downstream.yaml"
+    subtitle:
+      output_mode: both
+      sidecar_format: srt
+    ```
+
+    downstream muxes the subtitles into the video **and** writes them as sidecar files.
+
+downstream names sidecar files after the output file, with the language and flags encoded
+in the name, so players and media managers can match them automatically:
+
+```text
+Show.S01E01.1080p.WEB.en.srt
+Show.S01E01.1080p.WEB.en.forced.srt
+Show.S01E01.1080p.WEB.en.sdh.srt
+```
+
+The pattern is `{base}.{language}[.forced][.sdh].{extension}`. The
+[`sidecar_format`](../reference/configuration/download.md#subtitle) config key sets the sidecar file format. Use
+a format name like `srt` or `vtt`, or `original` to keep each subtitle in its downloaded
+format.
+
+### Name templates
+
+Two templates rename subtitles when you set them.
+Unset, downstream keeps the names above.
+
+```yaml title="downstream.yaml"
+subtitle:
+  track_name_template: "{name} [{variant}]"   # English [Full], English [SDH], English [Forced]
+  file_name_template: "{base}.{tag}{flag}"    # Show.S01E01.1080p.WEB.EN.sdh.srt
+```
+
+`track_name_template` names muxed subtitle tracks, in place of the `muxing.track_names` name.
+`file_name_template` names sidecar files and `--no-mux` subtitle files, without the extension, which downstream adds.
+`--sub-track-name-template` and `--sub-file-name-template` override them for one download, and an empty value turns one off.
+
+| Variable | Track | File | Value for an `en-US` SDH subtitle |
+|---|---|---|---|
+| `{name}` | yes | yes | `English (United States)` |
+| `{native}` | yes | | The name in the language itself, such as `español` |
+| `{tag}` | yes | yes | `EN-US` |
+| `{code}` / `{CODE}` | yes | yes | `en` / `EN` |
+| `{region}` | yes | yes | `US`, or empty without a region |
+| `{variant}` | yes | yes | `Full`, `SDH`, `CC` or `Forced` |
+| `{base}` | | yes | The output file name without its extension |
+| `{flag}` | | yes | empty, `.sdh`, `.cc` or `.forced` |
+| `{bracket}` | | yes | empty, `[SDH]`, `[CC]` or `[Forced]` |
+
+downstream refuses a template with any other variable, a format spec or conversion such as `{name:>5}` or `{name!r}`, or attribute or index access such as `{name.upper}`, and `dl` stops before it downloads.
+A template cannot contain a control character such as a tab, newline or NUL byte.
+A file name template also cannot contain `/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` or `..`, be a reserved Windows device name such as `CON`, or give an empty name, and downstream drops those characters and control characters from the values it fills in.
+When two sidecars of one download get the same file name, ignoring case, the later ones get `.2`, `.3` and so on before the extension, even when they belong to different titles; two `--no-mux` files of one title get the counter after the output template separator, and a later title's file gets `.2`, `.3` before the extension.
+
+## Custom font and style
+
+Services mostly deliver WebVTT, which players draw in their own plain font. To use a font
+of your choice, downstream converts the subtitles to ASS and gives them one style:
+
+```shell title="Convert to ASS in a custom font"
+downstream-dl dl --sub-font "Noto Sans" EXAMPLE 81234567
+```
+
+`--sub-font` sets only the font name. The rest of the look comes from
+[`subtitle.ass_style`](../reference/configuration/download.md#subtitle), a mapping of style fields. A field takes its
+[pysubs2 name](https://pysubs2.readthedocs.io/en/latest/api-reference.html#ssastyle-style-of-subtitles)
+(`primarycolor`) or its ASS name (`PrimaryColour`). Give sizes and margins for a 1080-line
+picture. downstream writes a 1080-line canvas in the shape of the video, and the player scales
+it to the screen, so the text has the same size on a 720p, 1080p or 2160p video.
+
+```yaml title="downstream.yaml"
+subtitle:
+  ass_style:
+    fontname: Noto Sans
+    fontsize: 72
+    primarycolor: "&H00FFFFFF"
+    marginv: 60
+```
+
+The fields you leave out keep these defaults: `fontname: Arial`, `fontsize: 72`, `bold: true`,
+`outline: 3.6`, `shadow: 1.5`, `backcolor: "&HA0000000"`, `marginl: 100`, `marginr: 100` and
+`marginv: 60`. Write colours as `&HAABBGGRR` strings in quotes: in YAML, an unquoted `&` starts
+an anchor, and an unquoted number is not read as a colour.
+
+- A style makes ASS the output format when you set no `--sub-format`. With `--sub-format ass`
+  or `ssa` the style applies too. With another format, downstream does not use the style.
+  A `--sub-font` that you type overrides a `sub_format` from the configuration file, and stops
+  the download with an error when you also type another `--sub-format`. A `sub_font` from the
+  configuration file is ignored when the format is not ASS.
+- The style applies only to subtitles that downstream converts into ASS. A subtitle that is
+  already SSA/ASS keeps its own styles, positions and canvas, and so does its SDH-stripped copy.
+- The SDH-stripped copy of a converted track keeps the style.
+- downstream checks the style before it downloads. An unknown field or a value that does not
+  fit its field stops the download with an error.
+- With `output_mode: sidecar` and a `sidecar_format` other than `ass`, the sidecar files do
+  not use the style.
+- Closed captions that downstream extracts from the video stay SRT.
+
+!!! note "Player settings"
+    A player draws an ASS subtitle with its own style, so player options for text subtitles,
+    such as the mpv options `sub-font` and `sub-font-size`, do not apply. The text size
+    follows the height of the video, so on a wide video such as 1920x800 the text is smaller
+    than on a 1920x1080 video.
+
+The font must be on your system or in [`directories.fonts`](../reference/configuration/directories.md),
+in a folder with the family name, for example `fonts/Noto Sans/NotoSans-Regular.ttf`. downstream
+attaches it to the MKV, as described below.
+
+## Fonts for styled subtitles
+
+Styled SSA/ASS subtitles reference specific fonts by name. When downstream muxes such a
+subtitle it scans it for the fonts it uses and attaches the matching font files to the
+Matroska output so the styling renders correctly on playback. If a referenced font is
+not available locally, downstream logs the missing font names and suggests installing the
+relevant font packages.
+
+## Subtitle configuration
+
+You can set defaults for all of the behaviour above in the `subtitle` block of your
+[configuration file](../getting-started/configuration-file.md):
+
+```yaml title="downstream.yaml"
+subtitle:
+  strip_sdh: true
+  preserve_formatting: true
+  conversion_method: auto
+  sdh_method: auto
+  convert_before_strip: true
+  output_mode: mux
+  sidecar_format: srt
+```
+
+The [`subtitle` reference](../reference/configuration/download.md#subtitle) lists every config key of the block, with its type, default and values.
+
+### Which settings to change
+
+The defaults give a clean, player-safe file, so most people change nothing. Start here
+only when you want something the defaults do not do:
+
+| If you want | Set |
+| --- | --- |
+| Every original style kept, with no re-encode at all | `--sub-format original`, and `sidecar_format: original` for sidecars |
+| The highest conversion fidelity, including colour | Install SubtitleEdit. `conversion_method` stays `auto` |
+| Music and lyric lines stripped along with the sound effects | `sdh_method: filter-subs` |
+| Lyric lines kept | `sdh_method: subby`, or install SubtitleEdit |
+| No stripped copies made at all | `strip_sdh: false` |
+| One copy of each subtitle when the service sends the same one in several codecs | `dedupe_codecs: [VTT, STPP, WVTT]` |
+| One backend for every conversion, whatever you install | `conversion_method: <backend>` |
+
+Two keys read as if they control markup, and do not:
+
+- **`preserve_formatting`** decides whether downstream re-encodes a WebVTT file after
+  the repair pipeline. Left `true`, the cue text passes through as written. Set to
+  `false`, downstream re-encodes the file through pycaption, which merges identical cues
+  and drops empty ones but also flattens styling. Neither setting leaves WebVTT-only
+  markup in the file: [cue markup normalisation](#cue-markup-and-html-entities) runs
+  either way.
+- **`convert_before_strip`** applies to SDH stripping, not to your output format. It
+  converts the working copy to SRT so `filter-subs` can read it. Turning it
+  off makes `filter-subs` a no-op on anything that is not already SRT.
+
+!!! tip "SubtitleEdit is optional but recommended"
+    Several high-fidelity paths (the best-quality conversions and the SubtitleEdit SDH
+    stripper) only activate when you install the SubtitleEdit CLI and put it on your `PATH`.
+    See [Installation](../getting-started/installation.md) for how to add it. Without it,
+    downstream falls back to its built-in Python backends.
+
+---
+
+## Developer reference
+
+!!! note "Audience"
+    This section is for people extending downstream or writing services. Everyday users
+    can stop here.
+
+The subtitle model lives in `downstream.downloader.core.tracks.Subtitle`. A few internals worth
+knowing when working with subtitle tracks in code:
+
+- **Flags and validation**: `Subtitle(codec=..., cc=..., sdh=..., forced=...)`. A track
+  cannot be both `cc` and `sdh`, and you cannot combine `forced` with either. Both raise
+  `ValueError` at construction.
+- **`convert(codec, *, forced=False)`**: converts the downloaded file in place through
+  the backend chain in `subtitle_convert.run_conversion`. `forced=True` (what
+  `--sub-format` sets) is the only way to permit lossy styled down-converts such as
+  ASS→SRT. Raises `NotImplementedError` if no backend supports the pair and
+  `RuntimeError` if all attempts fail.
+- **`strip_hearing_impaired()`**: removes SDH cues using the engine selected by
+  `config.subtitle["sdh_method"]`.
+- **`reverse_rtl()`**: fixes right-to-left sentence-ending positioning with SubtitleEdit
+  (requires the binary).
+- **`parse(data, codec)`**: the central parser, returning a `pycaption.CaptionSet`. It
+  handles the boxed DASH formats, SAMI, and the WebVTT repair helpers.
+- **`extract_fonts(text)`**: returns the set of font names referenced by an ASS/SSA
+  subtitle, used to decide which fonts to attach at mux time.
+
+The conversion backends (`SubtitleEditBackend`, `SubbyBackend`, `Pysubs2Backend`,
+`PycaptionBackend`) each have a small protocol (`is_available()`, `can_convert()`,
+`rank()`, `convert()`), and downstream tries them in rank order, lowest rank first. See
+[the Tracks API reference](../reference/api/tracks.md) for the full model.

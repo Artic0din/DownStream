@@ -1,0 +1,203 @@
+"""Suite-wide test setup."""
+
+from __future__ import annotations
+
+import importlib
+import socket
+import socketserver
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from downstream.downloader.core import binaries, console, plugins, process_exit
+from downstream.downloader.core import session as http_session
+from downstream.downloader.core.config import config
+from downstream.downloader.core.constants import DOWNLOAD_LICENCE_ONLY, DOWNLOAD_LICENSE_FIRST, RunCancel
+from downstream.downloader.core.drm import key_probe, verify
+from downstream.downloader.core.providers import anilist
+from downstream.downloader.core.proxies.proxy import CATALOGUES
+from downstream.downloader.core.update_checker import UpdateChecker
+
+requests_downloader = importlib.import_module("downstream.downloader.core.downloaders.requests")
+
+
+@pytest.fixture(autouse=True)
+def fast_test_server_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten socketserver.BaseServer.serve_forever poll interval only for downstream tests."""
+    # shutdown() blocks until the serve loop polls again, and the 0.5s default is paid by every
+    # test server at teardown.
+    monkeypatch.setattr(socketserver.BaseServer.serve_forever, "__defaults__", (0.01,))
+
+
+@pytest.fixture(autouse=True)
+def loopback_only(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a name lookup for any host but loopback, so a stray request cannot hang a unit test."""
+    if request.node.get_closest_marker("live") or request.node.get_closest_marker("slow"):
+        return
+    resolve = socket.getaddrinfo
+
+    def offline(host: Any, *args: Any, **kwargs: Any) -> Any:
+        if host not in (None, "", "localhost", "127.0.0.1", "::1"):
+            raise socket.gaierror(socket.EAI_NONAME, f"unit tests are offline: {host!r} is not loopback")
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+
+
+@pytest.fixture(autouse=True)
+def no_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the release lookup of the health route off the network."""
+
+    monkeypatch.setattr(UpdateChecker, "check_for_updates_sync", lambda *args, **kwargs: None)
+
+
+@pytest.fixture(autouse=True)
+def no_anime_id_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the AniList ID map download and its cache file out of every test."""
+    monkeypatch.setattr(anilist, "western_id_map", dict)
+
+
+@pytest.fixture(autouse=True)
+def client_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start as a client process, so a test that ran serve or a job worker cannot turn response bodies off."""
+    monkeypatch.setattr(http_session, "record_bodies", True)
+
+
+@pytest.fixture(autouse=True)
+def keep_signal_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the signal handlers and the cancel of a command or a job worker out of the pytest process."""
+    monkeypatch.setattr(process_exit, "listen", lambda *args: None)
+    monkeypatch.setattr(process_exit.Stop, "raised", False)
+    monkeypatch.setattr(RunCancel, "pressed", False)
+    monkeypatch.setattr(process_exit, "ends", set())
+
+
+@pytest.fixture(autouse=True)
+def no_worker_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the prompt and notice relay of a job worker out of the next test, whose prompt then waits for an answer."""
+    monkeypatch.setattr(console, "_prompt_handler", None)
+    monkeypatch.setattr(console, "_notice_handler", None)
+
+
+@pytest.fixture(autouse=True)
+def fixed_console_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold the shared console at 80 columns, whatever the terminal and the user's ``wide_output``."""
+    monkeypatch.setattr(console.console, "_width", 80)
+
+
+@pytest.fixture(autouse=True)
+def fresh_proxy_catalogues() -> None:
+    """Fetch each proxy provider catalogue again, so one test's stub never answers another test."""
+    CATALOGUES.clear()
+
+
+@pytest.fixture(autouse=True)
+def default_muxing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mux with the default options, whatever the muxing block of the local downstream.yaml sets."""
+    monkeypatch.setattr(config, "muxing", {})
+
+
+@pytest.fixture(autouse=True)
+def default_codec_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Name codecs with the built-in labels, whatever codec_names the local downstream.yaml sets."""
+    monkeypatch.setattr(config, "codec_names", {})
+
+
+@pytest.fixture(autouse=True)
+def no_filename_replacements(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep names as sanitize_filename makes them, whatever filename_replacements the local downstream.yaml sets."""
+    monkeypatch.setattr(config, "filename_replacements", {})
+
+
+@pytest.fixture(autouse=True)
+def no_dl_run_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start without the decrypt and key probe hooks and the licence-only flag that a dl run of an earlier test leaves set."""
+    monkeypatch.setattr(verify, "DECRYPT_HOOK", None)
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", None)
+    DOWNLOAD_LICENCE_ONLY.clear()
+    DOWNLOAD_LICENSE_FIRST.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_drm_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start with an empty DRM plugin registry, whatever the local plugin folder holds."""
+    monkeypatch.setattr(plugins, "PLUGINS", {})
+
+
+@pytest.fixture(autouse=True)
+def no_dead_session_tasks() -> None:
+    """Drop the tasks an earlier test left in the shared session store on its closed loop, which no later loop can await."""
+    module = sys.modules.get("downstream.downloader.core.api.session_store")
+    if module is not None and module.session_store is not None:
+        tasks = module.session_store._logins
+        tasks.difference_update({task for task in tasks if task.get_loop().is_closed()})
+
+
+@pytest.fixture
+def example_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load the EXAMPLE and OTHER test DRM plugins (tests/drm_plugins.py) as the only plugins."""
+    from tests.downloader.drm_plugins import EXAMPLE, FINISHED, OTHER
+
+    FINISHED.clear()
+    monkeypatch.setattr(plugins, "PLUGINS", {EXAMPLE.id: EXAMPLE, OTHER.id: OTHER})
+
+
+@pytest.fixture(autouse=True)
+def no_speed_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start with no speed limit, so a limit that an earlier test set cannot slow a later one."""
+    monkeypatch.setattr(requests_downloader, "speed_limiter", None)
+    monkeypatch.setattr(requests_downloader, "live_speed_limit", False)
+
+
+@pytest.fixture
+def example_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the test-fixture EXAMPLE the only installed service, whatever the local downstream.yaml lists."""
+    from downstream.downloader.core import services
+
+    path = Path(__file__).resolve().parent / "fixtures" / "services" / "EXAMPLE" / "__init__.py"
+    monkeypatch.setattr(services, "SERVICES", [path])
+    monkeypatch.setattr(services, "MODULES", {})
+    monkeypatch.setattr(services, "LOAD_ERRORS", [])
+
+
+@pytest.fixture
+def mux_args(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
+    """Run Tracks.mux up to mkvmerge and return its arguments; ``ids`` is what the track ID probe reports."""
+
+    class Stop(Exception):
+        pass
+
+    def run(tracks: Any, ids: dict[str, int] | None = None, **kwargs: Any) -> list[str]:
+        captured: list[list[str]] = []
+
+        def fake_popen(args: list[str], **_: object) -> None:
+            captured.append(args)
+            raise Stop
+
+        monkeypatch.setattr("downstream.downloader.core.tracks.tracks.subprocess.Popen", fake_popen)
+        monkeypatch.setattr("downstream.downloader.core.tracks.tracks.file_track_ids", lambda path: ids or {"video": 0})
+        monkeypatch.setattr(binaries, "MKVToolNix", Path("mkvmerge"))
+        with pytest.raises(Stop):
+            tracks.mux("Title", delete=False, **kwargs)
+        return captured[0]
+
+    return run
+
+
+@pytest.fixture
+def stub_mp4decrypt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An mp4decrypt that copies its input to its output and records its argv."""
+    argv_log = tmp_path / "argv.jsonl"
+    script = tmp_path / "mp4decrypt"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, shutil, sys\n"
+        f"open({str(argv_log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "shutil.copyfile(sys.argv[-2], sys.argv[-1])\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(binaries, "Mp4decrypt", script)
+    return argv_log

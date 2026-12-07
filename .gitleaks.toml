@@ -31,11 +31,20 @@ commits = [
 ]
 
 [[allowlists]]
-description = "Owner-approved public client constants and vendor/prototype files for working-tree (--no-git) scans (#54)"
+description = "Synthetic prototype API key, CENC test keys, and placeholder curl examples (#54, #56)"
+condition = "AND"
 paths = [
-    '''(^|/)SBS/config\.yaml$''',
-    '''(^|/)PMTP/config\.yaml$''',
-    '''(^|/)PMTP/tests/test_pmtp\.py$''',
-    '''(^|/)docs/design/beta-ui/src/app\.js$''',
-    '''(^|/)unshacklarr/static/xterm\.js$''',
+    '''^docs/web/design/beta-ui/src/app\.js$''',
+    '''^tests/downloader/''',
+    '''^docs/downloader/dev/rest-api/''',
+]
+regexes = [
+    '''q7Xr2_9LmVb0tK3eYwHc8NfA4uJpZsD1oGi6RhEl5Wk''',
+    '''00112233445566778899aabbccddeeff''',
+    '''0123456789abcdef0123456789abcdef''',
+    '''fedcba9876543210fedcba9876543210''',
+    '''13c795e9383efc0387c0bad6a10df73f''',
+    '''b5df2ae3f63b8dda9049d6e41422e075''',
+    '''your-secret-key-here''',
+    '''your-api-secret''',
 ]

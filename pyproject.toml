@@ -1,14 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
-name = "downstream-workspace"
-version = "0.0.0"
-description = "Unified workspace for DownStream (unshackle, unshacklarr, and molt adapters)."
+name = "downstream"
+version = "1.6.0"
+description = "Unified streaming archival downloader, built-in service adapters, and Sonarr web scheduler."
 readme = "README.md"
 license = "GPL-3.0-only"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.11.5,<3.15"
 dependencies = [
-    "unshackle",
-    "unshacklarr",
+    "aiohttp>=3.14.4,<4",
+    "aiohttp-swagger3>=0.9.0,<1",
+    "apprise>=1.8",
+    "Brotli>=1.2.1,<2",
+    "click>=8.2,<9",
+    "construct>=2.8.8,<3",
+    "cryptography>=45.0.0,<47",
+    "filelock>=4.2.1,<5",
+    "fonttools>=4.60.2,<5",
+    "jsonpickle>=3.0.4,<5",
+    "langcodes>=3.4.0,<4",
+    "language-data>=1.4.0,<2",
+    "lxml>=6.1.0,<7",
+    "mediaexport @ git+https://github.com/unshackle-dl/mediaexport@0ed846cb4d40d514c3b9f55e1814ea2f3090b884",
+    "mutagen>=1.47.0,<2",
+    "platformdirs>=4.4,<5",
+    "protobuf>=4.25.3,<7",
+    "py-vapid>=1.9",
+    "pycaption>=2.2.24,<2.2.27",
+    "pycountry>=24.6.1",
+    "pycryptodomex>=3.20.0,<4",
+    "pyjwt>=2.15.0,<3",
+    "pymediainfo>=6.1.0,<8",
+    "pymp4>=1.4.0,<2",
+    "pymysql>=1.1.0,<2",
+    "pyplayready>=0.8.3,<0.9",
+    "pysubs2>=1.7.0,<2",
+    "pywebpush>=2.0",
+    "pywidevine[serve]>=1.8.0,<2",
+    "PyYAML>=6.0.1,<7",
+    "requests[socks]>=2.33.0,<3",
+    "rich>=13.7.1,<15",
+    "rich-click>=1.9.8,<2",
+    "rlaphoenix.m3u8>=3.4.0,<4",
+    "rnet>=2.4.2,<3",
+    "ruamel.yaml>=0.18.6,<0.19",
+    "segno>=1.6.6,<2",
+    "sortedcontainers>=2.4.0,<3",
+    "subby @ git+https://github.com/vevv/subby.git@a057280f31acd3a0ba5c6dc69eaefbb88aea974e",
+    "subtitle-filter>=1.4.9,<2",
+    "Unidecode>=1.3.8,<2",
+    "urllib3>=2.8.0,<3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Artic0din/DownStream"
+Repository = "https://github.com/Artic0din/DownStream"
+Issues = "https://github.com/Artic0din/DownStream/issues"
+
+[project.scripts]
+downstream = "downstream.web.web:main"
+downstream-dl = "downstream.downloader.core.__main__:main"
 
 [dependency-groups]
 dev = [
@@ -37,25 +91,47 @@ test = [
     "tzdata>=2025.2",
 ]
 
-[tool.uv]
-package = false
+[tool.hatch.metadata]
+allow-direct-references = true
 
-[tool.uv.workspace]
-members = ["unshackle", "unshacklarr"]
+[tool.hatch.build.targets.wheel]
+packages = ["downstream"]
+exclude = [
+    "**/tests/**",
+    "**/reference/**",
+    "**/.DS_Store",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.pyo",
+    "**/*.wvd",
+    "**/*.prd",
+    "**/.env",
+    "**/.env.*",
+    "**/services/_repos/**",
+]
 
-[tool.uv.sources]
-unshackle = { workspace = true }
-unshacklarr = { workspace = true }
+[tool.hatch.build.targets.wheel.force-include]
+"CHANGELOG.md" = "downstream/web/CHANGELOG.md"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/downstream",
+    "/CHANGELOG.md",
+    "/README.md",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+]
+exclude = [".*/", "**/tests/**", "**/__pycache__/**"]
 
 [tool.pytest.ini_options]
-pythonpath = ["unshackle", "molt", "molt/tests", "."]
+pythonpath = [".", "tests/services"]
 testpaths = [
-    "unshackle/tests",
-    "unshacklarr/tests",
-    "molt",
+    "tests/downloader",
+    "tests/services",
+    "tests/web",
 ]
-# Keep sync-Playwright tests/beta/ out of default pytest-asyncio runs; invoked explicitly in its own pytest process.
-norecursedirs = ["beta", ".*", "build", "dist", "_repos"]
+# Keep sync-Playwright tests/web/beta/ out of default pytest-asyncio runs; invoked explicitly in its own pytest process.
+norecursedirs = ["beta", "fixtures", ".*", "build", "dist", "_repos"]
 asyncio_mode = "auto"
 markers = [
     "unit: fast, mocked tests (default)",
@@ -65,7 +141,7 @@ markers = [
 ]
 filterwarnings = [
     "ignore::DeprecationWarning:click.*",
-    "ignore::DeprecationWarning:unshackle.core.services",
+    "ignore::DeprecationWarning:downstream.downloader.core.services",
     "ignore::DeprecationWarning:ast",
     "ignore::aiohttp.web_exceptions.NotAppKeyWarning",
     "ignore::DeprecationWarning:pycaption.*",
@@ -75,7 +151,7 @@ addopts = "-ra --strict-markers"
 faulthandler_timeout = 120
 
 [tool.coverage.run]
-source = ["unshackle/unshackle", "unshacklarr/unshacklarr"]
+source = ["downstream"]
 branch = true
 patch = ["subprocess"]
 
@@ -87,13 +163,36 @@ skip_covered = true
 force-exclude = true
 line-length = 120
 
-# Member subpackages (unshackle/, unshacklarr/, molt/) own their own ruff/mypy configs until Phase 3 (#56).
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "W", "UP", "B", "RUF100"]
+# StrEnum makes str() and format() of a member give its value, not "Codec.AVC"; callers and services read that text.
 ignore = ["UP042"]
 
+[tool.ruff.lint.per-file-ignores]
+"downstream/downloader/**" = ["RUF100"]
+"tests/downloader/**" = ["RUF100"]
+"downstream/downloader/core/binaries.py" = ["F822"]
+"downstream/downloader/core/title_source.py" = ["B027"]
+"downstream/downloader/core/vault.py" = ["B027"]
+"downstream/web/**" = ["E401", "E402", "E731", "E741", "B007", "B011", "B023", "B904", "B905", "UP"]
+"tests/web/**" = ["E401", "E402", "E731", "E741", "B007", "B011", "B023", "B904", "B905", "UP"]
+"downstream/services/**" = ["UP"]
+"tests/services/**" = ["UP"]
+"demo/**" = ["E401", "E402", "E731", "E741", "B007", "B011", "B023", "B904", "B905", "UP"]
+"tools/corpus-capture.py" = ["E401", "B023"]
+
+[tool.mypy]
+check_untyped_defs = true
+disallow_incomplete_defs = true
+explicit_package_bases = true
+exclude = ["^downstream/services/_repos/"]
+disallow_untyped_defs = true
+follow_imports = "silent"
+ignore_missing_imports = true
+no_implicit_optional = true
+
 [tool.bandit]
-exclude_dirs = ["tests", ".venv", "unshackle/tests", "unshacklarr/tests", "molt/tests"]
+exclude_dirs = ["tests", ".venv"]
 skips = [
     "B101",  # assert used legitimately in non-test code
     "B324",  # MD5/SHA1 used for identifiers and cache keys, not security

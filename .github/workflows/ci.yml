@@ -31,13 +31,21 @@ jobs:
       - name: Sync workspace
         run: uv sync --locked --python 3.13 --group dev
       - name: Ruff check
-        run: uv run ruff check conftest.py unshackle unshacklarr molt tools
+        run: uv run ruff check conftest.py downstream tests tools
       - name: Ruff format check
-        run: uv run ruff format --check --exclude "*.md" conftest.py unshackle unshacklarr molt tools
+        run: uv run ruff format --check --exclude "*.md" conftest.py downstream tests tools
       - name: Mypy
-        run: (cd unshackle && uv run mypy unshackle)
+        run: uv run mypy downstream/downloader
       - name: Bandit
-        run: uv run bandit -q -c pyproject.toml -r conftest.py unshackle/unshackle unshacklarr/unshacklarr molt tools --exclude '*/tests/*' --severity-level medium --confidence-level medium
+        run: uv run bandit -q -c pyproject.toml -r conftest.py downstream tools --exclude '*/tests/*' --severity-level medium --confidence-level medium
+      - name: Zero-residue identifier check
+        run: uv run python tools/ci/check_zero_residue.py
+      - name: Build wheel and verify manifest + read-only runtime
+        run: |
+          rm -rf dist
+          uv build --wheel
+          uv run python tools/ci/check_wheel_manifest.py
+          uv run python tools/ci/verify_wheel_runtime.py
       - name: Gitleaks (8.30.1)
         run: |
           curl -fsSLo /tmp/gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
@@ -71,8 +79,8 @@ jobs:
           DOWNSTREAM_BASELINE_OUT: baseline/unit-forward-melbourne.json
         run: |
           uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin -n auto --dist loadfile \
-            unshackle/tests unshacklarr/tests molt \
-            --ignore=unshacklarr/tests/beta \
+            tests/downloader tests/web tests/services \
+            --ignore=tests/web/beta \
             -m "not live and not slow and not process" -q
       - name: Combined unit tests (reverse order, TZ=UTC)
         env:
@@ -80,8 +88,8 @@ jobs:
           DOWNSTREAM_BASELINE_OUT: baseline/unit-reverse-utc.json
         run: |
           uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin -n auto --dist loadfile \
-            molt unshacklarr/tests unshackle/tests \
-            --ignore=unshacklarr/tests/beta \
+            tests/services tests/web tests/downloader \
+            --ignore=tests/web/beta \
             -m "not live and not slow and not process" -q
       - name: Verify forward/reverse & timezone baseline parity
         run: uv run python tools/ci/check_baseline_parity.py compare baseline/unit-forward-melbourne.json baseline/unit-reverse-utc.json
@@ -89,7 +97,7 @@ jobs:
         env:
           TZ: Australia/Melbourne
           DOWNSTREAM_BASELINE_OUT: baseline/process-melbourne.json
-        run: uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin unshackle/tests -m "process" -q
+        run: uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin tests/downloader -m "process" -q
       - name: Upload unit & process baseline artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
@@ -125,8 +133,8 @@ jobs:
         run: |
           uv run pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -p tools.ci.baseline_plugin \
             -n 2 --dist loadfile \
-            -o "pythonpath=unshackle molt unshacklarr/tests/beta ." \
-            unshacklarr/tests/beta -q
+            -o "pythonpath=. tests/web/beta" \
+            tests/web/beta -q
       - name: Upload Playwright baseline artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:

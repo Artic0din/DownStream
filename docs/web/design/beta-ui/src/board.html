@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelf v6 Boards</title>
+<style>
+<!--CSS-->
+</style>
+<style>
+/* Presentation board only */
+html, body.board { margin: 0; background: #c9c9ce; }
+body.board { color: #1d1d1f; font: 13px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+.b-sec { padding: 28px 40px 36px; }
+.b-h { margin: 0 0 14px; font-size: 17px; font-weight: 600; }
+.b-grid { display: flex; flex-wrap: wrap; gap: 28px 24px; align-items: flex-start; width: 2200px; }
+.b-fig { margin: 0; }
+.b-fig figcaption { margin: 0 0 6px; color: #55555a; font-size: 12px; }
+.frame { position: relative; overflow: hidden; box-shadow: 0 0 0 1px rgba(0,0,0,.14), 0 12px 32px rgba(0,0,0,.12); }
+.frame[data-theme="dark"] { color-scheme: dark; } .frame[data-theme="light"] { color-scheme: light; }
+.frame.w390 { width: 390px; height: 844px; border-radius: 32px; }
+.frame.w840 { width: 840px; height: 1000px; border-radius: 18px; }
+.frame.w1024 { width: 1024px; height: 768px; border-radius: 12px; }
+.frame.w1280 { width: 1280px; height: 820px; border-radius: 10px; }
+.frame > .app { height: 100%; }
+</style>
+</head>
+<body class="board">
+<main id="board"></main>
+<script>
+<!--DATA-->
+<!--JS-->
+<!--SCENES-->
+/* ---------- Board ---------- */
+document.body.insertAdjacentHTML('afterbegin', SPRITE);
+const Q = new URLSearchParams(location.search);
+const FULL = [[390, 'light'], [1280, 'light'], [390, 'dark'], [1280, 'dark']];
+const MID = [[840, 'light'], [1024, 'dark']];
+const L = [[390, 'light']], D = [[390, 'dark']], LW = [[390, 'light'], [1280, 'dark']], DW = [[390, 'dark'], [1280, 'light']];
+const SECTIONS = [
+  ['login', 'Sign in', [['login', FULL], ['login-wrong', D], ['login-busy', L]]],
+  ['setup', 'Set up DownStream', [['setup-code', FULL], ['setup-code-wrong', D], ['setup-password', LW], ['setup-sonarr', FULL], ['setup-sonarr-testing', L],
+    ['setup-downloader', LW], ['setup-downloader-local', DW], ['setup-restore', LW], ['setup-restored', DW]]],
+  ['series', 'Series', [['series', [...FULL, ...MID]], ['series', [[390, 'light', 760], [390, 'dark', 1500], [1280, 'dark', 420]]], ['series-run', DW],
+    ['series-next', LW], ['series-loading', LW], ['series-empty', D], ['series-nomatch', LW], ['series-error', L]]],
+  ['detail', 'Series detail', [['detail', [...FULL, ...MID]], ['detail', [[390, 'light', 420], [390, 'dark', 420]]], ['detail-failing', [...LW, [840, 'dark']]],
+    ['detail-noart', DW], ['detail-loading', DW], ['detail-probe-error', L]]],
+  ['upgrades', 'Upgrades', [['detail', [[390, 'light', 420]]], ['detail-upg-never', [[390, 'dark', 420], [1280, 'light']]], ['detail-upg-checking', [[390, 'light', 420], [1280, 'dark']]],
+    ['detail-upg-none', [[390, 'dark', 420]]], ['detail-noladder', [[390, 'light', 420]]], ['episodes', [[390, 'dark', 1250]]], ['episodes-mixed', [[390, 'light', 1250], [1280, 'dark', 1100]]]]],
+  ['setupseries', 'Set up a series', [['setup-series', [...FULL, [840, 'light']]], ['setup-series-checked', [[390, 'light', 380], [1280, 'light'], [1024, 'dark']]],
+    ['setup-series-picker', LW], ['setup-series-error', L]]],
+  ['episodes', 'Episodes', [['episodes', [...FULL, ...MID]], ['episodes-loading', LW], ['episodes-none', D], ['episodes-error', L]]],
+  ['downloads', 'Downloads', [['downloads', [...FULL, ...MID]], ['downloads', [[390, 'light', 640], [390, 'dark', 1240]]], ['downloads-log', [[1280, 'light'], [1024, 'dark']]],
+    ['downloads-log-pushed', [[390, 'light'], [840, 'dark']]], ['downloads-approval', [[390, 'light'], [390, 'dark', 560], [1280, 'light']]],
+    ['downloads-syncing', LW], ['downloads-empty', D], ['downloads-error', L]]],
+  ['waiting', 'Waiting to import', [['waiting', [[390, 'light'], [390, 'dark']]], ['waiting-busy', L], ['waiting-empty', D]]],
+  ['services', 'Services', [['services', [...FULL, ...MID]], ['services-signin', LW], ['services-pairing', DW], ['services-cookies', [[390, 'light'], [1280, 'light']]],
+    ['services-cookies-err', D], ['services-loading', L], ['services-empty', D], ['services-error', L]]],
+  ['settings', 'Settings', [['settings', [...FULL, ...MID]], ['settings', [[390, 'light', 700]]], ['settings-testing', L], ['settings-password', DW], ['settings-key', L],
+    ['settings-key-shown', D], ['settings-backup', LW], ['settings-restore', [[390, 'light'], [1280, 'dark']]], ['settings-loading', D]]],
+];
+const only = Q.get('s'), board = document.getElementById('board');
+for (const [key, label, frames] of SECTIONS) {
+  if (only && only !== key) continue;
+  const figs = frames.flatMap(([k, variants]) => variants.map(([w, t, y]) => { uid = 0;
+    return `<figure class="b-fig"><figcaption>${SCREENS[k][0]}${y ? ', scrolled' : ''} · ${w} · ${t}</figcaption>
+      <div class="frame w${w}" data-theme="${t}" ${y ? `data-y="${y}"` : ''}><div class="app">${SCREENS[k][1]()}</div></div></figure>`; })).join('');
+  const sec = document.createElement('section');
+  sec.className = 'b-sec';
+  sec.innerHTML = `<h2 class="b-h">${label}</h2><div class="b-grid">${figs}</div>`;
+  board.append(sec);
+}
+document.querySelectorAll('.frame[data-y]').forEach(f => { const sc = f.querySelector('.scroll'); if (sc) sc.scrollTop = +f.dataset.y; });
+settle(document);
+</script>
+</body>
+</html>
