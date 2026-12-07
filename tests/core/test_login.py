@@ -557,6 +557,23 @@ def test_a_sign_in_never_saves_a_local_storage_value(monkeypatch: pytest.MonkeyP
     assert _rows(file) == {(".example.com", "a"): "1", (".example.com", "session"): "NEW"}
 
 
+def test_loaded_cookie_file_never_sends_legacy_local_storage_rows(tmp_path: Path) -> None:
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(
+        HEADER + _row("sid", "real") + f"{LOCAL_STORAGE_DOMAIN}\tTRUE\t/\tFALSE\t0\ttoken\tleaked\n", "utf8"
+    )
+
+    jar = login.load_cookie_file(file)
+
+    for url in ("https://localstorage/", "https://foo.localstorage/"):
+        prep = requests.Request("GET", url).prepare()
+        prep.prepare_cookies(jar)
+        assert prep.headers.get("Cookie") is None
+    real_prep = requests.Request("GET", "https://www.example.com/").prepare()
+    real_prep.prepare_cookies(jar)
+    assert real_prep.headers.get("Cookie") == "sid=real"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
 def test_expiring_last_http_cookie_in_shared_symlink_preserves_profile_links(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -620,3 +637,19 @@ def test_named_profile_sign_in_does_not_revive_dangling_default_symlink(
     work_file = tmp_path / "EXAMPLE" / "work.txt"
     assert work_file.exists()
     assert _names(login.load_cookie_file(work_file)) == {"sid": "WORK_ONLY"}
+
+
+def test_parse_cookie_text_marks_legacy_localstorage_non_routable() -> None:
+    """Legacy .localstorage rows stay readable after copying into a plain requests.Session without being sent."""
+    import requests
+
+    jar = login.parse_cookie_text(
+        ".localstorage\tTRUE\t/\tFALSE\t0\tls_token\tsecret-token\n",
+        "legacy.txt",
+    )
+    session = requests.Session()
+    session.cookies.update(jar)
+
+    assert session.cookies.get("ls_token", domain=".localstorage") == "secret-token"
+    prepared = session.prepare_request(requests.Request("GET", "https://api.localstorage/path"))
+    assert "Cookie" not in prepared.headers
