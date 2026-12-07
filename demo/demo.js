@@ -135,7 +135,7 @@
       return { sonarr_url: "http://sonarr:8989", sonarr_downloads: "/downloads", downloader_url: "http://downloader:8786", downloader_command: "",
         downloads: "/downloads", downloader_downloads: "", sonarr_api_key_set: true, downloader_api_key_set: true };
     }
-    if (p === "/api/downloader/test") return { services: R["/api/status?full=1"].downstream.services };  // as many as Settings says
+    if (p === "/api/downloader/test") return { services: R["/api/status?full=1"].downloader.services };  // as many as Settings says
     if (p === "/api/sonarr/test") return { version: "5.0.0.2997" };
     if (p === "/api/setup") {
       mem.configured = mem.logged = true;

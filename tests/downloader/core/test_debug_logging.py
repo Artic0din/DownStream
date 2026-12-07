@@ -297,7 +297,7 @@ def test_redact_path_strips_install_root():
     # redact.py resolves the project/install root as the <downstream> anchor.
     from downstream.downloader.core.utils import redact as redact_mod
 
-    root = str(Path(redact_mod.__file__).resolve().parents[3])
+    root = str(Path(redact_mod.__file__).resolve().parents[4])
     assert redact_path(f"{root}/temp/Audio.mp4") == "<downstream>/temp/Audio.mp4"
 
 
@@ -315,7 +315,7 @@ def test_redact_path_disabled_by_config(monkeypatch):
     from downstream.downloader.core.config import config
     from downstream.downloader.core.utils import redact as redact_mod
 
-    root = str(Path(redact_mod.__file__).resolve().parents[3])
+    root = str(Path(redact_mod.__file__).resolve().parents[4])
     full = f"{root}/temp/Audio.mp4"
     monkeypatch.setattr(config, "redact_paths", False, raising=False)
     assert redact_path(full) == full
@@ -325,7 +325,7 @@ def test_redact_path_disabled_by_config(monkeypatch):
 
 def test_redact_secrets_keeps_the_url_but_drops_credentials_and_paths():
     root = str(
-        Path(__import__("downstream.downloader.core.utils.redact", fromlist=["x"]).__file__).resolve().parents[3]
+        Path(__import__("downstream.downloader.core.utils.redact", fromlist=["x"]).__file__).resolve().parents[4]
     )
     out = redact_secrets(f"404 Not Found: https://u:p@cdn.x/a/b.mpd?token=t (cwd {root}/temp)")
     assert "cdn.x/a/b.mpd" in out
@@ -336,7 +336,7 @@ def test_redact_secrets_keeps_the_url_but_drops_credentials_and_paths():
 
 def test_logged_output_dir_is_path_redacted(debug_log: Path):
     root = str(
-        Path(__import__("downstream.downloader.core.utils.redact", fromlist=["x"]).__file__).resolve().parents[3]
+        Path(__import__("downstream.downloader.core.utils.redact", fromlist=["x"]).__file__).resolve().parents[4]
     )
     log_event("downloader_start", context={"output_dir": f"{root}/temp", "filename": "Audio_3eeab4ed.mp4"})
     e = find(read_entries(debug_log), "downloader_start")

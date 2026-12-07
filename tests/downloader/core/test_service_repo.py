@@ -257,3 +257,20 @@ def test_untracked_bytecode_does_not_block_pull(bytecode_clone, tmp_path):
     service_repo.pull(dest, tmp_path / "stamp")
     assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 2\n"
     assert (dest / "OTHER" / "__init__.cpython-314-x86_64-linux-gnu.so").read_bytes() == b"compiled"
+
+
+def test_repos_base_skips_builtin_and_falls_back_to_data(monkeypatch, tmp_path):
+    from downstream.downloader.core.config import Config, config
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(config.directories, "data", data_dir)
+    monkeypatch.setattr(config.directories, "services", [Config._Directories.builtin_services])
+    assert service_repo.repos_base() == data_dir / "services_repos"
+
+
+def test_repos_base_uses_first_override_services_dir(monkeypatch, tmp_path):
+    from downstream.downloader.core.config import Config, config
+
+    override_dir = tmp_path / "custom_services"
+    monkeypatch.setattr(config.directories, "services", [override_dir, Config._Directories.builtin_services])
+    assert service_repo.repos_base() == override_dir / "_repos"

@@ -329,3 +329,38 @@ def test_a_value_an_older_export_does_not_record_keeps_the_manifest_value(tmp_pa
 def test_a_subtitle_keeps_the_manifest_codec_its_download_converted(tmp_path: Path) -> None:
     subtitles = import_with(tmp_path, "subtitles", codec="TimedTextMarkupLang", sdh=True).subtitles
     assert [(t.codec, t.sdh) for t in subtitles] == [(Subtitle.Codec.fTTML, True)]
+
+
+def test_legacy_export_extension_fallback_keeps_meta_tracks_and_drm(tmp_path: Path) -> None:
+    """A mediaexport v1 file carrying only the legacy extension key preserves meta, tracks, and exact DRM dicts."""
+    import mediaexport
+
+    from downstream.migration import LEGACY_EXPORT_EXTENSION_KEY
+
+    meta = {"type": "movie", "id": "movie-legacy", "name": "Legacy Movie", "year": 2023, "language": "en"}
+    drm_dicts = [{"system": "Widevine", "pssh_b64": "AAAA", "kids": []}]
+    doc = {
+        "kind": mediaexport.KIND,
+        "version": mediaexport.VERSION,
+        "service": {"tag": "EXAMPLE"},
+        "titles": [
+            {
+                "id": "movie-legacy",
+                "kind": "movie",
+                "title": "Fallback Title",
+                "manifests": [{"url": "https://example.invalid/m.mpd", "type": "dash", "role": "primary"}],
+                LEGACY_EXPORT_EXTENSION_KEY: {
+                    "meta": meta,
+                    "manifest_type": "DASH",
+                    "tracks": {"sideloaded-en": URL_SUBTITLE},
+                    "drm": drm_dicts,
+                },
+            }
+        ],
+    }
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps(doc), encoding="utf8")
+    service = ImportService(click.Context(click.Command("dl")), "EXAMPLE", "movie-legacy", str(path))
+    assert service.titles_data["movie-legacy"]["meta"] == meta
+    assert set(service.titles_data["movie-legacy"]["tracks"]) == {"sideloaded-en"}
+    assert service.title_drm_dicts("movie-legacy") == drm_dicts

@@ -105,11 +105,25 @@ def import_module_by_path(path: Path, *, service: bool = False) -> ModuleType:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
+    # Expose an external override service's parent directory only while executing its module so sibling
+    # shared helpers resolve without permanently mutating sys.path across reloads or removals.
+    temp_path_entry: str | None = None
+    if service and resolved.name == "__init__.py" and not resolved.is_relative_to(package_dir):
+        override_root = str(resolved.parent.parent)
+        if override_root not in sys.path:
+            sys.path.insert(1, override_root)
+            temp_path_entry = override_root
     try:
         spec.loader.exec_module(module)
     except BaseException:
         sys.modules.pop(name, None)
         raise
+    finally:
+        if temp_path_entry is not None:
+            try:
+                sys.path.remove(temp_path_entry)
+            except ValueError:
+                pass
     if bind_service_tag is not None:
         import downstream.services as services_pkg
 

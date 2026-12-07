@@ -93,7 +93,7 @@ def test_ring_masks_host_paths_and_secrets_in_records() -> None:
 
     import downstream.downloader.core.utils.redact as redact_mod
 
-    root = str(Path(redact_mod.__file__).resolve().parents[3])
+    root = str(Path(redact_mod.__file__).resolve().parents[4])
     ring = RingLogHandler(maxlen=3)
     ring.setFormatter(logging.Formatter("%(message)s"))
     logger = logging.getLogger("test.ring.redact")

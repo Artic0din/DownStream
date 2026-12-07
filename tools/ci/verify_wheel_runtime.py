@@ -16,6 +16,7 @@ import argparse
 import http.cookiejar
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -47,6 +48,7 @@ EXPECTED_SERVICES = [
 DISCOVERY_AND_OVERRIDE_SCRIPT = """
 import importlib
 import os
+import secrets
 import shutil
 import sys
 from pathlib import Path
@@ -356,7 +358,7 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
 
         # Check 3: boot real web CLI from read-only wheel and exercise unmocked backend.py bridge.
         port = find_free_port()
-        password = "wheel-smoke-password-123"
+        password = secrets.token_urlsafe(16)
         # Seed minimal auth config via the installed wheel so we can sign in via /api/login.
         seed_res = subprocess.run(
             [
