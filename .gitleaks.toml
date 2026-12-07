@@ -1,0 +1,41 @@
+title = "DownStream gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Owner-approved Phase 1 historical commits containing only verified public streaming client constants, synthetic test keys/JWTs, doc examples, or vendor xterm.js (#54)"
+commits = [
+    "0bd5c4de4f63c84f549d1da967f9660f547d607c",
+    "1d1310430374c68212f71d0ad2159466499bac75",
+    "1d8cec6d2b61df8291374ae174f1231169f69636",
+    "491764d9912eb59f5764c08b679c9ff3d32c1618",
+    "55138f95c20553d3e92b293d3e9d84492c688d45",
+    "55dfa8c27969b7346b13cebc1166969343abcc0f",
+    "5b7f340b14d74eed46fd584586ffb46fc4cbb2d8",
+    "5cf488cb348d186e49eed44894b80360cc0979c0",
+    "5e6c11b829353d2f1cfb4d435e69e0e90ffbdff1",
+    "7c41a10537053b7ba3c7e477136c57744da041d3",
+    "7fb88e9a970bb13e15a1d52927771c3f8ec8aa02",
+    "87ccd6666c21dd3dcc78b6b012b012f78aa40635",
+    "893c81f4284b527c1b8b874f454363234b526a06",
+    "a7af898617cdeee2ce0fa6efc67fb3f66a232e4f",
+    "b30e6d7cbea7737d454f88def8d4190bbaf5b189",
+    "b6c6d317a976581c5212258904077b0b0ecc2b74",
+    "d37014f53faf42c62db96372940baa0f680a4560",
+    "e98c9ef66a676285723e117766a4b0e276cb86ee",
+    "e9adc50594aba33776daa34be917b2b512fe3f03",
+    "ecbcdff314bed17d43a7da135470da34260fcc8d",
+    "eea4b41b709063acfa6d6c61d8c03551e68eb435",
+    "ff9ae358dd18ede6d1bbaca39e0a81f19f196ad9",
+]
+
+[[allowlists]]
+description = "Owner-approved public client constants and vendor/prototype files for working-tree (--no-git) scans (#54)"
+paths = [
+    '''(^|/)SBS/config\.yaml$''',
+    '''(^|/)PMTP/config\.yaml$''',
+    '''(^|/)PMTP/tests/test_pmtp\.py$''',
+    '''(^|/)docs/design/beta-ui/src/app\.js$''',
+    '''(^|/)unshacklarr/static/xterm\.js$''',
+]
