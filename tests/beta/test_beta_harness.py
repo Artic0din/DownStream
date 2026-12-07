@@ -254,7 +254,7 @@ def test_path_5_downloads(downstream, tmp_path, page):
     seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(page)
-    runs = lambda: page.request.get(f"{server.url}/api/runs").json()  # noqa: E731
+    runs = lambda: page.request.get(f"{server.url}/api/runs").json()
 
     # a run's log, as the page reads it: raw, ANSI and bare \r and all (the page reduces it to plain text)
     page.goto(
@@ -276,7 +276,7 @@ def test_path_5_downloads(downstream, tmp_path, page):
     assert page.request.post(f"{server.url}/api/sync", headers=HEADERS).ok
     asking = lambda: [
         run for run in runs() if (run.get("prompt") or {}).get("text") == JOB_PROMPT
-    ]  # noqa: E731
+    ]
     wait_until(asking, 15)
     assert [job["wanted"] for job in server.unshackle.jobs.values()] == [["S01E04"]]
     run = asking()[0]
@@ -338,7 +338,7 @@ def test_path_5_downloads(downstream, tmp_path, page):
         c["sxxeyy"]
         for c in runs()
         if c.get("batch") == batch and c.get("waiting") and c.get("paused")
-    ]  # noqa: E731
+    ]
     assert not paused()
     r = page.request.post(f"{server.url}/api/jobs/{batch}/pause", headers=HEADERS)
     assert (r.ok, r.json()) == (True, {"paused": True})
@@ -425,10 +425,10 @@ def test_path_6_services(downstream, tmp_path, page):
     sign_in = f"{server.url}/api/unshackle/authentication/ATVP"  # a service with a series set up
     setups = lambda: page.request.get(f"{server.url}/api/busy").json()[
         "authentication_setups"
-    ]  # noqa: E731
+    ]
     asking = lambda: [
         setup for setup in setups() if setup.get("prompt") == SIGN_IN_PROMPT
-    ]  # noqa: E731
+    ]
     assert page.request.post(sign_in, data={}, headers=HEADERS).ok
     wait_until(asking)  # as the app relays it
     r = page.request.post(
@@ -444,7 +444,7 @@ def test_path_6_services(downstream, tmp_path, page):
     wait_until(lambda: not server.unshackle.sessions)
 
     assert page.request.post(f"{server.url}/api/service-checks", headers=HEADERS).ok
-    checked = lambda: page.request.get(f"{server.url}/api/service-checks").json()  # noqa: E731
+    checked = lambda: page.request.get(f"{server.url}/api/service-checks").json()
     wait_until(
         lambda: not checked()["running"] and checked()["services"].get("ATVP"), 15
     )
@@ -457,7 +457,7 @@ def test_path_6_services(downstream, tmp_path, page):
         page.request.get(f"{server.url}/api/status?auth=1")
         .json()["unshackle"]
         .get("proxy_refused")
-    )  # noqa: E731
+    )
     assert refused()  # what the Services screen reads to offer Allow
     assert page.request.post(
         f"{server.url}/api/unshackle/allow-proxies", headers=HEADERS
@@ -543,7 +543,7 @@ def test_path_8_catch_up_and_stats(downstream, tmp_path, page):
         for m in page.request.get(f"{server.url}/api/missing?days={days}").json()[
             "items"
         ]
-    ]  # noqa: E731
+    ]
     # oldest first, of both managed series; aired within 7 days, only the E04s
     assert missing() == [
         ("Harbor Lights", "S01E03"),
@@ -621,7 +621,7 @@ def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):
         if p[:2] not in DROPPED_BY_THE_SERVER and p[0] != "auth"
     }
     server.log_in(page)
-    state = lambda: page.request.get(f"{server.url}/api/state").json()["config"]  # noqa: E731
+    state = lambda: page.request.get(f"{server.url}/api/state").json()["config"]
 
     def nothing_lost() -> None:
         after = leaves(server.config())
@@ -724,7 +724,7 @@ def test_path_a_series_upgrades(downstream, tmp_path, page):
     server = downstream(upgradable(tmp_path))
     server.log_in(page)
     server.web.UPGRADE_PAUSE = 0
-    mine = lambda: page.request.get(f"{server.url}/api/upgrades?tvdb=900001").json()  # noqa: E731
+    mine = lambda: page.request.get(f"{server.url}/api/upgrades?tvdb=900001").json()
     assert mine() == {"items": [], "scanned": False}  # Check for Upgrades
 
     r = page.request.post(
@@ -776,7 +776,7 @@ def test_the_navigation_counts_the_audio_questions_waiting(downstream, tmp_path,
     server.log_in(page)
     questions = lambda: page.request.get(f"{server.url}/api/busy").json()[
         "audio_questions"
-    ]  # noqa: E731
+    ]
     assert questions() == 0
     first, _ = ask_audio(1003), ask_audio(1004)
     assert questions() == 2
@@ -854,7 +854,7 @@ def test_path_8_audio_and_languages(downstream, tmp_path, page):
     ask_audio(1004, watched=True)
     questions = lambda: page.request.get(f"{server.url}/api/busy").json()[
         "audio_questions"
-    ]  # noqa: E731
+    ]
     assert questions() == 1
     items = page.request.get(f"{server.url}/api/inbox").json()[
         "items"
@@ -872,7 +872,7 @@ def test_path_8_audio_and_languages(downstream, tmp_path, page):
     )
     assert r.ok, r.text()
     assert questions() == 0
-    runs = lambda: page.request.get(f"{server.url}/api/runs").json()  # noqa: E731
+    runs = lambda: page.request.get(f"{server.url}/api/runs").json()
     wait_until(
         lambda: any(c["sxxeyy"] == "S01E04" for c in runs())
     )  # queued behind S01E01, or downloading
@@ -885,7 +885,7 @@ def test_path_8_unshackle_tools_unshackle_yaml_and_backups(downstream, tmp_path,
     tooled(server)
     post = lambda path, body=None: page.request.post(
         f"{server.url}{path}", data=body or {}, headers=HEADERS
-    )  # noqa: E731
+    )
     unshackle = page.request.get(f"{server.url}/api/status?full=1").json()["unshackle"]
     assert (unshackle["mode"], unshackle["errors"], unshackle["jobs"][0]["title"]) == (
         "remote",
@@ -1002,8 +1002,8 @@ def test_path_9_decryption_devices(downstream, tmp_path, page):
     devised(server)
     post = lambda path, body: page.request.post(
         f"{server.url}{path}", data=body, headers=HEADERS
-    )  # noqa: E731
-    listed = lambda: page.request.get(f"{server.url}/api/cdm").json()  # noqa: E731
+    )
+    listed = lambda: page.request.get(f"{server.url}/api/cdm").json()
     D = listed()
     assert (
         D["folder"] == str(tmp_path / "unshackle")

@@ -272,7 +272,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     seed_downloads(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(screen)
-    runs = lambda: screen.request.get(f"{server.url}/api/runs").json()  # noqa: E731
+    runs = lambda: screen.request.get(f"{server.url}/api/runs").json()
     screen.goto(server.url)
     nav(screen, "Downloads").click()
     expect(heading(screen, "Downloads")).to_be_visible()
@@ -322,7 +322,7 @@ def test_5_downloads(downstream, tmp_path, screen):
         run
         for run in runs()
         if run.get("batch") == batch and run.get("waiting") and run.get("paused")
-    ]  # noqa: E731
+    ]
     assert screen.request.post(
         f"{server.url}/api/jobs/{batch}/pause", headers=HEADERS
     ).ok

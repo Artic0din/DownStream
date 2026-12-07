@@ -3906,7 +3906,7 @@ def test_busy_counts_the_audio_questions_still_waiting_for_an_answer(
         "service": "STAN",
         "label": "x",
         "text": "x",
-    }  # noqa: E731
+    }
     for n in (1, 2, 3):
         web.sonarr_sync.inbox_add("warning", f"Audio to add: {n}", "x", action=ask(n))
     web.sonarr_sync.inbox_add(
