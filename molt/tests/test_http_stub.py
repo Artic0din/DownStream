@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import requests
 
-from conftest import StubHTTPAdapter, make_response
+from molt_helpers import StubHTTPAdapter, make_response
 
 
 def test_stub_http_adapter_serves_json_bytes_and_custom_responses_through_real_session() -> None:

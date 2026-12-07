@@ -153,7 +153,7 @@ def episode(number: int) -> dict[str, Any]:
 
 
 def test_unshackle_discovers_atvp_service() -> None:
-    service_class = load_service(Path("ATVP/__init__.py"))
+    service_class = load_service(Path(__file__).resolve().parents[1] / "__init__.py")
 
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "ATVP"

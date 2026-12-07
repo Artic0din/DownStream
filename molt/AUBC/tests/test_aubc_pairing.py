@@ -9,7 +9,7 @@ import requests
 
 from AUBC import AUBC
 from AUBC.pairing import DevicePairing, LinkStatusUnavailableError, LinkedAccount
-from conftest import StubHTTPAdapter
+from molt_helpers import StubHTTPAdapter
 from provider_http import ProviderTransportError
 
 

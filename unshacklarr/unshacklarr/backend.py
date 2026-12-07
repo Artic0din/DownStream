@@ -852,7 +852,7 @@ class Unshackle:
 if (
     __name__ == "__main__"
 ):  # python -m unshacklarr.backend [command]: start a local serve and list its services
-    u = Unshackle(Path(os.environ.get("TMPDIR", "/tmp")))
+    u = Unshackle(Path(os.environ.get("TMPDIR", "/tmp")))  # nosec B108 - CLI dev entry point default
     u.configure({"unshackle_command": sys.argv[1] if len(sys.argv) > 1 else ""})
     try:
         print(sorted(s["tag"] for s in u.services()))

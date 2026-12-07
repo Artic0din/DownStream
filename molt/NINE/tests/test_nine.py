@@ -231,7 +231,7 @@ def title_payload() -> dict[str, Any]:
 
 
 def test_unshackle_discovers_nine_service() -> None:
-    service_class = load_service(Path("NINE/__init__.py"))
+    service_class = load_service(Path(__file__).resolve().parents[1] / "__init__.py")
 
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "NINE"
@@ -343,7 +343,7 @@ def test_unparseable_air_time_keeps_the_first_ten_characters() -> None:
 
 
 def test_config_declares_the_endpoints_the_service_uses() -> None:
-    config = yaml.safe_load(Path("NINE/config.yaml").read_text(encoding="utf-8"))
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text(encoding="utf-8"))
 
     assert config == CONFIG
 

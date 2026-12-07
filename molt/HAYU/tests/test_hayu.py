@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl
 
 import click
 import pytest
-from conftest import RecordedRequest, StubHTTPAdapter, make_response
+from molt_helpers import RecordedRequest, StubHTTPAdapter, make_response
 from retry_log_filter import FILTER_NAME
 from provider_http import ProviderTransportError, ProviderUnavailableError
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, InputBridge, NoUserBridge

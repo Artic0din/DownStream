@@ -88,14 +88,17 @@ def wait_for_health(url: str, secret_key: str, timeout: float = 60.0) -> bool:
 
 @pytest.fixture(autouse=True)
 def isolated_job_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Redirect job history writes to tmp_path and give each test its own download manager.
+    """Redirect job history writes to tmp_path and reset per-test API server state.
 
-    An app teardown shuts the global manager down, and a shut-down manager refuses new jobs.
+    An app teardown shuts the global download manager down, and serve CLI tests mutate global
+    ``stats.mode`` (for example ``remote_only``), which would otherwise leak across tests.
     """
     from unshackle.core.api import download_manager
+    from unshackle.core.api.stats import stats
 
     monkeypatch.setattr(download_manager, "history_path", lambda: tmp_path / "api_history.jsonl")
     monkeypatch.setattr(download_manager, "download_manager", None)
+    monkeypatch.setattr(stats, "mode", "full")
 
 
 @pytest.fixture(scope="session")

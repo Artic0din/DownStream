@@ -163,7 +163,7 @@ def player_experience(language: str) -> FakeResponse:
 
 
 def test_unshackle_discovers_dsnp_service() -> None:
-    service_class = load_service(Path("DSNP/__init__.py"))
+    service_class = load_service(Path(__file__).resolve().parents[1] / "__init__.py")
 
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "DSNP"

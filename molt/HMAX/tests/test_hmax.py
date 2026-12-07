@@ -178,7 +178,7 @@ def episode_payload() -> dict[str, Any]:
 
 
 def test_unshackle_discovers_hmax_service() -> None:
-    service_class = load_service(Path("HMAX/__init__.py"))
+    service_class = load_service(Path(__file__).resolve().parents[1] / "__init__.py")
 
     assert issubclass(service_class, Service)
     assert service_class.__name__ == "HMAX"
@@ -187,7 +187,7 @@ def test_unshackle_discovers_hmax_service() -> None:
 
 
 def test_checked_in_accept_header_has_no_literal_quotes() -> None:
-    config = safe_load(Path("HMAX/config.yaml").read_text())
+    config = safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())
 
     assert config["headers"]["Accept"] == "application/json, text/plain, */*"
 

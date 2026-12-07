@@ -1,0 +1,103 @@
+[project]
+name = "downstream-workspace"
+version = "0.0.0"
+description = "Unified workspace for DownStream (unshackle, unshacklarr, and molt adapters)."
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.11.5,<3.15"
+dependencies = [
+    "unshackle",
+    "unshacklarr",
+]
+
+[dependency-groups]
+dev = [
+    "bandit>=1.9.4,<2",
+    "isort>=5.13.2,<8",
+    "mypy>=1.9.0,<2",
+    "mypy-protobuf>=3.6.0,<4",
+    "pre-commit>=3.7.0,<5",
+    "ruff>=0.17.6,<0.18",
+    "types-PyMySQL>=1.1.0.1,<2",
+    "types-pyyaml>=6.0,<7",
+    "types-protobuf>=4.24.0.20240408,<7",
+    "types-requests>=2.31.0.20240406,<3",
+    "virtualenv>=21.14.10,<22",
+]
+test = [
+    "axe-playwright-python>=0.1.8,<0.1.10",
+    "pytest>=9.0.3,<10",
+    "pytest-aiohttp>=1.0.5,<2",
+    "pytest-asyncio>=1.0.0,<2",
+    "pytest-cov>=7.0.0,<8",
+    "pytest-playwright>=0.7",
+    "pytest-xdist>=3.6.0,<4",
+    "PyYAML>=6.0.1,<7",
+    "responses>=0.25.0,<1",
+    "tzdata>=2025.2",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["unshackle", "unshacklarr"]
+
+[tool.uv.sources]
+unshackle = { workspace = true }
+unshacklarr = { workspace = true }
+
+[tool.pytest.ini_options]
+pythonpath = ["unshackle", "molt", "molt/tests", "."]
+testpaths = [
+    "unshackle/tests",
+    "unshacklarr/tests",
+    "molt",
+]
+# Keep sync-Playwright tests/beta/ out of default pytest-asyncio runs; invoked explicitly in its own pytest process.
+norecursedirs = ["beta", ".*", "build", "dist", "_repos"]
+asyncio_mode = "auto"
+markers = [
+    "unit: fast, mocked tests (default)",
+    "live: end-to-end tests against a running serve (opt-in via --live)",
+    "slow: tests that hit real services and may take >10s",
+    "process: tests that start processes and time their signals or terminals",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:click.*",
+    "ignore::DeprecationWarning:unshackle.core.services",
+    "ignore::DeprecationWarning:ast",
+    "ignore::aiohttp.web_exceptions.NotAppKeyWarning",
+    "ignore::DeprecationWarning:pycaption.*",
+    "ignore::DeprecationWarning:pytest_asyncio.*",
+]
+addopts = "-ra --strict-markers"
+faulthandler_timeout = 120
+
+[tool.coverage.run]
+source = ["unshackle/unshackle", "unshacklarr/unshacklarr"]
+branch = true
+patch = ["subprocess"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+force-exclude = true
+line-length = 120
+
+# Member subpackages (unshackle/, unshacklarr/, molt/) own their own ruff/mypy configs until Phase 3 (#56).
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "UP", "B", "RUF100"]
+ignore = ["UP042"]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "unshackle/tests", "unshacklarr/tests", "molt/tests"]
+skips = [
+    "B101",  # assert used legitimately in non-test code
+    "B324",  # MD5/SHA1 used for identifiers and cache keys, not security
+    "B413",  # false positive: pycryptodome uses Crypto namespace, not deprecated pyCrypto
+    "B314",  # XML from DRM protocol headers, not untrusted user input
+    "B608",  # SQL table names from internal service tags, not user input; parameterized values
+]

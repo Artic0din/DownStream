@@ -9,7 +9,7 @@ import pytest
 import requests
 
 import TEN.pairing as pairing_module
-from conftest import StubHTTPAdapter
+from molt_helpers import StubHTTPAdapter
 from provider_http import ProviderTransportError
 from TEN import TEN
 from TEN.pairing import DevicePairing

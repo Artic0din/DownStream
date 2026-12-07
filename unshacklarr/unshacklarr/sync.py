@@ -288,7 +288,9 @@ def read_file() -> dict:
         text = CONFIG_FILE.read_text(encoding="utf8")
         _READ.update(
             stamp=stamp,
-            config=yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+            config=yaml.load(  # nosec B506 - explicitly uses CSafeLoader/SafeLoader
+                text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            )
             or {},
         )
     return copy.deepcopy(_READ["config"])  # the callers' own to change
