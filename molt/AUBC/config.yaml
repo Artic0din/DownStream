@@ -1,0 +1,19 @@
+endpoints:
+  metadata: https://iview.abc.net.au/api/programs/{id}
+  show: https://api.iview.abc.net.au/v3/show/{id}
+  season: https://api.iview.abc.net.au/v3{path}
+  signer: https://iview.abc.net.au/auth/hls/sign
+  search: https://api.iview.abc.net.au/v2/search
+  drm_jwt: https://api.iview.abc.net.au/v3/token/jwt
+  drm_key: https://api.iview.abc.net.au/v3/token/drm/{id}
+  licence: https://widevine.keyos.com/api/v4/getLicense
+
+device: android-tablet
+
+# Public ABC iview client ID for the anonymous DRM JWT, the same for every user; the endpoint refuses unknown IDs.
+drm_client_id: 88a12649-f212-4ac8-b9c9-044d8c8b0b21  # gitleaks:allow
+
+profile_url: https://mylogin-api.abc.net.au/latest/
+
+# Public API key from the ABC iview TV app (mylogin-api x-api-key header for TV link).
+profile_api_key: Jtt9iwRAiB2Z8JTYSXRt73J0gwrzE0n82y9U79QG  # gitleaks:allow

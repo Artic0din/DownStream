@@ -1,0 +1,41 @@
+# Paramount+ Service Configuration
+device_type: androidphone
+
+# User agents
+user_agent_int: "Paramount+/17.2.0 (com.cbs.ca; build:420000962; Android SDK 34; androidphone; SM-S911B) okhttp/5.5.0"
+
+app_secret_int: 'f202c302a39137fc'
+
+user_agent_tv: 'Paramount+/17.2.0 (com.cbs.ott; build:520000178; Android SDK 30; androidtv; SHIELD Android TV) okhttp/5.5.0'
+
+# Device info (used by irdeto session token)
+device:
+  model: SM-S911B
+  firmware_version: "14"
+  platform: PPINTL_AndroidApp
+  app_version: "17.2.0"
+
+pairing:
+  approval_url: https://www.paramountplus.com/activate/androidtv/
+  device_name: SHIELD Android TV
+
+# Streaming settings
+streaming:
+  rows: 30
+
+# Regions configuration
+regions:
+  INTL:
+    base_url: https://www.intl.paramountplus.com
+    endpoints:
+      login_status: 'https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/login/status.json'
+      movie: 'https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/movies/{title_id}.json'
+      shows: 'https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/shows/slug/{title}.json'
+      menu: 'https://www.intl.paramountplus.com/apps-api/v3.0/androidphone/shows/{show_id}/menu.json'
+      irdeto_session: 'https://www.intl.paramountplus.com/apps-api/v3.3/androidphone/irdeto-control/session-token.json'
+      single_video: 'https://www.intl.paramountplus.com/apps-api/v2.0/androidphone/video/cid/{content_id}.json'
+      wv_license: 'https://cbsi.live.ott.irdeto.com/widevine/getlicense'
+      pr_license: 'https://cbsi.live.ott.irdeto.com/playready/rightsmanager.asmx'
+      search: 'https://www.intl.paramountplus.com/apps-api/v3.1/androidphone/contentsearch/search.json'
+      image: 'https://wwwimage-intl.pplusstatic.com/base/'
+

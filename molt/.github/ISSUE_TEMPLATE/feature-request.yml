@@ -1,0 +1,52 @@
+name: Service request
+description: Propose a new provider service or a focused provider capability
+title: "feat(service): "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe one provider or capability. Existing provider work belongs in its tracking issue when one already exists.
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and proposed tag
+      description: Give the provider name and proposed folder/class tag.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Explain the user need and what is currently unavailable.
+    validations:
+      required: true
+  - type: textarea
+    id: source-candidates
+    attributes:
+      label: Source candidates and licences
+      description: Link possible references and state their licence and provenance. Write "none found" when appropriate.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-scope
+    attributes:
+      label: Proposed scope
+      description: Describe the smallest complete service behaviour, including authentication, catalogue, tracks, DRM, and subtitles where applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation boundary
+      description: State which synthetic and authorised live checks can prove the service works.
+    validations:
+      required: true
+  - type: textarea
+    id: eli5
+    attributes:
+      label: ELI5
+      description: Explain the request in one or two plain sentences.
+    validations:
+      required: true

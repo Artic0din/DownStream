@@ -1,0 +1,107 @@
+certificate:
+
+endpoints:
+  metadata: https://www.netflix.com/nq/website/memberapi/release/metadata
+  graphql: https://www.netflix.com/graphql
+  browse: https://www.netflix.com/browse
+  manifest: https://www.netflix.com/msl/playapi/cadmium/licensedmanifest/1
+  manifest_bootstrap: https://www.netflix.com/msl/playapi/cadmium/manifest/1
+  license: https://www.netflix.com/nq/msl_v1/cadmium/pbo_licenses/%5E1.0.0/router
+  android_appboot: https://android15.appboot.netflix.com/appboot/NFANDROID1-PRV-P-
+  android_handshake: https://android.prod.ftl.netflix.com/nq/androidui/pbo_license/~1.0.0/router
+  android_verify: https://android.prod.ftl.netflix.com/nq/androidui/samurai/v1/config
+
+android:
+  user_agent: com.netflix.mediaclient/63988 (Linux; U; Android 15; en_US; SM-F711N; Build/AP3A.240905.015.A2; Cronet/143.0.7445.0)
+  app_version: "9.60.0"
+  device_model: SM-F711N
+
+profiles:
+  video:
+    - playready-h264bpl30-dash
+    - playready-h264mpl30-dash
+    - playready-h264mpl31-dash
+    - playready-h264mpl40-dash
+    - playready-h264hpl22-dash
+    - playready-h264hpl30-dash
+    - playready-h264hpl31-dash
+    - playready-h264hpl40-dash
+  # Android-app path: SD profiles are requested first, then the HD hpl40 set.
+  # The license URL and PSSH must be taken from the SD response.
+  video_sd:
+    - playready-h264bpl30-dash
+    - playready-h264mpl30-dash
+    - playready-h264hpl22-dash
+    - playready-h264hpl30-dash
+    - playready-h264hpl31-dash
+  video_hd:
+    - playready-h264hpl40-dash
+  video_uhd:
+    - hevc-main10-L30-dash-cenc
+    - hevc-main10-L31-dash-cenc
+    - hevc-main10-L40-dash-cenc
+    - hevc-main10-L41-dash-cenc
+    - hevc-main10-L50-dash-cenc
+    - hevc-main10-L51-dash-cenc
+    - hevc-main10-L30-dash-cenc-prk
+    - hevc-main10-L31-dash-cenc-prk
+    - hevc-main10-L40-dash-cenc-prk
+    - hevc-main10-L41-dash-cenc-prk
+    - hevc-main10-L50-dash-cenc-prk
+    - hevc-main10-L51-dash-cenc-prk
+    - hevc-main10-L30-dash-cenc-prk-do
+    - hevc-main10-L31-dash-cenc-prk-do
+    - hevc-main10-L40-dash-cenc-prk-do
+    - hevc-main10-L41-dash-cenc-prk-do
+    - hevc-main10-L50-dash-cenc-prk-do
+    - hevc-main10-L51-dash-cenc-prk-do
+    # Dolby Vision Profile 5. Netflix returns a separate DV ladder (up to 3672 kb/s at
+    # 1920x1080) only when these are requested; the SDR ladder above stays as the fallback.
+    - hevc-dv5-main10-L30-dash-cenc
+    - hevc-dv5-main10-L31-dash-cenc
+    - hevc-dv5-main10-L40-dash-cenc
+    - hevc-dv5-main10-L41-dash-cenc
+    - hevc-dv5-main10-L50-dash-cenc
+    - hevc-dv5-main10-L51-dash-cenc
+    - hevc-dv5-main10-L30-dash-cenc-prk
+    - hevc-dv5-main10-L31-dash-cenc-prk
+    - hevc-dv5-main10-L40-dash-cenc-prk
+    - hevc-dv5-main10-L41-dash-cenc-prk
+    - hevc-dv5-main10-L50-dash-cenc-prk
+    - hevc-dv5-main10-L51-dash-cenc-prk
+    - hevc-dv5-main10-L30-dash-cenc-prk-do
+    - hevc-dv5-main10-L31-dash-cenc-prk-do
+    - hevc-dv5-main10-L40-dash-cenc-prk-do
+    - hevc-dv5-main10-L41-dash-cenc-prk-do
+    - hevc-dv5-main10-L50-dash-cenc-prk-do
+    - hevc-dv5-main10-L51-dash-cenc-prk-do
+    # HDR10. Netflix returns an HDR10 rendition only when these names are requested.
+    - hevc-hdr-main10-L30-dash-cenc
+    - hevc-hdr-main10-L31-dash-cenc
+    - hevc-hdr-main10-L40-dash-cenc
+    - hevc-hdr-main10-L41-dash-cenc
+    - hevc-hdr-main10-L50-dash-cenc
+    - hevc-hdr-main10-L51-dash-cenc
+    - hevc-hdr-main10-L30-dash-cenc-prk
+    - hevc-hdr-main10-L31-dash-cenc-prk
+    - hevc-hdr-main10-L40-dash-cenc-prk
+    - hevc-hdr-main10-L41-dash-cenc-prk
+    - hevc-hdr-main10-L50-dash-cenc-prk
+    - hevc-hdr-main10-L51-dash-cenc-prk
+    - hevc-hdr-main10-L30-dash-cenc-prk-do
+    - hevc-hdr-main10-L31-dash-cenc-prk-do
+    - hevc-hdr-main10-L40-dash-cenc-prk-do
+    - hevc-hdr-main10-L41-dash-cenc-prk-do
+    - hevc-hdr-main10-L50-dash-cenc-prk-do
+    - hevc-hdr-main10-L51-dash-cenc-prk-do
+  audio:
+    - heaac-2-dash
+    - heaac-2hq-dash
+    - heaac-5.1-dash
+    - dd-5.1-dash
+    - ddplus-2.0-dash
+    - ddplus-5.1-dash
+    - ddplus-5.1hq-dash
+    - ddplus-atmos-dash
+  subtitles:
+    - webvtt-lssdh-ios8

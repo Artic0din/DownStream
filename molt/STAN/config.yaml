@@ -1,0 +1,2 @@
+endpoints:
+  config: https://api.stan.com.au/config/web/app.json

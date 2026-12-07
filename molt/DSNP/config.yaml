@@ -1,0 +1,20 @@
+endpoints:
+  home: https://www.disneyplus.com
+  bamsdk_config: https://client-sdk-configs.bamgrid.com/bam-sdk/v7.0/disney-svod-3d9324fc/android/v19.0.0/google/tv/prod.json
+  register: https://disney.api.edge.bamgrid.com/graph/v1/device/graphql
+  graphql: https://disney.api.edge.bamgrid.com/v1/public/graphql
+  page: https://disney.api.edge.bamgrid.com/explore/v1.10/page/entity-{id}
+  image: https://disney.images.edge.bamgrid.com/ripcut-delivery/v2/variant/disney/{id}/compose?aspectRatio={aspect_ratio}&format=jpeg&width={width}
+  legacy_search: https://disney.content.edge.bamgrid.com/svc/search/disney/version/5.1/region/{region}/audience/k-false,l-true/maturity/1850/language/{language}/queryType/ge/pageSize/30/query/{query}
+  search: https://disney.api.edge.bamgrid.com/explore/v1.10/search
+  season: https://disney.api.edge.bamgrid.com/explore/v1.10/season/{id}
+  player_experience: https://disney.api.edge.bamgrid.com/explore/v1.10/playerExperience/{id}
+  playback: https://disney.playback.edge.bamgrid.com/v7/playback/{scenario}
+  license: https://disney.playback.edge.bamgrid.com/widevine/v1/obtain-license
+  license_playready: https://disney.playback.edge.bamgrid.com/playready/v1/obtain-license.asmx
+bamsdk:
+  platform: android/google/tv
+  version: "32.6"
+  application_version: "1.1.2"
+preferences:
+  profile:

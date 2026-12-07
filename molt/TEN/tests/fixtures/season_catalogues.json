@@ -1,0 +1,74 @@
+{
+  "survivor": {
+    "Episodes": [
+      {
+        "contentType": "video",
+        "urlCode": "tpv260414sahym",
+        "cardLink": "/australian-survivor/episodes/season-12-redemption/episode-24/tpv260414sahym",
+        "cardTitle": "S12 Ep. 24"
+      },
+      {
+        "contentType": "video",
+        "urlCode": "tpv260409disko",
+        "cardLink": "/australian-survivor/episodes/season-12-redemption/episode-23/tpv260409disko",
+        "cardTitle": "S12 Ep. 23"
+      }
+    ],
+    "Jury's Out": [
+      {
+        "contentType": "video",
+        "urlCode": "tpv260412uezlc",
+        "cardLink": "/australian-survivor/jurys-out/season-12-redemption/australian-survivor-jurys-out-ep-9/tpv260412uezlc",
+        "cardTitle": "Australian Survivor: Jury's Out Ep. 9"
+      }
+    ]
+  },
+  "big_brother": {
+    "Episodes": [
+      {
+        "contentType": "custom_tile",
+        "urlCode": null,
+        "cardLink": "https://10.com.au/big-brother/big-brother-voting",
+        "cardTitle": "Vote Now"
+      },
+      {
+        "contentType": "video",
+        "urlCode": "tpv261118kiszh",
+        "cardLink": "/big-brother/episodes/season-2026/episode-21/tpv261118kiszh",
+        "cardTitle": "S2026 Ep. 21"
+      },
+      {
+        "contentType": "video",
+        "urlCode": "tpv261116xoaeh",
+        "cardLink": "/big-brother/episodes/season-2026/big-brother-2026-ep-19/tpv261116xoaeh",
+        "cardTitle": "S2026 Ep. 19"
+      }
+    ]
+  },
+  "neighbours_42": {
+    "Episodes": [
+      {
+        "contentType": "video",
+        "urlCode": "tpv251127osyqp",
+        "cardLink": "/neighbours/episodes/season-42/episode-9363/tpv251127osyqp",
+        "cardTitle": "Thu 11 Dec"
+      },
+      {
+        "contentType": "video",
+        "urlCode": "tpv251127zgvmd",
+        "cardLink": "/neighbours/episodes/season-42/episode-9362/tpv251127zgvmd",
+        "cardTitle": "Thu 11 Dec"
+      }
+    ]
+  },
+  "neighbours_41": {
+    "Articles": [
+      {
+        "contentType": "article",
+        "urlCode": "tpa240628nglpi",
+        "cardLink": "/neighbours/articles/neighbours-fan-favourite-ryan-moloney-aka-toadie-to-farewell-ramsay-street/tpa240628nglpi",
+        "cardTitle": "Neighbours Fan Favourite Ryan Moloney, AKA Toadie, To Farewell Ramsay Street"
+      }
+    ]
+  }
+}
