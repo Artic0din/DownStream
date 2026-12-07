@@ -12,7 +12,7 @@ from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.titles import Movies, Series
 from unshackle.core.tracks import Chapters, Tracks, Video
 
-from conftest import StubHTTPAdapter, make_response
+from molt_helpers import StubHTTPAdapter, make_response
 from SBS import SBS
 
 

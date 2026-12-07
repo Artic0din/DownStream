@@ -161,7 +161,7 @@ def service(title: str, responses: list[StubResponse]) -> STAN:
 
 
 def test_service_discovery_loads_tag_named_class() -> None:
-    discovered = load_service(Path("STAN/__init__.py"))
+    discovered = load_service(Path(__file__).resolve().parents[1] / "__init__.py")
 
     assert discovered.__name__ == "STAN"
     assert discovered.cli.name == "STAN"

@@ -10,8 +10,11 @@ lint = [
 ]
 test = [
     "pytest>=9.0.3,<10",
-    "unshackle @ git+https://github.com/Artic0din/unshackle.git@dev",
+    "unshackle",
 ]
+
+[tool.uv.sources]
+unshackle = { path = "../unshackle", editable = true }
 
 [tool.uv]
 package = false
@@ -19,7 +22,7 @@ package = false
 exclude-newer = "7 days"
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "tests"]
 
 [tool.ruff]
 line-length = 120

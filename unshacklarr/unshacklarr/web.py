@@ -1044,7 +1044,9 @@ def _load_config_cached() -> dict:
     ]  # read once: two requests may read the file at the same time
     if not stamp or stamp != before:
         parsed = (
-            yaml.load(SERIES_FILE.read_text(encoding="utf8"), Loader=YAML_LOADER)
+            yaml.load(  # nosec B506 - YAML_LOADER is CSafeLoader/SafeLoader
+                SERIES_FILE.read_text(encoding="utf8"), Loader=YAML_LOADER
+            )
             if stamp
             else None
         )
@@ -11741,7 +11743,7 @@ def library_guess(sonarr_path: str) -> dict | None:
         "/etc",
         "/boot",
         "/data",
-        "/tmp",
+        "/tmp",  # nosec B108 - mount-skip allowlist entry, not temp file creation
         "/unshackle-config",
     )  # the system's, ours
     try:  # the container's own mounts: a library bound in at any name
@@ -14603,7 +14605,7 @@ def main() -> None:
     print(f"DownStream keeps its settings in {sonarr_sync.DATA}", flush=True)
     web.run_app(
         app,
-        host=os.environ.get("HOST", "0.0.0.0"),
+        host=os.environ.get("HOST", "0.0.0.0"),  # nosec B104 - container web server listener default
         port=int(os.environ.get("PORT", "8788")),
         print=None,
     )

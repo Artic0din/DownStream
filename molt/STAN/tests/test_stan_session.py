@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 import requests
-from conftest import StubHTTPAdapter, make_response
+from molt_helpers import StubHTTPAdapter, make_response
 from provider_http import ProviderTransportError, ProviderUnavailableError
 from session_files import SessionStore
 from unshackle.core.api.errors import APIErrorCode, categorize_exception

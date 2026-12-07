@@ -15,7 +15,7 @@ from unshackle.core.session import RnetCookieAdapter
 from PMTP import PMTP
 from PMTP.client import ParamountClient, cookie_jar_from_state
 from PMTP.pairing import DevicePairing
-from conftest import StubHTTPAdapter
+from molt_helpers import StubHTTPAdapter
 from provider_http import ProviderTransportError, ProviderUnavailableError
 
 

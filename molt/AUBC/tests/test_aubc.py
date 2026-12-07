@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
-from conftest import StubHTTPAdapter, make_response
+from molt_helpers import StubHTTPAdapter, make_response
 from provider_http import ProviderTransportError, ProviderUnavailableError
 from unshackle.core.api.errors import categorize_exception
 from unshackle.core.api.errors import APIErrorCode

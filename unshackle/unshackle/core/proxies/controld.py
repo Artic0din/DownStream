@@ -10,6 +10,7 @@ import socketserver
 import threading
 import time
 from functools import cached_property
+from typing import Any
 from urllib.parse import urlsplit
 
 import requests
@@ -85,7 +86,7 @@ def parse_a_records(answer: bytes) -> list[tuple[str, int]]:
 class IPv4Adapter(HTTPAdapter):
     """Connect over IPv4 only: bound to 0.0.0.0, an IPv6 address fails and the next one is tried."""
 
-    def init_poolmanager(self, *args: object, **kwargs: object) -> None:
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
         kwargs["source_address"] = ("0.0.0.0", 0)  # nosec B104 - a source address to bind, not a listener
         super().init_poolmanager(*args, **kwargs)
 

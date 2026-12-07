@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 
-from conftest import SCHEDULER_SIGN_IN_WORDS
+from molt_helpers import SCHEDULER_SIGN_IN_WORDS
 
 ROOT = Path(__file__).resolve().parents[1]
 TAGS = sorted(path.parent.name for path in ROOT.glob("*/__init__.py"))

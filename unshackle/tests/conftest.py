@@ -23,9 +23,13 @@ from unshackle.core.update_checker import UpdateChecker
 
 requests_downloader = importlib.import_module("unshackle.core.downloaders.requests")
 
-# shutdown() blocks until the serve loop polls again, and the 0.5s default is paid by every
-# test server at teardown. The default changes for the whole process, servers in core included.
-socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
+
+@pytest.fixture(autouse=True)
+def fast_test_server_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten socketserver.BaseServer.serve_forever poll interval only for unshackle tests."""
+    # shutdown() blocks until the serve loop polls again, and the 0.5s default is paid by every
+    # test server at teardown.
+    monkeypatch.setattr(socketserver.BaseServer.serve_forever, "__defaults__", (0.01,))
 
 
 @pytest.fixture(autouse=True)

@@ -5,14 +5,9 @@ Importing `unshackle.core.services` loads every service from the user's configur
 import another checkout's copy of the service they claim to test.
 """
 
-import io
-import json
 import logging
-import re
 import time
-from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
@@ -21,19 +16,35 @@ from unittest.mock import Mock
 import pytest
 import requests
 import urllib3.util.connection
+from molt_helpers import SCHEDULER_SIGN_IN_WORDS, RecordedRequest, StubHTTPAdapter, make_response
 from requests import PreparedRequest
-from requests.adapters import BaseAdapter, HTTPAdapter
-from requests.structures import CaseInsensitiveDict
+from requests.adapters import HTTPAdapter
 
 from unshackle.core.api.errors import APIErrorCode, categorize_exception
-from unshackle.core.config import config
 from unshackle.core.authentication import AuthenticationObservation
+from unshackle.core.config import config
 from unshackle.core.service import Service
 
-config.directories.services = [str(Path(__file__).parent)]
+__all__ = [
+    "SCHEDULER_SIGN_IN_WORDS",
+    "RecordedRequest",
+    "StubHTTPAdapter",
+    "make_response",
+]
 
-# Unit fixtures construct services with __new__; production Service.__init__ supplies this bridge.
-Service._input_bridge = None
+
+@pytest.fixture(autouse=True)
+def _molt_service_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scope Molt's service directory and Service._input_bridge default to Molt tests only."""
+    from unshackle.core import services
+
+    molt_dir = Path(__file__).parent
+    monkeypatch.setattr(config.directories, "services", [str(molt_dir)])
+    discovered, shadowed = services.discover_services()
+    monkeypatch.setattr(services, "SERVICES", discovered)
+    monkeypatch.setattr(services, "SHADOWED", shadowed)
+    # Unit fixtures construct services with __new__; production Service.__init__ supplies this bridge.
+    monkeypatch.setattr(Service, "_input_bridge", None, raising=False)
 
 
 @pytest.fixture
@@ -83,14 +94,6 @@ def provider_requests(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return attempted
 
 
-# Unshacklarr's sign-in matcher (LOGIN in unshacklarr/sync.py): an error with one of these words asks for a new sign-in.
-SCHEDULER_SIGN_IN_WORDS = re.compile(
-    r"\b40[13]\b|unauthori[sz]ed|forbidden|not logged|\blog ?in(?![a-z])|\bsign ?in(?![a-z])|cookie|expired|session|"
-    r"invalid token|access token|credential|authenticat",
-    re.IGNORECASE,
-)
-
-
 @pytest.fixture
 def assert_retryable_outage() -> Callable[[BaseException], None]:
     """Check that an outage error is retried: the API and the scheduler both sort errors by their words (#471)."""
@@ -119,113 +122,6 @@ def assert_scheduler_login_failure() -> Callable[[BaseException], None]:
         assert SCHEDULER_SIGN_IN_WORDS.search(str(error))
 
     return check
-
-
-@dataclass(frozen=True, slots=True)
-class RecordedRequest:
-    """Captured request details recorded by ``StubHTTPAdapter.send``."""
-
-    method: str
-    url: str
-    headers: dict[str, str]
-    body: bytes | str | None
-    timeout: object
-    stream: bool
-
-
-def make_response(
-    payload: object = b"",
-    *,
-    status_code: int = 200,
-    headers: Mapping[str, str] | None = None,
-    url: str = "",
-    request: PreparedRequest | None = None,
-) -> requests.Response:
-    """Build a real ``requests.Response`` backed by an in-memory ``BytesIO`` stream."""
-    response = requests.Response()
-    response.status_code = status_code
-    response.url = url
-    response.request = request
-    response_headers: CaseInsensitiveDict[str] = CaseInsensitiveDict(headers or {})
-    if not isinstance(payload, bytes):
-        response_headers.setdefault("Content-Type", "application/json")
-    response.headers = response_headers
-    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
-    if isinstance(payload, bytes):
-        raw_bytes = payload
-    else:
-        raw_bytes = json.dumps(payload).encode(response.encoding or "utf-8")
-    response.raw = io.BytesIO(raw_bytes)
-    return response
-
-
-class StubHTTPAdapter(BaseAdapter):
-    """In-memory ``requests`` transport adapter for offline tests using real ``requests.Session``."""
-
-    def __init__(self, responses: Mapping[tuple[str, str], object] | None = None) -> None:
-        super().__init__()
-        self._queues: dict[tuple[str, str], deque[object]] = {}
-        self.calls: list[RecordedRequest] = []
-        if responses:
-            for (method, url), outcome in responses.items():
-                self.add(method, url, outcome)
-
-    def add(self, method: str, url: str, *outcomes: object) -> None:
-        self._queues.setdefault((method.upper(), url), deque()).extend(outcomes)
-
-    def send(
-        self,
-        request: PreparedRequest,
-        stream: bool = False,
-        timeout: object = None,
-        verify: object = True,
-        cert: object = None,
-        proxies: Mapping[str, str] | None = None,
-    ) -> requests.Response:
-        del verify, cert, proxies
-        method = (request.method or "").upper()
-        url = request.url or ""
-        self.calls.append(
-            RecordedRequest(
-                method=method,
-                url=url,
-                headers=dict(request.headers),
-                body=request.body,
-                timeout=timeout,
-                stream=stream,
-            )
-        )
-        queue = self._queues.get((method, url))
-        if not queue:
-            raise AssertionError(f"Unexpected {method} {url}")
-        outcome = queue.popleft()
-        if isinstance(outcome, BaseException):
-            raise outcome
-        if isinstance(outcome, requests.Response):
-            outcome.request = request
-            if not outcome.url:
-                outcome.url = url
-            return outcome
-        return make_response(outcome, url=url, request=request)
-
-    def close(self) -> None:
-        pass
-
-    def session(self) -> requests.Session:
-        """Return a real ``requests.Session`` mounted exclusively on this adapter."""
-        session = requests.Session()
-        session.trust_env = False
-        session.mount("https://", self)
-        session.mount("http://", self)
-        return session
-
-    def patch_http_adapter(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Route freshly constructed ``HTTPAdapter`` sends (for example child sessions) through this adapter."""
-        monkeypatch.setattr(
-            HTTPAdapter,
-            "send",
-            lambda _adapter, request, **kwargs: self.send(request, **kwargs),
-        )
 
 
 @pytest.fixture

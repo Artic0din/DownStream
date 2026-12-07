@@ -104,7 +104,7 @@ def load_proxy_providers(exclude: tuple[str, ...] = (), raise_errors: bool = Fal
         if cls is ExpressVPN or cls is ProtonVPN:
             # These also load with no config when their default cookie file exists.
             provider = cls(**(settings.get(key) or {}))
-            cookie = provider.cache_path if cls is ExpressVPN else provider.cookie_path
+            cookie = provider.cache_path if isinstance(provider, ExpressVPN) else provider.cookie_path
             return provider if settings.get(key) or cookie.is_file() else None
         return cls(**settings[key]) if settings.get(key) else None
 

@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.12"
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked --python 3.13 --group dev
+      - name: Ruff check
+        run: uv run ruff check conftest.py unshackle unshacklarr molt tools
+      - name: Ruff format check
+        run: uv run ruff format --check --exclude "*.md" conftest.py unshackle unshacklarr molt tools
+      - name: Mypy
+        run: (cd unshackle && uv run mypy unshackle)
+      - name: Bandit
+        run: uv run bandit -q -c pyproject.toml -r conftest.py unshackle/unshackle unshacklarr/unshacklarr molt tools --exclude '*/tests/*' --severity-level medium --confidence-level medium
+      - name: Gitleaks (8.30.1)
+        run: |
+          curl -fsSLo /tmp/gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --log-opts="HEAD" --redact --no-banner
+
+  test-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.12"
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked --python 3.13 --group test
+      - name: Install FFmpeg and verify tzdata
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg tzdata
+          ffprobe -version | head -1
+          uv run python -c 'from zoneinfo import ZoneInfo; ZoneInfo("Australia/Melbourne")'
+      - name: Combined unit tests (forward order, TZ=Australia/Melbourne)
+        env:
+          TZ: Australia/Melbourne
+          DOWNSTREAM_BASELINE_OUT: baseline/unit-forward-melbourne.json
+        run: |
+          uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin -n auto --dist loadfile \
+            unshackle/tests unshacklarr/tests molt \
+            --ignore=unshacklarr/tests/beta \
+            -m "not live and not slow and not process" -q
+      - name: Combined unit tests (reverse order, TZ=UTC)
+        env:
+          TZ: UTC
+          DOWNSTREAM_BASELINE_OUT: baseline/unit-reverse-utc.json
+        run: |
+          uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin -n auto --dist loadfile \
+            molt unshacklarr/tests unshackle/tests \
+            --ignore=unshacklarr/tests/beta \
+            -m "not live and not slow and not process" -q
+      - name: Verify forward/reverse & timezone baseline parity
+        run: uv run python tools/ci/check_baseline_parity.py compare baseline/unit-forward-melbourne.json baseline/unit-reverse-utc.json
+      - name: Offline process tests
+        env:
+          TZ: Australia/Melbourne
+          DOWNSTREAM_BASELINE_OUT: baseline/process-melbourne.json
+        run: uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin unshackle/tests -m "process" -q
+      - name: Upload unit & process baseline artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: test-baseline-unit-process
+          path: baseline/
+          retention-days: 14
+
+  test-playwright:
+    # Pinned to ubuntu-24.04: newer images drop font packages expected by playwright install --with-deps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.13.12"
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked --python 3.13 --group test
+      - name: Install Chromium for Playwright and verify tzdata
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tzdata
+          uv run python -c 'from zoneinfo import ZoneInfo; ZoneInfo("Australia/Melbourne")'
+          uv run --group test playwright install --with-deps chromium
+      - name: Beta UI Playwright tests (TZ=Australia/Melbourne)
+        env:
+          TZ: Australia/Melbourne
+          DOWNSTREAM_BASELINE_OUT: baseline/beta-melbourne.json
+        run: |
+          uv run pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -p tools.ci.baseline_plugin \
+            -n auto --dist loadfile \
+            -o "pythonpath=unshackle molt unshacklarr/tests/beta ." \
+            unshacklarr/tests/beta -q
+      - name: Upload Playwright baseline artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: test-baseline-playwright
+          path: baseline/
+          retention-days: 14

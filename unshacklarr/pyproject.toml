@@ -37,3 +37,9 @@ packages = ["unshacklarr"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "CHANGELOG.md" = "unshacklarr/CHANGELOG.md"  # the release notes, in What's new
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["F", "RUF100"]
