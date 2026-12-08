@@ -716,6 +716,103 @@ def test_engine_tracks_structural_proxy_refused_and_options_cdm_help():
     assert not engine.system.proxy_refused
 
 
+def test_web_options_derived_from_core_dl_options_with_zero_drift():
+    from downstream.downloader.commands.dl import dl
+    from downstream.downloader.core.dl_options import (
+        DEFAULT_DOWNLOAD_PARAMS,
+        DL_OPTION_ALIASES,
+        DL_OPTIONS as CORE_DL_OPTIONS,
+        UI_EXCLUDED_DL_OPTIONS,
+        cast_dl_params,
+    )
+    from downstream.web import options
+
+    # Every core API option must explicitly declare either UI metadata or a UI exclusion reason.
+    for name, opt in CORE_DL_OPTIONS.items():
+        if opt is None:
+            continue
+        assert (opt.ui is not None) ^ (opt.ui_excluded is not None), (
+            f"core dl_options.{name} must set exactly one of ui or ui_excluded"
+        )
+        if opt.ui is not None:
+            assert opt.ui.help.strip(), f"core dl_options.{name} ui.help must be non-empty"
+
+    # Web DL_OPTIONS matches (core API options - explicit exclusions) | explicit request-envelope options.
+    web_names = [name for name, *_ in options.DL_OPTIONS]
+    assert len(web_names) == len(set(web_names)), "Duplicate option names in web.options.DL_OPTIONS"
+    expected = (DEFAULT_DOWNLOAD_PARAMS.keys() - UI_EXCLUDED_DL_OPTIONS.keys()) | options.WEB_ENVELOPE_OPTIONS.keys()
+    assert set(web_names) == expected
+    assert UI_EXCLUDED_DL_OPTIONS.keys() <= DEFAULT_DOWNLOAD_PARAMS.keys()
+    assert options.WEB_ENVELOPE_OPTIONS.keys().isdisjoint(DEFAULT_DOWNLOAD_PARAMS.keys())
+
+    # Every non-envelope, non-API-only option flag matches dl.cli's long flag and round-trips through name_of().
+    click_params = {p.name: p for p in dl.cli.params}
+    for name in DEFAULT_DOWNLOAD_PARAMS.keys() - UI_EXCLUDED_DL_OPTIONS.keys():
+        flag = options.flag_of(name)
+        assert options.name_of(flag) == name
+        if name in options.API_ONLY:
+            continue
+        click_param = click_params[DL_OPTION_ALIASES.get(name, name)]
+        long_flag = max(click_param.opts, key=len)
+        assert flag == long_flag, f"{name}: web flag {flag!r} != dl.cli flag {long_flag!r}"
+
+    # Newly exposed core API options round-trip cleanly through to_params, from_dl_config, and cast_dl_params.
+    converted = options.to_params(
+        {
+            "--license-first": True,
+            "--sdh-mode": "instead",
+            "--vcodec-priority": "HEVC,AVC",
+            "--acodec-priority": "ATMOS,EC3",
+            "--range-priority": "DV,HDR10,SDR",
+            "--existing-file-policy": "skip",
+            "--sub-track-name-template": "{name} [{variant}]",
+            "--sub-file-name-template": "{base}.{tag}",
+            "--output-template": "{title}.{year?}",
+        },
+        options.dl_specs(),
+    )
+    assert converted == {
+        "license_first": True,
+        "sdh_mode": "instead",
+        "vcodec_priority": ["HEVC", "AVC"],
+        "acodec_priority": ["ATMOS", "EC3"],
+        "range_priority": ["DV", "HDR10", "SDR"],
+        "existing_file_policy": "skip",
+        "subtitle_track_name_template": "{name} [{variant}]",
+        "subtitle_file_name_template": "{base}.{tag}",
+        "output_template": "{title}.{year?}",
+    }
+    cast = cast_dl_params(dl.cli, converted)
+    assert cast["license_first"] is True
+    assert cast["sdh_mode"] == "instead"
+    assert cast["existing_file_policy"] == "skip"
+    assert options.convert([], "list") == []
+    assert options.from_dl_config(
+        {
+            "quality": ["1080p,720p"],
+            "a_lang": ["en,fr"],
+            "range_priority": ["HDR10", "SDR"],
+            "vcodec_priority": [],
+            "acodec_priority": "",
+            "subtitle_track_name_template": "",
+            "subtitle_file_name_template": "",
+            "license_first": True,
+        },
+        "NF",
+    ) == {
+        "quality": [1080, 720],
+        "a_lang": ["en", "fr"],
+        "range_priority": ["HDR10", "SDR"],
+        "vcodec_priority": [],
+        "acodec_priority": [],
+        "subtitle_track_name_template": "",
+        "subtitle_file_name_template": "",
+        "license_first": True,
+    }
+    assert "--include-sample" not in {s["flag"] for s in options.dl_specs()}
+    assert "--continuous-episodes" not in {s["flag"] for s in options.dl_specs()}
+
+
 def test_relay_services_cache_and_invalidation(monkeypatch):
     import asyncio
     from downstream.downloader.core import config as core_config_mod
