@@ -384,6 +384,7 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     way.get_by_role("link", name="Catch-Up", exact=True).click()
     expect(heading(screen, "Catch-Up")).to_be_visible()
     screen.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
+    screen.locator("[data-expand]").first.click()
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 3"))).to_have_count(0)  # aired 20 days ago
     screen.get_by_role("checkbox", name=re.compile("^Harbor Lights Episode 4 S01E04")).check()
     expect(on_screen(screen, "1 Selected")).to_be_visible()

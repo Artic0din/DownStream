@@ -120,6 +120,8 @@ def service_specs(service: dict) -> list[dict]:
 def convert(value, kind: str):
     """A value as typed in the page (text, or true for a flag) into what the API expects."""
     if kind == "flag":
+        if isinstance(value, str):
+            return value.strip().lower() not in ("false", "0", "no", "off", "")
         return bool(value)
     if kind in ("list", "int_list") and isinstance(value, list):
         items = [part.strip() for v in value for part in str(v).split(",") if part.strip()]
@@ -169,9 +171,12 @@ def to_params(options: dict, specs: list[dict]) -> dict:
             continue
         spec = by_flag.get(flag) or {"kind": "flag" if value is True else "text"}
         try:
-            params[spec.get("name") or name_of(flag)] = convert(value, spec["kind"])
+            converted = convert(value, spec["kind"])
         except ValueError:
             raise ValueError(f"{flag} needs a number, not {value!r}") from None
+        if spec["kind"] == "flag" and converted is False:
+            continue
+        params[spec.get("name") or name_of(flag)] = converted
     return params
 
 

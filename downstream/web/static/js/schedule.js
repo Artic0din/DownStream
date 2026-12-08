@@ -1,7 +1,7 @@
 // Schedule (#460): Sonarr's calendar a week at a time from today, at each managed series' own release time where it has
 // one; the next sync and the late episodes it will try again; the series hidden from it. Read only: Episodes downloads.
-import { S, api, day, empty, epLine, esc, glyph, ic, img, say, sheet, skeleton, state, time } from 'app';
-import { amb, logo, weekday } from './series.js';
+import { S, api, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
+import { amb, ask, logo, weekday } from './series.js';
 
 /* ---------- Days ---------- */
 // A day's key, YYYY-MM-DD as Melbourne dates it; a key's own moment is UTC midnight, which is that same date there
@@ -30,12 +30,13 @@ const series = e => S?.series.find(s => s.tvdbId === e.tvdbId) || { title: e.ser
 const thumb = s => s.fanart ? `<div class="thumb">${img(s.fanart, '', LAZY)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
 const mark = e => e.hasFile ? ['ok', 'check', 'Downloaded'] : e.waitingImport ? ['warn', 'tray', 'Waiting to Import']
   : !e.managed ? ['', '', 'Not Managed'] : FINALE[e.finale] ? ['', '', FINALE[e.finale]] : null;
-function air(e) {
-  const s = series(e), m = mark(e);
+function air(e, nets) {
+  const s = series(e), m = mark(e), entry = nets?.[s.tmdbId];
+  const provs = (entry?.providers || []).slice(0, 2).map(p => p.name).filter(Boolean).join(' · ') || entry?.name || '';
   return `<a class="air ${!e.managed || e.hasFile ? 'dim' : ''}" href="#/series/${e.tvdbId}"><div class="shot">${thumb(s)}
     <span class="time num">${time(at(e))}</span></div><div class="atext"><div class="t ell">${esc(s.title)}</div>
-    <div class="s clamp2">${epLine(e.sxxeyy, e.title)}</div>${m ? `<div class="ast"><span class="status ${m[0]}">${m[1] ? glyph(m[0], m[1]) : ''}${m[2]}</span></div>` : ''}
-    </div></a>`;
+    <div class="s clamp2">${epLine(e.sxxeyy, e.title)}${provs ? ` · ${esc(provs)}` : ''}</div>${m ? `<div class="ast"><span class="status ${m[0]}">${
+      m[1] ? glyph(m[0], m[1]) : ''}${m[2]}</span></div>` : ''}</div></a>`;
 }
 function upNext(e) {
   const s = series(e), k = key(at(e)), t = time(at(e)), tonight = named(k) === 'Today' && +t.slice(0, 2) >= 17;
@@ -44,11 +45,16 @@ function upNext(e) {
     ${logo(s, 'h2', s.fanart)}<div class="meta">${epLine(e.sxxeyy, e.title)}</div>
     <div class="acts"><a class="btn primary" href="#/series/${e.tvdbId}">Open Series</a></div></div></div></section>`;
 }
-// A late episode opens its latest run's log, or its series when it never ran
-const late = list => `<div class="group">${list.length ? list.map(e => `<a class="cell lead late"
-  href="${e.run ? `#/downloads/log/${esc(e.run)}` : `#/series/${e.tvdbId}`}">${thumb(series(e))}<div><div class="t ell">${esc(e.series)}</div>
-  <div class="s clamp2">${epLine(e.sxxeyy, e.title)}</div><div class="s warn">Late since <span class="when">${weekday(at(e))}</span></div></div>
-  ${ic('chev', 'chev')}</a>`).join('') : '<div class="cell"><span class="quiet">Nothing is late</span></div>'}</div>`;
+const lateSonarr = e => e.instance || e.sonarr || (series(e).id == null ? S?.sonarrs_of?.[e.tvdbId]?.[0]?.name || '' : '');
+const late = (list, sent) => `<div class="group">${list.length ? list.map(e => {
+  const sn = lateSonarr(e), k = `${sn}:${e.episodeId}`;
+  return `<div class="cell lead late">
+  <a class="late-go" href="${e.run ? `#/downloads/log/${esc(e.run)}` : `#/series/${e.tvdbId}`}">${thumb(series(e))}<div><div class="t ell">${esc(e.series)}</div>
+  <div class="s clamp2">${epLine(e.sxxeyy, e.title)}</div><div class="s warn">Late since <span class="when">${weekday(at(e))}</span></div></div></a>
+  ${e.episodeId ? (sent.has(k) ? '<span class="status">Queued</span>' : `<button class="btn sm" type="button" data-dl="${e.episodeId}" data-sonarr="${esc(sn)}" aria-label="Download ${
+    esc(e.series)} ${esc(e.sxxeyy)}">Download</button>`) : ic('chev', 'chev')}</div>`;
+}).join('')
+  : '<div class="cell"><span class="quiet">Nothing is late</span></div>'}</div>`;
 const sync = (when, rows) => `<section class="sync" aria-labelledby="ns-h"><div class="sec"><h2 id="ns-h">Next Sync</h2>${when}</div>${rows}</section>`;
 
 /* ---------- Views ---------- */
@@ -56,22 +62,22 @@ const loading = thisWeek => `${thisWeek ? '<div class="sk feature-sk" aria-hidde
   <div class="sec"><i class="sk"></i></div><div class="airs">${'<div class="air"><div class="thumb sk"></div><div><i class="sk"></i><i class="sk"></i></div></div>'
   .repeat(4)}</div></div>${sync('', skeleton(2))}</div><span class="sr" role="status">Loading the schedule</span>`;
 // Up Next is this week's only, the first still to arrive: its episode leaves the days, and a day with nothing else goes with it
-function week(cal, sch, start, thisWeek) {
+function week(cal, sch, start, thisWeek, sent, nets) {
   const hidden = S.config.hidden_series, end = key(date(start, 7));
   const shown = cal.filter(e => at(e) && key(at(e)) >= start && key(at(e)) < end && !hidden.includes(e.tvdbId)).sort((a, b) => at(a) - at(b));
   const next = thisWeek && shown.find(e => e.managed && !e.hasFile && !e.waitingImport && at(e) > Date.now());
   const rest = shown.filter(e => e !== next), days = [...new Set(rest.map(e => key(at(e))))];
   const body = days.length ? days.map(k => `<section class="day" aria-labelledby="d-${k}"><div class="sec"><h2 id="d-${k}">${heading(k)}</h2></div>
-    <div class="airs">${rest.filter(e => key(at(e)) === k).map(air).join('')}</div></section>`).join('')
+    <div class="airs">${rest.filter(e => key(at(e)) === k).map(e => air(e, nets)).join('')}</div></section>`).join('')
     : next ? `<section class="day" aria-labelledby="d-rest"><div class="sec"><h2 id="d-rest">Also This Week</h2></div><div class="group"><div class="cell">
       <span class="quiet">${hidden.length ? 'Nothing else shown' : 'Nothing else airs'}</span></div></div></section>`
     : empty('cal', `Nothing Airs ${thisWeek ? 'This' : 'That'} Week`, '', '<button class="btn" type="button" data-week="1">Later Week</button>');
   return `${next ? upNext(next) : ''}<div class="sched"><div class="days">${body}</div>
-    ${sync(`<span class="status">${glyph('', 'sync')}<span class="num">${time(sch.nextSync)}</span></span>`, late(sch.missing))}</div>`;
+    ${sync(`<span class="status">${glyph('', 'sync')}<span class="num">${time(sch.nextSync)}</span></span>`, late(sch.missing, sent))}</div>`;
 }
 
 export function render(root) {
-  const today = key(Date.now());
+  const today = key(Date.now()), sent = new Set();
   let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), last = new Map(), gone = false;
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Schedule</h1><button class="btn" type="button" data-sheet disabled>
     Hidden <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
@@ -88,7 +94,7 @@ export function render(root) {
     if (S) root.querySelector('[data-n]').textContent = S.config.hidden_series.length;
     root.querySelector('[data-sheet]').disabled = !S;
     body.innerHTML = error ? empty('alert', 'Can’t Load the Schedule', error, '<button class="btn primary" type="button" data-again>Try Again</button>', true)
-      : data ? week(data.cal, data.sch, start, start === today) : loading(start === today);
+      : data ? week(data.cal, data.sch, start, start === today, sent, data.nets) : loading(start === today);
     if (had && (!root.contains(document.activeElement) || document.activeElement.disabled)) root.querySelector('h1').focus();
   };
   let known = false;  // /api/state loaded this visit: the series' art and the hidden list
@@ -101,7 +107,13 @@ export function render(root) {
     draw();
     try {
       const [cal, sch] = await Promise.all([api(`/api/calendar?start=${key(date(start, -2))}&days=${10 + EARLY}`), api('/api/schedule'), ready()]);
-      if (mine === asked && !gone) data = { cal, sch };
+      if (mine === asked && !gone) {
+        data = { cal, sch, nets: {} };
+        const ids = [...new Set(cal.map(e => series(e).tmdbId).filter(Boolean))].slice(0, 50);
+        if (ids.length) api(`/api/networks?tmdb=${ids.join(',')}`).then(r => {
+          if (mine === asked && !gone && data) { data.nets = r || {}; draw(); }
+        }).catch(() => {});
+      }
     } catch (e) {
       if (mine !== asked || gone) return;
       say(error = e.message);  // the heading that takes the focus is the screen's own
@@ -144,6 +156,16 @@ export function render(root) {
     }
     if (b?.hasAttribute('data-again')) load();
     if (b?.hasAttribute('data-sheet')) shown();
+    if (b?.dataset.dl) {
+      const id = +b.dataset.dl, sn = b.dataset.sonarr || '';
+      busy(b, 'Downloading', async () => {
+        const res = await ask([id], sn ? { sonarr: sn } : {});
+        if (gone) return LATE;
+        if (res.queued.length) sent.add(`${sn}:${id}`), draw();
+        say(res.words);
+        return LATE;
+      });
+    }
   });
   load();
   return () => { gone = true; };

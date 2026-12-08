@@ -621,6 +621,7 @@ class JobCoordinator:
             self.paused_jobs.update(job.id for job in held)
             for card in self.waiting.values():
                 card["paused"] = True
+                card["pause_all"] = True
             for batch in list(self.job_order):
                 if batch not in self.slot_active:
                     self.release_slot(batch, keep_place=True)
@@ -635,6 +636,7 @@ class JobCoordinator:
             self.paused_jobs.difference_update(job.id for job in resumed)
             for card in self.waiting.values():
                 card["paused"] = False
+                card.pop("pause_all", None)
             for job in resumed:
                 if job.id not in self.job_order:
                     self.number_job(job.id, retry=job.request.effective_options.get("kind") == "retry")
@@ -664,6 +666,10 @@ class JobCoordinator:
             for card in list(self.waiting.values()):
                 if card.get("batch") == batch:
                     card["paused"] = held
+                    if held and self.pause_all_active:
+                        card["pause_all"] = True
+                    else:
+                        card.pop("pause_all", None)
         with self.slots:
             if pause and batch not in self.slot_active:
                 self.release_slot(batch, keep_place=True)

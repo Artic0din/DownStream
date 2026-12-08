@@ -43,7 +43,8 @@ export function render(root) {
     };
     paint(root, `${head()}<div data-refused></div><form class="two" id="f-audio" novalidate><div><section aria-labelledby="au-l">${sec('au-l', 'Languages')}<div class="group">
       ${field('audio_accept', 'Accepted', { value: C.audio_accept, note: named(C.audio_accept), attrs: `${CODE} placeholder="en, fr" data-names` })}
-      ${field('audio_prefer', 'Preferred', { value: C.audio_prefer, note: named(C.audio_prefer, true), attrs: `${CODE} placeholder="en" data-names="one"` })}</div></section></div>
+      ${field('audio_prefer', 'Preferred', { value: C.audio_prefer, note: named(C.audio_prefer, true), attrs: `${CODE} placeholder="en" data-names="one"` })}
+      ${field('subs_accept', 'Accepted Subtitles', { value: C.subs_accept, note: named(C.subs_accept), attrs: `${CODE} placeholder="en" data-names` })}</div></section></div>
       <div><section aria-labelledby="au-u">${sec('au-u', missing(C.audio_prefer))}<div class="group"><div class="cell"><label for="au-days">Watch For It</label><span class="numin">
         <input class="field" id="au-days" name="upgrade_days" type="number" inputmode="numeric" min="1" max="365" value="${esc(C.upgrade_days)}"><span class="unit">days</span></span></div>
         ${seg('Once It Comes', 'upgrade_mode', [['redownload', 'Download Again'], ['add_track', 'Add the Track']], C.upgrade_mode)}
@@ -174,7 +175,7 @@ export function render(root) {
 
   api('/api/ui/config').then(answer => {
     config = answer.config;
-    for (const k of ['audio_accept', 'audio_prefer']) config.settings[k] ||= '';  // a restored backup can hold false
+    for (const k of ['audio_accept', 'audio_prefer', 'subs_accept']) config.settings[k] ||= '';  // a restored backup can hold false
     if (alive) draw();
   }, e => alive && paint(root, back + failed('Audio', 'Can’t Load Audio', e.message)));
   return () => { alive = false; };

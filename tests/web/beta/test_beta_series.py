@@ -778,7 +778,7 @@ def test_an_older_state_never_replaces_a_newer_one(downstream, tmp_path, page):
         ),
         (
             "/episodes",
-            lambda page: expect(page.get_by_role("checkbox")).to_have_count(2),
+            lambda page: expect(page.locator('input[data-kind="miss"]')).to_have_count(2),
         ),
     ],
     ids=["series", "episodes"],
@@ -925,7 +925,7 @@ def test_a_paused_download_shows_paused_on_every_screen(downstream, tmp_path, pa
     expect(page.locator('[data-ep="1004"]')).to_have_text("Paused")
     expect(page.get_by_role("button", name="Download Harbor Lights S01E04")).to_have_count(0)
     page.goto(f"{server.url}/#/series/900001/episodes")
-    expect(page.get_by_role("checkbox")).to_have_count(1)  # S01E03 alone
+    expect(page.locator('input[data-kind="miss"]')).to_have_count(1)  # S01E03 alone
 
 
 def test_a_download_shows_its_question_its_queue_and_its_progress(downstream, tmp_path, page):
@@ -980,7 +980,9 @@ def test_what_is_missing_is_what_the_server_counts(downstream, tmp_path, page):
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(heading(page, "Specials")).to_be_visible()
     expect(page.locator('[data-ep="5101"]')).to_contain_text("On disk")  # a file Sonarr has not measured yet
-    expect(page.get_by_role("checkbox")).to_have_count(3)  # the special, S01E02 and S01E03 can still be picked
+    expect(page.locator('input[data-kind="miss"]')).to_have_count(
+        3
+    )  # the special, S01E02 and S01E03 can still be picked
 
 
 def test_a_check_that_finds_no_episodes_says_so(downstream, tmp_path, page):

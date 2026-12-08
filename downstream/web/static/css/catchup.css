@@ -24,6 +24,9 @@
 .sc-t .tt { font: 700 var(--t-title3)/1.2 var(--font); }
 .sc-n { margin-top: var(--s1); font: 600 var(--t-foot)/1.3 var(--font); color: color-mix(in oklch, var(--label) 80%, transparent); }
 .sc-in .btn { flex: none; }
+.sc-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.sc-acts [data-expand] .chev { width: 14px; height: 14px; color: currentColor; transition: rotate var(--d1) var(--ease); }
+.sc-acts [data-expand][aria-expanded="true"] .chev { rotate: 90deg; }
 .stage .sc-in .btn { background: oklch(0.18 0 0 / 0.5); color: oklch(1 0 0); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
 @media (hover: hover) { .stage .sc-in .btn:hover { background: oklch(0.16 0 0 / 0.78); } }
 /* No art: the page's own quiet fill, a glyph tile and the name in the label colour, in both themes */

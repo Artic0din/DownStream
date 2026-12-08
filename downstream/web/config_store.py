@@ -480,6 +480,7 @@ class ConfigStore:
         config: dict[str, Any],
         *,
         writer: Callable[[Path, str, int], None] | None = None,
+        serializer: Callable[[Path, dict[str, Any]], str] | None = None,
     ) -> None:
         """Validate, atomically persist YAML with mode 0600, publish its verified stamp, and fire write hooks."""
         committed_data = copy.deepcopy(config)
@@ -490,7 +491,11 @@ class ConfigStore:
             data_dir=self.data_dir(),
         )
         target = self.config_path()
-        dump = yaml.safe_dump(committed_data, allow_unicode=True, sort_keys=False)
+        dump = (
+            serializer(target, committed_data)
+            if serializer is not None
+            else yaml.safe_dump(committed_data, allow_unicode=True, sort_keys=False)
+        )
         (writer or write_atomic)(target, dump, PRIVATE)
         committed_stamp: ConfigStamp = ("__written__", (0, 0, 0))
         try:
