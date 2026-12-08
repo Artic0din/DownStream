@@ -137,6 +137,7 @@ def _mask_sensitive_params(text: str) -> str:
     scan_pos = 0
     angle_depth = 0
     in_single_quote = False
+    prev_ch = " "
     for match in KEY_EQ_RE.finditer(text):
         if match.start() < pos:
             continue
@@ -148,7 +149,8 @@ def _mask_sensitive_params(text: str) -> str:
         val = val_match.group(0)
         # Track enclosing '<' / "'" wrapper state incrementally in one forward O(N) pass so
         # multi-parameter URLs ("<https://...?token=a&secret=b>prose") and single-quoted dicts
-        # ("{'url': 'https://...?token=k'}") preserve closing delimiters without quadratic rescans.
+        # ("{'url': 'https://...?token=k'}") preserve closing delimiters without quadratic rescans
+        # or misclassifying embedded apostrophes inside unquoted query values ("?foo=a'b&token='x").
         if track_delims:
             for ch in text[scan_pos : match.start()]:
                 if ch.isspace():
@@ -160,7 +162,12 @@ def _mask_sensitive_params(text: str) -> str:
                     if angle_depth > 0:
                         angle_depth -= 1
                 elif ch == "'":
-                    in_single_quote = not in_single_quote
+                    if in_single_quote:
+                        if prev_ch != "\\":
+                            in_single_quote = False
+                    elif prev_ch in " \t\r\n{[(,:;":
+                        in_single_quote = True
+                prev_ch = ch
             scan_pos = match.start()
             if angle_depth > 0 and ">" in val:
                 val = val.split(">", 1)[0]

@@ -157,6 +157,7 @@ def test_parameter_redaction_is_linear_and_handles_angle_brackets_and_comma_api_
 
     # Apostrophes inside unquoted query secrets are masked; single-quoted URLs/dicts keep closing delimiters.
     assert mask_credentials("https://cdm.example/api?token=pa'ss") == f"https://cdm.example/api?token={REDACTED}"
+    assert mask_credentials("https://host/?foo=a'b&token='SECRET") == f"https://host/?foo=a'b&token={REDACTED}"
     assert redact_text("'https://cdm.example/api?token=abc'") == f"'https://cdm.example/api?token={REDACTED}'"
     assert (
         redact_text("{'url': 'https://example.com/p?token=key'}")
