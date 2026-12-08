@@ -1393,9 +1393,9 @@ def validate_server_accounts(app_config: Any = None) -> dict[str, Any]:
     return accounts
 
 
-def server_account_spec(service: str) -> Any:
+def server_account_spec(service: str, serve: dict[str, Any] | None = None) -> Any:
     """The ``serve.server_accounts`` entry for ``service`` (``True`` or a profile->regions map), else None."""
-    accounts = config.serve.get("server_accounts") or {}
+    accounts = ((config.serve if serve is None else serve) or {}).get("server_accounts") or {}
     tag = Services.get_tag(service).upper()
     spec = next((v for k, v in accounts.items() if Services.get_tag(str(k)).upper() == tag), None)
     return spec if spec is True or (isinstance(spec, dict) and spec) else None
@@ -1502,7 +1502,7 @@ def resolve_server_account(policy: KeyPolicy, service: str, region: Any) -> str 
 
 def server_account_for(policy: KeyPolicy, service: str) -> bool:
     """True when this API key's remote session for ``service`` should run on a server account."""
-    return server_account_spec(service) is not None and policy.allows("server_accounts", service)
+    return server_account_spec(service, serve=policy.serve) is not None and policy.allows("server_accounts", service)
 
 
 JOB_EVENTS_ROUTE = "/api/download/jobs/{job_id}/events"

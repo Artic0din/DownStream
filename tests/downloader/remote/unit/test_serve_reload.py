@@ -395,3 +395,56 @@ def test_autoreview_r1_reload_and_runtime_edge_cases(
         encoding="utf8",
     )
     assert unified_pr_rt.reload_from_path(path).applied is True
+
+    # 14. Symlinked device alias preserves both exposed stems while deduplicating identical paths.
+    alias_dir = tmp_path / "alias_wvds"
+    alias_dir.mkdir()
+    main_wvd = alias_dir / "main.wvd"
+    main_wvd.write_bytes(b"wvd")
+    alias_wvd = alias_dir / "alias.wvd"
+    alias_wvd.symlink_to(main_wvd)
+    resolved_aliases = resolve_device_paths(None, [str(main_wvd)], alias_dir, "*.wvd")
+    assert [p.stem for p in resolved_aliases] == ["main", "alias"]
+
+    # 15. Non-list string device grant in non-strict fallback is coerced to [] (never passed as str to pywidevine).
+    sanitized = prepare_serve_config(
+        {
+            "api_secret": "master",
+            "users": {"u1": {"username": "u1", "devices": "chrome_l3", "playready_devices": "pr"}},
+        },
+        app_config=config,
+        validate=False,
+        serve_widevine=True,
+        serve_playready=True,
+    )
+    assert sanitized.serve_config["users"]["u1"]["devices"] == []
+    assert sanitized.serve_config["users"]["u1"]["playready_devices"] == []
+
+    # 16. Empty explicit serve_cfg override does not fall back to global config.serve in job_admission or server_account_for.
+    from downstream.downloader.core.api import handlers as api_handlers
+    from downstream.downloader.core.api import job_admission
+    from downstream.downloader.core.api.errors import APIError
+    from downstream.downloader.core.api.key_policy import KeyPolicy
+
+    monkeypatch.setattr(
+        config,
+        "serve",
+        {"cdm_overrides": True, "allow_job_credentials": True, "server_accounts": {"NF": True}},
+    )
+    empty_policy = KeyPolicy.of("k", serve={})
+    assert api_handlers.server_account_for(empty_policy, "NF") is False
+    with pytest.raises(APIError, match="Per-request credentials"):
+        job_admission.enforce_download_gates({"service": "NF", "credential": "u:p"}, empty_policy)
+    with pytest.raises(APIError, match="requested CDM"):
+        job_admission.enforce_download_gates({"service": "NF", "cdm": "custom"}, empty_policy)
+
+    # 17. CLI --cdm-only with YAML remote_only: true preserves remote session routes instead of dropping them.
+    from click.testing import CliRunner
+
+    captured_cdm_remote: dict[str, web.Application] = {}
+    monkeypatch.setattr(web, "run_app", lambda a, **kw: captured_cdm_remote.update(app=a))
+    monkeypatch.setattr(config, "serve", {"api_secret": "master", "remote_only": True})
+    cli_res = CliRunner().invoke(serve_cmd.serve, ["--cdm-only"])
+    assert cli_res.exit_code == 0, cli_res.output
+    route_paths = {r.canonical for r in captured_cdm_remote["app"].router.resources()}
+    assert "/api/session/create" in route_paths

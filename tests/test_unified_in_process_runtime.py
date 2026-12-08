@@ -1347,17 +1347,16 @@ async def test_unified_reload_validates_serve_config_and_evicts_revoked_key_cach
             await asyncio.sleep(0.05)
         assert not keep_dir.exists(), "Standalone Engine.system.reload() did not evict removed key identity cache"
 
-        # 6. MaskAccessKey masks secret_key query values and installs idempotently.
+        # 6. MaskAccessKey masks secret_key query values through the logger and installs idempotently.
         access_logger = logging.getLogger("aiohttp.access")
-        before_count = sum(isinstance(f, MaskAccessKey) for f in access_logger.filters)
+        monkeypatch.setattr(access_logger, "filters", [])
         install_access_key_mask()
         install_access_key_mask()
-        after_count = sum(isinstance(f, MaskAccessKey) for f in access_logger.filters)
-        assert after_count == max(1, before_count)
+        assert sum(isinstance(f, MaskAccessKey) for f in access_logger.filters) == 1
         rec = logging.LogRecord(
             "aiohttp.access", logging.INFO, "", 0, "GET /api/events?secret_key=s3cr3t&x=1", (), None
         )
-        MaskAccessKey().filter(rec)
+        assert bool(access_logger.filter(rec)) is True
         assert rec.msg == "GET /api/events?secret_key=***&x=1"
         # 7. Explicit serve_cfg override enforces non-admin KeyPolicy and rate_limit (no auth/policy split).
         override_app = create_app(

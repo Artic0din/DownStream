@@ -15,7 +15,7 @@ from downstream.downloader.core import binaries
 from downstream.downloader.core import session as http_session
 from downstream.downloader.core.api import cors_middleware, no_5xx_middleware, setup_routes
 from downstream.downloader.core.api.compression import compression_middleware
-from downstream.downloader.core.api.handlers import server_account_regions
+from downstream.downloader.core.api.handlers import dashboard_key, server_account_regions
 from downstream.downloader.core.api.stats import cdm_log_middleware, ring, stats, stats_middleware
 from downstream.downloader.core.config import config
 from downstream.downloader.core.console import console
@@ -214,22 +214,24 @@ def serve(
     try:
         effective_remote_only = remote_only or bool((config.serve or {}).get("remote_only", False))
         effective_api_only = api_only or effective_remote_only
+        effective_cdm_only = cdm_only and not effective_remote_only
         serve_widevine = not effective_api_only and not no_widevine
         serve_playready = not effective_api_only and not no_playready
+        startup_dashboard = bool(dashboard_key())
 
         try:
             runtime = ServerRuntime(
                 ServerRuntimeOptions(
                     no_key=no_key,
                     require_api_secret=not no_key,
-                    validate_server_accounts=not cdm_only,
+                    validate_server_accounts=not effective_cdm_only,
                     strict_devices=True,
                     remote_only=remote_only,
-                    cdm_only=cdm_only,
+                    cdm_only=effective_cdm_only,
                     serve_widevine=serve_widevine,
                     serve_playready=serve_playready,
-                    enable_docs=not (effective_remote_only or cdm_only),
-                    enable_dashboard=None,
+                    enable_docs=not (effective_remote_only or effective_cdm_only),
+                    enable_dashboard=startup_dashboard,
                     restart_on_last_playready_removed=True,
                 ),
                 logger=log,
@@ -246,7 +248,7 @@ def serve(
             else "api_only"
             if effective_api_only
             else "cdm_only"
-            if cdm_only
+            if effective_cdm_only
             else "full"
         )
         dashboard = runtime.dashboard_enabled
@@ -255,7 +257,7 @@ def serve(
         elif quiet:
             log.info("Server dashboard disabled: set serve.dashboard.key in downstream.yaml to enable it")
 
-        if not cdm_only:
+        if not effective_cdm_only:
             global_speed_limit = parse_speed_limit(runtime.raw_serve.get("global_speed_limit"))
             if global_speed_limit:
                 log.info(
@@ -308,7 +310,7 @@ def serve(
         app["config"] = runtime.serve_config
         app["debug_api"] = debug_api
 
-        if cdm_only:
+        if effective_cdm_only:
             from downstream.downloader.core import services
 
             services.load_all()
@@ -330,7 +332,7 @@ def serve(
             app,
             remote_only=runtime.remote_only,
             dashboard=dashboard,
-            cdm_only=cdm_only,
+            cdm_only=effective_cdm_only,
             docs=runtime.docs_enabled,
         )
         runtime.attach(
@@ -344,7 +346,7 @@ def serve(
 
         if not effective_api_only and serve_widevine:
             log.info("Widevine CDM endpoints available at http://%s:%s/{device}/open", host, port)
-        if cdm_only:
+        if effective_cdm_only:
             log.info("REST API disabled (--cdm-only): only /api/health and the dashboard answer under /api/")
         elif runtime.remote_only:
             log.info("Remote service endpoints available at http://%s:%s/api/session/", host, port)

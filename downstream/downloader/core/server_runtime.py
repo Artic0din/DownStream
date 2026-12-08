@@ -205,7 +205,7 @@ def resolve_device_paths(
     if explicit is not None:
         return [Path(p) for p in explicit]
     out: list[Path] = []
-    seen: set[Path] = set()
+    seen: set[tuple[Path, str]] = set()
     if configured is not None:
         if not isinstance(configured, (list, tuple)):
             if strict_missing:
@@ -223,18 +223,18 @@ def resolve_device_paths(
                         else (raw if allow_cwd_fallback and raw.is_file() else folder_path)
                     )
                 if p.is_file():
-                    resolved = p.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
+                    key = (p.resolve(), p.stem)
+                    if key not in seen:
+                        seen.add(key)
                         out.append(p)
                 elif strict_missing:
                     raise ValueError(f"serve.{field_name}: device file does not exist: {item}")
     if folder.is_dir():
         for p in sorted(folder.glob(pattern)):
             if p.is_file():
-                resolved = p.resolve()
-                if resolved not in seen:
-                    seen.add(resolved)
+                key = (p.resolve(), p.stem)
+                if key not in seen:
+                    seen.add(key)
                     out.append(p)
     return out
 
@@ -276,10 +276,14 @@ def _configured_user_keys(serve: Mapping[str, Any] | None, *, no_key: bool = Fal
     return keys
 
 
+_identity_evict_lock = threading.Lock()
+
+
 def _evict_identity_cache_off_loop(
     removed_keys: Iterable[str],
     *,
     cache_roots: Iterable[Path] = (),
+    is_revoked: Callable[[str], bool] | None = None,
 ) -> None:
     removed = frozenset(removed_keys)
     if not removed:
@@ -293,11 +297,15 @@ def _evict_identity_cache_off_loop(
             roots.append(resolved)
 
     def _evict() -> None:
-        if not roots:
-            drop_identity_cache(removed)
-            return
-        for root in roots:
-            drop_identity_cache(removed, cache_root=root)
+        with _identity_evict_lock:
+            still_removed = frozenset(k for k in removed if is_revoked is None or is_revoked(k))
+            if not still_removed:
+                return
+            if not roots:
+                drop_identity_cache(still_removed)
+                return
+            for root in roots:
+                drop_identity_cache(still_removed, cache_root=root)
 
     # PBKDF2 key derivation + recursive directory removal: always keep off the event loop.
     threading.Thread(target=_evict, daemon=True).start()
@@ -325,7 +333,8 @@ def _build_cdm_configs(
     users: dict[str, dict[str, Any]] = {}
     for user_key, entry in users_table(serve).items():
         entry_dict = dict(entry) if isinstance(entry, dict) else {}
-        entry_dict.setdefault("devices", [])
+        raw_devices = entry_dict.get("devices")
+        entry_dict["devices"] = [str(d) for d in raw_devices] if isinstance(raw_devices, list) else []
         entry_dict.setdefault("username", "api_user")
         if "playready_devices" not in entry_dict:
             entry_dict["playready_devices"] = []
@@ -335,6 +344,10 @@ def _build_cdm_configs(
                     key_id(user_key),
                     prd_names,
                 )
+        elif isinstance(entry_dict["playready_devices"], list):
+            entry_dict["playready_devices"] = [str(d) for d in entry_dict["playready_devices"]]
+        else:
+            entry_dict["playready_devices"] = []
         users[user_key] = entry_dict
     if api_secret and api_secret not in users:
         users[api_secret] = {
@@ -889,7 +902,11 @@ def apply_standalone_config_reload(
     invalidate_internal_policy()
     with suppress(Exception):
         reset_remote_pool()
-    _evict_identity_cache_off_loop(old_users - new_users, cache_roots=(old_cache_root, new_cache_root))
+    _evict_identity_cache_off_loop(
+        old_users - new_users,
+        cache_roots=(old_cache_root, new_cache_root),
+        is_revoked=lambda k: k not in _configured_user_keys(core_config_module.config.serve),
+    )
 
     return ConfigReloadOutcome(
         applied=True,
@@ -1315,7 +1332,11 @@ class ServerRuntime:
             reset_remote_pool()
         CATALOGUES.clear()
         invalidate_internal_policy()
-        _evict_identity_cache_off_loop(old_users - new_users, cache_roots=(old_cache_root, new_cache_root))
+        _evict_identity_cache_off_loop(
+            old_users - new_users,
+            cache_roots=(old_cache_root, new_cache_root),
+            is_revoked=lambda k: k not in set(self._serve_config.get("users") or {}),
+        )
 
         keys_added = tuple(sorted(key_id(k) for k in new_users - old_users))
         keys_removed = tuple(sorted(key_id(k) for k in old_users - new_users))
@@ -1390,6 +1411,7 @@ class ServerRuntime:
         _evict_identity_cache_off_loop(
             old_users - new_users,
             cache_roots=(Path(core_config_module.config.directories.cache),),
+            is_revoked=lambda k: k not in set(self._serve_config.get("users") or {}),
         )
         return ConfigReloadOutcome(
             applied=True,

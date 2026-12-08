@@ -289,7 +289,7 @@ def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Requ
         handlers.proxy_grant(request), tag, params, server_account=lambda: handlers.server_account_for(policy, tag)
     )
 
-    effective_serve = policy.serve if policy.serve else (config.serve or {})
+    effective_serve = policy.serve
     requested_cdm = params.get("cdm")
     if requested_cdm:
         allowed = effective_serve.get("cdm_overrides")
