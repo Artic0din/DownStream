@@ -162,7 +162,7 @@
     const demoBackups = [{ name: "downstream-2026-10-06-0300.yaml", at: new Date(Date.now() - 864e5).toISOString(), size: 7300 },
       { name: "downstream-2026-10-05-0300.yaml", at: new Date(Date.now() - 2 * 864e5).toISOString(), size: 7100 }];
     if (p === "/api/state") return { ...copy(R["/api/state"]), config: copy(config()), backups: { count: 2, folder: "/data/backups", latest: demoBackups[0].at, saved: demoBackups } };
-    if (p === "/api/config") { const { password, ...saved } = body; mem.config = saved; keep(); return { saved: true }; }  // a password typed is never kept
+    if (p === "/api/ui/config" || p === "/api/config") { const { password, ...saved } = body; mem.config = saved; keep(); return { saved: true }; }  // a password typed is never kept
     if (p === "/api/backup/offsite") {  // nothing leaves the demo: the place is kept, the backup said to be sent
       const c = config(), set = { ...body.settings };
       for (const k of ["backup_remote_secret", "backup_passphrase"]) { set[`${k}_set`] = !!(set[k] || c.settings[`${k}_set`]) && !!set.backup_remote; delete set[k]; }
@@ -188,7 +188,7 @@
       return copy(R["/api/calendar"].filter((e) => e.airDateUtc && new Date(e.airDateUtc) >= from && new Date(e.airDateUtc) < to));
     }
     if (p === "/api/runs") return runs();
-    if (p === "/api/health") return copy(R["/api/state"].health);
+    if (p === "/api/ui/health" || p === "/api/health") return copy(R["/api/state"].health);
     if (p === "/api/runs/clear") { mem.cleared = true; keep(); return { deleted: R["/api/runs"].length }; }
     const tally = () => ({ running: liveCards().length, queued: sim.filter((x) => x.card.waiting).length, approvals: [] });
     if (p === "/api/busy") return { ...tally(), authentication: copy(R["/api/busy"].authentication || []), authentication_setups: copy(setups()) };
@@ -201,7 +201,7 @@
       keep();
       return m[2] ? {} : setup;
     }
-    if (p === "/api/download") {
+    if (p === "/api/ui/download" || p === "/api/download") {
       const batch = body.batch || (body.episodeIds.length > 1 ? `${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 15).replace(/^(\d{8})/, "$1-")}-${Math.random().toString(16).slice(2, 8)}` : null);
       if (!queue(body.episodeIds, batch)) throw new Refused(409, "Already downloading");
       return { running: true };

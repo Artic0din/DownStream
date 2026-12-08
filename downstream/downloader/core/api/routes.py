@@ -235,6 +235,8 @@ def heartbeat(handler: Handler) -> Handler:
 
     @functools.wraps(handler)
     async def wrapper(request: web.Request) -> web.StreamResponse:
+        if getattr(request, "_is_internal", False):
+            return await guarded(request)
         task = asyncio.ensure_future(guarded(request))
         done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_INTERVAL)
         if done:

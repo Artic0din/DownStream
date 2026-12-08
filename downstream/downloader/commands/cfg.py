@@ -1,13 +1,23 @@
 import ast
+import io
 import logging
+import os
+import stat
 import sys
+import tempfile
 
 import click
 from ruamel.yaml import YAML
 from ruamel.yaml.constructor import DuplicateKeyError
 
-from downstream.downloader.core.config import config, duplicate_key_lines, get_config_path, load_yaml
+from downstream.downloader.core.config import (
+    duplicate_key_lines,
+    get_config_path,
+    get_writable_config_path,
+    load_yaml,
+)
 from downstream.downloader.core.constants import context_settings
+from downstream.migration import is_legacy_engine_config
 
 
 @click.command(
@@ -40,7 +50,16 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
     yaml, data = YAML(), None
     yaml.default_flow_style = False
 
-    config_path = get_config_path() or config.directories.user_configs / config.filenames.root_config
+    found_path = get_config_path()
+    if found_path is None:
+        config_path = get_writable_config_path()
+        write_path = config_path
+    elif is_legacy_engine_config(found_path):
+        config_path = found_path
+        write_path = get_writable_config_path()
+    else:
+        config_path = found_path
+        write_path = found_path
     if config_path.exists():
         try:
             data = yaml.load(config_path)
@@ -96,5 +115,22 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
                 log.info(f"Unset {key}")
         except KeyError:
             raise click.ClickException(f"Key '{key}' does not exist in the config.") from None
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        yaml.dump(data, config_path)
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        buf = io.StringIO()
+        yaml.dump(data, buf)
+        if write_path.exists():
+            mode = stat.S_IMODE(write_path.stat().st_mode)
+        elif config_path.exists():
+            mode = stat.S_IMODE(config_path.stat().st_mode) & 0o600
+        else:
+            mode = 0o600
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{write_path.name}.", dir=write_path.parent)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(buf.getvalue())
+            os.replace(tmp_name, write_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise

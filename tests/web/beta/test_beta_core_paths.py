@@ -145,7 +145,10 @@ def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Continue").click()
     expect(heading(screen, "Series")).to_be_visible()
     assert 900001 in server.config()["series"]
-    assert connections(server) == CONNECTIONS
+    restored = connections(server)
+    assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
+    assert restored["sonarr_downloads"] == CONNECTIONS["sonarr_downloads"]
+    assert restored["sonarr_api_key"] is None and restored["downloader_api_key"] is None
     assert_accessible(screen)
 
 
@@ -259,7 +262,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     wait_until(lambda: not [run for run in runs() if run["outcome"] == "running"], 15)  # its job over too
     # a job of two episodes, paused as the backend pauses one itself (a proxy that keeps failing): its waiting episode
     # shows it and does not start when the running one ends; Resume starts it
-    job = screen.request.post(f"{server.url}/api/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS)
+    job = screen.request.post(f"{server.url}/api/ui/download", data={"episodeIds": [1003, 1004]}, headers=HEADERS)
     assert job.ok, job.text()
     batch = job.json()["job_id"]
     wait_until(lambda: len(jobs_for(server, "S01E03")) == 2, 15)
@@ -364,7 +367,11 @@ def test_7_settings(downstream, tmp_path, screen):
     screen.get_by_role("dialog").get_by_label("Password").fill("a-new-beta-password")
     screen.get_by_role("dialog").get_by_role("button", name="Restore").click()
     wait_until(lambda: 900001 in server.config()["series"])  # back, as the backup has it
-    assert connections(server) == {**CONNECTIONS, "sonarr_downloads": MOVED_DOWNLOADS}
+    restored = connections(server)
+    assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
+    assert restored["sonarr_api_key"] == CONNECTIONS["sonarr_api_key"]
+    assert restored["sonarr_downloads"] == MOVED_DOWNLOADS
+    assert restored["downloader_api_key"] == CONNECTIONS["downloader_api_key"]
     expect(screen.get_by_role("dialog")).to_be_hidden()  # closed once the restored settings show: a scan mid-fade fails
     assert_accessible(screen)
 
@@ -387,7 +394,7 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 3"))).to_have_count(0)  # aired 20 days ago
     screen.get_by_role("checkbox", name=re.compile("^Harbor Lights Episode 4 S01E04")).check()
     expect(on_screen(screen, "1 Selected")).to_be_visible()
-    with screen.expect_request(re.compile(r"/api/download$")) as asked:
+    with screen.expect_request(re.compile(r"/api/ui/download$")) as asked:
         screen.get_by_role("button", name="Download").click()
     assert asked.value.post_data_json == {"episodeIds": [1004]}
     expect(screen.locator("#live")).to_have_text("1 episode queued")

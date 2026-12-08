@@ -18,9 +18,7 @@ from pathlib import Path
 DATA = Path(tempfile.mkdtemp(prefix="downstream-demo-"))
 os.environ["DOWNSTREAM_DATA"] = str(DATA)  # the name that wins over DOWNSTREAM_DATA
 for name in [
-    k
-    for k in os.environ
-    if k in ("SONARR_URL", "SONARR_API_KEY", "DOWNSTREAM_DL_URL", "DOWNSTREAM_DL_API_KEY", "TZ")
+    k for k in os.environ if k in ("SONARR_URL", "SONARR_API_KEY", "DOWNSTREAM_DL_URL", "DOWNSTREAM_DL_API_KEY", "TZ")
 ]:
     del os.environ[name]
 
@@ -101,9 +99,7 @@ def serve(method, path, **kwargs):
         return {"services": SERVE_SERVICES}
     if path == "/api/remote/services":
         return {"servers": []}
-    if (
-        path == "/api/remote/logins"
-    ):  # a download that found its session over: Services shows it live
+    if path == "/api/remote/logins":  # a download that found its session over: Services shows it live
         return {
             "logins": [
                 {
@@ -113,7 +109,7 @@ def serve(method, path, **kwargs):
                 }
             ]
         }
-    if path == "/api/health":
+    if path in ("/api/ui/health", "/api/health"):
         return {"version": "5.5.0", "update_check": {"update_available": False}}
     if path == "/api/env/check":
         return {
@@ -140,7 +136,7 @@ def serve(method, path, **kwargs):
                 }
             ]
         }
-    if path == "/api/config":
+    if path in ("/api/ui/config", "/api/config"):
         return {"config": {"dl": {"sub_format": "srt"}, "cdm": CDM_MAP}}
     if path == "/api/cdm/devices":
         return {
@@ -174,10 +170,7 @@ def serve(method, path, **kwargs):
         return {"ok": True, "keys": 1}
     if path == "/api/list-titles":
         show = next(
-            s
-            for s in SERIES
-            if s["service"] == kwargs["json"]["service"]
-            and s["url"] == kwargs["json"]["title_id"]
+            s for s in SERIES if s["service"] == kwargs["json"]["service"] and s["url"] == kwargs["json"]["title_id"]
         )
         return {
             "titles": [
@@ -351,9 +344,7 @@ for n, (title, service, url, seasons, first, hour, status) in enumerate(PLAN):
                     "seriesId": sid,
                     "seasonNumber": season,
                     "episodeNumber": number,
-                    "title": f"Épisode {number}"
-                    if title == "Koh-Lanta"
-                    else f"Episode {number}",
+                    "title": f"Épisode {number}" if title == "Koh-Lanta" else f"Episode {number}",
                     "airDateUtc": day.isoformat().replace("+00:00", "Z"),
                     "airDate": day.date().isoformat(),
                     "hasFile": aired and not missing,
@@ -378,23 +369,15 @@ def with_series(ep):
 
 def sonarr_get(path, **params):
     if path == "series":
-        found = [
-            {k: v for k, v in s.items() if k not in ("service", "url")} for s in SERIES
-        ]
-        return (
-            [s for s in found if s["tvdbId"] == int(params["tvdbId"])]
-            if "tvdbId" in params
-            else found
-        )
+        found = [{k: v for k, v in s.items() if k not in ("service", "url")} for s in SERIES]
+        return [s for s in found if s["tvdbId"] == int(params["tvdbId"])] if "tvdbId" in params else found
     if path.startswith("series/"):
         return next(s for s in SERIES if s["id"] == int(path.split("/")[1]))
     if path == "episode" and "seriesId" in params:
         return EPISODES[int(params["seriesId"])]
     if path == "episode":
         ids = set(params["episodeIds"])
-        return [
-            with_series(e) for eps in EPISODES.values() for e in eps if e["id"] in ids
-        ]
+        return [with_series(e) for eps in EPISODES.values() for e in eps if e["id"] in ids]
     if path == "episodefile":
         return [
             {
@@ -406,9 +389,7 @@ def sonarr_get(path, **params):
                     "resolution": "1920x1080",
                     "videoCodec": "h264",
                     "runTime": "44:12",
-                    "audioStreams": [
-                        {"language": "eng", "codec": "EAC3", "channels": 5.1}
-                    ],
+                    "audioStreams": [{"language": "eng", "codec": "EAC3", "channels": 5.1}],
                     "subtitleStreams": [{"language": l} for l in ("eng", "fre", "spa")],
                 },
             }
@@ -418,10 +399,7 @@ def sonarr_get(path, **params):
     if path == "calendar":
         start, end = sync.parse_time(params["start"]), sync.parse_time(params["end"])
         return [
-            with_series(e)
-            for eps in EPISODES.values()
-            for e in eps
-            if start <= sync.parse_time(e["airDateUtc"]) < end
+            with_series(e) for eps in EPISODES.values() for e in eps if start <= sync.parse_time(e["airDateUtc"]) < end
         ]
     raise requests.ConnectionError(f"no {path} in the demo's Sonarr")
 
@@ -435,14 +413,10 @@ DOWNLOADER_DIR, COOKIES, DOWNLOADS = (
 )
 (DOWNLOADER_DIR / "WVDs").mkdir(parents=True)
 (DOWNLOADER_DIR / "PRDs").mkdir()
-(DOWNLOADER_DIR / "WVDs" / "samsung_sm-a536b_l3.wvd").write_bytes(
-    b"WVD\x02\x02\x03" + bytes(2000)
-)
+(DOWNLOADER_DIR / "WVDs" / "samsung_sm-a536b_l3.wvd").write_bytes(b"WVD\x02\x02\x03" + bytes(2000))
 (DOWNLOADER_DIR / "PRDs" / "xiaomi_mibox_s_sl2000.prd").write_bytes(bytes(1500))
 CDM_LINES = "".join(f"  {k}: {v}\n" for k, v in CDM_MAP.items())
-(
-    DOWNLOADER_DIR / "downstream.yaml"
-).write_text(f"""# The demo's downstream.yaml: nothing here is real
+(DOWNLOADER_DIR / "downstream.yaml").write_text(f"""# The demo's downstream.yaml: nothing here is real
 directories:
   downloads: /downloads
 cdm:
@@ -528,12 +502,8 @@ for s in SERIES:
             "since": ago(days=90),
             "file_name": s["title"],
         }
-config["series"][900004].update(
-    parts=2, release_day=0, release_time="19:30"
-)  # Koh-Lanta: two parts a night
-config["series"][900003].update(
-    season_offset=1, season_offset_from=2
-)  # The Simpsons: Disney+'s S03 is Sonarr's S02
+config["series"][900004].update(parts=2, release_day=0, release_time="19:30")  # Koh-Lanta: two parts a night
+config["series"][900003].update(season_offset=1, season_offset_from=2)  # The Simpsons: Disney+'s S03 is Sonarr's S02
 web.write_config(config)
 
 # Sign-in, for Settings, Services: confirmed, in need of a sign-in, nothing checked
@@ -653,9 +623,7 @@ def run(
         "parts": None,
         "attempts": 1,
         "checks": 1,
-        "tracks": [{"label": t, "progress": 100.0, "took": s} for t, s in TRACKS]
-        if outcome == "downloaded"
-        else [],
+        "tracks": [{"label": t, "progress": 100.0, "took": s} for t, s in TRACKS] if outcome == "downloaded" else [],
         "cause": "RMC BFM Play: your session has expired, log in again (cookies or credentials)"
         if outcome == "failed"
         else "",
@@ -671,11 +639,7 @@ def run(
         **({"batch": batch} if batch else {}),
     }
     (sync.RUNS_DIR / f"{rid}.json").write_text(json.dumps(card))
-    end = (
-        ""
-        if running
-        else (OK_END if outcome == "downloaded" else FAIL_END).format(file=file)
-    )
+    end = "" if running else (OK_END if outcome == "downloaded" else FAIL_END).format(file=file)
     (sync.RUNS_DIR / f"{rid}.log").write_text(
         RUN_LOG.format(
             when=started.astimezone().strftime("%a %d %b %H:%M:%S"),
@@ -716,17 +680,11 @@ for i, ep in enumerate(done("The Simpsons")[-3:]):
         took=5,
     )
 wild = [
-    e
-    for e in EPISODES[by_title["Wheeler Dealers"]["id"]]
-    if not e["hasFile"] and e["airDateUtc"] <= NOW.isoformat()
+    e for e in EPISODES[by_title["Wheeler Dealers"]["id"]] if not e["hasFile"] and e["airDateUtc"] <= NOW.isoformat()
 ]
 for i, ep in enumerate(wild[:3]):
     run(by_title["Wheeler Dealers"], ep, 400 - i * 120, "failed", took=1)
-airing = [
-    e
-    for e in EPISODES[by_title["The Bear"]["id"]]
-    if not e["hasFile"] and e["airDateUtc"] <= NOW.isoformat()
-]
+airing = [e for e in EPISODES[by_title["The Bear"]["id"]] if not e["hasFile"] and e["airDateUtc"] <= NOW.isoformat()]
 live = run(by_title["The Bear"], airing[0], 2, "running", kind="manual", running=True)
 
 sync.inbox_add(
@@ -790,9 +748,7 @@ async def record() -> dict:
     }  # the setup's country, from the time zone
     async with TestClient(TestServer(web.app)) as client:
         h = {"X-DownStream": "1"}
-        assert (
-            await client.post("/api/login", json={"password": PASSWORD}, headers=h)
-        ).status == 200
+        assert (await client.post("/api/login", json={"password": PASSWORD}, headers=h)).status == 200
 
         async def get(path, key=None, method="GET", body=None):
             r = await client.request(method, path, json=body, headers=h)
@@ -839,9 +795,7 @@ async def record() -> dict:
         await get("/api/status?auth=1")
         for days in ("", "?days=7", "?days=30", "?days=90"):  # Activity, Catch up
             await get(f"/api/missing{days}")
-        await get(
-            "/api/upgrades"
-        )  # Activity, Upgrades (nothing checked yet: a check asks the service)
+        await get("/api/upgrades")  # Activity, Upgrades (nothing checked yet: a check asks the service)
         start = (NOW.astimezone(sync.LOCAL) - timedelta(days=31)).date().isoformat()
         await get(f"/api/calendar?start={start}&days=62", "/api/calendar")
         await get(
@@ -875,8 +829,7 @@ def sonarr_series():
                 "year": s["year"],
                 "monitored": True,
                 "status": s["status"],
-                "missing": s["statistics"]["episodeCount"]
-                - s["statistics"]["episodeFileCount"],
+                "missing": s["statistics"]["episodeCount"] - s["statistics"]["episodeFileCount"],
                 "poster": s["images"][0]["remoteUrl"],
             }
             for s in SERIES

@@ -262,7 +262,7 @@ def test_a_save_keeps_what_another_tab_saved_meanwhile(downstream, tmp_path, pag
 def test_an_edit_made_while_saving_is_still_to_save(downstream, tmp_path, page: Page):
     held = []
     page.route(
-        re.compile(r"/api/config$"),
+        re.compile(r"/api/ui/config$"),
         lambda route: held.append(route) if route.request.method == "PUT" else route.fallback(),
     )
     server = visit(downstream, tmp_path, page, "settings")
@@ -273,7 +273,7 @@ def test_an_edit_made_while_saving_is_still_to_save(downstream, tmp_path, page: 
     while not held:
         page.wait_for_timeout(20)
     downloader.get_by_label("Cache Folder").fill("/srv/cache-1")  # while the save is on its way
-    page.unroute(re.compile(r"/api/config$"))
+    page.unroute(re.compile(r"/api/ui/config$"))
     held[0].continue_()
     wait_until(lambda: server.config()["settings"]["cookies_dir"] == "/srv/cookies-1")
     expect(downloader.get_by_label("Cache Folder")).to_have_value("/srv/cache-1")
@@ -360,7 +360,7 @@ def test_a_test_answered_after_settings_was_left_stays_quiet(downstream, tmp_pat
 def test_a_save_answered_after_settings_was_left_stays_quiet(downstream, tmp_path, page: Page, answer):
     held = []
     page.route(
-        re.compile(r"/api/config$"),
+        re.compile(r"/api/ui/config$"),
         lambda route: held.append(route) if route.request.method == "PUT" else route.fallback(),
     )
     visit(downstream, tmp_path, page, "settings")

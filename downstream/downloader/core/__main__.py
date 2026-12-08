@@ -52,8 +52,14 @@ class Main(Commands):
 @click.command(cls=Main, invoke_without_command=True, context_settings=context_settings)
 @click.option("-v", "--version", is_flag=True, default=False, help="Print version information.")
 @click.option("-d", "--debug", is_flag=True, default=False, help="Enable DEBUG level logs and JSON debug logging.")
-def main(version: bool, debug: bool) -> None:
+@click.pass_context
+def main(ctx: click.Context, version: bool, debug: bool) -> None:
     """downstream: Modular Movie, TV, and Music Archival Software."""
+    from downstream.downloader.core import config as config_module
+
+    if config_module.config_load_error and not version and ctx.invoked_subcommand not in ("cfg", "setup", None):
+        raise click.ClickException(config_module.config_load_error)
+
     debug_logging_enabled = debug or config.debug
 
     logging.basicConfig(

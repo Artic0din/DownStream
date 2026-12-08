@@ -172,7 +172,7 @@ export function render(root) {
     }
   });
 
-  api('/api/config').then(answer => {
+  api('/api/ui/config').then(answer => {
     config = answer.config;
     for (const k of ['audio_accept', 'audio_prefer']) config.settings[k] ||= '';  // a restored backup can hold false
     if (alive) draw();

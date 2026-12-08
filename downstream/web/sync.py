@@ -92,6 +92,7 @@ import requests
 import yaml
 
 from downstream.web import i18n, jobs, options
+from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web.backend import (
     TERMINAL,
     TERMINAL_AUTHENTICATION_STATES,
@@ -114,8 +115,8 @@ def default_data_dir() -> Path:
 
 
 def env(name: str, default: str = "") -> str:
-    """Read DOWNSTREAM_<name> from the environment, falling back to default."""
-    return os.environ.get(f"DOWNSTREAM_{name}") or default
+    """Read DOWNSTREAM_<name> (or allowlisted legacy alias) from the environment, falling back to default."""
+    return resolve_env(f"DOWNSTREAM_{name}", default)
 
 
 # Everything DownStream keeps: config.yaml, the download history, caches.
@@ -169,8 +170,8 @@ SETTINGS_DEFAULTS = {
     "sonarr_public_url": "",  # Sonarr in the browser, for links (empty: sonarr_url, when a browser can reach it)
     "sonarr_api_key": "",
     "sonarr_downloads": "",  # the same folder, as Sonarr sees it (empty: the same path)
-    "country": "US",  # where you watch: Schedule shows its services
-    "timezone": "UTC",  # release times and the sync clock
+    "country": "AU",  # where you watch: Schedule shows its services
+    "timezone": "Australia/Melbourne",  # release times and the sync clock
     "language": "en",  # what notifications are written in (the page has its own, per browser)
     "tmdb_api_key": "",
     "sync_every_hours": 2,
@@ -245,13 +246,23 @@ _READ = {
 }  # the file parsed once per change: a read per series was 50 ms each
 
 
+def resolve_web_config_read_path(canonical: Path | None = None) -> Path:
+    """Resolve the read-only web config source, falling back to legacy config.yaml without modifying it."""
+    source = CONFIG_FILE if canonical is None else canonical
+    if not source.exists() and not env("DATA"):
+        if legacy := legacy_web_config_path():
+            return legacy
+    return source
+
+
 def read_file() -> dict:
+    source = resolve_web_config_read_path()
     try:
-        stamp = file_stamp(CONFIG_FILE)
+        stamp = (str(source), file_stamp(source))
     except FileNotFoundError:
         return {}
     if _READ["stamp"] != stamp:
-        text = CONFIG_FILE.read_text(encoding="utf8")
+        text = source.read_text(encoding="utf8")
         _READ.update(
             stamp=stamp,
             config=yaml.load(  # nosec B506 - explicitly uses CSafeLoader/SafeLoader
@@ -292,7 +303,7 @@ def apply_settings(settings: dict) -> None:
     try:
         LOCAL = ZoneInfo(str(settings["timezone"]))
     except (KeyError, ValueError):
-        LOCAL = ZoneInfo("UTC")
+        LOCAL = ZoneInfo("Australia/Melbourne")
     LATE_AFTER = timedelta(hours=float(settings["late_warning_hours"]))
     AUTO_DAYS = float(settings["auto_days"])
     RUNS_KEEP, RUNS_MAX_DAYS = (
@@ -2960,7 +2971,7 @@ def clean_approval_history() -> dict[str, int]:
             else:
                 kept_inbox.append(item)
 
-    local_log = DOWNLOADER.local.log_file
+    local_log = DATA / "downloader-serve.log"
     log_paths = list(RUNS_DIR.glob("*.log")) if RUNS_DIR.exists() else []
     log_paths.extend((local_log, local_log.with_suffix(".log.1")))
     log_paths = list(dict.fromkeys(log_paths))
@@ -3263,12 +3274,10 @@ def work_root() -> Path | None:
     unknown: the mux is then shown without how far it is."""
     if SETTINGS.get("downloader_temp_dir"):
         return Path(SETTINGS["downloader_temp_dir"])
-    if DOWNLOADER.mode == "local":
-        try:
-            return DOWNLOADER.local.paths(str(SETTINGS.get("downloader_command") or "")).get("temp")
-        except (DownloaderError, OSError, subprocess.SubprocessError):
-            return None
-    return None
+    try:
+        return DOWNLOADER.paths().get("temp")
+    except (DownloaderError, OSError):
+        return None
 
 
 def task_folders(root: Path | None) -> set[Path]:
@@ -4786,7 +4795,7 @@ def setup_of(request: dict, backend: Downloader | None = None) -> dict:
     backend = backend or DOWNLOADER
     if request.get("remote"):
         via = f"remote server {request['server']}" if request.get("server") else "remote server"
-    elif backend.mode == "remote":
+    elif backend.name:
         host = urlparse(str(backend.settings.get("downloader_url") or "")).hostname or "elsewhere"
         via = f"{backend.name} ({host})" if backend.name else host
     else:

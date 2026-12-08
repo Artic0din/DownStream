@@ -1186,6 +1186,8 @@ def run_service_search(
 
 def request_policy(request: web.Request | None) -> KeyPolicy:
     """The calling API key's policy; a call with no request gets the policy of a key with no entry."""
+    if request is not None and (internal := getattr(request, "_internal_policy", None)) is not None:
+        return internal
     return KeyPolicy.of(request_secret_key(request) if request else None)
 
 
@@ -1434,9 +1436,17 @@ def request_secret_key(request: web.Request) -> str | None:
     """The caller's API key: the X-Secret-Key header, or on SSE routes the secret_key query param."""
     key = request.headers.get("X-Secret-Key")
     if not key:
-        resource = request.match_info.route.resource
-        if resource is not None and resource.canonical in SSE_QUERY_KEY_ROUTES:
-            key = request.query.get("secret_key")
+        route = getattr(request.match_info, "route", None)
+        resource = route.resource if route is not None else None
+        if resource is not None:
+            canonical = resource.canonical
+            try:
+                prefix = str(request.app.get("_subapp_prefix") or "")
+            except AssertionError:
+                prefix = ""
+            full_canonical = f"{prefix}{canonical}" if prefix and not canonical.startswith(prefix) else canonical
+            if canonical in SSE_QUERY_KEY_ROUTES or full_canonical in SSE_QUERY_KEY_ROUTES:
+                key = request.query.get("secret_key")
     return key
 
 

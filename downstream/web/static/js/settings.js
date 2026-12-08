@@ -94,7 +94,7 @@ export function render(root) {
   // The saved config, not /api/state: that one asks Sonarr, and Settings is where a wrong Sonarr address is put right
   async function load() {
     try {
-      const [saved, me, health] = await Promise.all([api('/api/config'), api('/api/session'), api('/api/status')]);
+      const [saved, me, health] = await Promise.all([api('/api/ui/config'), api('/api/session'), api('/api/status')]);
       [config, session] = [saved.config, me];
       if (alive) draw(health);
     } catch (e) {

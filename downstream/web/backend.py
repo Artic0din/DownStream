@@ -1,59 +1,31 @@
-"""downloader, through its REST API (`downloader serve`).
+"""In-process engine bridge between DownStream's web/Sonarr scheduler and the downloader core.
 
-Remote: a serve that already runs (another container, another machine), reached with
-its URL and API key. Local: DownStream starts one itself from the Downloader installed
-on this computer, bound to 127.0.0.1 on a free port, with a key made up for the run
-and set in memory, so the user's downstream.yaml is never touched.
+Both the former local subprocess launcher and remote self-HTTP hop are gone: calls dispatch
+directly onto the unified aiohttp server's asyncio event loop against the core API handlers
+and DownloadManager while preserving per-job WorkerProcess isolation (job_channel.py killpg).
 """
 
-import os
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
 import re
-import secrets
-import shutil
-import socket
-import subprocess
-import sys
 import threading
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import datetime, timezone
+from http import HTTPStatus
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from typing import Any
 
-import requests
+from aiohttp import web
+from multidict import CIMultiDict, CIMultiDictProxy, MultiDict, MultiDictProxy
 
 from downstream.web.files import no_credentials
 
-# Runs with Downloader's own Python: its config, cookies and CDMs, plus a key for this run.
-# Port and key come through the environment, never the command line (which every user of the machine
-# can read). Where it can, DownStream binds the socket itself and hands it over: no moment when the port
-# is free for another program to take and pass for serve.
-LAUNCHER = """
-import os
-from downstream.downloader.core.config import config
-config.serve["api_secret"] = key = os.environ.pop("DOWNSTREAM_SERVE_KEY")
-# Downloader 6 lets a key use the server's proxies (a country code, nordvpn:fr) only with server_proxy. A key listed in
-# serve.users is no longer the admin one (unlisted: every right), so this run's key gets every right the admin key has,
-# and the devices serve would give it; 5.4 reads server_cdm and the devices among them, and serves as before
-from pathlib import Path
-def device_names(folder, pattern):
-    try:
-        return [p.stem for p in Path(getattr(config.directories, folder)).glob(pattern)]
-    except (AttributeError, TypeError, OSError):
-        return []
-users = config.serve.get("users") if isinstance(config.serve.get("users"), dict) else {}
-users[key] = {"devices": device_names("wvds", "*.wvd"), "playready_devices": device_names("prds", "*.prd"),
-              "username": "api_user", "admin": True, "server_cdm": True, "server_vault": True, "server_accounts": True,
-              "server_proxy": True}
-config.serve["users"] = users
-port, fd = os.environ.pop("DOWNSTREAM_SERVE_PORT"), os.environ.pop("DOWNSTREAM_SERVE_FD", "")
-if fd:
-    import socket
-    from aiohttp import web
-    sock, run_app = socket.socket(fileno=int(fd)), web.run_app
-    web.run_app = lambda app, *args, host=None, port=None, **kw: run_app(app, *args, sock=sock, **kw)
-from downstream.downloader.core.__main__ import main
-main(["serve", "--api-only", "-h", "127.0.0.1", "-p", port])
-"""
+log = logging.getLogger("downstream.engine")
 
 TERMINAL = {"completed", "failed", "cancelled"}
 
@@ -85,8 +57,19 @@ AUTHENTICATION_FAILURES = {
 }
 TERMINAL_AUTHENTICATION_STATES = {"authenticated", "timed_out", "cancelled", "error"}
 
+PASSING = (
+    "NETWORK_ERROR",
+    "SERVICE_UNAVAILABLE",
+    "SERVER_DRAINING",
+)
+PROXY_REFUSED = re.compile(
+    r"does not resolve country codes into proxies|in a different region from yours",
+    re.IGNORECASE,
+)
+PROXY_HINT = "DownStream's proxy setting was refused: check proxy_providers and proxy settings in downstream.yaml."
 
-def authentication_observation(value) -> dict | None:
+
+def authentication_observation(value: Any) -> dict[str, Any] | None:
     """Return one strictly allowlisted core lifecycle snapshot."""
     allowed = {"state", "method", "available_methods", "next_method", "failure"}
     if not isinstance(value, dict) or set(value) - allowed:
@@ -125,7 +108,7 @@ def authentication_observation(value) -> dict | None:
             return None
     elif state != "fallback" and failure is not None:
         return None
-    result = {"state": state}
+    result: dict[str, Any] = {"state": state}
     if method is not None:
         result["method"] = method
     if methods:
@@ -138,46 +121,301 @@ def authentication_observation(value) -> dict | None:
 
 
 class DownloaderError(Exception):
-    """downloader cannot be reached or refused a request; the message says why."""
+    """The in-process downloader engine refused a request or failed; the message says why."""
 
-    retry_after = 0  # serve's own limit on requests reached (Downloader 6): seconds before it answers again
-    status = 0  # the HTTP status serve answered with, when it answered one
-    error_code = ""  # fixed API classification, when serve supplied one
-
-
-# Downloader 6 serves its proxies (a country code, a provider) only to a key allowed to (server_proxy)
-PASSING = (
-    "NETWORK_ERROR",
-    "SERVICE_UNAVAILABLE",
-    "SERVER_DRAINING",
-)  # serve's error codes worth another try
-PROXY_REFUSED = re.compile(
-    r"does not resolve country codes into proxies|in a different region from yours",
-    re.IGNORECASE,
-)
-PROXY_HINT = (
-    "Downloader 6 doesn't let DownStream use its proxies (a country code such as au, or a provider): "
-    "allow it in Services"
-)
+    retry_after = 0
+    status = 0
+    error_code = ""
 
 
-def response_error(response: requests.Response) -> tuple[dict, str, str | None]:
-    """The useful, safe parts of an Downloader error response."""
+# ---- Shared server event-loop ownership & thread-safe bridge ----
+
+_loop_lock = threading.Lock()
+_server_loop: asyncio.AbstractEventLoop | None = None
+_server_app_state: dict[str, Any] | None = None
+_fallback_loop: asyncio.AbstractEventLoop | None = None
+_fallback_thread: threading.Thread | None = None
+
+
+def bind_server_loop(loop: asyncio.AbstractEventLoop, app_state: dict[str, Any] | None = None) -> None:
+    """Register the unified aiohttp server's running event loop as the owner of async engine tasks."""
+    global _server_loop, _server_app_state
+    with _loop_lock:
+        _server_loop = loop
+        if app_state is not None:
+            _server_app_state = app_state
+
+
+def unbind_server_loop(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Release the bound server loop on shutdown."""
+    global _server_loop, _server_app_state
+    with _loop_lock:
+        if loop is None or _server_loop is loop:
+            _server_loop = None
+            _server_app_state = None
+
+
+def _ensure_loop() -> asyncio.AbstractEventLoop:
+    global _fallback_loop, _fallback_thread
+    with _loop_lock:
+        if _server_loop is not None and not _server_loop.is_closed():
+            return _server_loop
+        if _fallback_loop is not None and not _fallback_loop.is_closed():
+            return _fallback_loop
+        ready = threading.Event()
+        holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+        def _run() -> None:
+            lp = asyncio.new_event_loop()
+            asyncio.set_event_loop(lp)
+            holder["loop"] = lp
+            ready.set()
+            lp.run_forever()
+
+        t = threading.Thread(target=_run, name="downstream-engine-loop", daemon=True)
+        t.start()
+        ready.wait(timeout=5.0)
+        _fallback_loop = holder["loop"]
+        _fallback_thread = t
+        return _fallback_loop
+
+
+def run_on_server_loop(coro: Awaitable[Any], timeout: float | None = 60.0) -> Any:
+    """Bridge a coroutine from a sync worker thread onto the unified server's event loop."""
+    loop = _ensure_loop()
     try:
-        payload = response.json()
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        raise RuntimeError(
+            "run_on_server_loop() called synchronously from the server event loop; await directly or offload to a thread"
+        )
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result(timeout=timeout)
+
+
+def close_fallback_loop() -> None:
+    """Stop the standalone fallback loop if one was started outside the unified server."""
+    global _fallback_loop, _fallback_thread
+    with _loop_lock:
+        lp = _fallback_loop
+        th = _fallback_thread
+        _fallback_loop = None
+        _fallback_thread = None
+    if lp is not None and not lp.is_closed():
+        lp.call_soon_threadsafe(lp.stop)
+        if th is not None and th.is_alive():
+            th.join(timeout=5.0)
+        with suppress(RuntimeError):
+            lp.close()
+
+
+# ---- Lightweight in-process request adapter (zero HTTP, zero sockets) ----
+
+
+class _FakeResource:
+    def __init__(self, canonical: str) -> None:
+        self.canonical = canonical
+
+
+class _FakeRoute:
+    def __init__(self, canonical: str) -> None:
+        self.resource = _FakeResource(canonical)
+
+
+class _FakeMatchInfo(dict[str, str]):
+    def __init__(self, values: dict[str, str], canonical: str) -> None:
+        super().__init__(values)
+        self.route = _FakeRoute(canonical)
+
+
+class _InternalRequest:
+    """Minimal aiohttp.web.Request-compatible object for direct in-process core handler calls."""
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        canonical: str,
+        match_params: dict[str, str],
+        *,
+        body_json: Any = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        app_state: dict[str, Any],
+        internal_policy: Any,
+    ) -> None:
+        self.method = method.upper()
+        self.path = path
+        self.match_info = _FakeMatchInfo(match_params, canonical)
+        self.headers = CIMultiDictProxy(CIMultiDict(headers or {}))
+        q = MultiDict()
+        for k, v in (params or {}).items():
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple)):
+                for item in v:
+                    q.add(str(k), str(item))
+            else:
+                q.add(str(k), str(v))
+        self.query = MultiDictProxy(q)
+        self.app = app_state
+        self._internal_policy = internal_policy
+        self._body_json = body_json
+        self._raw_bytes = b"" if body_json is None else json.dumps(body_json).encode("utf-8")
+        self.can_read_body = body_json is not None
+        self.body_exists = body_json is not None
+        self.content_type = "application/json" if body_json is not None else "application/octet-stream"
+        self.remote = "127.0.0.1"
+        self._is_internal = True
+        self._state: dict[str, Any] = {}
+
+    def clone(self, **kwargs: Any) -> _InternalRequest:
+        cloned = _InternalRequest(
+            str(kwargs.get("method", self.method)),
+            self.path,
+            self.match_info.route.resource.canonical,
+            dict(self.match_info),
+            body_json=self._body_json,
+            headers=dict(self.headers),
+            app_state=self.app,
+            internal_policy=self._internal_policy,
+        )
+        cloned.query = self.query
+        cloned._state = self._state
+        return cloned
+
+    def __getitem__(self, key: str) -> Any:
+        return self._state[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._state[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._state[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._state
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._state.get(key, default)
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        return self._state.setdefault(key, default)
+
+    async def json(self) -> Any:
+        if self._body_json is None:
+            raise ValueError("No JSON body")
+        return self._body_json
+
+    async def read(self) -> bytes:
+        return self._raw_bytes
+
+    async def text(self) -> str:
+        return self._raw_bytes.decode("utf-8")
+
+
+_route_table_lock = threading.Lock()
+_route_table: list[tuple[str, str, re.Pattern[str], Callable[..., Awaitable[web.StreamResponse]]]] | None = None
+_default_app_state: dict[str, Any] | None = None
+
+
+def _compile_route_pattern(template: str) -> re.Pattern[str]:
+    parts: list[str] = []
+    pos = 0
+    for match in re.finditer(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]+))?\}", template):
+        parts.append(re.escape(template[pos : match.start()]))
+        name = match.group(1)
+        expr = match.group(2) or r"[^/]+"
+        parts.append(f"(?P<{name}>{expr})")
+        pos = match.end()
+    parts.append(re.escape(template[pos:]))
+    return re.compile("^" + "".join(parts) + "$")
+
+
+def _get_route_table() -> list[tuple[str, str, re.Pattern[str], Callable[..., Awaitable[web.StreamResponse]]]]:
+    global _route_table
+    if _route_table is not None:
+        return _route_table
+    with _route_table_lock:
+        if _route_table is not None:
+            return _route_table
+        from downstream.downloader.core.api.routes import DASHBOARD_ROUTES, ROUTES
+
+        compiled = []
+        for method, path, handler, _remote in [*ROUTES, *DASHBOARD_ROUTES]:
+            compiled.append((method.upper(), path, _compile_route_pattern(path), handler))
+        _route_table = compiled
+        return _route_table
+
+
+def _get_app_state() -> dict[str, Any]:
+    global _default_app_state
+    with _loop_lock:
+        if _server_app_state is not None:
+            return _server_app_state
+    if _default_app_state is None:
+        from downstream.downloader.core.api.handlers import RelayStop
+
+        _default_app_state = {"relay_stop": RelayStop(), "config": {"users": {}}, "debug_api": False}
+    return _default_app_state
+
+
+def internal_policy() -> Any:
+    """Full in-process policy granting local web/scheduler calls access to proxies, CDMs, vaults, and accounts."""
+    from downstream.downloader.core.api.key_policy import KeyPolicy
+    from downstream.downloader.core.config import config as core_config
+
+    def _device_names(folder: Path, pattern: str) -> list[str]:
+        try:
+            return sorted(p.stem for p in Path(folder).glob(pattern))
+        except OSError:
+            return []
+
+    return KeyPolicy(
+        {
+            "username": "downstream",
+            "admin": True,
+            "server_cdm": True,
+            "server_vault": True,
+            "server_accounts": True,
+            "server_proxy": True,
+            "devices": _device_names(core_config.directories.wvds, "*.wvd"),
+            "playready_devices": _device_names(core_config.directories.prds, "*.prd"),
+        },
+        core_config.serve or {},
+    )
+
+
+def _response_payload_error(status: int, raw_text: str, headers: dict[str, str]) -> DownloaderError:
+    try:
+        payload = json.loads(raw_text) if raw_text else {}
     except ValueError:
         payload = {}
     payload = payload if isinstance(payload, dict) else {}
+    if status == 429:
+        err = DownloaderError("DownStream engine is busy: rate limit reached")
+        asked = str(headers.get("Retry-After") or "60")
+        err.retry_after = max(1, int(asked)) if asked.isdigit() else 60
+        err.status = 429
+        return err
+
+    raw_stripped = raw_text.strip()
+    is_html = raw_stripped.startswith("<") or "<html" in raw_stripped[:200].lower()
+    try:
+        fallback_phrase = HTTPStatus(status).phrase
+    except ValueError:
+        fallback_phrase = f"Request failed ({status})"
+    default_msg = fallback_phrase if (not raw_stripped or is_html) else raw_stripped
     message = next(
         (
             value.strip()
             for key in ("message", "error", "detail")
             if isinstance((value := payload.get(key)), str) and value.strip()
         ),
-        response.text.strip(),
+        default_msg,
     )
-    if not message or re.search(r"<\s*(?:!doctype|html|head|body|h\d)\b", message, re.IGNORECASE):
-        message = response.reason or "Request failed"
     message = no_credentials(message)[:500]
     reference = no_credentials(str(payload.get("ref") or "").strip())[:490]
     if reference and reference not in message:
@@ -185,288 +423,191 @@ def response_error(response: requests.Response) -> tuple[dict, str, str | None]:
         message = f"{message[: 500 - len(suffix)].rstrip()}{suffix}"
     details = payload.get("details") or {}
     service = str(details.get("service") or "").strip() if isinstance(details, dict) else ""
-    return payload, message, service or None
-
-
-def downloader_python(command: str) -> tuple[str, Path]:
-    """The Python that runs the `downstream-dl` command (its script's shebang, or the current venv's Python),
-    and the folder to run it from: a git clone's, when the command is in its .venv."""
-    requested = command or "downstream-dl"
-    found = shutil.which(requested)
-    if not found and not command:
-        sibling = Path(sys.executable).parent / "downstream-dl"
-        if sibling.is_file():
-            found = str(sibling)
+    provider_auth_failed = payload.get("error_code") == "AUTH_FAILED"
+    code = str(payload.get("error_code") or "")
+    proxy_refused = False
+    if code in PASSING:
+        message = f"{message.strip()[:480]} ({code})"
+    if status == 401:
+        if provider_auth_failed:
+            message = f"{message}. Check this service's sign-in/session in DownStream."
         else:
-            return sys.executable, Path.home()
-    if not found:
-        raise DownloaderError(
-            f"The {requested!r} command was not found. Install DownStream, "
-            "or give the full path to its command in Settings › Downloader."
+            message = "Downloader rejected the internal API key — check Settings › Downloader."
+    if not provider_auth_failed and PROXY_REFUSED.search(message):
+        proxy_refused = True
+        message = f"{message} ({PROXY_HINT})"
+    if not provider_auth_failed and "requested CDM is not permitted" in message:
+        message = (
+            "DownStream refused to pick the CDM device named in --cdm: allow it in downstream.yaml "
+            "with serve: cdm_overrides: true (or a list of devices)."
         )
-    script = Path(found).resolve()
-    venv = script.parent.parent
-    folder = venv.parent if venv.name == ".venv" else Path.home()
-    with script.open("rb") as f:
-        first = f.readline(512)
-    if first.startswith(b"#!") and b"python" in first:
-        words = first[2:].decode(errors="replace").strip().split()
-        if Path(words[0]).name == "env":  # #!/usr/bin/env python3: the Python env would find, not env itself
-            named = next((w for w in words[1:] if not w.startswith("-")), "")
-            if resolved := shutil.which(named):
-                return resolved, folder
-        else:
-            return words[0], folder
-    for name in (
-        "python.exe",
-        "python3",
-        "python",
-    ):  # a Windows .exe launcher, or an odd shebang
-        if (script.parent / name).exists():
-            return str(script.parent / name), folder
-    raise DownloaderError(
-        f"Could not tell which Python runs {script}. Check the Downloader command in Settings › Downloader, then try again."
+    owner = f"{service} through Downloader" if service else "Downloader"
+    err = DownloaderError(no_credentials(f"{owner}: HTTP {status}: {message}"))
+    err.status = status
+    err.error_code = "AUTH_FAILED" if provider_auth_failed else code
+    err.proxy_refused = proxy_refused  # type: ignore[attr-defined]
+    return err
+
+
+def _extract_timeout(raw_timeout: Any) -> float | None:
+    if raw_timeout is None:
+        return 120.0
+    if isinstance(raw_timeout, (tuple, list)) and raw_timeout:
+        return float(raw_timeout[-1])
+    return float(raw_timeout)
+
+
+async def _dispatch_in_process(
+    method: str,
+    path: str,
+    *,
+    body_json: Any = None,
+    params: dict[str, Any] | None = None,
+    secret: str | None = None,
+) -> dict[str, Any]:
+    from downstream.downloader.core.api.errors import APIError, build_error_response, handle_api_exception
+
+    from downstream.downloader.core import config as core_config_module
+
+    if core_config_module.config_load_error and not path.startswith("/api/dashboard/drain"):
+        err = DownloaderError(core_config_module.config_load_error)
+        err.status = 503
+        raise err
+
+    upper = method.upper()
+    clean_path, _, query_str = path.partition("?")
+    merged_params: dict[str, Any] = dict(params or {})
+    if query_str:
+        from urllib.parse import parse_qsl
+
+        for k, v in parse_qsl(query_str, keep_blank_values=True):
+            merged_params.setdefault(k, v)
+
+    matched_handler = None
+    canonical = clean_path
+    match_params: dict[str, str] = {}
+    for route_method, route_canonical, pattern, handler in _get_route_table():
+        if route_method != upper:
+            continue
+        if m := pattern.match(clean_path):
+            matched_handler = handler
+            canonical = route_canonical
+            match_params = m.groupdict()
+            break
+    if matched_handler is None:
+        err = DownloaderError(f"Downloader: HTTP 404: Unknown internal route {upper} {clean_path}")
+        err.status = 404
+        raise err
+
+    headers: dict[str, str] = {}
+    if secret:
+        headers["X-Secret-Key"] = secret
+    req = _InternalRequest(
+        upper,
+        clean_path,
+        canonical,
+        match_params,
+        body_json=body_json,
+        params=merged_params,
+        headers=headers,
+        app_state=_get_app_state(),
+        internal_policy=internal_policy(),
     )
+    try:
+        response = await matched_handler(req)
+    except APIError as api_err:
+        response = build_error_response(api_err)
+    except web.HTTPException as http_err:
+        text = http_err.text or http_err.reason or ""
+        raise _response_payload_error(http_err.status, text, dict(http_err.headers)) from None
+    except Exception as exc:
+        response = handle_api_exception(exc)
+
+    status = getattr(response, "status", 200)
+    raw_body = getattr(response, "body", b"")
+    text = (
+        raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, (bytes, bytearray)) else str(raw_body or "")
+    )
+    if status >= 400:
+        raise _response_payload_error(status, text, dict(getattr(response, "headers", {})))
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
 
 
-EXAMPLE_KEYS = {"change-me-to-a-long-random-string", "the-DOWNSTREAM_DL_API_KEY-of-.env"}
+def engine_paths() -> dict[str, Path]:
+    """Return the live in-process downloader directories directly from core.config."""
+    from downstream.downloader.core import config as core_config_module
+
+    cfg = core_config_module.config
+    cfg_path = core_config_module.get_config_path() or (cfg.directories.user_configs / cfg._Filenames.root_config)
+    return {
+        "config": Path(cfg_path),
+        "cookies": Path(cfg.directories.cookies),
+        "cache": Path(cfg.directories.cache),
+        "temp": Path(cfg.directories.temp),
+        "downloads": Path(cfg.directories.downloads),
+        "wvds": Path(cfg.directories.wvds),
+        "prds": Path(cfg.directories.prds),
+    }
 
 
-class Local:
-    """A serve of our own, started on demand and restarted if it dies."""
+def engine_tail(lines: int = 400, sep: str = "\n") -> str:
+    """Return the most recent in-process downloader log lines from the shared RingLogHandler."""
+    from downstream.downloader.core.api.stats import ring
 
-    def __init__(self, log_file: Path):
-        self.log_file = log_file
-        self.process: subprocess.Popen | None = None
-        self.started: datetime | None = None
-        self.url = self.key = ""
-        self.command = None
-        self.lock = threading.Lock()
-        self.failed: tuple[str, float, DownloaderError] | None = None  # the command that would not start, when, and why
-        self.closed = False  # stopped at shutdown: never started again
-
-    def refuse_if_closed(self) -> None:
-        if self.closed:
-            self.stop()
-            raise DownloaderError("DownStream is shutting down: downloader serve is not started again")
-
-    def recent_failure(self, command: str) -> None:
-        """Say a start that failed under a minute ago again, instead of every caller waiting up to 90 s for another."""
-        failed = self.failed  # once: a restart or a save may clear it from another thread meanwhile
-        if failed and failed[0] == command and time.monotonic() - failed[1] < 60:
-            raise failed[2]
-
-    def endpoint(self, command: str) -> tuple[str, str]:
-        self.recent_failure(command)
-        with self.lock:
-            self.recent_failure(command)  # callers that waited for the start that has just failed
-            if self.process and self.process.poll() is None and command == self.command:
-                return self.url, self.key
-            self.stop()
-            try:
-                self.start(command)
-            except DownloaderError as e:
-                self.failed = (command, time.monotonic(), e)
-                raise
-            return self.url, self.key
-
-    def start(self, command: str) -> None:
-        self.refuse_if_closed()
-        python, folder = downloader_python(command)
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        handed = os.name != "nt"  # Windows cannot pass a socket this way: there, serve binds the port itself
-        if handed:
-            sock.listen(128)
-            sock.set_inheritable(True)
-        else:
-            sock.close()
-        self.key, self.url, self.command = (
-            secrets.token_urlsafe(24),
-            f"http://127.0.0.1:{port}",
-            command,
-        )
-        self.log_file.parent.mkdir(parents=True, exist_ok=True)
-        if self.log_file.exists() and self.log_file.stat().st_size > 20_000_000:  # one older log kept, no more
-            self.log_file.replace(self.log_file.with_suffix(".log.1"))
-        log = self.log_file.open("ab")
-        env = {
-            **os.environ,
-            "DOWNSTREAM_SERVE_KEY": self.key,
-            "DOWNSTREAM_SERVE_PORT": str(port),
-        }
-        if handed:
-            env["DOWNSTREAM_SERVE_FD"] = str(sock.fileno())
-        try:
-            self.process = subprocess.Popen(
-                [python, "-c", LAUNCHER],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                cwd=folder,
-                env=env,
-                pass_fds=(sock.fileno(),) if handed else (),
-            )
-        except OSError as e:  # its Python is gone or not runnable: health and callers handle DownloaderError only
-            raise DownloaderError(f"Could not start downloader serve with {python}: {no_credentials(e)}") from e
-        finally:
-            if handed:
-                sock.close()  # serve has its own copy
-        deadline = time.monotonic() + 90  # Downloader loads every service at start
-        while time.monotonic() < deadline:
-            self.refuse_if_closed()
-            if self.process.poll() is not None:
-                raise DownloaderError(f"downloader serve stopped at start: {self.tail()}")
-            probe = {
-                "headers": {"X-Secret-Key": self.key},
-                "timeout": 2,
-                "allow_redirects": False,
-                "proxies": {"http": None, "https": None, "all": None},
-            }
-            try:
-                health = requests.get(f"{self.url}/api/health", **probe)
-                if not 200 <= health.status_code < 300:
-                    raise requests.HTTPError(
-                        f"Unexpected health response status: {health.status_code}",
-                        response=health,
-                    )
-            except requests.RequestException:
-                time.sleep(0.5)
-                continue
-            try:
-                response = requests.get(f"{self.url}/api/remote/logins", **probe)
-                if response.status_code in (404, 405):
-                    self.stop()
-                    raise DownloaderError(
-                        "The configured Downloader does not support secure device approvals; update it before using this local core"
-                    )
-                if not 200 <= response.status_code < 300:
-                    raise requests.HTTPError(
-                        f"Unexpected remote logins response status: {response.status_code}",
-                        response=response,
-                    )
-            except DownloaderError:
-                raise
-            except requests.RequestException:
-                time.sleep(0.5)
-                continue
-            self.started = datetime.now(timezone.utc)
-            return
-        self.stop()
-        raise DownloaderError(f"downloader serve did not answer within 90 s: {self.tail()}")
-
-    def tail(self, lines: int = 3, sep: str = " / ") -> str:
-        try:
-            with self.log_file.open("rb") as f:  # its end only: the log grows for as long as serve runs
-                f.seek(max(0, f.seek(0, os.SEEK_END) - 400_000))
-                text = f.read().decode(errors="replace")
-        except OSError:
-            return "no output"
-        return sep.join(text.strip().splitlines()[-lines:]) or "no output"
-
-    def paths(self, command: str) -> dict[str, Path]:
-        """Where this downloader keeps its config file, cookies and CDMs, as it says itself (asked once)."""
-        cached = getattr(self, "_paths", (None, None))  # read once: a restart may drop it meanwhile
-        if cached[0] != command:
-            python, folder = downloader_python(command)
-            ask = (
-                "from downstream.downloader.core.config import config, config_path; d = config.directories\n"
-                "print(config_path or ''); print(d.cookies.resolve()); print(d.wvds.resolve()); print(d.prds.resolve());"
-                " print(d.temp.resolve()); print(d.cache.resolve())"
-            )
-            try:
-                out = subprocess.run(
-                    [python, "-c", ask],
-                    cwd=folder,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-            except subprocess.TimeoutExpired as e:
-                raise DownloaderError(
-                    f"Downloader did not answer within 60 s when asked where its files are ({python})"
-                ) from e
-            except OSError as e:
-                raise DownloaderError(
-                    f"Could not ask Downloader where its files are with {python} ({no_credentials(e)}). Check the Downloader command in Settings › Downloader, then try again."
-                ) from e
-            lines = out.stdout.rstrip("\n").split("\n")[-6:]  # its first line is empty with no downstream.yaml yet
-            if out.returncode or len(lines) != 6:
-                raise DownloaderError(
-                    f"Could not ask Downloader where its files are: {no_credentials(out.stderr.strip())[-300:]}"
-                )
-            cached = self._paths = (
-                command,
-                dict(
-                    zip(
-                        ("config", "cookies", "wvds", "prds", "temp", "cache"),
-                        map(Path, lines),
-                    )
-                ),
-            )
-        return cached[1]
-
-    def cookies_dir(self, command: str) -> Path:
-        return self.paths(command)["cookies"]
-
-    def restart(self, command: str) -> None:
-        with self.lock:
-            self.failed = None  # asked for: tried now, not refused for the minute
-            self.__dict__.pop("_paths", None)  # downstream.yaml's directories: may have changed: asked again
-            self.stop()
-            try:
-                self.start(command)
-            except DownloaderError as e:
-                self.failed = (
-                    command,
-                    time.monotonic(),
-                    e,
-                )  # the callers waiting on this lock are told, not made to start again
-                raise
-
-    def stop(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()  # reaped: no zombie left behind
-        self.process, self.started = None, None
-
-    def close(self) -> None:
-        """The final stop: no serve runs after it, not even from a start already under way."""
-        self.closed = True  # before the lock: a start under way gives up instead of holding it for up to 90 s
-        with self.lock:
-            self.stop()
+    records = ring.since(0)[-lines:]
+    formatted = [
+        f"{r.get('ts', '')} {r.get('level', '')} {r.get('logger', '')}: {r.get('msg', '')}".strip() for r in records
+    ]
+    return sep.join(formatted)
 
 
 class Downloader:
-    name = ""  # another serve's name in Settings; the main one has none
+    """In-process engine facade replacing both local subprocess and remote HTTP backend modes."""
+
+    name = ""
 
     def __init__(self, data_dir: Path):
-        self.local = Local(data_dir / "downloader-serve.log")
-        self.settings: dict = {}
-        self._services: tuple[float, list] = (0.0, [])
-        self._remote: tuple[float, list] = (0.0, [])
-        self._config: tuple[float, dict] = (0.0, {})
+        self.data_dir = data_dir
+        self.started = datetime.now(timezone.utc)
+        self.settings: dict[str, Any] = {}
+        self._services: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._remote: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._config: tuple[float, dict[str, Any]] = (0.0, {})
         self._down: dict[str, tuple[float, DownloaderError]] = {}
         self._cache_lock = threading.Lock()
-        self.proxy_refused = ""  # when serve last refused its proxies to this key (Downloader 6, no server_proxy)
+        self.proxy_refused = ""
 
-    def configure(self, settings: dict) -> None:
-        self.settings = settings
+    @property
+    def mode(self) -> str:
+        explicit = str(self.settings.get("downloader_mode") or "").strip().lower()
+        if explicit in ("local", "remote"):
+            return explicit
+        return "remote" if self.settings.get("downloader_url") else "local"
+
+    def configure(self, settings: dict[str, Any]) -> None:
+        self.settings = settings if isinstance(settings, dict) else {}
         self._services = (0.0, [])
         self._remote = (0.0, [])
         with self._cache_lock:
             self._config = (0.0, {})
             self._down = {}
-        self.local.failed = None  # settings or downstream.yaml changed: a start is worth another try
 
-    def cached_get(self, path: str, *, cache_404: bool = False) -> dict:
-        """A GET whose answer is kept: an unreachable endpoint is said at once for a minute, instead of each call
-        waiting for the connection to time out (5 s) again, without poisoning unrelated endpoints."""
+    def paths(self) -> dict[str, Path]:
+        return engine_paths()
+
+    def cookies_dir(self) -> Path:
+        return engine_paths()["cookies"]
+
+    def tail(self, lines: int = 400, sep: str = "\n") -> str:
+        return engine_tail(lines, sep)
+
+    def cached_get(self, path: str, *, cache_404: bool = False) -> dict[str, Any]:
         down = self._down
         at, error = down.get(path, (0.0, None))
         if error and time.monotonic() - at < 60:
@@ -480,23 +621,71 @@ class Downloader:
                 down[path] = (time.monotonic(), e)
             raise
 
-    def logins(self) -> list[dict]:
-        """Transient caller-owned remote login state, strictly bounded at the core response."""
-        if self.mode == "local" and not (self.local.process and self.local.process.poll() is None):
-            return []
+    def _reject_remote_backend(self) -> None:
+        if self.name or self.mode == "remote":
+            raise DownloaderError(
+                "Remote downloader backends are not supported in single-process DownStream: "
+                "use the embedded engine or configure a remote_services relay in downstream.yaml"
+            )
+
+    def call(self, method: str, path: str, secret: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        self._reject_remote_backend()
+        if path in (
+            "/api/search",
+            "/api/list-titles",
+            "/api/list-tracks",
+        ) and isinstance(kwargs.get("json"), dict):
+            kwargs["json"] = self.relayed(kwargs["json"])
+        timeout = _extract_timeout(kwargs.pop("timeout", 120.0))
+        body_json = kwargs.pop("json", None)
+        params = kwargs.pop("params", None)
+        coro = _dispatch_in_process(
+            method,
+            path,
+            body_json=body_json,
+            params=params,
+            secret=secret,
+        )
+        try:
+            return run_on_server_loop(coro, timeout=timeout)
+        except DownloaderError as exc:
+            if getattr(exc, "proxy_refused", False):
+                self.proxy_refused = PROXY_HINT
+            raise
+        except TimeoutError as exc:
+            raise DownloaderError(f"Downloader timed out handling {method} {path}") from exc
+
+    async def acall(self, method: str, path: str, secret: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Async entry point for aiohttp handlers already running on the unified server event loop."""
+        self._reject_remote_backend()
+        if path in (
+            "/api/search",
+            "/api/list-titles",
+            "/api/list-tracks",
+        ) and isinstance(kwargs.get("json"), dict):
+            kwargs["json"] = await asyncio.to_thread(self.relayed, kwargs["json"])
+        return await _dispatch_in_process(
+            method,
+            path,
+            body_json=kwargs.pop("json", None),
+            params=kwargs.pop("params", None),
+            secret=secret,
+        )
+
+    def logins(self) -> list[dict[str, Any]]:
         try:
             payload = self.call("GET", "/api/remote/logins", timeout=(2, 4))
         except DownloaderError:
-            return []  # an older or temporarily unavailable core: download-job approvals still work
+            return []
         logins = payload.get("logins") or [] if isinstance(payload, dict) else []
-        result = []
+        result: list[dict[str, Any]] = []
         for login in logins if isinstance(logins, list) else []:
             if not isinstance(login, dict):
                 continue
-            approval = login.get("approval") if isinstance(login, dict) else None
+            approval = login.get("approval")
             message = approval.get("message") if isinstance(approval, dict) else None
             observation = authentication_observation(login.get("authentication"))
-            item = {
+            item: dict[str, Any] = {
                 "id": str(login.get("id") or "")[:128],
                 "service": str(login.get("service") or "")[:64],
             }
@@ -509,129 +698,26 @@ class Downloader:
         return result
 
     def approvals(self) -> list[dict[str, str]]:
-        """Transient approvals for caller-owned remote logins; never read them from durable logs."""
         return [
             {"service": login["service"], "message": login["approval"]["message"]}
             for login in self.logins()
             if login.get("approval")
         ]
 
-    @property
-    def mode(self) -> str:
-        return self.settings.get("downloader_mode") or ("remote" if self.settings.get("downloader_url") else "local")
-
-    def endpoint(self) -> tuple[str, str]:
-        if self.mode == "remote":
-            url = str(self.settings.get("downloader_url") or "").rstrip("/")
-            if not url:
-                raise DownloaderError("Set the address of downloader serve in Settings › Downloader")
-            key = str(self.settings.get("downloader_api_key") or "")
-            if key in EXAMPLE_KEYS:  # the value of .env.example: anyone who read it knows it
-                raise DownloaderError(
-                    "The API key of downloader serve is still the example one: put a long random one in "
-                    "DOWNSTREAM_DL_API_KEY and in serve: api_secret (openssl rand -hex 32)"
-                )
-            return url, key
-        return self.local.endpoint(str(self.settings.get("downloader_command") or ""))
-
-    def call(self, method: str, path: str, secret: str | None = None, **kwargs):
-        if path in (
-            "/api/search",
-            "/api/list-titles",
-            "/api/list-tracks",
-        ) and isinstance(kwargs.get("json"), dict):
-            kwargs["json"] = self.relayed(kwargs["json"])
-        url, key = self.endpoint()
-        timeout = kwargs.pop("timeout", (5, 60))
-        try:
-            r = requests.request(
-                method,
-                f"{url}{path}",
-                headers={"X-Secret-Key": secret or key},
-                timeout=timeout,  # a server down: 5 s, not 60
-                allow_redirects=False,
-                **kwargs,
-            )  # the key is sent only where it was configured
-        except requests.RequestException as e:
-            raise DownloaderError(no_credentials(f"downloader serve is unreachable at {url}: {e}")) from e
-        if r.is_redirect:
-            to = urlparse(urljoin(r.url, r.headers.get("Location", "")))  # http to https, or a base path, shows as such
-            host = f"{to.scheme}://{to.netloc.rpartition('@')[2]}" if to.netloc else ""
-            if host and path and to.path.endswith(path):  # the same route under another address: that address to type
-                raise DownloaderError(
-                    no_credentials(
-                        f"{url} redirects to {host}{to.path[: -len(path)]}: use that address "
-                        "for downloader serve in Settings › Downloader"
-                    )
-                )
-            # another route: no address can be told from it, so none is offered as the one to type
-            raise DownloaderError(
-                no_credentials(
-                    f"{url} redirects to {host + to.path if host else 'another address'}, "
-                    "which is not downloader serve's: check its address in Settings › Downloader"
-                )
-            )
-        if r.status_code == 429:  # a limit set on the key (Downloader 6): waited for, not a lost job
-            err = DownloaderError("downloader serve is busy: its limit of requests for this key is reached")
-            asked = str(r.headers.get("Retry-After") or "60")
-            err.retry_after = (
-                max(1, int(asked)) if asked.isdigit() else 60
-            )  # never 0: callers read that as "no wait asked"
-            raise err
-        if not r.ok:
-            payload, message, service = response_error(r)
-            provider_auth_failed = payload.get("error_code") == "AUTH_FAILED"
-            if (
-                code := str(payload.get("error_code") or "")
-            ) in PASSING:  # after 6.0.0: a network or service hitch (424),
-                message = f"{message.strip()[:480]} ({code})"  # or serve draining before a restart (409)
-            if r.status_code == 401:
-                if provider_auth_failed:
-                    message = f"{message}. Check this service's sign-in/session in Downloader."
-                else:
-                    message = (
-                        "Downloader rejected the internal API key. Check the server API key in Settings › Downloader."
-                    )
-            if (
-                not provider_auth_failed and "requested CDM is not permitted" in message
-            ):  # --cdm, Downloader 6: the operator's opt-in
-                message = (
-                    "Downloader refuses to pick the CDM device named in --cdm: allow it in downstream.yaml "
-                    "with serve: cdm_overrides: true (or a list of devices), then restart Downloader"
-                )
-            if not provider_auth_failed and PROXY_REFUSED.search(message):
-                self.proxy_refused = datetime.now(timezone.utc).isoformat()
-                message = PROXY_HINT
-            owner = f"{service} through Downloader" if service else "Downloader"
-            err = DownloaderError(no_credentials(f"{owner}: HTTP {r.status_code}: {message}"))
-            err.status = r.status_code
-            err.error_code = "AUTH_FAILED" if provider_auth_failed else ""
-            raise err
-        try:
-            return r.json()
-        except ValueError:  # a proxy's login page, or another program at this address
-            raise DownloaderError(
-                no_credentials(f"{url} did not answer like downloader serve (no JSON): is the address right?")
-            ) from None
-
-    def services(self) -> list[dict]:
-        """Tag, URL and help of each service, kept 10 minutes."""
+    def services(self) -> list[dict[str, Any]]:
         fetched, services = self._services
         if not services or time.monotonic() - fetched > 600:
             services = self.cached_get("/api/services")["services"]
             self._services = (time.monotonic(), services)
         return services
 
-    def remote_services(self) -> list[dict]:
-        """The servers of Downloader's remote_services and the services each offers (for --remote), kept
-        10 minutes: their names in /api/config and each one's /api/services?remote= (Downloader after 6.0.0); none when
-        this Downloader cannot tell (unreachable, say), asked again after a minute."""
-        until, servers = self._remote  # until when the answer holds: 0.0 at first, so asked at once whatever the uptime
+    def remote_services(self) -> list[dict[str, Any]]:
+        until, servers = self._remote
         if time.monotonic() >= until:
             servers, keep = [], 600
             try:
                 names = self.config().get("remote_services")
-            except DownloaderError:  # serve still starting after a reboot, say: not kept the full 10 minutes
+            except DownloaderError:
                 names, keep = None, 60
             for name in names if isinstance(names, list) else []:
                 try:
@@ -643,90 +729,171 @@ class Downloader:
                         }
                     )
                 except DownloaderError:
-                    keep = 60  # that server down: the others' options still shown, and it is asked again soon
+                    keep = 60
             self._remote = (time.monotonic() + keep, servers)
         return servers
 
-    def health(self) -> dict:
-        """Its version, and whether a newer one is out."""
+    def health(self) -> dict[str, Any]:
         return self.call("GET", "/api/health")
 
-    def tools(self) -> list[dict]:
-        """The programs Downloader needs (ffmpeg, mkvmerge, shaka-packager…): found or not, and their version."""
+    def tools(self) -> list[dict[str, Any]]:
         return self.call("GET", "/api/env/check")["checks"]
 
-    def jobs(self) -> list[dict]:
+    def jobs(self) -> list[dict[str, Any]]:
         return self.call("GET", "/api/download/jobs")["jobs"]
 
     def restart(self, dashboard_key: str = "") -> None:
-        if self.mode == "remote":
-            raise DownloaderError("A remote downloader serve is restarted where it runs")
-        try:  # after 6.0.0, with serve.dashboard.key: no new work while it checks, never a download cut off by the restart
-            status = self.call("POST", "/api/dashboard/drain", secret=dashboard_key) if dashboard_key else None
-        except DownloaderError:
-            status = None  # 6.0.0, or not running: restarted as before
-        if status:
-            busy = sum(int((status.get("jobs") or {}).get(s) or 0) for s in ("downloading", "queued")) + int(
-                status.get("sessions") or 0
-            )
-            if busy:
-                try:
-                    self.call("DELETE", "/api/dashboard/drain", secret=dashboard_key)
-                except DownloaderError:
-                    pass
-                raise DownloaderError("Downloader is still downloading: restart it once it is done")
-        self.local.restart(str(self.settings.get("downloader_command") or ""))
-        self.configure(
-            self.settings
-        )  # a restarted serve reads downstream.yaml afresh: so does the copy kept 10 minutes
+        """Reload downstream.yaml in-process and refresh caches without restarting a subprocess."""
+        from downstream.downloader.core import config as core_config_module
+        from downstream.downloader.core.api.download_manager import get_download_manager
+        from downstream.downloader.core.api.handlers import reset_remote_pool
+        from downstream.downloader.core.api.session_store import get_session_store
+        from downstream.downloader.core.proxies.proxy import CATALOGUES
 
-    def dashboard(self, dashboard_key: str, what: str = "status", **params) -> dict | None:
-        """/api/dashboard/<what>: its stats, log, remote sessions (after 6.0.0, with serve.dashboard.key);
-        None when it cannot tell."""
+        if self.name or self.mode == "remote":
+            raise DownloaderError("A remote downloader serve is restarted where it runs")
+
+        drain_via_api = False
+        local_drain = False
+        store = get_session_store()
+        try:
+            if dashboard_key:
+                try:
+                    drained = self.call("POST", "/api/dashboard/drain", secret=dashboard_key)
+                except DownloaderError:
+                    drained = None
+                if isinstance(drained, dict):
+                    drain_via_api = True
+                    if (drained.get("jobs") or {}).get("downloading") or drained.get("sessions"):
+                        raise DownloaderError("Downloader is still downloading: restart it once it is done")
+            if not drain_via_api:
+                if hasattr(store, "start_drain"):
+                    store.start_drain()
+                    local_drain = True
+
+            manager = get_download_manager()
+            active_jobs = sum(
+                1
+                for j in manager.list_jobs()
+                if getattr(getattr(j, "status", None), "value", str(getattr(j, "status", "")))
+                in ("downloading", "queued")
+            )
+            active_sessions = len(store.list())
+            if active_jobs or active_sessions:
+                raise DownloaderError("Downloader is still downloading: restart it once it is done")
+
+            from downstream.downloader.core import services as services_module
+
+            cfg_path = core_config_module.get_config_path()
+            reloaded = None
+            if cfg_path and cfg_path.is_file():
+                try:
+                    reloaded = core_config_module.Config.from_yaml(cfg_path)
+                except (Exception, SystemExit) as exc:
+                    raise DownloaderError(f"Could not reload downstream.yaml: {no_credentials(exc)}") from None
+
+            async def _apply_on_loop() -> None:
+                app_state = _get_app_state()
+                if reloaded is not None:
+                    check_topology = app_state.get("_check_reload_topology")
+                    if callable(check_topology):
+                        reasons = check_topology(reloaded)
+                        if reasons:
+                            raise DownloaderError(
+                                "Restart the DownStream server process to apply changes to: " + ", ".join(reasons)
+                            )
+                    core_config_module.config.__dict__.update(reloaded.__dict__)
+                    core_config_module.config_path = cfg_path
+                    core_config_module.config_load_error = None
+                elif cfg_path is None:
+                    core_config_module.config_load_error = None
+                CATALOGUES.clear()
+                reload_serve = app_state.get("_reload_serve_config")
+                if callable(reload_serve):
+                    reload_serve()
+                with suppress(Exception):
+                    reset_remote_pool()
+
+            run_on_server_loop(_apply_on_loop(), timeout=10.0)
+            # Re-discover and reload changed services off the event loop (still drained) so git/import I/O never blocks aiohttp.
+            with services_module.RELOAD_LOCK:
+                from downstream.downloader.core import service_repo
+
+                old_paths = {p.parent.stem: p for p in services_module.SERVICES}
+                old_tags = set(old_paths) | set(services_module.MODULES)
+                old_commits = dict(services_module.LOADED_COMMITS)
+                new_paths_list, new_shadowed = services_module.discover_services()
+                new_paths = {p.parent.stem: p for p in new_paths_list}
+                changed_tags = (old_tags ^ set(new_paths)) | {
+                    t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]
+                }
+                repo_heads: dict[Path, str | None] = {}
+                for tag, path in new_paths.items():
+                    source = path.parent.parent
+                    if (source / ".git").exists():
+                        if source not in repo_heads:
+                            repo_heads[source] = service_repo.head(source)
+                        cur_head = repo_heads[source]
+                        if cur_head and old_commits.get(tag) and cur_head != old_commits[tag]:
+                            changed_tags.add(tag)
+                services_module.SERVICES[:] = new_paths_list
+                services_module.SHADOWED[:] = new_shadowed
+                if changed_tags:
+                    services_module.reload_services(changed_tags)
+            self.started = datetime.now(timezone.utc)
+            self.configure(self.settings)
+        finally:
+            if drain_via_api and dashboard_key:
+                with suppress(DownloaderError):
+                    self.call("DELETE", "/api/dashboard/drain", secret=dashboard_key)
+            if local_drain and hasattr(store, "stop_drain"):
+                with suppress(Exception):
+                    store.stop_drain()
+
+    def dashboard(self, dashboard_key: str, what: str = "status", **params: Any) -> dict[str, Any] | None:
         if not dashboard_key:
             return None
         try:
             return self.call(
                 "GET",
                 f"/api/dashboard/{what}",
-                secret=dashboard_key,
+                secret=dashboard_key or None,
                 params=params or None,
             )
         except DownloaderError:
             return None
 
-    def remote_logins(self) -> list[dict]:
-        """The logins a remote server waits on (an OTP, a PIN) while a listing goes through it (after 6.0.0)."""
+    def remote_logins(self) -> list[dict[str, Any]]:
         return self.call("GET", "/api/remote/logins").get("logins") or []
 
-    def dl_config(self) -> dict:
-        """The `dl:` section of its downstream.yaml (secrets redacted), kept 10 minutes."""
+    def dl_config(self) -> dict[str, Any]:
         dl = self.config().get("dl")
         return dl if isinstance(dl, dict) else {}
 
-    def cdm_config(self) -> dict:
-        """The `cdm:` section of its downstream.yaml: the device each service decrypts with, and the default."""
-        return self.config().get("cdm") or {}
+    def cdm_config(self) -> dict[str, Any]:
+        from downstream.downloader.core.config import config as core_config
 
-    def config(self) -> dict:
-        """Its downstream.yaml (secrets redacted), kept 10 minutes."""
+        cfg_cdm = self.config().get("cdm")
+        if isinstance(cfg_cdm, dict) and cfg_cdm:
+            return cfg_cdm
+        return dict(core_config.cdm or {}) if isinstance(core_config.cdm, dict) else {}
+
+    def config(self) -> dict[str, Any]:
         with self._cache_lock:
-            fetched, config = self._config
+            fetched, cfg = self._config
             down = self._down
         if not fetched or time.monotonic() - fetched > 600:
             payload = self.cached_get("/api/config", cache_404=True)
             if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
                 return {}
-            config = payload["config"]
+            cfg = payload["config"]
             now = time.monotonic()
             with self._cache_lock:
                 if self._down is down:
-                    self._config = (now, config)
-        return config
+                    self._config = (now, cfg)
+        return cfg
 
-    def relayed(self, payload: dict) -> dict:
-        """dl's --remote [--server X] as serve takes it: the server's name in "remote", the one of remote_services
-        when none is named. A download, a search and a listing all go through that server."""
+    def relayed(self, payload: dict[str, Any]) -> dict[str, Any]:
         if payload.get("remote") is not True:
             return payload
         names = self.config().get("remote_services")
@@ -736,42 +903,30 @@ class Downloader:
             raise DownloaderError(
                 "--remote needs --server: name one of remote_services in downstream.yaml"
                 if names
-                else "--remote needs a server in remote_services of downstream.yaml (and Downloader after 6.0.0)"
+                else "--remote needs a server in remote_services of downstream.yaml"
             )
         return {**{k: v for k, v in payload.items() if k != "server"}, "remote": server}
 
-    def download(self, payload: dict) -> str:
+    def download(self, payload: dict[str, Any]) -> str:
         payload = self.relayed(payload)
         if not payload.get("remote"):
-            # A service that failed to import is in serve's load_errors (Downloader after 5.4.0; none before): told
-            # now, not once the job fails. Asked afresh each time, not the cached list: serve may have restarted.
             catalogue = self.call("GET", "/api/services")
             tag = str(payload.get("service") or "")
             for error in catalogue.get("load_errors") or []:
                 if isinstance(error, str) and error.partition(":")[0].casefold() == tag.casefold():
-                    # its own words stay out: the error may quote a secret; a missing module is safe to name
                     if module := re.search(r"No module named '([A-Za-z0-9_.]+)'", error):
                         raise DownloaderError(
-                            f"{tag} did not load in downloader serve: the Python module {module[1]} is missing "
-                            "on the machine where it runs. Its startup log has more details"
+                            f"{tag} did not load in DownStream: the Python module {module[1]} is missing. "
+                            "Check the startup log for details."
                         )
-                    raise DownloaderError(f"{tag} did not load in downloader serve: its startup log says why")
+                    raise DownloaderError(f"{tag} did not load in DownStream: check the startup log for details.")
         return self.call("POST", "/api/download", json=payload)["job_id"]
 
-    def job(self, job_id: str) -> dict:
+    def job(self, job_id: str) -> dict[str, Any]:
         return self.call("GET", f"/api/download/jobs/{job_id}")
 
     def cancel(self, job_id: str) -> None:
         self.call("DELETE", f"/api/download/jobs/{job_id}")
 
     def close(self) -> None:
-        self.local.close()
-
-
-if __name__ == "__main__":  # python -m downstream.web.backend [command]: start a local serve and list its services
-    u = Downloader(Path(os.environ.get("TMPDIR", "/tmp")))  # nosec B108 - CLI dev entry point default
-    u.configure({"downloader_command": sys.argv[1] if len(sys.argv) > 1 else ""})
-    try:
-        print(sorted(s["tag"] for s in u.services()))
-    finally:
-        u.close()
+        return None

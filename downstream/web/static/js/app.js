@@ -193,7 +193,7 @@ export function save(config, unit, edits) {
     if (tvdb) (body.series ??= {})[tvdb] = value;
     else body[section] = value;
   }
-  return api('/api/config', body, 'PUT');
+  return api('/api/ui/config', body, 'PUT');
 }
 
 /* ---------- Views ---------- */

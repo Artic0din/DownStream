@@ -6,7 +6,6 @@ import json
 import threading
 import types
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
 
 import pytest
 import responses
@@ -1134,28 +1133,29 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
     )
     monkeypatch.setattr(sync, "notify", lambda *a, **k: True)
     monkeypatch.setattr(sync, "slot_active", {})
-    responses.add(
-        responses.GET,
-        "http://serve:8888/api/services",
-        json={
-            "services": [
-                {"tag": "RTLP", "cli_params": []},
-                {"tag": "MLT", "cli_params": []},
-            ]
-        },
-    )
-    responses.add(
-        responses.GET,
-        "http://serve:8888/api/config",
-        json={"config": {"dl": {"profile": "yaml"}}},
-    )
-    responses.add(
-        responses.POST,
-        "http://serve:8888/api/search",
-        json={"results": [{"title": "Show", "id": "show-1"}]},
-    )
-    responses.add(responses.POST, "http://serve:8888/api/list-titles", json={"titles": TITLES})
-    responses.add(responses.POST, "http://serve:8888/api/list-tracks", json=TRACKS)
+    recorded: list[tuple[str, str, dict | None]] = []
+
+    def fake_call(method, path, **kwargs):
+        body = kwargs.get("json")
+        recorded.append((method, path, body))
+        if (method, path) == ("GET", "/api/services"):
+            return {
+                "services": [
+                    {"tag": "RTLP", "cli_params": []},
+                    {"tag": "MLT", "cli_params": []},
+                ]
+            }
+        if (method, path) == ("GET", "/api/config"):
+            return {"config": {"dl": {"profile": "yaml"}}}
+        if (method, path) == ("POST", "/api/search"):
+            return {"results": [{"title": "Show", "id": "show-1"}]}
+        if (method, path) == ("POST", "/api/list-titles"):
+            return {"titles": TITLES}
+        if (method, path) == ("POST", "/api/list-tracks"):
+            return TRACKS
+        raise AssertionError(f"Unexpected call: {method} {path}")
+
+    monkeypatch.setattr(sync.DOWNLOADER, "call", fake_call)
 
     done = check.run_check(NOW)
 
@@ -1163,7 +1163,7 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
         "RTLP": True,
         "MLT": True,
     }
-    asked = {(call.request.method, urlparse(call.request.url).path) for call in responses.calls}
+    asked = {(method, path) for method, path, _ in recorded}
     assert asked == {
         ("GET", "/api/services"),
         ("GET", "/api/config"),
@@ -1174,6 +1174,4 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
     assert not [
         path for _, path in asked if path.startswith(("/api/session", "/api/download", "/api/remote", "/api/cdm"))
     ]
-    assert all(
-        json.loads(call.request.body)["profile"] == "yaml" for call in responses.calls if call.request.method == "POST"
-    )
+    assert all(body["profile"] == "yaml" for method, _, body in recorded if method == "POST")

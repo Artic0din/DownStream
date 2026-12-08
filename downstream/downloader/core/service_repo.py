@@ -180,6 +180,8 @@ def refresh_repo(spec: str) -> tuple[Path | None, list[str]]:
 
 
 def head(dest: Path) -> str | None:
+    if not binaries.Git:
+        return None
     r = subprocess.run([str(binaries.Git), "-C", str(dest), "rev-parse", "HEAD"], capture_output=True)  # nosec B603
     return r.stdout.decode(errors="ignore").strip() if r.returncode == 0 else None
 

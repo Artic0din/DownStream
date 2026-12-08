@@ -935,7 +935,7 @@ def save_config(page: Page, url: str, units: dict):
             body["series"].pop(key, None)
         else:
             body["series"][key] = value
-    return page.request.put(f"{url}/api/config", data=body, headers=HEADERS)
+    return page.request.put(f"{url}/api/ui/config", data=body, headers=HEADERS)
 
 
 def assert_accessible(page: Page) -> None:

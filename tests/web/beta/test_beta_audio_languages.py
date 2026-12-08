@@ -126,7 +126,7 @@ def test_audio_refusals_are_the_servers_words(downstream, tmp_path, screen):
     expect(alert.get_by_role("button", name="Reload")).to_have_count(0)
     screen.evaluate("Promise.all(document.getAnimations().map(a => a.finished))")  # Save's colour, back from busy
     assert_accessible(screen)
-    answer(screen, "config", STALE, 409, "PUT")
+    answer(screen, "ui/config", STALE, 409, "PUT")
     box(screen, "Accepted").fill("en")
     expect(alert).to_have_count(0)  # an edit takes the refusal back
     screen.get_by_role("button", name="Save").click()
@@ -194,7 +194,7 @@ def test_audio_finds_the_library_and_picks_its_folders(downstream, tmp_path, scr
 
 
 def test_audio_that_cannot_load_says_why(downstream, tmp_path, screen):
-    answer(screen, "config", "Could not read config.yaml", 503)
+    answer(screen, "ui/config", "Could not read config.yaml", 503)
     open_at(downstream, tmp_path, screen, "settings/audio")
     expect(screen.get_by_role("heading", name="Can’t Load Audio")).to_be_visible()
     expect(on_screen(screen, "Could not read config.yaml")).to_be_visible()
@@ -206,7 +206,7 @@ def test_languages_before_a_check_and_without_settings(downstream, tmp_path, scr
     expect(screen.get_by_role("heading", name="No Languages Set")).to_be_visible()
     expect(screen.get_by_role("link", name="Open Audio")).to_have_attribute("href", "#/settings/audio")
     assert_accessible(screen)
-    answer(screen, "config", {"config": {"settings": AUDIO, "series": {}}})
+    answer(screen, "ui/config", {"config": {"settings": AUDIO, "series": {}}})
     answer(screen, "languages", scan())
     screen.reload()
     expect(screen.get_by_role("heading", name="Every File Has Its Audio")).to_be_visible()
@@ -258,7 +258,7 @@ def test_a_download_refused_and_a_question_no_longer_waiting(downstream, tmp_pat
         "waiting": False,
     }
     answer(screen, "languages", scan(items=[item]))
-    answer(screen, "download", BUSY, 429, "POST")
+    answer(screen, "ui/download", BUSY, 429, "POST")
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
     ask_audio(1004)  # not watched for French: the server takes no answer to it
     screen.reload()

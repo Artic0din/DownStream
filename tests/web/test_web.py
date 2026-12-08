@@ -80,17 +80,17 @@ def test_a_local_downloader_that_cannot_start_is_down_and_the_other_states_still
 
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
-    command = tmp_path / ".venv" / "bin" / "downloader"
-    command.parent.mkdir(parents=True)
-    command.write_text(f"#!{tmp_path}/no-such-python\n")  # its Python is gone
-    command.chmod(0o755)
-    web.DOWNLOADER.configure({"downloader_mode": "local", "downloader_command": str(command)})
+    monkeypatch.setattr(
+        web.DOWNLOADER,
+        "health",
+        lambda: (_ for _ in ()).throw(web.DownloaderError("engine unavailable")),
+    )
     monkeypatch.setattr(web, "sonarr_health", lambda: {"ok": True, "version": "4.0"})
 
     web.check_health()
 
     assert web.health["downloader"]["ok"] is False
-    assert "no-such-python" in web.health["downloader"]["error"]
+    assert "engine unavailable" in web.health["downloader"]["error"]
     assert web.health["sonarr"]["ok"] is True
 
 
@@ -161,49 +161,6 @@ def test_testing_a_local_downloader_command_leaves_the_shared_connection_alone(t
     assert web.DOWNLOADER.settings == saved
 
 
-class Serve:
-    """A stand-in for a local downloader serve's process: running until stopped."""
-
-    returncode = None
-
-    def poll(self):
-        return self.returncode
-
-    def terminate(self):
-        self.returncode = -15
-
-    def kill(self):
-        self.returncode = -9
-
-    def wait(self, timeout=None):
-        return self.returncode
-
-
-def local_serves(tmp_path, monkeypatch, health):
-    """The app with a local serve whose processes are stand-ins, listed as they are started."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.backend as backend
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    serves = []
-    monkeypatch.setattr(backend, "downloader_python", lambda command: (sys.executable, tmp_path))
-    monkeypatch.setattr(
-        backend.subprocess,
-        "Popen",
-        lambda *args, **kwargs: serves.append(Serve()) or serves[-1],
-    )
-    monkeypatch.setattr(backend.requests, "get", health)
-    web.DOWNLOADER.configure({"downloader_mode": "local", "downloader_command": "downloader"})
-    return web, serves
-
-
-def answering(url, **kwargs):
-    return SimpleNamespace(status_code=200)
-
-
 def shut_down(web):
     """The app's cleanup of its Downloader, as aiohttp runs it when the server stops."""
 
@@ -213,79 +170,6 @@ def shut_down(web):
         await anext(hook, None)
 
     asyncio.run(go())
-
-
-def test_no_local_serve_is_started_after_shutdown_stopped_it(tmp_path, monkeypatch):
-    # #341: a background thread that reached Downloader after shutdown started a serve that nothing stopped
-    web, serves = local_serves(tmp_path, monkeypatch, answering)
-    web.DOWNLOADER.endpoint()
-    shut_down(web)
-    for later in (web.DOWNLOADER.endpoint, web.DOWNLOADER.restart):
-        with pytest.raises(web.DownloaderError):
-            later()
-    web.DOWNLOADER.configure(web.DOWNLOADER.settings)  # a save of the settings after it
-    with pytest.raises(web.DownloaderError):
-        web.DOWNLOADER.endpoint()
-    assert [s.poll() is None for s in serves] == [False]  # the one serve stopped, and no other started
-    web.DOWNLOADER.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://backend:8786",
-            "downloader_api_key": "k",
-        }
-    )
-    assert web.DOWNLOADER.endpoint() == (
-        "http://backend:8786",
-        "k",
-    )  # a remote serve is reached as before
-
-
-@pytest.mark.parametrize("asked_while", ["creating the process", "waiting for serve to answer"])
-def test_shutdown_during_a_local_serve_start_leaves_no_serve_running(tmp_path, monkeypatch, asked_while):
-    import downstream.web.backend as backend
-
-    reached, asked = threading.Event(), threading.Event()
-
-    def loading(url, **kwargs):  # Downloader loads every service before it answers
-        reached.set()
-        raise backend.requests.ConnectionError("not answering yet")
-
-    web, serves = local_serves(tmp_path, monkeypatch, loading)
-    spawn = backend.subprocess.Popen
-
-    def popen(*args, **kwargs):
-        if asked_while == "creating the process":
-            reached.set()
-            asked.wait(5)
-        return spawn(*args, **kwargs)
-
-    monkeypatch.setattr(backend.subprocess, "Popen", popen)
-    failed = []
-
-    def background_call():
-        try:
-            web.DOWNLOADER.endpoint()
-        except Exception as e:
-            failed.append(e)
-
-    caller = threading.Thread(target=background_call, daemon=True)
-    caller.start()
-    assert reached.wait(5)
-    threading.Timer(0.2, asked.set).start()
-    shut_down(web)
-    caller.join(10)
-    assert not caller.is_alive()  # the start gave up, instead of waiting for a serve after the shutdown
-    assert [type(e) for e in failed] == [web.DownloaderError]
-    assert serves and all(s.poll() is not None for s in serves)  # no serve left running
-
-
-def test_before_shutdown_a_restart_or_a_dead_serve_still_starts_a_serve(tmp_path, monkeypatch):
-    web, serves = local_serves(tmp_path, monkeypatch, answering)
-    web.DOWNLOADER.endpoint()
-    web.DOWNLOADER.restart()  # Settings' restart
-    serves[-1].terminate()  # serve died
-    web.DOWNLOADER.endpoint()
-    assert [s.poll() is None for s in serves] == [False, False, True]
 
 
 def test_service_sites_come_from_url_and_help_and_survive_odd_urls(tmp_path, monkeypatch):
@@ -5052,7 +4936,7 @@ def test_saving_the_config_as_the_page_got_it_changes_nothing_and_leaks_no_secre
             ):  # the first Save fills in the defaults a hand-made file lacks; the second must change nothing
                 public = web.public_config(web.read_config())  # as /api/state gives it, every part sent back
                 reply = await client.put(
-                    "/api/config",
+                    "/api/ui/config",
                     json={
                         **public,
                         "changed": list(public["versions"]),
@@ -5286,17 +5170,6 @@ def test_paths_must_be_full_an_environment_key_never_follows_a_new_url_and_the_e
     )
     assert refused({"sonarr_url": "http://evil.example"})  # the key from the environment belongs to http://sonarr:8989
     assert not refused({"sonarr_url": "http://sonarr:8989"})
-    from downstream.web.backend import Downloader, DownloaderError
-
-    u = Downloader(tmp_path)
-    u.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://downloader:8786",
-            "downloader_api_key": "change-me-to-a-long-random-string",
-        }
-    )
-    assert _raises(u.endpoint, DownloaderError)
 
 
 def _raises(call, kind=Exception) -> bool:
@@ -5518,13 +5391,13 @@ def test_a_retry_asks_the_service_what_its_attempt_asked(tmp_path, monkeypatch):
             for ids in ([70], [71]):
                 assert (
                     await browser.post(
-                        "/api/download",
+                        "/api/ui/download",
                         json={"episodeIds": ids, "retry": True},
                         headers=page,
                     )
                 ).status == 200
             # a download asked anew, not a retry, uses the series' numbering
-            assert (await browser.post("/api/download", json={"episodeIds": [70]}, headers=page)).status == 200
+            assert (await browser.post("/api/ui/download", json={"episodeIds": [70]}, headers=page)).status == 200
 
     asyncio.run(go())
     assert asked == [([70], by_title), ([71], None), ([70], None)]
@@ -5571,7 +5444,7 @@ def test_a_retry_with_options_downloads_with_them_this_once(tmp_path, monkeypatc
             page = {"X-DownStream": "1"}
             await browser.post("/api/login", json={"password": "password1"}, headers=page)
             ok = await browser.post(
-                "/api/download",
+                "/api/ui/download",
                 headers=page,
                 json={
                     "episodeIds": [70],
@@ -5583,14 +5456,14 @@ def test_a_retry_with_options_downloads_with_them_this_once(tmp_path, monkeypatc
             )
             assert ok.status == 200
             bad = await browser.post(
-                "/api/download",
+                "/api/ui/download",
                 headers=page,
                 json={"episodeIds": [70], "retry": True, "options": {"--nope": True}},
             )
             assert bad.status == 400
             assert (
                 await browser.post(
-                    "/api/download",
+                    "/api/ui/download",
                     json={"episodeIds": [70], "retry": True},
                     headers=page,
                 )
@@ -6897,7 +6770,8 @@ def test_the_settings_are_backed_up_and_restored_but_never_the_password(tmp_path
             assert (
                 "auth" not in data
                 and "scrypt" not in saved["text"]
-                and data["settings"]["sonarr_api_key"] == "sonarr-secret"
+                and "sonarr_api_key" not in data["settings"]
+                and "sonarr-secret" not in saved["text"]
             )
             data["series"] = {222: {"service": "MAX", "title": "https://max/b"}}
             bad = [
@@ -6927,6 +6801,7 @@ def test_the_settings_are_backed_up_and_restored_but_never_the_password(tmp_path
     assert wrong == 403 and bad == [400] * 5 and status == 200 and body == {"series": 1}
     config = web.read_config()
     assert list(config["series"]) == [222] and config["auth"] == auth  # restored, the password and session kept
+    assert config["settings"]["sonarr_api_key"] == "sonarr-secret"  # excluded local secret preserved across restore
     assert "111" in (tmp_path / "config-before-restore.yaml").read_text()  # what it replaced, kept aside
 
 
@@ -6952,7 +6827,7 @@ def test_a_restore_refuses_what_a_save_would_refuse(tmp_path, monkeypatch):
     h = {"X-DownStream": "1"}
     before = (tmp_path / "config.yaml").read_text()
     bad = [
-        {"settings": {"backends": [{"url": "http://serve2:8786"}]}},
+        {"settings": {"history_days": 0}},
         {"settings": {"sonarrs": [{"url": "http://sonarr2:8989"}]}},
         {"series": {1: {"service": "NF", "title": "https://nf/show", "release_day": 5}}},
     ]
@@ -6971,7 +6846,9 @@ def test_a_restore_refuses_what_a_save_would_refuse(tmp_path, monkeypatch):
 
     answers = asyncio.run(go())
     assert [status for status, _ in answers] == [400] * 3, answers
-    assert "name" in answers[0][1].lower() and "name" in answers[1][1].lower() and "release day" in answers[2][1]
+    assert (
+        "history_days" in answers[0][1].lower() and "name" in answers[1][1].lower() and "release day" in answers[2][1]
+    )
     assert (tmp_path / "config.yaml").read_text() == before  # nothing written: the app still starts
 
 
@@ -13829,16 +13706,27 @@ def test_a_cdm_action_makes_the_next_download_read_downloaders_config_again(tmp_
         "cdm_paths",
         lambda: (tmp_path / "downstream.yaml", tmp_path / "WVDs", tmp_path / "PRDs"),
     )
-    web.DOWNLOADER.configure({"downloader_url": "http://backend:8786", "downloader_api_key": "test-api-secret"})
-    config = responses.get("http://backend:8786/api/config", json={"config": {"cdm": {}}})
+    config_calls = []
+
+    def fake_call(method, path, **kwargs):
+        if (method, path) == ("GET", "/api/config"):
+            config_calls.append(path)
+            return {"config": {"cdm": {}}}
+        if (method, path) == ("GET", "/api/services"):
+            return {"services": []}
+        if (method, path) == ("GET", "/api/health"):
+            return {"status": "ok"}
+        raise AssertionError(f"Unexpected call: {method} {path}")
+
+    monkeypatch.setattr(web.DOWNLOADER, "call", fake_call)
     assert web.DOWNLOADER.cdm_config() == {} and web.DOWNLOADER.cdm_config() == {}
-    assert config.call_count == 1  # kept
+    assert len(config_calls) == 1  # kept
 
     cdm_routes_payload = web.cdm_routes_payload
 
     def read_config():
         assert web.DOWNLOADER.cdm_config() == {}
-        assert config.call_count == 2
+        assert len(config_calls) == 2
         return {}
 
     def read_routes(state, *, include_map):
@@ -13856,7 +13744,7 @@ def test_a_cdm_action_makes_the_next_download_read_downloaders_config_again(tmp_
 
     assert asyncio.run(go()) == 200
     web.DOWNLOADER.cdm_config()
-    assert config.call_count == 2  # asked again
+    assert len(config_calls) == 2  # asked again
 
 
 def test_sonarr_reads_wait_as_long_as_a_busy_sonarr_answers(tmp_path, monkeypatch):
@@ -16177,7 +16065,7 @@ def test_a_post_without_the_x_downloader_header_is_refused_before_it_runs(tmp_pa
     web = reloaded_web(tmp_path, monkeypatch)
     ran = []
     monkeypatch.setattr(web.sonarr_sync, "import_leftover", lambda folder: ran.append(folder))
-    assert web.same_origin_only in web.app._middlewares  # the real app runs it, not only this test
+    assert web.same_origin_only in web.app["_ui_middlewares"]  # the real app runs it, not only this test
     web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
 
     async def go():
@@ -17200,7 +17088,7 @@ def test_signing_in_through_a_proxy_is_changed_with_the_password_only(tmp_path, 
                     "base": {"settings": public["versions"]["settings"]},
                     **extra,
                 }
-                reply = await client.put("/api/config", json=body, headers=page)
+                reply = await client.put("/api/ui/config", json=body, headers=page)
                 return reply.status, await reply.text()
 
             backdoor = {
@@ -17250,7 +17138,7 @@ def test_a_proxy_address_written_by_hand_does_not_need_the_password_for_other_ch
                 "changed": ["settings"],
                 "base": {"settings": public["versions"]["settings"]},
             }
-            reply = await client.put("/api/config", json=body, headers=page)
+            reply = await client.put("/api/ui/config", json=body, headers=page)
             return reply.status, await reply.text()
 
     status, text = asyncio.run(go())
@@ -17306,7 +17194,7 @@ def test_a_proxy_list_that_trusted_no_one_stays_so_through_an_unrelated_save(tmp
                 "changed": ["settings"],
                 "base": {"settings": public["versions"]["settings"]},
             }
-            reply = await client.put("/api/config", json=body, headers=page)
+            reply = await client.put("/api/ui/config", json=body, headers=page)
             return reply.status, await reply.text()
 
     status, text = asyncio.run(go())
@@ -18944,11 +18832,11 @@ def test_activity_retry_refuses_overlap_with_another_active_job(tmp_path, monkey
     monkeypatch.setattr(web, "run_sync", worker)
     monkeypatch.setattr(sync, "reserve_start", reserve)
     app = web.web.Application()
-    app.router.add_post("/api/download", web.download)
+    app.router.add_post("/api/ui/download", web.download)
 
     async def retry():
         async with TestClient(TestServer(app)) as client:
-            response = await client.post("/api/download", json={"episodeIds": [1], "batch": batch, "retry": True})
+            response = await client.post("/api/ui/download", json={"episodeIds": [1], "batch": batch, "retry": True})
             assert response.status == 409
             assert response.headers["X-Admission-Code"] == code
             assert other in await response.text()
@@ -22255,11 +22143,11 @@ def test_the_saved_config_answers_while_sonarr_is_down(tmp_path, monkeypatch):
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
-            denied = (await client.get("/api/config")).status
+            denied = (await client.get("/api/ui/config")).status
             await client.post("/api/login", json={"password": "password1"}, headers=page)
             state, config = (
                 await client.get("/api/state"),
-                await client.get("/api/config"),
+                await client.get("/api/ui/config"),
             )
             return denied, state.status, config.status, await config.text()
 
@@ -22302,7 +22190,7 @@ def test_an_unreadable_backups_folder_leaves_the_saved_config_readable(tmp_path,
     async def go():
         async with TestClient(TestServer(web.app)) as client:
             await client.post("/api/login", json={"password": "password1"}, headers=page)
-            config = await client.get("/api/config")
+            config = await client.get("/api/ui/config")
             return config.status, await config.json()
 
     status, answer = asyncio.run(go())
@@ -22346,9 +22234,16 @@ def test_the_services_in_use_are_listed_without_a_cookies_folder(tmp_path, monke
             },
         }
     )
-    monkeypatch.setitem(web.DOWNLOADER.settings, "downloader_mode", "remote")
-    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "cookies_dir", "")
-    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "downloader_config_dir", "")
+    monkeypatch.setattr(
+        web,
+        "cookies_folder",
+        lambda: (_ for _ in ()).throw(
+            web.DownloaderError(
+                "DownStream cannot see Downloader's Cookies folder: mount it and set its path "
+                "in Settings › Downloader (COOKIES_DIR with Docker)"
+            )
+        ),
+    )
     answer = json.loads(asyncio.run(web.list_cookies(None)).text)
     assert answer["used"] == ["ATVP", "STAN"]
     assert answer["folder"] is None and answer["error"].startswith("DownStream cannot see Downloader's Cookies folder")

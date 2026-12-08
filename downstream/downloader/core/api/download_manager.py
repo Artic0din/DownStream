@@ -1009,8 +1009,11 @@ def get_download_manager() -> DownloadQueueManager:
 
 async def shutdown_download_manager(_app: object) -> None:
     """Stop the download manager at serve shutdown, when this process made one."""
+    global download_manager
     if download_manager is not None:
-        await download_manager.shutdown()
+        mgr = download_manager
+        download_manager = None
+        await mgr.shutdown()
 
 
 def busy_services() -> set[str]:
