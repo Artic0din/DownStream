@@ -4,11 +4,12 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-JS_DIR = ROOT / "downstream" / "web" / "web" / "static" / "js"
+JS_DIR = ROOT / "downstream" / "web" / "static" / "js"
 FORBIDDEN_SINKS = re.compile(r"\b(?:document\.write|eval\s*\(|new\s+Function\s*\()")
 
 
 def test_no_eval_or_document_write_sinks():
+    assert JS_DIR.is_dir(), f"Missing JS directory: {JS_DIR}"
     violations: list[str] = []
     for path in sorted(JS_DIR.glob("*.js")):
         text = path.read_text(encoding="utf8")

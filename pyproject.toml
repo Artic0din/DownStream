@@ -178,7 +178,6 @@ ignore = ["UP042"]
 "tests/web/**" = ["E401", "E402", "E731", "E741", "B007", "B011", "B023", "B904", "B905", "UP"]
 "downstream/services/**" = ["UP"]
 "tests/services/**" = ["UP"]
-"demo/**" = ["E401", "E402", "E731", "E741", "B007", "B011", "B023", "B904", "B905", "UP"]
 "tools/corpus-capture.py" = ["E401", "B023"]
 
 [tool.mypy]
