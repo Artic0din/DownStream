@@ -108,6 +108,20 @@ def _agents_check_commands() -> list[str]:
 def test_agents_check_commands_run_in_both_ci_workflows():
     agents_cmds = _agents_check_commands()
     assert agents_cmds, "AGENTS.md ## Checks must list at least one fenced check command"
+    # CI-only setup/artifact steps and the second TZ=UTC reverse-order full-suite pass
+    # (which compares baseline_plugin JSON artifacts across Melbourne vs UTC) are omitted
+    # from AGENTS.md ## Checks so local checks stay single-pass.
+    ci_only_prefixes = (
+        "uv sync ",
+        "uv run python -c ",
+        "uv run --group test playwright install",
+        "uv run python tools/ci/check_baseline_parity.py",
+    )
+    reverse_order_unit_cmd = (
+        "uv run pytest -c pyproject.toml -n auto --dist loadfile "
+        "tests/services tests/web tests/downloader "
+        '--ignore=tests/web/beta -m "not live and not slow and not process" -q'
+    )
     for workflow in (GITHUB_CI, FORGEJO_CI):
         ci_cmds = [
             cmd.replace(" -p tools.ci.baseline_plugin", "")
@@ -115,5 +129,10 @@ def test_agents_check_commands_run_in_both_ci_workflows():
             for cmd in _job_uv_commands(workflow, job_name)
         ]
         rel = workflow.relative_to(ROOT).as_posix()
+        expected_local = [
+            cmd for cmd in ci_cmds if not cmd.startswith(ci_only_prefixes) and cmd != reverse_order_unit_cmd
+        ]
         for cmd in agents_cmds:
-            assert cmd in ci_cmds, f"{rel} missing check from AGENTS.md: {cmd!r}"
+            assert cmd in expected_local, f"{rel} missing local check from AGENTS.md (or check is CI-only): {cmd!r}"
+        for cmd in expected_local:
+            assert cmd in agents_cmds, f"AGENTS.md ## Checks missing local CI check from {rel}: {cmd!r}"

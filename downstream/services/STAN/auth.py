@@ -52,7 +52,7 @@ from .session import REQUEST_TIMEOUT_SECONDS, RenewalDeferred
 
 
 # The Android TV device profile the pairing bootstrap presents, mirroring
-# the official TV app's DeviceSpec (reference/stan-androidtv-contract.md).
+# the official Stan Android TV 5.24.0 app's DeviceSpec.
 # The video codec is variant-specific and is added per request.
 TV_DEVICE = {
     "appName": "Stan-AndroidTV",
