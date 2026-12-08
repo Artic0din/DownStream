@@ -30,6 +30,7 @@ from downstream.downloader.core.engine.types import (
 )
 from downstream.downloader.core.proxies.proxy import CATALOGUES
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.server_runtime import apply_standalone_config_reload
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.utils.redact import redact_secrets
 
@@ -256,28 +257,35 @@ class EmbeddedSystem:
                             ) from None
 
                     if reloaded is not None:
-                        if callable(self._runtime.check_reload_topology):
-                            reasons = self._runtime.check_reload_topology(reloaded)
-                            if reasons:
+                        server_runtime = self._runtime.server_runtime
+                        if server_runtime is not None:
+                            outcome = server_runtime.apply_config_reload(reloaded, config_path=cfg_path)
+                        else:
+                            outcome = apply_standalone_config_reload(reloaded, config_path=cfg_path)
+                        if not outcome.applied:
+                            if outcome.restart_required:
                                 raise EngineError(
                                     APIErrorCode.CONFLICT,
-                                    "Restart the DownStream server process to apply changes to: " + ", ".join(reasons),
-                                    details={"restart_required": list(reasons)},
+                                    "Restart the DownStream server process to apply changes to: "
+                                    + ", ".join(outcome.restart_required),
+                                    details={"restart_required": list(outcome.restart_required)},
                                 )
-                        core_config_module.config.__dict__.update(reloaded.__dict__)
-                        core_config_module.config_path = cfg_path
-                        core_config_module.config_load_error = None
-                    elif cfg_path is None:
-                        core_config_module.config_load_error = None
+                            raise EngineError(
+                                APIErrorCode.INVALID_INPUT,
+                                f"Could not reload downstream.yaml: {redact_secrets(outcome.error or 'Invalid serve configuration')}",
+                            )
+                    else:
+                        if cfg_path is None:
+                            core_config_module.config_load_error = None
+                        CATALOGUES.clear()
+                        if self._runtime.server_runtime is not None:
+                            self._runtime.server_runtime.sync_live_serve_config()
+                        invalidate_internal_policy()
+                        with suppress(Exception):
+                            handlers.reset_remote_pool()
 
-                    CATALOGUES.clear()
-                    if callable(self._runtime.reload_serve_config):
-                        self._runtime.reload_serve_config()
-                    invalidate_internal_policy()
                     self._runtime.invalidate_relay_cache()
                     self._runtime.proxy_refused = ""
-                    with suppress(Exception):
-                        handlers.reset_remote_pool()
 
                     def _reload_services_off_loop() -> tuple[str, ...]:
                         with services_module.RELOAD_LOCK:

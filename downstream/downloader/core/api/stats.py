@@ -112,12 +112,12 @@ class ServerStats:
             counter[entry.label] += entry.requests
         return counter
 
-    def check_rate_limit(self, key: str) -> int | None:
+    def check_rate_limit(self, key: str, serve: dict[str, Any] | None = None) -> int | None:
         """Seconds to wait when ``key`` is over its hourly limit, else None after counting the request.
 
         A fixed window, not a sliding one: cheap, and an operator cap does not need the precision.
         """
-        limit = KeyPolicy.of(key).rate_limit
+        limit = KeyPolicy.of(key, serve).rate_limit
         if limit is None:
             return None
         entry = self.key_stats(key)
@@ -130,9 +130,9 @@ class ServerStats:
         entry.window_used += 1
         return None
 
-    def rate_limit_headers(self, key: str) -> dict[str, str]:
+    def rate_limit_headers(self, key: str, serve: dict[str, Any] | None = None) -> dict[str, str]:
         """The ``X-RateLimit-*`` headers for ``key``'s current window; none for an API key with no limit."""
-        limit = KeyPolicy.of(key).rate_limit
+        limit = KeyPolicy.of(key, serve).rate_limit
         if limit is None:
             return {}
         entry = self.key_stats(key)
