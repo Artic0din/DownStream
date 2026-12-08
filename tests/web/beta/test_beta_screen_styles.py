@@ -3,9 +3,11 @@ leaving switches it off, and one that can't load is the screen's Can't Load. No 
 browser is handed a stand-in module and stylesheet for Catch-Up."""
 
 import re
+from pathlib import Path
 
 from playwright.sync_api import Page, Route, expect
 
+import downstream.web
 from beta_harness import configured
 
 MARK = "rgb(1, 2, 3)"  # the stand-in stylesheet's colour
@@ -145,3 +147,17 @@ def test_signing_out_from_a_screen_switches_its_stylesheet_off(downstream, tmp_p
     screen.get_by_role("button", name="Sign Out").click()
     expect(screen.get_by_label("Password")).to_be_visible()
     assert probe_colour(screen) != MARK
+
+
+def test_every_route_declares_an_existing_screen_stylesheet():
+    static = Path(downstream.web.__file__).parent / "static"
+    block = (static / "js" / "app.js").read_text(encoding="utf8").split("const ROUTES = [", 1)[1].split("\n];", 1)[0]
+    entries = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("//")]
+    assert entries, "no routes parsed from app.js"
+    route_re = re.compile(r"^\[/(?:\\.|[^/\\])+/, (['\"])([^'\"]+)\1, (['\"])([^'\"]+)\3(?:, (['\"])([^'\"]+)\5)?\],$")
+    for entry in entries:
+        match = route_re.fullmatch(entry)
+        assert match, f"unparsed route entry in app.js: {entry}"
+        label, module, style = match.group(2), match.group(4), match.group(6)
+        assert style, f"{label} ({module}) must declare a screen stylesheet"
+        assert (static / "css" / style).is_file(), f"missing stylesheet css/{style} for {label}"

@@ -1,0 +1,37 @@
+/* Series (#451): the library search box and poster shelf. */
+.search { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px; border-radius: 999px; background: var(--control-2); color: var(--label-2); }
+.search .ic { width: 18px; height: 18px; } .search input { flex: 1; min-width: 0; height: 100%; border: 0; background: none; color: var(--label); font: inherit; appearance: none; }
+.search input::placeholder { color: var(--label-2); opacity: 1; } .search input::-webkit-search-cancel-button { display: none; }
+.app .search input:focus-visible { outline: 0; box-shadow: none; }
+.search:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; box-shadow: 0 0 0 6px var(--focus-halo); } #series-box { margin-bottom: var(--s4); }
+/* A poster, its missing count and its one status: a flag on it, or a line under it */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(104px, 40%), 1fr)); gap: var(--s5) var(--s3); }
+.tile { display: grid; align-content: start; gap: 6px; min-width: 0; border-radius: var(--r-poster); } .tile .name { margin-top: 2px; font: 600 var(--t-foot)/1.25 var(--font); }
+.tile .sub { margin-top: -4px; font-size: var(--t-cap); color: var(--label-2); } .tile:focus-visible { outline-offset: 4px; }
+.poster { position: relative; aspect-ratio: 2 / 3; border-radius: var(--r-poster); overflow: hidden; background: var(--surface-2);
+  transition: scale var(--d1) var(--ease), box-shadow var(--d2) var(--ease); }
+.poster.sk { width: auto; height: auto; } .grid .sk + .sk { width: 70%; margin-top: 10px; }
+.poster img { width: 100%; height: 100%; object-fit: cover; }
+.poster::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
+.tile:active .poster { scale: 0.96; }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) { .tile:hover .poster { scale: 1.03; box-shadow: 0 12px 28px oklch(0 0 0 / 0.22); } }
+.poster.type { color-scheme: dark; display: flex; flex-direction: column; justify-content: space-between; padding: 12px 12px 14px; color: var(--label); }
+.poster.type .k { font: 600 10px/1.3 var(--font); letter-spacing: 0.08em; text-transform: uppercase; color: var(--label-2); }
+.poster.type:has(.count) .k { padding-right: calc(4px + var(--cw, 1) * 10px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.poster.type .pt { font: 700 var(--t-sub)/1.15 var(--font); text-wrap: balance; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6;
+  overflow: hidden; }
+.poster.type .pt::before { content: ""; display: block; width: 20px; height: 2px; margin-bottom: 10px; background: currentColor; } .poster.type:has(.flag) .pt { margin-bottom: 30px; }
+.count, .flag.neutral { background: oklch(0.16 0 0 / 0.78); color: oklch(1 0 0); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+.count { position: absolute; top: 6px; right: 6px; min-width: 24px; height: 24px; padding: 0 7px; border-radius: 12px; display: grid; place-items: center;
+  font: 700 var(--t-cap)/1 var(--font); font-variant-numeric: tabular-nums; }
+.flag { position: absolute; left: 6px; bottom: 8px; max-width: calc(100% - 12px); display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px 0 5px;
+  border-radius: 12px; font: 700 var(--t-cap)/1 var(--font); white-space: nowrap; overflow: hidden; }
+.flag .ic { width: 14px; height: 14px; stroke-width: 3; } .flag.warn { background: var(--warn-fill); color: var(--on-warn-fill); }
+.flag.bad { background: var(--bad-fill); color: oklch(1 0 0); } .line { position: absolute; inset: auto 0 0; height: 4px; background: oklch(0.12 0 0 / 0.6); }
+.line i { display: block; height: 100%; background: oklch(1 0 0); transform-origin: left; scale: var(--p) 1; transition: scale 1s linear; }
+@container app (min-width: 800px) {
+  .search { width: clamp(190px, 100cqi - 260px, 280px); height: 36px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: var(--s6) var(--s5); }
+}
+@container app (min-width: 1500px) { .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); } }
+@media (prefers-reduced-motion: reduce) { .line i, .poster { transition: none; } .tile:active .poster { scale: none; } }

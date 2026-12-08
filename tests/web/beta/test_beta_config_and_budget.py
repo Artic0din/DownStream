@@ -32,18 +32,8 @@ OWN_CODE = {
 # branches that each add an entry merge without a conflict; the budget is their sum.
 LINE_BUDGET = Path(__file__).parent / "line_budget"
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
-# 100 KB, and the 5,490 bytes the shell grew in #488 (the sidebar's places, a route and a stylesheet for each screen
-# to come, the rows and badges), rounded up to 6 KB, and the 2,101 bytes of the shell's password sheet, banner and sizes
-# that Downloader and Backups share (#463), the 1,168 bytes of the download loop Detail, Episodes and Catch-Up share
-# in series.js and Catch-Up's place in app.css (#461), and the 1,674 bytes of Quality and Upgrades' share (#458: a pushed
-# screen's title bar, a refusal's callout, a poster in a row, saving several units, a series' ladder), and the 250 bytes of
-# Devices' remote icon and its plain question (#462), and the 1,350 bytes of a series held or not monitored in the library
-# (#498: its flag, the hero's held state), and the 703 bytes of series.js reading a queue again while one waits, holding
-# one that left it until its download is listed, and keeping each download's job (#509), the 142 bytes of Series
-# drawing no load failure once it was left, by the shell's count of views (#545), and the 264 bytes of app.js and
-# series.js reading the queue again when the live stream's mark of it changes (#569). Back to 100 KB once the core
-# screens' styles leave app.css.
-MAX_FIRST_LOAD = 106 * 1024 + 2_101 + 1_168 + 1_674 + 250 + 1_350 + 703 + 142 + 264
+# 100 KB decoded first load on desktop, including /wordmark.svg (#111, #115).
+MAX_FIRST_LOAD = 100 * 1024
 
 
 def rich_install(downstream, tmp_path, page: Page):
@@ -121,10 +111,16 @@ def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page):
             else None
         ),
     )
-    page.goto(server.url, wait_until="load")
-    # the new UI drawn, not an empty page: its sections, which the shell (#449) brings before any screen
+    # desktop sidebar renders .brand .wordmark via CSS mask; wait for it and the first screen so the file set never races
+    with page.expect_response("**/wordmark.svg"):
+        page.goto(server.url, wait_until="load")
     expect(page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Downloads\b"))).to_be_visible()
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
     failed = {path: r.status for path, r in list(sizes.items()) if not r.ok}
     assert not failed, f"not loaded: {failed}"
     total = {path: len(r.body()) for path, r in list(sizes.items())}  # decoded: what the browser has to parse
+    assert "/wordmark.svg" in total, f"wordmark missing from first load: {total}"
+    assert "/css/series.css" in total, f"first screen stylesheet missing from first load: {total}"
+    for deferred in ("/css/detail.css", "/css/downloads.css", "/css/services.css", "/css/settings.css", "/js/setup.js"):
+        assert deferred not in total, f"deferred asset loaded on initial signed-in visit: {deferred}"
     assert sum(total.values()) <= MAX_FIRST_LOAD, f"{sum(total.values())} bytes: {total}"
