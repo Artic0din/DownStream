@@ -205,7 +205,7 @@ def resolve_device_paths(
     if explicit is not None:
         return [Path(p) for p in explicit]
     out: list[Path] = []
-    seen: set[tuple[Path, str]] = set()
+    seen_stems: set[str] = set()
     if configured is not None:
         if not isinstance(configured, (list, tuple)):
             if strict_missing:
@@ -223,19 +223,16 @@ def resolve_device_paths(
                         else (raw if allow_cwd_fallback and raw.is_file() else folder_path)
                     )
                 if p.is_file():
-                    key = (p.resolve(), p.stem)
-                    if key not in seen:
-                        seen.add(key)
+                    if p.stem not in seen_stems:
+                        seen_stems.add(p.stem)
                         out.append(p)
                 elif strict_missing:
                     raise ValueError(f"serve.{field_name}: device file does not exist: {item}")
     if folder.is_dir():
         for p in sorted(folder.glob(pattern)):
-            if p.is_file():
-                key = (p.resolve(), p.stem)
-                if key not in seen:
-                    seen.add(key)
-                    out.append(p)
+            if p.is_file() and p.stem not in seen_stems:
+                seen_stems.add(p.stem)
+                out.append(p)
     return out
 
 

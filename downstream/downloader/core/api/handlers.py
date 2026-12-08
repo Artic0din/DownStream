@@ -1502,7 +1502,9 @@ def resolve_server_account(policy: KeyPolicy, service: str, region: Any) -> str 
 
 def server_account_for(policy: KeyPolicy, service: str) -> bool:
     """True when this API key's remote session for ``service`` should run on a server account."""
-    return server_account_spec(service, serve=policy.serve) is not None and policy.allows("server_accounts", service)
+    policy_serve = getattr(policy, "serve", None)
+    spec = server_account_spec(service) if policy_serve is None else server_account_spec(service, policy_serve)
+    return spec is not None and policy.allows("server_accounts", service)
 
 
 JOB_EVENTS_ROUTE = "/api/download/jobs/{job_id}/events"

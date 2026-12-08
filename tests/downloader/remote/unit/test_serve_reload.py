@@ -396,15 +396,22 @@ def test_autoreview_r1_reload_and_runtime_edge_cases(
     )
     assert unified_pr_rt.reload_from_path(path).applied is True
 
-    # 14. Symlinked device alias preserves both exposed stems while deduplicating identical paths.
+    # 14. Symlinked device alias preserves distinct stems, and a discovered same-name alias cannot shadow configured device.
     alias_dir = tmp_path / "alias_wvds"
+    selected_dir = tmp_path / "selected_wvds"
     alias_dir.mkdir()
+    selected_dir.mkdir()
     main_wvd = alias_dir / "main.wvd"
-    main_wvd.write_bytes(b"wvd")
+    main_wvd.write_bytes(b"wvd-main")
     alias_wvd = alias_dir / "alias.wvd"
     alias_wvd.symlink_to(main_wvd)
-    resolved_aliases = resolve_device_paths(None, [str(main_wvd)], alias_dir, "*.wvd")
-    assert [p.stem for p in resolved_aliases] == ["main", "alias"]
+    selected_shared = selected_dir / "shared.wvd"
+    selected_shared.write_bytes(b"wvd-selected")
+    discovered_shadow = alias_dir / "shared.wvd"
+    discovered_shadow.symlink_to(main_wvd)
+    resolved_aliases = resolve_device_paths(None, [str(selected_shared), str(main_wvd)], alias_dir, "*.wvd")
+    assert [p.stem for p in resolved_aliases] == ["shared", "main", "alias"]
+    assert {p.stem: p for p in resolved_aliases}["shared"] == selected_shared
 
     # 15. Non-list string device grant in non-strict fallback is coerced to [] (never passed as str to pywidevine).
     sanitized = prepare_serve_config(
