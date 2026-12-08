@@ -129,10 +129,10 @@ def test_agents_check_commands_run_in_both_ci_workflows():
             for cmd in _job_uv_commands(workflow, job_name)
         ]
         rel = workflow.relative_to(ROOT).as_posix()
-        for cmd in agents_cmds:
-            assert cmd in ci_cmds, f"{rel} missing check from AGENTS.md: {cmd!r}"
         expected_local = [
             cmd for cmd in ci_cmds if not cmd.startswith(ci_only_prefixes) and cmd != reverse_order_unit_cmd
         ]
+        for cmd in agents_cmds:
+            assert cmd in expected_local, f"{rel} missing local check from AGENTS.md (or check is CI-only): {cmd!r}"
         for cmd in expected_local:
             assert cmd in agents_cmds, f"AGENTS.md ## Checks missing local CI check from {rel}: {cmd!r}"
