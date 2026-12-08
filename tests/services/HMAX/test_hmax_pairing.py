@@ -526,7 +526,7 @@ def test_proactive_cookie_transition_cannot_complete_stale_pairing_recovery(
     service._paired_token = old_token
     service._paired_expires_at = int(time.time()) + 3600
     service._api_headers = {"Authorization": f"Bearer {old_token}"}
-    service._authentication_recovery_method = "pairing"
+    service._auth_lifecycle.mark_recovery_pending("pairing")
 
     def repair(*, force: bool = False, **_: object) -> bool:
         assert force is False

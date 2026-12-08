@@ -11,11 +11,7 @@ import click
 import requests
 from langcodes import Language
 
-from downstream.downloader.core.authentication import (
-    AuthenticationFailure,
-    AuthenticationObservation,
-    AuthenticationState,
-)
+from downstream.downloader.core.authentication import AuthenticationFailure
 from downstream.downloader.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 from downstream.downloader.core.constants import AnyTrack
 from downstream.downloader.core.manifests import DASH, HLS
@@ -40,7 +36,20 @@ from downstream.services._common.provider_http import (
     clone_session,
     load_manifest_tracks,
 )
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    FallbackOutcome,
+    FallbackReason,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    execute_with_auth_retry,
+    run_device_pairing,
+)
+from downstream.services._common.session_files import SessionStore
 
 from .catalogue import (
     MenuResult,
@@ -102,6 +111,7 @@ class PMTP(Service):
     """
 
     _sessions = SessionStore.from_config("PMTP")
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     ALIASES = ("pmtp", "paramountplus", "paramount+")
     AUTH_METHODS = ("pairing", "cookies")
@@ -281,146 +291,112 @@ class PMTP(Service):
         credential: object | None = None,
     ) -> None:
         del credential
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
+        self._auth_lifecycle.ready()
         self._fallback_cookies = filter_paramount_cookies(cookies)
         self._fallback_attempted = False
         self._using_paired_session = False
         if not self._sessions.is_configured:
             if self._install_retained_cookie_fallback():
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
-                )
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
-                )
+                self._auth_lifecycle.session_present("cookies")
+                self._auth_lifecycle.authenticated("cookies")
                 return
             if has_auth_cookie(self._fallback_cookies):
                 # Paramount+ refused the cookies: say so, instead of reporting that pairing is not configured.
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
-                )
+                self._auth_lifecycle.session_rejected("cookies")
                 raise ValueError(
                     "Paramount+ rejected the login cookies; export them again, "
                     "or configure services.PMTP.session_file to pair a device"
                 )
-        with self._sessions.lock():
-            state = self._sessions.read()
-            if state is not None:
-                saved_cookies = cookie_jar_from_state(state.get("cookies"))
-                if has_auth_cookie(saved_cookies):
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-                    )
-                    if self._install_cookie_fallback(saved_cookies):
-                        self._using_paired_session = True
-                        self.observe_authentication(
-                            AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                        )
-                        return
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                    )
-                    if self._install_retained_cookie_fallback():
-                        self.observe_authentication(
-                            AuthenticationObservation(
-                                AuthenticationState.FALLBACK,
-                                method="pairing",
-                                next_method="cookies",
-                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                            )
-                        )
-                        self.observe_authentication(
-                            AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
-                        )
-                        return
-                elif self._install_retained_cookie_fallback():
-                    self.observe_authentication(
-                        AuthenticationObservation(
-                            AuthenticationState.FALLBACK,
-                            method="pairing",
-                            next_method="cookies",
-                            failure=AuthenticationFailure.APPLICATION,
-                        )
-                    )
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
-                    )
-                    return
-            try:
-                ensure_user_present(self._input_bridge)
-            except RuntimeError:
-                # Nobody is present to approve a pairing: try the supplied cookies once before failing the job.
-                if not self._install_retained_cookie_fallback():
-                    raise
-                self.observe_authentication(
-                    AuthenticationObservation(
-                        AuthenticationState.FALLBACK,
-                        method="pairing",
-                        next_method="cookies",
-                        failure=AuthenticationFailure.APPLICATION,
-                    )
-                )
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
-                )
-                return
-            if state is not None:
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+
+        def inspect_saved(state: dict[str, object]) -> SavedSession[CookieJar | None]:
+            saved_cookies = cookie_jar_from_state(state.get("cookies"))
+            if not has_auth_cookie(saved_cookies):
+                return SavedSession(SavedSessionStatus.INVALID)
+            return SavedSession(SavedSessionStatus.USABLE, session=saved_cookies)
+
+        def verify_paired(jar: CookieJar | None) -> bool:
+            return jar is not None and self._install_cookie_fallback(jar)
+
+        def install_saved(jar: CookieJar | None) -> bool:
+            if not verify_paired(jar):
+                return False
+            self._using_paired_session = True
+            return True
+
+        def commit_paired(_jar: CookieJar | None) -> None:
+            self._using_paired_session = True
+
+        def try_fallback(reason: FallbackReason) -> FallbackOutcome | None:
+            if reason is FallbackReason.NO_SAVED_SESSION:
+                return None
+            if not self._install_retained_cookie_fallback():
+                return None
+            failure = (
+                AuthenticationFailure.AUTHENTICATION_REJECTED
+                if reason in {FallbackReason.SESSION_REJECTED, FallbackReason.NEW_PAIRING_REJECTED}
+                else AuthenticationFailure.APPLICATION
+            )
+            return FallbackOutcome("cookies", failure)
+
+        def try_no_user_fallback() -> FallbackOutcome | None:
+            return try_fallback(FallbackReason.NO_USER)
+
+        def pair(_prior: dict[str, object] | None) -> PairedResult[CookieJar | None]:
             paired = self._pair_interactively()
             # Raises for malformed cookies before anything is saved: a saved bad file would fail every later run.
             paired_jar = cookie_jar_from_state(paired.cookies)
-            try:
-                accepted = paired_jar is not None and self._install_cookie_fallback(paired_jar)
-            except LoginStatusForbiddenError:
+            return PairedResult(session=paired_jar, state={"cookies": paired.cookies})
+
+        def on_post_pair_check_error(paired: PairedResult[CookieJar | None], error: Exception) -> None:
+            if isinstance(error, LoginStatusForbiddenError):
                 # A region or proxy block says nothing about the approval; never write over the saved session.
-                raise
-            except (ValueError, ProviderRequestError):
+                return
+            if isinstance(error, (ValueError, ProviderRequestError)) and paired.session is not None and paired.state:
                 # The check itself failed (outage, bad reply), not the approval:
                 # keep the approval so the next run re-checks it instead of re-pairing.
-                if paired_jar is not None:
-                    self._sessions.write({"cookies": paired.cookies})
-                raise
-            if not accepted:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-                if self._install_retained_cookie_fallback():
-                    self.observe_authentication(
-                        AuthenticationObservation(
-                            AuthenticationState.FALLBACK,
-                            method="pairing",
-                            next_method="cookies",
-                            failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                        )
-                    )
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
-                    )
-                    return
-                raise ValueError("Paramount+ paired authentication session was not accepted")
-            self._sessions.write({"cookies": paired.cookies})
-            self._using_paired_session = True
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+                self._sessions.write(paired.state)
+
+        PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install_saved,
+                verify_paired=verify_paired,
+                commit_paired=commit_paired,
+                pair=pair,
+                try_fallback=try_fallback,
+                try_no_user_fallback=try_no_user_fallback,
+                on_post_pair_check_error=on_post_pair_check_error,
+                rejected_pairing_error="Paramount+ paired authentication session was not accepted",
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        ).authenticate(emit_ready=False)
 
     def _pair_interactively(self) -> PairedSession:
-        ensure_user_present(self._input_bridge)
-        pairing_session = clone_session(self.session, headers={"User-Agent": self.config["user_agent_tv"]})
-        try:
+        pairing_session: requests.Session | None = None
+
+        def start() -> PairingPrompt[PairedSession]:
+            nonlocal pairing_session
+            pairing_session = clone_session(self.session, headers={"User-Agent": self.config["user_agent_tv"]})
             pairing = self._device_pairing(pairing_session)
             pairing.start()
-            return self.wait_for_approval(
-                f"Open {pairing.approval_url}, sign in, and enter Paramount+ code {pairing.code}",
-                pairing.poll,
+            return PairingPrompt(
+                message=f"Open {pairing.approval_url}, sign in, and enter Paramount+ code {pairing.code}",
+                check=pairing.poll,
                 timeout=pairing.expires_in,
                 interval=pairing.interval,
                 url=pairing.approval_url,
                 code=pairing.code,
                 expires_at=pairing.expires_at,
             )
-        finally:
-            pairing_session.close()
+
+        return run_device_pairing(
+            input_bridge=getattr(self, "_input_bridge", None),
+            wait_for_approval=self.wait_for_approval,
+            start=start,
+            close=lambda: pairing_session.close() if pairing_session is not None else None,
+        )
 
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
         pairing_config = self.config.get("pairing")
@@ -461,33 +437,21 @@ class PMTP(Service):
         authenticated_operation: bool = False,
         **kwargs: object,
     ) -> requests.Response:
-        response = self._send("get", url, **kwargs)
-        if (
-            getattr(self, "_authentication_recovery_pending", False)
-            and authenticated_operation
-            and self._authenticated_operation_succeeded(response)
-        ):
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-            self._authentication_recovery_pending = False
-        if not getattr(self, "_using_paired_session", False) or not self._authentication_rejected(response):
-            return response
-        self.observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
-        if not self._install_retained_cookie_fallback():
-            return response
-        self.observe_authentication(
-            AuthenticationObservation(
-                AuthenticationState.FALLBACK,
-                method="pairing",
-                next_method="cookies",
-                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-            )
+        def recover(_response: requests.Response) -> str | None:
+            if not self._install_retained_cookie_fallback():
+                return None
+            self._auth_lifecycle.fallback("pairing", "cookies")
+            return "cookies"
+
+        return execute_with_auth_retry(
+            self._auth_lifecycle,
+            lambda: self._send("get", url, **kwargs),
+            is_rejected=lambda response: (
+                getattr(self, "_using_paired_session", False) and self._authentication_rejected(response)
+            ),
+            is_success=lambda response: authenticated_operation and self._authenticated_operation_succeeded(response),
+            recover=recover,  # type: ignore[arg-type]
         )
-        self._authentication_recovery_pending = True
-        retried = self._send("get", url, **kwargs)
-        if authenticated_operation and self._authenticated_operation_succeeded(retried):
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-            self._authentication_recovery_pending = False
-        return retried
 
     @staticmethod
     def _authenticated_operation_succeeded(response: requests.Response) -> bool:

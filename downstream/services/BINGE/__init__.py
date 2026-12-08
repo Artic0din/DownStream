@@ -9,6 +9,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable, Generator
+from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from typing import cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -18,7 +19,6 @@ import requests
 from langcodes import Language
 
 from downstream.downloader.core.constants import AnyTrack
-from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import DASH
 from downstream.downloader.core.search_result import SearchResult
@@ -43,12 +43,22 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    execute_with_auth_retry,
+    run_device_pairing,
+)
 from downstream.services._common.session_files import (
     SessionFileBusyError as _SessionFileBusyError,
     SessionFileLockError as _SessionFileLockError,
     SessionStore,
     UnsafeSessionFileError,
-    ensure_user_present,
 )
 
 from .lease import PlaybackLease, RefreshDeferred, SessionDeniedError as _SessionDeniedError
@@ -96,6 +106,7 @@ class BINGE(Service):
     TITLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
     URL_ID_RE = re.compile(r"(?:^|/)ArticleId:(?P<id>[A-Za-z0-9_-]+)(?:/|$)")
     _sessions = SessionStore.from_config("BINGE")
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     @staticmethod
     @click.command(name="BINGE", short_help="https://binge.com.au", help=__doc__)
@@ -194,38 +205,24 @@ class BINGE(Service):
         payload: JsonObject | None = None,
         authorized: bool = False,
     ) -> JsonObject:
-        response = self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
-        if (
-            authorized
-            and getattr(self, "_authentication_recovery_pending", False)
-            and 200 <= response.status_code < 300
-        ):
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-            self._authentication_recovery_pending = False
-        if authorized and response.status_code == 401:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-            )
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method="pairing"))
+        def send() -> requests.Response | RnetResponse:
+            return self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
+
+        def recover(_response: requests.Response | RnetResponse) -> str | None:
+            self._auth_lifecycle.renewing("pairing")
             # The token minted at authenticate can expire mid-batch: refresh
             # the session once and retry before giving up on the title.
-            retried = False
             try:
                 self._refresh_session()
-            except _SessionFileBusyError:
+            except (_SessionFileBusyError, _SessionFileLockError, UnsafeSessionFileError):
                 # Lock contention is not an expired session; say so instead
                 # of re-pairing a valid one.
                 raise
-            except _SessionFileLockError:
-                raise
-            except UnsafeSessionFileError:
-                raise
             except _SessionDeniedError:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
+                self._auth_lifecycle.session_rejected("pairing")
+                return None
             except ValueError:
-                pass
+                return None
             except OSError:
                 # The refresh minted the token but could not persist it:
                 # retry with the usable in-memory token instead of failing
@@ -233,126 +230,127 @@ class BINGE(Service):
                 logging.getLogger("BINGE").warning(
                     "Binge session file write failed; the refreshed token is held in memory only"
                 )
-                self._authentication_recovery_pending = True
-                response = self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
-                retried = True
-            else:
-                self._authentication_recovery_pending = True
-                response = self._send(method, endpoint, params=params, payload=payload, authorized=authorized)
-                retried = True
-            if retried and 200 <= response.status_code < 300:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                self._authentication_recovery_pending = False
-            elif retried and response.status_code == 401:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
+                return "pairing"
+            return "pairing"
+
+        response = execute_with_auth_retry(
+            self._auth_lifecycle,
+            send,
+            is_rejected=lambda reply: authorized and reply.status_code == 401,
+            is_success=lambda reply: authorized and 200 <= reply.status_code < 300,
+            recover=recover,  # type: ignore[arg-type]
+            observe_retry_rejection=True,
+        )
         return self._decode(response)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
-        session_was_paired = False
-        state = self._sessions.read(from_disk=True)
-        if state is None:
+
+        def inspect_saved(state: JsonObject) -> SavedSession[None]:
+            try:
+                state_obj = require_object(state, "session file")
+                token = require_string(state_obj.get("token"), "session token")
+                device_id = require_string(state_obj.get("device_id"), "session device")
+            except (TypeError, ValueError):
+                raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
+            self.access_token = token
+            self.device_id = device_id
+            self._stored_token = token
+            self._sessions.clear_unsaved()
+            if state_obj.get("oauth_refresh_token") is not None:
+                return SavedSession(SavedSessionStatus.REJECTED, identity=token)
+            try:
+                self._install_token(token)
+            except ValueError:
+                return SavedSession(SavedSessionStatus.REJECTED, identity=token)
+            return SavedSession(SavedSessionStatus.NEEDS_RENEWAL, identity=token)
+
+        def refresh(_state: JsonObject) -> PairedResult[None] | None:
+            try:
+                self._refresh_session()
+            except _SessionDeniedError:
+                return None
+            except (_SessionFileBusyError, _SessionFileLockError):
+                raise
+            except (ValueError, requests.RequestException, ProviderRequestError):
+                raise
+            except OSError as error:
+                # #169: the refreshed token is already in memory; a failed write
+                # must not kill the run with only the old token on disk.
+                logging.getLogger("BINGE").warning(
+                    "Binge session could not be stored; this run continues, and the next run renews the saved session or re-pairs: %s",
+                    error,
+                )
+            return PairedResult(session=None)
+
+        def pair(prior: JsonObject | None) -> PairedResult[None]:
+            if prior is not None:
+                self._pair_interactively(self._stored_token)
+                return PairedResult(session=None)
             self._pair_interactively()
             if self._sessions.has_unsaved:
                 # The approved pairing could not be saved (already warned): run on the token in memory.
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                return
-            session_was_paired = True
+                return PairedResult(session=None)
             state = self._sessions.read(from_disk=True)
-        if state is None:
-            raise ValueError("Binge session_file must be valid JSON in a private 0600 file")
-        try:
-            state = require_object(state, "session file")
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-            )
-            self.access_token = require_string(state.get("token"), "session token")
-            self.device_id = require_string(state.get("device_id"), "session device")
-            self._stored_token = self.access_token
-            self._sessions.clear_unsaved()
-            requires_current_pairing = state.get("oauth_refresh_token") is not None
-        except (TypeError, ValueError):
-            raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
-        if not requires_current_pairing and not session_was_paired:
+            if state is None:
+                raise ValueError("Binge session_file must be valid JSON in a private 0600 file")
             try:
-                self._install_token(self.access_token)
-            except ValueError:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                state_obj = require_object(state, "session file")
+                self._auth_lifecycle.session_present("pairing")
+                self.access_token = require_string(state_obj.get("token"), "session token")
+                self.device_id = require_string(state_obj.get("device_id"), "session device")
+                self._stored_token = self.access_token
+                self._sessions.clear_unsaved()
+                requires_current_pairing = state_obj.get("oauth_refresh_token") is not None
+            except (TypeError, ValueError):
+                raise ValueError("Binge session_file must be valid JSON in a private 0600 file") from None
+            if requires_current_pairing:
+                self._auth_lifecycle.session_rejected("pairing")
+                self._auth_lifecycle.repairing("pairing")
                 self._pair_interactively(self._stored_token)
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                return
-        if requires_current_pairing:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-            )
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-            self._pair_interactively(self._stored_token)
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-            return
-        if session_was_paired:
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-            return
-        try:
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method="pairing"))
-            self._refresh_session()
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-        except _SessionDeniedError:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-            )
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-            self._pair_interactively(self._stored_token)
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-        except _SessionFileBusyError:
-            raise
-        except _SessionFileLockError:
-            raise
-        except (ValueError, requests.RequestException, ProviderRequestError):
-            raise
-        except OSError as error:
-            # #169: the refreshed token is already in memory; a failed write
-            # must not kill the run with only the old token on disk.
-            logging.getLogger("BINGE").warning(
-                "Binge session could not be stored; this run continues, and the next run renews the saved session or re-pairs: %s",
-                error,
-            )
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            return PairedResult(session=None)
+
+        PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                refresh=refresh,
+                pair=pair,
+                read_state=lambda: self._sessions.read(from_disk=True),
+                lock_context=nullcontext,
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        ).authenticate()
 
     def _pair_interactively(self, replaced_token: str | None = None) -> None:
         """Create a renewable session with Binge's TV approval flow."""
         with self._sessions.lock():
             if self._adopt_saved_pairing(replaced_token):
                 return
-            ensure_user_present(self._input_bridge)
-            self.device_id = str(uuid.uuid4())
-            pairing_session = self._pairing_session()
-            try:
+            pairing_session: requests.Session | None = None
+
+            def start() -> PairingPrompt[str]:
+                nonlocal pairing_session
+                self.device_id = str(uuid.uuid4())
+                pairing_session = self._pairing_session()
                 pairing = self._device_pairing(pairing_session)
                 pairing.start()
-                paired_token = self.wait_for_approval(
-                    f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
-                    pairing.poll,
+                return PairingPrompt(
+                    message=f"Open {pairing.approval_url} to approve Binge code {pairing.code}",
+                    check=pairing.poll,
                     timeout=pairing.expires_in,
                     interval=pairing.interval,
                     url=pairing.approval_url,
                     code=pairing.code,
                 )
-            finally:
-                pairing_session.close()
+
+            paired_token = run_device_pairing(
+                input_bridge=getattr(self, "_input_bridge", None),
+                wait_for_approval=self.wait_for_approval,
+                start=start,
+                close=lambda: pairing_session.close() if pairing_session is not None else None,
+            )
             self._install_token(paired_token)
             if self._adopt_saved_pairing(replaced_token):
                 return

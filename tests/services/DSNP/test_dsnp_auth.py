@@ -968,8 +968,12 @@ def test_restore_rejects_an_unlabelled_credential_session_for_a_configured_accou
         assert auth._restore_session("client-key", account="viewer@example.test") is None
 
 
-def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog: pytest.LogCaptureFixture) -> None:
-    auth = make_auth(FakeSession({}))
+def test_authenticate_adopts_a_saved_session_before_registering_a_device(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session_file = session_file_config(tmp_path / "dsnp-session.json", {"refresh_token": "saved-refresh"})
+    auth = make_auth(FakeSession({}), session_file=session_file)
     restored = {"restored": True}
     events: list[str] = []
 
@@ -979,8 +983,8 @@ def test_authenticate_adopts_a_saved_session_before_registering_a_device(caplog:
         patch.object(auth, "_set_bamsdk_headers"),
         patch.object(
             auth,
-            "_restore_session",
-            side_effect=lambda *_args, **_kwargs: events.append("restore") or (restored, "pairing"),
+            "_graphql",
+            side_effect=lambda *_args, **_kwargs: events.append("restore") or restored,
         ),
         patch.object(
             auth,

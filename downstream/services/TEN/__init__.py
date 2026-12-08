@@ -18,9 +18,19 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    execute_with_auth_retry,
+    run_device_pairing,
+)
+from downstream.services._common.session_files import SessionStore
 
-from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import HLS
 from downstream.downloader.core.search_result import SearchResult
@@ -61,6 +71,7 @@ class TEN(Service):
         return TEN(ctx, **kwargs)
 
     _sessions = SessionStore.from_config("TEN")
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -80,84 +91,96 @@ class TEN(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
+        self._auth_lifecycle.ready()
         self._ensure_fresh_access_token()
-        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+        self._auth_lifecycle.authenticated("pairing")
+
+    def _paired_coordinator(self) -> PairedSessionCoordinator[dict[str, object]]:
+        coordinator = getattr(self, "_paired_auth_coordinator", None)
+        if coordinator is not None:
+            return coordinator
+
+        def inspect_saved(state: dict[str, object]) -> SavedSession[dict[str, object]]:
+            access_token, expires_at = self._session_identity(state)
+            now = time.time()
+            if expires_at > now + TOKEN_EXPIRY_MARGIN:
+                return SavedSession(SavedSessionStatus.USABLE, identity=access_token, session=state)
+            return SavedSession(
+                SavedSessionStatus.EXPIRED,
+                identity=access_token,
+                session=state,
+                grace_expires_at=expires_at,
+            )
+
+        def install(state: dict[str, object]) -> bool:
+            self._install_session(state)
+            return True
+
+        def refresh(state: dict[str, object]) -> PairedResult[dict[str, object]] | None:
+            refreshed = self._refresh_session(state)
+            if refreshed is None:
+                return None
+            return PairedResult(session=refreshed, state=refreshed)
+
+        def pair(_prior: dict[str, object] | None) -> PairedResult[dict[str, object]]:
+            paired_state = self._normalize_session(self._pair_interactively())
+            return PairedResult(session=paired_state, state=paired_state)
+
+        coordinator = PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install,
+                refresh=refresh,
+                pair=pair,
+                is_memory_fresh=lambda: (
+                    self.access_token is not None and self._access_token_expires_at > time.time() + TOKEN_EXPIRY_MARGIN
+                ),
+                current_identity=lambda: self.access_token,
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        )
+        self._paired_auth_coordinator = coordinator
+        return coordinator
 
     def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
-        now = time.time()
-        if not force and self.access_token is not None and self._access_token_expires_at > now + TOKEN_EXPIRY_MARGIN:
-            return
-
-        with self._sessions.lock():
-            state = self._sessions.read()
-            if state is not None:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-                )
-                access_token, expires_at = self._session_identity(state)
-                another_job_refreshed = force and self.access_token is not None and access_token != self.access_token
-                if (not force or another_job_refreshed) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
-                    self._install_session(state)
-                    return
-                state_health = (
-                    AuthenticationState.SESSION_EXPIRED
-                    if expires_at <= time.time() + TOKEN_EXPIRY_MARGIN
-                    else AuthenticationState.SESSION_REJECTED
-                )
-                self.observe_authentication(AuthenticationObservation(state_health, method="pairing"))
-                try:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
-                    )
-                    refreshed = self._refresh_session(state)
-                except ProviderUnavailableError:
-                    if not force and expires_at > time.time():
-                        self._install_session(state)
-                        return
-                    raise
-                if refreshed is not None:
-                    self._sessions.write(refreshed)
-                    self._install_session(refreshed)
-                    return
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-
-            if state is not None:
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-            paired = self._pair_interactively()
-            paired_state = self._normalize_session(paired)
-            self._sessions.write(paired_state)
-            self._install_session(paired_state)
+        self._paired_coordinator().ensure_session(
+            force=force,
+            rejected_identity=self.access_token if force else None,
+        )
 
     def _pair_interactively(self) -> dict[str, object]:
-        ensure_user_present(self._input_bridge)
-        pairing_config = self.config.get("pairing")
-        if not isinstance(pairing_config, dict):
-            raise ValueError("TEN pairing settings must be configured")
-        app_version = pairing_config.get("app_version")
-        if not isinstance(app_version, str) or not app_version:
-            raise ValueError("TEN pairing app version must be configured")
-        endpoints = self.config["endpoints"]
-        pairing = DevicePairing(
-            self.session,
-            generate_url=endpoints["pair"],
-            status_url=endpoints["pair_status"],
-            device_identifier=str(uuid.uuid4()),
-            app_version=app_version,
-        )
-        pairing.start()
-        return self.wait_for_approval(
-            f"Open {pairing.approval_url}, sign in, and enter 10 code {pairing.code}",
-            pairing.poll,
-            timeout=pairing.expires_in,
-            interval=pairing.interval,
-            url=pairing.approval_url,
-            code=pairing.code,
-            expires_at=pairing.expires_at,
+        def start() -> PairingPrompt[dict[str, object]]:
+            pairing_config = self.config.get("pairing")
+            if not isinstance(pairing_config, dict):
+                raise ValueError("TEN pairing settings must be configured")
+            app_version = pairing_config.get("app_version")
+            if not isinstance(app_version, str) or not app_version:
+                raise ValueError("TEN pairing app version must be configured")
+            endpoints = self.config["endpoints"]
+            pairing = DevicePairing(
+                self.session,
+                generate_url=endpoints["pair"],
+                status_url=endpoints["pair_status"],
+                device_identifier=str(uuid.uuid4()),
+                app_version=app_version,
+            )
+            pairing.start()
+            return PairingPrompt(
+                message=f"Open {pairing.approval_url}, sign in, and enter 10 code {pairing.code}",
+                check=pairing.poll,
+                timeout=pairing.expires_in,
+                interval=pairing.interval,
+                url=pairing.approval_url,
+                code=pairing.code,
+                expires_at=pairing.expires_at,
+            )
+
+        return run_device_pairing(
+            input_bridge=getattr(self, "_input_bridge", None),
+            wait_for_approval=self.wait_for_approval,
+            start=start,
         )
 
     def _refresh_session(self, state: dict[str, object]) -> dict[str, object] | None:
@@ -660,31 +683,19 @@ class TEN(Service):
 
     def _authenticated_get(self, url: str, **kwargs: Any) -> Any:
         url = self._provider_url(url, "provider request")
-        request_headers = dict(kwargs.pop("headers", {}))
-        if self.access_token:
-            request_headers["Authorization"] = f"Bearer {self.access_token}"
-        response = self.session.request("GET", url, headers=request_headers, **kwargs)
-        if getattr(self, "_authentication_recovery_pending", False) and 200 <= response.status_code < 300:
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-            self._authentication_recovery_pending = False
-        if response.status_code == 401:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-            )
-            self._ensure_fresh_access_token(force=True)
-            retry_headers = {
-                **request_headers,
-                "Authorization": f"Bearer {self.access_token}",
-            }
-            self._authentication_recovery_pending = True
-            response = self.session.request("GET", url, headers=retry_headers, **kwargs)
-            if 200 <= response.status_code < 300:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                self._authentication_recovery_pending = False
-            elif response.status_code == 401:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-        return response
+        base_headers = dict(kwargs.pop("headers", {}))
+
+        def send() -> Any:
+            headers = dict(base_headers)
+            if self.access_token:
+                headers["Authorization"] = f"Bearer {self.access_token}"
+            return self.session.request("GET", url, headers=headers, **kwargs)
+
+        return execute_with_auth_retry(
+            self._auth_lifecycle,
+            send,
+            is_rejected=lambda response: response.status_code == 401,
+            is_success=lambda response: 200 <= response.status_code < 300,
+            recover=lambda _response: (self._ensure_fresh_access_token(force=True), "pairing")[1],
+            observe_retry_rejection=True,
+        )
