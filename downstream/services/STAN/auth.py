@@ -23,13 +23,21 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from downstream.downloader.core.authentication import (
-    AuthenticationFailure,
-    AuthenticationObservation,
-    AuthenticationState,
-)
+from downstream.downloader.core.authentication import AuthenticationObservation
 from downstream.downloader.core.credential import Credential
 
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    FallbackOutcome,
+    FallbackReason,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    run_device_pairing,
+)
 from downstream.services._common.payloads import JsonObject, PayloadValidator, jwt_expiry
 from downstream.services._common.provider_http import ProviderUnavailableError, request as provider_request
 from downstream.services._common.session_files import (
@@ -37,7 +45,6 @@ from downstream.services._common.session_files import (
     SessionFileLockError,
     SessionStore,
     UnsafeSessionFileError,
-    ensure_user_present,
 )
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, _is_login_denial, renew_paired_token
@@ -156,6 +163,7 @@ class StanSession:
         self._endpoint = endpoint
         self._load_endpoints = load_endpoints
         self._observe = observe
+        self._lifecycle = AuthLifecycle(observe, auth_methods)  # type: ignore[arg-type]
         self._wait_for_approval = wait_for_approval
         self._apply_cookies = apply_cookies
         self._on_identity_change = on_identity_change
@@ -269,10 +277,113 @@ class StanSession:
             if session_value is not None and self._state.session_value != session_value:
                 return
             self._authentication_recovery_pending = None
-            self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
+            self._lifecycle.authenticated(method)  # type: ignore[arg-type]
+
+    def _authenticate_paired_pass(
+        self,
+        *,
+        cookies: CookieJar | None,
+        allow_cookie_defer: bool,
+        had_prior_state: bool = False,
+    ) -> tuple[Path | None, JsonObject | None, bool]:
+        locked_info: dict[str, Any] = {
+            "session_path": None,
+            "state": None,
+            "endpoints_loaded": False,
+            "renewal_due": False,
+        }
+        deferred_cookies = False
+
+        @contextmanager
+        def lock_session() -> Generator[None, None, None]:
+            with self._session_state_under_lock() as (session_path, state, endpoints_loaded, renewal_due):
+                locked_info["session_path"] = session_path
+                locked_info["state"] = state
+                locked_info["endpoints_loaded"] = endpoints_loaded
+                locked_info["renewal_due"] = renewal_due
+                yield
+
+        def read_state() -> JsonObject | None:
+            session_path = locked_info["session_path"]
+            state = locked_info["state"]
+            if allow_cookie_defer and state is None and session_path is not None and os.path.lexists(session_path):
+                logging.getLogger("STAN").warning(
+                    "Stan ignored session file %s; it must be an owner-only (0600) regular file "
+                    "holding a paired session, and it is replaced if pairing runs",
+                    session_path,
+                )
+            return state
+
+        def inspect_saved(state: JsonObject) -> SavedSession[JsonObject | None]:
+            self._persisted_state = dict(state)
+            return SavedSession(SavedSessionStatus.USABLE, session=state)
+
+        def install(state: JsonObject | None) -> bool:
+            if state is None:
+                return True
+            return self.adopt_or_renew_paired_session(
+                state,
+                endpoints_loaded=locked_info["endpoints_loaded"],
+                renewal_due=locked_info["renewal_due"],
+                emit_rejected=False,
+            )
+
+        def _usable_cookie_present() -> bool:
+            if not allow_cookie_defer:
+                return False
+            session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
+            if session_value and locked_info["session_path"] is not None:
+                try:
+                    self.cookie_session_value(cookies)
+                except ValueError:
+                    # An expired or malformed export is no session, exactly as
+                    # the mid-run cookie fallback treats it: pair instead.
+                    return False
+            return bool(session_value)
+
+        def try_fallback(reason: FallbackReason) -> FallbackOutcome | None:
+            nonlocal deferred_cookies
+            if reason not in {FallbackReason.NO_SAVED_SESSION, FallbackReason.SESSION_REJECTED}:
+                return None
+            if _usable_cookie_present():
+                deferred_cookies = True
+                return FallbackOutcome("cookies", failure=None, authenticated_already_emitted=True)
+            if locked_info["session_path"] is None:
+                if not allow_cookie_defer:
+                    raise SessionDeniedError(
+                        "Stan authentication session exchange was denied; export current Australian account cookies"
+                    )
+                # Without a file the approval lives in memory only, so every
+                # run would pair again and register another device.
+                raise ValueError(
+                    "Stan authentication device pairing requires services.STAN.session_file; "
+                    "set it, or export current app.stan.com.au cookies to STAN.txt"
+                )
+            return None
+
+        def pair(_prior: JsonObject | None) -> PairedResult[JsonObject | None]:
+            if had_prior_state and locked_info["state"] is None:
+                self._lifecycle.repairing("pairing")
+            self.pair_interactively()
+            return PairedResult(session=None)
+
+        PairedSessionCoordinator(
+            self._store(),
+            self._lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install,
+                pair=pair,
+                read_state=read_state,
+                lock_context=lock_session,
+                try_fallback=try_fallback,
+            ),
+            input_bridge=lambda: self._input_bridge(),  # type: ignore[arg-type,return-value]
+        ).authenticate(emit_ready=False)
+        return locked_info["session_path"], locked_info["state"], deferred_cookies
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
-        self._observe(AuthenticationObservation(AuthenticationState.READY, available_methods=self._auth_methods))
+        self._lifecycle.ready()
         fallback = CookieJar()
         for cookie in cookies or []:
             domain = cookie.domain.lstrip(".").lower()
@@ -283,52 +394,18 @@ class StanSession:
         with self.lock:
             self._fallback_cookies = fallback or None
         if self._fallback_cookies is not None:
-            self._observe(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies"))
+            self._lifecycle.session_present("cookies")
         # A stored paired session is the durable identity: it survives cookie
         # exports and carries its own playback device. It is adopted first so
         # an expiring STAN.txt can never strand the account.
         # Serialize the restore/renew/pair sequence per session file so a
         # concurrent run cannot overwrite this session with another pairing.
-        with self._session_state_under_lock() as (session_path, state, endpoints_loaded, renewal_due):
-            if state is None and session_path is not None and os.path.lexists(session_path):
-                logging.getLogger("STAN").warning(
-                    "Stan ignored session file %s; it must be an owner-only (0600) regular file "
-                    "holding a paired session, and it is replaced if pairing runs",
-                    session_path,
-                )
-            if state is not None:
-                self._observe(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing"))
-                # The file's content is the persisted state this instance
-                # compares future persistence against.
-                self._persisted_state = dict(state)
-            if state is not None and self.adopt_or_renew_paired_session(
-                state, endpoints_loaded=endpoints_loaded, renewal_due=renewal_due
-            ):
-                self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-                return
-            session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
-            if session_value and session_path is not None:
-                try:
-                    self.cookie_session_value(cookies)
-                except ValueError:
-                    # An expired or malformed export is no session, exactly as
-                    # the mid-run cookie fallback treats it: pair instead.
-                    session_value = ""
-            if not session_value:
-                # No paired session and no usable cookie export: bootstrap the
-                # account with the stan.com.au/activate code flow.
-                if session_path is None:
-                    # Without a file the approval lives in memory only, so every
-                    # run would pair again and register another device.
-                    raise ValueError(
-                        "Stan authentication device pairing requires services.STAN.session_file; "
-                        "set it, or export current app.stan.com.au cookies to STAN.txt"
-                    )
-                if state is not None:
-                    self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-                self.pair_interactively()
-                self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-                return
+        session_path, state, deferred_cookies = self._authenticate_paired_pass(
+            cookies=cookies,
+            allow_cookie_defer=True,
+        )
+        if not deferred_cookies:
+            return
         try:
             self.authenticate_cookies(
                 cookies,
@@ -350,31 +427,15 @@ class StanSession:
                 # of stranding the run on the rejected cookie export.
                 self._http().cookies.clear()
                 self._fallback_cookies = None
-            with self._session_state_under_lock() as (locked_path, locked_state, locked_endpoints, locked_due):
-                if locked_path is None:
-                    raise
-                if locked_state is not None:
-                    self._persisted_state = dict(locked_state)
-                if locked_state is not None and self.adopt_or_renew_paired_session(
-                    locked_state, endpoints_loaded=locked_endpoints, renewal_due=locked_due
-                ):
-                    self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-                    return
-                if state is not None or locked_state is not None:
-                    self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-                self.pair_interactively()
-                self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-                return
-        if state is not None:
-            self._observe(
-                AuthenticationObservation(
-                    AuthenticationState.FALLBACK,
-                    method="pairing",
-                    next_method="cookies",
-                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                )
+            self._authenticate_paired_pass(
+                cookies=None,
+                allow_cookie_defer=False,
+                had_prior_state=state is not None,
             )
-        self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            return
+        if state is not None:
+            self._lifecycle.fallback("pairing", "cookies")
+        self._lifecycle.authenticated("cookies")
 
     @contextmanager
     def _session_state_under_lock(
@@ -504,7 +565,7 @@ class StanSession:
             pass
 
     def fallback_to_cookies(self, rejected_token: str) -> bool:
-        self._observe(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
+        self._lifecycle.session_rejected("pairing")
         with self.lock:
             cookies = self._fallback_cookies
             if not self._state.paired or self._state.session_value != rejected_token or not cookies:
@@ -538,15 +599,8 @@ class StanSession:
                         self._state = previous_state
                         self._generation += 1
                 return False
-            self._observe(
-                AuthenticationObservation(
-                    AuthenticationState.FALLBACK,
-                    method="pairing",
-                    next_method="cookies",
-                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                )
-            )
-            self._observe(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            self._lifecycle.fallback("pairing", "cookies")
+            self._lifecycle.authenticated("cookies")
         finally:
             with self.lock:
                 self._transitioning = False
@@ -620,7 +674,12 @@ class StanSession:
         return expiry is not None and expiry <= time.time() + 60
 
     def adopt_or_renew_paired_session(
-        self, state: JsonObject, *, endpoints_loaded: bool = False, renewal_due: bool | None = None
+        self,
+        state: JsonObject,
+        *,
+        endpoints_loaded: bool = False,
+        renewal_due: bool | None = None,
+        emit_rejected: bool = True,
     ) -> bool:
         """Adopt the stored paired session, renewing it first when expired.
 
@@ -630,14 +689,15 @@ class StanSession:
         this state; None decides from the clock now.
         """
         if self.is_rejected_session(state):
-            self._observe(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
+            if emit_rejected:
+                self._lifecycle.session_rejected("pairing")
             return False
         token = require_string(state.get("jwToken"), "stored session token")
         renewed = False
         if renewal_due is None:
             renewal_due = self.renewal_due(state)
         if renewal_due:
-            self._observe(AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing"))
+            self._lifecycle.session_expired("pairing")
             # The stored token is inside its refresh margin: renew through the
             # login service before adopting it.
             if not endpoints_loaded:
@@ -648,7 +708,7 @@ class StanSession:
             client_id = require_string(state.get("clientId"), "stored client id")
             device_id = require_string(state.get("deviceID"), "stored device id")
             try:
-                self._observe(AuthenticationObservation(AuthenticationState.RENEWING, method="pairing"))
+                self._lifecycle.renewing("pairing")
                 state["jwToken"] = renew_paired_token(
                     self._http(),
                     self._endpoint("login", "v1"),
@@ -657,7 +717,8 @@ class StanSession:
                     profile_id,
                 )
             except SessionDeniedError:
-                self._observe(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
+                if emit_rejected:
+                    self._lifecycle.session_rejected("pairing")
                 self.mark_stored_session_rejected(
                     token=token,
                     profile_id=profile_id,
@@ -689,7 +750,8 @@ class StanSession:
             try:
                 self._resolve_paired_profile(state)
             except SessionDeniedError:
-                self._observe(AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing"))
+                if emit_rejected:
+                    self._lifecycle.session_rejected("pairing")
                 self.mark_stored_session_rejected(
                     token=require_string(state.get("jwToken"), "stored session token"),
                     profile_id="",
@@ -782,20 +844,30 @@ class StanSession:
 
     def pair_interactively(self) -> None:
         """Bootstrap the account with the stan.com.au/activate code flow."""
-        ensure_user_present(self._input_bridge())
-        self._load_endpoints()
-        client_id = str(uuid.uuid4())
-        device_id = str(uuid.uuid4())
-        device = {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id}
-        pairing = DevicePairing(self._http(), self._endpoint("login", "v1"), device)
-        pairing.start()
-        paired = self._wait_for_approval(
-            f"Open {pairing.approval_url}, sign in, and enter code {pairing.code}",
-            pairing.poll,
-            timeout=300,
-            interval=5,
-            url=pairing.approval_url,
-            code=pairing.code,
+        client_id = ""
+        device_id = ""
+
+        def start() -> PairingPrompt[JsonObject]:
+            nonlocal client_id, device_id
+            self._load_endpoints()
+            client_id = str(uuid.uuid4())
+            device_id = str(uuid.uuid4())
+            device = {**TV_DEVICE, "videoCodec": "h264,h265", "clientId": client_id, "deviceID": device_id}
+            pairing = DevicePairing(self._http(), self._endpoint("login", "v1"), device)
+            pairing.start()
+            return PairingPrompt(
+                message=f"Open {pairing.approval_url}, sign in, and enter code {pairing.code}",
+                check=pairing.poll,
+                timeout=300,
+                interval=5,
+                url=pairing.approval_url,
+                code=pairing.code,
+            )
+
+        paired = run_device_pairing(
+            input_bridge=self._input_bridge(),  # type: ignore[arg-type]
+            wait_for_approval=self._wait_for_approval,
+            start=start,
         )
         profile_id = paired.get("profileId")
         if profile_id is None:
@@ -1251,7 +1323,7 @@ class StanSession:
                             if self._generation != repair_generation:
                                 return
                         self._persisted_state = dict(stored)
-                        self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                        self._lifecycle.repairing("pairing")
                         self._pair_for_repair(repair_generation)
                         return
                     previous_persisted_state = self._persisted_state
@@ -1266,7 +1338,7 @@ class StanSession:
                     with self.lock:
                         if self._generation != repair_generation:
                             return
-                    self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                    self._lifecycle.repairing("pairing")
                     self._pair_for_repair(repair_generation)
                     return
                 if (
@@ -1281,10 +1353,10 @@ class StanSession:
                         if self._generation != repair_generation:
                             return
                     self._persisted_state = dict(stored)
-                    self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                    self._lifecycle.repairing("pairing")
                     self._pair_for_repair(repair_generation)
                     return
-                self._observe(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                self._lifecycle.repairing("pairing")
                 try:
                     self.renew_playback_session(lock_wait=REQUEST_TIMEOUT_SECONDS, replace_rejected=True)
                 except SessionDeniedError:

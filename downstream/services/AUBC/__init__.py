@@ -17,7 +17,6 @@ import requests
 from langcodes import Language
 
 from downstream.downloader.core.manifests import DASH, HLS
-from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
 from downstream.downloader.core.cdm.detect import is_widevine_cdm
 from downstream.downloader.core.constants import AnyTrack
 from downstream.downloader.core.credential import Credential
@@ -43,7 +42,17 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    run_device_pairing,
+)
+from downstream.services._common.session_files import SessionStore
 
 
 _PAYLOAD = PayloadValidator("ABC iview")
@@ -61,6 +70,7 @@ class AUBC(Service):
     ANONYMOUS_SEARCH = True
     GEOFENCE = ("AU",)
     _sessions = SessionStore.from_config("AUBC")
+    _auth_lifecycle = AuthLifecycle.descriptor()
     SIGNING_KEY = b"android.content.res.Resources"
     QUALITIES = ("1080", "720", "sd", "sd-low")
     EPISODE_TITLE_RE = re.compile(
@@ -98,46 +108,69 @@ class AUBC(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
-        with self._sessions.lock():
-            state = self._sessions.read()
-            if state is not None:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-                )
-            device_id = require_string(state.get("device_id"), "session device ID") if state else str(uuid.uuid4())
+        checked_pairing: list[tuple[str, DevicePairing]] = []
+
+        def inspect_saved(state: JsonObject) -> SavedSession[tuple[str, JsonObject] | None]:
+            if not state:
+                return SavedSession(SavedSessionStatus.INVALID)
+            device_id = require_string(state.get("device_id"), "session device ID")
+            return SavedSession(
+                SavedSessionStatus.USABLE,
+                identity=device_id,
+                session=(device_id, state),
+            )
+
+        def install_saved(session: tuple[str, JsonObject] | None) -> bool:
+            if session is None:
+                return True
+            device_id, state = session
             pairing = self._device_pairing(device_id)
-            if state is not None:
-                linked_account = pairing.check()
-                if linked_account is not None:
-                    saved_uid = require_string(state.get("uid"), "session account ID")
-                    if linked_account.uid != saved_uid:
-                        raise ValueError("ABC iview linked account does not match the saved session")
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                    )
-                    return
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+            checked_pairing.append((device_id, pairing))
+            linked_account = pairing.check()
+            if linked_account is None:
+                return False
+            saved_uid = require_string(state.get("uid"), "session account ID")
+            if linked_account.uid != saved_uid:
+                raise ValueError("ABC iview linked account does not match the saved session")
+            return True
+
+        def pair(_prior: JsonObject | None) -> PairedResult[tuple[str, JsonObject] | None]:
+            if checked_pairing:
+                device_id, pairing = checked_pairing[-1]
+            else:
+                device_id = str(uuid.uuid4())
+                pairing = self._device_pairing(device_id)
             linked_account = self._pair_interactively(pairing)
-            self._sessions.write({"device_id": device_id, "uid": linked_account.uid})
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+            return PairedResult(session=None, state={"device_id": device_id, "uid": linked_account.uid})
+
+        PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install_saved,
+                pair=pair,
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        ).authenticate()
 
     def _pair_interactively(self, pairing: DevicePairing) -> LinkedAccount:
-        ensure_user_present(self._input_bridge)
-        pairing.start()
-        return self.wait_for_approval(
-            f"Open {pairing.approval_url}, sign in, and enter ABC iview code {pairing.code}",
-            pairing.poll,
-            timeout=pairing.expires_in,
-            interval=5,
-            url=pairing.approval_url,
-            code=pairing.code,
-            expires_at=pairing.expires_at,
+        def start() -> PairingPrompt[LinkedAccount]:
+            pairing.start()
+            return PairingPrompt(
+                message=f"Open {pairing.approval_url}, sign in, and enter ABC iview code {pairing.code}",
+                check=pairing.poll,
+                timeout=pairing.expires_in,
+                interval=5,
+                url=pairing.approval_url,
+                code=pairing.code,
+                expires_at=pairing.expires_at,
+            )
+
+        return run_device_pairing(
+            input_bridge=getattr(self, "_input_bridge", None),
+            wait_for_approval=self.wait_for_approval,
+            start=start,
         )
 
     def _device_pairing(self, device_id: str) -> DevicePairing:

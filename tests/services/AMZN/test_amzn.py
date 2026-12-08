@@ -423,7 +423,7 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles(
     playback_response = FakeResponse(playback)
     service = make_service(FakeResponse(metadata), playback_response)
     service.observe_authentication = authentication_observations.append
-    service._authentication_recovery_request = ("POST", "playback")
+    service._auth_lifecycle.mark_recovery_pending("cookies", key=("POST", "playback"))
     title = SimpleNamespace(id="amzn1.dv.gti.movie-1234", language=None, data={})
     manifest_tracks = Tracks(
         Subtitle(
@@ -445,7 +445,7 @@ def test_get_tracks_fetches_dash_and_adds_provider_subtitles(
         tracks = service.get_tracks(title)
 
     assert [(item.state.value, item.method) for item in authentication_observations] == [("authenticated", "cookies")]
-    assert service._authentication_recovery_request is None
+    assert service._auth_lifecycle.pending_recovery_method is None
     service._complete_cookie_recovery(("POST", "playback"), playback_response)
     assert len(authentication_observations) == 1
     from_url.assert_called_once_with(url="https://media.example.test/manifest.mpd", session=service.session)

@@ -27,9 +27,19 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    execute_with_auth_retry,
+    run_device_pairing,
+)
+from downstream.services._common.session_files import SessionStore
 
-from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
 from downstream.downloader.core.cdm.detect import is_playready_cdm
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import HLS
@@ -135,6 +145,7 @@ class SBS(Service):
         super().__init__(ctx)
 
     _sessions = SessionStore.from_config("SBS")
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     @classmethod
     def parse_title_url(cls, title: str) -> tuple[str, str]:
@@ -148,82 +159,111 @@ class SBS(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
+        self._auth_lifecycle.ready()
         self._ensure_fresh_access_token()
-        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+        self._auth_lifecycle.authenticated("pairing")
+
+    def _paired_coordinator(self) -> PairedSessionCoordinator[tuple[str, int] | tuple[PairedSession, int]]:
+        def inspect_saved(state: JsonObject) -> SavedSession[tuple[str, int] | tuple[PairedSession, int]]:
+            self._install_cookies(require_list(state.get("cookies"), "session cookies"))
+            access_token = require_string(state.get("access_token"), "session access token")
+            expires_at = require_int(state.get("expires_at"), "session access token expiry")
+            now = time.time()
+            if expires_at > now + TOKEN_EXPIRY_MARGIN:
+                return SavedSession(
+                    SavedSessionStatus.USABLE,
+                    identity=access_token,
+                    session=(access_token, expires_at),
+                )
+            return SavedSession(
+                SavedSessionStatus.EXPIRED,
+                identity=access_token,
+                session=(access_token, expires_at),
+                grace_expires_at=expires_at,
+            )
+
+        def install(session: tuple[str, int] | tuple[PairedSession, int]) -> bool:
+            first, expires_at = session
+            if isinstance(first, PairedSession):
+                self._install_paired_session(first, expires_at=expires_at)
+            else:
+                self.access_token = first
+                self._access_token_expires_at = expires_at
+            return True
+
+        def refresh(_state: JsonObject) -> PairedResult[tuple[str, int] | tuple[PairedSession, int]] | None:
+            refreshed = self._refresh_paired_session()
+            if refreshed is None:
+                return None
+            expires_at = int(time.time()) + refreshed.expires_in
+            return PairedResult(
+                session=(refreshed, expires_at),
+                state={
+                    "access_token": refreshed.access_token,
+                    "cookies": refreshed.cookies,
+                    "expires_at": expires_at,
+                },
+            )
+
+        def pair(_prior: JsonObject | None) -> PairedResult[tuple[str, int] | tuple[PairedSession, int]]:
+            paired = self._pair_interactively()
+            expires_at = int(time.time()) + paired.expires_in
+            return PairedResult(
+                session=(paired, expires_at),
+                state={
+                    "access_token": paired.access_token,
+                    "cookies": paired.cookies,
+                    "expires_at": expires_at,
+                },
+            )
+
+        return PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install,
+                refresh=refresh,
+                pair=pair,
+                is_memory_fresh=lambda: (
+                    self.access_token is not None and self._access_token_expires_at > time.time() + TOKEN_EXPIRY_MARGIN
+                ),
+                current_identity=lambda: self.access_token,
+                on_before_pair=lambda _prior: self._install_cookies([]),
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        )
 
     def _ensure_fresh_access_token(self, *, force: bool = False) -> bool:
         had_access_token = self.access_token is not None
-        if (
-            not force
-            and self.access_token is not None
-            and self._access_token_expires_at > time.time() + TOKEN_EXPIRY_MARGIN
-        ):
-            return False
-        with self._sessions.lock():
-            state = self._sessions.read()
-            if state is not None:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-                )
-                self._install_cookies(require_list(state.get("cookies"), "session cookies"))
-                access_token = require_string(state.get("access_token"), "session access token")
-                expires_at = require_int(state.get("expires_at"), "session access token expiry")
-                another_job_refreshed = force and self.access_token is not None and access_token != self.access_token
-                if (not force or another_job_refreshed) and expires_at > time.time() + TOKEN_EXPIRY_MARGIN:
-                    self.access_token = access_token
-                    self._access_token_expires_at = expires_at
-                    return had_access_token
-                state_health = (
-                    AuthenticationState.SESSION_EXPIRED
-                    if expires_at <= time.time() + TOKEN_EXPIRY_MARGIN
-                    else AuthenticationState.SESSION_REJECTED
-                )
-                self.observe_authentication(AuthenticationObservation(state_health, method="pairing"))
-                try:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
-                    )
-                    refreshed = self._refresh_paired_session()
-                except TransientSessionError:
-                    if not force and expires_at > time.time():
-                        self.access_token = access_token
-                        self._access_token_expires_at = expires_at
-                        return had_access_token
-                    raise
-                if refreshed is not None:
-                    self._install_paired_session(refreshed)
-                    self._sessions.write(self._paired_state(refreshed))
-                    return had_access_token
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-            self._install_cookies([])
-            if state is not None:
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
-            paired = self._pair_interactively()
-            self._install_paired_session(paired)
-            self._sessions.write(self._paired_state(paired))
-            return had_access_token
+        outcome = self._paired_coordinator().ensure_session(
+            force=force,
+            rejected_identity=self.access_token if force else None,
+        )
+        return had_access_token and outcome.changed
 
     def _pair_interactively(self) -> PairedSession:
-        ensure_user_present(self._input_bridge)
-        pairing = DevicePairing(
-            self.session,
-            api_key=self._auth_api_key(),
-            device_name=DEVICE_NAME,
-        )
-        pairing.start()
-        return self.wait_for_approval(
-            f"Open {pairing.approval_url}, sign in, and enter SBS code {pairing.code}",
-            pairing.poll,
-            timeout=pairing.expires_in,
-            interval=pairing.interval,
-            url=pairing.approval_url,
-            code=pairing.code,
-            expires_at=pairing.expires_at,
+        def start() -> PairingPrompt[PairedSession]:
+            pairing = DevicePairing(
+                self.session,
+                api_key=self._auth_api_key(),
+                device_name=DEVICE_NAME,
+            )
+            pairing.start()
+            return PairingPrompt(
+                message=f"Open {pairing.approval_url}, sign in, and enter SBS code {pairing.code}",
+                check=pairing.poll,
+                timeout=pairing.expires_in,
+                interval=pairing.interval,
+                url=pairing.approval_url,
+                code=pairing.code,
+                expires_at=pairing.expires_at,
+            )
+
+        return run_device_pairing(
+            input_bridge=getattr(self, "_input_bridge", None),
+            wait_for_approval=self.wait_for_approval,
+            start=start,
         )
 
     def _refresh_paired_session(self) -> PairedSession | None:
@@ -268,17 +308,10 @@ class SBS(Service):
             raise ValueError("Configure services.SBS.auth_api_key before pairing SBS")
         return api_key
 
-    def _install_paired_session(self, paired: PairedSession) -> None:
+    def _install_paired_session(self, paired: PairedSession, *, expires_at: int | None = None) -> None:
         self._install_cookies(cast(list[object], paired.cookies))
         self.access_token = paired.access_token
-        self._access_token_expires_at = int(time.time()) + paired.expires_in
-
-    def _paired_state(self, paired: PairedSession) -> JsonObject:
-        return {
-            "access_token": paired.access_token,
-            "cookies": paired.cookies,
-            "expires_at": self._access_token_expires_at,
-        }
+        self._access_token_expires_at = int(time.time()) + paired.expires_in if expires_at is None else expires_at
 
     def _refresh_cookie_states(self, previous: list[CookieState] | None = None) -> list[CookieState]:
         cookies = refresh_cookie_states(self.session)
@@ -705,29 +738,19 @@ class SBS(Service):
         }
         if drm_request:
             body["drm"] = drm_request
-        authentication_rejected = False
-        recovery_pending = getattr(self, "_authentication_recovery_pending", False)
-        for force_refresh in (False, True):
-            session_recovered = self._ensure_fresh_access_token(force=force_refresh)
-            recovery_pending = recovery_pending or session_recovered
-            self._authentication_recovery_pending = recovery_pending
-            response = self.session.post(
+        response = execute_with_auth_retry(
+            self._auth_lifecycle,
+            lambda: self.session.post(
                 playback_url,
                 headers={"Accept-Language": "en", "Authorization": f"Bearer {self.access_token}"},
                 json=body,
-            )
-            if response.status_code == 401:
-                authentication_rejected = True
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-            if response.status_code != 401:
-                if (authentication_rejected or recovery_pending) and 200 <= response.status_code < 300:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                    )
-                    self._authentication_recovery_pending = False
-                break
+            ),
+            prepare=lambda: "pairing" if self._ensure_fresh_access_token(force=False) else None,
+            is_rejected=lambda reply: reply.status_code == 401,
+            is_success=lambda reply: 200 <= reply.status_code < 300,
+            recover=lambda _reply: (self._ensure_fresh_access_token(force=True), "pairing")[1],
+            observe_retry_rejection=True,
+        )
         response.raise_for_status()
         stream = require_object(response.json(), "playback response")
         self._streams[mpx_media_id] = stream

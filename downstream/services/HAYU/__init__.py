@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
 from urllib.parse import quote, unquote, urlsplit
@@ -22,11 +22,6 @@ from langcodes.tag_parser import LanguageTagError
 from requests import RequestException
 from requests.adapters import HTTPAdapter
 
-from downstream.downloader.core.authentication import (
-    AuthenticationFailure,
-    AuthenticationObservation,
-    AuthenticationState,
-)
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import DASH
 from downstream.downloader.core.search_result import SearchResult
@@ -44,7 +39,19 @@ from downstream.services._common.payloads import (
 )
 from downstream.services._common.provider_http import load_manifest_tracks
 from downstream.services._common import retry_log_filter  # noqa: F401
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    FallbackOutcome,
+    FallbackReason,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    run_device_pairing,
+)
+from downstream.services._common.session_files import SessionStore
 
 from .pairing import DevicePairing, PairingDeniedError, authorize_paired_device
 
@@ -148,6 +155,7 @@ class HAYU(Service):
         return HAYU(ctx, title)
 
     _sessions = SessionStore.from_config("HAYU", required=False)
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -197,9 +205,7 @@ class HAYU(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
+        self._auth_lifecycle.ready()
         gigya = require_object(self.config.get("gigya"), "Gigya configuration")
         cookie_name = f"glt_{require_string(gigya.get('site_id'), 'Gigya site_id')}"
         source = cookies or self.session.cookies
@@ -213,9 +219,7 @@ class HAYU(Service):
             None,
         )
         if glt and gmid:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
-            )
+            self._auth_lifecycle.session_present("cookies")
             if glt != self._glt:
                 # A new login token means a new account: drop every token the old one minted.
                 self._jwt = None
@@ -224,43 +228,51 @@ class HAYU(Service):
                 self._mpx_exp = 0.0
                 self._mpx_auth_method = None
             self._glt = glt
-        paired = self._sessions.read()
-        if paired is not None:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-            )
+
+        def inspect_saved(state: JsonObject) -> SavedSession[JsonObject | None]:
+            return SavedSession(SavedSessionStatus.USABLE, session=state)
+
+        def install(state: JsonObject | None) -> bool:
+            if state is None:
+                return True
             try:
-                self._authenticate_paired(paired)
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                return
+                self._authenticate_paired(state)
             except PairingDeniedError:
                 self._paired_state_denied = True
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                )
-        if not glt:
-            if paired is not None:
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing"))
+                return False
+            return True
+
+        def try_fallback(reason: FallbackReason) -> FallbackOutcome | None:
+            if reason not in {FallbackReason.NO_SAVED_SESSION, FallbackReason.SESSION_REJECTED}:
+                return None
+            if not glt:
+                return None
+            if not gmid:
+                raise ValueError("Hayu authentication cookies must include the idp.hayu.com gmid session cookie")
+            if reason is FallbackReason.SESSION_REJECTED:
+                self._auth_lifecycle.fallback("pairing", "cookies")
+                self._auth_lifecycle.mark_recovery_pending("cookies", key="cookies")
+                self._mpx_token = self.mpx_token()
+                return FallbackOutcome("cookies", failure=None, authenticated_already_emitted=True)
+            self._mpx_token = self.mpx_token()
+            return FallbackOutcome("cookies", failure=None)
+
+        def pair(_prior: JsonObject | None) -> PairedResult[JsonObject | None]:
             self._pair_interactively()
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-            return
-        if not gmid:
-            raise ValueError("Hayu authentication cookies must include the idp.hayu.com gmid session cookie")
-        if paired is not None:
-            self.observe_authentication(
-                AuthenticationObservation(
-                    AuthenticationState.FALLBACK,
-                    method="pairing",
-                    next_method="cookies",
-                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                )
-            )
-            self._authentication_recovery_method = "cookies"
-        self._mpx_token = self.mpx_token()
-        if paired is None:
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            return PairedResult(session=None)
+
+        PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install,
+                pair=pair,
+                try_fallback=try_fallback,
+                lock_context=nullcontext,
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        ).authenticate(emit_ready=False)
 
     def _authenticate_paired(self, state: JsonObject) -> str:
         token, expires_at = authorize_paired_device(self.session, self.endpoint("pair_authorize"), state)
@@ -282,25 +294,29 @@ class HAYU(Service):
                     return
                 except PairingDeniedError:
                     self._paired_state_denied = True
-            ensure_user_present(self._input_bridge)
-            device_id = str(uuid.uuid4())
-            pairing = DevicePairing(
-                self.session,
-                self.endpoint("pair_register", device_id=device_id),
-                self.endpoint("pair_poll", did="{did}"),
-            )
-            pairing.start()
-            timeout = pairing.remaining()
-            if timeout <= 0:
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.TIMED_OUT, method="pairing"))
-                raise TimeoutError("No approval within 0s")
-            state = self.wait_for_approval(
-                f"Open {APPROVAL_URL}, sign in, and enter code {pairing.pin}",
-                pairing.poll,
-                timeout=timeout,
-                interval=5,
-                url=APPROVAL_URL,
-                code=pairing.pin,
+
+            def start() -> PairingPrompt[JsonObject]:
+                device_id = str(uuid.uuid4())
+                pairing = DevicePairing(
+                    self.session,
+                    self.endpoint("pair_register", device_id=device_id),
+                    self.endpoint("pair_poll", did="{did}"),
+                )
+                pairing.start()
+                return PairingPrompt(
+                    message=f"Open {APPROVAL_URL}, sign in, and enter code {pairing.pin}",
+                    check=pairing.poll,
+                    timeout=pairing.remaining(),
+                    interval=5,
+                    url=APPROVAL_URL,
+                    code=pairing.pin,
+                )
+
+            state = run_device_pairing(
+                input_bridge=getattr(self, "_input_bridge", None),
+                wait_for_approval=self.wait_for_approval,
+                start=start,
+                lifecycle=self._auth_lifecycle,
             )
             # Persist the approved device credentials before exchanging tokens so a transient error cannot lose approval.
             self._sessions.write(state)
@@ -319,21 +335,12 @@ class HAYU(Service):
                 except PairingDeniedError:
                     self._paired_state_denied = True
                     paired_rejected = True
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                    )
+                    self._auth_lifecycle.session_rejected("pairing")
         if not self._glt:
             raise ValueError("Hayu is not authenticated: no Gigya login token")
         if paired_rejected:
-            self.observe_authentication(
-                AuthenticationObservation(
-                    AuthenticationState.FALLBACK,
-                    method="pairing",
-                    next_method="cookies",
-                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                )
-            )
-            self._authentication_recovery_method = "cookies"
+            self._auth_lifecycle.fallback("pairing", "cookies")
+            self._auth_lifecycle.mark_recovery_pending("cookies", key="cookies")
         response = self.session.post(
             self.endpoint("authorize"),
             headers={"Authorization": f"Bearer {self.gigya_jwt()}"},
@@ -349,17 +356,10 @@ class HAYU(Service):
         return self._mpx_token
 
     def _complete_cookie_recovery(self) -> None:
-        if getattr(self, "_authentication_recovery_method", None) == "cookies" and self._mpx_auth_method == "cookies":
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-            self._authentication_recovery_method = None
+        self._auth_lifecycle.complete_recovery(ok=self._mpx_auth_method == "cookies", key="cookies")
 
     def _complete_cookie_playback_recovery(self) -> None:
-        if (
-            getattr(self, "_authentication_recovery_method", None) == "cookie_playback"
-            and self._mpx_auth_method == "cookies"
-        ):
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
-            self._authentication_recovery_method = None
+        self._auth_lifecycle.complete_recovery(ok=self._mpx_auth_method == "cookies", key="cookie_playback")
 
     def gigya_jwt(self) -> str:
         if self._jwt and time.time() < self._jwt_exp:
@@ -592,9 +592,7 @@ class HAYU(Service):
         except _PlaybackAuthRejectedError:
             if self._mpx_auth_method != "pairing":
                 raise
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-            )
+            self._auth_lifecycle.session_rejected("pairing")
             manifest_url, release_pid = self._retry_playback_with_cookies(media_url)
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
@@ -801,15 +799,8 @@ class HAYU(Service):
             raise ValueError(
                 "Hayu paired playback authentication was rejected and cookie fallback is unavailable"
             ) from None
-        self.observe_authentication(
-            AuthenticationObservation(
-                AuthenticationState.FALLBACK,
-                method="pairing",
-                next_method="cookies",
-                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-            )
-        )
-        self._authentication_recovery_method = "cookie_playback"
+        self._auth_lifecycle.fallback("pairing", "cookies")
+        self._auth_lifecycle.mark_recovery_pending("cookies", key="cookie_playback")
         try:
             token = self.mpx_token()
         except RequestException as error:

@@ -5,14 +5,28 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol, TypeVar
+from typing import TypeVar
 
 import requests
 from requests import Response
 
+from downstream.services._common.paired_auth import (
+    ApprovalWaiter,
+    AuthLifecycle,
+    FallbackOutcome,
+    FallbackReason,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    run_device_pairing,
+)
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -27,9 +41,9 @@ from downstream.services._common.session_files import (
     ensure_user_present,
 )
 from downstream.downloader.core.authentication import (
+    AuthMethod,
     AuthenticationFailure,
     AuthenticationObservation,
-    AuthenticationState,
 )
 from downstream.downloader.core.credential import Credential
 
@@ -87,20 +101,6 @@ class DsnpApiError(ValueError):
         self.code = code
 
 
-class ApprovalWaiter(Protocol):
-    def __call__(
-        self,
-        message: str,
-        check: Callable[[], T | None],
-        *,
-        timeout: float,
-        interval: float = ...,
-        url: str | None = None,
-        code: str | None = None,
-        expires_at: datetime | None = None,
-    ) -> T: ...
-
-
 def endpoint_url(config: Mapping[str, object], name: str, **values: str) -> str:
     """Resolve and validate a configured Disney+ HTTPS endpoint."""
     endpoints = _PAYLOAD.object(config.get("endpoints"), "endpoint configuration")
@@ -132,6 +132,7 @@ class DsnpAuth:
         self._wait_for_approval = wait_for_approval
         self._request_input = request_input
         self._observe = observe_authentication
+        self._lifecycle = AuthLifecycle(observe_authentication, self.AUTH_METHODS)  # type: ignore[arg-type]
         self._input_bridge = input_bridge
         self._authorization = authorization
         self._device_authorization = device_authorization
@@ -156,101 +157,141 @@ class DsnpAuth:
             self._observe(observation)
 
     def authenticate(self, *, credential: Credential | None = None) -> None:
-        with self.sessions.lock() as session_path:
-            # Reset mutable state inside the session lock so a waiting login cannot clear _session_profile_index mid-save.
-            self._authorization = ""
-            self._device_authorization = ""
-            self._client_key = ""
-            self._session_refresh_token = None
-            self._token_expires_at = None
-            self._saved_refresh_token = None
-            self._session_method = "pairing"
-            self._session_profile_index = None
-            self._rejected_session_method = None
-            self._observe_authentication(
-                AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
+        account_label = credential.username if credential else None
+        session_path_box: list[Path | None] = [None]
+        client_key_box: list[str] = [""]
+        parsed_saved: dict[str, object] = {}
+
+        @contextmanager
+        def lock_and_prepare() -> Generator[None, None, None]:
+            with self.sessions.lock() as session_path:
+                session_path_box[0] = session_path
+                # Reset mutable state inside the session lock so a waiting login cannot clear _session_profile_index mid-save.
+                self._authorization = ""
+                self._device_authorization = ""
+                self._client_key = ""
+                self._session_refresh_token = None
+                self._token_expires_at = None
+                self._saved_refresh_token = None
+                self._session_method = "pairing"
+                self._session_profile_index = None
+                self._rejected_session_method = None
+                self._lifecycle.ready()
+                client_id, client_key = self._web_client()
+                self._client_key = client_key
+                client_key_box[0] = client_key
+                self._set_bamsdk_headers(client_id)
+                yield
+
+        def inspect_saved(stored: JsonObject) -> SavedSession[tuple[JsonObject, AuthMethod, bool, bool]]:
+            parsed = self._parse_stored_session(stored, account=account_label)
+            if parsed is None:
+                return SavedSession(SavedSessionStatus.INVALID)
+            method, refresh_token, stored_profile_index = parsed
+            parsed_saved["refresh_token"] = refresh_token
+            parsed_saved["profile_index"] = stored_profile_index
+            parsed_saved["method"] = method
+            return SavedSession(SavedSessionStatus.NEEDS_RENEWAL, identity=refresh_token, method=method)
+
+        def refresh(_stored: JsonObject) -> PairedResult[tuple[JsonObject, AuthMethod, bool, bool]] | None:
+            method = parsed_saved["method"]
+            assert method in ("pairing", "credentials")
+            refreshed = self._refresh_stored_token(
+                str(parsed_saved["refresh_token"]),
+                client_key_box[0],
+                method=method,
+                stored_profile_index=parsed_saved["profile_index"],  # type: ignore[arg-type]
             )
-            client_id, client_key = self._web_client()
-            self._client_key = client_key
-            self._set_bamsdk_headers(client_id)
+            if refreshed is None:
+                return None
+            _LOG.info("DSNP authentication path: saved_refresh")
+            return PairedResult(session=(refreshed, method, True, False), method=method)
 
-            account_label = credential.username if credential else None
-            restored = self._restore_session(client_key, account=account_label)
-            restored_session = restored is not None
-            fresh_credential_login = False
-            if restored is None:
-                if not credential:
-                    # Only pairing is left, so fail before registering a device nobody can approve.
-                    ensure_user_present(self._input_bridge)
-                device, region = self._graphql_response(
-                    endpoint_url(self.config, "register"),
-                    "registerDevice",
-                    REGISTER_DEVICE_QUERY,
-                    {"input": self._device_input()},
-                    client_key,
-                )
-                self._device_authorization = f"Bearer {self._access_token(device)}"
-                if credential:
-                    if self._rejected_session_method == "pairing":
-                        self._observe_authentication(
-                            AuthenticationObservation(
-                                AuthenticationState.FALLBACK,
-                                method="pairing",
-                                next_method="credentials",
-                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                            )
-                        )
-                    elif self._rejected_session_method == "credentials":
-                        self._observe_authentication(
-                            AuthenticationObservation(AuthenticationState.REPAIRING, method="credentials")
-                        )
-                    _LOG.info("DSNP authentication path: credential_fallback")
-                    profile_index = self._configured_profile_index()
-                    account, operation = self._credential_login(credential, self._access_token(device))
-                    self._session_profile_index = profile_index
-                    profile_id = self._default_profile(account, operation, configured_index=profile_index)
-                    authenticated = self._graphql(
-                        endpoint_url(self.config, "graphql"),
-                        "switchProfile",
-                        SWITCH_PROFILE_QUERY,
-                        {"input": {"profileId": profile_id}},
-                        self._access_token(account),
-                    )
-                    fresh_credential_login = True
-                    method = "credentials"
-                else:
-                    if self._rejected_session_method == "pairing":
-                        self._observe_authentication(
-                            AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
-                        )
-                    elif self._rejected_session_method == "credentials":
-                        self._observe_authentication(
-                            AuthenticationObservation(
-                                AuthenticationState.FALLBACK,
-                                method="credentials",
-                                next_method="pairing",
-                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                            )
-                        )
-                    _LOG.info("DSNP authentication path: pairing_fallback")
-                    authenticated = self._device_login(device, region, client_key)
-                    method = "pairing"
-            else:
-                _LOG.info("DSNP authentication path: saved_refresh")
-                authenticated, method = restored
+        def register_device() -> tuple[JsonObject, str]:
+            device, region = self._graphql_response(
+                endpoint_url(self.config, "register"),
+                "registerDevice",
+                REGISTER_DEVICE_QUERY,
+                {"input": self._device_input()},
+                client_key_box[0],
+            )
+            self._device_authorization = f"Bearer {self._access_token(device)}"
+            return device, region
 
-            self._use_token(authenticated)
+        def finish_session(payload: JsonObject, method: AuthMethod, *, restored: bool, fresh_cred: bool) -> None:
+            self._use_token(payload)
             self._session_method = method
             self._store_session(
-                authenticated,
+                payload,
                 method=method,
                 account=account_label if method == "credentials" else None,
-                keep_label=restored_session,
-                evict_on_failure=fresh_credential_login,
-                session_path=session_path,
+                keep_label=restored,
+                evict_on_failure=fresh_cred,
+                session_path=session_path_box[0],
             )
             self._saved_refresh_token = self._file_refresh_token()
-            self._observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
+
+        def install(result: tuple[JsonObject, AuthMethod, bool, bool]) -> bool:
+            payload, method, restored, fresh_cred = result
+            finish_session(payload, method, restored=restored, fresh_cred=fresh_cred)
+            return True
+
+        def try_fallback(reason: FallbackReason) -> FallbackOutcome | None:
+            if not credential or reason not in {
+                FallbackReason.NO_SAVED_SESSION,
+                FallbackReason.SESSION_INVALID,
+                FallbackReason.SESSION_REJECTED,
+            }:
+                return None
+            device, _region = register_device()
+            if self._rejected_session_method == "pairing":
+                self._lifecycle.fallback(
+                    "pairing", "credentials", failure=AuthenticationFailure.AUTHENTICATION_REJECTED
+                )
+            elif self._rejected_session_method == "credentials":
+                self._lifecycle.repairing("credentials")
+            _LOG.info("DSNP authentication path: credential_fallback")
+            profile_index = self._configured_profile_index()
+            account, operation = self._credential_login(credential, self._access_token(device))
+            self._session_profile_index = profile_index
+            profile_id = self._default_profile(account, operation, configured_index=profile_index)
+            authenticated = self._graphql(
+                endpoint_url(self.config, "graphql"),
+                "switchProfile",
+                SWITCH_PROFILE_QUERY,
+                {"input": {"profileId": profile_id}},
+                self._access_token(account),
+            )
+            finish_session(authenticated, "credentials", restored=False, fresh_cred=True)
+            return FallbackOutcome("credentials", failure=None)
+
+        def pair(_prior: JsonObject | None) -> PairedResult[tuple[JsonObject, AuthMethod, bool, bool]]:
+            device, region = register_device()
+            if self._rejected_session_method == "pairing":
+                self._lifecycle.repairing("pairing")
+            elif self._rejected_session_method == "credentials":
+                self._lifecycle.fallback(
+                    "credentials", "pairing", failure=AuthenticationFailure.AUTHENTICATION_REJECTED
+                )
+            _LOG.info("DSNP authentication path: pairing_fallback")
+            authenticated = self._device_login(device, region, client_key_box[0])
+            return PairedResult(session=(authenticated, "pairing", False, False), method="pairing")
+
+        PairedSessionCoordinator(
+            self.sessions,
+            self._lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install,
+                refresh=refresh,
+                pair=pair,
+                read_state=lambda: self.sessions.read(from_disk=True),
+                lock_context=lock_and_prepare,
+                try_fallback=try_fallback,
+                repair_states=frozenset(),
+            ),
+            input_bridge=lambda: self._input_bridge,
+        ).authenticate(emit_ready=False)
 
     def headers(self, **extra: str) -> dict[str, str]:
         if not self._authorization:
@@ -315,16 +356,17 @@ class DsnpAuth:
         except (OSError, ValueError) as error:
             _LOG.warning("DSNP could not save the renewed session: %s", error)
 
-    def _restore_session(self, client_key: str, *, account: str | None = None) -> tuple[JsonObject, str] | None:
-        stored = self.sessions.read(from_disk=True)
-        if stored is None:
-            return None
+    def _parse_stored_session(
+        self,
+        stored: JsonObject,
+        *,
+        account: str | None = None,
+    ) -> tuple[AuthMethod, str, int | None] | None:
         try:
             state = _PAYLOAD.object(stored, "stored session")
             method = _PAYLOAD.string(state.get("method", "pairing"), "stored authentication method")
             if method not in self.AUTH_METHODS:
                 raise ValueError("invalid stored authentication method")
-            self._observe_authentication(AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method=method))
             refresh_token = _PAYLOAD.string(state.get("refresh_token"), "stored session")
             stored_account = state.get("account")
             if stored_account is not None and not isinstance(stored_account, str):
@@ -348,9 +390,18 @@ class DsnpAuth:
             return None
         if account is not None and method == "credentials" and stored_profile_index != self._configured_profile_index():
             return None
+        return method, refresh_token, stored_profile_index  # type: ignore[return-value]
+
+    def _refresh_stored_token(
+        self,
+        refresh_token: str,
+        client_key: str,
+        *,
+        method: AuthMethod,
+        stored_profile_index: int | None,
+    ) -> JsonObject | None:
         classified: BaseException | None = None
         try:
-            self._observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method=method))
             refreshed = self._graphql(
                 endpoint_url(self.config, "register"),
                 "refreshToken",
@@ -359,7 +410,7 @@ class DsnpAuth:
                 client_key,
             )
             self._session_profile_index = stored_profile_index if method == "credentials" else None
-            return refreshed, method
+            return refreshed
         except requests.JSONDecodeError as error:
             raise ValueError("Disney+ could not restore the saved account; retry the run") from error
         except requests.RequestException as error:
@@ -374,14 +425,32 @@ class DsnpAuth:
                 or ("encrypted jwt rejected:" in message and "decryption failed:" in message)
             ):
                 self._rejected_session_method = method
-                self._observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method=method)
-                )
                 return None
             raise ValueError("Disney+ could not restore the saved account; retry the run") from error
         if classified is not None:
             raise classified
         return None
+
+    def _restore_session(self, client_key: str, *, account: str | None = None) -> tuple[JsonObject, str] | None:
+        stored = self.sessions.read(from_disk=True)
+        if stored is None:
+            return None
+        parsed = self._parse_stored_session(stored, account=account)
+        if parsed is None:
+            return None
+        method, refresh_token, stored_profile_index = parsed
+        self._lifecycle.session_present(method)
+        self._lifecycle.renewing(method)
+        refreshed = self._refresh_stored_token(
+            refresh_token,
+            client_key,
+            method=method,
+            stored_profile_index=stored_profile_index,
+        )
+        if refreshed is None:
+            self._lifecycle.session_rejected(method)
+            return None
+        return refreshed, method
 
     def _store_session(
         self,
@@ -550,33 +619,39 @@ class DsnpAuth:
         return _PAYLOAD.string(operations[0], "account login operation")
 
     def _device_login(self, device: JsonObject, region: str, client_key: str) -> JsonObject:
-        ensure_user_present(self._input_bridge)
-        wait_for_approval = self._wait_for_approval
-        if wait_for_approval is None:
-            raise RuntimeError("Disney+ device pairing requires an approval handler")
-        config = self._bamsdk_config()
-        requested_at = datetime.now(UTC)
-        license_plate, expires = self._request_license_plate(self._access_token(device))
-        timeout = min(expires, 600)
-        try:
-            provider_expires_at = requested_at + timedelta(seconds=expires)
-        except OverflowError:
-            raise ValueError("Disney+ returned invalid device-code expiry") from None
-        pairing = self._pairing_client(config, region, device)
-        try:
+        config: JsonObject = {}
+        pairing: DevicePairing | None = None
+
+        def start() -> PairingPrompt[JsonObject]:
+            nonlocal config, pairing
+            config = self._bamsdk_config()
+            requested_at = datetime.now(UTC)
+            license_plate, expires = self._request_license_plate(self._access_token(device))
+            timeout = min(expires, 600)
+            try:
+                provider_expires_at = requested_at + timedelta(seconds=expires)
+            except OverflowError:
+                raise ValueError("Disney+ returned invalid device-code expiry") from None
+            pairing = self._pairing_client(config, region, device)
             pairing.start()
             wait_deadline = datetime.now(UTC) + timedelta(seconds=timeout)
-            paired = wait_for_approval(
-                f"Open {APPROVAL_URL} and enter code {license_plate}",
-                pairing.poll,
+            return PairingPrompt(
+                message=f"Open {APPROVAL_URL} and enter code {license_plate}",
+                check=pairing.poll,
                 timeout=timeout,
                 interval=1,
                 url=APPROVAL_URL,
                 code=license_plate,
                 expires_at=min(provider_expires_at, wait_deadline),
             )
-        finally:
-            pairing.close()
+
+        paired = run_device_pairing(
+            input_bridge=self._input_bridge,
+            wait_for_approval=self._wait_for_approval,
+            start=start,
+            close=lambda: pairing.close() if pairing is not None else None,
+            missing_handler_error="Disney+ device pairing requires an approval handler",
+        )
 
         refresh_token = self._exchange_pairing(config, paired, self._refresh_token(device), client_key)
         return self._graphql(
