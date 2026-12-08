@@ -337,12 +337,15 @@ async function seriesSettingsSheet(s, u, onSaved) {
         main_off: form.elements.main_off.checked,
         ...(sonarrs ? { sonarrs } : { sonarrs: null }),
       };
-      const units = { [`series:${s.tvdbId}`]: edits };
+      S.config = await save(S.config, `series:${s.tvdbId}`, edits);
       if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {
-        const cur = S.config.hidden_series || [];
-        units.hidden_series = hideNow ? [...new Set([...cur, s.tvdbId])] : cur.filter(id => id !== s.tvdbId);
+        try {
+          S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
+        } catch (err) {
+          onSaved();
+          throw new Error(`Series settings saved, but Hide from Schedule failed: ${err.message}`);
+        }
       }
-      S.config = await save(S.config, units);
       say('Saved');
       onSaved();
     },

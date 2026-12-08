@@ -4702,23 +4702,27 @@ async def cdm_action(request):
                         f"Could not keep downstream.yaml in its history: {no_credentials(e)}",
                         flush=True,
                     )
+            reloaded = True
             eng = _engine(request)
             if hasattr(eng, "reload_config"):
-                if not eng.reload_config(conf, loop=loop):
+                reloaded = bool(eng.reload_config(conf, loop=loop))
+                if not reloaded:
                     print(f"In-process reload skipped or failed for {conf}", flush=True)
             elif hasattr(eng, "invalidate_caches"):
                 eng.invalidate_caches()
-            return saved
+            return saved, reloaded
 
     try:
         loop = asyncio.get_running_loop()
-        saved = await asyncio.to_thread(mutate)
+        saved, reloaded = await asyncio.to_thread(mutate)
         if action == "delete" and not folder:
             await asyncio.to_thread(note_cdm_test, f"{body.get('kind')}:{body.get('name')}", None)
         if saved is not None:
             saved_route, saved_state = saved
             routes = await asyncio.to_thread(cdm_routes_payload, saved_state, include_map=True)
-            return web.json_response({**routes, "route": saved_route.to_dict()})
+            return web.json_response(
+                {**routes, "route": saved_route.to_dict(), **({"restart": True} if not reloaded else {})}
+            )
     except (cdm.CdmError, EngineError) as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
     except OSError as e:
@@ -6942,6 +6946,7 @@ async def episodes(request):
                         "title",
                         "airDateUtc",
                         "hasFile",
+                        "episodeFileId",
                         "monitored",
                         "runtime",
                     )

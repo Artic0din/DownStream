@@ -177,7 +177,7 @@ export function render(root) {
       if (BOOLS.includes(name)) continue;
       if (form[name] && now[name] === asked[name]) form[name].value = KEYS.includes(name) ? '' : C[name] ?? '';
     }
-    for (const name of BOOLS) if (form[name]) form[name].checked = !!C[name];
+    for (const name of BOOLS) if (form[name] && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
     for (const name of KEYS) if (form[name]) form[name].placeholder = C[`${name}_set`] ? MASK : '';
     form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);

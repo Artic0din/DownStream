@@ -156,9 +156,7 @@ function list(open) {
   const activeLeft = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting)].filter(Boolean);
   const idle = !activeLeft.length;
   const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-  let filtered = history.filter(fdef[2]);
-  if (open && !filtered.some(h => h.id === open) && history.some(h => h.id === open)) { S.filter = 'all'; filtered = history; }
-  const openIdx = open ? filtered.findIndex(h => h.id === open) : -1;
+  const filtered = history.filter(fdef[2]), openIdx = open ? filtered.findIndex(h => h.id === open) : -1;
   const shownCount = Math.max(S.limit, openIdx + 1), page = filtered.slice(0, shownCount), rest = filtered.length - page.length;
   const filterBar = `<div class="hfilters" role="group" aria-label="Filter history" data-key="hflt">${FILTERS.map(([k, lbl, fn]) => {
     const n = k === 'all' ? history.length : history.filter(fn).length;
@@ -334,7 +332,16 @@ function onClick(e) {
   }
   if (!b) return;
   const c = S.runs?.find(r => r.id === (d.unqueue || d.retry || d.requeue)), i = S.leftovers.find(f => f.folder === d.delete);
-  if (d.hfilter) { S.filter = d.hfilter; S.limit = PAGE_SIZE; return draw(); }
+  if (d.hfilter) {
+    S.filter = d.hfilter;
+    S.limit = PAGE_SIZE;
+    const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
+    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) {
+      history.replaceState(null, '', '#/downloads');
+      params = {};
+    }
+    return draw();
+  }
   if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
   if ('clearHist' in d) {
     const what = S.filter === 'failed' ? 'failed' : 'all';
