@@ -1045,6 +1045,143 @@ def test_paired_authorization_identifies_a_removed_device() -> None:
         )
 
 
+def test_paired_authorization_identifies_an_evicted_device_404() -> None:
+    adapter = StubHTTPAdapter()
+    adapter.add(
+        "POST",
+        "https://api.example/device/auth?platform=androidtv",
+        make_response(
+            {
+                "success": False,
+                "isException": True,
+                "message": "Device guid not found",
+                "errorCode": "5003_0030_0001",
+                "statusCode": 404,
+            },
+            status_code=404,
+        ),
+    )
+
+    with pytest.raises(PairingDeniedError, match="rejected the stored device pairing"):
+        authorize_paired_device(
+            adapter.session(),
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+            now=1_700_000_000,
+            iv=b"I" * 16,
+        )
+
+
+def test_authenticate_repairs_after_an_evicted_device_404(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authentication_observations: list[object],
+) -> None:
+    device_id = "11111111-2222-3333-4444-555555555555"
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "expired-device", "key": "old-pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+
+    evicted_payload = {
+        "success": False,
+        "errorCode": "5003_0030_0001",
+        "message": "Device guid not found",
+    }
+    adapter = StubHTTPAdapter()
+    adapter.add(
+        "POST",
+        "https://api.example/device/auth?platform=androidtv",
+        make_response(evicted_payload, status_code=404),
+        make_response(evicted_payload, status_code=404),
+        make_response({"token": "fresh-playback-token", "expire": 4_102_444_800}),
+    )
+    adapter.add(
+        "POST",
+        f"https://api.example/device/{device_id}?platform=androidtv",
+        {"did": "fresh-device", "pin": "NEW123", "pinExpiry": 4_102_444_800_000},
+    )
+    adapter.add(
+        "GET",
+        "https://api.example/device/pairing?platform=androidtv&did=fresh-device",
+        {"did": "fresh-device", "pin": "NEW123", "key": "fresh-pairing-key"},
+    )
+
+    service = make_service()
+    service.session = adapter.session()
+    service.config["session_file"] = str(session_file)
+    service.observe_authentication = authentication_observations.append
+    monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(device_id))
+    monkeypatch.setattr(service, "wait_for_approval", lambda _message, check, **_kwargs: check())
+
+    service.authenticate()
+
+    assert service._mpx_token == "fresh-playback-token"
+    assert not service._paired_state_denied
+    assert json.loads(session_file.read_text(encoding="utf-8")) == {
+        "did": "fresh-device",
+        "key": "fresh-pairing-key",
+    }
+    assert [item.state.value for item in authentication_observations] == [
+        "ready",
+        "session_present",
+        "session_rejected",
+        "repairing",
+        "authenticated",
+    ]
+    assert [(call.method, call.url) for call in adapter.calls] == [
+        ("POST", "https://api.example/device/auth?platform=androidtv"),
+        ("POST", "https://api.example/device/auth?platform=androidtv"),
+        ("POST", f"https://api.example/device/{device_id}?platform=androidtv"),
+        ("GET", "https://api.example/device/pairing?platform=androidtv&did=fresh-device"),
+        ("POST", "https://api.example/device/auth?platform=androidtv"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "headers"),
+    [
+        (404, {"success": False, "errorCode": "5003_9999_9999", "message": "Other error"}, None),
+        (404, {"errorCode": "5003_0000_0003"}, None),
+        (404, b"<html><body>404 Not Found</body></html>", {"Content-Type": "text/html"}),
+        (404, b"", None),
+        (404, ["not found"], None),
+        (400, {"errorCode": "5003_0030_0001"}, None),
+        (400, b"<html><body>400 Bad Request</body></html>", {"Content-Type": "text/html"}),
+        (400, ["bad request"], None),
+    ],
+    ids=[
+        "404-different-error-code",
+        "404-with-400-error-code",
+        "404-html-body",
+        "404-empty-body",
+        "404-non-object-json",
+        "400-with-404-error-code",
+        "400-html-body",
+        "400-non-object-json",
+    ],
+)
+def test_paired_authorization_leaves_non_denial_400_and_404_responses_as_http_errors(
+    status_code: int,
+    payload: object,
+    headers: dict[str, str] | None,
+) -> None:
+    adapter = StubHTTPAdapter()
+    adapter.add(
+        "POST",
+        "https://api.example/device/auth?platform=androidtv",
+        make_response(payload, status_code=status_code, headers=headers),
+    )
+
+    with pytest.raises(HTTPError, match=f"Hayu pairing renewal failed with HTTP {status_code}"):
+        authorize_paired_device(
+            adapter.session(),
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+            now=1_700_000_000,
+            iv=b"I" * 16,
+        )
+
+
 @pytest.mark.parametrize("status_code", [401, 403])
 def test_paired_authorization_treats_unauthorized_and_forbidden_as_a_revoked_device(status_code: int) -> None:
     session = FakeSession(
