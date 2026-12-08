@@ -764,7 +764,6 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
             "--vcodec-priority": "HEVC,AVC",
             "--acodec-priority": "ATMOS,EC3",
             "--range-priority": "DV,HDR10,SDR",
-            "--existing-file-policy": "skip",
             "--sub-track-name-template": "{name} [{variant}]",
             "--sub-file-name-template": "{base}.{tag}",
             "--output-template": "{title}.{year?}",
@@ -777,7 +776,6 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
         "vcodec_priority": ["HEVC", "AVC"],
         "acodec_priority": ["ATMOS", "EC3"],
         "range_priority": ["DV", "HDR10", "SDR"],
-        "existing_file_policy": "skip",
         "subtitle_track_name_template": "{name} [{variant}]",
         "subtitle_file_name_template": "{base}.{tag}",
         "output_template": "{title}.{year?}",
@@ -785,7 +783,6 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
     cast = cast_dl_params(dl.cli, converted)
     assert cast["license_first"] is True
     assert cast["sdh_mode"] == "instead"
-    assert cast["existing_file_policy"] == "skip"
     assert options.convert([], "list") == []
     assert options.from_dl_config(
         {
@@ -811,6 +808,8 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
     }
     assert "--include-sample" not in {s["flag"] for s in options.dl_specs()}
     assert "--continuous-episodes" not in {s["flag"] for s in options.dl_specs()}
+    assert "--existing-file-policy" not in {s["flag"] for s in options.dl_specs()}
+    assert "--skip-existing" not in {s["flag"] for s in options.dl_specs()}
 
 
 def test_relay_services_cache_and_invalidation(monkeypatch):

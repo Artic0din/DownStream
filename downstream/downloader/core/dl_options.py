@@ -54,7 +54,6 @@ SUBTITLE_FORMAT_CHOICES: tuple[str, ...] = (
     "original",
 )
 SDH_MODE_CHOICES: tuple[str, ...] = ("off", "instead", "in_addition")
-EXISTING_FILE_POLICY_CHOICES: tuple[str, ...] = ("replace", "skip", "keep_both")
 TVDB_ORDER_CHOICES: tuple[str, ...] = ("official", "dvd", "absolute", "alternate", "regional")
 
 
@@ -257,10 +256,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     ),
     "skip_existing": ApiOption(
         False,
-        ui=UiOption(
-            "flag",
-            "Skip resolved variants recorded in the completion archive (does not check files on disk).",
-        ),
+        ui_excluded="Direct web runs treat an empty completed_files list as a failed download until skipped-output reporting is plumbed through web/sync.py.",
     ),
     "force": ApiOption(
         False,
@@ -426,11 +422,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     ),
     "existing_file_policy": ApiOption(
         None,
-        ui=UiOption(
-            "text",
-            "When an output file already exists: replace it, skip the new one, or keep both with a numbered name. Defaults to config existing_file_policy (replace).",
-            EXISTING_FILE_POLICY_CHOICES,
-        ),
+        ui_excluded="Direct web runs treat an empty completed_files list as a failed download when policy='skip' until skipped-output reporting is plumbed through web/sync.py.",
     ),
     "sample": ApiOption(None, ui_excluded="Sample-only clips are not full episode downloads."),
     "include_sample": ApiOption(
