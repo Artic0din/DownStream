@@ -59,16 +59,16 @@ SENSITIVE_QUERY = SENSITIVE_QUERY_PARAM_RE
 
 # An Authorization header echoed into free text ("Authorization: Bearer <token>",
 # {"authorization": "Basic <b64>"}), and a bare "Bearer <token>".
-# Parameter-list parsing is reserved for Digest/OAuth schemes so base64 padding ("Basic YTpiYw==,tail")
-# is never misparsed as a name=value parameter. Raw tokens allow internal semicolons and commas while
-# stopping before a comma followed by whitespace or end-of-string ("Bearer abc, then more").
+# Basic and Bearer always match as opaque tokens first so base64 padding ("Basic YTpiYw==,tail")
+# is never misparsed as a name=value parameter; all other schemes (Digest, OAuth, Token, Signature,
+# etc.) support comma-separated name=value / name="value" parameter lists with an opaque fallback.
 AUTH_PARAM_VAL = r"[^\s\"',]+"
 AUTH_TOKEN = r"(?:[^\s\"',]|,(?!\s|$))+"
 AUTH_PARAM = rf"[\w-]+=(?:\\?\"[^\"]*\"|{AUTH_PARAM_VAL})"
 AUTHORIZATION_RE = re.compile(
     r"(?i)\b(?:"
-    rf"(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:digest|oauth)[ \t]+){AUTH_PARAM}(?:[ \t]*,[ \t]*{AUTH_PARAM})*"
-    rf"|(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?|bearer[ \t]+){AUTH_TOKEN}"
+    rf"(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:basic|bearer)[ \t]+|bearer[ \t]+){AUTH_TOKEN}"
+    rf"|(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?)(?:{AUTH_PARAM}(?:[ \t]*,[ \t]*{AUTH_PARAM})*|{AUTH_TOKEN})"
     r")"
 )
 
@@ -133,6 +133,10 @@ def _mask_sensitive_params(text: str) -> str:
         return text
     out: list[str] = []
     pos = 0
+    track_delims = "<" in text or "'" in text
+    scan_pos = 0
+    angle_depth = 0
+    in_single_quote = False
     for match in KEY_EQ_RE.finditer(text):
         if match.start() < pos:
             continue
@@ -142,17 +146,25 @@ def _mask_sensitive_params(text: str) -> str:
         if val_match is None:
             continue
         val = val_match.group(0)
-        # Inspect the start of the enclosing whitespace-delimited token (independent of `pos`, so
-        # multi-parameter URLs like "<https://...?token=a&secret=b>prose" and single-quoted dict
-        # values like "{'url': 'https://...?token=k'}" preserve their closing delimiters).
-        token_start = match.start()
-        while token_start > 0 and not text[token_start - 1].isspace():
-            token_start -= 1
-        if token_start < match.start():
-            token_prefix = text[token_start : match.start()]
-            if token_prefix.count("<") > token_prefix.count(">") and ">" in val:
+        # Track enclosing '<' / "'" wrapper state incrementally in one forward O(N) pass so
+        # multi-parameter URLs ("<https://...?token=a&secret=b>prose") and single-quoted dicts
+        # ("{'url': 'https://...?token=k'}") preserve closing delimiters without quadratic rescans.
+        if track_delims:
+            for ch in text[scan_pos : match.start()]:
+                if ch.isspace():
+                    angle_depth = 0
+                    in_single_quote = False
+                elif ch == "<":
+                    angle_depth += 1
+                elif ch == ">":
+                    if angle_depth > 0:
+                        angle_depth -= 1
+                elif ch == "'":
+                    in_single_quote = not in_single_quote
+            scan_pos = match.start()
+            if angle_depth > 0 and ">" in val:
                 val = val.split(">", 1)[0]
-            if token_prefix.count("'") % 2 == 1 and "'" in val:
+            if in_single_quote and "'" in val:
                 val = val.split("'", 1)[0]
         parens = val.count(")") - val.count("(")
         brackets = val.count("]") - val.count("[")

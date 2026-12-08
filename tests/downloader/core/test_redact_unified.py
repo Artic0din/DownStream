@@ -126,6 +126,8 @@ def test_parameter_redaction_is_linear_and_handles_angle_brackets_and_comma_api_
     assert redact_text("password" * 50_000) == "password" * 50_000
     assert redact_text("password" * 50_000 + "=secret") == "password" * 50_000 + f"={REDACTED}"
     assert no_credentials("token-" * 50_000) == "token-" * 50_000
+    many_params = "<https://example.com/?" + "&".join(["token=a"] * 8_000) + ">tail"
+    assert redact_text(many_params).endswith(f"token={REDACTED}>tail")
     assert time.monotonic() - start < 1.0
 
     # Non-secret params before a semicolon must not swallow a following secret param.
@@ -159,6 +161,13 @@ def test_parameter_redaction_is_linear_and_handles_angle_brackets_and_comma_api_
     assert no_credentials("Authorization: Basic YTpiYw==,tail") == f"Authorization: Basic {REDACTED}"
     assert no_credentials("Authorization: Basic dTpw,2") == f"Authorization: Basic {REDACTED}"
     assert redact_text("Authorization: Bearer abc, then more") == f"Authorization: Bearer {REDACTED}, then more"
+
+    # Parameterized Authorization schemes beyond Digest/OAuth (Token, Signature) stay masked.
+    assert redact_text('Authorization: Token key="SECRET"') == f"Authorization: Token {REDACTED}"
+    assert (
+        redact_text('Authorization: Signature keyId="k1", algorithm="rsa-sha256", signature="s3cr3t"')
+        == f"Authorization: Signature {REDACTED}"
+    )
 
     # Opaque API keys containing commas are masked whole; mixed-quote dict/JSON headers stay intact.
     assert redact_text("X-Api-Key: part1,part2") == f"X-Api-Key: {REDACTED}"
