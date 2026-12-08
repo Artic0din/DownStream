@@ -39,19 +39,20 @@ from downstream.downloader.core.api.events import (
     publish_refresh_events,
     publish_service_event,
 )
-from downstream.downloader.core.api.handlers import (
-    DASHBOARD_PREFIX,
-    RelayStop,
+from downstream.downloader.core.api.auth_policy import (
     add_rate_limit_headers,
-    close_remote_pool,
     dashboard_key,
-    drop_identity_cache,
-    end_remote_pool,
     rate_limit_response,
-    request_secret_key,
-    reset_remote_pool,
     validate_server_accounts,
 )
+from downstream.downloader.core.api.http import DASHBOARD_PREFIX, request_secret_key
+from downstream.downloader.core.api.relay_pool import (
+    RelayStop,
+    close_remote_pool,
+    end_remote_pool,
+    reset_remote_pool,
+)
+from downstream.downloader.core.api.request_cache import drop_identity_cache
 from downstream.downloader.core.api.key_policy import (
     KeyPolicy,
     api_keys,
