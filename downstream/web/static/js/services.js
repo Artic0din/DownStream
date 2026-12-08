@@ -146,7 +146,7 @@ export function render(root) {
         <div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
         <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>${message ? 'Waiting for approval' : 'Signing in'}</span></div></div>`, {
         submit: async answer => {  // accepted, the sheet shows what the sign-in does next: asks again, goes on (it can be cancelled) or ends
-          await api(`${url}/input`, { response: answer.response.value });
+          await api(`/api/downloader/authentication/${t}/input`, { response: answer.response.value });
           shown = null;
           sent++;
           await new Promise(go => { moved = go; });

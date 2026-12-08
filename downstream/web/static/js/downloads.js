@@ -1,13 +1,20 @@
 // Downloads (#452): the questions and approvals a download waits on, what downloads now, the queue and the paused jobs,
 // what waits in the downloads folder, and the history with each run's log. The page is one view of the state S: each
 // change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
-import { esc, ic, glyph, empty, failed, skeleton, api, busy, confirmed, live, activation, say, LATE, S as library, state, svc, day, when, img,
-  epLine, goRow, badge, needing } from 'app';
+import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, when, img,
+  epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing } from 'app';
 
-// questions: the audio questions waiting (/api/busy), which Languages lists
-const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], syncing: false, synced: false, err: {} };
+const PAGE_SIZE = 20;
+const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, err: {} };
 const LOG = { run: '', ws: null, done: '', tail: '' };
 let root = null, params = {};
+
+const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
+const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
+  const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
+  return k.startsWith('-') ? [k, v === 'false' ? false : v === '' || v === 'true' ? true : v] : null;
+}).filter(Boolean));
+const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
 
 /* ---------- Words and figures ---------- */
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
@@ -60,37 +67,54 @@ function jobRow(c) {
   const moving = !finishing && p != null;
   const stat = finishing ? [finishing] : muxing ? [c.mux ? `Muxing · ${gb(Math.min(c.mux.done, c.mux.total), 2)} of ${gb(c.mux.total, 2)} GB` : 'Muxing']
     : moving ? [[`${Math.floor(p)}%`, L.total_tracks ? `${L.completed_tracks} of ${L.total_tracks} tracks` : ''].filter(Boolean).join(' · '), L.speed] : [];
-  return `<div class="job" data-key="n:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div><div class="s">${epLine(c.sxxeyy, c.title)}</div>
-    <div class="bar ${moving ? '' : 'busy'}" role="progressbar" aria-label="${esc(name(c))}" ${moving
+  const vo = videoTag(c.video_override);
+  const trks = (c.tracks || []).map(t => `<span class="trk">${esc(t.label)}${t.progress != null && t.progress < 100 ? ` · ${Math.floor(t.progress)}%` : ''}</span>`).join('');
+  const batchActs = c.batch ? `<div class="job-acts"><button class="btn sm" type="button" data-job-pause="${esc(c.batch)}" aria-label="Pause Job, ${esc(c.series)}">${
+    ic('pause')}Pause Job</button><button class="btn sm" type="button" data-job-opts="${esc(c.batch)}" data-job-svc="${esc(c.service || '')}">Options</button>
+    <button class="btn sm danger" type="button" data-job-stop="${esc(c.batch)}" aria-label="Stop Job, ${esc(c.series)}">${ic('stop', 'fill')}Stop Job</button></div>` : '';
+  return `<div class="job" data-key="n:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}${vo ? ` <span class="trk">${esc(vo)}</span>` : ''}</div>
+    <div class="s">${epLine(c.sxxeyy, c.title)}</div><div class="bar ${moving ? '' : 'busy'}" role="progressbar" aria-label="${esc(name(c))}" ${moving
       ? `aria-valuenow="${Math.floor(p)}" aria-valuemin="0" aria-valuemax="100" style="--p:${p / 100}"` : ''}><i></i></div>
-    <div class="stat">${stat.map(x => `<span>${esc(x)}</span>`).join('')}</div>${note(`s:${c.id}`)}</div>${finishing ? '<span></span>'
-    : `<button class="icon-btn" type="button" data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}</button>`}</div>`;
+    <div class="stat">${stat.map(x => `<span>${esc(x)}</span>`).join('')}</div>${trks ? `<div class="tracks">${trks}</div>` : ''}${batchActs}${note(`s:${c.id}`)}${
+      c.batch ? `${note(`jp:${c.batch}`)}${note(`js:${c.batch}`)}` : ''}</div>
+    ${finishing ? '<span></span>' : `<button class="icon-btn" type="button" data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}</button>`}</div>`;
 }
-const part = (key, title, rows) => rows ? `<div data-key="${key}"><div class="sec"><h2>${title}</h2></div><div class="jobs">${rows}</div></div>` : '';
+const part = (key, title, rows, acts = '') => rows ? `<div data-key="${key}"><div class="sec"><h2>${title}</h2>${acts}</div><div class="jobs">${rows}</div></div>` : '';
 function queue(waiting) {
   const held = waiting.filter(c => c.paused && c.batch), plain = waiting.filter(c => !held.includes(c));
   const rows = plain.map(c => `<div class="job small" data-key="w:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div>
     <div class="s">${epLine(c.sxxeyy, c.title)}</div>${note(`q:${c.id}`)}</div><button class="icon-btn" type="button" data-unqueue="${esc(c.id)}"
     aria-label="Remove ${esc(name(c))} from the queue">${ic('x', 'b')}</button></div>`).join('');
-  const jobs = [...new Set(held.map(c => c.batch))].map(batch => {  // N of M: of all the job's episodes, those downloaded
+  const batches = [...new Set(held.map(c => c.batch))];
+  const jobs = batches.map(batch => {
     const cs = held.filter(c => c.batch === batch), all = S.runs.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]);
     return `<div class="job small" data-key="p:${esc(batch)}">${thumb(cs[0])}<div><div class="t">${esc(cs[0].series)}</div>
       <div class="s">${cs.map(c => esc(c.sxxeyy)).join(', ')} · ${all.filter(c => c.outcome === 'downloaded').length} of ${all.length} done</div>
-      ${why ? `<div class="status warn">${glyph('warn', 'pause')}${esc(why)}</div>` : ''}${note(`r:${batch}`)}</div>
-      <button class="btn sm" type="button" data-resume="${esc(batch)}" aria-label="Resume ${esc(cs[0].series)}">${ic('play', 'fill')}Resume</button></div>`;
+      ${why ? `<div class="status warn">${glyph('warn', 'pause')}${esc(why)}</div>` : ''}${note(`r:${batch}`)}${note(`js:${batch}`)}</div>
+      <div class="tb-acts"><button class="btn sm" type="button" data-resume="${esc(batch)}" aria-label="Resume ${esc(cs[0].series)}">${ic('play', 'fill')}Resume</button>
+      <button class="icon-btn" type="button" data-job-stop="${esc(batch)}" aria-label="Stop ${esc(cs[0].series)} job">${ic('stop', 'fill')}</button></div></div>`;
   }).join('');
-  return part('queued', 'Queued', rows) + part('paused', 'Paused', jobs);
+  const qAct = plain.length > 1 ? '<button class="btn sm" type="button" data-pause-all>Pause All</button>' : '';
+  const pAct = batches.length > 1 ? '<button class="btn sm" type="button" data-resume-all>Resume All</button>' : '';
+  return part('queued', 'Queued', rows, qAct + note('pa')) + part('paused', 'Paused', jobs, pAct + note('ra'));
 }
 const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc(h.id)}" aria-label="Retry ${esc(name(h))}">${ic('retry')}Retry</button>`;
+const requeueButton = h => `<button class="btn sm" type="button" data-requeue="${esc(h.id)}" aria-label="Queue ${esc(name(h))} again">${ic('retry')}Queue Again</button>`;
 const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" data-own data-key="log:${esc(h.id)}"></pre>`;
-// Each row links to its run's log: opened under the row when wide, a screen of its own when narrow
+const logActs = (h, showRetry = true) => `<div class="acts">${showRetry && again(h) ? retryButton(h) : ''}${h.outcome === 'cancelled' && h.episodeId ? requeueButton(h) : ''}
+  <a class="btn sm" href="/api/runs/${esc(h.id)}/diagnostic" download>Diagnostic</a>
+  ${h.batch ? `<button class="btn sm danger" type="button" data-job-del="${esc(h.batch)}">Delete Job</button>` : ''}</div>${h.batch ? note(`jd:${h.batch}`) : ''}${note(`rq:${h.id}`)}`;
+const FILTERS = [['all', 'All', () => true], ['downloaded', 'Imported', h => h.outcome === 'downloaded'], ['failed', 'Failed', h => h.outcome === 'failed'],
+  ['stopped', 'Stopped', h => ['stopped', 'cancelled', 'interrupted'].includes(h.outcome)],
+  ['other', 'Other', h => !['downloaded', 'failed', 'stopped', 'cancelled', 'interrupted'].includes(h.outcome)]];
 const historyRows = (history, open) => history.map(h => {
   const [icon, cls, text] = out(h), sel = h.id === open, retry = again(h);
+  const trailBtn = retry && !sel ? retryButton(h) : h.outcome === 'cancelled' && h.episodeId && !sel ? requeueButton(h)
+    : `<span class="num">${when(h.ended || h.started)}</span>`;
   return `<div class="cell hrow ${sel ? 'sel' : ''}" data-key="h:${esc(h.id)}">${glyph(`${cls} lg`, icon)}<a class="t"
     href="#/downloads/log/${esc(h.id)}" ${sel ? 'aria-current="true"' : ''}>${esc(h.series)}
-    <span class="s ${cls === 'bad' ? 'bad' : ''} clamp2">${esc(h.sxxeyy)} · ${esc(text(h))}</span></a><div class="trail">${retry && !sel
-    ? retryButton(h) : `<span class="num">${when(h.ended || h.started)}</span>`}${ic('chev', 'chev')}</div>${note(`h:${h.id}`)}</div>${sel
-    ? `<div class="logp" data-key="l:${esc(h.id)}">${retry ? `<div class="acts">${retryButton(h)}</div>` : ''}${logBox(h)}</div>` : ''}`;
+    <span class="s ${cls === 'bad' ? 'bad' : ''} clamp2">${esc(h.sxxeyy)} · ${esc(text(h))}</span></a><div class="trail">${trailBtn}${ic('chev', 'chev')}</div>
+    ${note(`h:${h.id}`)}${note(`rq:${h.id}`)}</div>${sel ? `<div class="logp" data-key="l:${esc(h.id)}">${logActs(h)}${logBox(h)}</div>` : ''}`;
 }).join('');
 const label = i => `${i.series || art(i).title || ''} ${i.sxxeyy}`.trim();
 const leftoverRows = () => S.leftovers.map(i => `<div class="leftrow" data-key="f:${esc(i.folder)}"><div class="t">${esc(i.series || art(i).title)}
@@ -111,11 +135,8 @@ const more = () => `<nav class="group ways narrow-only" aria-label="More downloa
 const jump = () => `<a class="jump fwd wide-only" href="#/downloads/languages" ${S.questions ? `aria-label="${needing('Languages', S.questions)}"` : ''}>
   ${ic('lang')}Languages${badge(S.questions)}${ic('chev')}</a>`;
 function head() {
-  const state = S.syncing ? 'busy' : S.synced ? 'done' : 'idle', on = s => s === state ? 'on' : '';
-  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><div class="tb-acts">${jump()}<button class="btn sync" type="button" data-sync
-    ${S.syncing ? 'aria-disabled="true"' : ''}><span class="swap" aria-hidden="true">${ic('sync', on('idle'))}<span class="${on('busy')}"><span class="spin">
-    </span></span>${ic('check', on('done'))}</span><span class="swap lbl"><span class="${on('idle')}">Sync Now</span><span class="${on('busy')}">Syncing</span>
-    <span class="${on('done')}">Synced</span></span></button></div></div>${S.syncing ? '' : note('sync')}${note('load')}`;  // running after all: no error
+  const errLine = syncErr ? `<p class="fnote bad">${ic('alert')}${esc(syncErr)}</p>` : '';
+  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><div class="tb-acts">${jump()}</div></div>${errLine}${note('load')}${note('clear')}`;
 }
 const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>Now</h2></div><div class="jobs">${
@@ -132,19 +153,30 @@ function list(open) {
     return head() + empty('down', 'No Downloads', 'New episodes download here after they air.') + more();
   }
   const cards = approvals.map(([a, c]) => approvalCard(a, c)).join('') + asking.map(askCard).join('');
-  const left = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting), more()];
-  const right = [S.leftovers.length && waitingRegion(`<div class="group">${leftoverRows()}</div>`),
-    history.length && `<section aria-labelledby="hist" data-key="hist"><div class="sec"><h2 id="hist">History</h2></div>
-      <div class="group">${historyRows(history, open)}</div></section>`];
-  return `${head()}<div class="dl" data-key="dl"><div>${left.filter(Boolean).join('')}</div><div>${right.filter(Boolean).join('')}</div></div>`;
+  const activeLeft = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting)].filter(Boolean);
+  const idle = !activeLeft.length;
+  const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
+  const filtered = history.filter(fdef[2]), page = filtered.slice(0, S.limit), rest = filtered.length - page.length;
+  const filterBar = `<div class="hfilters" role="group" aria-label="Filter history" data-key="hflt">${FILTERS.map(([k, lbl, fn]) => {
+    const n = k === 'all' ? history.length : history.filter(fn).length;
+    return n || k === 'all' ? `<button class="btn sm ${S.filter === k ? 'on' : ''}" type="button" data-hfilter="${k}" aria-pressed="${S.filter === k}">${lbl}${
+      k === 'all' ? '' : ` <span class="num">${n}</span>`}</button>` : '';
+  }).join('')}</div>`;
+  const histSec = history.length ? `<section aria-labelledby="hist" data-key="hist"><div class="sec"><h2 id="hist">History</h2>
+    <button class="btn sm" type="button" data-clear-hist>Clear History</button></div>${filterBar}<div class="group">${page.length ? historyRows(page, open)
+    : '<div class="cell"><span class="quiet">No matching downloads</span></div>'}${rest > 0 ? `<button class="cell go" type="button" data-more><span>Show more (${rest})</span>
+    <span class="trail">${ic('chev', 'chev')}</span></button>` : ''}</div></section>` : '';
+  const right = [S.leftovers.length && waitingRegion(`<div class="group">${leftoverRows()}</div>`), histSec].filter(Boolean);
+  return `${head()}<div class="dl ${idle ? 'idle' : ''}" data-key="dl"><div data-key="leftcol">${activeLeft.join('')}</div>
+    <div data-key="rightcol">${right.join('')}</div></div>${more()}`;
 }
-function logScreen(h) {  // none: still loading, or a run no longer kept (folded into its retry, or cleared away)
+function logScreen(h) {
   if (!h) return `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Log</h1></div>${S.runs
     ? empty('down', 'No Log', 'This run is no longer in the history.') : skeleton(1)}`;
   const [icon, cls, text] = out(h);
   return `${back}<div class="titlebar"><div><h1 class="large" id="view-h" tabindex="-1">${esc(h.series)}</h1><div class="status ${cls}">
     ${glyph(cls, icon)}${esc(h.sxxeyy)} · ${esc(h.outcome === 'failed' ? 'Failed' : text(h))} · ${when(h.ended || h.started)}</div></div>
-    ${again(h) ? retryButton(h) : ''}</div>${note(`h:${h.id}`)}<div class="group">${logBox(h)}</div>`;
+    ${again(h) ? retryButton(h) : ''}</div>${note(`h:${h.id}`)}<div class="group">${logActs(h, false)}${logBox(h)}</div>`;
 }
 const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div class="group">${leftoverRows()}</div>`
   : S.runs ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
@@ -238,10 +270,8 @@ function closeLog() {
 }
 
 /* ---------- The server ---------- */
-// The read out (one asked before the screen was left, a session that ended say, is never the latest), the one asked
-// for meanwhile, which runs after it, a sync asked for and not yet answered, and the timer that takes Synced away
-let asking = null, rerun = null, posting = false, syncedTimer = 0;
-function refresh() {  // ends once the screen shows what the server says now
+let asking = null, rerun = null;
+function refresh() {
   if (asking) return rerun ??= asking.then(() => { rerun = null; return root && refresh(); });
   const mine = asking = read(() => asking === mine).finally(() => { if (asking === mine) asking = null; });
   return mine;
@@ -249,33 +279,19 @@ function refresh() {  // ends once the screen shows what the server says now
 async function read(latest) {
   try {
     const [runs, busyNow, waiting] = await Promise.all([api('/api/runs'), api('/api/busy'), api('/api/leftovers'),
-      api('/api/log').then(log => latest() && syncState(log))]);  // a sync shows as soon as its answer comes
+      api('/api/log').then(log => latest() && applySyncLog(log))]);
     if (!latest()) return;
     Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items, questions: busyNow.audio_questions });
     delete S.err.load;
   } catch (e) {
     if (!latest()) return;
-    S.err.load = e.message;  // shown under the heading, or as the whole screen while nothing has loaded
+    S.err.load = e.message;
   }
   draw();
 }
-// Syncing while /api/log says so, then Synced for 2 s; not decided while a press of Sync Now waits for its answer
-function syncState(log) {
-  if (posting || S.syncing === log.running) return;
-  if (S.syncing) {
-    S.synced = true;
-    say('Synced');
-    clearTimeout(syncedTimer);
-    syncedTimer = setTimeout(() => { S.synced = false; draw(); }, 2000);
-  }
-  S.syncing = log.running;
-  draw();
-}
-// One action of a row or a card: its button busy meanwhile, and the server's words under it when refused. A row still
-// there afterwards (the same question asked again, a job held by Pause All, a refresh refused) gives its button back.
 const act = (button, label, key, call, done) => busy(button, label, async () => {
   const visit = root, error = await call().then(() => null, e => e);
-  if (root !== visit) return LATE;  // the screen was left before the answer came, opened again or not: nothing to say or keep
+  if (root !== visit) return LATE;
   if (error) {
     S.err[key] = error.message;
     draw();
@@ -283,47 +299,54 @@ const act = (button, label, key, call, done) => busy(button, label, async () => 
     return LATE;
   }
   delete S.err[key];
-  done?.();  // what follows an answer: only one of this visit's, and not refused
+  done?.();
   await refresh();
   if (button.isConnected) return LATE;
 });
-async function sync() {
-  const visit = root;
-  delete S.err.sync;
-  posting = S.syncing = true;  // from the press: a second press asks for nothing
-  draw();
-  // 409: one is running already, which is what was asked for. Any answer, or none, is checked against /api/log.
-  const error = await api('/api/sync', {}).then(() => null, e => e.status === 409 ? null : e);
-  if (root !== visit) return;
-  posting = false;
-  asking = null;  // a read asked before the sync was says nothing of it: not that it is over
-  S.syncing = !error;
-  await refresh();  // Synced, said there, when it is over already
-  if (root !== visit || !S.syncing && !error) return;
-  if (!S.syncing) S.err.sync = error.message;  // shown only now: the answer lost, it can be running after all
-  draw();
-  say(S.syncing ? 'Syncing' : error.message);
+async function openJobOpts(batch, service) {
+  const cur = await api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(() => ({ options: {}, service_options: {} }));
+  sheet('Job Options', `<div class="group">${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.options) })}
+    ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.service_options) })}</div>`, {
+    action: 'Save',
+    submit: async form => {
+      await api(`/api/jobs/${encodeURIComponent(batch)}/options`, { service, options: parseOpts(form.options.value), service_options: parseOpts(form.service_options.value) });
+      say('Job options saved');
+    },
+  });
 }
 function onClick(e) {
   const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {};
-  // wide: the run's log opens or closes under its row, in place, and the address follows; a modified click opens a tab
   if (link && !narrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
-    const run = link.hash.split('/log/')[1], open = run !== params.run;  // the open row's click closes it
+    const run = link.hash.split('/log/')[1], open = run !== params.run;
     history.replaceState(null, '', open ? link.hash : '#/downloads');
     params = open ? { run } : {};
     draw();
     return link.focus({ preventScroll: true });
   }
   if (!b) return;
-  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry)), i = S.leftovers.find(f => f.folder === d.delete);
-  if ('sync' in d) sync();
+  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry || d.requeue)), i = S.leftovers.find(f => f.folder === d.delete);
+  if (d.hfilter) { S.filter = d.hfilter; S.limit = PAGE_SIZE; return draw(); }
+  if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
+  if ('clearHist' in d) {
+    const what = S.filter === 'failed' ? 'failed' : 'all';
+    confirmed(what === 'failed' ? 'Clear Failed History?' : 'Clear Download History?', what === 'failed' ? 'Clear Failed' : 'Clear All')
+      .then(yes => yes && act(b, 'Clearing', 'clear', () => api('/api/runs/clear', { what }), () => say('History cleared')));
+  }
+  if ('pauseAll' in d) act(b, 'Pausing', 'pa', () => api('/api/jobs/pause-all', {}));
+  if ('resumeAll' in d) act(b, 'Resuming', 'ra', () => api('/api/jobs/resume-all', {}));
+  if (d.jobPause) act(b, 'Pausing', `jp:${d.jobPause}`, () => api(`/api/jobs/${encodeURIComponent(d.jobPause)}/pause`, {}));
+  if (d.jobStop) act(b, 'Stopping', `js:${d.jobStop}`, () => api(`/api/jobs/${encodeURIComponent(d.jobStop)}/stop`, {}));
+  if (d.jobDel) confirmed('Delete this job?', 'Delete').then(yes => yes && act(b, 'Deleting', `jd:${d.jobDel}`,
+    () => api(`/api/jobs/${encodeURIComponent(d.jobDel)}`, undefined, 'DELETE')));
+  if (d.jobOpts) openJobOpts(d.jobOpts, d.jobSvc || '');
   if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${d.stop}/stop`, {}));
   if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));
   if (d.unqueue && c) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
+  if (d.requeue && c) act(b, 'Queueing', `rq:${c.id}`, () => api(`/api/queue/${c.episodeId}/add`, { batch: c.batch, run: c.id }));
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/ui/download', { episodeIds: [c.episodeId], retry: true,
     ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }),
-    () => location.hash === `#/downloads/log/${c.id}` && narrow() && location.replace('#/downloads'));  // its run folds into the retry: back to the list
+    () => location.hash === `#/downloads/log/${c.id}` && narrow() && location.replace('#/downloads'));
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
   if (d.copy) navigator.clipboard.writeText(d.copy).then(() => say('Code copied'), error => say(error.message));
@@ -337,25 +360,30 @@ function onSubmit(e) {
 export function render(main, p) {
   root = main;
   params = p;
+  S.filter = 'all';
+  S.limit = PAGE_SIZE;
   draw();
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
-  // service names and series art: without them, the tags and plain tiles show; refused, asked again on the next visit
   if (!library) state().then(draw, () => {});
   refresh();
+  let wasSyncing = isSyncing();
+  const stopSync = onSync(st => {
+    const done = wasSyncing && !st.syncing;
+    wasSyncing = !!st.syncing;
+    done ? refresh() : draw();
+  });
   const stopLive = live(cards => {
     const changed = cards.map(c => c.id).join() !== S.live.map(c => c.id).join();
     S.live = cards;
-    changed ? refresh() : draw();  // one started or ended: the queue, the history and the folder changed with it
+    changed ? refresh() : draw();
   });
-  const tick = setInterval(() => (S.syncing || S.live.length) && refresh(), 5000);  // approvals and a sync's end have no stream
+  const tick = setInterval(() => S.live.length && refresh(), 5000);
   return () => {
     root = null;
-    asking = rerun = null;  // what is still out is not the next visit's: it asks afresh
-    posting = false;
+    asking = rerun = null;
     S.err = {};
-    clearTimeout(syncedTimer);
-    S.syncing = S.synced = false;  // the next visit asks /api/log: a sync asked for here may never have started
+    stopSync();
     stopLive();
     clearInterval(tick);
     closeLog();

@@ -1,21 +1,12 @@
-// DownStream's shell: first-run set-up, sign-in, the sections and the one way to the server.
-// A screen is a module, static/js/<name>.js, loaded on its first visit: render(root, params) draws it into root and
-// returns its cleanup. It draws its heading before it waits for anything: the shell moves focus there right after
-// render. It imports what it shares from "app" or "./app.js": the server's import map sends both, and every screen,
-// to the address of its current version, so there is one copy of the shell.
-// Each export is described where it is defined, and in README.md (Run it from the source).
 
 const app = document.getElementById('app'), announcer = document.getElementById('live');
 const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
-export const LATE = Symbol('late');  // what work returns when it drew nothing new: its answer came late, or was refused
+export const LATE = Symbol('late');
 
-// The navigation: hash, label, icon, and the places under a section only the sidebar lists
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
   [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/stats', 'Stats', 'stats']]],
   ['#/services', 'Services', 'key', [['#/services/devices', 'Devices', 'chip']]], ['#/settings', 'Settings', 'gear']];
-// Each route: its screen's name, its module, and its own stylesheet under css/.
-// Its named groups are the screen's params. A screen not built yet opens the shell's Can't Load.
 const ROUTES = [
   [/^#\/series$/, 'Series', 'series.js', 'series.css'],
   [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js', 'detail.css'],
@@ -30,6 +21,7 @@ const ROUTES = [
   [/^#\/settings$/, 'Settings', 'settings.js', 'settings.css'],
   [/^#\/settings\/quality(?:\/(?<ladder>new|\d+))?$/, 'Quality', 'quality.js', 'quality.css'],
   [/^#\/settings\/audio$/, 'Audio', 'audio.js', 'audio.css'],
+  [/^#\/settings\/options$/, 'Options', 'options.js', 'options.css'],
   [/^#\/settings\/downloader(?:\/(?<view>yaml))?$/, 'Downloader', 'downloader.js', 'downloader.css'],
   [/^#\/settings\/backups$/, 'Backups', 'backups.js', 'backups.css'],
 ];
@@ -39,25 +31,17 @@ export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCode
 export const ic = (name, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
 export const img = (src, alt = '', attrs = '') => src ? `<img src="${esc(src)}" alt="${esc(alt)}"${attrs && ` ${attrs}`}>` : '';
-// An episode's code and its title, escaped; Sonarr's TBA is no title
 export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
-// A passed connection test, worded: its version, or else (Downloader) how many services it has
 export const connected = a => `Connected · ${a.version ? a.version.split('.').slice(0, 3).join('.') : `${a.services} service${a.services === 1 ? '' : 's'}`}`;
-// An approval or a sign-in, the server's words whole. An older core's link and code, which sync.py approval_from_job
-// writes as Open: and Code: lines, come apart from them; a link is a web address or it stays in the words.
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
   url: (msg.match(/^Open: (https?:\/\/\S+)$/m) || [])[1], code: (msg.match(/^Code: (\S+)$/m) || [])[1] });
-// A row to another screen: its name, what it shows of it (markup)
 export const goRow = (href, label, trail = '', attrs = '') => `<a class="cell go" href="${href}" ${attrs}><span>${esc(label)}</span>
   <span class="trail">${trail}${ic('chev', 'chev')}</span></a>`;
-// A link's badge: n things waiting on the user, as its aria-label says (needing); spaced as that name is
 export const badge = n => n ? `<span class="dot num" aria-hidden="true"> ${n}</span>` : '';
 export const needing = (name, n) => `${name}, ${n} need${n === 1 ? 's' : ''} you`;
 export const empty = (icon, title, text, action = '', bad = false) => `<div class="empty"><span class="eicon ${bad ? 'bad' : ''}">${ic(icon)}</span>
   <h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}${action}</div>`;
 let uid = 0;
-// A real input (type 'textarea': a text area) with its visible label; its error, or else its note, is linked to it.
-// trail: a control beside the input, such as Copy.
 export function field(name, label, { value = '', type = 'text', err = '', note = '', attrs = '', trail = '' } = {}) {
   const id = `f${++uid}`;
   const sub = err ? `<p class="fnote bad" id="${id}n">${ic('alert')}${esc(err)}</p>` : note ? `<p class="fnote" id="${id}n">${esc(note)}</p>` : '';
@@ -65,17 +49,13 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
   const input = type === 'textarea' ? `<textarea ${at} spellcheck="false">${esc(value)}</textarea>` : `<input ${at} type="${type}" value="${esc(value)}">`;
   return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
 }
-// A day and a time as people say them here, in Melbourne: "3 Dec" (the year only when it is not this one), "13:12";
-// day's o words other parts of the day, such as { weekday: 'short' }; when is the time today, else the day
 const HERE = { timeZone: 'Australia/Melbourne' }, year = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, year: 'numeric' });
 export const day = (at, o = { day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) }) =>
   new Date(at).toLocaleDateString('en-AU', { ...HERE, ...o });
 export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
 export const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
 const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
-// A language code's English name ("orig": the series' own); a code the browser doesn't know, as written
 export const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
-// The file a file input holds, read: { name, size, text }, or null when none is chosen; one that can't be read throws, worded
 export async function chosen(input) {
   const picked = input.files[0];
   if (!picked) return null;
@@ -85,39 +65,33 @@ export async function chosen(input) {
     throw new Error('This file can’t be read');
   }
 }
-// Copied, and said so; the clipboard needs a secure page (https or this machine), so elsewhere it rejects
 export async function copy(text) {
   await navigator.clipboard.writeText(text);
   say('Copied');
 }
 const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
 const LOGO = '<span class="wordmark" role="img" aria-label="DownStream"></span>';
-// Said from inside the open sheet or question: the page behind one is inert, and nothing there is read out. The announcer
-// follows them: seated again when one closes or is drawn afresh, so what was said a moment before is still heard.
 function seat() {
   const host = [...app.querySelectorAll(':scope > dialog[open]')].at(-1) || document.body;
   if (announcer.parentNode !== host) host.append(announcer);
 }
-let saying;  // what is said next takes the place of what has not been said yet: one thing is read out, not both
-export function say(text, from) {  // from: the screen it is said of; left by the time it is read, nothing is said
+let saying;
+export function say(text, from) {
   seat();
   announcer.textContent = '';
   clearTimeout(saying);
   saying = setTimeout(() => { if (!from || from.isConnected) announcer.textContent = text; }, 50);
 }
-// A group of rows still loading, under the screen's heading: drawn at once, replaced by what comes
 export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
   '<div class="cell"><div><i class="sk"></i><i class="sk"></i></div><i class="sk"></i></div>'.repeat(rows)}</div>`;
 export const values = form => Object.fromEntries(new FormData(form));
 const off = button => button.matches('[aria-disabled="true"], [aria-busy="true"]');
 
-// A button at work shows a spinner for its label; it keeps focus, a second press does nothing, and its form's other
-// buttons wait. The work ends in a new view, which replaces them; or it returns LATE or throws, and they are as they were.
 export async function busy(button, label, work) {
   if (off(button)) return;
   const text = button.innerHTML, name = button.getAttribute('aria-label');
   const others = [...(button.form?.querySelectorAll('button:not([aria-disabled="true"])') ?? [])].filter(b => b !== button);
-  button.setAttribute('aria-busy', 'true');  // still the main action, so not greyed: off() ignores a second press
+  button.setAttribute('aria-busy', 'true');
   button.setAttribute('aria-label', label);
   button.innerHTML = '<span class="spin"></span>';
   others.forEach(b => b.setAttribute('aria-disabled', 'true'));
@@ -133,12 +107,9 @@ export async function busy(button, label, work) {
 }
 
 /* ---------- The server ---------- */
-let shown = '';  // what the page shows: 'setup', 'signin' or 'app'
+let shown = '';
 const failure = (message, status) => Object.assign(new Error(message), { status });
 
-// Every request goes through here: JSON both ways, marked as the page's own (X-DownStream). A 401 to anything but the
-// sign-in itself is a session that ended (or a set-up finished elsewhere): the page goes to sign-in, once, and the
-// caller's promise never settles, as its screen is gone.
 export async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   const headers = { 'X-DownStream': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
   let r, text;
@@ -152,7 +123,6 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
     if (shown !== 'signin') signIn();
     return new Promise(() => {});
   }
-  // the server words its own errors in plain text; anything else (a proxy's error page) is named by its status
   const own = r.headers.get('Content-Type')?.startsWith('text/plain') && text.trim();
   if (!r.ok) throw failure(own || `${r.status} ${r.statusText}`.trim(), r.status);
   try {
@@ -162,33 +132,27 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
   }
 }
 
-export let S = null;  // /api/state as last loaded: a screen draws from it at once while a fresh one loads
-let asked = 0, got = 0, signed = 0;  // signed: the last state() asked before a screen read the sign-ins afresh
+export let S = null;
+let asked = 0, got = 0, signed = 0;
 export function state() {
   const mine = ++asked;
   return api('/api/state').then(answer => {
-    if (mine < got) return;  // asked before the one already shown: older
-    if (mine <= signed) answer.authentication = S.authentication;  // its sign-ins are older than a screen's since
+    if (mine < got) return;
+    if (mine <= signed) answer.authentication = S.authentication;
     S = answer;
     got = mine;
     counts();
   });
 }
-// The sign-ins as a screen has just read them, newer than S has them: the navigation's Services count follows
 export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, counts(); }
-export const svc = tag => S?.service_names[tag] || tag;  // a service's name; its tag until S has loaded
+export const svc = tag => S?.service_names[tag] || tag;
 
-// One unit of the config saved (#447): unit is a section ("settings") or "series:<tvdb>", config what /api/state,
-// /api/config or the last save answered. The unit goes back as config has it, with edits over it: only the keys the
-// screen shows, a secret only when typed (config holds none); a section that is a list goes whole; null edits stop
-// managing a series. The server keeps the rest. Resolves to the config as now saved, its stamps and versions included;
-// refused, it throws the server's words (409: changed elsewhere). unit may be { unit: edits }: several units in one save,
-// as a ladder renamed with every unit that names it, which the server refuses one at a time.
-export function save(config, unit, edits) {
-  const units = typeof unit === 'string' ? { [unit]: edits } : unit, body = { changed: Object.keys(units), base: config.versions };
+export function save(config, unit, edits, extra = {}) {
+  const units = typeof unit === 'string' ? { [unit]: edits } : unit, body = { changed: Object.keys(units), base: config.versions, ...extra };
   for (const [name, changes] of Object.entries(units)) {
     const [section, tvdb] = name.split(':');
-    const value = Array.isArray(changes) ? changes : changes && { ...(tvdb ? config.series[tvdb] : config[section]), ...changes };
+    const replace = !tvdb && section === 'defaults';
+    const value = Array.isArray(changes) || replace ? changes : changes && { ...(tvdb ? config.series[tvdb] : config[section]), ...changes };
     if (tvdb) (body.series ??= {})[tvdb] = value;
     else body[section] = value;
   }
@@ -201,15 +165,13 @@ const focusOn = el => {
   if (el.matches('h1')) el.tabIndex = -1;
   el.focus({ preventScroll: true });
 };
-// One cross-fade per change of view; the first paint, and a browser without view transitions, swap at once
 function show(update) {
   const changed = !!app.firstElementChild;
-  for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();  // its screen hears of it, a question is answered no
+  for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();
   if (changed && document.startViewTransition) document.startViewTransition(() => update(changed));
   else update(changed);
 }
 
-// An edit takes back its field's error
 export function unmark(el) {
   if (!el.getAttribute('aria-invalid')) return;
   el.removeAttribute('aria-invalid');
@@ -217,8 +179,6 @@ export function unmark(el) {
   el.closest('.fcell')?.querySelector('.fnote.bad')?.remove();
 }
 
-// Sign-in and set-up: one form on a dark stage. submit handles its primary button, act its other buttons (data-act),
-// input every edit; focus goes to the first field in error, else what `at` names, else the new view's heading.
 function auth(title, body, { submit, act, input } = {}, at = '') {
   show(changed => {
     wear(null);
@@ -240,39 +200,34 @@ function auth(title, body, { submit, act, input } = {}, at = '') {
     });
     const wrong = form.querySelector('[aria-invalid="true"]');
     focusOn(wrong || at && form.querySelector(at) || changed && form.querySelector('h1'));
-    if (wrong?.type === 'password') wrong.select();  // a refused password or key: typing replaces it
+    if (wrong?.type === 'password') wrong.select();
   });
 }
 
 /* ---------- Sheets and confirmations: native modal dialogs, which hold Tab, close on Esc and make the page inert ---------- */
-// One of each, in the app, so a change of view takes it away. Closed, focus goes back to its opener, or to the heading.
 function modal(kind) {
   let d = app.querySelector(`:scope > dialog.${kind}`);
   if (!d) {
     d = app.appendChild(Object.assign(document.createElement('dialog'), { className: kind }));
     d.addEventListener('close', () => document.activeElement === document.body && focusOn(app.querySelector('main h1')));
     d.addEventListener('close', seat);
-    d.addEventListener('cancel', e => d.querySelector('[aria-busy="true"]') && e.preventDefault());  // its answer needs it open
+    d.addEventListener('cancel', e => d.querySelector('[aria-busy="true"]') && e.preventDefault());
   }
   if (!d.open) d.returnValue = '';
   return d;
 }
 
-// A sheet holding one form: Cancel (o.cancel, '' for none), the title, o.action (its primary button) and body. A submit
-// button runs o.submit(form), busy and held open meanwhile. Resolved, the sheet closes with returnValue 'ok', unless submit drew a new
-// sheet, which takes its place; thrown, the error's message shows under the form, as written. A data-close button
-// closes it, its value the returnValue. Returns the <dialog>: its close event tells the screen.
 export function sheet(title, body, { action = '', cancel = 'Cancel', submit = () => {} } = {}) {
   const d = modal('sheet');
   d.setAttribute('aria-labelledby', 'sheet-t');
   d.innerHTML = `<div class="grab" aria-hidden="true"></div><form novalidate><div class="bar-h"><span>${cancel
     ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 id="sheet-t" tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
-  seat();  // an open sheet drawn afresh has just lost the announcer
+  seat();
   const form = d.querySelector('form');
   form.addEventListener('click', e => {
     const close = e.target.closest('[data-close]');
-    if (close) e.preventDefault();  // a close button of any type: it never submits
+    if (close) e.preventDefault();
     if (close && !off(close)) d.close(close.value);
   });
   form.addEventListener('input', e => unmark(e.target));
@@ -280,8 +235,8 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
     e.preventDefault();
     const button = e.submitter || form.querySelector('.primary');
     button && busy(button, button.textContent.trim(), async () => {
-      try { await submit(form); } catch (error) {  // refused: an error of the form, which no field of it can claim
-        form.querySelector('#sheet-err')?.remove();  // an alert of its own: the page's announcer is inert behind a sheet
+      try { await submit(form); } catch (error) {
+        form.querySelector('#sheet-err')?.remove();
         form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
         return LATE;
       }
@@ -293,8 +248,6 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
   return d;
 }
 
-// A question before what can't be undone: Cancel, focused first, or the action. Resolves true for the action only.
-// danger false: an action that keeps what it replaces, not drawn in red.
 export function confirmed(title, action, text = '', danger = true) {
   const d = modal('confirm');
   d.setAttribute('role', 'alertdialog');
@@ -306,8 +259,6 @@ export function confirmed(title, action, text = '', danger = true) {
   return new Promise(resolve => d.addEventListener('close', () => resolve(d.returnValue === 'yes'), { once: true }));
 }
 
-// A sheet that asks for the password, then runs work(password). A wrong one is marked on its field and kept, selected to
-// type over; other refusals show under the form. The password lives only in this sheet: never kept, never sent elsewhere.
 export function withPassword(title, action, work, before = '') {
   const ask = (value = '', err = '') => {
     const d = sheet(title, `${before}<div class="group">${field('password', 'Password', { type: 'password', value, err,
@@ -317,8 +268,8 @@ export function withPassword(title, action, work, before = '') {
         try { await work(typed); } catch (e) { if (e.status !== 403) throw e; ask(typed, e.message); }
       } });
     const pw = d.querySelector('[name="password"]'), go = d.querySelector('.primary'), check = () => go.setAttribute('aria-disabled', String(!pw.value));
-    pw.addEventListener('input', check);  // every refused try counts toward the lockout: nothing is sent empty
-    d.addEventListener('close', () => pw.remove(), { once: true });  // the password goes with its sheet, typed or drawn back in
+    pw.addEventListener('input', check);
+    d.addEventListener('close', () => pw.remove(), { once: true });
     check();
     if (err) pw.select();
     return d;
@@ -326,17 +277,14 @@ export function withPassword(title, action, work, before = '') {
   return ask();
 }
 
-// A message over a screen's content: cls ok, warn, bad (an alert) or '' (news); text and action are markup
 export const banner = (cls, icon, title, text = '', action = '') => `<div class="group callout" role="${cls === 'bad' ? 'alert' : 'status'}" tabindex="-1">
   <div class="banner">${glyph(`${cls} lg`, icon)}<div><div class="t">${title}</div>${text ? `<div class="s">${text}</div>` : ''}</div>${action || '<span></span>'}</div></div>`;
 export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
 
 /* ---------- Live downloads: one stream, from entering the app to signing in again ---------- */
-let stream = null, runs = null, queue = '';  // the downloads going on, as the stream last sent them, and its mark of the queue
+let stream = null, runs = null, queue = '';
 const watchers = new Set();
 
-// fn(cards, queue) as soon as the downloads going on are known, then on each change: the running ones (the queue is not
-// among them: queue changes with it), a question waiting in a card's prompt. Returns the call that stops it; signing out stops them all.
 export function live(fn) {
   watchers.add(fn);
   if (runs) fn(runs, queue);
@@ -347,28 +295,23 @@ function watch() {
   const mine = stream = new EventSource('/api/runs/live');
   mine.onmessage = e => {
     const before = runs?.map(card => card.id).join(), was = queue;
-    runs = JSON.parse(e.data), queue = e.lastEventId;  // the message's id: web.py runs_live
+    runs = JSON.parse(e.data), queue = e.lastEventId;
     if (runs.map(card => card.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
     counts();
     watchers.forEach(fn => fn(runs, queue));
   };
-  // The browser reconnects a dropped stream itself, not one answered otherwise (a proxy's error page, a session ended):
-  // a call finds which. An ended session goes to sign-in there; anything else, the stream is tried again.
   const again = () => mine === stream && watch();
   mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && api('/api/busy').then(again, again), 5000);
 }
 
 /* ---------- The navigation's badges ---------- */
-let busyNow = null, asking = null, again = false, askedAt = 0;  // /api/counts last answered, the ask out, one more wanted, when asked
-// shortcut: asked on each view and as runs go on; an audio question while none runs shows on the next view.
-// A screen that changed what is counted (an audio question answered) asks too.
+let busyNow = null, asking = null, again = false, askedAt = 0;
 export function ask() {
   askedAt = Date.now();
-  if (asking) return void (again = true);  // the answer on its way may be older than what asks now: asked again once it lands
+  if (asking) return void (again = true);
   const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})
-    .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });  // signed out meanwhile: dropped
+    .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });
 }
-// What waits on the user; sign-ins of the services in use (web.py services_in_use)
 function counts() {
   const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
@@ -379,30 +322,95 @@ function counts() {
   for (const link of app.querySelectorAll(':is(.side, .tabbar) a')) {
     link.querySelector('.dot, .n')?.remove();
     const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
-    const n = !w && link.closest('.side') && plain[href];  // a plain count: the sidebar's only, where nothing waits
+    const n = !w && link.closest('.side') && plain[href];
     if (w || n) link.setAttribute('aria-label', w ? needing(name, w) : `${name}, ${n}`);
     else link.removeAttribute('aria-label');
     link.insertAdjacentHTML('beforeend', w ? badge(w) : n ? `<span class="n num" aria-hidden="true"> ${n}</span>` : '');
   }
 }
 
+/* ---------- Global Sync Now ---------- */
+let syncing = false, synced = false, syncPosting = false, syncTimer = 0, syncSeq = 0, syncPollTimer = 0;
+export let syncErr = '';
+export const isSyncing = () => syncing;
+const syncListeners = new Set();
+export function onSync(fn) { syncListeners.add(fn); return () => syncListeners.delete(fn); }
+const syncMarkup = (sm = '') => {
+  const st = syncing ? 'busy' : synced ? 'done' : 'idle', on = s => s === st ? 'on' : '';
+  return `<button class="btn ${sm} sync" type="button" data-sync ${syncing ? 'aria-disabled="true"' : ''}><span class="swap" aria-hidden="true">${ic('sync', on('idle'))
+  }<span data-st="busy" class="${on('busy')}"><span class="spin"></span></span>${ic('check', on('done'))}</span><span class="swap lbl"><span data-st="idle" class="${
+    on('idle')}">Sync Now</span><span data-st="busy" class="${on('busy')}">Syncing</span><span data-st="done" class="${on('done')}">Synced</span></span></button>`;
+};
+function paintSync() {
+  const st = syncing ? 'busy' : synced ? 'done' : 'idle';
+  for (const b of app.querySelectorAll('[data-sync]')) {
+    syncing ? b.setAttribute('aria-disabled', 'true') : b.removeAttribute('aria-disabled');
+    const icons = b.querySelector('.swap:not(.lbl)')?.children;
+    if (icons?.length === 3) {
+      icons[0].classList.toggle('on', st === 'idle');
+      icons[1].classList.toggle('on', st === 'busy');
+      icons[2].classList.toggle('on', st === 'done');
+    }
+    for (const el of b.querySelectorAll('.lbl [data-st]')) el.classList.toggle('on', el.dataset.st === st);
+  }
+  syncListeners.forEach(fn => fn({ syncing, synced, err: syncErr }));
+}
+export function applySyncLog(log, seq = syncSeq) {
+  if (seq < syncSeq || syncPosting || syncing === !!log.running) return;
+  if (syncing) {
+    synced = true;
+    say('Synced');
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => { synced = false; paintSync(); }, 2000);
+  }
+  syncing = !!log.running;
+  if (syncing) syncErr = '';
+  paintSync();
+}
+export function checkSync() {
+  const mine = ++syncSeq;
+  return api('/api/log').then(log => { if (shown === 'app') applySyncLog(log, mine); }, () => {});
+}
+async function triggerSync() {
+  if (syncPosting || syncing) return;
+  const visit = turn;
+  syncErr = '', syncPosting = syncing = true, synced = false;
+  clearTimeout(syncTimer);
+  paintSync();
+  const error = await api('/api/sync', {}).then(() => null, e => e.status === 409 ? null : e);
+  if (shown !== 'app') {
+    syncPosting = false, syncing = false;
+    return;
+  }
+  syncPosting = false;
+  syncing = !error;
+  const mine = ++syncSeq;
+  const log = await api('/api/log').catch(() => null);
+  if (shown !== 'app') return;
+  if (log) applySyncLog(log, mine);
+  if (!syncing && error && visit === turn) syncErr = error.message;
+  paintSync();
+  if (visit === turn) {
+    if (syncing) say('Syncing');
+    else if (error) say(error.message);
+  }
+}
+
 /* ---------- Shell and routes ---------- */
-export let turn = 0;  // one more per change of view: a screen left stays connected until the next one draws (#545)
+export let turn = 0;
 let leave = () => {};
 
-// The sidebar marks the place listed nearest the hash, the tab bar its section
 function shell(hash) {
   const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = SECTIONS.find(within), here = tab?.[3]?.find(within) || tab;
   const link = (place, at) => `<a href="${place[0]}" ${place === at ? 'aria-current="page"' : ''}>${ic(place[2])}<span>${place[1]}</span></a>`;
   const side = SECTIONS.map(s => link(s, here) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
     s[3].map(k => link(k, here)).join('')}</div>` : '')).join('');
   const tabs = SECTIONS.map(s => link(s, tab)).join('');
-  return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${side}</nav>
-    <div class="scroll"><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
+  return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${side}
+    <div class="side-foot">${syncMarkup('block')}</div></nav><div class="scroll"><div class="mbar narrow-only"><span class="mbrand" aria-hidden="true">${LOGO}</span>
+    ${syncMarkup('sm')}</div><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
 }
 
-// A section's error state. Sign Out lives in Settings, so it stays reachable while Settings can't be drawn.
-// A whole screen drawn again: focus in it goes to its heading, as what had it is gone; focus elsewhere stays
 export function paint(root, html) {
   const focused = root.contains(document.activeElement);
   root.innerHTML = html;
@@ -412,8 +420,6 @@ export const failed = (label, title, message) => `<div class="titlebar"><h1 clas
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
 
-// A screen's own stylesheet, at its version's address (the import map has it): added switched off (media "not all"),
-// it loads without touching the screen still showing. Resolves once loaded; one that fails is dropped, to be asked again.
 const stylesheets = new Map();
 function styles(name) {
   if (!name) return null;
@@ -432,7 +438,6 @@ function styles(name) {
   }
   return stylesheets.get(name).ready;
 }
-// Only the screen showing has its stylesheet on: two screens' rules never meet, whatever was visited first
 function wear(name) {
   stylesheets.forEach((link, key) => { link.media = key === name ? 'all' : 'not all'; });
 }
@@ -444,11 +449,13 @@ async function route() {
     return route();
   }
   const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
+  syncErr = '';
   ask();
+  checkSync();
   let screen, worn = style;
-  try {  // the module and its stylesheet together: the screen first draws with both in
+  try {
     [screen] = await Promise.all([import(`./${file}`), styles(style)]);
-  } catch {  // page files need no session: ask whether the server answers at all, and whether the session ended meanwhile
+  } catch {
     const session = await api('/api/session').catch(e => ({ error: e.message }));
     if (mine !== turn || shown !== 'app') return;
     if (session.logged_in === false) return signIn();
@@ -456,10 +463,10 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
-  leave();  // first: the sheet the change of view closes tells a screen that knows it has gone
+  leave();
   leave = () => {};
   show(changed => {
-    if (mine !== turn) return;  // a newer view came while this one waited to be drawn: it draws instead
+    if (mine !== turn) return;
     wear(worn);
     app.innerHTML = shell(hash);
     counts();
@@ -472,17 +479,18 @@ async function route() {
       main.innerHTML = failed(label, `Can’t Load ${label}`, NOT_LOADED);
     }
     if (changed) focusOn(main.querySelector('h1'));
-    if (!asked) state().catch(() => {});  // the navigation's counts, on a screen that never asks for them
+    if (!asked) state().catch(() => {});
   });
 }
 
 function enter() {
   shown = 'app';
   if (!stream) watch();
+  clearInterval(syncPollTimer);
+  syncPollTimer = setInterval(() => shown === 'app' && syncing && checkSync(), 3000);
   route();
 }
 
-// Signed out, whatever shows by then. A failure is drawn only over the view it was asked from.
 async function signOut(button) {
   const mine = turn;
   await busy(button, 'Signing out', async () => {
@@ -500,16 +508,15 @@ async function signOut(button) {
   });
 }
 
-// A button or link that is off, or at work, takes no press: no screen has to ask
 app.addEventListener('click', e => {
   if (!e.target.closest('button, a')?.matches('[aria-disabled="true"], [aria-busy="true"]')) return;
   e.preventDefault();
   e.stopImmediatePropagation();
 }, true);
-// What any screen may put on a button: data-reload loads the page again, data-signout signs out
 app.addEventListener('click', e => {
-  const button = e.target.closest('[data-reload], [data-signout]');
+  const button = e.target.closest('[data-reload], [data-signout], [data-sync]');
   if (button?.hasAttribute('data-reload')) location.reload();
+  else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
   else if (button && !off(button)) signOut(button);
 });
 addEventListener('hashchange', () => shown === 'app' && route());
@@ -517,11 +524,16 @@ addEventListener('hashchange', () => shown === 'app' && route());
 /* ---------- Sign-in ---------- */
 function signIn(err = '', password = '') {
   shown = 'signin';
-  turn++;  // a screen still loading is not drawn over the sign-in
+  turn++;
+  syncing = synced = syncPosting = false, syncErr = '';
+  clearTimeout(syncTimer);
   leave();
   leave = () => {};
   stream?.close();
   stream = runs = busyNow = asking = null;
+  clearInterval(syncPollTimer);
+  clearTimeout(syncTimer);
+  syncing = synced = syncPosting = false, syncErr = '';
   watchers.clear();
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
     { type: 'password', value: password, err, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {

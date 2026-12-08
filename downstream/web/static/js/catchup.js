@@ -10,20 +10,22 @@ const bar = `<div class="selbar material" role="toolbar" aria-label="Selection">
 const loading = `<div class="scards" aria-hidden="true">${[3, 2].map(n => `<div class="scard"><div class="sc-h sk"></div>${skeleton(n)
   .replace('class="group"', 'class="sc-rows"')}</div>`).join('')}</div><span class="sr" role="status">Loading missing episodes</span>`;
 // The rows of a series by its art: its logo on a dark stage, or without art its name on the page's own quiet fill
-function card(eps, sel) {
-  const { tvdbId, series: title } = eps[0], s = S?.series.find(s => s.tvdbId === tvdbId), art = !!s?.fanart, all = eps.every(e => sel.has(e.episodeId));
-  return `<section class="scard" aria-labelledby="sc-${tvdbId}"><div class="${art ? 'stage' : 'noart'} sc-h">${art ? `${amb(s)}<div class="sc-art">${img(s.fanart)}</div>` : ''}
-    <div class="sc-in">${art ? '' : `<span class="sc-ph" aria-hidden="true">${ic('series')}</span>`}<div class="sc-name"><h2 class="sc-t" id="sc-${tvdbId}">${
+function card(eps, sel, expanded) {
+  const { tvdbId, series: title } = eps[0], s = S?.series.find(s => s.tvdbId === tvdbId), art = !!s?.fanart;
+  const all = eps.every(e => sel.has(e.episodeId)), open = expanded.has(tvdbId);
+  return `<section class="scard" aria-labelledby="sc-${tvdbId}" data-tvdb="${tvdbId}"><div class="${art ? 'stage' : 'noart'} sc-h">${art ? `${amb(s)}<div class="sc-art">${
+    img(s.fanart)}</div>` : ''}<div class="sc-in">${art ? '' : `<span class="sc-ph" aria-hidden="true">${ic('series')}</span>`}<div class="sc-name"><h2 class="sc-t" id="sc-${tvdbId}">${
     art && s.clearlogo ? img(s.clearlogo, title) : `<span class="tt">${esc(title)}</span>`}</h2><div class="sc-n">${plural(eps.length, 'Episode', 'Episodes')}</div></div>
-    ${eps.length > 1 ? `<button class="btn sm" type="button" data-all="${esc(title)}" aria-label="${all ? 'Deselect' : 'Select'} All of ${esc(title)}">${all
-      ? 'Deselect' : 'Select'} All</button>` : ''}</div></div><div class="sc-rows">${eps.map(e => `<label class="cell lead pickrow">
-    <input class="tick" type="checkbox" value="${e.episodeId}" ${sel.has(e.episodeId) ? 'checked' : ''}><div><div class="t"><span class="sr">${esc(title)} </span>${
-    esc(e.title || 'TBA')}</div><div class="s">${esc(e.sxxeyy)} · Aired ${day(e.aired)}</div></div><span></span></label>`).join('')}</div></section>`;
+    <div class="sc-acts"><button class="btn sm" type="button" data-expand="${tvdbId}" aria-expanded="${open}" aria-controls="cu-${tvdbId}">${open ? 'Hide' : 'Episodes'}${
+    ic('chev', 'chev')}</button>${eps.length > 1 ? `<button class="btn sm" type="button" data-all="${esc(title)}" aria-label="${all ? 'Deselect' : 'Select'} All of ${
+    esc(title)}">${all ? 'Deselect' : 'Select'} All</button>` : ''}</div></div></div><div class="sc-rows" id="cu-${tvdbId}" ${open ? '' : 'hidden'}>${eps.map(e =>
+    `<label class="cell lead pickrow"><input class="tick" type="checkbox" value="${e.episodeId}" ${sel.has(e.episodeId) ? 'checked' : ''}><div><div class="t"><span class="sr">${
+      esc(title)} </span>${esc(e.title || 'TBA')}</div><div class="s">${esc(e.sxxeyy)} · Aired ${day(e.aired)}</div></div><span></span></label>`).join('')}</div></section>`;
 }
 
 export function render(root) {
-  const sel = new Set(), sent = new Map();  // picked; queued from here (by its job), until the live downloads list them
-  let items = null, days = '', refusal = '', going = new Set(), asked = 0, stale = false, seen = null;  // seen: what the downloads listed while one was asked
+  const sel = new Set(), sent = new Map(), expanded = new Set();
+  let items = null, days = '', refusal = '', going = new Set(), asked = 0, stale = false, seen = null;
   root.innerHTML = `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Catch-Up</h1><div data-k="bar">${bar}</div></div>
     <div class="filter fcell"><label for="cu-days">Aired</label><select class="field" id="cu-days" disabled>${DAYS.map(([v, l]) =>
       `<option value="${v}">${l}</option>`).join('')}</select></div><div data-k="note"></div><div data-k="list">${loading}</div>`;
@@ -48,7 +50,7 @@ export function render(root) {
     fill(at('bar'), !shown || shown.length || seen ? bar : '');
     fill(at('note'), refusal ? `<div class="group callout"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Queued</div>
       <div class="s">${esc(refusal)}</div></div><span></span></div></div>` : '');
-    fill(at('list'), !shown ? loading : shown.length ? `<div class="scards">${[...cards.values()].map(eps => card(eps, sel)).join('')}</div>`
+    fill(at('list'), !shown ? loading : shown.length ? `<div class="scards">${[...cards.values()].map(eps => card(eps, sel, expanded)).join('')}</div>`
       : days ? empty('check', 'Nothing Missing', `Nothing aired in the ${DAYS.find(d => d[0] === days)[1].toLowerCase()} is missing.`,
         '<button class="btn" type="button" data-alltime>Show All Time</button>')
       : empty('check', 'Caught Up', 'Every aired episode of the series DownStream manages is in Sonarr.'));
@@ -99,6 +101,12 @@ export function render(root) {
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
     if (t?.matches('[data-alltime]')) filter.value = days = '', filter.focus(), load(true);
+    if (t?.dataset.expand) {
+      const id = +t.dataset.expand;
+      expanded.has(id) ? expanded.delete(id) : expanded.add(id);
+      draw();
+      root.querySelector(`[data-expand="${id}"]`)?.focus();
+    }
     if (t?.dataset.all) {
       const ticks = [...t.closest('section').querySelectorAll('.tick')], on = !ticks.every(x => x.checked);
       ticks.forEach(x => { x.checked = on; on ? sel.add(+x.value) : sel.delete(+x.value); });

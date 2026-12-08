@@ -36,10 +36,14 @@ def both_managed(tmp_path) -> dict:
     return config
 
 
-def opened(downstream, tmp_path, page: Page, hash: str, config: dict | None = None):
+def opened(downstream, tmp_path, page: Page, hash: str, config: dict | None = None, *, expand: bool = True):
     server = downstream(config or both_managed(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/{hash}")
+    if expand and hash == "#/downloads/catchup":
+        page.locator(".scard, .empty").first.wait_for()
+        while page.locator('[data-expand][aria-expanded="false"]').count():
+            page.locator('[data-expand][aria-expanded="false"]').first.click()
     return server
 
 
@@ -98,7 +102,7 @@ def test_catch_up_shows_a_refusal_and_keeps_the_selection(downstream, tmp_path, 
 
 def test_catch_up_that_cant_reach_sonarr_says_why(downstream, tmp_path, screen):
     answer(screen, "missing", SONARR_DOWN, 502)
-    opened(downstream, tmp_path, screen, "#/downloads/catchup")
+    opened(downstream, tmp_path, screen, "#/downloads/catchup", expand=False)
     expect(screen.get_by_role("heading", name="Can’t Load Missing Episodes")).to_be_visible()
     expect(on_screen(screen, SONARR_DOWN)).to_be_visible()
     expect(screen.get_by_role("button", name="Try Again")).to_be_visible()
