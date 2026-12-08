@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -667,3 +668,246 @@ def test_migration_resolve_env_precedence_and_strip_legacy_web_keys(monkeypatch:
     # Original input dict is not mutated.
     assert "downloader_mode" in raw["settings"]
     assert "backend" in raw["service_defaults"]["NF"]
+
+
+async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Web Sign In (`start_authentication_setup`) sends auth_only=True so in-process create_session
+    enables local_server_auth, loads server cookies/credentials, and clears needs_user_action."""
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import service as core_service_mod
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api import session_store as session_store_mod
+    from downstream.downloader.core.api.stats import stats as api_stats
+
+    verified_proxies: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        core_service_mod,
+        "verify_proxy_exit",
+        lambda session: verified_proxies.append(dict(session.proxies)) or {"country": "AU", "ip": "203.0.113.1"},
+    )
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    sync_mod = web_mod.sonarr_sync
+
+    # Register an isolated test service that requires server cookies and credentials to authenticate.
+    svc_root = tmp_path / "extra_services"
+    svc_dir = svc_root / "COOKIEAUTH"
+    svc_dir.mkdir(parents=True)
+    record_file = tmp_path / "auth_seen.json"
+    (svc_dir / "__init__.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "import click\n"
+        "from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState\n"
+        "from downstream.downloader.core.service import Service\n"
+        "\n"
+        "class COOKIEAUTH(Service):\n"
+        "    ALIASES = ('cookieauth',)\n"
+        "    AUTH_METHODS = ('cookies', 'credentials')\n"
+        "\n"
+        "    @staticmethod\n"
+        "    @click.command(name='COOKIEAUTH')\n"
+        "    @click.argument('title', type=str)\n"
+        "    @click.pass_context\n"
+        "    def cli(ctx, **kwargs):\n"
+        "        return COOKIEAUTH(ctx, **kwargs)\n"
+        "\n"
+        "    def __init__(self, ctx, title):\n"
+        "        self.title = title\n"
+        "        super().__init__(ctx)\n"
+        "\n"
+        "    def get_titles(self):\n"
+        "        return []\n"
+        "\n"
+        "    def get_tracks(self, title):\n"
+        "        return []\n"
+        "\n"
+        "    def get_chapters(self, title):\n"
+        "        return []\n"
+        "\n"
+        "    def authenticate(self, cookies=None, credential=None):\n"
+        "        super().authenticate(cookies, credential)\n"
+        "        jar = self.session.cookies.get_dict()\n"
+        f"        Path({str(record_file)!r}).write_text(json.dumps({{\n"
+        "            'title': self.title,\n"
+        "            'cookies': jar,\n"
+        "            'username': credential.username if credential else None,\n"
+        "            'password': credential.password if credential else None,\n"
+        "        }), encoding='utf-8')\n"
+        "        if jar.get('NetflixId') != 'server-cookie-token' or not credential or credential.username != 'member@example.test':\n"
+        "            raise EnvironmentError('COOKIEAUTH requires server cookies and credentials')\n"
+        "        self.session.cookies.set('SecureNetflixId', 'refreshed-server-token', domain='.cookieauth.example', path='/')\n"
+        "        self.observe_authentication(\n"
+        "            AuthenticationObservation(AuthenticationState.AUTHENTICATED, method='cookies')\n"
+        "        )\n",
+        encoding="utf-8",
+    )
+
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir()
+    cookie_file = cookies_dir / "COOKIEAUTH.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n.cookieauth.example\tTRUE\t/\tTRUE\t2147483647\tNetflixId\tserver-cookie-token\n",
+        encoding="utf-8",
+    )
+
+    dl_secret = secrets.token_hex(12)
+    test_cred_value = secrets.token_hex(8)
+    cfg_dir = tmp_path / "engine_cfg"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "downstream.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "credentials": {"COOKIEAUTH": {"default": f"member@example.test:{test_cred_value}"}},
+                "directories": {
+                    "cookies": str(cookies_dir),
+                    "cache": str(tmp_path / "cache"),
+                    "temp": str(tmp_path / "temp"),
+                    "downloads": str(tmp_path / "downloads"),
+                    "wvds": str(tmp_path / "wvds"),
+                    "prds": str(tmp_path / "prds"),
+                    "services": [str(svc_root)],
+                },
+                "serve": {"api_secret": dl_secret},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(cfg_file))
+    reloaded_cfg = core_config_mod.Config.from_yaml(cfg_file)
+    orig_cfg_dict = dict(core_config_mod.config.__dict__)
+    orig_services = list(services_mod.SERVICES)
+    orig_modules = dict(services_mod.MODULES)
+    orig_aliases = dict(services_mod.ALIASES)
+    orig_shadowed = list(services_mod.SHADOWED)
+    orig_load_errors = list(services_mod.LOAD_ERRORS)
+    orig_mode = api_stats.mode
+
+    try:
+        core_config_mod.config.__dict__.update(reloaded_cfg.__dict__)
+        monkeypatch.setattr(core_config_mod, "config_load_error", None)
+        assert services_mod.reload_services({"COOKIEAUTH"}) == []
+        api_stats.mode = "full"
+
+        web_mod.write_config(
+            {
+                **web_mod.read_config(),
+                "service_defaults": {"COOKIEAUTH": {"options": {"--proxy": "http://127.0.0.1:8888"}}},
+                "series": {101: {"service": "COOKIEAUTH", "title": "https://cookieauth.example/show/1"}},
+            }
+        )
+        # Seed a stale needs_user_action observation that Sign In must clear to validated.
+        sync_mod.record_authentication_observation(
+            "COOKIEAUTH",
+            "",
+            "needs_user_action",
+            "2026-01-01T00:00:00+00:00",
+        )
+        assert sync_mod.read_authentication_observations()[""]["COOKIEAUTH"]["state"] == "needs_user_action"
+
+        app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+            serve_cfg={"api_secret": dl_secret},
+        )
+
+        async with TestClient(TestServer(app)) as client:
+            started = await asyncio.to_thread(sync_mod.start_authentication_setup, "COOKIEAUTH")
+            assert started == {"service": "COOKIEAUTH", "backend": "", "state": "authenticating"}
+
+            deadline = time.monotonic() + 10.0
+            final_setups: list[dict[str, Any]] = []
+            while time.monotonic() < deadline:
+                final_setups = await asyncio.to_thread(sync_mod.authentication_setups)
+                if final_setups and final_setups[0].get("state") in (
+                    "authenticated",
+                    "error",
+                    "timed_out",
+                    "cancelled",
+                ):
+                    break
+                await asyncio.sleep(0.05)
+
+            assert final_setups == [
+                {
+                    "service": "COOKIEAUTH",
+                    "backend": "",
+                    "state": "authenticated",
+                    "method": "cookies",
+                }
+            ]
+            seen = json.loads(record_file.read_text(encoding="utf-8"))
+            assert seen == {
+                "title": "",
+                "cookies": {"NetflixId": "server-cookie-token"},
+                "username": "member@example.test",
+                "password": test_cred_value,
+            }
+            assert verified_proxies == [{"all": "http://127.0.0.1:8888"}]
+            # Refreshed login cookies must be persisted back to the server cookie file.
+            saved_cookies = cookie_file.read_text(encoding="utf-8")
+            assert "NetflixId\tserver-cookie-token" in saved_cookies
+            assert "SecureNetflixId\trefreshed-server-token" in saved_cookies
+            stored = sync_mod.read_authentication_observations()[""]["COOKIEAUTH"]
+            assert stored["state"] == "validated"
+            assert stored["authentication"] == {"state": "authenticated", "method": "cookies"}
+
+            # External HTTP callers still cannot pass a proxy URI for local_server_auth sessions.
+            ext_resp = await client.post(
+                "/api/session/create",
+                json={"service": "COOKIEAUTH", "auth_only": True, "proxy": "http://8.8.8.8:8080"},
+                headers={"X-Secret-Key": dl_secret},
+            )
+            assert ext_resp.status == 403
+            assert "not a proxy URI" in (await ext_resp.text())
+
+            # Contrast: a non-auth_only session with title_id must NOT receive server cookies/credentials.
+            record_file.unlink()
+            non_auth = await asyncio.to_thread(
+                web_mod.DOWNLOADER.call,
+                "POST",
+                "/api/session/create",
+                json={"service": "COOKIEAUTH", "title_id": "https://cookieauth.example/show/1"},
+            )
+            non_auth_sid = non_auth["session_id"]
+            try:
+                deadline = time.monotonic() + 10.0
+                prompt_reply: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    prompt_reply = await asyncio.to_thread(
+                        web_mod.DOWNLOADER.call, "GET", f"/api/session/{non_auth_sid}/prompt"
+                    )
+                    if prompt_reply.get("status") in ("authenticated", "failed"):
+                        break
+                    await asyncio.sleep(0.05)
+                assert prompt_reply.get("status") == "failed"
+                non_auth_seen = json.loads(record_file.read_text(encoding="utf-8"))
+                assert non_auth_seen["cookies"] == {}
+                assert non_auth_seen["username"] is None
+            finally:
+                with suppress(Exception):
+                    await asyncio.to_thread(web_mod.DOWNLOADER.call, "DELETE", f"/api/session/{non_auth_sid}")
+    finally:
+        await session_store_mod.get_session_store().close()
+        api_stats.mode = orig_mode
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg_dict)
+        services_mod.SERVICES[:] = orig_services
+        services_mod.MODULES.clear()
+        services_mod.MODULES.update(orig_modules)
+        services_mod.ALIASES.clear()
+        services_mod.ALIASES.update(orig_aliases)
+        services_mod.SHADOWED[:] = orig_shadowed
+        services_mod.LOAD_ERRORS[:] = orig_load_errors
+        import downstream.services as services_pkg
+
+        if hasattr(services_pkg, "COOKIEAUTH"):
+            delattr(services_pkg, "COOKIEAUTH")
+        for mod_name in [n for n in sys.modules if n in ("COOKIEAUTH", "downstream.services.COOKIEAUTH")]:
+            sys.modules.pop(mod_name, None)
