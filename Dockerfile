@@ -46,7 +46,7 @@ FROM python:3.13-slim-trixie AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb /uv /usr/local/bin/uv
 
-# git is needed only at build time for pinned git dependencies in uv.lock.
+# git is needed at build time for pinned git dependencies in uv.lock.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
@@ -81,7 +81,7 @@ LABEL org.opencontainers.image.title="DownStream" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg libmediainfo0v5 mkvtoolnix tzdata \
+        ca-certificates ffmpeg git libmediainfo0v5 mkvtoolnix tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=media-tools /out/bin/ /usr/local/bin/

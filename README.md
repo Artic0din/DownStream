@@ -31,7 +31,7 @@ Unified streaming archival downloader, built-in service adapters, web UI, and So
 
 ## Deployment
 
-DownStream publishes a single `linux/amd64` container image at `ghcr.io/artic0din/downstream` with all 14 built-in adapters and pinned media tools included. Private config (`downstream.yaml`), CDMs (`WVDs/`, `PRDs/`), and `Cookies/` are mounted externally at `/config`.
+DownStream publishes a single `linux/amd64` container image at `ghcr.io/artic0din/downstream` with all 14 built-in adapters and pinned media tools included. Private config (`/config/downstream.yaml`), CDMs (`WVDs/`, `PRDs/`), and `Cookies/` are mounted externally at `/config`.
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Docker Compose setup, the environment variable migration table, non-root `PUID:PGID` configuration, and rollback instructions.
 

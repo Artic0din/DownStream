@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from tools.ci import verify_container_runtime as vcr
@@ -23,8 +26,8 @@ def test_dockerfile_pins_sha256_media_tools_non_root_and_healthcheck() -> None:
         match = re.search(rf"{arg}([0-9a-f]{{64}})", text)
         assert match is not None, f"Missing 64-hex SHA-256 pin for {arg}"
     assert "sha256sum -c -" in text
-    # Runtime packages required for media processing and Melbourne tzdata.
-    for pkg in ("ca-certificates", "ffmpeg", "libmediainfo0v5", "mkvtoolnix", "tzdata"):
+    # Runtime packages required for media processing, remote service repos, and Melbourne tzdata.
+    for pkg in ("ca-certificates", "ffmpeg", "git", "libmediainfo0v5", "mkvtoolnix", "tzdata"):
         assert pkg in text, f"Missing runtime apt package {pkg}"
     # Non-root user, read-only friendly bytecode env, healthcheck, and entrypoint.
     assert "UV_PYTHON_PREFERENCE=only-system" in text
@@ -93,4 +96,81 @@ def test_ci_pr_docker_job_has_read_only_permissions() -> None:
     assert smoke_job["permissions"] == {"contents": "read"}
     publish_job = ci["jobs"]["docker-publish"]
     assert publish_job["permissions"] == {"contents": "read", "packages": "write"}
+    assert publish_job["concurrency"] == {
+        "group": "ghcr-publish",
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
     assert "github.event_name == 'push'" in publish_job["if"]
+
+
+def test_private_ip_regex_controls() -> None:
+    for private in ("10.0.0.1", "192.168.1.1", "172.16.0.1", "172.31.255.255"):
+        assert vcr.PRIVATE_IP_RE.search(f"http://{private}:8788"), f"Expected match for {private}"
+    for public in ("172.15.0.1", "172.32.0.1", "8.8.8.8", "127.0.0.1"):
+        assert not vcr.PRIVATE_IP_RE.search(f"http://{public}:8788"), f"Unexpected match for {public}"
+
+
+def _valid_image_inspect() -> dict:
+    return {
+        "Id": "sha256:0123456789abcdef",
+        "Os": "linux",
+        "Architecture": "amd64",
+        "Config": {
+            "User": "1000:1000",
+            "Healthcheck": {"Test": ["CMD-SHELL", "python -c 'pass'"]},
+            "Env": ["HOME=/data", "TZ=Australia/Melbourne"],
+        },
+    }
+
+
+def test_inspect_image_metadata_accepts_valid_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = [_valid_image_inspect()]
+    monkeypatch.setattr(
+        vcr,
+        "_run_docker",
+        lambda _args, **_kw: subprocess.CompletedProcess(["docker"], 0, stdout=json.dumps(payload), stderr=""),
+    )
+    info = vcr.inspect_image_metadata("downstream-ci:smoke")
+    assert info["Architecture"] == "amd64"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_fragment"),
+    [
+        (lambda info: info.__setitem__("Os", "windows"), "Expected linux OS"),
+        (lambda info: info.__setitem__("Architecture", "arm64"), "Expected amd64 architecture"),
+        (lambda info: info["Config"].__setitem__("User", "0:0"), "Expected non-root default USER"),
+        (lambda info: info["Config"].__setitem__("User", "root"), "Expected non-root default USER"),
+        (lambda info: info["Config"].__setitem__("User", ""), "Expected non-root default USER"),
+        (lambda info: info["Config"].pop("Healthcheck"), "Missing HEALTHCHECK"),
+        (
+            lambda info: info["Config"]["Env"].append("SONARR_API_KEY=leaked-key"),
+            "Secret env var SONARR_API_KEY",
+        ),
+        (
+            lambda info: info["Config"]["Env"].append("SETUP_TOKEN=leaked-token"),
+            "Secret env var SETUP_TOKEN",
+        ),
+        (
+            lambda info: info["Config"]["Env"].append("DOWNSTREAM_DL_API_KEY=leaked-secret"),
+            "Secret env var DOWNSTREAM_DL_API_KEY",
+        ),
+        (
+            lambda info: info["Config"]["Env"].append("SONARR_URL=http://192.168.1.50:8989"),
+            "Private IP address leaked",
+        ),
+    ],
+)
+def test_inspect_image_metadata_rejects_invalid_images(
+    monkeypatch: pytest.MonkeyPatch, mutate, expected_fragment: str
+) -> None:
+    info = _valid_image_inspect()
+    mutate(info)
+    monkeypatch.setattr(
+        vcr,
+        "_run_docker",
+        lambda _args, **_kw: subprocess.CompletedProcess(["docker"], 0, stdout=json.dumps([info]), stderr=""),
+    )
+    with pytest.raises(AssertionError, match=expected_fragment):
+        vcr.inspect_image_metadata("downstream-ci:smoke")

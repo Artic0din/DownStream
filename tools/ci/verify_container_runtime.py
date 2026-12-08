@@ -127,6 +127,7 @@ for name, cmd in (
     ("hdr10plus_tool", ["hdr10plus_tool", "--version"]),
     ("ffmpeg", ["ffmpeg", "-version"]),
     ("ffprobe", ["ffprobe", "-version"]),
+    ("git", ["git", "--version"]),
     ("mkvmerge", ["mkvmerge", "--version"]),
 ):
     _, out = run(cmd, expect_zero=True)

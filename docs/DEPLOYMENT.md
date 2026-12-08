@@ -5,8 +5,9 @@ DownStream runs as a **single container** (`ghcr.io/artic0din/downstream`, `linu
 ## Quickstart (Docker Compose)
 
 1. Copy `.env.example` to `.env` next to `docker-compose.yml` and set your host paths and `PUID`/`PGID` (matching Sonarr file ownership).
-2. Create the three host directories and ensure they are owned/writable by `PUID:PGID` **before** starting Compose (so Docker does not create root-owned folders):
+2. Load your `.env` values, create the three host directories, and ensure they are owned/writable by `PUID:PGID` **before** starting Compose (so Docker does not create root-owned folders):
    ```bash
+   set -a && . ./.env && set +a
    mkdir -p "${CONFIG_DIR:-./config}" "${DATA_DIR:-./data}" "${DOWNLOADS_DIR:-./downloads}"
    chown -R "${PUID:-1000}:${PGID:-1000}" "${CONFIG_DIR:-./config}" "${DATA_DIR:-./data}" "${DOWNLOADS_DIR:-./downloads}"
    ```

@@ -179,6 +179,7 @@ jobs:
     concurrency:
       group: ghcr-publish
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
